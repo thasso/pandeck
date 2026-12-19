@@ -2,7 +2,7 @@
 
 # Credential gateway
 
-Contract: `docs/workers.md` "Credentials", ADR-0005.
+Contract: ADR-0005; `docs/workers.md` "Credentials", "Client mode" (registry).
 
 - `gateway/` imports only `node:`, itself and closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test` lists import it.

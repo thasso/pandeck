@@ -1864,27 +1864,30 @@ path above.
   A 250 ms check notices admin-CLI revocations even for a silent or disconnected
   client; a finishing login rechecks before ingesting its credential. A failed
   registry read defers the timer's cleanup, preserves connections, logins and
-  leases, and logs once per failure episode. After a successful read or write, a
-  missing `clients.json` is also unknown, not an empty registry. A first start
-  without that file remains valid; a valid empty client list is authoritative.
-  Only a successful read may trigger revocation cleanup. Registry failures in
-  requests answer 503 or close the affected connection, never exit the process.
-  Each port allows 64 connections and a 10 s TLS handshake; enrollment also has
-  5 s header and 10 s request timeouts, and allows 30 attempts per source
-  address per minute. The model port is a TLS server that hands each admitted
-  socket to an HTTP parser (Bun's `https.Server` names no client certificate:
-  `docs/deployment.md` "Bun runtime differences"), and its deadlines are the
-  listener's own, separate budgets per phase: while a connection awaits a
-  request (after the handshake, and whenever no request is open) the next
-  request's headers must be complete within 60 s and the socket may stay silent
-  5 s; each request's body must be complete within 300 s of its headers, by its
-  own timer. A request is open from its headers until its response ends, so
-  pipelined requests keep the connection out of awaiting. Nothing bounds a
-  response, a long, quiet model stream is never cut, except a `/compat` error
-  answer's bounded collect ("Credentials"). Every expiry closes the connection.
-  The source table holds at most 4,096 addresses and refuses new sources until
-  entries expire if full. A lease names its client and is spent only on that
-  client's connection; the loopback listener refuses client leases.
+  leases, and logs once per failure episode. Once an edge process has read or
+  written a valid `clients.json`, a missing file is also unknown, not an empty
+  registry. The registry refuses writes and logs the expected path once per
+  missing-file episode. Before the process has seen the file, first-use flows
+  such as OIDC sign-in and approval enrollment can still create it. The edge
+  cannot distinguish first use from file loss across a restart. A valid empty
+  client list is authoritative. Only a successful read may trigger revocation
+  cleanup. Registry failures in requests answer 503 or close the affected
+  connection, never exit the process. Each port allows 64 connections and a 10 s
+  TLS handshake; enrollment also has 5 s header and 10 s request timeouts, and
+  allows 30 attempts per source address per minute. The model port is a TLS
+  server that hands each admitted socket to an HTTP parser (Bun's `https.Server`
+  names no client certificate: `docs/deployment.md` "Bun runtime differences"),
+  and its deadlines are the listener's own, separate budgets per phase: while a
+  connection awaits a request (after the handshake, and whenever no request is
+  open) the next request's headers must be complete within 60 s and the socket
+  may stay silent 5 s; each request's body must be complete within 300 s of its
+  headers, by its own timer. A request is open from its headers until its
+  response ends, so pipelined requests keep the connection out of awaiting.
+  Nothing bounds a response, a long, quiet model stream is never cut, except a
+  `/compat` error answer's bounded collect ("Credentials"). Every expiry closes
+  the connection. The source table holds at most 4,096 addresses and refuses new
+  sources until entries expire if full. A lease names its client and is spent
+  only on that client's connection; the loopback listener refuses client leases.
 - **Enrollment.** `gateway/adminMain.ts` adds users, prints a one-time code (15
   minutes, kept hashed) and lists, revokes clients and prints the CA. The client
   sends the code and its EC P-256 public key to `POST /enroll` and gets a
@@ -1896,12 +1899,21 @@ path above.
   without reporting success; their error names the lock and asks the operator to
   verify that its writer is no longer running before removing it. The gateway
   logs that same error once per blocked-lock episode, not on every request.
-  Reads and unknown-code refusals still work. `user list` prints each user's id,
-  label, email and whether it has a sign-in identity;
-  `user claim <id> --email <addr>` binds that user to the next admitted sign-in
-  to the gateway's page (below). A signed-in user also creates codes, lists and
-  revokes their own clients on the gateway's page, over the same registry
-  (Task-1405, below); the page's codes are bounded, the CLI's are not.
+  Reads and unknown-code refusals still work. To bootstrap from the CLI, run
+  `user add <id>` first, then `enroll-code --user <id> --label <text>`. Issuing
+  a code requires an existing user and cannot create the registry. Except for
+  `user add`, admin commands that mutate the client registry require
+  `<state-dir>/clients.json`. If it is missing, they exit non-zero, name the
+  expected path, and write nothing. If an established registry is missing,
+  restore it rather than running `user add`. `clients revoke <id>` writes only
+  when it revokes an active client. For an unknown or already revoked client in
+  a valid registry, it prints `no change` and leaves the file untouched.
+  `user list` prints each user's id, label, email and whether it has a sign-in
+  identity; `user claim <id> --email <addr>` binds that user to the next
+  admitted sign-in to the gateway's page (below). A signed-in user also creates
+  codes, lists and revokes their own clients on the gateway's page, over the
+  same registry (Task-1405, below); the page's codes are bounded, the CLI's are
+  not.
   `gateway:relay enroll --state-dir <dir> --gateway <host:port> --ca <pem file>`
   reads its code from stdin, or from `--code-file <0600 file>`. Never put the
   code in argv or a shell command. For example, redirect a protected code file
