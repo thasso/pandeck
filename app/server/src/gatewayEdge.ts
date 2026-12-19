@@ -43,6 +43,7 @@ import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
 import type { CodexRenewPort } from "./gateway/renewal.ts";
 import { readEdgeVaultLink } from "./gateway/vaultMethods.ts";
+import type { AtlassianEndpoint } from "./gateway/vaultAtlassian.ts";
 import {
   createGithubCheck,
   GOOGLE_ISSUER,
@@ -667,6 +668,8 @@ export interface EdgeExtras {
   oidcTestOptions?: OidcTestOptions;
   /** Tests only, as `oidcTestOptions`: the UI's clock, for session expiry. */
   uiNow?: () => number;
+  /** Tests only: where the in-process vault connects to Atlassian. */
+  atlassianEndpoint?: AtlassianEndpoint;
   /** Tests only, as `oidcTestOptions`: tools in place of the real ones. */
   tools?: EdgeTools;
   /**
@@ -789,6 +792,9 @@ export async function startEdge(
         : {}),
     ...(oauthClients.integrationClients
       ? { integrationClients: oauthClients.integrationClients }
+      : {}),
+    ...(extras.atlassianEndpoint
+      ? { atlassianEndpoint: extras.atlassianEndpoint }
       : {}),
     ...(extras.githubGitEndpoint
       ? { githubGitEndpoint: extras.githubGitEndpoint }

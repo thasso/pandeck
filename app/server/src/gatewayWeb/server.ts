@@ -204,7 +204,7 @@ const INTEGRATION_IDLE_MS = 30_000;
  * (`gateway/remoteVault.ts`), so the edge answers before the socket is cut.
  */
 const CONNECT_IDLE_MS = 40_000;
-/** Past the remote vault's Atlassian get (35 s) and connect (45 s) waits. */
+/** Past the edge's Atlassian status (35 s) and connect (45 s) waits. */
 const ATLASSIAN_STATUS_IDLE_MS = 40_000;
 const ATLASSIAN_CONNECT_IDLE_MS = 50_000;
 

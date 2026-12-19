@@ -571,6 +571,8 @@ const GATEWAY_VAULT = [
   "vaultSlack",
 ];
 const GATEWAY_EDGE = [
+  // Caller waits only; the Atlassian grant and writer live in the vault.
+  "atlassianWait",
   // The client listener's enrollment, CA and protocol.
   "clientListener",
   "clientMethods",

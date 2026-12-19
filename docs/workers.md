@@ -6206,15 +6206,17 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     `oauth` where the config names `atlassian.clientId` (else `token`), and
     `problem` one of `vault_locked`, `vault_unavailable`, `invalid`, `rejected`
     (Atlassian refused an OAuth record's refresh; use Sign in with Atlassian
-    again); no live check. The socket idles up to 40 s, past the 35 s remote
-    vault Atlassian get bound. `preset` (`{site?, email?}`) is what the config's
-    `atlassian` fixes, and in it the signed-in user's email; it is on every
-    answer of this route and of a set. A set uses the preset's values whatever
-    the request says, and a preset bound to the sign-in for a user with no email
-    answers `503 unavailable`. The page shows no field for a preset value.
-    `POST /api/integrations/atlassian/set {site, email, token}` checks with
-    Atlassian (15 s from the check's start) then stores, as `integrations.set`
-    does, →
+    again); no live check. `UserOperations.atlassianStatus` waits up to 35 s for
+    the vault read in either topology, below the 40 s socket idle bound. If that
+    wait expires the page answers `problem: "vault_unavailable"`; any refresh in
+    progress continues in the vault. `preset` (`{site?, email?}`) is what the
+    config's `atlassian` fixes, and in it the signed-in user's email; it is on
+    every answer of this route and of a set. A set uses the preset's values
+    whatever the request says, and a preset bound to the sign-in for a user with
+    no email answers `503 unavailable`. The page shows no field for a preset
+    value. `POST /api/integrations/atlassian/set {site, email, token}` checks
+    with Atlassian (15 s from the check's start) then stores, as
+    `integrations.set` does, →
     `{connected: true, kind: "token", connectWith: "token", site, email, displayName?, preset?}`;
     `POST /api/integrations/atlassian/clear` → 204. While a set, clear or
     sign-in callback's connect of the user's Atlassian credential runs (from
@@ -6251,15 +6253,17 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     with the scopes granted, 2,581 for the 29-scope list). Only then does the
     code go, with the same redirect URI and the preset `site` if any, to the
     vault's connect (`UserOperations.connectAtlassian`, one per user at a time
-    with set and clear), while the socket idles up to 50 s (above the remote
-    vault's 45 s Atlassian connect bound; the 10 s bound is back before the
-    answer). It answers `303 /` on success, else `303 /?atlassian=<code>` with
-    `code` one of `rejected`, `unreachable`, `site_missing`, `site_ambiguous`,
-    `not_configured`, `vault_locked`, `vault_unavailable`, `busy`,
-    `tools_unavailable`, `signed_out`, `expired`, `failed`, `denied`; both clear
-    the cookie and say `no-store`. A `vault_unavailable` may still have stored
-    the record (the vault's unknown-result rule); the next status shows it. Log
-    lines are `ui atlassian connect: started|ok user=<id>`,
+    with set and clear). The edge waits up to 45 s for the vault in either
+    topology, below the 50 s socket idle bound. The 10 s idle bound is back
+    before the answer. It answers `303 /` on success, else
+    `303 /?atlassian=<code>` with `code` one of `rejected`, `unreachable`,
+    `site_missing`, `site_ambiguous`, `not_configured`, `vault_locked`,
+    `vault_unavailable`, `busy`, `tools_unavailable`, `signed_out`, `expired`,
+    `failed`, `denied`; both clear the cookie and say `no-store`. A
+    `vault_unavailable` redirect does not withdraw the connect. If the vault
+    finishes it later, status shows the new record. In process, the connect
+    holds the mutation slot until it settles, even after the callback redirects.
+    Log lines are `ui atlassian connect: started|ok user=<id>`,
     `refused, busy user=<id>` and `failed (<code>|state)[ user=<id>]`. The page
     reads `?atlassian=` once at load and removes it from the address; an unknown
     value is ignored, never shown. Signed in, the Jira section shows the code's
@@ -6874,7 +6878,10 @@ local gateway does.
   work, and a 60 s refresh with retry can outlast all of those waits. The next
   call can join the refresh still in flight or use its result. The Atlassian
   Settings status client has a 10 s link-readiness wait, then awaits the status
-  answer, which can include a 15 s live check after the vault read.
+  answer. User operations cap the vault read at 35 s in either topology. A
+  checked status has its own 15 s live check once the vault returns a usable
+  credential, for up to 50 s at the edge; the gateway page does not run that
+  check.
 
 - **No control.** An edge with a remote vault serves no gateway control 1.4 (its
   holds are the in-process vault's); it is a client-mode edge.

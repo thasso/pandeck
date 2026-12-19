@@ -15,6 +15,10 @@
 import { randomBytes, X509Certificate } from "node:crypto";
 import tls from "node:tls";
 import {
+  ATLASSIAN_CONNECT_WAIT_MS,
+  ATLASSIAN_GET_WAIT_MS,
+} from "./atlassianWait.ts";
+import {
   WorkerConnection,
   WorkerRequestError,
   WorkerRequestNotSentError,
@@ -75,10 +79,6 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const INTEGRATION_WRITE_TIMEOUT_MS = 10_000;
 const INTEGRATION_GET_TIMEOUT_MS = 20_000;
 const INTEGRATION_CONNECT_TIMEOUT_MS = 30_000;
-/** Past the first 30 s grant; the vault's retry can outlive this wait. */
-const ATLASSIAN_GET_TIMEOUT_MS = 35_000;
-/** Past the 30 s code exchange and 8 s site list, with some lane slack. */
-const ATLASSIAN_CONNECT_TIMEOUT_MS = 45_000;
 /**
  * A `github.token` has 25 s inside the vault (a fresh user check, the
  * installation lookup, the mint and its proof, 8 s each); a late answer's
@@ -626,7 +626,7 @@ export function createRemoteVault(
           ...(site !== undefined ? { site } : {}),
         },
         decodeConnect.atlassian,
-        ATLASSIAN_CONNECT_TIMEOUT_MS,
+        ATLASSIAN_CONNECT_WAIT_MS,
       ),
     slack: (userId, { code, redirectUri, team }) =>
       integrationCall(
@@ -777,7 +777,7 @@ export function createRemoteVault(
               { userId, integration },
               decodeRecord,
               integration === "atlassian"
-                ? ATLASSIAN_GET_TIMEOUT_MS
+                ? ATLASSIAN_GET_WAIT_MS
                 : INTEGRATION_GET_TIMEOUT_MS,
               signal,
             ),
