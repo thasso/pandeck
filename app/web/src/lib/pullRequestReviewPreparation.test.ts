@@ -55,11 +55,11 @@ const waiting: ReviewPreparation = preparing(item, KEY, {
 });
 const bound: ReviewPreparation = {
   ...waiting,
-  phase: { status: "ready", outcome: ready },
+  phase: { status: "ready", data: ready },
 };
 const failed: ReviewPreparation = {
   ...waiting,
-  phase: { status: "failed", answer: "refused", reason: "dirty" },
+  phase: { status: "error", error: "dirty" },
 };
 
 describe("checkoutAnswerOf", () => {

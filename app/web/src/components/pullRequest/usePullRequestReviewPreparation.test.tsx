@@ -218,7 +218,7 @@ it("stages the draft before the checkout answers, and holds Send until it does",
       number: 7,
     },
   ]);
-  expect(api.preparation?.phase.status).toBe("preparing");
+  expect(api.preparation?.phase.status).toBe("loading");
   expect(api.blocksSend).toBe(true);
   expect(draft.worktreeId).toBeNull();
 
@@ -240,16 +240,15 @@ it("keeps a refusal on the draft, and Retry prepares it again", async () => {
 
   expect(bound).toEqual([]);
   expect(api.preparation?.phase).toEqual({
-    status: "failed",
-    answer: "refused",
-    reason: "The checkout on feature-7 is dirty.",
+    status: "error",
+    error: "The checkout on feature-7 is dirty.",
   });
   expect(api.blocksSend).toBe(true);
   // Rendered on the draft, which the user is looking at: no toast.
   expect(toasts).toEqual([]);
 
   await act(async () => api.retry());
-  expect(api.preparation?.phase.status).toBe("preparing");
+  expect(api.preparation?.phase.status).toBe("loading");
   expect(pending).toHaveLength(2);
   await answer(1, created(7));
   expect(draft.worktreeId).toBe("wt-7");
@@ -261,8 +260,8 @@ it("states a failure without claiming which side it happened on", async () => {
   await answer(0, new Error("network down."));
 
   const phase = api.preparation?.phase;
-  expect(phase?.status).toBe("failed");
-  expect(phase?.status === "failed" && phase.reason).toBe(
+  expect(phase?.status).toBe("error");
+  expect(phase?.status === "error" && phase.error).toBe(
     "network down. Trying again picks up a checkout that was created.",
   );
   // Pressing Review again is a retry, of the same draft.

@@ -14,6 +14,7 @@
  */
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { PullRequestInventoryItem } from "@assistant/shared";
+import { ready } from "../../lib/loadState.ts";
 import { pullRequestRowId } from "../../lib/pullRequestInbox.ts";
 import {
   checkoutAnswerOf,
@@ -93,7 +94,7 @@ export function usePullRequestReviewPreparation(
       live.bind(item, outcome, draft.provisionalTaskId);
       commit({
         ...preparing(item, pullRequestRowId(item), draft),
-        phase: { status: "ready", outcome },
+        phase: ready(outcome),
       });
     },
     [commit],
@@ -128,9 +129,9 @@ export function usePullRequestReviewPreparation(
         case "fail": {
           const { next } = settlement;
           commit(next);
-          if (!live.onDraftRoute && next.phase.status === "failed")
+          if (!live.onDraftRoute && next.phase.status === "error")
             showToast(
-              `The checkout for #${next.item.number} failed: ${next.phase.reason}`,
+              `The checkout for #${next.item.number} failed: ${next.phase.error}`,
               {
                 tone: "error",
                 durationMs: TOAST_DWELL_MS,
@@ -216,7 +217,7 @@ export function usePullRequestReviewPreparation(
     const preparation = current.current;
     if (
       !preparationOwnsDraft(preparation, hostRef.current.view) ||
-      preparation.phase.status !== "failed"
+      preparation.phase.status !== "error"
     )
       return;
     commit(retrying(preparation));

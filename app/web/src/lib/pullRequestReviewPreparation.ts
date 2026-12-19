@@ -30,6 +30,7 @@ import type {
   PullRequestInventoryItem,
   PullRequestViewCheckoutResponse,
 } from "@assistant/shared";
+import { failed, loading, ready, type LoadState } from "./loadState.ts";
 
 /** A checkout that exists and stands on the pull request's head. */
 export type ReadyCheckout = Exclude<
@@ -45,10 +46,12 @@ export type CheckoutAnswer =
   /** No usable answer: the outcome is unknown, and a retry converges. */
   | { kind: "failed"; reason: string };
 
-type ReviewPreparationPhase =
-  | { status: "preparing" }
-  | { status: "ready"; outcome: ReadyCheckout }
-  | { status: "failed"; answer: "refused" | "failed"; reason: string };
+/**
+ * The checkout behind the draft, as the app's one async state: `loading` while
+ * it prepares, `ready` with the verified checkout, `error` with the reason a
+ * refusal or a failure gave.
+ */
+type ReviewPreparationPhase = LoadState<ReadyCheckout>;
 
 export interface ReviewPreparation {
   /** The pull request, as `pullRequestRowId` writes it. */
@@ -117,7 +120,7 @@ export function preparationOwnsDraft(
   if (view.projectId !== preparation.item.projectId) return false;
   const bound =
     preparation.phase.status === "ready"
-      ? preparation.phase.outcome.worktreeId
+      ? preparation.phase.data.worktreeId
       : null;
   return view.worktreeId === bound;
 }
@@ -149,7 +152,7 @@ export function reviewPress(
 ): "open" | "retry" | "stage" {
   if (!preparationOwnsDraft(preparation, view) || preparation.key !== key)
     return "stage";
-  return preparation.phase.status === "failed" ? "retry" : "open";
+  return preparation.phase.status === "error" ? "retry" : "open";
 }
 
 /** A preparation that has just been staged, waiting on its checkout. */
@@ -158,7 +161,7 @@ export function preparing(
   key: string,
   draft: { draftToken: number; provisionalTaskId: string | null },
 ): ReviewPreparation {
-  return { key, item, ...draft, phase: { status: "preparing" } };
+  return { key, item, ...draft, phase: loading() };
 }
 
 export type ReviewSettlement =
@@ -179,7 +182,7 @@ export function settleReview(
   if (
     !preparationOwnsDraft(preparation, view) ||
     preparation.key !== key ||
-    preparation.phase.status !== "preparing"
+    preparation.phase.status !== "loading"
   )
     return { kind: "left" };
   if (answer.kind === "ready")
@@ -188,19 +191,19 @@ export function settleReview(
       outcome: answer.outcome,
       next: {
         ...preparation,
-        phase: { status: "ready", outcome: answer.outcome },
+        phase: ready(answer.outcome),
       },
     };
   return {
     kind: "fail",
     next: {
       ...preparation,
-      phase: { status: "failed", answer: answer.kind, reason: answer.reason },
+      phase: failed(answer.reason),
     },
   };
 }
 
 /** Back to preparing, for a retry of a failed preparation. */
 export function retrying(preparation: ReviewPreparation): ReviewPreparation {
-  return { ...preparation, phase: { status: "preparing" } };
+  return { ...preparation, phase: loading() };
 }

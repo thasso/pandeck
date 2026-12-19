@@ -26,14 +26,14 @@ export function PullRequestReviewPreparationNote({
   const { item, phase } = preparation;
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-2">
-      {phase.status === "failed" ? (
+      {phase.status === "error" ? (
         <ErrorNote
           message={
             <>
               <span className="font-medium">
                 The checkout for #{item.number} failed
               </span>{" "}
-              — {phase.reason}
+              — {phase.error}
             </>
           }
           onRetry={onRetry}
@@ -44,8 +44,8 @@ export function PullRequestReviewPreparationNote({
           <CircleCheck className="size-4 shrink-0 text-primary" aria-hidden />
           <span className="min-w-0 flex-1">
             Checkout ready:{" "}
-            <span className="font-medium">{phase.outcome.branch}</span> at{" "}
-            <code className="font-mono">{phase.outcome.head.slice(0, 7)}</code>,
+            <span className="font-medium">{phase.data.branch}</span> at{" "}
+            <code className="font-mono">{phase.data.head.slice(0, 7)}</code>,
             the head of #{item.number}.
           </span>
         </Item>
