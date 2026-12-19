@@ -69,7 +69,7 @@ import {
   deleteRemoteAccount,
   remoteLoginsActive,
 } from "./remoteLogins.ts";
-import { startGatewayLink } from "./gatewayLink.ts";
+import { installedGatewayLink, startGatewayLink } from "./gatewayLink.ts";
 import { followGatewayStatus, setGatewayClientMode } from "./gatewayStatus.ts";
 import {
   clearUnfinishedProfileLogin,
@@ -2219,6 +2219,12 @@ server.listen(PORT, HOST, () => {
   // First run ends where the server learns an account changed: created,
   // enabled, signed in, an endpoint saved or its models discovered.
   subscribeCredentialProfileChanges(() => void checkOnboarding());
+  // A gateway client's setup waits for its link: the same accounts may fire
+  // no further change once it connects.
+  if (GATEWAY_RELAY)
+    installedGatewayLink()?.onConnectionState((state) => {
+      if (state === "connected") void checkOnboarding();
+    });
   void checkOnboarding();
   // Publishes proxy/CA env vars to `childProcessEnv()` (never process.env), so
   // every later-spawned agent, host command and build tool gets them while the

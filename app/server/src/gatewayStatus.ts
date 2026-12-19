@@ -36,9 +36,12 @@ function statusOf(
 
 /**
  * Marks this server a gateway client: from now on every status carries
- * `client`, with the page origin `origin` answers (`index.ts`).
+ * `client`, with the page origin `origin` answers (`index.ts`). `undefined`
+ * clears it again (tests).
  */
-export function setGatewayClientMode(origin: () => string | undefined): void {
+export function setGatewayClientMode(
+  origin: (() => string | undefined) | undefined,
+): void {
   pageOrigin = origin;
 }
 
@@ -49,6 +52,16 @@ export function setGatewayClientMode(origin: () => string | undefined): void {
  */
 export function gatewayClientPage(): { pageOrigin: string | null } | undefined {
   return pageOrigin ? { pageOrigin: pageOrigin() ?? null } : undefined;
+}
+
+/**
+ * Whether this gateway client's link is published (connected). Undefined on
+ * any other server. First run waits for it: accounts mirror before the link
+ * finishes connecting, and a link that never comes up runs nothing.
+ */
+export function gatewayClientConnected(): boolean | undefined {
+  if (!pageOrigin) return undefined;
+  return installedGatewayLink()?.connectionState() === "connected";
 }
 
 function statusMessage(): GatewayStatusMessage {

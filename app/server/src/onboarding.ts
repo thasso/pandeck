@@ -50,7 +50,7 @@ import {
 } from "./gatewaySettingsResolution.ts";
 import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
-import { gatewayClientPage } from "./gatewayStatus.ts";
+import { gatewayClientConnected, gatewayClientPage } from "./gatewayStatus.ts";
 
 const ONBOARDING_PATH = join(DATA_DIR, "onboarding.json");
 
@@ -562,6 +562,10 @@ export function checkOnboarding(
         // Before anything else, setup included: its pin and name writes may
         // rotate the assistant, which flushes memory observations.
         await optOutOfMemory();
+        // A gateway client's accounts mirror before its link is published;
+        // a link that stalls or fails after that runs nothing, so setup waits
+        // for it (`index.ts` checks again on connect).
+        if (gatewayClientConnected() === false) break;
         await turnClaudeSdkOnForGatewayClaude();
         const account = await effective.usableAccount();
         if (account) await beginSetup(account, effective);

@@ -9,6 +9,11 @@ import {
   GITHUB_CLASSIC_PAT_URL,
 } from "@assistant/shared/settingsRegistry";
 import { setGatewayClientMode } from "../../gatewayStatus.ts";
+import {
+  installRemoteGatewayStatusPort,
+  type RemoteGatewayStatusPort,
+} from "../../remoteIntegrations.ts";
+import { GATEWAY_STATUS_WAIT_MS } from "./gatewaySetupStatus.ts";
 import { GitCommandError, type GitResult } from "../../gitExec.ts";
 import { developerSetupTools } from "./developerSetupTools.ts";
 
@@ -269,18 +274,57 @@ describe("github_pat_setup_link", () => {
     const unknown = (await link(undefined)).details as {
       gateway: boolean;
       page: string | null;
+      gatewayPat: unknown;
       note: string;
     };
     assert.equal(unknown.gateway, true);
     assert.equal(unknown.page, null);
     assert.match(unknown.note, /does not know/);
+    // No status port: the gateway's state is unavailable, never guessed.
+    assert.deepEqual(unknown.gatewayPat, {
+      state: "unavailable",
+      reason: "gateway_unavailable",
+    });
     origin = "https://gateway.example";
-    const named = (await link("octo")).details as typeof unknown;
-    assert.equal(named.page, "https://gateway.example");
-    assert.match(named.note, /do not request github\.token/);
-    // The test reports the gateway's token, never a login it cannot know.
-    assert.match(named.note, /gatewayPat/);
-    assert.match(named.note, /github\.gatewayCoverage/);
-    assert.equal("url" in named, false);
+    const checks: boolean[] = [];
+    const uninstall = installRemoteGatewayStatusPort({
+      githubPat: (check) => {
+        checks.push(check);
+        return Promise.resolve({ state: "connected", login: "octo" });
+      },
+    } as RemoteGatewayStatusPort);
+    try {
+      const named = (await link("octo")).details as typeof unknown;
+      assert.equal(named.page, "https://gateway.example");
+      // The tool returns the gateway's own answer: the settings test cannot.
+      assert.deepEqual(named.gatewayPat, { state: "connected", login: "octo" });
+      assert.deepEqual(checks, [true]);
+      assert.match(named.note, /do not request github\.token/);
+      assert.match(named.note, /cannot confirm the gateway/);
+      assert.match(named.note, /github\.gatewayCoverage/);
+      assert.equal("url" in named, false);
+    } finally {
+      uninstall();
+    }
+  });
+
+  test("a gateway that does not answer is unavailable, not a wait", async () => {
+    vi.useFakeTimers();
+    setGatewayClientMode(() => undefined);
+    const uninstall = installRemoteGatewayStatusPort({
+      githubPat: () => new Promise(() => {}),
+    } as unknown as RemoteGatewayStatusPort);
+    try {
+      const pending = link(undefined);
+      await vi.advanceTimersByTimeAsync(GATEWAY_STATUS_WAIT_MS);
+      const answer = (await pending).details as { gatewayPat: unknown };
+      assert.deepEqual(answer.gatewayPat, {
+        state: "unavailable",
+        reason: "gateway_unavailable",
+      });
+    } finally {
+      uninstall();
+      vi.useRealTimers();
+    }
   });
 });

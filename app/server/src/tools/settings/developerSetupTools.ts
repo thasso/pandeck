@@ -14,6 +14,7 @@ import { checkoutFilesOn } from "../../checkoutFileAccess.ts";
 import { CWD } from "../../config.ts";
 import { errorText } from "../../errors.ts";
 import { gatewayClientPage } from "../../gatewayStatus.ts";
+import { askGatewayStatus } from "./gatewaySetupStatus.ts";
 import { checkoutGitOn, GitCommandError } from "../../gitExec.ts";
 import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import {
@@ -137,7 +138,10 @@ const githubPatSetupLinkTool = defineAgentTool<{ username?: string }>({
       return jsonResult({
         gateway: true,
         page: gateway.pageOrigin,
-        note: `This Pandeck uses the user's Pandeck gateway for GitHub: they connect GitHub on the gateway's page${gateway.pageOrigin ? " (share `page` as a link)" : ", whose address this Pandeck does not know"}, and never enter a GitHub token here, so do not request github.token. Once they say it is connected, turn github.enabled on and test github in one settings_update. On a gateway client that test reports no local token as fine and gives the gateway's personal access token as gatewayPat: its login when connected, or absent, off, a problem, or unavailable. Report what it says; settings_read's github.gatewayCoverage names the owners the gateway's GitHub App covers. Use gatewayPat's login, when connected, as the tested login for github.defaultOwner.`,
+        // The gateway's own answer: settings_update's github test checks only
+        // this machine and returns no gateway state to the agent.
+        gatewayPat: await askGatewayStatus((port) => port.githubPat(true)),
+        note: `This Pandeck uses the user's Pandeck gateway for GitHub: they connect GitHub on the gateway's page${gateway.pageOrigin ? " (share `page` as a link)" : ", whose address this Pandeck does not know"}, and never enter a GitHub token here, so do not request github.token. gatewayPat is the gateway's personal access token as it stands now (its login when connected); call this again after they connect to see it. settings_read's github.gatewayCoverage names the owners the gateway's GitHub App covers. Once they say GitHub is connected, turn github.enabled on; the github test checks only this machine, so it cannot confirm the gateway's connection. A connected gatewayPat's login is the tested login for github.defaultOwner.`,
       });
     if (username === undefined)
       return jsonResult({

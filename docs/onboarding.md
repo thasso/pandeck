@@ -42,7 +42,12 @@ mode 0600. It only moves forward: `pending → setup → complete`.
   (`status: "ready"`) and offers at least one model. The model check is what
   makes a Claude account count only while Settings → Claude SDK is on. Each
   check first persists the memory opt-out (below) and goes no further when it
-  fails. Checks never overlap, and once past `pending` they cost nothing.
+  fails. On a gateway client a check also goes no further until the link is
+  published (`gatewayClientConnected`): accounts mirror before the link finishes
+  connecting, and a link that stalls or fails after that could run nothing, so
+  setup waits, and the link's connect triggers another check (the same accounts
+  fire no further change). Checks never overlap, and once past `pending` they
+  cost nothing.
 - **Order into setup.** Leaving `pending` runs in an order where any failure
   leaves it `pending` for the next check to retry: pin the assistant's model
   (below; a no-op once it can run), name the assistant (below; a no-op once
@@ -218,15 +223,15 @@ they are not the way on. The screen reads `gatewayStatus.client` (Wire, below):
   standalone mode, adding that accounts connected here are kept on the gateway;
   the greeting says to connect one below.
 
-Setup begins the moment the gateway's mirror carries a usable account, whether
-it was connected from this card or on the gateway's page. A gateway Claude
-account counts as soon as it is signed in: while `pending`, each check first
-turns the Claude SDK on when the gateway holds an enabled, signed-in Claude
-account and `claudeSdk.enabled` was never saved (a saved value, on or off,
-stands; while the gateway's shared settings are active the switch is the
-profile's and nothing is written). A user whose gateway already had one sees
-only the connecting card, briefly. A standalone install keeps the card's
-Continue.
+Setup begins once the link is published and the gateway's mirror carries a
+usable account, whether it was connected from this card or on the gateway's
+page. A gateway Claude account counts as soon as it is signed in: while
+`pending`, each check first turns the Claude SDK on when the gateway holds an
+enabled, signed-in Claude account and `claudeSdk.enabled` was never saved (a
+saved value, on or off, stands; while the gateway's shared settings are active
+the switch is the profile's and nothing is written). A user whose gateway
+already had one sees only the connecting card, briefly. A standalone install
+keeps the card's Continue.
 
 ### The assistant's name
 
@@ -339,23 +344,25 @@ none).
 2. **GitHub**, if the user wants it. The assistant calls `github_pat_setup_link`
    without a username first. On a gateway client it answers `gateway: true` and
    a note: GitHub connects on the gateway's page, no `github.token` is
-   requested, and once the user says it is connected one `settings_update` turns
-   `github.enabled` on and runs the `github` test. On a gateway client that test
-   takes no local token as fine and reports the gateway's personal access token
-   as `gatewayPat` (its login when connected, else absent, off, a problem or
-   unavailable); the assistant reports it, `settings_read`'s
-   `github.gatewayCoverage` names the owners the gateway's GitHub App covers,
-   and a connected `gatewayPat` login is the tested login for
-   `github.defaultOwner`. Otherwise the assistant asks for their GitHub
-   username, never a token, and calls it again with it, which refuses an invalid
-   login and returns the classic token link with the scopes and what each is
-   for, which the assistant shows. The token is entered only in the private card
-   `settings_request_input` raises for `github.token`; that card shows the same
-   link above its field (the registry's `setupLink`). Once the token is saved,
-   one `settings_update` turns `github.enabled` on and runs the `github` test,
-   whose "Authenticated as …" names the login. The assistant saves the username
-   as `github.defaultOwner` only when that login matches it or the user confirms
-   which is right. Declining leaves GitHub off.
+   requested, and once the user says GitHub is connected one `settings_update`
+   turns `github.enabled` on. The answer also carries `gatewayPat`, the
+   gateway's personal access token as the client link's status port reports it
+   now, asked with a bound (`gatewaySetupStatus.ts`; its login when connected,
+   else absent, off, a problem, or unavailable), because the `github` test on a
+   gateway client checks only this machine and returns only `ok` and a message
+   to the agent; calling the tool again after the user connects shows the new
+   state. `settings_read`'s `github.gatewayCoverage` names the owners the
+   gateway's GitHub App covers, and a connected `gatewayPat` login is the tested
+   login for `github.defaultOwner`. Otherwise the assistant asks for their
+   GitHub username, never a token, and calls it again with it, which refuses an
+   invalid login and returns the classic token link with the scopes and what
+   each is for, which the assistant shows. The token is entered only in the
+   private card `settings_request_input` raises for `github.token`; that card
+   shows the same link above its field (the registry's `setupLink`). Once the
+   token is saved, one `settings_update` turns `github.enabled` on and runs the
+   `github` test, whose "Authenticated as …" names the login. The assistant
+   saves the username as `github.defaultOwner` only when that login matches it
+   or the user confirms which is right. Declining leaves GitHub off.
 3. **Folders.** The assistant shows `projectsRoot` and, when Git is installed,
    `worktrees.root` as `settings_read` returns them (resolved, defaults filled
    in), asks about each separately, and changes one only to an absolute path the
@@ -399,13 +406,23 @@ name from then on.
    `credentialStore: "gateway"` reports `setup.connectOnGateway` instead of
    `setup.credential`, with no `credentialSet`; the tool's answer adds
    `gateway.page`. The user connects it on the gateway's page and says when it
-   is done; then the switch goes on and the test runs as above. Such a section
-   needs no OAuth client of this server's (the gateway brings its own), and
-   Tempo needs no Atlassian site of this server's (the gateway's Tempo reads and
-   tests without it). Jira is page-only while the gateway signs in with
-   Atlassian (`jira.gatewaySignIn`): then it asks no email, the gateway keeping
-   it with the sign-in. A gateway that does not sign in with Atlassian takes
-   Jira's email and token from Settings → Jira, which sends them together
+   is done; then the switch goes on and the test runs as above. A credential
+   store on the gateway does not prove the gateway offers the service, so each
+   such section also reports `gatewayState`: what the client link's status port
+   says, asked in parallel and each bounded (connected, absent, a problem or
+   outdated; `unavailable` when it did not answer; `unknown` for Jira and Tempo,
+   which it cannot be asked about). `off` (the gateway does not offer Forgejo or
+   web search) makes the section unavailable with that blocker; for the rest the
+   tool tells the assistant that a page with no card for it means the gateway
+   does not offer it. Forgejo's instance is the gateway's to pin: its
+   `forgejo.baseUrl` is never asked there but reported as `setup.fixed`, and a
+   gateway that names none makes Forgejo unavailable. Such a section needs no
+   OAuth client of this server's (the gateway brings its own), and Tempo needs
+   no Atlassian site of this server's (the gateway's Tempo reads and tests
+   without it). Jira is page-only while the gateway signs in with Atlassian
+   (`jira.gatewaySignIn`): then it asks no email, the gateway keeping it with
+   the sign-in. A gateway that does not sign in with Atlassian takes Jira's
+   email and token from Settings → Jira, which sends them together
    (`updateGatewayJira`, which refuses a new email without its token, while
    `settings_request_input` saves only the token): there Jira reports
    `setup.connectInSettings` (`/settings/jira`) with `credentialSet` and no

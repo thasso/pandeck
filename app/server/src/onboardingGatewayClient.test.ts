@@ -21,6 +21,30 @@ const { saveSettings, settingsPatchForWrites } =
 const { mirrorRemoteCredentialProfiles } =
   await import("./credentialProfiles.ts");
 const { setGatewayClientMode } = await import("./gatewayStatus.ts");
+const { installGatewayLink } = await import("./gatewayLink.ts");
+type GatewayLink = import("./gatewayLink.ts").GatewayLink;
+type GatewayConnectionState = import("./gatewayLink.ts").GatewayConnectionState;
+
+/** A link with only a connection state, which a test moves. */
+function fakeLink(initial: GatewayConnectionState) {
+  let state = initial;
+  const listeners = new Set<(state: GatewayConnectionState) => void>();
+  const link = {
+    connectionState: () => state,
+    onConnectionState(listener: (state: GatewayConnectionState) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as GatewayLink;
+  return {
+    link,
+    move(next: GatewayConnectionState) {
+      state = next;
+      for (const listener of listeners) listener(next);
+    },
+  };
+}
+let uninstallLink: (() => void) | undefined;
 await import("./hub.ts");
 const pa = await import("./permanentAssistant.ts");
 
@@ -37,6 +61,9 @@ const GATEWAY_CLAUDE = {
 setGatewayClientMode(() => undefined);
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 beforeEach(() => {
+  uninstallLink?.();
+  // Connected unless a test says otherwise.
+  uninstallLink = installGatewayLink(fakeLink("connected").link);
   for (const path of [STATE_PATH, APP_SETTINGS_PATH])
     rmSync(path, { force: true });
   mirrorRemoteCredentialProfiles([]);
@@ -108,4 +135,21 @@ test("with the gateway's shared settings active, the Claude SDK switch is the pr
   } finally {
     uninstall();
   }
+});
+
+test("a link that fails after mirroring its accounts begins nothing until it connects", async () => {
+  uninstallLink?.();
+  const fake = fakeLink("connecting");
+  uninstallLink = installGatewayLink(fake.link);
+  initOnboarding(() => FRESH);
+  // accounts.list landed, then the dial stalled before publication.
+  mirrorRemoteCredentialProfiles([GATEWAY_CLAUDE]);
+  await checkOnboarding();
+  assert.equal(onboardingState(), "pending");
+  assert.equal(readStoredAppSettings().claudeSdk, undefined);
+  // The retry publishes the link; the same accounts fire no further change,
+  // so the connect itself is what checks again (`index.ts`).
+  fake.move("connected");
+  await checkOnboarding();
+  assert.equal(onboardingState(), "setup");
 });

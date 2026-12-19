@@ -26,6 +26,8 @@ import {
 import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import { settingIsSet } from "../../settingsInput.ts";
 import { gatewayClientPage } from "../../gatewayStatus.ts";
+import type { RemoteGatewayStatusPort } from "../../remoteIntegrations.ts";
+import { askGatewayStatus } from "./gatewaySetupStatus.ts";
 import { getSettings } from "../../settings.ts";
 
 /** A readonly setting the deployment must make truthy before setup can work. */
@@ -57,9 +59,28 @@ export interface ChatIntegration {
    * a gateway credential is always the page's.
    */
   gatewayPageOnlyWhen?: string;
+  /**
+   * Asked values the gateway fixes for its clients: dropped there, with the
+   * effective value reported instead, or a blocker when the gateway names
+   * none (`emptyMeans`).
+   */
+  gatewayFixes?: { path: string; emptyMeans: string };
+  /**
+   * The gateway's status for this credential (client mode): `off` means the
+   * gateway does not offer it. Absent, the gateway cannot say beforehand.
+   */
+  gatewayStatus?: (port: RemoteGatewayStatusPort) => Promise<GatewayStatusView>;
   note?: string;
   requires?: readonly Requirement[];
 }
+
+/** The part of a gateway status answer setup reads: its state. */
+interface GatewayStatusView {
+  state: string;
+}
+
+/** What the gateway said about each section's credential, by section. */
+export type GatewayCredentialStates = ReadonlyMap<SettingsSectionId, string>;
 
 const ATLASSIAN_SITE: Requirement = {
   path: "jira.jiraHost",
@@ -74,6 +95,12 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
     ask: ["forgejo.baseUrl"],
     optional: ["forgejo.defaultOwner"],
     credential: "forgejo.token",
+    // The gateway pins the one instance it talks to (`forgejoSettings.ts`).
+    gatewayFixes: {
+      path: "forgejo.baseUrl",
+      emptyMeans: "your gateway names no Forgejo instance",
+    },
+    gatewayStatus: (port) => port.forgejo(false),
     note: "The access token is created on the Forgejo instance under Settings → Applications, with repository read and write access.",
   },
   {
@@ -106,6 +133,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
     section: "google",
     turnOn: "google.enabled",
     credential: "google.connection",
+    gatewayStatus: (port) => port.google(),
     requires: [
       {
         path: "google.oauthClientConfigured",
@@ -118,6 +146,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
     section: "slack",
     turnOn: "slack.enabled",
     credential: "slack.connection",
+    gatewayStatus: (port) => port.slack(),
     requires: [
       {
         path: "slack.oauthClientConfigured",
@@ -145,6 +174,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
     section: "web-search",
     turnOn: "brave.enabled",
     credential: "brave.apiKey",
+    gatewayStatus: (port) => port.apiKey("brave", false),
   },
 ];
 
@@ -167,8 +197,14 @@ function credentialRoute(
     : "settings";
 }
 
-/** Each integration as the tool reports it against `settings`. */
-export function chatIntegrationStates(settings: AppSettings) {
+/**
+ * Each integration as the tool reports it against `settings` and, on a gateway
+ * client, what the gateway said about its credential (`gatewayStates`).
+ */
+export function chatIntegrationStates(
+  settings: AppSettings,
+  gatewayStates: GatewayCredentialStates = new Map(),
+) {
   return CHAT_INTEGRATIONS.map((integration) => {
     const { section, turnOn, optional, uses, note } = integration;
     const route = integration.credential
@@ -184,11 +220,22 @@ export function chatIntegrationStates(settings: AppSettings) {
         : integration.ask?.filter(
             (path) => !(onGateway && integration.gatewayKeeps?.includes(path)),
           );
-    const ask = asked && asked.length > 0 ? asked : undefined;
+    const fixed = onGateway ? integration.gatewayFixes : undefined;
+    const fixedValue = fixed ? valueAtPath(settings, fixed.path) : undefined;
+    const kept = asked?.filter((path) => path !== fixed?.path);
+    const ask = kept && kept.length > 0 ? kept : undefined;
+    // Only a page route can ask the gateway beforehand; `unknown` otherwise.
+    const gatewayState =
+      route === "page"
+        ? (gatewayStates.get(section) ??
+          (integration.gatewayStatus ? "unavailable" : "unknown"))
+        : undefined;
     const blockers = (integration.requires ?? [])
       .filter((requirement) => !(onGateway && requirement.localCredential))
       .filter(({ path }) => !valueAtPath(settings, path))
       .map(({ missing }) => missing);
+    if (fixed && !fixedValue) blockers.push(fixed.emptyMeans);
+    if (gatewayState === "off") blockers.push("your gateway does not offer it");
     const credentialDescriptor = integration.credential
       ? settingDescriptor(integration.credential)
       : undefined;
@@ -199,16 +246,20 @@ export function chatIntegrationStates(settings: AppSettings) {
       ...(credentialDescriptor && route !== "page"
         ? { credentialSet: settingIsSet(credentialDescriptor, settings) }
         : {}),
+      ...(gatewayState ? { gatewayState } : {}),
       ...(blockers.length > 0
         ? {
             available: false,
-            blocker: `${blockers.join("; ")}. Only the server's deployment config can change that.`,
+            blocker: `${blockers.join("; ")}. Only the ${onGateway ? "gateway's or this server's" : "server's"} deployment config can change that.`,
           }
         : {
             available: true,
             setup: {
               ...(ask ? { ask } : {}),
               ...(optional ? { optional } : {}),
+              ...(fixed && typeof fixedValue === "string" && fixedValue
+                ? { fixed: { [fixed.path]: fixedValue } }
+                : {}),
               ...(credential ? { credential } : {}),
               ...(route === "page" ? { connectOnGateway: true as const } : {}),
               ...(route === "settings"
@@ -224,16 +275,39 @@ export function chatIntegrationStates(settings: AppSettings) {
   });
 }
 
+/**
+ * What the gateway says about each credential connected on its page, asked
+ * in parallel and each bounded (`askGatewayStatus`); a section it cannot be
+ * asked about is left out.
+ */
+export async function gatewayCredentialStates(
+  settings: AppSettings,
+): Promise<Map<SettingsSectionId, string>> {
+  const states = new Map<SettingsSectionId, string>();
+  await Promise.all(
+    CHAT_INTEGRATIONS.map(async (integration) => {
+      const ask = integration.gatewayStatus;
+      if (!ask || credentialRoute(settings, integration) !== "page") return;
+      states.set(integration.section, (await askGatewayStatus(ask)).state);
+    }),
+  );
+  return states;
+}
+
 const integrationSetupReadTool = defineAgentTool<Record<string, unknown>>({
   name: "integration_setup_read",
   label: "Integrations to Set Up",
   description:
-    "The optional integrations the user can set up from chat, whether each is on and its credential set, and how to set it up. One that is not available names its blocker: explain it, never ask for credentials it cannot use. Set up one chosen integration at a time: save its setup.ask values (and setup.optional ones the user wants) with settings_update first, then request setup.credential with settings_request_input, never in chat; with setup.connectOnGateway instead, the user connects it on their Pandeck gateway's page (`gateway.page`), and with setup.connectInSettings they enter its values and credential together in that Settings form (share it as a link); either way they tell you when it is done. Once the credential is in place, turn setup.turnOn on and test setup.test in one settings_update. setup.uses names the integration whose sign-in it shares, which must be set up and on first: ask before setting that one up if the user did not choose it. Never turn on one the user did not choose.",
+    "The optional integrations the user can set up from chat, whether each is on and its credential set, and how to set it up. setup.fixed values are set by the gateway: never ask for them. One that is not available names its blocker: explain it, never ask for credentials it cannot use. Set up one chosen integration at a time: save its setup.ask values (and setup.optional ones the user wants) with settings_update first, then request setup.credential with settings_request_input, never in chat; with setup.connectOnGateway instead, the user connects it on their Pandeck gateway's page (`gateway.page`): gatewayState is what the gateway said (connected, absent, a problem; unknown or unavailable when it could not say, so if its page has no card for it, the gateway does not offer it: say so and skip it), and with setup.connectInSettings they enter its values and credential together in that Settings form (share it as a link); either way they tell you when it is done. Once the credential is in place, turn setup.turnOn on and test setup.test in one settings_update. setup.uses names the integration whose sign-in it shares, which must be set up and on first: ask before setting that one up if the user did not choose it. Never turn on one the user did not choose.",
   parameters: { type: "object", additionalProperties: false, properties: {} },
   execute: async () => {
     const gateway = gatewayClientPage();
+    const settings = getSettings();
+    const states = gateway
+      ? await gatewayCredentialStates(settings)
+      : new Map<SettingsSectionId, string>();
     return jsonResult({
-      integrations: chatIntegrationStates(getSettings()),
+      integrations: chatIntegrationStates(settings, states),
       ...(gateway ? { gateway: { page: gateway.pageOrigin } } : {}),
     });
   },
