@@ -7,10 +7,13 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubCiEventHolds,
   githubCommitHref,
   githubPullRequestHref,
+  githubReviewEventHolds,
+  githubReviewHref,
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
@@ -211,6 +214,35 @@ describe("GitHub pull request Watch events", () => {
       expect(githubWatchStartAllowed(event, undefined)).toBe(false);
     }
     expect(githubWatchStartAllowed("other", "includeCurrent")).toBe(false);
+  });
+});
+
+describe("GitHub review Watch helpers", () => {
+  it("offers submitted, approved and changes requested; submitted holds any counted verdict", () => {
+    expect(GITHUB_REVIEW_WATCH_EVENTS).toEqual([
+      "submitted",
+      "approved",
+      "changesRequested",
+    ]);
+    const verdicts = ["approved", "changesRequested", "commented"] as const;
+    expect(
+      GITHUB_REVIEW_WATCH_EVENTS.map((event) =>
+        verdicts.filter((verdict) => githubReviewEventHolds(event, verdict)),
+      ),
+    ).toEqual([verdicts, ["approved"], ["changesRequested"]]);
+  });
+
+  it("links a review as its pull request's anchor, large IDs exactly, and nothing unsafe", () => {
+    expect(githubReviewHref("acme/web", 7, 3_520_011_234)).toBe(
+      "https://github.com/acme/web/pull/7#pullrequestreview-3520011234",
+    );
+    expect(githubReviewHref("acme/web", 7, Number.MAX_SAFE_INTEGER)).toBe(
+      `https://github.com/acme/web/pull/7#pullrequestreview-${Number.MAX_SAFE_INTEGER}`,
+    );
+    for (const id of [0, -1, 1.5, "9", Number.MAX_SAFE_INTEGER + 1, NaN, null])
+      expect(githubReviewHref("acme/web", 7, id)).toBeUndefined();
+    expect(githubReviewHref("acme/../web", 7, 9)).toBeUndefined();
+    expect(githubReviewHref("acme/web", 0, 9)).toBeUndefined();
   });
 });
 

@@ -24,6 +24,11 @@
  * failure included; each caller then checks its own currency and repository
  * ID. Nothing is shared across batches or with the ordinary observation reads
  * (`githubCheckObservations.ts`).
+ *
+ * A pull request's reviews (`reviews`) are read only for a pull request this
+ * batch proved on the same route and account in the same repository, page by
+ * page, each page guarded at its send and checked against the proven login
+ * on its answer. Nothing is shared or kept: each call reads the list again.
  */
 import {
   GITHUB_API_BASE,
@@ -38,8 +43,13 @@ import {
 import {
   githubCommitCiEvidence,
   githubPullRequestLifecycle,
+  githubPullRequestReviews,
 } from "../gitHosting.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
+import {
+  GithubReviewRefusal,
+  type GithubReview,
+} from "../githubReviewEvidence.ts";
 import {
   GithubLifecycleRefusal,
   type GithubPullRequestLifecycle,
@@ -116,6 +126,8 @@ const MESSAGES = {
     "GitHub couldn't find the commit, or it isn't visible to the connected account.",
   repository:
     "This repository isn't the one the Watch was created for. Create a new Watch.",
+  reviewLimit:
+    "This pull request has more reviews than a Watch can check (at most 999).",
   throttled: "GitHub rate limited the check. It will retry later.",
   failed: "Couldn't read GitHub. Check the connection and try again.",
   aborted: "The GitHub check was cancelled.",
@@ -180,6 +192,37 @@ interface WatchGithub {
    * resolves; assert again synchronously before any effect.
    */
   commitChecks(sha: string, repositoryId?: number): Promise<GithubCiEvidence>;
+  /**
+   * The complete review list of `pull`, a lifecycle this batch's
+   * {@link pullRequest} returned on the same route and account for this
+   * repository (`invalid` otherwise, before any send). `byOther` compares
+   * numeric account IDs with this binding's. Read anew on every call, one
+   * page at a time (`githubPullRequestReviews`), nothing shared or kept.
+   * Current when it resolves; assert again synchronously before any effect.
+   */
+  reviews(
+    pull: GithubPullRequestLifecycle,
+    options?: WatchGithubReviewOptions,
+  ): Promise<GithubReview[]>;
+}
+
+/** How one review list is read. */
+interface WatchGithubReviewOptions {
+  /**
+   * Read each full page again once after the last, refusing a list whose
+   * pages moved meanwhile (`evidence`): for an execution baseline and a
+   * closed or merged pull request's final scan. A one-page list reads once
+   * either way; `p` pages cost at most `2p - 1` reads instead of `p`.
+   */
+  confirm?: boolean;
+  /**
+   * Runs synchronously before the first page and right before each page
+   * actually leaves (after a gateway queue wait, before every busy retry),
+   * after the currency check and before `beforeDispatch`. A throw leaves that
+   * page and every later one unsent and reaches the caller unchanged: the
+   * place to stop once no Watch still needs the list.
+   */
+  demand?: () => void;
 }
 
 export interface WatchGithubBatch {
@@ -208,6 +251,12 @@ interface Proof {
   loginChanged: boolean;
   /** This batch's CI pairs on the route, by `owner/repo@sha` (lowercase). */
   ci: Map<string, Promise<GithubCiEvidence>>;
+  /**
+   * Each lifecycle this route's checks returned, with its repository
+   * (`owner/repo`, lowercase) and number as proven, so a caller's later edit
+   * of the object proves nothing.
+   */
+  pulls: WeakMap<GithubPullRequestLifecycle, { repo: string; number: number }>;
 }
 
 function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
@@ -240,7 +289,7 @@ function classify(
   err: unknown,
   config: GithubApiConfig,
   signal: AbortSignal | undefined,
-  what: "identity" | "pull" | "checks",
+  what: "identity" | "pull" | "checks" | "reviews",
 ): WatchGithubError {
   if (err instanceof WatchGithubError) return err;
   if (signal?.aborted) return new WatchGithubError("aborted");
@@ -250,13 +299,15 @@ function classify(
     return new WatchGithubError(
       err.kind === "account" ? "account" : "ciEvidence",
     );
+  if (err instanceof GithubReviewRefusal)
+    return new WatchGithubError(err.kind === "size" ? "reviewLimit" : err.kind);
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
     return new WatchGithubError("account");
   if (err instanceof SyntaxError)
     return new WatchGithubError(
-      what === "pull"
+      what === "pull" || what === "reviews"
         ? "evidence"
         : what === "checks"
           ? "ciEvidence"
@@ -282,7 +333,7 @@ function classify(
         deadlines.length > 0 ? Math.max(...deadlines) : undefined,
       );
     }
-    if (err.status === 404 && what === "pull")
+    if (err.status === 404 && (what === "pull" || what === "reviews"))
       return new WatchGithubError("notFound");
     // GitHub answers an unknown commit with 422 ("No commit found").
     if ((err.status === 404 || err.status === 422) && what === "checks")
@@ -301,23 +352,25 @@ export function watchGithubBatch(
   const proofs: Proof[] = [];
 
   /**
-   * One read. `assertCurrent`, then the caller's `beforeDispatch`, run at
-   * each actual send (after any gateway queue wait, before every busy
-   * retry), once per send; the caller's throw reaches it unchanged and the
-   * request stays unsent. An answer that arrives once the batch is
-   * cancelled is refused. A guard is not rerun on the answer: a cooldown
-   * that starts while it is in flight does not discard it.
+   * One read. `assertCurrent`, then the read's own `demand` and the caller's
+   * `beforeDispatch`, run at each actual send (after any gateway queue wait,
+   * before every busy retry), once per send; a throw of either reaches the
+   * caller unchanged and the request stays unsent. An answer that arrives
+   * once the batch is cancelled is refused. A guard is not rerun on the
+   * answer: a cooldown that starts while it is in flight does not discard it.
    */
   const dispatch = async <T>(
     config: GithubApiConfig,
     assertCurrent: () => void,
-    what: "identity" | "pull" | "checks",
+    what: "identity" | "pull" | "checks" | "reviews",
     send: (guard: () => void) => Promise<T>,
+    demand?: () => void,
   ): Promise<T> => {
     let refused: { error: unknown } | undefined;
     const guard = () => {
       assertCurrent();
       try {
+        demand?.();
         beforeDispatch?.(githubRateLimit(config));
       } catch (error) {
         refused = { error };
@@ -375,6 +428,7 @@ export function watchGithubBatch(
       accountChanged: false,
       loginChanged: false,
       ci: new Map(),
+      pulls: new WeakMap(),
     };
     const routeCurrent = routeFence(owner, repo, config);
     proof.promise = dispatch(
@@ -463,6 +517,7 @@ export function watchGithubBatch(
         proof.accountChanged = true;
         return false;
       };
+      const repoKey = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
       assertCurrent();
       if (
         expected &&
@@ -498,6 +553,7 @@ export function watchGithubBatch(
           assertCurrent();
           if (nodeId !== undefined && pull.nodeId !== nodeId)
             throw new WatchGithubError("evidence");
+          proof.pulls.set(pull, { repo: repoKey, number: pull.number });
           return pull;
         },
         async commitChecks(sha, repositoryId) {
@@ -536,6 +592,42 @@ export function watchGithubBatch(
           )
             throw new WatchGithubError("repository");
           return { ...evidence };
+        },
+        async reviews(pull, reviewOptions = {}) {
+          // Undefined for anything this route's checks did not return.
+          const proven = proof.pulls.get(pull);
+          if (proven?.repo !== repoKey) throw new WatchGithubError("invalid");
+          const { confirm = false, demand } = reviewOptions;
+          // Refuse before any send, as for a pull request read.
+          assertCurrent();
+          demand?.();
+          try {
+            const reviews = await dispatch(
+              pinned,
+              assertCurrent,
+              "reviews",
+              (guard) =>
+                githubPullRequestReviews(
+                  pinned,
+                  { owner, repo },
+                  proven.number,
+                  {
+                    accountId: binding.accountId,
+                    confirm,
+                    ...(signal !== undefined ? { signal } : {}),
+                    answeredBy,
+                    dispatchGuard: guard,
+                  },
+                ),
+              demand,
+            );
+            assertCurrent();
+            return reviews;
+          } catch (err) {
+            if (err instanceof WatchGithubError && err.kind === "account")
+              proof.accountChanged = true;
+            throw err;
+          }
         },
       };
     },

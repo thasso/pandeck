@@ -3,11 +3,11 @@
 A Watch checks an exact Jira issue, Slack thread, GitHub pull request or GitHub
 commit and prompts the existing session when it finds a match. To add a Watch,
 open a session's inspector and choose **Watches → Add Watch**, then pick Jira
-issue comments, Slack thread replies, GitHub pull request state or GitHub CI
-outcome. The inspector shows the last check, newest batch of matches, errors and
-delivery status. It also lets you pause, resume or remove a Watch. All Watches
-across sessions are on the Watches page; see
-[Managing Watches](#managing-watches). Agents can
+issue comments, Slack thread replies, GitHub pull request state, GitHub CI
+outcome or GitHub pull request reviews. The inspector shows the last check,
+newest batch of matches, errors and delivery status. It also lets you pause,
+resume or remove a Watch. All Watches across sessions are on the Watches page;
+see [Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
 
@@ -359,6 +359,103 @@ nothing else; a match saved at one head is delivered as that head, even after
 later pushes. A CI Watch never merges, reruns or changes anything, and its
 context grants no such authority.
 
+## GitHub pull request reviews
+
+A review Watch prompts the session when another account submits a review on one
+open GitHub.com pull request. To add one, choose **GitHub pull request reviews**
+in the create form, enter the repository as exactly `owner/repo` and the pull
+request number, and pick an event:
+
+| Event             | Matches a new review that is                               |
+| ----------------- | ---------------------------------------------------------- |
+| Review submitted  | an approval, a change request, or a comment with a summary |
+| Approval received | an approval                                                |
+| Changes requested | a change request                                           |
+
+The start is always now: reviews already on the pull request never match.
+Creation, and execution of an approved create, proves the account, reads the
+pull request (it must be open), reads the complete review list with each full
+page confirmed, then reads the pull request again and refuses when it closed or
+was replaced in between. Every submitted review in that list, by anyone, is the
+Watch's baseline. A review submitted between an agent's proposal and its
+approval is in the baseline too. Source, event, pull request and start can't be
+edited later. A create with any other field, a repository link or an unsafe
+number is refused before any read. Right before each request leaves, including
+after a gateway queue wait and before a busy retry, creation rechecks that the
+user's connection still has the session open, or that the approval is still
+executing under its grant for the same target, and that the expiry hasn't
+passed. The first failed check stops creation: nothing more is sent and no Watch
+is written.
+
+Each check reads the complete review list
+([Review evidence reads](pull-requests.md#review-evidence-reads)). The Watch
+keeps the set of submitted review IDs it has seen, at most 999. A review matches
+only the first time a check sees its ID, judged as it is then:
+
+- It must be by a proven account other than the connected one. Your own reviews
+  and reviews without a known author never match. No bot names are guessed.
+- An approval or change request counts even without text. A comment counts only
+  with a nonblank summary: an inline-only review is a thread reply, not a
+  review, so watch that thread separately.
+- A review first seen dismissed doesn't match. A known review that is later
+  edited, dismissed or shown again never matches again. Distinct reviews by one
+  reviewer each count.
+
+Every newly seen ID joins the set, matching or not. A check never relies on
+review IDs, page order or clocks being monotonic, so a review with a lower ID
+that appears late still matches. Matches go in submission order, then by ID.
+Once takes the earliest and ends. Continuous saves one batch per check with the
+full count and the newest three reviews. A list over 999 reviews, or one that
+would push the set over 999, fails the Watch with a fixed message; the set is
+never trimmed to fit. A corrupt saved set fails only that Watch, without a read,
+and is never treated as empty. So does a Watch whose saved source, account
+binding or pull request node ID isn't exactly what creation wrote: it gets no
+read of its own and owes nothing new, and its delivery and an agent's resume are
+refused, never run under whichever account or pull request is current.
+
+A merged or closed pull request still gets one final review check, with every
+full page confirmed. Without a match the Watch ends and says the final check
+found no match. With a match the Watch stays owed, even when Continuous, and
+ends when that delivery settles, including after a restart. A failed final check
+keeps the set and retries; a pull request that reopens before a successful final
+check is followed as usual. A completed Watch never polls again; a reopened pull
+request needs a new Watch. Nothing is inferred from the current head or from
+whether an approval enabled the merge.
+
+The match and its marked untrusted context name each review's ID, link
+(`…/pull/N#pullrequestreview-ID`), the verdict when first seen and its
+submission time, plus the total count, the check time and, after the final
+check, whether the pull request had merged or closed. No review text, reviewer,
+current state or other upstream data is stored, shown or sent to the model, and
+the context grants no authority to merge, reply or resolve. Delivery proves the
+account again and reads nothing else. Before that, the saved batch must be
+exactly what a check wrote: only its generated ID, count, check time and
+reviews, times a date can hold, and a count and reviews the saved set can
+account for. Otherwise it stays owed as it is, with no read and no turn. The
+summary and history show only what they can rebuild from a batch's own facts,
+never compared with today's set. History takes a batch's facts only from the
+check that found it. Later saves of that batch (delivery, retry, pause, restart,
+expiry) update only its delivery outcome, and only while the batch still equals
+what the check recorded. Evidence that delivery refuses never rewrites, adds or
+evicts a history entry.
+
+Review Watches share the pull request group's polling with state, head change,
+conflict and followed CI Watches: one `GET /user` per route, one pull request
+read per group, then the CI reads, then one review list for every due review
+Watch in the group, judged by that first pull request read. A single-page group
+costs three reads plus any CI work; a list of `p` pages costs `p` reads, at most
+`2p - 1` on the final check. Creation costs four reads for one page, an agent's
+proposal two, each delivery attempt one. A CI read that fails fails only the CI
+Watches, and a review read that fails only the review Watches. A close first
+seen only by a CI confirmation waits for the next review check. No review page
+is sent once no Watch still needs it, nor for an owed or idle Watch. The same
+interval, backoff, throttle hold and budget reserve apply.
+
+Polling sees snapshots, not events. A review hidden until later can appear new;
+a review removed, dismissed or changed before a check first sees it, or one
+visible only after the final check, can be missed; and pages are not one atomic
+snapshot.
+
 ## Watch for replies
 
 When an approved Jira card has posted a comment, that comment's row offers
@@ -658,11 +755,17 @@ execution accepts only them and reads the state again
 account and reads the pull request and CI evidence before proposing, pins the
 route, account, repository ID and, when following, node ID on the server, and at
 execution accepts only them and reads again
-([GitHub CI outcome](#github-ci-outcome)). Resume rechecks the Watch's own Jira,
-Slack or GitHub account before enabling it. An edit, pause or removal needs no
-Jira, Slack or GitHub call and never changes the source or its authority. An
-approval, read or comment in one integration never authorizes a Watch on
-another. None of these operations writes to Jira, Slack or GitHub.
+([GitHub CI outcome](#github-ci-outcome)). A review create names
+`source: "githubPullRequestReview"` with the repository, number, event
+(`submitted`, `approved` or `changesRequested`) and start `now`, which may be
+omitted; it proves the account and reads the pull request before proposing, pins
+the route, account and node ID on the server, and at execution accepts only them
+and reads the review baseline
+([GitHub pull request reviews](#github-pull-request-reviews)). Resume rechecks
+the Watch's own Jira, Slack or GitHub account before enabling it. An edit, pause
+or removal needs no Jira, Slack or GitHub call and never changes the source or
+its authority. An approval, read or comment in one integration never authorizes
+a Watch on another. None of these operations writes to Jira, Slack or GitHub.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.

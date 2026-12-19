@@ -4,6 +4,7 @@ import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppearanceSettings, DisplayMessage } from "@assistant/shared";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
+import type { GithubReviewEventRef } from "@assistant/shared/watches";
 import type { TurnStatsSeed } from "@assistant/shared/turnStats";
 import type { PromptQueueState } from "../hooks/useAssistant.ts";
 import type {
@@ -1378,6 +1379,78 @@ describe("MessageList prompt origins", () => {
         promptOrigin: { ...origin, ci: bad as unknown as typeof ci },
       });
       if (!container.textContent?.includes("CI observed"))
+        act(() => row()!.click());
+      expect(links()).toEqual([]);
+    }
+  });
+
+  it("labels a GitHub review Watch turn with its count and links only valid review anchors", () => {
+    const ref: GithubReviewEventRef = {
+      kind: "githubPullRequestReview",
+      repo: "acme/web",
+      number: 7,
+      reviewId: 3_520_011_234,
+      verdict: "approved",
+      submittedAtMs: 1_700_000_000_000,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Approvals",
+      count: 2,
+      reviews: [
+        ref,
+        { ...ref, reviewId: 9, verdict: "changesRequested" as const },
+      ],
+    };
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Merge once approved." }],
+      promptOrigin: origin,
+    });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub review Watch: Approvals:"),
+      );
+    expect(row()).toBeDefined();
+    act(() => row()!.click());
+    expect(container.textContent).toContain("2 reviews matched");
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) => [
+        link.getAttribute("href"),
+        link.textContent,
+      ]);
+    expect(links()).toEqual([
+      [
+        "https://github.com/acme/web/pull/7#pullrequestreview-3520011234",
+        "acme/web#7 Approved",
+      ],
+      [
+        "https://github.com/acme/web/pull/7#pullrequestreview-9",
+        "acme/web#7 Changes requested",
+      ],
+    ]);
+
+    for (const bad of [
+      { ...ref, reviewId: -1 },
+      { ...ref, repo: "https://untrusted.test/x" },
+      { ...ref, verdict: "dismissed" },
+      { ...ref, kind: "githubCi" },
+    ]) {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Merge once approved." }],
+        promptOrigin: {
+          ...origin,
+          reviews: [bad] as unknown as typeof origin.reviews,
+        },
+      });
+      if (!container.textContent?.includes("matched"))
         act(() => row()!.click());
       expect(links()).toEqual([]);
     }

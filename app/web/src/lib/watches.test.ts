@@ -16,7 +16,12 @@ import {
   githubCiLocator,
   githubCiOutcomeLabel,
   githubCiWatchFields,
+  GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
+  githubReviewEventLabel,
+  githubReviewVerdictLabel,
+  githubReviewWatchFields,
   githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
@@ -407,6 +412,67 @@ describe("githubWatchFields", () => {
         number: 7,
       }),
     ).toBe("acme/web#7");
+  });
+});
+
+describe("githubReviewWatchFields", () => {
+  const draft = {
+    repo: " acme/web.site ",
+    number: " 42 ",
+    event: "changesRequested" as const,
+  };
+
+  it("sends exactly owner/repo, a number and the event, always starting now", () => {
+    expect(githubReviewWatchFields(draft)).toEqual({
+      source: "githubPullRequestReview",
+      repo: "acme/web.site",
+      number: 42,
+      event: "changesRequested",
+      start: "now",
+    });
+  });
+
+  it("refuses links, paths and bad numbers", () => {
+    for (const [patch, field] of [
+      [{ repo: "https://github.com/acme/web" }, "repo"],
+      [{ repo: "acme/web/pull/42" }, "repo"],
+      [{ number: "#42" }, "number"],
+      [{ number: "042" }, "number"],
+      [{ number: "" }, "number"],
+    ] as const)
+      expect(githubReviewWatchFields({ ...draft, ...patch })).toMatchObject({
+        field,
+      });
+  });
+
+  it("labels the events, the observed verdicts and the source, and refuses unknown values", () => {
+    expect(GITHUB_REVIEW_EVENT_LABEL).toEqual({
+      submitted: "Review submitted",
+      approved: "Approval received",
+      changesRequested: "Changes requested",
+    });
+    expect(githubReviewEventLabel("approved")).toBe("Approval received");
+    expect(githubReviewEventLabel("toString")).toBeUndefined();
+    expect(
+      ["approved", "changesRequested", "commented", "dismissed", 1].map(
+        githubReviewVerdictLabel,
+      ),
+    ).toEqual([
+      "Approved",
+      "Changes requested",
+      "Reviewed",
+      undefined,
+      undefined,
+    ]);
+    expect(
+      watchSourceLabel({
+        kind: "githubPullRequestReview",
+        repo: "acme/web",
+        number: 7,
+      }),
+    ).toBe("Reviews acme/web#7");
+    for (const rule of ["other accounts", "inline-only", "final check"])
+      expect(GITHUB_REVIEW_RULES).toContain(rule);
   });
 });
 

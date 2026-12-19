@@ -57,6 +57,12 @@ import {
   type GithubPullRequestLifecycle,
 } from "./githubPullRequestLifecycle.ts";
 import {
+  GITHUB_REVIEW_PAGE_SIZE,
+  GithubReviewRefusal,
+  collectGithubReviews,
+  type GithubReview,
+} from "./githubReviewEvidence.ts";
+import {
   applyMarkReady,
   applyReviewThreadResolution,
   commentPullRequest,
@@ -2381,6 +2387,72 @@ export async function githubPullRequestLifecycle(
     repo: ref.repo,
     number: prNumber,
   });
+}
+
+/** How long one review page read may take, its gateway queue wait included. */
+const REVIEW_PAGE_READ_MS = 15_000;
+
+/**
+ * One GitHub pull request's complete review list (`githubReviewEvidence.ts`)
+ * on `config`, with no fallback to another route, no other read and no tool
+ * tag: `GET /repos/{owner}/{repo}/pulls/{number}/reviews` with `per_page=100`
+ * and `page` counted from 1 here, never from a `Link`, one page at a time,
+ * each bounded on its own and guarded by `dispatchGuard` (`githubRequest`'s)
+ * at its actual send, so a failure, a refusal or a guard's throw leaves every
+ * later page unsent. With `confirm`, the full pages are read once more
+ * (`collectGithubReviews`). Each answer counts only when `answeredBy`
+ * accepts its principal (`githubAnswerIsFrom`) and the pages together prove
+ * the list of exactly this pull request, `accountId` telling the checking
+ * account's reviews from others'; otherwise a `GithubReviewRefusal`.
+ * `answeredBy` also sees every answer's principal as it arrives
+ * (`githubRequest`'s), an error or unparsable one included, and its refusal
+ * rejects with `GithubPrincipalChanged`. A provider failure THROWS as from
+ * `githubRequest`, an abort included, also one that fires as an answer
+ * arrives; a 404 is such a failure, never an empty list. An unchanged page
+ * may be served by the client's ETag revalidation under the same principal.
+ */
+export async function githubPullRequestReviews(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  options: {
+    accountId: number;
+    confirm: boolean;
+    signal?: AbortSignal;
+    answeredBy: (principal: string) => boolean;
+    dispatchGuard?: () => void;
+  },
+): Promise<GithubReview[]> {
+  const path = `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}/reviews`;
+  return collectGithubReviews(
+    async (page) => {
+      const signal = requestSignal(options.signal, REVIEW_PAGE_READ_MS);
+      const res = await githubRequest<unknown>(config, "GET", path, {
+        query: { per_page: GITHUB_REVIEW_PAGE_SIZE, page },
+        signal,
+        ...(options.dispatchGuard !== undefined
+          ? { dispatchGuard: options.dispatchGuard }
+          : {}),
+        answeredBy: options.answeredBy,
+      });
+      signal.throwIfAborted();
+      if (!options.answeredBy(res.principal))
+        throw new GithubReviewRefusal("account");
+      return {
+        status: res.status,
+        data: res.data,
+        advertisesNext: res.nextLinked || res.nextUrl !== null,
+      };
+    },
+    {
+      apiBase: config.apiBaseUrl.replace(/\/$/, ""),
+      owner: ref.owner,
+      repo: ref.repo,
+      number: prNumber,
+      accountId: options.accountId,
+    },
+    { confirm: options.confirm },
+  );
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */

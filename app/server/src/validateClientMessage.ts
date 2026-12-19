@@ -51,6 +51,7 @@ import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
@@ -325,14 +326,22 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const slack = command.source === "slackThreadReply";
   const github = command.source === "githubPullRequestState";
   const ci = command.source === "githubCi";
+  const review = command.source === "githubPullRequestReview";
   const mergedBuild = command.source === "githubMergedBuild";
-  if (command.source !== undefined && !slack && !github && !ci && !mergedBuild)
+  if (
+    command.source !== undefined &&
+    !slack &&
+    !github &&
+    !ci &&
+    !review &&
+    !mergedBuild
+  )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
     : ci
       ? GITHUB_CI_CREATE_KEYS
-      : github
+      : github || review
         ? GITHUB_CREATE_KEYS
         : slack
           ? SLACK_CREATE_KEYS
@@ -368,6 +377,13 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         githubWatchSha(command.sha) !== undefined) &&
       GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
       (command.start === "now" || command.start === "includeCurrent")
+    );
+  if (review)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubWatchNumber(command.number) &&
+      GITHUB_REVIEW_WATCH_EVENTS.some((event) => event === command.event) &&
+      command.start === "now"
     );
   if (github)
     return (

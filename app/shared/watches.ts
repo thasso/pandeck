@@ -20,7 +20,8 @@ export type WatchSource =
   | JiraWatchSource
   | SlackThreadWatchSource
   | GithubPullRequestWatchSource
-  | GithubCiWatchSource;
+  | GithubCiWatchSource
+  | GithubReviewWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -238,6 +239,72 @@ export interface GithubCiEventRef {
   current: boolean;
 }
 
+/**
+ * The review a GitHub review Watch waits for (`docs/watches.md`), by another
+ * account than the connected one: `submitted` is an approval, a change
+ * request or a review with a written summary (an inline-only comment is not
+ * one); `approved` and `changesRequested` are that verdict, with or without
+ * text.
+ */
+export type GithubReviewWatchEvent =
+  "submitted" | "approved" | "changesRequested";
+
+export const GITHUB_REVIEW_WATCH_EVENTS: readonly GithubReviewWatchEvent[] = [
+  "submitted",
+  "approved",
+  "changesRequested",
+];
+
+/**
+ * New reviews on one open GitHub.com pull request, by its exact base
+ * repository and number. Reviews already there when the Watch starts never
+ * count, so the only start is `now`.
+ */
+export interface GithubReviewWatchSource {
+  kind: "githubPullRequestReview";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  number: number;
+  event: GithubReviewWatchEvent;
+  start: { kind: "now" };
+}
+
+/** What a matched review showed when a check first saw it. */
+export type GithubReviewVerdict = "approved" | "changesRequested" | "commented";
+
+/** Whether a review with `verdict` is one a Watch for `event` matches. */
+export function githubReviewEventHolds(
+  event: GithubReviewWatchEvent,
+  verdict: GithubReviewVerdict,
+): boolean {
+  return event === "submitted" || event === verdict;
+}
+
+/**
+ * One review a GitHub review Watch matched, as a check first saw it: its
+ * numeric ID, verdict and submission time. No reviewer, text or link; the
+ * link is built locally ({@link githubReviewHref}).
+ */
+export interface GithubReviewEventRef {
+  kind: "githubPullRequestReview";
+  repo: string;
+  number: number;
+  reviewId: number;
+  verdict: GithubReviewVerdict;
+  submittedAtMs: number;
+}
+
+/** The review's anchor on the pull request page, only for valid IDs. */
+export function githubReviewHref(
+  repo: unknown,
+  number: unknown,
+  reviewId: unknown,
+): string | undefined {
+  const pull = githubPullRequestHref(repo, number);
+  if (!pull || !isGithubWatchNumber(reviewId)) return;
+  return `${pull}#pullrequestreview-${reviewId}`;
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -355,24 +422,39 @@ export type WatchEventRefs =
       replies?: never;
       pullRequest?: never;
       ci?: never;
+      reviews?: never;
     }
   | {
       replies: SlackReplyRef[];
       comments?: never;
       pullRequest?: never;
       ci?: never;
+      reviews?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
       comments?: never;
       replies?: never;
       ci?: never;
+      reviews?: never;
     }
   | {
       ci: GithubCiEventRef;
       comments?: never;
       replies?: never;
       pullRequest?: never;
+      reviews?: never;
+    }
+  | {
+      /**
+       * Oldest first by submission time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      reviews: GithubReviewEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -408,7 +490,8 @@ export interface WatchSummary {
     | Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">
     | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">
     | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">
-    | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget);
+    | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget)
+    | Pick<GithubReviewWatchSource, "kind" | "repo" | "number">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -421,7 +504,8 @@ export interface WatchSummary {
    * completed without prompting, since nothing can change after a merge.
    * A CI Watch following a pull request, and a head change or conflict
    * Watch, also ends without its event at the check that saw it merged or
-   * closed.
+   * closed. A review Watch ends this way when its final review check after
+   * the merge or close found no match.
    */
   endedBy?: "pullRequestMerged" | "pullRequestClosed";
 }
@@ -532,11 +616,26 @@ export type GithubCiWatchCreate = WatchCreateSettings & {
   start: GithubCiWatchSource["start"]["kind"];
 } & GithubCiWatchTarget;
 
+/**
+ * A GitHub.com pull request review Watch on the GitHub integration's own
+ * route for the repository. The pull request must be open; reviews already
+ * on it never match. The server proves the account and the pull request.
+ */
+export interface GithubReviewWatchCreate extends WatchCreateSettings {
+  source: "githubPullRequestReview";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  number: number;
+  event: GithubReviewWatchEvent;
+  start: GithubReviewWatchSource["start"]["kind"];
+}
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
   | GithubPullRequestWatchCreate
-  | GithubCiWatchCreate;
+  | GithubCiWatchCreate
+  | GithubReviewWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

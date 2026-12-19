@@ -538,6 +538,60 @@ check finished; counts, the repository ID and the pull request's node ID stay on
 the server, and nothing reaches the pull request cards, the inventory or the
 ordinary observation reads.
 
+### Review evidence reads
+
+A pull request's complete review list (`githubReviewEvidence.ts`, the read
+`githubPullRequestReviews` in `gitHosting.ts`, `reviews` in
+`watches/watchGithub.ts`) uses the same route, account proof, currency, dispatch
+guard, cancellation and throttle rules as the lifecycle read. Review Watches
+read it after the group's pull request read, once per group, and at creation
+with `confirm`
+([GitHub pull request reviews](watches.md#github-pull-request-reviews)). It is
+not the readiness verdict (`pullRequestReview`), the PR timeline or the review
+threads, none of which can prove a complete set of review IDs.
+
+It takes only a lifecycle the same batch proved on the same route and account
+for the same repository (ignoring case), and reads that proven number; anything
+else is refused before any request. It sends
+`GET /repos/{owner}/{repo}/pulls/{number}/reviews` with `per_page=100` and
+`page` counted from 1, one page at a time, each bounded to 15 seconds including
+any gateway queue wait. It never follows a `Link` URL; the gateway already
+allows this route through page 10. Each page is guarded at its actual send by
+the currency check, the caller's `demand` (a throw when no Watch still needs the
+list) and the dispatch guard, so a refusal, failure or other account leaves
+every later page unsent.
+
+Every page must be a `200` (a same-principal 304 revalidation counts as one)
+holding an array of at most 100 reviews. A short page that names no next page
+ends the list. A short page naming one, or an empty page a full page named, is
+inconsistent. A full page always needs the next page, `Link` or not, because an
+unchanged first page can gain a tail. A full tenth page refuses the list with a
+fixed size text and no eleventh read, so a list holds at most 999 reviews,
+drafts included. An ID repeated within or across pages refuses it. With
+`confirm` (an execution baseline or a closed or merged pull request's final
+scan), each full page is read once more after the last and must hold the same
+reviews in the same order with the same facts. A full page that now names a next
+page, through a 200 or a 304's new `Link`, refuses the list when the page read
+after it was empty. Only that page's own successor counts; `Link`s are not
+otherwise compared. `p` pages then cost at most `2p − 1` reads. That shows the
+pages did not move while read. It is no atomic snapshot.
+
+Each review needs a positive safe integer `id`, a `pull_request_url` that is
+exactly `https://api.github.com/repos/{owner}/{repo}/pulls/{number}` for this
+pull request (owner and repository may differ in case; no other host, port,
+userinfo, alias, encoding, query, fragment or trailing slash) and a known state.
+`PENDING` has no `submitted_at`. `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`
+and `DISMISSED` need a real UTC calendar instant, checked as for `merged_at`. A
+missing or null `user` is an unknown author. A present one needs a positive safe
+integer `id`, compared with the proven account's numeric ID, never by login. A
+`body` that is missing, null, empty or whitespace is no summary; any other
+non-string refuses the review. Anything missing, malformed or contradictory
+refuses the whole list; nothing is truncated or defaults to empty. A 404 is a
+fixed `notFound`, never an empty list. Only the ID, state, submission time,
+whether another account made it and whether it has a summary are kept: no body,
+reviewer identity, link or GitHub text. Nothing is shared within a batch or kept
+after a call.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the
@@ -1862,21 +1916,24 @@ Every REST GET through `githubRequest` is conditional after its first answer:
 the client keeps a bounded ETag cache (per token, Accept and URL; 256 entries,
 bodies up to 256 KiB) and sends `If-None-Match`, and GitHub does not charge a
 `304 Not Modified` against the REST budget. A poll that re-reads an unchanged
-pull request or check page — most of a check watch — therefore costs nothing. A
-304 that carries a `Link` header replaces the cached entry's `Link` with it, as
-HTTP caching updates stored headers from a 304. An answer that lands after a
-newer answer updated its entry is stale: for the same ETag it can add a next
-page to the newer entry but never clear one (a full answer included, which then
-answers with that next page too), and a 304 whose entry was replaced or evicted
-meanwhile answers from the entry it validated without storing it again. A stale
-full answer under another ETag, without one or too large to cache answers its
-caller alone and leaves the newer entry, whose ETag the next request sends; one
-whose entry was evicted meanwhile fills it, as does an answer under a login
-other than the one asked, which proves no overlap. The client also records each
-token's CORE REST budget from `x-ratelimit-remaining`/`-reset`
-(`githubRateLimit`) — GraphQL and search answers carry budgets of their own and
-are skipped — keeping the lowest remainder per window, since parallel reads
-answer out of order. The GitHub provider exposes it as `rateLimit()`.
+pull request or check page — most of a check watch — therefore costs nothing.
+Only a `200` answer is kept: a 304 answers as a 200 from its entry, so any other
+2xx (a `206` partial page, say) replaces the entry and keeps nothing, and the
+next request asks without `If-None-Match`. A 304 that carries a `Link` header
+replaces the cached entry's `Link` with it, as HTTP caching updates stored
+headers from a 304. An answer that lands after a newer answer updated its entry
+is stale: for the same ETag it can add a next page to the newer entry but never
+clear one (a full answer included, which then answers with that next page too),
+and a 304 whose entry was replaced or evicted meanwhile answers from the entry
+it validated without storing it again. A stale full answer under another ETag,
+without one or too large to cache answers its caller alone and leaves the newer
+entry, whose ETag the next request sends; one whose entry was evicted meanwhile
+fills it, as does an answer under a login other than the one asked, which proves
+no overlap. The client also records each token's CORE REST budget from
+`x-ratelimit-remaining`/`-reset` (`githubRateLimit`) — GraphQL and search
+answers carry budgets of their own and are skipped — keeping the lowest
+remainder per window, since parallel reads answer out of order. The GitHub
+provider exposes it as `rateLimit()`.
 
 Observers of one exact commit's CI share the check-runs and commit-status pair
 (`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of

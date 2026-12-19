@@ -6,6 +6,7 @@ import {
 } from "@assistant/shared/jiraMutation";
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubCiEventHolds,
   githubWatchRepo,
@@ -24,6 +25,8 @@ import {
   type GithubMergedBuildWatchCreate,
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchSource,
+  type GithubReviewWatchCreate,
+  type GithubReviewWatchSource,
   type JiraWatchCreate,
   type MergedBuildWatchTarget,
   type SlackThreadWatchSource,
@@ -42,6 +45,8 @@ import {
   watchStore,
   type GithubCiWatchCursor,
   type GithubCiWatchDefinition,
+  type GithubReviewWatchCursor,
+  type GithubReviewWatchDefinition,
   type GithubWatchCursor,
   type GithubWatchDefinition,
   type JiraWatchCursor,
@@ -75,6 +80,7 @@ import {
 } from "./watchGithub.ts";
 import { githubChangeBaseline } from "./watchGithubChanges.ts";
 import { githubCiMatchRef } from "./watchGithubCi.ts";
+import { githubReviewBaseline } from "./watchGithubReviews.ts";
 import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
 import { connectSlackWatch, type SlackWatchConnection } from "./watchSlack.ts";
 import { SlackWatchCooldown } from "./watchSlackBackoff.ts";
@@ -142,8 +148,21 @@ interface GithubCiCreatePlan {
   observedCi: GithubCiWatchCursor;
 }
 
+interface GithubReviewCreatePlan {
+  definition: GithubReviewWatchDefinition;
+  /**
+   * The submitted reviews an execution proved: absent from a preview, which
+   * proves only the account and the open pull request and pins no baseline.
+   */
+  reviewed?: GithubReviewWatchCursor;
+}
+
 type WatchCreatePlan =
-  JiraCreatePlan | SlackCreatePlan | GithubCreatePlan | GithubCiCreatePlan;
+  | JiraCreatePlan
+  | SlackCreatePlan
+  | GithubCreatePlan
+  | GithubCiCreatePlan
+  | GithubReviewCreatePlan;
 
 /**
  * What an approval pins between proposal and execution, kept server-side:
@@ -167,7 +186,18 @@ export type WatchCreateBinding =
       repositoryId: number;
       /** Only for a followed pull request; its head is never pinned. */
       pullRequestNodeId?: string;
+    }
+  | {
+      source: GithubReviewWatchSource;
+      authority: GithubReviewWatchDefinition["authority"];
+      pullRequestNodeId: string;
     };
+
+function isGithubReviewPlan(
+  plan: WatchCreatePlan,
+): plan is GithubReviewCreatePlan {
+  return plan.definition.source.kind === "githubPullRequestReview";
+}
 
 /**
  * A start-now cursor is chosen at execution; a reviewed comment anchor is
@@ -177,6 +207,10 @@ export type WatchCreateBinding =
  * or an outcome.
  */
 export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if (isGithubReviewPlan(plan)) {
+    const { source, authority, pullRequestNodeId } = plan.definition;
+    return { source, authority, pullRequestNodeId };
+  }
   if ("observedCi" in plan) {
     const { source, authority, repositoryId, pullRequestNodeId } =
       plan.definition;
@@ -381,9 +415,16 @@ type GithubCiCreateBinding = Extract<
   WatchCreateBinding,
   { source: { kind: "githubCi" } }
 >;
+type GithubReviewCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubPullRequestReview" } }
+>;
 type JiraCreateBinding = Exclude<
   WatchCreateBinding,
-  SlackCreateBinding | GithubCreateBinding | GithubCiCreateBinding
+  | SlackCreateBinding
+  | GithubCreateBinding
+  | GithubCiCreateBinding
+  | GithubReviewCreateBinding
 >;
 
 function isSlackBinding(
@@ -402,6 +443,12 @@ function isGithubCiBinding(
   binding: WatchCreateBinding,
 ): binding is GithubCiCreateBinding {
   return binding.source.kind === "githubCi";
+}
+
+function isGithubReviewBinding(
+  binding: WatchCreateBinding,
+): binding is GithubReviewCreateBinding {
+  return binding.source.kind === "githubPullRequestReview";
 }
 
 /**
@@ -829,6 +876,188 @@ async function resolveGithubCreate(
   }
 }
 
+/** Every key a review create may carry; all but the expiry are required. */
+const GITHUB_REVIEW_CREATE_KEYS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+  "source",
+  "repo",
+  "number",
+  "event",
+  "start",
+];
+
+/**
+ * Exact keys, settings, locator, event and the one start, refused rather
+ * than corrected: a direct caller is held to the client's and the tool's
+ * shape, so no foreign or mixed field reaches a read.
+ */
+function githubReviewCreateSource(
+  command: GithubReviewWatchCreate,
+): GithubReviewWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    Object.keys(fields).some((key) => !GITHUB_REVIEW_CREATE_KEYS.includes(key))
+  )
+    throw new WatchCommandError(
+      "A review Watch takes only its repository, pull request, event and start.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubPullRequestReview" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const { repo } = command;
+  if (!githubWatchRepo(repo))
+    throw new WatchCommandError(
+      "Enter the repository as owner/repo, like octo-org/web.",
+    );
+  if (!isGithubWatchNumber(command.number))
+    throw new WatchCommandError("Enter the pull request number.");
+  const event = GITHUB_REVIEW_WATCH_EVENTS.find(
+    (item) => item === command.event,
+  );
+  if (!event)
+    throw new WatchCommandError(
+      "Choose review submitted, approval received or changes requested.",
+    );
+  if (command.start !== "now")
+    throw new WatchCommandError(
+      "A review Watch only counts reviews submitted after it starts.",
+    );
+  return {
+    kind: "githubPullRequestReview",
+    repo,
+    number: command.number,
+    event,
+    start: { kind: "now" },
+  };
+}
+
+/**
+ * Prove the GitHub route's account and that the pull request is open. A
+ * preview stops there and pins no reviews. An `execution`, a manual create
+ * or an approved one, then reads the complete review list, each full page
+ * confirmed, and reads the pull request again: it must be the same one and
+ * still open, else creation is refused. Its authority, target and expiry are
+ * checked synchronously right before every request leaves (`beforeDispatch`),
+ * so the first barred send stops the create unsent. With a reviewed binding,
+ * only that route, account and pull request are accepted, checked before any
+ * read. One deadline and one create slot cover every read.
+ */
+async function resolveGithubReviewCreate(
+  command: GithubReviewWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubReviewCreateBinding;
+    assertAllowed: () => void;
+  },
+) {
+  const requestedAtMs = Date.now();
+  const source = githubReviewCreateSource(command);
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !==
+      "authority,pullRequestNodeId,source" ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The review Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed pull request: without its pin it
+  // would adopt whatever the number names now.
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
+    throw new WatchCommandError(
+      "The reviewed pull request is missing. Ask for the Watch again.",
+    );
+  // The executing authority's own refusal (a revoked grant, a connection
+  // that left the session, say) passes through as is.
+  let refusal: unknown;
+  const allowed = () => {
+    if (!execution) return;
+    try {
+      execution.assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    // An execution checks its authority, target and expiry right before each
+    // request leaves, so none is sent once the caller lost it; a preview has
+    // only its cancellation.
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(execution ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    const pull = await github.pullRequest(
+      source.number,
+      binding?.pullRequestNodeId,
+    );
+    github.assertCurrent();
+    const closed = () =>
+      new WatchCommandError(
+        "This pull request isn't open, so it can't get new reviews to watch.",
+      );
+    if (pull.state !== "open") throw closed();
+    let reviewed: GithubReviewWatchCursor | undefined;
+    if (execution) {
+      const reviews = await github.reviews(pull, { confirm: true });
+      allowed();
+      const confirmed = await github.pullRequest(source.number, pull.nodeId);
+      github.assertCurrent();
+      if (confirmed.state !== "open") throw closed();
+      reviewed = githubReviewBaseline(reviews);
+    }
+    const plan: GithubReviewCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...github.binding },
+        pullRequestNodeId: pull.nodeId,
+      },
+      ...(reviewed ? { reviewed } : {}),
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
 /** Exact IDs only, refused rather than corrected: no link, name or rounding. */
 function slackCreateSource(command: SlackWatchCreate): SlackThreadWatchSource {
   const channelId = command.channelId.trim();
@@ -999,6 +1228,8 @@ export async function previewWatchCreate(
     return (await resolveGithubCreate(command, signal)).plan;
   if (command.source === "githubCi")
     return (await resolveGithubCiCreate(command, signal)).plan;
+  if (command.source === "githubPullRequestReview")
+    return (await resolveGithubReviewCreate(command, signal)).plan;
   return command.source === "slackThreadReply"
     ? (await resolveSlackCreate(command, signal)).plan
     : (await resolveJiraCreate(command, signal)).plan;
@@ -1125,6 +1356,32 @@ export async function saveWatchCreate(
       );
     return insertGithubCi(command.sessionId, plan, now);
   }
+  if (command.source === "githubPullRequestReview") {
+    if (binding && !isGithubReviewBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubReviewCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.reviewed)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The baseline holds every submitted review seen, so none matches now.
+    return watchStore.createGithub(
+      command.sessionId,
+      plan.definition,
+      plan.reviewed,
+      now,
+      now + GITHUB_WATCH_INTERVAL_MS,
+    );
+  }
   if (command.source === "slackThreadReply") {
     if (binding && !isSlackBinding(binding))
       throw new WatchCommandError("The reviewed Watch source doesn't match.");
@@ -1150,7 +1407,8 @@ export async function saveWatchCreate(
     binding &&
     (isSlackBinding(binding) ||
       isGithubBinding(binding) ||
-      isGithubCiBinding(binding))
+      isGithubCiBinding(binding) ||
+      isGithubReviewBinding(binding))
   )
     throw new WatchCommandError("The reviewed Watch source doesn't match.");
   const { plan, jira } = await resolveJiraCreate(command, undefined, binding);

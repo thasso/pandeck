@@ -287,7 +287,8 @@ export interface GithubResponse<T> {
  * `304 Not Modified` against the REST budget, so every poll that repeats an
  * unchanged read (check watches, background loops) is free after the first.
  * Keyed by principal ({@link githubPrincipal}), Accept and full URL; bounded
- * by entries and body size.
+ * by entries and body size. Only `200` answers are kept; any other 2xx
+ * replaces the entry and keeps nothing.
  */
 const CONDITIONAL_CACHE_MAX_ENTRIES = 256;
 const CONDITIONAL_CACHE_MAX_BODY_CHARS = 256 * 1024;
@@ -456,14 +457,24 @@ export async function githubRequest<T>(
   } else if (cacheKey && ok && overtaken) {
     // An older full answer the entry was taken from meanwhile answers its
     // caller alone. Under the same ETag it may still add a next page.
-    if (current.etag === header("etag") && linkNamesNext(link)) {
+    if (
+      status === 200 &&
+      current.etag === header("etag") &&
+      linkNamesNext(link)
+    ) {
       conditionalCache.delete(cacheKey);
       conditionalCache.set(cacheKey, { ...current, link });
     }
   } else if (cacheKey && ok) {
     const etag = header("etag");
     conditionalCache.delete(cacheKey);
-    if (etag && text.length <= CONDITIONAL_CACHE_MAX_BODY_CHARS) {
+    // Only a whole answer is kept: a 304 serves it back as a 200, so a
+    // partial or other 2xx body must never be revalidated into one.
+    if (
+      status === 200 &&
+      etag &&
+      text.length <= CONDITIONAL_CACHE_MAX_BODY_CHARS
+    ) {
       conditionalCache.set(cacheKey, { etag, text, link, scopes });
       if (conditionalCache.size > CONDITIONAL_CACHE_MAX_ENTRIES) {
         const oldest = conditionalCache.keys().next().value;
