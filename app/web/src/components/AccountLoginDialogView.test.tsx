@@ -74,6 +74,15 @@ describe("Claude", () => {
     expect(claudeLoginAuthorizationUrl(CLAUDE_OUTPUT)).toBe(CLAUDE_URL);
   });
 
+  test("extracts the claude.ai authorization URL current CLIs print", () => {
+    const url = "https://claude.ai/oauth/authorize?code=true&state=abc";
+    expect(
+      claudeLoginAuthorizationUrl(
+        `Opening browser to sign in…\nIf the browser didn't open, visit:\n${url}\nPaste code here if prompted > `,
+      ),
+    ).toBe(url);
+  });
+
   test("does not turn unrelated terminal URLs into the authorization action", () => {
     expect(
       claudeLoginAuthorizationUrl("See https://example.com/help"),
