@@ -72,6 +72,7 @@ import {
   hasUnmergedCommits,
   WorktreeBranchCleanupError,
   WorktreeDirectoryResidueError,
+  WorktreeNoLongerIdleError,
   WorktreeRemovalBlockedError,
   WorktreeUndeletableError,
   type RemoveWorktreeOptions,
@@ -80,10 +81,7 @@ import {
   isMainWorktreeId,
   resolveWorktreeRow,
 } from "./worktrees/worktreeResolve.ts";
-import {
-  invalidateIdleWorktrees,
-  worktreeIdleRefusal,
-} from "./worktrees/idleWorktrees.ts";
+import { invalidateWorktreeCleanup } from "./worktrees/worktreeCleanup.ts";
 import { baseBranchTarget } from "./worktrees/worktreeSync.ts";
 import { forgetWorktreeInPullRequestInventory } from "./pullRequestInventorySync.ts";
 
@@ -286,6 +284,10 @@ async function guardedRemoveWorktree(
         ...(stopTrackedWork
           ? { stopTrackedWork: () => stopTrackedWork(worktreeId) }
           : {}),
+        // I3: the same blockers, asked once more inside the repo lock right
+        // before the checkout is deleted, so nothing that slipped past the
+        // hold is settled or deleted by it.
+        verifyIdle: () => operations.blockedReason(worktreeId),
       });
     } catch (err) {
       if (
@@ -293,6 +295,9 @@ async function guardedRemoveWorktree(
         err instanceof WorktreeDirectoryResidueError
       ) {
         durableFailure = err;
+      } else if (err instanceof WorktreeNoLongerIdleError) {
+        // The blocker's own sentence already says nothing was removed.
+        return { status: "refused", refusal: err.message, kind: "sessions" };
       } else if (
         config.blockersAreRefusals &&
         err instanceof WorktreeRemovalBlockedError
@@ -327,11 +332,6 @@ async function guardedRemoveWorktree(
   }
 }
 
-export interface RetireWorktreeOptions extends RemoveWorktreeOptions {
-  /** Refuse unless the worktree is still idle (`worktrees/idleWorktrees.ts`). */
-  requireIdle?: boolean;
-}
-
 /**
  * Refresh the exact base target, verify delivery, then remove the worktree and
  * settle its sessions. Session, containment and typed git refusals are data so
@@ -340,22 +340,9 @@ export interface RetireWorktreeOptions extends RemoveWorktreeOptions {
  */
 export async function retireWorktree(
   worktreeId: string,
-  retireOptions: RetireWorktreeOptions = {},
-  retireOperations: WorktreeRetireOperations = defaultRetireOperations,
+  options: RemoveWorktreeOptions = {},
+  operations: WorktreeRetireOperations = defaultRetireOperations,
 ): Promise<WorktreeRetireResponse> {
-  const { requireIdle, ...options } = retireOptions;
-  // A bulk cleanup acts on a snapshot that may be minutes old: with
-  // `requireIdle`, the idle rule is asked again wherever the session blockers
-  // are — before the base refresh AND under the removal hold — so a session
-  // that started working there since refuses the removal instead of being
-  // settled by it.
-  const operations: WorktreeRetireOperations = requireIdle
-    ? {
-        ...retireOperations,
-        blockedReason: async (id) =>
-          (await retireOperations.blockedReason(id)) ?? worktreeIdleRefusal(id),
-      }
-    : retireOperations;
   const row = await operations.resolveWorktree(worktreeId);
   if (!row) throw new Error("That worktree is no longer available.");
   if (isMainWorktreeId(row.id))
@@ -382,7 +369,7 @@ export async function retireWorktree(
     if (cleanup.status === "refused")
       return refused(cleanup.refusal, cleanup.kind);
     operations.inventoryChanged?.(row.id);
-    invalidateIdleWorktrees();
+    invalidateWorktreeCleanup();
     return {
       worktreeId: row.id,
       status: "retired",
@@ -422,7 +409,7 @@ export async function retireWorktree(
   if (removal.status === "refused")
     return refused(removal.refusal, removal.kind);
   operations.inventoryChanged?.(row.id);
-  invalidateIdleWorktrees();
+  invalidateWorktreeCleanup();
   return {
     worktreeId: row.id,
     status: "retired",

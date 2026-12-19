@@ -1927,9 +1927,13 @@ Selection has two halves, and they come from different reads:
 - An open pull request you FOLLOW is inventoried too, whether or not the list
   still names it for you (see [Follows](#follows)).
 - A MERGED or CLOSED pull request is inventoried while a local active worktree
-  still holds its head branch. That is the cleanup queue: the checkout is the
-  thing left to deal with, and this is what keeps a merged pull request visible
-  until it is gone. It is derived from the per-worktree hosting projection
+  still holds its head branch. That is the **Needs cleanup** group: the checkout
+  is the thing left to deal with, and this is what keeps a merged pull request
+  visible until it is gone. The same checkout is also a row of the worktree
+  cleanup queue (`docs/worktree-ownership.md`), where its row's Remove opens the
+  single-item removal (bulk removal is deferred to C1b); a review checkout
+  records its pull request's identity, so the queue joins it to this inventory.
+  It is derived from the per-worktree hosting projection
   (`worktreeHostingStatuses`, 15 s cache), which already reads a branch's latest
   pull request in whatever state — never from a second list call.
 
@@ -2389,12 +2393,12 @@ obsolete because it may already have read them, joins the one coalesced refresh
 and answers with the snapshot it wrote (the `GET` body). It runs regardless of
 `ASSISTANT_BACKGROUND_PR_SYNC`, which decides who owns the timer; one explicit
 request cannot multiply provider traffic. The client then refetches through the
-same keyed read as the poll, also reloads the idle-worktree half of the cleanup
-queue, and an open detail page re-reads its conversation with `fresh=1`: a new
-comment need not change anything the inventory carries. While it runs the rows
-stay under the bar's refresh indicator and the action is busy; a failure is an
-error toast and the shown inventory stays. The action's hint is the shown
-answer's age (`fetchedAt`), which is what decides whether to press it.
+same keyed read as the poll, also reloads the worktree cleanup queue, and an
+open detail page re-reads its conversation with `fresh=1`: a new comment need
+not change anything the inventory carries. While it runs the rows stay under the
+bar's refresh indicator and the action is busy; a failure is an error toast and
+the shown inventory stays. The action's hint is the shown answer's age
+(`fetchedAt`), which is what decides whether to press it.
 
 **Grouping, ordering and the row vocabulary are pure**
 (`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By turn

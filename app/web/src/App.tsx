@@ -235,7 +235,7 @@ import { hostingSurfaces } from "./lib/worktreeHosting.ts";
 import { rowWorktreeStatus } from "./lib/worktreeRowStatuses.ts";
 import { taskRowsHaveMeta } from "./lib/taskRowMeta.ts";
 import { useWorktreeHosting } from "./hooks/useWorktreeHosting.ts";
-import { useIdleWorktrees } from "./hooks/useIdleWorktrees.ts";
+import { useWorktreeCleanup } from "./hooks/useWorktreeCleanup.ts";
 import { usePullRequestInventory } from "./hooks/usePullRequestInventory.ts";
 import {
   pullRequestDetailState,
@@ -1739,15 +1739,24 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         .join(","),
     [state.worktrees],
   );
+  // The cleanup queue, polled exactly while the inventory is.
+  const worktreeCleanupQueue = useWorktreeCleanup(pullRequestsActive);
   const reloadInventoryOnWorktreeChange = pullRequestInventory.reload;
+  const reloadCleanupOnWorktreeChange = worktreeCleanupQueue.reload;
   const seenWorktreeKey = useRef(activeWorktreeKey);
   useEffect(() => {
     if (seenWorktreeKey.current === activeWorktreeKey) return;
     seenWorktreeKey.current = activeWorktreeKey;
-    if (pullRequestsActive) reloadInventoryOnWorktreeChange();
-  }, [activeWorktreeKey, pullRequestsActive, reloadInventoryOnWorktreeChange]);
-  // The cleanup queue's worktree half, polled exactly while the inventory is.
-  const idleWorktreeQueue = useIdleWorktrees(pullRequestsActive);
+    if (!pullRequestsActive) return;
+    // A removal from a cleanup row lands here too: its row leaves now.
+    reloadInventoryOnWorktreeChange();
+    reloadCleanupOnWorktreeChange();
+  }, [
+    activeWorktreeKey,
+    pullRequestsActive,
+    reloadInventoryOnWorktreeChange,
+    reloadCleanupOnWorktreeChange,
+  ]);
   const pullRequestDetail = useMemo(
     () => pullRequestDetailState(pullRequestInventory.state, pullRequestTarget),
     [pullRequestInventory.state, pullRequestTarget],
@@ -3884,36 +3893,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     },
     [navigate],
   );
-  // One stable object for the memoized sidebar: a retirement refetches BOTH
-  // halves of the queue, since a retired checkout also leaves Needs cleanup.
-  const reloadIdleWorktrees = idleWorktreeQueue.reload;
-  const reloadPullRequestInventory = pullRequestInventory.reload;
-  const idleWorktreesProps = useMemo(
-    () => ({
-      state: idleWorktreeQueue.state,
-      fetchedAt: idleWorktreeQueue.fetchedAt,
-      onReload: reloadIdleWorktrees,
-      onOpenWorktree: openWorktree,
-      onRetired: () => {
-        reloadIdleWorktrees();
-        reloadPullRequestInventory();
-      },
-    }),
-    [
-      idleWorktreeQueue.state,
-      idleWorktreeQueue.fetchedAt,
-      reloadIdleWorktrees,
-      reloadPullRequestInventory,
-      openWorktree,
-    ],
-  );
+  const reloadWorktreeCleanup = worktreeCleanupQueue.reload;
   // The user's Refresh, from the list's bar or the detail page's menu: the
-  // providers are read again, and the idle half of the cleanup queue with them.
+  // providers are read again, and the cleanup queue with them.
   const refreshPullRequestInventory = pullRequestInventory.refresh;
   const refreshPullRequests = useCallback(() => {
     refreshPullRequestInventory();
-    reloadIdleWorktrees();
-  }, [refreshPullRequestInventory, reloadIdleWorktrees]);
+    reloadWorktreeCleanup();
+  }, [refreshPullRequestInventory, reloadWorktreeCleanup]);
   const openPullRequest = useCallback(
     (target: PullRequestTarget) => navigate(pullRequestPath(target)),
     [navigate],
@@ -4485,6 +4472,26 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       removeWorktreeId: id,
     });
   }, []);
+
+  // One stable object for the memoized sidebar. A row's Remove opens the
+  // same removal dialog as the worktree's own page; the queue refetches when
+  // the worktree list changes.
+  const worktreeCleanupProps = useMemo(
+    () => ({
+      state: worktreeCleanupQueue.state,
+      fetchedAt: worktreeCleanupQueue.fetchedAt,
+      onReload: reloadWorktreeCleanup,
+      onOpenWorktree: openWorktree,
+      onRemoveWorktree: requestRemoveWorktree,
+    }),
+    [
+      worktreeCleanupQueue.state,
+      worktreeCleanupQueue.fetchedAt,
+      reloadWorktreeCleanup,
+      openWorktree,
+      requestRemoveWorktree,
+    ],
+  );
 
   const createWorktreeForProject = useCallback((projectId: string) => {
     setWorktreeOverlay({
@@ -7322,7 +7329,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           pullRequestsFetchedAt={pullRequestInventory.fetchedAt}
           pullRequestsRefreshing={pullRequestInventory.refreshing}
           onRefreshPullRequests={refreshPullRequests}
-          idleWorktrees={idleWorktreesProps}
+          worktreeCleanup={worktreeCleanupProps}
           selectedPullRequest={pullRequestTarget}
           onOpenPullRequest={openPullRequest}
           onReviewPullRequest={pullRequestReview.review}

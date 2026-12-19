@@ -520,6 +520,9 @@ const CLASSIFIED: Record<
       clearWorktreeBranchCleanup: "non-projected-write",
       listOrphanedWorktreeComments: "read",
       deleteOrphanedWorktreeComments: "non-projected-write",
+      countMainCommentsForBranchSubject: "read",
+      // A review checkout's purpose: only the cleanup queue reads it.
+      recordWorktreeReviewedHead: "non-projected-write",
     },
   },
   sessionRetitlePending: {

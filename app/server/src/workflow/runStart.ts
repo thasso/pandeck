@@ -338,6 +338,7 @@ async function provisionRunWorktree(
       name,
       taskId: task.id,
       ...(baseBranch !== undefined ? { baseBranch } : {}),
+      purpose: { kind: "feature", source: "workflow-run" },
       onSubmodules: () => report({ phase: "submodules", branch: name }),
     });
     attachRunWorktree(

@@ -10,8 +10,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { KNOWLEDGE_WORKTREE_ID } from "@assistant/shared";
 import type {
-  IdleWorktreesResponse,
   WorktreeAutoCommitRequest,
+  WorktreeCleanupPreflightRequest,
+  WorktreeCleanupPreflightResponse,
+  WorktreeCleanupResponse,
   WorktreeChangeStatus,
   WorktreeCommitRequest,
   WorktreeCreatePrRequest,
@@ -24,7 +26,10 @@ import type {
 import { errorText } from "../errors.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { listWorktreeRows } from "./worktrees.ts";
-import { idleWorktrees } from "./idleWorktrees.ts";
+import {
+  preflightWorktreeCleanup,
+  worktreeCleanupQueue,
+} from "./worktreeCleanup.ts";
 import { resolveReadableWorktreeRow } from "./knowledgeCheckout.ts";
 import { resolveWorktreeRow } from "./worktreeResolve.ts";
 import { computeWorktreeStatus } from "./worktreeStatus.ts";
@@ -139,21 +144,10 @@ export async function handleWorktreeApi(
     return;
   }
 
-  // The worktree half of the cleanup queue: checkouts nobody is working in,
-  // with what retiring each would lose. Read-only; retiring stays per id.
-  if (url.pathname === "/api/worktrees/idle") {
-    if (req.method !== "GET") {
-      respond(405, { error: "Method not allowed" });
-      return;
-    }
-    try {
-      respond(200, {
-        worktrees: await idleWorktrees(),
-        fetchedAt: Date.now(),
-      } satisfies IdleWorktreesResponse);
-    } catch (err) {
-      respond(500, { error: errorText(err) });
-    }
+  // The cleanup queue (`worktreeCleanup.ts`): collection-level, so dispatched
+  // before the `/:id/<verb>` pattern below, which would read "cleanup" as an id.
+  if (url.pathname.startsWith("/api/worktrees/cleanup")) {
+    await handleCleanup(req, url.pathname, respond);
     return;
   }
 
@@ -250,9 +244,7 @@ export async function handleWorktreeApi(
       if (
         (body.deleteBranch !== undefined &&
           typeof body.deleteBranch !== "boolean") ||
-        (body.force !== undefined && typeof body.force !== "boolean") ||
-        (body.requireIdle !== undefined &&
-          typeof body.requireIdle !== "boolean")
+        (body.force !== undefined && typeof body.force !== "boolean")
       ) {
         respond(400, {
           error: "Invalid retire options: expected boolean values.",
@@ -264,7 +256,6 @@ export async function handleWorktreeApi(
         await retireWorktree(row.id, {
           deleteBranch: body.deleteBranch !== false,
           force: body.force === true,
-          requireIdle: body.requireIdle === true,
         }),
       );
       return;
@@ -416,5 +407,60 @@ async function dispatch(
       );
     default:
       return undefined;
+  }
+}
+
+/** Preflight ids one request may name: the whole queue of a large project. */
+const CLEANUP_PREFLIGHT_MAX = 500;
+
+function isWorktreeId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128;
+}
+
+async function handleCleanup(
+  req: IncomingMessage,
+  pathname: string,
+  respond: (status: number, payload: unknown) => void,
+): Promise<void> {
+  const verb = pathname.slice("/api/worktrees/cleanup".length);
+  const method = verb === "" ? "GET" : "POST";
+  if (verb !== "" && verb !== "/preflight") {
+    respond(404, { error: "Not found" });
+    return;
+  }
+  if (req.method !== method) {
+    respond(405, { error: "Method not allowed" });
+    return;
+  }
+  try {
+    if (verb === "") {
+      respond(200, {
+        items: await worktreeCleanupQueue(),
+        fetchedAt: Date.now(),
+      } satisfies WorktreeCleanupResponse);
+      return;
+    }
+    const body = await readJsonBody<WorktreeCleanupPreflightRequest>(req);
+    const ids: unknown = body?.worktreeIds;
+    if (
+      !Array.isArray(ids) ||
+      ids.length > CLEANUP_PREFLIGHT_MAX ||
+      !ids.every(isWorktreeId)
+    ) {
+      respond(400, {
+        error: `Invalid preflight: expected worktreeIds, at most ${CLEANUP_PREFLIGHT_MAX}.`,
+      });
+      return;
+    }
+    respond(
+      200,
+      (await preflightWorktreeCleanup(
+        ids,
+      )) satisfies WorktreeCleanupPreflightResponse,
+    );
+  } catch (err) {
+    respond(errorText(err).startsWith("Invalid request body") ? 400 : 500, {
+      error: errorText(err),
+    });
   }
 }

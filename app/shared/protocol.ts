@@ -5495,6 +5495,41 @@ export type WorktreeStatusKind = "active" | "removed";
  */
 export const KNOWLEDGE_WORKTREE_ID = "knowledge";
 
+/**
+ * What a spawned worktree was created for (`docs/worktree-ownership.md`):
+ * - `review` — a checkout of somebody's pull request, made to review it;
+ * - `feature` — a feature or delivery worktree (an agent's `worktree_create`,
+ *   a first send, a Workflow Run);
+ * - `user` — a person created it from the worktree dialog.
+ */
+export type WorktreePurposeKind = "review" | "feature" | "user";
+
+/** The creation path that recorded a {@link WorktreePurpose}. */
+export type WorktreePurposeSource =
+  "pull-request-checkout" | "agent" | "first-send" | "workflow-run" | "dialog";
+
+/** A pull request's identity within its project, as the inventory keys it. */
+export interface WorktreePurposePullRequest {
+  provider: GitHostingProviderKind;
+  /** `owner/repo`, lowercased. */
+  repositoryKey: string;
+  number: number;
+}
+
+export interface WorktreePurpose {
+  kind: WorktreePurposeKind;
+  source: WorktreePurposeSource;
+  /** The pull request it was created for, when it was created for one. */
+  pullRequest?: WorktreePurposePullRequest;
+  /**
+   * A review checkout only: the pull-request head commit the app last placed
+   * it at (its creation, or an update to the pull request's new head). A tip
+   * at or behind this commit holds no work of the checkout's own; absent means
+   * that cannot be proven.
+   */
+  reviewedHead?: string;
+}
+
 export interface WorktreeRecord {
   id: string;
   projectId: string;
@@ -5534,6 +5569,13 @@ export interface WorktreeRecord {
    * the synthetic main record.
    */
   treeSessionIds?: string[];
+  /**
+   * Why it was created, recorded once at creation and never rewritten — a
+   * review checkout later reused for feature work keeps saying "review", and
+   * a feature tree a review action reuses keeps saying "feature". Absent on
+   * worktrees created before it was recorded: their purpose is UNKNOWN.
+   */
+  purpose?: WorktreePurpose;
   /**
    * The live `/pr` card that speaks for this worktree, by the session row's
    * rule: the newest card still moving, else the newest terminal one, from
@@ -5705,12 +5747,6 @@ export interface WorktreeRetireRequest {
   deleteBranch?: boolean;
   /** Discard git work after an explicit lost-work confirmation. */
   force?: boolean;
-  /**
-   * Refuse unless the worktree is still idle — no live holder, no moving pull
-   * request, no merge, no open Workflow Run — re-checked under the removal
-   * hold. The cleanup queue's bulk act sends it: its rows are a snapshot.
-   */
-  requireIdle?: boolean;
 }
 
 /** The direct result of the confirmed retire flow. */
@@ -6142,7 +6178,7 @@ export interface PullRequestInventoryItem {
   updatedAt?: number;
   /**
    * `merged`/`closed` appear only for a pull request whose head branch still
-   * has a local worktree: that is the cleanup queue, and it is what keeps a
+   * has a local worktree: that is the Needs cleanup group, and it keeps a
    * merged pull request visible until its checkout is gone.
    */
   state: "open" | "merged" | "closed";
@@ -6691,44 +6727,194 @@ export interface WorktreeHostingListResponse {
 }
 
 /**
- * What is left in an idle worktree, by its live git state
- * (`docs/worktree-ownership.md`):
- * - `delivered` — clean, and every commit is in the LOCAL base branch (or there
- *   are none): no COMMIT is lost by retiring it, which the retire path still
- *   verifies against the refreshed base. Files git ignores (`.env`, local
- *   databases, caches) are removed with the checkout all the same. A merged
- *   pull request alone never makes a branch delivered.
- * - `unmerged` — clean, with commits the base branch does not contain.
- * - `uncommitted` — the working tree has changes nobody committed.
- * - `missing` — the checkout's folder is gone.
- * - `unknown` — git could not answer, or the base branch resolves to nothing;
- *   never read as delivered.
+ * Where a cleanup-queue row stands (`docs/worktree-ownership.md`, The cleanup
+ * queue):
+ * - `ready` — nothing it holds is lost by removing it (its Remove still
+ *   re-checks everything under the removal lock);
+ * - `blocked` — something live or unpreserved is in the way, named by a reason;
+ * - `inspect` — nothing is blocking, but removal would delete something only a
+ *   person can judge (an unknown origin, ignored files, local review notes,
+ *   closed-but-unmerged work).
  */
-export type IdleWorktreeKind =
-  "delivered" | "unmerged" | "uncommitted" | "missing" | "unknown";
+export type WorktreeCleanupState = "ready" | "blocked" | "inspect";
 
 /**
- * A spawned worktree nobody is working in: no session that holds it — its
- * creator, the sessions running in it, and every coordinator above them — is
- * live, no pull-request card for it is still moving, and no merge is in flight.
+ * Every reason a row is not Ready, each owned by exactly one state through
+ * {@link WORKTREE_CLEANUP_REASON_STATE}. A row lists all that apply.
  */
-export interface IdleWorktree {
-  worktree: WorktreeRecord;
-  kind: IdleWorktreeKind;
-  /** The latest activity of the worktree row or any session holding it. */
-  lastActivityAt: number;
-  /** Commits not in the base branch (`unmerged`). */
-  ahead?: number;
-  /** Whether those commits are on the branch's upstream (`unmerged`). */
-  pushed?: boolean;
-  /** Changed plus untracked files (`uncommitted`). */
-  changedFiles?: number;
+export type WorktreeCleanupReasonCode =
+  // blocked
+  | "unavailable"
+  | "live-session"
+  | "live-coordinator"
+  | "open-run"
+  | "pending-card"
+  | "merge-in-flight"
+  | "pull-request-open"
+  | "dirty"
+  | "unpushed"
+  | "diverged"
+  // inspect
+  | "unknown-provenance"
+  | "never-used"
+  | "recent-activity"
+  | "missing"
+  | "state-unknown"
+  | "off-branch"
+  | "ignored-files"
+  | "unaccounted-content"
+  | "review-notes"
+  | "closed-unmerged"
+  | "unmerged-pushed";
+
+/** Which state each reason puts a row in. */
+export const WORKTREE_CLEANUP_REASON_STATE: Record<
+  WorktreeCleanupReasonCode,
+  Exclude<WorktreeCleanupState, "ready">
+> = {
+  unavailable: "blocked",
+  "live-session": "blocked",
+  "live-coordinator": "blocked",
+  "open-run": "blocked",
+  "pending-card": "blocked",
+  "merge-in-flight": "blocked",
+  "pull-request-open": "blocked",
+  dirty: "blocked",
+  unpushed: "blocked",
+  diverged: "blocked",
+  "unknown-provenance": "inspect",
+  "never-used": "inspect",
+  "recent-activity": "inspect",
+  missing: "inspect",
+  "state-unknown": "inspect",
+  "off-branch": "inspect",
+  "ignored-files": "inspect",
+  "unaccounted-content": "inspect",
+  "review-notes": "inspect",
+  "closed-unmerged": "inspect",
+  "unmerged-pushed": "inspect",
+};
+
+export interface WorktreeCleanupReason {
+  code: WorktreeCleanupReasonCode;
+  /** The server's sentence, naming the concrete fact (a session, a count). */
+  text: string;
 }
 
-/** GET /api/worktrees/idle — the worktree half of the cleanup queue. */
-export interface IdleWorktreesResponse {
-  worktrees: IdleWorktree[];
+/**
+ * What proves removing the branch loses no commit, read from LOCAL refs (no
+ * network): removal re-proves it against a refreshed base or freshly
+ * advertised remote heads before deleting anything.
+ * - `base` — contained in the local base branch;
+ * - `remote-base` — contained in the base's remote-tracking branch;
+ * - `merged-pull-request` — an ancestor of a merged card's observed head;
+ * - `remote-branch` — the tip is on the branch's own upstream.
+ */
+export type WorktreeCleanupPreservation =
+  "base" | "remote-base" | "merged-pull-request" | "remote-branch";
+
+/** The facts a classification was decided from, all shown to the user. */
+export interface WorktreeCleanupFacts {
+  /** Recorded purpose, else inferred from its creator, holders and cards. */
+  purpose: WorktreePurposeKind | "unknown";
+  /** Whether `purpose` was recorded at creation rather than inferred. */
+  purposeRecorded: boolean;
+  /** Whether any session ever held it (created it or ran in it). */
+  everHeld: boolean;
+  /** Titles of live sessions holding it (its creator or sessions in it). */
+  liveSessions: string[];
+  /** Titles of live coordinators above a holder. */
+  liveCoordinators: string[];
+  openRun: boolean;
+  mergeInFlight: boolean;
+  /**
+   * Its pull request, from the inventory or its card, when one is known.
+   * `unknown` is a recorded identity neither source answers for.
+   */
+  pullRequest?: {
+    state: "pending" | "open" | "merged" | "closed" | "unknown";
+    number?: number;
+    provider?: GitHostingProviderKind;
+    repositoryKey?: string;
+  };
+  /** Absent when a live blocker made reading git pointless. */
+  checkout?: "present" | "missing" | "unknown";
+  /**
+   * The branch's FULL tip oid: the expected tip a removal must still find.
+   * Absent when it could not be read.
+   */
+  head?: string;
+  /** HEAD is detached or on another branch than the worktree's own. */
+  offBranch?: boolean;
+  /** Changed plus untracked files. */
+  dirtyFiles?: number;
+  /** Commits not in the local base. */
+  ahead?: number;
+  upstream?: { name?: string; ahead: number; behind: number };
+  preservedBy?: WorktreeCleanupPreservation;
+  /**
+   * A review checkout whose tip is its recorded `purpose.reviewedHead` or an
+   * ancestor of it: nothing in it was made here. Only then may a closed
+   * pull request's checkout be Ready; absent means unproven.
+   */
+  reviewOnly?: boolean;
+  /**
+   * Files git ignores that are not a known rebuildable cache (`node_modules`,
+   * `dist`…): removal deletes them. `sample` names a few.
+   */
+  ignoredFiles?: { count: number; sample: string[] };
+  /**
+   * What git status cannot vouch for, which removal deletes unseen: a
+   * directory git neither tracks nor ignores that still holds something (a
+   * submodule path never initialized or deinitialized; named with a `/`), and
+   * a tracked file whose `skip-worktree` or `assume-unchanged` flag hides its
+   * edits (named with the flag). Absent when there are none.
+   */
+  unaccountedContent?: { count: number; sample: string[] };
+  /**
+   * Review notes removal would delete: its own threads and review sets, and
+   * the main checkout's threads anchored to its branch (`mainThreads`), which
+   * deleting the branch purges.
+   */
+  reviewNotes: { threads: number; reviewSets: number; mainThreads: number };
+  /** The latest activity of the worktree row or any session holding it. */
+  lastActivityAt: number;
+}
+
+/** One row of the cleanup queue, keyed by its checkout (`worktree.id`). */
+export interface WorktreeCleanupItem {
+  worktree: WorktreeRecord;
+  state: WorktreeCleanupState;
+  /** Empty exactly when `state` is `ready`. */
+  reasons: WorktreeCleanupReason[];
+  facts: WorktreeCleanupFacts;
+}
+
+/** GET /api/worktrees/cleanup — every spawned worktree, classified. */
+export interface WorktreeCleanupResponse {
+  items: WorktreeCleanupItem[];
   fetchedAt: number;
+}
+
+/** POST /api/worktrees/cleanup/preflight body. */
+export interface WorktreeCleanupPreflightRequest {
+  worktreeIds: string[];
+}
+
+/**
+ * Classified NOW, uncached, in request order. An id that names no active
+ * spawned worktree answers `unavailable` with no record.
+ */
+export interface WorktreeCleanupPreflightResponse {
+  items: Array<
+    | WorktreeCleanupItem
+    | {
+        worktreeId: string;
+        state: "blocked";
+        reasons: WorktreeCleanupReason[];
+      }
+  >;
+  checkedAt: number;
 }
 
 /** POST /api/worktrees/:id/create-pr body. */

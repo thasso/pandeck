@@ -1,7 +1,7 @@
 /**
- * The idle view's existence check on the Worker (W5, RD-W5-2): a Worker
- * failure makes that row `unknown` with the existing warning, never
- * `missing`, and every other row keeps the kind it had.
+ * The cleanup queue's existence check on the Worker (W5, RD-W5-2): a Worker
+ * failure makes that row's checkout `unknown` with a warning, never
+ * `missing`, and every other row keeps the answer it had.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -10,11 +10,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test, vi } from "vitest";
 
-const tmp = mkdtempSync(join(tmpdir(), "idle-worktrees-worker-"));
+const tmp = mkdtempSync(join(tmpdir(), "worktree-cleanup-worker-"));
 process.env.ASSISTANT_CWD = tmp;
 process.env.ASSISTANT_BACKGROUND_FETCH = "0";
 
-const { computeIdleWorktrees } = await import("./idleWorktrees.ts");
+const { computeWorktreeCleanup } = await import("./worktreeCleanup.ts");
 const { createWorktree } = await import("./worktrees.ts");
 const { insertWorktree } = await import("../db/worktreeStore.ts");
 const { projectStore } = await import("../db/projectStore.ts");
@@ -79,22 +79,22 @@ test("a Worker failure at one row's existence check makes only that row unknown"
 
   const kinds = async () =>
     Object.fromEntries(
-      (await computeIdleWorktrees()).map((item) => [
+      (await computeWorktreeCleanup()).map((item) => [
         item.worktree.id,
-        item.kind,
+        item.facts.checkout,
       ]),
     );
   const before = await kinds();
   assert.equal(before.vanished, "missing");
-  assert.notEqual(before[failing.id], "unknown");
-  assert.notEqual(before[live.id], "unknown");
+  assert.equal(before[failing.id], "present");
+  assert.equal(before[live.id], "present");
 
   const script = scriptWorkerAnswersForTests(FILE_METHODS.exists, [
     { match: (request) => request.path === failing.path, action: "fail" },
   ]);
   disarm = script.disarm;
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  let after: Record<string, string>;
+  let after: Record<string, string | undefined>;
   let warnings: string[];
   try {
     after = await kinds();
@@ -106,6 +106,6 @@ test("a Worker failure at one row's existence check makes only that row unknown"
   assert.ok(script.seen.some((request) => request.action === "fail"));
   assert.deepEqual(after, { ...before, [failing.id]: "unknown" });
   assert.deepEqual(warnings, [
-    `[worktrees] idle status for ${failing.id} failed: Scripted Worker failure for files.exists.`,
+    `[worktrees] cleanup facts for ${failing.id} failed: Scripted Worker failure for files.exists.`,
   ]);
 });

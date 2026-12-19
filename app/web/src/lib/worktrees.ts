@@ -5,12 +5,12 @@
  * `worktreeId:updatedAt` so a watcher push naturally invalidates it.
  */
 import type {
-  IdleWorktreesResponse,
   WorktreeAutoCommitRequest,
   WorktreeAutoCommitResponse,
   WorktreeChangeFile,
   WorktreeChangesResponse,
   WorktreeCleanResponse,
+  WorktreeCleanupResponse,
   WorktreeCommitRequest,
   WorktreeCommitResponse,
   WorktreeCreatePrRequest,
@@ -148,11 +148,11 @@ export function fetchWorktreeHostingAll(): Promise<WorktreeHostingListResponse> 
 }
 
 /**
- * The worktree half of the cleanup queue: every spawned worktree nobody is
- * working in, with what retiring it would lose (`docs/worktree-ownership.md`).
+ * The cleanup queue: every spawned worktree classified Ready, Blocked or Needs
+ * inspection, with the facts behind it (`docs/worktree-ownership.md`).
  */
-export function fetchIdleWorktrees(): Promise<IdleWorktreesResponse> {
-  return getJson(`/api/worktrees/idle`);
+export function fetchWorktreeCleanup(): Promise<WorktreeCleanupResponse> {
+  return getJson(`/api/worktrees/cleanup`);
 }
 
 /** Create a pull request for the worktree branch against its base. */

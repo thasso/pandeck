@@ -24,6 +24,7 @@ import {
 } from "../db/sessionStore.ts";
 import { credentialProfileById } from "../credentialProfiles.ts";
 import { linkSessionToWorktree } from "../db/worktreeStore.ts";
+import { admitWorktreeHolder } from "../db/worktreeAdmission.ts";
 import type { LiveSession } from "../harness.ts";
 import { piStore } from "../piSdk/piStore.ts";
 import {
@@ -283,6 +284,10 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
     return session;
   }
 
+  // pi links only after it created the session, so a worktree being removed
+  // or already removed refuses here first, before anything exists. The link
+  // is the real gate (`admitWorktreeHolder`) and refuses again.
+  if (spec.worktree) admitWorktreeHolder(spec.worktree.id, "execution");
   // pi's `acquireNew` never reads the edge, so a pathless worktree's cwd is
   // its own check, with nothing to compare.
   const cwd = spec.worktree

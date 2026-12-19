@@ -17,6 +17,7 @@ const { prepareFork } = await import("./fork.ts");
 const { claudeSdkStore } = await import("../claudeSdk/claudeSdkStore.ts");
 const { piStore } = await import("../piSdk/piStore.ts");
 const worktreeStore = await import("../db/worktreeStore.ts");
+const worktreeAdmission = await import("../db/worktreeAdmission.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
 const { getDb } = await import("../db/index.ts");
 const { sessionRuntime } = await import("../session/runtimeInstance.ts");
@@ -125,6 +126,99 @@ test("a Claude fork cuts at the chosen turn and carries the parent's worktree", 
   );
   assert.equal(fork.mock.calls[0]?.[1].forkOrigin.parentEntryId, "entry-2");
   assert.deepEqual(links, ["child->wt-parent"]);
+});
+
+test("a fork of a session whose worktree is being removed is refused before the engine forks", async () => {
+  vi.spyOn(worktreeStore, "worktreeIdForSession").mockImplementation((id) =>
+    id === "parent" ? "wt-retiring" : undefined,
+  );
+  const fork = vi.spyOn(claudeSdkStore, "forkSession");
+  const prepared = prepareFork("claude-sdk", {
+    ...request,
+    position: "at",
+    anchors: { entryFound: true, own: "native-2" },
+  });
+  assert.ok("fork" in prepared);
+  const release = worktreeAdmission.enterWorktreeRemoval("wt-retiring");
+  try {
+    await assert.rejects(
+      prepared.fork(),
+      worktreeAdmission.WorktreeBeingRemovedError,
+    );
+  } finally {
+    release();
+  }
+  assert.equal(fork.mock.calls.length, 0);
+});
+
+// C1-R2 / C1-N3: the early gate check passes, the native fork yields, and the
+// removal completes and releases the gate meanwhile. The child must not be
+// bound to a checkout that no longer exists, and the fork must not be lost:
+// it starts unlinked, in the app's directory.
+test("a fork whose worktree is removed, during or before it, starts unlinked", async () => {
+  worktreeStore.insertWorktree({
+    id: "wt-r2",
+    projectId: "proj",
+    mainRepoRoot: join(tmp, "main"),
+    path: join(tmp, "wt-r2"),
+    branch: "wt-r2",
+    baseBranch: "main",
+    baseCommit: "0".repeat(40),
+    status: "active",
+    mergeStateJson: null,
+    branchCleanupOid: null,
+    createdAt: 1,
+    updatedAt: 1,
+    removedAt: null,
+  });
+  sessionStore.upsert({
+    id: "r2-parent",
+    harness: "claude-sdk",
+    agentType: "developer",
+  });
+  worktreeStore.linkSessionToWorktree("r2-parent", "wt-r2");
+  const child = (id: string) => {
+    sessionStore.claimScope({
+      id,
+      harness: "claude-sdk",
+      agentType: "developer",
+    });
+    return { sessionId: id } as never;
+  };
+  vi.spyOn(claudeSdkStore, "forkSession").mockImplementationOnce(async () => {
+    // The removal runs to completion while the engine forks.
+    const release = worktreeAdmission.enterWorktreeRemoval("wt-r2");
+    worktreeStore.markWorktreeRemovedForTests("wt-r2");
+    release();
+    return child("r2-child");
+  });
+  const prepared = prepareFork("claude-sdk", {
+    ...request,
+    id: "r2-parent",
+    position: "at",
+    anchors: { entryFound: true, own: "native-2" },
+  });
+  assert.ok("fork" in prepared);
+  assert.equal((await prepared.fork()).sessionId, "r2-child");
+  assert.equal(worktreeStore.worktreeIdForSession("r2-child"), undefined);
+  assert.equal(worktreeStore.getWorktree("wt-r2")?.status, "removed");
+
+  // A fork asked for after the removal (C1-N3) reaches the engine and starts
+  // unlinked; it was refused outright before.
+  const late = vi
+    .spyOn(claudeSdkStore, "forkSession")
+    .mockImplementationOnce(async () => child("r2-late-child"));
+  late.mockClear();
+  const again = prepareFork("claude-sdk", {
+    ...request,
+    id: "r2-parent",
+    position: "at",
+    anchors: { entryFound: true, own: "native-2" },
+  });
+  assert.ok("fork" in again);
+  assert.equal((await again.fork()).sessionId, "r2-late-child");
+  assert.equal(late.mock.calls.length, 1);
+  assert.equal(worktreeStore.worktreeIdForSession("r2-late-child"), undefined);
 });
 
 test("a pi engine claims inherited enterprise metadata before returning its fork", async () => {

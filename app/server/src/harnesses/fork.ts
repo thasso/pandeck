@@ -11,9 +11,14 @@ import { claudeTranscriptHolder } from "../claudeSdk/profileSessionStore.ts";
 import type { SessionEngineBinding } from "../db/sessionEngineBinding.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import {
+  getWorktree,
   linkSessionToWorktree,
   worktreeIdForSession,
 } from "../db/worktreeStore.ts";
+import {
+  admitWorktreeHolder,
+  WorktreeRetiredError,
+} from "../db/worktreeAdmission.ts";
 import type { LiveSession } from "../harness.ts";
 import { piStore } from "../piSdk/piStore.ts";
 import { sessionRuntime } from "../session/runtimeInstance.ts";
@@ -64,14 +69,28 @@ export function prepareFork(
   if ("refusal" in prepared) return prepared;
   return {
     fork: async () => {
+      // The fork inherits the parent's worktree. A checkout being removed
+      // takes no new session: refuse before the native fork exists. The link
+      // below is the real gate (`admitWorktreeHolder`); this only spares
+      // creating a session that would be refused. A checkout ALREADY removed
+      // holds nothing any more, so the child starts unlinked in the app's
+      // directory, as a removed run's coordinator does.
+      const inherited = worktreeIdForSession(request.id);
+      if (inherited && getWorktree(inherited)?.status !== "removed")
+        admitWorktreeHolder(inherited, "execution");
       const live = await prepared.fork();
       await inheritCompactionWindow(request.id, live);
       // Forks inherit the parent's execution context durably: copy the
       // in_worktree edge so a later reopen resolves the same cwd.
       const parentWorktreeId = worktreeIdForSession(request.id);
       if (parentWorktreeId) {
-        linkSessionToWorktree(live.sessionId, parentWorktreeId);
-        broadcastWorktreeEdgeChange();
+        try {
+          linkSessionToWorktree(live.sessionId, parentWorktreeId);
+          broadcastWorktreeEdgeChange();
+        } catch (err) {
+          // Removed while the engine forked: unlinked, never bound to it.
+          if (!(err instanceof WorktreeRetiredError)) throw err;
+        }
       }
       return live;
     },

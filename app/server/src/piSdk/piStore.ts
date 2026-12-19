@@ -53,6 +53,7 @@ import {
   sessionStore,
   type ScheduledSessionClaim,
 } from "../db/sessionStore.ts";
+import { getWorktree } from "../db/worktreeStore.ts";
 import { sourceRequiresEnterprise } from "../sessionEnterprise.ts";
 import { withoutDeniedTools } from "../agents/agentDefinitionPolicy.ts";
 import { sessionAgent, type SessionAgent } from "../agents/sessionAgent.ts";
@@ -741,11 +742,18 @@ class PiSessionStore {
     // list. Settings changing between parent and child must not move the fork.
     const inheritSkills = await sessionSkills(parentSessionId, kind);
     // The parent's worktree cwd from the fork's own check, read where it was
-    // compared and before any native branch is written.
-    const edgeCwd = await withCheckedCheckout(
+    // compared and before any native branch is written. A worktree already
+    // REMOVED leaves the child unlinked (`harnesses/fork.ts`), so it starts in
+    // the app CWD, header included, never in the parent header's dead checkout.
+    const { edgeCwd, removed } = await withCheckedCheckout(
       parentSessionId,
       undefined,
-      (checked) => worktreeCwdForSession(parentSessionId, checked),
+      (checked) => ({
+        edgeCwd: worktreeCwdForSession(parentSessionId, checked),
+        removed:
+          checked.worktreeId !== undefined &&
+          getWorktree(checked.worktreeId)?.status === "removed",
+      }),
     );
     ensureEnterpriseAccount();
 
@@ -776,6 +784,7 @@ class PiSessionStore {
         position,
         originEntryId,
         ...(edgeCwd !== undefined ? { cwd: edgeCwd } : {}),
+        ...(edgeCwd === undefined && removed ? { unlinkedCwd: CWD } : {}),
       },
       ...started,
       mode,

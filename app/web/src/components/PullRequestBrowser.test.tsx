@@ -5,9 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ProjectRecord,
   PullRequestInventoryItem,
+  WorktreeCleanupItem,
 } from "@assistant/shared";
-const hoisted = vi.hoisted(() => ({ retire: vi.fn() }));
-vi.mock("../lib/worktrees.ts", () => ({ retireWorktree: hoisted.retire }));
 const { PullRequestBrowser, PullRequestListToolbar } =
   await import("./PullRequestBrowser.tsx");
 import {
@@ -609,8 +608,48 @@ describe("PullRequestBrowser", () => {
   });
 });
 
-describe("PullRequestBrowser idle worktrees", () => {
-  it("shows the idle queue even when the pull-request inventory failed", () => {
+function cleanupItem(
+  id: string,
+  state: "ready" | "blocked",
+  reason?: string,
+): WorktreeCleanupItem {
+  return {
+    worktree: {
+      id,
+      projectId: "pa",
+      mainRepoRoot: "/repo",
+      path: `/repo-${id}`,
+      branch: `${id}-branch`,
+      baseBranch: "main",
+      baseCommit: "abc",
+      status: "active",
+      sessionIds: [],
+      taskIds: [],
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    state,
+    reasons: reason ? [{ code: "dirty", text: reason }] : [],
+    facts: {
+      purpose: "feature",
+      purposeRecorded: true,
+      everHeld: true,
+      liveSessions: [],
+      liveCoordinators: [],
+      openRun: false,
+      mergeInFlight: false,
+      checkout: "present",
+      head: "d".repeat(40),
+      dirtyFiles: reason ? 2 : 0,
+      preservedBy: "base",
+      reviewNotes: { threads: 0, reviewSets: 0, mainThreads: 0 },
+      lastActivityAt: 0,
+    },
+  };
+}
+
+describe("PullRequestBrowser worktree cleanup", () => {
+  it("shows the cleanup queue even when the pull-request inventory failed", () => {
     const el = render(
       <PullRequestBrowser
         inventory={failed("inventory read failed")}
@@ -618,113 +657,20 @@ describe("PullRequestBrowser idle worktrees", () => {
         projects={PROJECTS}
         onOpen={NOOP}
         density="tight"
-        idle={{
+        cleanup={{
           state: ready([
-            {
-              worktree: {
-                id: "wt-idle",
-                projectId: "pa",
-                mainRepoRoot: "/repo",
-                path: "/repo-idle",
-                branch: "idle-branch",
-                baseBranch: "main",
-                baseCommit: "abc",
-                status: "active",
-                sessionIds: [],
-                taskIds: [],
-                createdAt: 0,
-                updatedAt: 0,
-              },
-              kind: "uncommitted",
-              changedFiles: 2,
-              lastActivityAt: 0,
-            },
+            cleanupItem("wt", "blocked", "2 uncommitted files would be lost."),
           ]),
           fetchedAt: 86_400_000,
           onReload: NOOP,
           onOpenWorktree: NOOP,
-          onRetired: NOOP,
+          onRemoveWorktree: NOOP,
         }}
       />,
     );
     expect(el.textContent).toContain("inventory read failed");
-    expect(el.textContent).toContain("Idle worktrees1");
-    expect(el.textContent).toContain("idle-branch");
-  });
-});
-
-describe("PullRequestBrowser keeps a bulk retirement across the inventory answering", () => {
-  it("does not lose the dialog or its refusal when the inventory arrives mid-run", async () => {
-    let settle: (value: unknown) => void = () => {};
-    hoisted.retire.mockImplementationOnce(
-      () => new Promise((resolve) => (settle = resolve)),
-    );
-    const idleProps = {
-      state: ready([
-        {
-          worktree: {
-            id: "wt-done",
-            projectId: "pa",
-            mainRepoRoot: "/repo",
-            path: "/repo-done",
-            branch: "done-branch",
-            baseBranch: "main",
-            baseCommit: "abc",
-            status: "active" as const,
-            sessionIds: [],
-            taskIds: [],
-            treeSessionIds: ["s"],
-            createdAt: 0,
-            updatedAt: 0,
-          },
-          kind: "delivered" as const,
-          lastActivityAt: 0,
-        },
-      ]),
-      fetchedAt: 10 * 86_400_000,
-      onReload: NOOP,
-      onOpenWorktree: NOOP,
-      onRetired: NOOP,
-    };
-    const browser = (
-      inventory: Parameters<typeof PullRequestBrowser>[0]["inventory"],
-    ) => (
-      <PullRequestBrowser
-        inventory={inventory}
-        onReload={NOOP}
-        projects={PROJECTS}
-        onOpen={NOOP}
-        density="tight"
-        idle={idleProps}
-      />
-    );
-    const el = render(browser(loading()));
-    act(() =>
-      [...el.querySelectorAll("button")]
-        .find((button) =>
-          button.textContent?.includes("Remove 1 with nothing unmerged…"),
-        )!
-        .click(),
-    );
-    act(() =>
-      [...document.querySelectorAll("button")]
-        .find((button) => button.textContent === "Remove 1")!
-        .click(),
-    );
-    // The inventory answers while the retirement is in flight.
-    render(browser(ready([])));
-    expect(document.body.textContent).toContain("Remove 1 worktree");
-    await act(async () => {
-      settle({
-        worktreeId: "wt-done",
-        status: "refused",
-        refusal: "a session is live there",
-        refusalKind: "sessions",
-      });
-    });
-    expect(document.body.textContent).toContain(
-      "0 removed; 1 refused — done-branch: a session is live there",
-    );
+    expect(el.textContent).toContain("Worktree cleanup1");
+    expect(el.textContent).toContain("wt-branch");
   });
 });
 

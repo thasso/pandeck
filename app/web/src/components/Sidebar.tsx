@@ -24,7 +24,7 @@ import { KNOWLEDGE_WORKTREE_ID, isShelvedSession } from "@assistant/shared";
 import {
   PullRequestBrowser,
   PullRequestListToolbar,
-  type IdleWorktreesProps,
+  type WorktreeCleanupProps,
 } from "./PullRequestBrowser.tsx";
 import { Badge } from "@/components/ui/badge";
 import { ListRow } from "./common/ListRow.tsx";
@@ -254,8 +254,8 @@ interface Props {
   pullRequestsRefreshing: boolean;
   /** The Pull Requests bar's Refresh: read the providers now. */
   onRefreshPullRequests: () => void;
-  /** The cleanup queue's worktree half, under the pull requests. */
-  idleWorktrees?: IdleWorktreesProps | undefined;
+  /** The cleanup queue, under the pull requests. */
+  worktreeCleanup?: WorktreeCleanupProps | undefined;
   /** The pull request open in the detail route, for highlighting. */
   selectedPullRequest?: PullRequestTarget | null;
   /** Open one pull request's detail route. */
@@ -555,7 +555,7 @@ function SidebarImpl({
   pullRequestsFetchedAt,
   pullRequestsRefreshing,
   onRefreshPullRequests,
-  idleWorktrees,
+  worktreeCleanup,
   selectedPullRequest,
   onOpenPullRequest,
   onReviewPullRequest,
@@ -1081,7 +1081,7 @@ function SidebarImpl({
               // The host's call, as everywhere else: a phone screen gets
               // thumb-sized rows, the rail keeps its tight ones.
               density={browserRowDensity(mobile)}
-              idle={idleWorktrees}
+              cleanup={worktreeCleanup}
               listView={pullRequestListView}
               onReview={onReviewPullRequest}
               reviewing={reviewingPullRequest}
