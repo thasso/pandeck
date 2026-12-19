@@ -63,9 +63,9 @@ mode 0600. It only moves forward: `pending → setup → complete`.
   stored slot that can run is never touched. The runnability check is async, so
   the write re-reads the slot in its synchronous step and leaves a model another
   writer saved meanwhile in place. The normal settings effects run. While
-  gateway-resolved settings are active, the pin, the naming and the memory write
-  below are skipped (`settings.md` "Gateway client mode: shared settings", First
-  run).
+  gateway-resolved settings are active, the pin, the naming, the memory write
+  and the gateway Claude SDK switch below are skipped (`settings.md` "Gateway
+  client mode: shared settings", First run).
 - **Naming.** When no Personal Assistant name is saved (none, blank, or the
   default "Personal Assistant"), the server saves **Larry**. It is a leaf write:
   the stored name is re-read and the rest of the section taken from the current
@@ -223,8 +223,10 @@ it was connected from this card or on the gateway's page. A gateway Claude
 account counts as soon as it is signed in: while `pending`, each check first
 turns the Claude SDK on when the gateway holds an enabled, signed-in Claude
 account and `claudeSdk.enabled` was never saved (a saved value, on or off,
-stands). A user whose gateway already had one sees only the connecting card,
-briefly. A standalone install keeps the card's Continue.
+stands; while the gateway's shared settings are active the switch is the
+profile's and nothing is written). A user whose gateway already had one sees
+only the connecting card, briefly. A standalone install keeps the card's
+Continue.
 
 ### The assistant's name
 
@@ -338,16 +340,22 @@ none).
    without a username first. On a gateway client it answers `gateway: true` and
    a note: GitHub connects on the gateway's page, no `github.token` is
    requested, and once the user says it is connected one `settings_update` turns
-   `github.enabled` on and runs the `github` test. Otherwise the assistant asks
-   for their GitHub username, never a token, and calls it again with it, which
-   refuses an invalid login and returns the classic token link with the scopes
-   and what each is for, which the assistant shows. The token is entered only in
-   the private card `settings_request_input` raises for `github.token`; that
-   card shows the same link above its field (the registry's `setupLink`). Once
-   the token is saved, one `settings_update` turns `github.enabled` on and runs
-   the `github` test, whose "Authenticated as …" names the login. The assistant
-   saves the username as `github.defaultOwner` only when that login matches it
-   or the user confirms which is right. Declining leaves GitHub off.
+   `github.enabled` on and runs the `github` test. On a gateway client that test
+   takes no local token as fine and reports the gateway's personal access token
+   as `gatewayPat` (its login when connected, else absent, off, a problem or
+   unavailable); the assistant reports it, `settings_read`'s
+   `github.gatewayCoverage` names the owners the gateway's GitHub App covers,
+   and a connected `gatewayPat` login is the tested login for
+   `github.defaultOwner`. Otherwise the assistant asks for their GitHub
+   username, never a token, and calls it again with it, which refuses an invalid
+   login and returns the classic token link with the scopes and what each is
+   for, which the assistant shows. The token is entered only in the private card
+   `settings_request_input` raises for `github.token`; that card shows the same
+   link above its field (the registry's `setupLink`). Once the token is saved,
+   one `settings_update` turns `github.enabled` on and runs the `github` test,
+   whose "Authenticated as …" names the login. The assistant saves the username
+   as `github.defaultOwner` only when that login matches it or the user confirms
+   which is right. Declining leaves GitHub off.
 3. **Folders.** The assistant shows `projectsRoot` and, when Git is installed,
    `worktrees.root` as `settings_read` returns them (resolved, defaults filled
    in), asks about each separately, and changes one only to an absolute path the
@@ -419,8 +427,7 @@ name from then on.
 
 ### Not yet built
 
-- Task-1469 follow-ups: pulling configuration from a gateway, and an orientation
-  step that explains how Pandeck works.
+- Task-1469 follow-up: an orientation step that explains how Pandeck works.
 
 ## Wire
 

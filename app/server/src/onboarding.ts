@@ -267,6 +267,8 @@ async function turnMemoryOffIfUnchosen(): Promise<void> {
  * who connected their Claude subscription on the gateway would otherwise stop
  * on the welcome screen's Continue. A saved value, on or off, is the user's
  * choice and stands; a standalone install keeps asking through the card.
+ * While the gateway's shared settings are active the switch is the profile's,
+ * and this writes nothing, like the other first-run writers.
  * Check and write are one synchronous step, as in
  * {@link nameAssistantIfUnsaved}. Throws when the write did not land.
  */
@@ -282,8 +284,10 @@ async function turnClaudeSdkOnForGatewayClaude(): Promise<void> {
   if (!signedIn) return;
   const { saveSettings, settingsPatchForWrites } =
     await import("./settingsService.ts");
+  // Gateway-resolved settings are the profile's, not a first run's (AC18).
+  if (settingsResolutionActive()) return;
   // Synchronous from here until the write has landed.
-  const stored = () => readStoredAppSettings().claudeSdk?.enabled;
+  const stored = () => resolvedStoredAppSettings().claudeSdk?.enabled;
   if (stored() !== undefined) return;
   const written = saveSettings(
     settingsPatchForWrites([{ path: "claudeSdk.enabled", value: true }]),

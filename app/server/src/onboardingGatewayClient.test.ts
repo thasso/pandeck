@@ -79,3 +79,33 @@ test("a saved Claude SDK off is the user's choice and stands", async () => {
   assert.equal(readStoredAppSettings().claudeSdk?.enabled, false);
   assert.equal(onboardingState(), "pending");
 });
+
+test("with the gateway's shared settings active, the Claude SDK switch is the profile's (AC18)", async () => {
+  const { installGatewaySettings } = await import("./gatewaySettingsSync.ts");
+  const uninstall = installGatewaySettings({
+    view: () => ({
+      capability: "supported",
+      state: "current",
+      namespace: "ns",
+      userId: "u1",
+      connectedUserId: "u1",
+      generation: 1,
+      receivedAt: undefined,
+      entries: new Map([
+        ["@profile", { revision: 1, value: { initialized: true } }],
+      ]),
+    }),
+    subscribe: () => () => {},
+    write: () => Promise.reject(new Error("unexpected gateway write")),
+  });
+  try {
+    initOnboarding(() => FRESH);
+    mirrorRemoteCredentialProfiles([GATEWAY_CLAUDE]);
+    await checkOnboarding();
+    assert.equal(readStoredAppSettings().claudeSdk, undefined);
+    // The profile leaves the switch off, so the Claude account offers nothing.
+    assert.equal(onboardingState(), "pending");
+  } finally {
+    uninstall();
+  }
+});

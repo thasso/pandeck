@@ -372,6 +372,7 @@ test("hello names the client, its user and, with a page, the page's origin", asy
   );
   assert.deepEqual(Object.keys(answer.json as object).sort(), [
     "clientId",
+    "forgejoInstance",
     "userId",
   ]);
   const paged = await gatewayWithClients(undefined, undefined, {
@@ -384,6 +385,7 @@ test("hello names the client, its user and, with a page, the page's origin", asy
     {
       clientId: identity.clientId,
       userId: "u1",
+      forgejoInstance: null,
       pageOrigin: "https://gateway.example",
     },
   );

@@ -545,10 +545,13 @@ gateway-client version change.
 
 ### First run
 
-A gateway client starts with onboarding `complete` (`onboarding.md`), so this
-matters only for a box still in first run when it became one. Onboarding's
-first-run writers do nothing while active: naming the assistant, the memory
-opt-out, and pinning the assistant's model when its saved slot cannot run. The
+A fresh gateway client goes through first run like any fresh install
+(`onboarding.md`). Onboarding's first-run writers do nothing while active:
+naming the assistant, the memory opt-out, pinning the assistant's model when its
+saved slot cannot run, and turning the Claude SDK on for a signed-in gateway
+Claude account. Before activation (a fresh box's boot window, an uninitialized
+profile, an older edge) they write `app.json` as in local mode, which an
+initialized profile then outranks and an uninitialized one is seeded from. The
 profile's values are the user's choice, and one box must not rewrite a shared
 slot for every box or create an override on its own. The pin skip is silent.
 When the gateway's assistant slot cannot run on this box, starting a fresh

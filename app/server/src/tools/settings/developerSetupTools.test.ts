@@ -278,6 +278,9 @@ describe("github_pat_setup_link", () => {
     const named = (await link("octo")).details as typeof unknown;
     assert.equal(named.page, "https://gateway.example");
     assert.match(named.note, /do not request github\.token/);
+    // The test reports the gateway's token, never a login it cannot know.
+    assert.match(named.note, /gatewayPat/);
+    assert.match(named.note, /github\.gatewayCoverage/);
     assert.equal("url" in named, false);
   });
 });

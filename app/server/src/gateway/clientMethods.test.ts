@@ -29,7 +29,6 @@ import {
   COMPAT_FAILURES,
   decodeAccountUpdate,
   decodeAccounts,
-  decodeClientIdentity,
   decodeCompatSave,
   isCompatFailure,
   GATEWAY_CLIENT_PROTOCOL,

@@ -116,7 +116,7 @@ const gitSetupReadTool = defineAgentTool<Record<string, unknown>>({
 /** GitHub's login rules: 1-39 letters, digits or single inner hyphens. */
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 
-const githubPatSetupLinkTool = defineAgentTool<{ username: string }>({
+const githubPatSetupLinkTool = defineAgentTool<{ username?: string }>({
   name: "github_pat_setup_link",
   label: "GitHub Token Link",
   description:
@@ -137,7 +137,7 @@ const githubPatSetupLinkTool = defineAgentTool<{ username: string }>({
       return jsonResult({
         gateway: true,
         page: gateway.pageOrigin,
-        note: `This Pandeck uses the user's Pandeck gateway for GitHub: they connect GitHub on the gateway's page${gateway.pageOrigin ? " (share `page` as a link)" : ", whose address this Pandeck does not know"}, and never enter a GitHub token here, so do not request github.token. Once they say it is connected, turn github.enabled on and test github in one settings_update; the test names the login the gateway uses.`,
+        note: `This Pandeck uses the user's Pandeck gateway for GitHub: they connect GitHub on the gateway's page${gateway.pageOrigin ? " (share `page` as a link)" : ", whose address this Pandeck does not know"}, and never enter a GitHub token here, so do not request github.token. Once they say it is connected, turn github.enabled on and test github in one settings_update. On a gateway client that test reports no local token as fine and gives the gateway's personal access token as gatewayPat: its login when connected, or absent, off, a problem, or unavailable. Report what it says; settings_read's github.gatewayCoverage names the owners the gateway's GitHub App covers. Use gatewayPat's login, when connected, as the tested login for github.defaultOwner.`,
       });
     if (username === undefined)
       return jsonResult({
