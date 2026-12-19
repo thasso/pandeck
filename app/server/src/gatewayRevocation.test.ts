@@ -185,6 +185,66 @@ for (const unavailable of ["clientPort", "modelPort"] as const) {
   });
 }
 
+for (const failedStart of [false, true]) {
+  test(`Pandeck recovers after re-enrollment ${failedStart ? "and a failed relay start" : "during overlapping startup"}`, async () => {
+    const { edge, clientId, stateDir, socketPath } = await enrolled();
+    const marker = `${socketPath}.revoked`;
+    const log: string[] = [];
+    const options = {
+      stateDir,
+      socketPath,
+      port: 0,
+      flushMs: 0,
+      log: () => {},
+    };
+    assert.equal(edge.registry.revoke(clientId), true);
+    const old = await startRelay(options);
+    open.push(() => old.close());
+    await old.revoked;
+    await old.close();
+    assert.equal(existsSync(marker), true);
+
+    const replacement = await enrollRelay({
+      stateDir,
+      host: "127.0.0.1",
+      enrollPort: edge.enrollPort,
+      caPem: edge.caPem,
+      code: edge.registry.createCode("user", "machine"),
+    });
+    assert.notEqual(replacement, clientId);
+    // In the overlap case the relay start has begun but has not finished binding.
+    const starting = failedStart ? undefined : startRelay(options);
+    const link = startGatewayClientLink({
+      socketPath,
+      relayPort: 0,
+      log: (line) => log.push(line),
+    });
+    open.push(() => link.close());
+    assert.equal(await link.ready, false);
+    assert.equal(link.connectionState(), "revoked");
+    if (failedStart) {
+      const port = await listen(net.createServer());
+      await assert.rejects(startRelay({ ...options, port }), {
+        code: "EADDRINUSE",
+      });
+      // A failed start must not clear the last relay's result or restart dials.
+      await sleep(2_200);
+      assert.equal(existsSync(marker), true);
+      assert.equal(link.connectionState(), "revoked");
+      assert.deepEqual(log, [LINE]);
+    }
+
+    const relay = await (starting ?? startRelay(options));
+    open.push(() => relay.close());
+    assert.equal(existsSync(marker), false);
+    await vi.waitFor(() => assert.equal(link.connectionState(), "connected"), {
+      timeout: 6_000,
+    });
+    assert.equal(await link.ready, true);
+    assert.ok(log.includes(`ready as client ${replacement} of user user`));
+  });
+}
+
 test("attached Pandeck and relay learn revocation after the existing link closes; neither keeps dialing", async () => {
   const { edge, clientId, stateDir, socketPath } = await enrolled();
   const run = relayCli(stateDir, socketPath);

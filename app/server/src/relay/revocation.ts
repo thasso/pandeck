@@ -20,11 +20,12 @@ const HELLO = Buffer.alloc(8 + HELLO_HEADER.length);
 HELLO.writeUInt32BE(HELLO_HEADER.length);
 HELLO_HEADER.copy(HELLO, 8);
 
+type Admission = "revoked" | "admitted" | "inconclusive";
 /** undefined means the answer is not complete yet. */
-function revokedModel(bytes: Buffer): boolean | undefined {
+function modelAdmission(bytes: Buffer): Admission | undefined {
   const head = parseResponseHead(bytes);
   if (head.state === "partial") return undefined;
-  if (head.state !== "done" || head.status !== 403) return false;
+  if (head.state !== "done" || head.status !== 403) return "inconclusive";
   const field = (name: string, value: string): boolean => {
     const values = headerValues(head.rawHeaders, name);
     return values.length === 1 && values[0] === value;
@@ -34,16 +35,17 @@ function revokedModel(bytes: Buffer): boolean | undefined {
     !field("content-length", String(MODEL_BODY.length)) ||
     headerValues(head.rawHeaders, "transfer-encoding").length > 0
   )
-    return false;
+    return "inconclusive";
   const body = bytes.subarray(head.end);
-  return body.length < MODEL_BODY.length ? undefined : body.equals(MODEL_BODY);
+  if (body.length < MODEL_BODY.length) return undefined;
+  return body.equals(MODEL_BODY) ? "revoked" : "inconclusive";
 }
 
-function revokedClient(bytes: Buffer): boolean | undefined {
+function clientAdmission(bytes: Buffer): Admission | undefined {
   if (bytes.length < 8) return undefined;
   const size = bytes.readUInt32BE(0);
   if (!size || size > MAX_REPLY - 8 || bytes.readUInt32BE(4) !== 0)
-    return false;
+    return "inconclusive";
   if (bytes.length < 8 + size) return undefined;
   try {
     const head = JSON.parse(
@@ -55,21 +57,23 @@ function revokedClient(bytes: Buffer): boolean | undefined {
       reason?: unknown;
       version?: unknown;
     } | null;
-    return (
-      head?.type === "refused" &&
-      head.reason === REVOKED &&
-      typeof head.version === "string" &&
-      /^gateway-client\/1\.(0|[1-9]\d{0,8})$/.test(head.version)
-    );
+    if (
+      typeof head?.version !== "string" ||
+      !/^gateway-client\/1\.(0|[1-9]\d{0,8})$/.test(head.version)
+    )
+      return "inconclusive";
+    if (head.type === "welcome") return "admitted";
+    if (head.type === "refused" && head.reason === REVOKED) return "revoked";
+    return "inconclusive";
   } catch {
-    return false;
+    return "inconclusive";
   }
 }
 
-function admissionReader(read: (bytes: Buffer) => boolean | undefined) {
+function admissionReader(read: (bytes: Buffer) => Admission | undefined) {
   let bytes = Buffer.alloc(0);
-  return (chunk: Buffer): boolean | undefined => {
-    if (chunk.length + bytes.length > MAX_REPLY) return false;
+  return (chunk: Buffer): Admission | undefined => {
+    if (chunk.length + bytes.length > MAX_REPLY) return "inconclusive";
     bytes = Buffer.concat([bytes, chunk]);
     return read(bytes);
   };
@@ -80,29 +84,29 @@ function probe(
   port: number,
   kind: "model" | "client",
   stop: AbortSignal,
-): Promise<boolean> {
+): Promise<Admission> {
   return new Promise((resolve) => {
-    if (stop.aborted) return resolve(false);
+    if (stop.aborted) return resolve("inconclusive");
     let socket: tls.TLSSocket;
     try {
       // Do not inherit a process-wide TLS verification override.
       socket = tls.connect({ ...options, port, rejectUnauthorized: true });
     } catch {
-      return resolve(false);
+      return resolve("inconclusive");
     }
     let done = false;
     const read = admissionReader(
-      kind === "client" ? revokedClient : revokedModel,
+      kind === "client" ? clientAdmission : modelAdmission,
     );
-    const finish = (revoked: boolean): void => {
+    const finish = (answer: Admission): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       stop.removeEventListener("abort", cancel);
       socket.destroy();
-      resolve(revoked);
+      resolve(answer);
     };
-    const cancel = (): void => finish(false);
+    const cancel = (): void => finish("inconclusive");
     const timer = setTimeout(cancel, PROBE_MS);
     timer.unref();
     stop.addEventListener("abort", cancel, { once: true });
@@ -125,8 +129,9 @@ function probe(
 }
 
 /**
- * At most one pair of probes in flight, plus one coalesced recheck. An
- * application 403 or transport close is only a hint to test admission.
+ * Startup checks the client port first. An application 403 or transport
+ * close can prompt a check of both ports, but does not prove revocation.
+ * At most one check runs at a time, plus one coalesced recheck.
  */
 export function watchRevocation(
   tlsOptions: tls.ConnectionOptions,
@@ -136,56 +141,68 @@ export function watchRevocation(
   let stopped = false;
   let active: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let again = false;
+  let checkBoth = false;
   let nextAt = 0;
   const close = (): void => {
     stopped = true;
     clearTimeout(timer);
     active?.abort();
   };
-  const decide = (confirmed: boolean): void => {
-    if (!confirmed || stopped) return;
+  const decide = (answer: Admission): void => {
+    if (answer !== "revoked" || stopped) return;
     close();
     revoked();
   };
-  const check = (): void => {
-    if (stopped || timer) return;
-    if (active) {
-      again = true;
-      return;
-    }
+  const schedule = (): void => {
+    if (stopped || timer || active) return;
     timer = setTimeout(
       () => {
         timer = undefined;
         const run = new AbortController();
         active = run;
-        again = false;
+        const both = checkBoth;
+        checkBoth = false;
         nextAt = performance.now() + MIN_INTERVAL_MS;
-        void Promise.all([
-          probe(tlsOptions, ports.modelPort, "model", run.signal).then(decide),
-          probe(tlsOptions, ports.clientPort, "client", run.signal).then(
-            decide,
-          ),
-        ]).then(() => {
+        const model = () =>
+          probe(tlsOptions, ports.modelPort, "model", run.signal).then(decide);
+        const client = probe(
+          tlsOptions,
+          ports.clientPort,
+          "client",
+          run.signal,
+        );
+        // Healthy startup doesn't open a request-free model connection. If
+        // the client port can't decide admission, the model port still can.
+        const checks = both
+          ? Promise.all([model(), client.then(decide)])
+          : client.then((answer) =>
+              answer === "inconclusive" ? model() : decide(answer),
+            );
+        void checks.then(() => {
           active = undefined;
-          if (again) check();
+          if (checkBoth) schedule();
         });
       },
       Math.max(0, nextAt - performance.now()),
     );
     timer.unref();
   };
+  const check = (): void => {
+    checkBoth = true;
+    schedule();
+  };
   /** Inspect only the bounded first frame. The pipe still owns flow control. */
   const observeClient = (socket: tls.TLSSocket): void => {
-    const read = admissionReader(revokedClient);
+    const read = admissionReader(clientAdmission);
     const first = (chunk: Buffer): void => {
-      const answer = !stopped && socket.authorized ? read(chunk) : false;
+      const answer =
+        !stopped && socket.authorized ? read(chunk) : "inconclusive";
       if (answer === undefined) return;
       socket.off("data", first);
-      if (answer) decide(true);
+      decide(answer);
     };
     // Record a refusal before the local client can close on receiving it.
     socket.prependListener("data", first);
   };
-  return { check, close, observeClient };
+  return { start: schedule, check, close, observeClient };
 }

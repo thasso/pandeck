@@ -742,21 +742,12 @@ test.each([
     const r = await rig();
     const file = join(r.stateDir, "clients.json");
     const good = readFileSync(file, "utf8");
-    let restoreActive: (() => void) | undefined;
     const change = () => {
-      if (reason === "forbidden") {
-        const inactive = vi
-          .spyOn(r.gateway.clients!.registry, "active")
-          .mockReturnValue(undefined);
-        restoreActive = () => {
-          inactive.mockRestore();
-        };
-      } else writeFileSync(file, "temporarily invalid JSON");
+      if (reason === "forbidden")
+        assert.equal(r.gateway.clients!.registry.revoke(r.clientId), true);
+      else writeFileSync(file, "temporarily invalid JSON");
     };
-    const restore = () => {
-      restoreActive?.();
-      writeFileSync(file, good);
-    };
+    const restore = () => writeFileSync(file, good);
     try {
       assert.match(
         await connectRaw(r, ["x-pandeck-relay-id", rid(1)], change),
@@ -1244,14 +1235,10 @@ test.each([
     );
     const file = join(r.stateDir, "clients.json");
     const good = readFileSync(file, "utf8");
-    const inactive =
-      reason === "forbidden"
-        ? vi
-            .spyOn(r.gateway.clients!.registry, "active")
-            .mockReturnValue(undefined)
-        : undefined;
-    if (!inactive) writeFileSync(file, "temporarily invalid JSON");
     try {
+      if (reason === "forbidden")
+        assert.equal(r.gateway.clients!.registry.revoke(r.clientId), true);
+      else writeFileSync(file, "temporarily invalid JSON");
       const answer = await send(r, "/unknown?q=SENTINEL", {
         direct: true,
         agent,
@@ -1259,7 +1246,6 @@ test.each([
       });
       assert.equal(answer.status, status);
     } finally {
-      inactive?.mockRestore();
       writeFileSync(file, good);
     }
     await r.until(() => r.records().some((row) => row.rid === rid(1)));

@@ -393,7 +393,7 @@ export function startGatewayClientLink(
   let connection: WorkerConnection | undefined;
   let connecting: WorkerConnection | undefined;
   let closing = false;
-  let revoked = false;
+  let revoked: "marker" | "handshake" | undefined;
   let reconciled = false;
   let redial: ReturnType<typeof setTimeout> | undefined;
   const needsLogin = new Map<string, boolean>();
@@ -411,19 +411,23 @@ export function startGatewayClientLink(
     for (const listener of [...stateListeners]) listener(state);
   };
   let resolveReady!: (ok: boolean) => void;
-  const ready = new Promise<boolean>((resolve) => {
-    resolveReady = resolve;
-  });
-  const markRevoked = (): void => {
+  const nextReadiness = () =>
+    new Promise<boolean>((resolve) => {
+      resolveReady = resolve;
+    });
+  let ready = nextReadiness();
+  const markRevoked = (source: NonNullable<typeof revoked>): void => {
     if (closing || revoked) return;
-    revoked = true;
+    revoked = source;
     clearTimeout(redial);
+    redial = undefined;
     serverLeases.clear();
     connection?.end("the client is revoked on the gateway");
     connecting?.end("the client is revoked on the gateway");
     resolveReady(false);
     stateChanged();
     log("this client was revoked on the gateway; re-enroll");
+    if (source === "marker") schedule();
   };
 
   // Client mode from the start: no local account shows before the mirror.
@@ -690,13 +694,14 @@ export function startGatewayClientLink(
           remoteLoginsDisconnected();
         }
         if (revoked) return;
-        if (
-          !closing &&
-          ((refusal?.reason === CLIENT_REVOKED &&
-            GATEWAY_CLIENT_PROTOCOL.compatible(refusal.version)) ||
-            relayRevoked(options.socketPath))
-        )
-          return markRevoked();
+        if (!closing) {
+          if (relayRevoked(options.socketPath)) return markRevoked("marker");
+          if (
+            refusal?.reason === CLIENT_REVOKED &&
+            GATEWAY_CLIENT_PROTOCOL.compatible(refusal.version)
+          )
+            return markRevoked("handshake");
+        }
         if (wasConnected) stateChanged();
         if (closing) return;
         log(`connection ended: ${reason}`);
@@ -708,8 +713,22 @@ export function startGatewayClientLink(
 
   const connect = async (): Promise<void> => {
     redial = undefined;
-    if (closing || revoked) return;
-    if (relayRevoked(options.socketPath)) return markRevoked();
+    if (closing || revoked === "handshake") return;
+    if (relayRevoked(options.socketPath)) {
+      if (revoked === "marker") schedule();
+      else markRevoked("marker");
+      return;
+    }
+    if (revoked === "marker") {
+      // A marker belongs to the last relay run. While it exists, the timer
+      // only checks the file. A successful relay start retires it, so even
+      // a link that started first can try the new relay.
+      revoked = undefined;
+      reconciled = false;
+      ready = nextReadiness();
+      stateChanged();
+      if (closing) return;
+    }
     let opened: WorkerConnection | undefined;
     try {
       opened = await dial();
@@ -775,8 +794,8 @@ export function startGatewayClientLink(
         gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
       );
     } catch (err) {
-      if (revoked) return;
-      if (relayRevoked(options.socketPath)) return markRevoked();
+      if (closing || revoked) return;
+      if (relayRevoked(options.socketPath)) return markRevoked("marker");
       log(`unavailable: ${failure(err)}`);
       // An unpublished dial goes with its failed connect; the redial replaces it.
       if (opened && connection !== opened) opened.end("the connect failed");
@@ -879,7 +898,7 @@ export function startGatewayClientLink(
   };
 
   const schedule = (): void => {
-    if (closing || revoked || redial) return;
+    if (closing || revoked === "handshake" || redial) return;
     redial = setTimeout(() => void connect(), REDIAL_MS);
     redial.unref();
   };
@@ -1797,7 +1816,9 @@ export function startGatewayClientLink(
   });
   let uninstall: () => void = () => {};
   const link: GatewayLink = {
-    ready,
+    get ready() {
+      return ready;
+    },
     connectionState: stateNow,
     onConnectionState(listener) {
       stateListeners.add(listener);
@@ -1872,6 +1893,7 @@ export function startGatewayClientLink(
     async close() {
       if (closing) return;
       closing = true;
+      resolveReady(false);
       serverLeases.clear();
       uninstall();
       uninstallProfileUpdater();

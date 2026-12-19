@@ -919,6 +919,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
       process.umask(umask);
     }
     chmodSync(options.socketPath, 0o600);
+    // Retire the last run's status only after both listeners are ready. A
+    // failed start leaves it in place, keeping Pandeck's dials paused.
     clearRevoked(statusPath);
   } catch (err) {
     revocation.close();
@@ -940,7 +942,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     `client ${identity.clientId}: model on 127.0.0.1:${port}, client protocol on ${options.socketPath}${interception ? ", intercepting the named hosts" : ""}`,
   );
   started = true;
-  checkRevocation();
+  revocation.start();
   let closePromise: Promise<void> | undefined;
   return {
     url: `http://127.0.0.1:${port}`,

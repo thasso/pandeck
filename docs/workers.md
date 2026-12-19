@@ -2318,25 +2318,30 @@ path above.
   edge's certificate for the enrolled address, never a forwarded `Host`: a DNS
   name is the SNI, and an IP sends none and is matched as an IP (Task-1424
   transport amendment).
-  - **Revocation.** The relay checks both gateway ports afresh at startup, after
-    an edge 403 on a model, push or reporting stream, or when it loses an
-    authenticated client-protocol connection. Only one pair of checks runs at
-    once. The model check sends no HTTP bytes, so an upstream provider cannot
-    match the refusal even if its own body says `client_revoked`. The client
-    check sends only the protocol `hello`. The same `refused` frame is also
-    definitive when it is the gateway's first frame on an authenticated client
-    bridge. An explicit admission refusal on either port logs
+  - **Revocation.** At startup the relay checks the client port first. A valid
+    welcome needs no model probe. If the client port cannot decide admission,
+    the relay tries the model port. An edge 403 on a model, push or reporting
+    stream, or the loss of an authenticated client-protocol connection, prompts
+    a fresh check of both ports. Only one check runs at a time. The model probe
+    sends no HTTP bytes, so an upstream provider cannot match the refusal even
+    if its own body says `client_revoked`. The client probe sends only the
+    protocol `hello`. The same `refused` frame is also definitive when it is the
+    gateway's first frame on an authenticated client bridge. An explicit
+    admission refusal on either port logs
     `this client was revoked on the gateway; re-enroll`, publishes a fixed
     owner-only status at `<client socket>.revoked`, and stops `run` with status
     3 after its bounded drain. A reset, timeout, 502, or gateway restart is not
     revocation. The relay does not remove its credentials or re-enroll. Its
     systemd unit uses `RestartPreventExitStatus=3`.
-  - **Pandeck client status.** The server reads that status even if the relay
-    has already exited. It also recognizes the gateway-client handshake refusal
-    on the trusted local Unix socket. It shows "Revoked on gateway. Re-enroll."
-    and stops reconnecting for the life of that Pandeck link. After
-    re-enrolling, start the relay and restart Pandeck's server to create a new
-    link. Other connection failures still retry.
+  - **Pandeck client status.** The server reads the last relay run's marker even
+    if the relay has already exited. It shows "Revoked on gateway. Re-enroll."
+    and checks only that local file every two seconds, without dialing. A
+    successful relay start retires the old marker after both listeners bind.
+    Pandeck can then connect even if it started before the relay. A failed relay
+    start leaves the marker in place. The server also recognizes the
+    gateway-client handshake refusal on the trusted local Unix socket. If it
+    receives that refusal without a valid local marker, it stops reconnecting
+    until Pandeck's server is restarted. Other connection failures still retry.
   - **`git-credential`** (Task-1446, `relay/gitCredential.ts`):
     `relay.js git-credential --socket <relay socket> <operation>` is git's
     credential helper for `https://github.com`, through the relay's own socket.
