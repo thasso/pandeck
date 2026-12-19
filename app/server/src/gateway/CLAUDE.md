@@ -2,7 +2,7 @@
 
 # Credential gateway
 
-Contract: ADR-0005; `docs/workers.md` "Credentials", "Client mode" (registry).
+Contracts: ADR-0005; `docs/workers.md` "Credentials", "Client mode".
 
 - `gateway/` imports only `node:`, itself and closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test` lists import it.
@@ -26,10 +26,10 @@ Contract: ADR-0005; `docs/workers.md` "Credentials", "Client mode" (registry).
   no gateway-built tool errors. Model-port `/mcp` and `/github-git/` need the
   client certificate, no `Origin`, and the MCP token or ticket (hashed); they,
   `tools.*` and `*.api` read the registry user's credential per call. Enrollment
-  collect never writes a token. Vault integration calls: bounded, typed.
-  Installation tokens only read one proven repo. GitHub writes use the user's
-  App token or R0-proven `github-pat` (git: C′-uncovered or PAT-only edge).
-  Parse git framing, never packs.
+  collect never writes a token. Vault calls: bounded, typed. Installation tokens
+  only read one proven repo. GitHub writes use the user's App token or R0-proven
+  `github-pat` (git: C′-uncovered or PAT-only edge). Parse git framing, never
+  packs.
 - Outside the page, only `approveAutomatically` decides enrollment, after a
   devbox proof: a Google token for Coder's client the allow rule admits, still
   before the `notAfter` fixed at token info under the registry lock, once per
