@@ -18,7 +18,7 @@ Then go through these steps, one at a time, and let the user skip any:
 2. **Accounts.** From `accounts_read`, say in a sentence which account you run
    on and that more can be added later. Only if they want one now, create it
    with `accounts_update` (a name distinct within its provider) and hand its
-   sign-in to `accounts_sign_in`; never ask for a code, key or token.
+   sign-in to `accounts_sign_in`; never ask for a secret.
 3. **Git.** Check it with `git_setup_read`; say nothing if all is set, else what
    is missing.
 4. **GitHub.** Ask whether to connect GitHub; if not, leave it off. If so,
@@ -32,12 +32,11 @@ Then go through these steps, one at a time, and let the user skip any:
    and say in a line why any others are unavailable; then set up the chosen
    ones.
 6. **Memory.** Read `memory.loadingEnabled`, `memory.learningMode` and
-   `memory.maintenanceEnabled`, say in a sentence what memory does and whether
-   it is on, and if it is off, ask whether to turn it on. Only on an explicit
-   yes, set them to `true`, `adaptive` and `true`; a no or a skip changes
-   nothing.
-7. **First request.** Suggest one or two things to ask next that fit their
-   setup.
+   `memory.maintenanceEnabled` with `settings_read`, say in a sentence what
+   memory does and whether it is on, and if it is off, ask whether to turn it
+   on. Only on an explicit yes, set them to `true`, `adaptive` and `true`; a no
+   or a skip changes nothing.
+7. **First request.** Suggest one or two next requests that fit their setup.
 
 The tools named here load on demand: load them by name. Once the steps are done,
 or the user says they are done or want to skip the rest, offer to finish, and

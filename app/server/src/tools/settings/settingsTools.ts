@@ -26,6 +26,8 @@ import {
   clearProfilePins,
   listCredentialProfilesWithUsage,
 } from "../../credentialProfileUsage.ts";
+import { gatewayClientPage } from "../../gatewayStatus.ts";
+import { accountSettingsPath } from "@assistant/shared/accountHealth";
 import { errorText } from "../../errors.ts";
 import {
   settingSource,
@@ -601,6 +603,13 @@ const accountsUpdateTool = defineAgentTool<Record<string, unknown>>({
             throw new Error(`provider must be one of ${PROVIDERS.join(", ")}.`);
           if (typeof raw.name !== "string")
             throw new Error("name must be a string.");
+          // A gateway client's accounts are the gateway's: Settings adds one
+          // there, starting its first sign-in on the gateway; this tool cannot.
+          const gateway = gatewayClientPage();
+          if (gateway)
+            throw new Error(
+              `This Pandeck's accounts are kept on its gateway, so this tool cannot add one. The user adds it in Settings (${accountSettingsPath(raw.provider as (typeof PROVIDERS)[number])}), which signs it in on the gateway${gateway.pageOrigin ? `, or on the gateway's page (${gateway.pageOrigin})` : ""}.`,
+            );
           const created = createCredentialProfile({
             name: raw.name,
             provider: raw.provider as (typeof PROVIDERS)[number],
