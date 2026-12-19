@@ -33,7 +33,6 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import tls from "node:tls";
@@ -82,6 +81,7 @@ import {
   startGoogleOAuthFake,
   type GoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   WorkerConnection,
   WorkerMethodError,
@@ -115,7 +115,7 @@ import {
 } from "./vaultServer.ts";
 import { selfSignedIdentity } from "./x509.ts";
 
-const root = mkdtempSync(join(tmpdir(), "vault-int-"));
+const root = makeShortSocketDir();
 const vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
   "localhost",
   "127.0.0.1",

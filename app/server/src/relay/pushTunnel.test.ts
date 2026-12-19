@@ -18,7 +18,6 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import tls from "node:tls";
@@ -34,6 +33,7 @@ import {
   writeRaceFree,
   type RawClient,
 } from "../test/gitPushRaw.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import { PUSH_ALPN } from "./gitPushPath.ts";
 import { sniffPush } from "./pushTunnel.ts";
 import { loadInterceptCa, type InterceptCa } from "./interceptCa.ts";
@@ -86,7 +86,7 @@ const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 const tlsState = edgeTlsFor(["127.0.0.1", "localhost"], undefined);
 
-const root = mkdtempSync(join(tmpdir(), "relay-push-"));
+const root = makeShortSocketDir();
 let interceptCa: InterceptCa;
 beforeAll(() => {
   interceptCa = loadInterceptCa(mkdtempSync(join(root, "ca-")));

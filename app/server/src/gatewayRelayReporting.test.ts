@@ -31,6 +31,7 @@ import type { RunningRelay } from "./relay/relay.ts";
 import { createObservations, type Observation } from "./relay/observations.ts";
 import { createModelTraffic } from "./relay/modelTraffic.ts";
 import { MACHINE_PLACEHOLDER } from "./relay/credentialClass.ts";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 
 // Captured before any case can stub it, so a stub always delegates to the
 // real resolver, never to an earlier stub that is still installed.
@@ -168,7 +169,7 @@ async function rig(
     relayPort?: number;
   } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "relay-real-edge-"));
+  const root = makeShortSocketDir();
   const stateDir = join(root, "edge");
   const dir = join(root, "relay");
   const events = new EventEmitter();

@@ -14,6 +14,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 import type { Payload } from "./workerProtocol/codec.ts";
 
 const home = mkdtempSync(join(tmpdir(), "gateway-client-tools-home-"));
@@ -65,7 +66,7 @@ type Handler = (payload: Payload) => Promise<Payload>;
  * version current at accept time, so a test can make the next dial older.
  */
 async function stubEdge(handlers: Record<string, Handler>) {
-  const dir = mkdtempSync(join(tmpdir(), "stub-edge-tools-"));
+  const dir = makeShortSocketDir();
   const socketPath = join(dir, "edge.sock");
   const state = {
     version: "gateway-client/1.13",

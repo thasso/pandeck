@@ -16,7 +16,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import tls from "node:tls";
@@ -34,6 +33,7 @@ import {
   startFakeUpstreams,
   type FakeUpstreams,
 } from "../test/gatewayFixtures.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import { encodeControlFrame, encodeMessage } from "../workerProtocol/codec.ts";
 import {
   WorkerConnection,
@@ -67,7 +67,7 @@ import type { LoginDrivers, LoginRun } from "./vaultPort.ts";
 import { startVaultServer, type RunningVaultServer } from "./vaultServer.ts";
 import { selfSignedIdentity, type PinnedIdentity } from "./x509.ts";
 
-const root = mkdtempSync(join(tmpdir(), "vault-link-"));
+const root = makeShortSocketDir();
 let upstreams: FakeUpstreams;
 let vaultId: PinnedIdentity;
 let edgeId: PinnedIdentity;
