@@ -2411,6 +2411,23 @@ aggregate review moved to the detail page, so the line never compacts into
 unlabeled icons at a 320 px rail or a 390 px phone; it truncates with its full
 text as a tooltip and in the row's accessible name.
 
+**A Start review job speaks through the same line and action.**
+`pullRequestRow(item, job)` (beside `pullRequestTurn`) is the row's one source:
+the group and the blocker chip are ALWAYS the turn's, so a job never moves a row
+between groups. A job for the row's CURRENT head (the newest job for the pull
+request, compared with the inventory's `headSha`) replaces the line and the
+action:
+
+| Job                              | Line                                                                           | Action                                                                |
+| -------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| queued / preparing / starting    | Review queued / Preparing review checkout / Starting review session, busy icon | **Open** (the detail page shows progress)                             |
+| started                          | Review session started                                                         | **Open review** (opens that session; nothing navigates by itself)     |
+| refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                             |
+| refused or failed, not retryable | the same                                                                       | the turn's own (**Review** / **Open review** of the draft / **Open**) |
+
+A job for an older head is history and says nothing on the row. The job adds no
+chip and no second action.
+
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`
 (`owner/repo`) the item now carries. It is what every React key,
@@ -3172,14 +3189,14 @@ exists is forgotten, and fails the job, not retryable, when the user deleted it.
 **On the client.** Jobs travel on the `pullRequestReviewJobs` state topic
 (`docs/state-sync.md`), held on every surface because a job's outcome is
 announced wherever the user is. The mutation replies carry the one job, never a
-list. The list row shows the newest job for the pull request as a signal
-(spinner while in flight, the reason in its title) with **Retry review** when
-retryable; the detail page shows it as a line under Sessions, a failure as an
-`ErrorNote` with Retry and the session link. Nothing navigates. A job that
-SETTLES while held raises one toast naming the pull request: started carries
-**Open session**; a refusal or failure says why, except while that pull
-request's detail page is open and claims it (`lib/messageArrival.ts`). Jobs
-already settled in the first snapshot raise nothing.
+list. The list row states a job for its current head in its one line and one
+action ("The row says one thing" above); the detail page shows it as a line
+under Sessions, a failure as an `ErrorNote` with Retry and the session link.
+Nothing navigates. A job that SETTLES while held raises one toast naming the
+pull request: started carries **Open session**; a refusal or failure says why,
+except while that pull request's detail page is open and claims it
+(`lib/messageArrival.ts`). Jobs already settled in the first snapshot raise
+nothing.
 
 #### Storage
 

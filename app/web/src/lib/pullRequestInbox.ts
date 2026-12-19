@@ -23,6 +23,11 @@ import type {
   TaskSummary,
   WorktreeRecord,
 } from "@assistant/shared";
+import {
+  pullRequestReviewJobInFlight,
+  type PullRequestReviewJob,
+  type PullRequestReviewJobState,
+} from "@assistant/shared/pullRequestReviewJobs";
 import type { LoadState } from "./loadState.ts";
 import {
   failed,
@@ -555,6 +560,114 @@ function reviewedTurn(
       : "You commented · your decision unknown",
     item,
   );
+}
+
+/**
+ * The row's ONE action, by what decided it: A3's turn (`review`, else `open`),
+ * or the user's own Start review job (`open-session`, `retry`).
+ */
+type PullRequestRowAction =
+  | { kind: "review" }
+  | { kind: "open" }
+  | { kind: "open-session"; sessionId: string }
+  | { kind: "retry"; jobId: string };
+
+/** The line's tone: the turn's own, or the job's where one speaks. */
+export type PullRequestRowTone = "turn" | "progress" | "success" | "failure";
+
+/**
+ * What a list row shows: the group and blocker are always the turn's; the
+ * line and the action are the turn's unless a Start review job for the
+ * CURRENT head speaks (`docs/pull-requests.md`, "Inbox rows").
+ */
+export interface PullRequestRowView {
+  turn: PullRequestTurn;
+  /** The ONE line. */
+  line: string;
+  /** The line's full text, for its tooltip: a failure's whole reason. */
+  title: string;
+  tone: PullRequestRowTone;
+  /** A job in flight: the line leads with the busy icon. */
+  busy: boolean;
+  action: PullRequestRowAction;
+}
+
+const IN_FLIGHT_LINE: Partial<Record<PullRequestReviewJobState, string>> = {
+  queued: "Review queued",
+  preparing: "Preparing review checkout",
+  starting: "Starting review session",
+};
+
+/** A reason's first sentence, without its full stop: the line truncates the rest. */
+function shortReason(reason: string | undefined): string | undefined {
+  const first = reason
+    ?.trim()
+    .split(/(?<=[.!?])\s+/)[0]
+    ?.replace(/\.$/, "");
+  return first || undefined;
+}
+
+/**
+ * One row of the inbox, from its pull request and that pull request's newest
+ * Start review job. A job never moves a row between groups and never hides the
+ * blocker; for the current head it replaces the line and the action:
+ *  - in flight: its stage, busy, and Open (the detail page shows progress);
+ *  - started: "Review session started", and Open review opens that session;
+ *  - refused or failed: "Review failed · reason", and Retry where the server
+ *    says a retry may help, else the turn's own action.
+ * A job for an older head is history and says nothing here.
+ */
+export function pullRequestRow(
+  item: PullRequestInventoryItem,
+  job?: PullRequestReviewJob,
+  now = Date.now(),
+): PullRequestRowView {
+  const turn = pullRequestTurn(item, now);
+  const own: PullRequestRowAction =
+    turn.action === "review" ? { kind: "review" } : { kind: "open" };
+  const base: PullRequestRowView = {
+    turn,
+    line: turn.line,
+    title: turn.line,
+    tone: "turn",
+    busy: false,
+    action: own,
+  };
+  if (!job || !item.headSha || job.headSha !== item.headSha.toLowerCase())
+    return base;
+  if (pullRequestReviewJobInFlight(job.state)) {
+    const line = IN_FLIGHT_LINE[job.state] ?? "Review queued";
+    return {
+      ...base,
+      line,
+      title: line,
+      tone: "progress",
+      busy: true,
+      action: { kind: "open" },
+    };
+  }
+  if (job.state === "started") {
+    const line = "Review session started";
+    return {
+      ...base,
+      line,
+      title: line,
+      tone: "success",
+      // `started` always names its session; without one there is nothing
+      // to open but the page.
+      action: job.sessionId
+        ? { kind: "open-session", sessionId: job.sessionId }
+        : { kind: "open" },
+    };
+  }
+  const reason = shortReason(job.reason);
+  return {
+    ...base,
+    line: reason ? `Review failed · ${reason}` : "Review failed",
+    title: job.reason ? `Review failed · ${job.reason}` : "Review failed",
+    tone: "failure",
+    action: job.retryable ? { kind: "retry", jobId: job.id } : own,
+  };
 }
 
 /** Which turn group a pull request belongs to (`pullRequestTurn`). */

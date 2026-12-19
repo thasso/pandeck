@@ -1087,6 +1087,7 @@ function SidebarImpl({
               reviewing={reviewingPullRequest}
               reviewJobs={pullRequestReviewJobs}
               onRetryReviewJob={onRetryPullRequestReviewJob}
+              onOpenSession={onSelect}
             />
           ) : section === "schedules" ? (
             <SchedulesBrowser

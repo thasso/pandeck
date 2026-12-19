@@ -1,7 +1,8 @@
 /**
  * The web half of Start review's job model (`docs/pull-requests.md`, "Start
  * review"): which job a pull request shows, and the words for its state. Pure,
- * so the list row, the detail page and the toast say the same thing.
+ * so the detail page and the toast say the same thing; the list row's line is
+ * `pullRequestRow` in `pullRequestInbox.ts`.
  */
 import type { PullRequestInventoryItem } from "@assistant/shared";
 import {
@@ -50,11 +51,9 @@ export function reviewJobFor(
   return latestReviewJobs(jobs).get(pullRequestRowId(item));
 }
 
-export type ReviewJobTone = "progress" | "success" | "failure";
+type ReviewJobTone = "progress" | "success" | "failure";
 
 export interface ReviewJobPresentation {
-  /** One or two words, for the row's signal. */
-  short: string;
   /** The sentence the detail page states. */
   sentence: string;
   tone: ReviewJobTone;
@@ -67,7 +66,7 @@ function shortSha(sha: string): string {
   return sha.slice(0, 7);
 }
 
-/** What a job's state says, short and long. */
+/** What a job's state says on the detail page. */
 export function reviewJobPresentation(
   job: PullRequestReviewJob,
 ): ReviewJobPresentation {
@@ -78,7 +77,6 @@ export function reviewJobPresentation(
   switch (job.state) {
     case "queued":
       return {
-        short: "Review queued",
         sentence: `Review of ${head} is queued.`,
         tone: "progress",
         inFlight,
@@ -86,7 +84,6 @@ export function reviewJobPresentation(
       };
     case "preparing":
       return {
-        short: "Preparing review",
         sentence: `Preparing the checkout at ${head} for review…`,
         tone: "progress",
         inFlight,
@@ -94,7 +91,6 @@ export function reviewJobPresentation(
       };
     case "starting":
       return {
-        short: "Starting review",
         sentence: `Starting the review session at ${head}…`,
         tone: "progress",
         inFlight,
@@ -102,7 +98,6 @@ export function reviewJobPresentation(
       };
     case "started":
       return {
-        short: "Review started",
         sentence: `Review of ${head} started.`,
         tone: "success",
         inFlight,
@@ -110,7 +105,6 @@ export function reviewJobPresentation(
       };
     case "refused":
       return {
-        short: "Review refused",
         sentence: job.reason ?? `Review of ${head} was refused.`,
         tone: "failure",
         inFlight,
@@ -118,7 +112,6 @@ export function reviewJobPresentation(
       };
     case "failed":
       return {
-        short: "Review failed",
         sentence: job.reason ?? `Review of ${head} failed.`,
         tone: "failure",
         inFlight,

@@ -157,6 +157,7 @@ const JOB_REASONS: Partial<Record<PullRequestReviewJobState, string>> = {
 function reviewJobFixture(
   item: PullRequestInventoryItem,
   state: PullRequestReviewJobState,
+  patch: Partial<PullRequestReviewJob> = {},
 ): PullRequestReviewJob {
   const reason = JOB_REASONS[state];
   return {
@@ -178,14 +179,25 @@ function reviewJobFixture(
       : {}),
     createdAt: NOW - 60_000,
     updatedAt: NOW - 30_000,
+    ...patch,
   };
 }
 
-const MIXED: PullRequestReviewJobState[] = [
-  "queued",
-  "preparing",
-  "started",
-  "failed",
+/** Every row outcome, one per open row: each stage, started, and both failures. */
+const MIXED: [PullRequestReviewJobState, Partial<PullRequestReviewJob>?][] = [
+  ["queued"],
+  ["preparing"],
+  ["starting"],
+  ["started"],
+  ["failed"],
+  [
+    "refused",
+    {
+      reason:
+        "The pull request moved to a new head before its review started. Start review on the new head.",
+      retryable: false,
+    },
+  ],
 ];
 
 function reviewJobsFor(
@@ -195,8 +207,9 @@ function reviewJobsFor(
   if (job === "none") return [];
   if (job === "mixed")
     return items
+      .filter((item) => item.state === "open" && !item.draft && !item.stale)
       .slice(0, MIXED.length)
-      .map((item, index) => reviewJobFixture(item, MIXED[index]!));
+      .map((item, index) => reviewJobFixture(item, ...MIXED[index]!));
   return items[0] ? [reviewJobFixture(items[0], job)] : [];
 }
 
@@ -387,6 +400,7 @@ export function PullRequestStory({
               reviewJob,
             )}
             onRetryReviewJob={() => {}}
+            onOpenSession={() => {}}
           />
         ) : (
           <PullRequestActionsProvider
@@ -649,10 +663,16 @@ export const DetailConversationError: Story = {
 export const DetailLoading: Story = {
   args: { surface: "detail", frameWidth: 760, detailState: "loading" },
 };
-/** Start review jobs on the rows: queued, preparing, started, failed with Retry. */
-export const BrowserReviewJobs: Story = { args: { reviewJob: "mixed" } };
+/**
+ * Start review jobs on the rows, in each line and action: queued, preparing
+ * and starting (Open), started (Open review), failed (Retry), and a refusal
+ * a retry cannot help (the turn's own action).
+ */
+export const BrowserReviewJobs: Story = {
+  args: { browserState: "turns", reviewJob: "mixed" },
+};
 export const BrowserReviewJobsPhone: Story = {
-  args: { frameWidth: 390, reviewJob: "mixed" },
+  args: { frameWidth: 390, browserState: "turns", reviewJob: "mixed" },
   ...phone,
 };
 /** Start review beside Customize…, no job yet. */
