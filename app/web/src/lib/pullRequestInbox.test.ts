@@ -17,6 +17,7 @@ import {
   normalizePullRequestGroupBy,
   pullRequestReasonFilters,
   pullRequestTurn,
+  pullRequestRow,
   type PullRequestGroupId,
   type PullRequestTurnKind,
   pullRequestReasons,
@@ -37,6 +38,10 @@ import {
   resolveJoinRows,
   PULL_REQUEST_GROUPS,
 } from "./pullRequestInbox.ts";
+import type {
+  PullRequestReviewJob,
+  PullRequestReviewJobState,
+} from "@assistant/shared/pullRequestReviewJobs";
 import { failed, loading, ready, refreshing } from "./loadState.ts";
 
 function pr(
@@ -695,6 +700,175 @@ describe("whose turn", () => {
         expect(item.viewerReview?.standing?.verdict).toBe("approved");
       if (item.stale) expect(turn.group).toBe("other");
     }
+  });
+});
+
+describe("the row: turn, or this head's Start review job", () => {
+  const HEAD = "a".repeat(40);
+  // A review asked of you: "Your turn", with the Review action, and failing
+  // CI as the blocker the line does not say.
+  const asked = pr({
+    mine: false,
+    author: "alex",
+    reviewRequested: true,
+    headSha: HEAD.toUpperCase(),
+    ci: { state: "failure", total: 1 },
+  });
+  function job(
+    state: PullRequestReviewJobState,
+    patch: Partial<PullRequestReviewJob> = {},
+  ): PullRequestReviewJob {
+    return {
+      id: `job-${state}`,
+      projectId: "pa",
+      provider: "forgejo",
+      repositoryKey: "acme/pa",
+      number: 7,
+      headSha: HEAD,
+      title: "Add the Pull Requests view",
+      state,
+      retryable: true,
+      createdAt: 1,
+      updatedAt: 1,
+      ...patch,
+    };
+  }
+
+  it("without a job is the turn's own line and action", () => {
+    const row = pullRequestRow(asked);
+    const turn = pullRequestTurn(asked);
+    expect(row).toMatchObject({
+      line: turn.line,
+      tone: "turn",
+      busy: false,
+      action: { kind: "review" },
+    });
+    expect(
+      pullRequestRow(pr({ review: { changesRequested: false } })).action,
+    ).toEqual({
+      kind: "open",
+    });
+  });
+
+  it("states each in-flight stage, busy, with Open", () => {
+    const lines = {
+      queued: "Review queued",
+      preparing: "Preparing review checkout",
+      starting: "Starting review session",
+    } as const;
+    for (const [state, line] of Object.entries(lines)) {
+      expect(
+        pullRequestRow(asked, job(state as PullRequestReviewJobState)),
+      ).toMatchObject({
+        line,
+        tone: "progress",
+        busy: true,
+        action: { kind: "open" },
+      });
+    }
+  });
+
+  it("offers a started job's session, never opening it", () => {
+    expect(
+      pullRequestRow(asked, job("started", { sessionId: "s-1" })),
+    ).toMatchObject({
+      line: "Review session started",
+      tone: "success",
+      busy: false,
+      action: { kind: "open-session", sessionId: "s-1" },
+    });
+    // Nothing to open but the page.
+    expect(pullRequestRow(asked, job("started")).action).toEqual({
+      kind: "open",
+    });
+  });
+
+  it("states a failure with its reason's first sentence, and Retry where it may help", () => {
+    const reason =
+      "The checkout on retry-backoff has uncommitted changes. Commit or stash them, then retry.";
+    for (const state of ["failed", "refused"] as const) {
+      const row = pullRequestRow(asked, job(state, { reason }));
+      expect(row).toMatchObject({
+        line: "Review failed · The checkout on retry-backoff has uncommitted changes",
+        title: `Review failed · ${reason}`,
+        tone: "failure",
+        action: { kind: "retry", jobId: `job-${state}` },
+      });
+    }
+    expect(pullRequestRow(asked, job("failed")).line).toBe("Review failed");
+  });
+
+  it("falls back to the turn's action where a retry cannot help", () => {
+    const notRetryable = job("refused", {
+      reason: "#7 was closed before its review started.",
+      retryable: false,
+    });
+    expect(pullRequestRow(asked, notRetryable)).toMatchObject({
+      line: "Review failed · #7 was closed before its review started",
+      action: { kind: "review" },
+    });
+    const own = pr({ review: { changesRequested: false }, headSha: HEAD });
+    expect(pullRequestRow(own, notRetryable).action).toEqual({ kind: "open" });
+  });
+
+  it("never moves the row between groups or drops the blocker", () => {
+    const turn = pullRequestTurn(asked);
+    expect(turn.blocker).toBe("CI failed");
+    for (const state of [
+      "queued",
+      "preparing",
+      "starting",
+      "started",
+      "refused",
+      "failed",
+    ] as const) {
+      const row = pullRequestRow(asked, job(state, { sessionId: "s-1" }));
+      expect(row.turn.group).toBe(turn.group);
+      expect(row.turn.blocker).toBe("CI failed");
+    }
+  });
+
+  it("lets a job for an older head say nothing", () => {
+    const older = job("failed", { headSha: "b".repeat(40) });
+    expect(pullRequestRow(asked, older)).toEqual(pullRequestRow(asked));
+    // A row whose head is unknown cannot prove the job is for it.
+    const { headSha: _head, ...unknownHead } = asked;
+    expect(pullRequestRow(unknownHead, job("queued")).busy).toBe(false);
+  });
+
+  it("keeps a terminal row's cleanup line and action under a current-head job", () => {
+    for (const state of ["merged", "closed"] as const) {
+      const done = pr({ state, worktreeId: "wt", headSha: HEAD });
+      for (const jobState of ["queued", "started", "failed"] as const) {
+        const row = pullRequestRow(
+          done,
+          job(jobState, { sessionId: "s-1", reason: "It broke." }),
+        );
+        expect(row).toEqual(pullRequestRow(done));
+        expect(row.line).toMatch(/· a local worktree still holds it$/);
+        expect(row.turn.group).toBe("cleanup");
+      }
+    }
+  });
+
+  it("lets a current-head job speak on a stale row, which stays in Other", () => {
+    const lastKnown = pr({
+      ...asked,
+      stale: { observedAt: Date.now() - 3 * 3_600_000, reason: "failed" },
+    });
+    expect(pullRequestRow(lastKnown).line).toMatch(/^Last known /);
+    expect(pullRequestRow(lastKnown, job("preparing"))).toMatchObject({
+      line: "Preparing review checkout",
+      busy: true,
+      action: { kind: "open" },
+      turn: { group: "other", kind: "stale" },
+    });
+    expect(
+      pullRequestRow(lastKnown, job("failed", { reason: "No checkout." })),
+    ).toMatchObject({
+      line: "Review failed · No checkout",
+      action: { kind: "retry", jobId: "job-failed" },
+    });
   });
 });
 

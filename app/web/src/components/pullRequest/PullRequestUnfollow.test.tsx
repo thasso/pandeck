@@ -99,6 +99,9 @@ function render(item: PullRequestInventoryItem) {
         }}
         onStartSession={() => {}}
         onReview={() => {}}
+        onStartReview={() => {}}
+        onRetryReviewJob={() => {}}
+        reviewJobs={[]}
       >
         <PullRequestDetailPage
           target={{

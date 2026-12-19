@@ -147,8 +147,8 @@ import {
   firstSendEngine,
   type FirstSendRefusal,
   type FirstSendRequest,
-  type PersonaGate,
 } from "./harnesses/firstSend.ts";
+import { developerWorktreeRefusal, runFirstSend } from "./firstSendFlow.ts";
 import { sessionRuntime } from "./session/runtimeInstance.ts";
 import {
   attachRuntimeView as attachRuntimeViewToTransport,
@@ -230,7 +230,6 @@ import { deleteCancelledWorkflowRun } from "./workflow/runCleanup.ts";
 import {
   applySessionContext,
   resolveSessionContext,
-  sessionContextEvidence,
   type SessionContextRequest,
 } from "./sessionContext.ts";
 import { publishSkillLibrary } from "./skills/skillLibrary.ts";
@@ -1758,125 +1757,65 @@ export class Connection implements Viewer {
    * mode are fixed exactly when the conversation starts.
    */
   private async handleFirstSend(msg: FirstSendRequest): Promise<void> {
-    const engine = firstSendEngine(msg.harness);
-    if (engine.disabled()) return;
+    // A switched-off engine's sends are ignored outright.
+    if (firstSendEngine(msg.harness).disabled()) return;
     // Reject a bad id before ANY side effect, even where the engine mints the
     // session's own: the message shape stays constrained.
     if (!isSafeId(msg.id)) {
       this.rejectBadId();
       return;
     }
-    const heldId = engine.admitId(msg);
-    if (heldId) {
-      this.refuseFirstSend(msg, heldId);
-      return;
-    }
-    if (!this.guardFirstSendPersona(msg.agentType, engine.personaGate)) return;
-    const pendingAccount = engine.account(msg);
-    // The client is already on this session's surface: the send commits this
-    // connection to viewing it, in arrival order — claimed before the FIRST
-    // await (the model lookup included), never after one.
-    const ticket = this.claimViewRequest(
-      engine.takesClientId ? msg.id : undefined,
-    );
-    const admitted = await pendingAccount;
-    if ("refusal" in admitted) {
-      this.refuseFirstSend(msg, admitted.refusal);
-      return;
-    }
-    const prepared = await engine.prepare(msg, admitted.profileId);
-    if ("refusal" in prepared) {
-      this.refuseFirstSend(msg, prepared.refusal);
-      return;
-    }
-    const staged = await this.resolveWorktreeContext(msg.worktreeId);
-    if (staged === undefined) return;
-    // "+ New worktree": provision BEFORE creating the session, so the session is
-    // born with the right cwd. A failure ends the send here — no session, no turn.
-    const provisioned = staged
-      ? null
-      : await this.provisionFirstSendWorktree(msg);
-    if (provisioned === undefined) return;
-    const worktree = staged ?? provisioned?.worktree ?? null;
-    if (!this.guardDeveloperWorktree(msg.agentType, worktree)) return;
-    // Resolved BEFORE creation and applied after: the frozen evidence and the
-    // attachments it promises then come from one resolution (`sessionContext.ts`).
-    const firstSendContext = resolveSessionContext(
-      sessionContextRequest(msg, worktree),
-    );
-    const created = await prepared.create({
-      worktree,
-      evidence: sessionContextEvidence(firstSendContext, {
-        hasAttachments: Boolean(msg.attachments?.length),
-      }),
+    let ticket: ReturnType<Connection["claimViewRequest"]> | undefined;
+    const live = await runFirstSend(msg, {
+      // The client is already on this session's surface: the send commits
+      // this connection to viewing it, in arrival order — claimed before the
+      // FIRST await (the model lookup included), never after one.
+      claimView: (clientId) => {
+        ticket = this.claimViewRequest(clientId);
+      },
+      refuse: (refusal) => this.refuseFirstSend(msg, refusal),
+      stagedWorktree: (worktreeId) => this.resolveWorktreeContext(worktreeId),
+      provisionWorktree: (send) => this.provisionFirstSendWorktree(send),
+      admitWorktree: (agentType, worktree) =>
+        this.guardDeveloperWorktree(agentType, worktree),
+      // The client learns of the session from `created` and its turn; a
+      // refusal after creation names it on the session (`onSession`).
+      creating: () => undefined,
+      sessionExists: () => undefined,
+      created: (session, provision) => {
+        // The prompt below runs whether or not this connection still views
+        // the session: a newer navigation keeps its view, the send is not lost.
+        if (ticket) this.viewIfCurrent(ticket, session);
+        // The genesis card goes in before the first prompt: the checkout
+        // really did precede the session, and live + durable then render the
+        // same order.
+        if (provision) recordWorktreeProvisionForHost(session, provision);
+      },
+      contextApplied: (session, context, taskLinked) => {
+        if (context.kind === "task" && taskLinked)
+          this.viewing?.broadcastState();
+        if (context.kind === "project") {
+          session.broadcastState();
+          this.send({
+            type: "contextInfo",
+            sessionId: session.sessionId,
+            info: session.contextInfo(),
+          });
+        }
+      },
+      prompted: () => undefined,
+      promptFailed: (session, err) =>
+        this.send({
+          type: "error",
+          message: `Failed to send prompt: ${errorText(err)}`,
+          target: { type: "session", id: session.id },
+          ...(msg.clientRequestId !== undefined
+            ? { failedPromptClientRequestId: msg.clientRequestId }
+            : {}),
+        }),
     });
-    if ("refusal" in created) {
-      this.refuseFirstSend(msg, created.refusal);
-      return;
-    }
-    const { live, ref } = created;
-    // The prompt below runs whether or not this connection still views the
-    // session: a newer navigation keeps its view, the send is not lost.
-    this.viewIfCurrent(ticket, live);
-    // The genesis card goes in before the first prompt: the checkout really did
-    // precede the session, and live + durable then render the same order.
-    if (provisioned)
-      recordWorktreeProvisionForHost(live, provisioned.provision);
-    // The staged Task/Project/knowledge context: its links, and what the agent
-    // sees of it.
-    const attachments = msg.attachments ? [...msg.attachments] : [];
-    const started = await applySessionContext(firstSendContext, ref);
-    attachments.push(...started.attachments);
-    if (firstSendContext.kind === "task" && started.taskId) {
-      this.viewing?.broadcastState();
-    }
-    if (firstSendContext.kind === "project") {
-      live.broadcastState();
-      this.send({
-        type: "contextInfo",
-        sessionId: live.sessionId,
-        info: live.contextInfo(),
-      });
-    }
-    // Driven through the runtime so the user entry is appended to the log. The
-    // human's own text is what the log keeps: user files AND started context
-    // both ride to the model as attachments, never spliced into the prompt.
-    await promptRuntimeSession(live, msg.text, {
-      ...(msg.clientRequestId !== undefined
-        ? { clientRequestId: msg.clientRequestId }
-        : {}),
-      attachments,
-    }).catch((err) =>
-      this.send({
-        type: "error",
-        message: `Failed to send prompt: ${errorText(err)}`,
-        target: { type: "session", id: live.id },
-        ...(msg.clientRequestId !== undefined
-          ? { failedPromptClientRequestId: msg.clientRequestId }
-          : {}),
-      }),
-    );
     // Now that the session has a turn, refresh the sidebar so it appears.
-    publishSessionRowsNow();
-  }
-
-  /**
-   * The persona creation guard of a first send, by the gate its engine names
-   * (`harnesses/firstSend.ts`): pi's environment availability, or, for a
-   * Claude session, only the server-owned personas refused, which a crafted
-   * send must not be able to create.
-   */
-  private guardFirstSendPersona(
-    agentType: AgentType,
-    gate: PersonaGate,
-  ): boolean {
-    if (gate === "available") return this.guardKind(agentType);
-    if (isOrdinarilyCreatableAgentType(agentType)) return true;
-    this.send({
-      type: "error",
-      message: `The "${String(agentType)}" agent cannot be created.`,
-    });
-    return false;
+    if (live) publishSessionRowsNow();
   }
 
   /**
@@ -4625,12 +4564,9 @@ export class Connection implements Viewer {
     agentType: AgentType,
     worktree: { id: string } | null,
   ): boolean {
-    if (agentType !== "developer" || worktree) return true;
-    this.send({
-      type: "error",
-      message:
-        "Developer sessions run in a worktree — pick a worktree and try again.",
-    });
+    const refusal = developerWorktreeRefusal(agentType, worktree);
+    if (!refusal) return true;
+    this.send({ type: "error", message: refusal.message });
     return false;
   }
 

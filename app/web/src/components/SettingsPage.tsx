@@ -77,6 +77,11 @@ import {
 } from "@assistant/shared";
 import type { UsageIndicator } from "@assistant/shared/usage";
 import {
+  DEFAULT_PULL_REQUEST_REVIEW_PROMPT_TEMPLATE,
+  PULL_REQUEST_REVIEW_PROMPT_PLACEHOLDERS,
+  PULL_REQUEST_REVIEW_PROMPT_TEMPLATE_MAX_CHARS,
+} from "@assistant/shared/pullRequestReviewJobs";
+import {
   normalizeOpenAiCompatibleBaseUrl,
   openAiCompatibleBaseUrlError,
 } from "@assistant/shared/openAiCompatibleValidation";
@@ -179,6 +184,7 @@ import {
 } from "./SettingSourceAdornment.tsx";
 import {
   MERGE_STRATEGY_LABELS,
+  REVIEW_PERSONA_LABELS,
   NO_SETTING_SOURCES,
   type GatewayReplaceOutcome,
   type SettingOverrideAction,
@@ -2211,7 +2217,118 @@ function PrAgentSection({ models, settings, onWrite }: AgentSectionProps) {
 
         {models.length === 0 && <NoModelsNote />}
       </SettingsCard>
+
+      <PullRequestReviewDefaults
+        models={models}
+        settings={settings}
+        onWrite={onWrite}
+      />
     </div>
+  );
+}
+
+/**
+ * Start review's saved defaults (`docs/pull-requests.md`, "Start review"):
+ * the review session's runtime, persona and prompt, chosen once. Until they
+ * are saved, Start review opens the review draft instead, which is where a
+ * runtime is chosen at all.
+ */
+function PullRequestReviewDefaults({
+  models,
+  settings,
+  onWrite,
+}: AgentSectionProps) {
+  const review = settings.pullRequestReview;
+  const save = (patch: Partial<typeof review>) =>
+    onWrite(leafWrites("pullRequestReview", patch));
+  const runnable =
+    review.provider.trim() !== "" && review.modelId.trim() !== "";
+  return (
+    <>
+      <h2 className="mt-8 text-sm font-semibold">Start review</h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        Start review on a pull request prepares its checkout and starts a review
+        session there in the background, with the choices below. Customize…
+        opens the review draft instead, to choose for one review.
+      </p>
+      <SettingsCard className="mt-6">
+        <PreferenceToggle
+          settingPath="pullRequestReview.defaultsSaved"
+          label="Start review uses these defaults"
+          description={
+            runnable
+              ? "While off, Start review opens the review draft."
+              : "Choose a review model first. Until then Start review opens the review draft."
+          }
+          checked={review.defaultsSaved && runnable}
+          disabled={!runnable}
+          onChange={(defaultsSaved) => save({ defaultsSaved })}
+        />
+        <AgentModelFields
+          settingSlot="pullRequestReview"
+          models={models}
+          provider={review.provider}
+          modelId={review.modelId}
+          thinkingLevel={review.thinkingLevel}
+          credentialProfileId={review.credentialProfileId}
+          modelLabel="Review model"
+          // A session start refuses an unusable account rather than moving
+          // to another, as the review draft does.
+          accountFallback={false}
+          allowAutomatic
+          onChange={(change) =>
+            onWrite(modelSlotWrites("pullRequestReview", change))
+          }
+        />
+        <Field label="Persona" settingPath="pullRequestReview.agentType">
+          <NativeSelect
+            value={review.agentType}
+            onChange={(event) =>
+              save({
+                agentType: event.target.value as typeof review.agentType,
+              })
+            }
+            className="w-full"
+          >
+            {Object.entries(REVIEW_PERSONA_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </NativeSelect>
+        </Field>
+        <Field label="Agent" settingPath="pullRequestReview.agent">
+          <Input
+            value={review.agent}
+            onChange={(event) => save({ agent: event.target.value })}
+            placeholder="The persona's default agent"
+          />
+        </Field>
+        <Field
+          label="Review prompt"
+          settingPath="pullRequestReview.promptTemplate"
+        >
+          <Textarea
+            value={review.promptTemplate}
+            onChange={(event) => save({ promptTemplate: event.target.value })}
+            rows={6}
+            maxLength={PULL_REQUEST_REVIEW_PROMPT_TEMPLATE_MAX_CHARS}
+            placeholder={DEFAULT_PULL_REQUEST_REVIEW_PROMPT_TEMPLATE}
+          />
+          <p className="mt-1 text-sm text-muted-foreground">
+            Empty uses the built-in prompt shown. These are filled in for each
+            pull request:{" "}
+            {PULL_REQUEST_REVIEW_PROMPT_PLACEHOLDERS.map((name, index) => (
+              <span key={name}>
+                {index > 0 ? ", " : ""}
+                <span className="font-mono text-foreground">{name}</span>
+              </span>
+            ))}
+            . The review-report convention is always appended.
+          </p>
+        </Field>
+      </SettingsCard>
+    </>
   );
 }
 

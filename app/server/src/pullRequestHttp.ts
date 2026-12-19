@@ -3,9 +3,10 @@
  * inventory in one request, POST `/api/pull-requests/merge` and
  * `/api/pull-requests/checkout`, its two actions, and
  * POST `/api/pull-requests/check`, the state read that answers a client whose
- * action went unanswered, and POST `/api/pull-requests/refresh`, the user's
- * explicit "read the providers now", and POST `/api/pull-requests/unfollow`,
- * which stops following one pull request.
+ * action went unanswered, POST `/api/pull-requests/refresh`, the user's
+ * explicit "read the providers now", POST `/api/pull-requests/unfollow`,
+ * which stops following one pull request, and POST
+ * `/api/pull-requests/review-jobs` (and `/retry`), the one-click Start review.
  *
  * The GET is a local persisted-snapshot read. Provider calls belong to
  * `pullRequestInventorySync.ts`, which refreshes that cache independently of
@@ -26,6 +27,7 @@ import {
   type PullRequestViewCheckoutRequest,
   type PullRequestViewMergeRequest,
 } from "@assistant/shared";
+import type { PullRequestReviewJobStartRequest } from "@assistant/shared/pullRequestReviewJobs";
 import { BACKGROUND_PR_SYNC_ENABLED } from "./config.ts";
 import { errorText } from "./errors.ts";
 import {
@@ -44,6 +46,10 @@ import {
 } from "./pullRequestInventorySync.ts";
 import { readPullRequestConversation } from "./pullRequestConversation.ts";
 import { checkoutPullRequestFromView } from "./pullRequestViewCheckout.ts";
+import {
+  retryPullRequestReviewJob,
+  startPullRequestReviewJob,
+} from "./pullRequestReviewJobRunner.ts";
 import {
   checkPullRequestFromView,
   mergePullRequestFromView,
@@ -68,6 +74,14 @@ export async function handlePullRequestApi(
   }
   if (url.pathname === "/api/pull-requests/checkout") {
     await handleCheckout(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/review-jobs") {
+    await handleStartReviewJob(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/review-jobs/retry") {
+    await handleRetryReviewJob(req, res, headers);
     return;
   }
   if (url.pathname === "/api/pull-requests/refresh") {
@@ -215,6 +229,64 @@ async function handleUnfollow(
   await answer(req, res, headers, async () =>
     unfollowPullRequestInInventory(request),
   );
+}
+
+/**
+ * `POST /api/pull-requests/review-jobs` — Start review: answer at once with
+ * the durable job for this pull request and head, new or already there. Its
+ * progress travels on the `pullRequestReviewJobs` topic, never on this reply.
+ */
+async function handleStartReviewJob(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let request: PullRequestReviewJobStartRequest;
+  try {
+    const body = await readJsonBody(req, MAX_BODY_BYTES);
+    const headSha = ((body ?? {}) as Record<string, unknown>)["headSha"];
+    if (typeof headSha !== "string" || !/^[0-9a-f]{7,64}$/i.test(headSha))
+      throw new Error("Invalid headSha: expected a commit id.");
+    request = { ...parseIdentity(body), headSha: headSha.toLowerCase() };
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(req, res, headers, async () =>
+    startPullRequestReviewJob(request),
+  );
+}
+
+/** `POST /api/pull-requests/review-jobs/retry` — run a refused or failed job again. */
+async function handleRetryReviewJob(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let id: string;
+  try {
+    const raw = (
+      ((await readJsonBody(req, MAX_BODY_BYTES)) ?? {}) as Record<
+        string,
+        unknown
+      >
+    )["id"];
+    if (typeof raw !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(raw))
+      throw new Error("Invalid review job id.");
+    id = raw;
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(req, res, headers, async () => retryPullRequestReviewJob(id));
 }
 
 /**

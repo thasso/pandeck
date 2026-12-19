@@ -160,6 +160,14 @@ export const MERGE_STRATEGY_LABELS: Readonly<
   rebase: "Rebase + fast-forward — linear history",
 };
 
+/** Start review's persona picker options, as it labels them. */
+export const REVIEW_PERSONA_LABELS: Readonly<
+  Record<"developer" | "workshop", string>
+> = {
+  developer: "Developer",
+  workshop: "Workshop",
+};
+
 /**
  * The enum rows whose picker labels its options (C8, F011). Every other
  * enum row's picker shows the raw value: the voice picker lists each voice
@@ -170,6 +178,7 @@ const ENUM_OPTION_LABELS: Readonly<
 > = {
   "memory.learningMode": MEMORY_LEARNING_MODE_LABELS,
   "worktrees.defaultMergeStrategy": MERGE_STRATEGY_LABELS,
+  "pullRequestReview.agentType": REVIEW_PERSONA_LABELS,
 };
 
 /**

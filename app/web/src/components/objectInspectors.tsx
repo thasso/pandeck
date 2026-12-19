@@ -2671,8 +2671,12 @@ export function pullRequestInspectorActions(
   item: PullRequestInventoryItem,
   handlers: {
     onStartSession: (worktreeId: string) => void;
+    /** Customize…: the Review draft. */
     onReview: () => void;
     reviewBusy?: boolean;
+    /** Start review: the one-click job with the saved defaults. */
+    onStartReview: () => void;
+    startReviewBusy?: boolean;
     onCheckout: () => void;
     checkoutBusy?: boolean;
     onMerge: () => void;
@@ -2711,9 +2715,19 @@ export function pullRequestInspectorActions(
     ...(open
       ? [
           {
-            key: "review",
+            key: "start-review",
             icon: <Eye size={14} />,
-            label: "Review in a session",
+            label: "Start review",
+            busy: handlers.startReviewBusy ?? false,
+            // The job runs on the server; its state shows on the pull
+            // request, so the panel stays where it is.
+            keepOpen: true,
+            onRun: handlers.onStartReview,
+          },
+          {
+            key: "review",
+            icon: <SlidersHorizontal size={14} />,
+            label: "Customize review…",
             busy: handlers.reviewBusy ?? false,
             // Its outcome is a NAVIGATION, which closes the dock itself; a
             // collapse on act would unmount the hook mid-flight and turn the
@@ -2840,6 +2854,8 @@ export function PullRequestInspector({
           onStartSession,
           onReview: acts.review.start,
           reviewBusy: acts.review.busy,
+          onStartReview: acts.startReview.start,
+          startReviewBusy: acts.startReview.busy,
           onCheckout: acts.checkout.start,
           checkoutBusy: acts.checkout.busy,
           onMerge: acts.merge.open,

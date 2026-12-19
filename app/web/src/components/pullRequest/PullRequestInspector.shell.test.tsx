@@ -108,6 +108,9 @@ function panel(item: PullRequestInventoryItem) {
       onReload={() => {}}
       onStartSession={() => {}}
       onReview={() => {}}
+      onStartReview={() => {}}
+      onRetryReviewJob={() => {}}
+      reviewJobs={[]}
     >
       <PullRequestInspector
         state={ready(item)}
@@ -193,6 +196,7 @@ it("publishes the disabled session action to the header menu while no worktree e
   await renderWide(pr(), false);
   expect(published.map((action) => action.key)).toEqual([
     "start-session",
+    "start-review",
     "review",
     "checkout",
     "merge",
@@ -207,6 +211,7 @@ it("publishes the disabled session action to the header menu while no worktree e
 it("leaves the session action to the primary slot once the route publishes it", async () => {
   await renderWide(pr({ worktreeId: "wt-1" }), true);
   expect(published.map((action) => action.key)).toEqual([
+    "start-review",
     "review",
     "checkout",
     "merge",
@@ -222,7 +227,8 @@ it("keeps the dock open for the rows whose outcome lives in the panel", async ()
 
   // A hand-off in flight, a busy row, a dialog: each would be destroyed by the
   // collapse the dock performs on an ordinary act.
-  await click(/Review in a session/);
+  await click(/^Start review/);
+  await click(/Customize review/);
   await click(/Update worktree/);
   await click(/Merge & clean up/);
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();

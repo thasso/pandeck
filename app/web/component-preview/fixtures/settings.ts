@@ -7,6 +7,7 @@ import {
   type CredentialProfileSummary,
   type EntryLibraryList,
 } from "@assistant/shared";
+import { DEFAULT_PULL_REQUEST_REVIEW_SETTINGS } from "@assistant/shared/pullRequestReviewJobs";
 import { DEFAULT_SCHEDULE_SETTINGS } from "@assistant/shared/schedules";
 import type { UseMemory } from "../../src/hooks/useMemory.ts";
 import type { Prefs } from "../../src/hooks/usePrefs.ts";
@@ -78,6 +79,7 @@ export const settingsFixture: AppSettings = {
   sessionNaming: { ...agent, enabled: true },
   commitAgent: agent,
   prAgent: agent,
+  pullRequestReview: DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
   sessionStatus: { ...agent, thinkingLevel: "high" },
   promptRefinement: agent,
   pdfConversion: { ...agent, fallbackEnabled: true, timeoutMs: 120_000 },

@@ -228,7 +228,10 @@ describe("new-session load request counts", () => {
     expect(
       socket.sent.filter((message) => message.type === "subscribe"),
     ).toEqual([
-      { type: "subscribe", topics: ["sessions", "schedules", "watches"] },
+      {
+        type: "subscribe",
+        topics: ["sessions", "schedules", "watches", "pullRequestReviewJobs"],
+      },
     ]);
 
     await act(async () =>
@@ -237,7 +240,10 @@ describe("new-session load request counts", () => {
     expect(
       socket.sent.filter((message) => message.type === "subscribe"),
     ).toEqual([
-      { type: "subscribe", topics: ["sessions", "schedules", "watches"] },
+      {
+        type: "subscribe",
+        topics: ["sessions", "schedules", "watches", "pullRequestReviewJobs"],
+      },
       { type: "subscribe", topics: ["tasks"] },
     ]);
     expect(
@@ -296,7 +302,13 @@ describe("new-session load request counts", () => {
     ).toEqual([
       {
         type: "subscribe",
-        topics: ["sessions", "schedules", "watches", "tasks"],
+        topics: [
+          "sessions",
+          "schedules",
+          "watches",
+          "pullRequestReviewJobs",
+          "tasks",
+        ],
         digests: ["tasks"],
       },
     ]);

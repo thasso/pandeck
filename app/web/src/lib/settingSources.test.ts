@@ -61,6 +61,7 @@ describe("gatewayValueText (C8)", () => {
     expect(hint("worktrees.defaultMergeStrategy", "rebase")).toBe(
       "Rebase + fast-forward — linear history",
     );
+    expect(hint("pullRequestReview.agentType", "workshop")).toBe("Workshop");
     // The voice picker lists each voice by its name.
     expect(hint("speechSynthesis.voice", "af_bella")).toBe("af_bella");
   });
@@ -73,6 +74,7 @@ describe("gatewayValueText (C8)", () => {
       (path) =>
         path !== "memory.learningMode" &&
         path !== "worktrees.defaultMergeStrategy" &&
+        path !== "pullRequestReview.agentType" &&
         path !== "speechSynthesis.voice" &&
         !path.endsWith(".thinkingLevel"),
     );

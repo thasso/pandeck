@@ -34,6 +34,7 @@ import {
   GitPullRequest,
   Info,
   MessageSquarePlus,
+  SlidersHorizontal,
 } from "lucide-react";
 import type {
   ProjectRecord,
@@ -86,6 +87,7 @@ import { Button } from "../ui/button.tsx";
 import { usePullRequestConversation } from "../../hooks/usePullRequestConversation.ts";
 import { reviewStatusOf } from "../../lib/pullRequestConversation.ts";
 import { usePullRequestActions } from "./PullRequestActions.tsx";
+import { PullRequestReviewJobNote } from "./PullRequestReviewJobNote.tsx";
 import { SpawnedSessionLedgeRow } from "../SpawnedSessionsLedge.tsx";
 import { useElapsedNow } from "../useElapsedNow.ts";
 import {
@@ -278,14 +280,18 @@ function SubHeading({
   first?: boolean;
 }) {
   return (
+    // A narrow page wraps the acts under the title, and then among
+    // themselves, rather than clipping the last one (Sessions holds four).
     <div
-      className={`mb-1 flex min-h-6 items-center gap-2 ${first ? "" : "mt-3"}`}
+      className={`mb-1 flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1 ${first ? "" : "mt-3"}`}
     >
       <h3 className="flex-1 text-xs font-medium text-muted-foreground">
         {title}
       </h3>
       {actions ? (
-        <span className="flex shrink-0 items-center gap-3">{actions}</span>
+        <span className="flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-1">
+          {actions}
+        </span>
       ) : null}
     </div>
   );
@@ -338,11 +344,14 @@ function SessionTreeGroup({
   item,
   source,
   actions,
+  notice,
   onOpenSession,
 }: {
   item: Pick<PullRequestInventoryItem, "worktreeId" | "sessionIds">;
   source: JoinSource<SessionListItem>;
   actions?: ReactNode;
+  /** The Start review job's state, right under the heading. */
+  notice?: ReactNode;
   onOpenSession: (id: string) => void;
 }) {
   const [showAll, setShowAll] = useState(false);
@@ -384,6 +393,7 @@ function SessionTreeGroup({
   return (
     <>
       <SubHeading title="Sessions" actions={actions} />
+      {notice}
       {ids.length > 0 && source.error ? (
         <ErrorNote className="mb-1" message={source.error} />
       ) : null}
@@ -691,6 +701,10 @@ export function PullRequestDetailPage({
         onClick={acts.checkout.start}
       />
     ) : null;
+  const reviewStartedHere =
+    acts?.reviewJob?.state === "started" &&
+    item.headSha !== undefined &&
+    acts.reviewJob.headSha === item.headSha.toLowerCase();
   const sessionActions =
     acts && (item.worktreeId || open) ? (
       <>
@@ -702,12 +716,31 @@ export function PullRequestDetailPage({
           />
         ) : null}
         {open ? (
-          <InlineAction
-            icon={<Eye />}
-            label="Review in a session"
-            busy={acts.review.busy}
-            onClick={acts.review.start}
-          />
+          <>
+            {/* Start review hands the pull request to a server job with the
+                saved defaults; Customize… opens the draft to choose. Once
+                this head's review started, the act is its session. */}
+            {reviewStartedHere && acts.reviewJob?.sessionId ? (
+              <InlineAction
+                icon={<Eye />}
+                label="Open review"
+                onClick={() => onOpenSession(acts.reviewJob!.sessionId!)}
+              />
+            ) : (
+              <InlineAction
+                icon={<Eye />}
+                label="Start review"
+                busy={acts.startReview.busy}
+                onClick={acts.startReview.start}
+              />
+            )}
+            <InlineAction
+              icon={<SlidersHorizontal />}
+              label="Customize…"
+              busy={acts.review.busy}
+              onClick={acts.review.start}
+            />
+          </>
         ) : null}
       </>
     ) : null;
@@ -1073,6 +1106,15 @@ export function PullRequestDetailPage({
           item={item}
           source={joins.sessions}
           actions={sessionActions}
+          notice={
+            acts?.reviewJob ? (
+              <PullRequestReviewJobNote
+                job={acts.reviewJob}
+                onRetry={acts.retryReviewJob}
+                onOpenSession={onOpenSession}
+              />
+            ) : null
+          }
           onOpenSession={onOpenSession}
         />
 

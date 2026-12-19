@@ -235,6 +235,10 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import {
+  closeReviewJobAdmissions,
+  recoverPullRequestReviewJobs,
+} from "./pullRequestReviewJobRunner.ts";
 import { handleJiraUserSearchApi } from "./watches/jiraUserSearch.ts";
 import { recoverWatchDeliveries } from "./watches/watchDelivery.ts";
 import { startWatchPolling } from "./watches/watchPolling.ts";
@@ -2450,6 +2454,20 @@ server.listen(PORT, HOST, () => {
   bootStep("agent-handoff recovery", () =>
     recoverAgentHandoffsOnBoot(undefined, offerOnBoot),
   );
+  // Start review's jobs (`docs/pull-requests.md`, "Start review"): none stays
+  // in flight across a restart. A queued or preparing job runs again; one cut
+  // off while starting its session is failed with Retry, never resumed unasked.
+  bootStep("review-job recovery", () => {
+    const recovered = recoverPullRequestReviewJobs();
+    if (recovered.resumed > 0 || recovered.failed > 0)
+      console.log(
+        `[review-jobs] resumed ${recovered.resumed} job(s); ${recovered.failed} cut off while starting a session`,
+      );
+    hub.registerLifecycleDrainParticipant({
+      closeAdmissions: closeReviewJobAdmissions,
+      drain: async () => {},
+    });
+  });
   bootStep("prompt-queue recovery", () => drainPromptQueuesOnBoot(offerOnBoot));
   bootStep("peer-prompt recovery offers", () =>
     drainAllQueuedOnBoot(offerOnBoot),

@@ -6,6 +6,10 @@ import type {
   PullRequestConversationResponse,
   PullRequestInventoryItem,
 } from "@assistant/shared";
+import type {
+  PullRequestReviewJob,
+  PullRequestReviewJobState,
+} from "@assistant/shared/pullRequestReviewJobs";
 import { PullRequestBrowser } from "../../../src/components/PullRequestBrowser.tsx";
 import { PullRequestActionsProvider } from "../../../src/components/pullRequest/PullRequestActions.tsx";
 import { PullRequestDetailPage } from "../../../src/components/pullRequest/PullRequestDetailPage.tsx";
@@ -129,6 +133,9 @@ type DetailState =
   | "conversation-loading"
   | "conversation-error";
 
+/** A Start review job on the shown pull request(s); `mixed` spreads four over the rows. */
+type ReviewJobCase = "none" | PullRequestReviewJobState | "mixed";
+
 export interface PullRequestStoryProps {
   frameWidth: number;
   surface: "browser" | "detail";
@@ -136,6 +143,74 @@ export interface PullRequestStoryProps {
   detailState: DetailState;
   /** Opens the quiet "Other" group, which starts closed. */
   openOther?: boolean;
+  reviewJob?: ReviewJobCase;
+}
+
+const JOB_REASONS: Partial<Record<PullRequestReviewJobState, string>> = {
+  refused:
+    "The checkout on retry-backoff has uncommitted changes; commit or stash them, then retry.",
+  failed:
+    "The review session was created, but its prompt was not sent: the provider answered 529 Overloaded. Retry sends it to the same session.",
+};
+
+/** A job as the `pullRequestReviewJobs` topic carries it, for this pull request. */
+function reviewJobFixture(
+  item: PullRequestInventoryItem,
+  state: PullRequestReviewJobState,
+  patch: Partial<PullRequestReviewJob> = {},
+): PullRequestReviewJob {
+  const reason = JOB_REASONS[state];
+  return {
+    id: `job-${item.number}-${state}`,
+    projectId: item.projectId,
+    provider: item.provider,
+    repositoryKey: item.repositoryKey,
+    number: item.number,
+    headSha: item.headSha ?? "4c1d9e2a7b3f5e6d8c9a0b1c2d3e4f5a6b7c8d9e",
+    title: item.title,
+    state,
+    ...(reason ? { reason } : {}),
+    retryable: true,
+    ...(state === "started" || state === "failed"
+      ? { sessionId: "s-review" }
+      : {}),
+    ...(state === "starting" || state === "started" || state === "failed"
+      ? { worktreeId: featureWorktree.id }
+      : {}),
+    createdAt: NOW - 60_000,
+    updatedAt: NOW - 30_000,
+    ...patch,
+  };
+}
+
+/** Every row outcome, one per open row: each stage, started, and both failures. */
+const MIXED: [PullRequestReviewJobState, Partial<PullRequestReviewJob>?][] = [
+  ["queued"],
+  ["preparing"],
+  ["starting"],
+  ["started"],
+  ["failed"],
+  [
+    "refused",
+    {
+      reason:
+        "The pull request moved to a new head before its review started. Start review on the new head.",
+      retryable: false,
+    },
+  ],
+];
+
+function reviewJobsFor(
+  items: readonly PullRequestInventoryItem[],
+  job: ReviewJobCase,
+): PullRequestReviewJob[] {
+  if (job === "none") return [];
+  if (job === "mixed")
+    return items
+      .filter((item) => item.state === "open" && !item.draft && !item.stale)
+      .slice(0, MIXED.length)
+      .map((item, index) => reviewJobFixture(item, ...MIXED[index]!));
+  return items[0] ? [reviewJobFixture(items[0], job)] : [];
 }
 
 function inventoryState(
@@ -283,6 +358,7 @@ export function PullRequestStory({
   browserState,
   detailState,
   openOther = false,
+  reviewJob = "none",
 }: PullRequestStoryProps) {
   const [selected, setSelected] = useState<PullRequestTarget | null>(null);
   // Seeded before the first render so the group reads it as its saved state.
@@ -290,6 +366,7 @@ export function PullRequestStory({
     window.sessionStorage.setItem("list-group-open:other", String(openOther));
   });
   const { item, conversation } = detailCase(detailState);
+  const inventory = inventoryState(browserState);
   const projects =
     browserState === "real" && localInventory
       ? localInventory.projects
@@ -299,7 +376,7 @@ export function PullRequestStory({
       <div className="h-full" style={{ width: frameWidth }}>
         {surface === "browser" ? (
           <PullRequestBrowser
-            inventory={inventoryState(browserState)}
+            inventory={inventory}
             onReload={() => {}}
             projects={projects}
             selected={selected}
@@ -318,6 +395,12 @@ export function PullRequestStory({
                   }
                 : undefined
             }
+            reviewJobs={reviewJobsFor(
+              inventory.status === "ready" ? inventory.data : [],
+              reviewJob,
+            )}
+            onRetryReviewJob={() => {}}
+            onOpenSession={() => {}}
           />
         ) : (
           <PullRequestActionsProvider
@@ -325,6 +408,9 @@ export function PullRequestStory({
             onReload={() => {}}
             onStartSession={() => {}}
             onReview={() => {}}
+            onStartReview={() => {}}
+            onRetryReviewJob={() => {}}
+            reviewJobs={reviewJobsFor([item], reviewJob)}
           >
             <PullRequestDetailPage
               target={pullRequestTargetOf(item)}
@@ -357,8 +443,22 @@ const meta = {
     surface: "browser",
     browserState: "populated",
     detailState: "open",
+    reviewJob: "none",
   },
   argTypes: {
+    reviewJob: {
+      control: "inline-radio",
+      options: [
+        "none",
+        "queued",
+        "preparing",
+        "starting",
+        "started",
+        "refused",
+        "failed",
+        "mixed",
+      ],
+    },
     frameWidth: { control: { type: "range", min: 240, max: 1024, step: 1 } },
     surface: { control: "inline-radio", options: ["browser", "detail"] },
     browserState: {
@@ -562,4 +662,52 @@ export const DetailConversationError: Story = {
 };
 export const DetailLoading: Story = {
   args: { surface: "detail", frameWidth: 760, detailState: "loading" },
+};
+/**
+ * Start review jobs on the rows, in each line and action: queued, preparing
+ * and starting (Open), started (Open review), failed (Retry), and a refusal
+ * a retry cannot help (the turn's own action).
+ */
+export const BrowserReviewJobs: Story = {
+  args: { browserState: "turns", reviewJob: "mixed" },
+};
+export const BrowserReviewJobsPhone: Story = {
+  args: { frameWidth: 390, browserState: "turns", reviewJob: "mixed" },
+  ...phone,
+};
+/** Start review beside Customize…, no job yet. */
+export const DetailStartReview: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "review" },
+};
+export const DetailStartReviewPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "review" },
+  ...phone,
+};
+export const DetailReviewQueued: Story = {
+  args: { surface: "detail", frameWidth: 760, reviewJob: "queued" },
+};
+export const DetailReviewQueuedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, reviewJob: "queued" },
+  ...phone,
+};
+export const DetailReviewPreparing: Story = {
+  args: { surface: "detail", frameWidth: 760, reviewJob: "preparing" },
+};
+export const DetailReviewPreparingPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, reviewJob: "preparing" },
+  ...phone,
+};
+export const DetailReviewStarted: Story = {
+  args: { surface: "detail", frameWidth: 760, reviewJob: "started" },
+};
+export const DetailReviewStartedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, reviewJob: "started" },
+  ...phone,
+};
+export const DetailReviewFailed: Story = {
+  args: { surface: "detail", frameWidth: 760, reviewJob: "failed" },
+};
+export const DetailReviewFailedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, reviewJob: "failed" },
+  ...phone,
 };

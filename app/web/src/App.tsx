@@ -278,6 +278,10 @@ import {
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
 import { PullRequestReviewPreparationNote } from "./components/pullRequest/PullRequestReviewPreparationNote.tsx";
 import { usePullRequestReviewPreparation } from "./components/pullRequest/usePullRequestReviewPreparation.ts";
+import {
+  reviewDefaultsFromDraft,
+  usePullRequestReviewJobs,
+} from "./components/pullRequest/usePullRequestReviewJobs.ts";
 import type { ReadyCheckout } from "./lib/pullRequestReviewPreparation.ts";
 import type { SendCommentsTarget } from "./components/review/SessionTargetSheet.tsx";
 import {
@@ -4147,6 +4151,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   reviewLockRef.current = pullRequestReview.lock
     ? { projectId: pullRequestReview.lock.item.projectId }
     : null;
+  // Start review: the one-click job beside the draft above, which is its
+  // Customize… and its fallback while no review defaults are saved.
+  const pullRequestReviewJobs = usePullRequestReviewJobs({
+    jobs: state.pullRequestReviewJobs,
+    defaultsSaved: state.settings.pullRequestReview.defaultsSaved,
+    onCustomize: pullRequestReview.review,
+    onOpenSession: openSession,
+  });
 
   // A review handoff is a normal, editable new-session draft rather than an
   // immediate server-side spawn. The structured thread ids stay staged beside
@@ -5314,6 +5326,30 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   };
   const draftRuntimeRef = useRef(draftRuntime);
   draftRuntimeRef.current = draftRuntime;
+  // "Remember these choices" on the review draft: the runtime, persona and
+  // agent the draft shows become Start review's saved defaults. The prompt is
+  // not taken — the draft's text is this pull request's, not a template.
+  const reviewChoices = reviewDefaultsFromDraft(draftRuntime);
+  const savedReview = state.settings.pullRequestReview;
+  const reviewChoicesRemembered =
+    reviewChoices !== null &&
+    savedReview.defaultsSaved &&
+    savedReview.provider === reviewChoices.provider &&
+    savedReview.modelId === reviewChoices.modelId &&
+    savedReview.thinkingLevel === reviewChoices.thinkingLevel &&
+    (savedReview.credentialProfileId ?? "") ===
+      reviewChoices.credentialProfileId &&
+    savedReview.agentType === reviewChoices.agentType &&
+    savedReview.agent === reviewChoices.agent;
+  const rememberReviewChoices = useCallback(() => {
+    const choices = reviewDefaultsFromDraft(draftRuntimeRef.current);
+    if (!choices) return;
+    actions.writeSettings(
+      Object.entries({ ...choices, defaultsSaved: true }).map(
+        ([key, value]) => ({ path: `pullRequestReview.${key}`, value }),
+      ),
+    );
+  }, [actions]);
   // The account the shown session runs on: fixed at its first prompt, the
   // staged pick before that. The inspector's Profile and the composer's
   // runtime line both state it.
@@ -5609,6 +5645,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         project: selectedProjectId ? [selectedProjectId] : [],
         task: failureHomeTaskId ? [failureHomeTaskId] : [],
         schedule: selectedScheduleId ? [selectedScheduleId] : [],
+        pullRequest: pullRequestTarget
+          ? [
+              `${pullRequestTarget.projectId}#${pullRequestTarget.provider}#${pullRequestTarget.repositoryKey}#${pullRequestTarget.number}`,
+            ]
+          : [],
       },
       controls: [
         ...(scheduleControlsKey ? scheduleControlsKey.split("\n") : []),
@@ -5623,6 +5664,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     selectedProjectId,
     failureHomeTaskId,
     selectedScheduleId,
+    pullRequestTarget,
     scheduleControlsKey,
     settingsControlsKey,
   ]);
@@ -7026,6 +7068,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             preparation={pullRequestReview.preparation}
             onRetry={pullRequestReview.retry}
             onCancel={pullRequestReview.cancel}
+            remember={
+              reviewChoices
+                ? {
+                    remembered: reviewChoicesRemembered,
+                    onRemember: rememberReviewChoices,
+                  }
+                : undefined
+            }
           />
         ) : null
       }
@@ -7266,6 +7316,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onSettleWorkflowRun={settleWorkflowRun}
           onSetInboxPositions={setInboxPositions}
           pullRequestInventory={pullRequestInventory.state}
+          pullRequestReviewJobs={state.pullRequestReviewJobs}
+          onRetryPullRequestReviewJob={pullRequestReviewJobs.retry}
           onReloadPullRequests={pullRequestInventory.reload}
           pullRequestsFetchedAt={pullRequestInventory.fetchedAt}
           pullRequestsRefreshing={pullRequestInventory.refreshing}
@@ -8029,6 +8081,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 onReload={pullRequestInventory.reload}
                 onStartSession={startSessionInWorktree}
                 onReview={pullRequestReview.review}
+                onStartReview={pullRequestReviewJobs.start}
+                onRetryReviewJob={pullRequestReviewJobs.retry}
+                reviewJobs={state.pullRequestReviewJobs}
               >
                 <AppShell
                   mobile={mobileLayout}

@@ -92,6 +92,7 @@ import type {
   WatchSource,
   WatchSummary,
 } from "./watches.ts";
+import type { PullRequestReviewJob } from "./pullRequestReviewJobs.ts";
 import type {
   MemoryListFilter,
   MemoryListResult,
@@ -769,6 +770,26 @@ export interface PrAgentSettings extends CredentialProfilePin {
   provider: string;
   modelId: string;
   thinkingLevel: ThinkingLevel;
+}
+
+/**
+ * The saved defaults of the one-click Start review
+ * (`docs/pull-requests.md`, "Start review"): what the review session runs as.
+ * Until `defaultsSaved`, Start review opens the Review draft instead, so the
+ * user chooses once before anything runs on their behalf.
+ */
+export interface PullRequestReviewSettings extends CredentialProfilePin {
+  defaultsSaved: boolean;
+  /** Model provider; its harness is `harnessForModelProvider(provider)`. */
+  provider: string;
+  modelId: string;
+  thinkingLevel: ThinkingLevel;
+  /** The coding persona the session starts as. */
+  agentType: AgentType;
+  /** An agent definition to start as; empty for a plain session. */
+  agent: string;
+  /** The prompt template; empty for the built-in one. */
+  promptTemplate: string;
 }
 
 /**
@@ -1851,6 +1872,7 @@ export interface AppSettings {
   sessionNaming: SessionNamingSettings;
   commitAgent: CommitAgentSettings;
   prAgent: PrAgentSettings;
+  pullRequestReview: PullRequestReviewSettings;
   sessionStatus: SessionStatusSettings;
   pdfConversion: PdfConversionSettings;
   promptRefinement: PromptRefinementSettings;
@@ -7187,6 +7209,11 @@ export type BroadcastTopic =
   /** Live Watch summaries (`docs/watches.md`); prompts and history are reads. */
   | "watches"
   /**
+   * The one-click review jobs (`docs/pull-requests.md`, "Start review"): every
+   * retained job, in flight or settled. Small, so every connection holds it.
+   */
+  | "pullRequestReviewJobs"
+  /**
    * Live CPU/memory/network/disk samples of the server's machine
    * (`docs/host-metrics.md`). The sampler runs only while a connection holds
    * this topic.
@@ -7206,6 +7233,7 @@ export const BROADCAST_TOPICS: readonly BroadcastTopic[] = [
   "agents",
   "schedules",
   "watches",
+  "pullRequestReviewJobs",
   "hostMetrics",
 ];
 
@@ -9244,6 +9272,7 @@ export type ServerMessage =
   | StateEventsMessage<"schedules", ScheduleSummary>
   | StateEventsMessage<"background", BackgroundWorkItemSummary>
   | StateEventsMessage<"sessions", SessionListItem>
+  | StateEventsMessage<"pullRequestReviewJobs", PullRequestReviewJob>
   | CommentsSnapshotMessage
   | CommentEventsMessage
   | {
@@ -9606,6 +9635,16 @@ export type ServerMessage =
       revisions: StateDigestEntry[];
       /** Member rows exist beyond the window this answer carried. */
       truncated?: boolean;
+    }
+  /**
+   * Subscribe/resync snapshot of the retained review jobs. Progress never
+   * travels this way: each change is a `pullRequestReviewJobs` state event.
+   */
+  | {
+      type: "pullRequestReviewJobList";
+      items: PullRequestReviewJob[];
+      seq: number;
+      revisions: StateDigestEntry[];
     }
   /** Control feedback for a human Stop; the rows themselves travel as events. */
   | ({ type: "backgroundWorkStopAnswer" } & BackgroundWorkStopAnswer)

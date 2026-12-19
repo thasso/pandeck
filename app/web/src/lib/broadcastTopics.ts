@@ -146,8 +146,15 @@ export function topicsForSurface({
   // inbox, routing), so every connection subscribes at socket open. Schedules
   // are held everywhere too: the session inspector and the header badge filter
   // that one list (`docs/schedules.md`). Watches likewise: the inspector and
-  // the header chip filter it (`docs/watches.md`).
-  const topics = new Set<BroadcastTopic>(["sessions", "schedules", "watches"]);
+  // the header chip filter it (`docs/watches.md`). Review jobs too: a job
+  // settling while its pull request is off screen owes a toast, and the list
+  // is small (`docs/pull-requests.md`, "Start review").
+  const topics = new Set<BroadcastTopic>([
+    "sessions",
+    "schedules",
+    "watches",
+    "pullRequestReviewJobs",
+  ]);
   const shownSection = sidebarVisible ? sidebarSection : null;
 
   const taskSurface = shownSection === "tasks" || routeName === "tasks";

@@ -1,3 +1,4 @@
+import type { PullRequestReviewJob } from "@assistant/shared/pullRequestReviewJobs";
 import {
   memo,
   useCallback,
@@ -243,6 +244,10 @@ interface Props {
   pullRequestInventory: LoadState<PullRequestInventoryItem[]>;
   /** Retry that read, behind the browser's inline failure. */
   onReloadPullRequests: () => void;
+  /** Every retained Start review job, for the rows' status. */
+  pullRequestReviewJobs?: readonly PullRequestReviewJob[];
+  /** Retry a refused or failed Start review job from its row. */
+  onRetryPullRequestReviewJob?: (jobId: string) => void;
   /** When the shown inventory was read from the providers. */
   pullRequestsFetchedAt: number | undefined;
   /** An explicit provider refresh is running. */
@@ -545,6 +550,8 @@ function SidebarImpl({
   onSetInboxPositions,
   pullRequestInventory,
   onReloadPullRequests,
+  pullRequestReviewJobs,
+  onRetryPullRequestReviewJob,
   pullRequestsFetchedAt,
   pullRequestsRefreshing,
   onRefreshPullRequests,
@@ -1078,6 +1085,9 @@ function SidebarImpl({
               listView={pullRequestListView}
               onReview={onReviewPullRequest}
               reviewing={reviewingPullRequest}
+              reviewJobs={pullRequestReviewJobs}
+              onRetryReviewJob={onRetryPullRequestReviewJob}
+              onOpenSession={onSelect}
             />
           ) : section === "schedules" ? (
             <SchedulesBrowser

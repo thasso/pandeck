@@ -177,6 +177,11 @@ import {
 } from "@assistant/shared/turnStats";
 import type { BuildInfo } from "@assistant/shared/buildInfo";
 import {
+  DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
+  type PullRequestReviewJob,
+} from "@assistant/shared/pullRequestReviewJobs";
+import { reviewJobsArrived } from "../lib/pullRequestReviewJobs.ts";
+import {
   approvalIdFromMessageId,
   approvalMessageId,
   type PaObjectLinkResolution,
@@ -297,6 +302,7 @@ const defaultSettings: AppSettings = {
     ...DEFAULT_HELPER_MODEL,
     thinkingLevel: "off",
   },
+  pullRequestReview: DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
   sessionStatus: {
     ...DEFAULT_HELPER_MODEL,
     thinkingLevel: "high",
@@ -746,6 +752,12 @@ export interface UIState {
    * surface has to hold this list to know a session is busy.
    */
   backgroundWorkItems: BackgroundWorkItemSummary[];
+  /**
+   * Every retained one-click review job (`docs/pull-requests.md`, "Start
+   * review"). The topic is always held: the list is small, and a job settling
+   * while its pull request is off screen still owes a toast.
+   */
+  pullRequestReviewJobs: PullRequestReviewJob[];
   /**
    * The last snapshot was a window over a longer history. Rows this browser
    * never received are older, settled work — so a surface may say its list is
@@ -1228,6 +1240,7 @@ const emptyInitial: UIState = {
   openInitiativeId: null,
   initiativeDetailPins: {},
   backgroundWorkItems: [],
+  pullRequestReviewJobs: [],
   backgroundWorkTruncated: false,
   backgroundStopPending: [],
   backgroundStopAllPending: [],
@@ -4160,6 +4173,36 @@ const backgroundReplica: TopicDescriptor<
   }),
 };
 
+type ReviewJobStateEventsMessage = StateEventsMessage<
+  "pullRequestReviewJobs",
+  PullRequestReviewJob
+>;
+
+/** The `pullRequestReviewJobs` topic's replica lenses; a new job goes first. */
+const reviewJobReplica: TopicDescriptor<
+  UIState,
+  PullRequestReviewJob,
+  Extract<ServerMessage, { type: "pullRequestReviewJobList" }>
+> = {
+  read: (state) => ({
+    items: state.pullRequestReviewJobs,
+    revisions: state.stateEventRevisions.pullRequestReviewJobs ?? {},
+  }),
+  write: (state, replica) => ({
+    ...state,
+    pullRequestReviewJobs: replica.items,
+    stateEventRevisions: {
+      ...state.stateEventRevisions,
+      pullRequestReviewJobs: replica.revisions,
+    },
+  }),
+  snapshot: (message) => ({
+    items: message.items,
+    revisions: message.revisions,
+  }),
+  place: (items, item) => [item, ...items],
+};
+
 type SessionListMessage = Extract<ServerMessage, { type: "sessionList" }>;
 type SessionStateEventsMessage = StateEventsMessage<
   "sessions",
@@ -4803,6 +4846,7 @@ function applyEvent(
     | ProjectStateEventsMessage
     | InitiativeStateEventsMessage
     | BackgroundStateEventsMessage
+    | ReviewJobStateEventsMessage
     | SessionStateEventsMessage
     | ScheduleStateEventsMessage
     | WatchStateEventsMessage,
@@ -4819,6 +4863,8 @@ function applyEvent(
     return applyTopicMessage(projectReplica, state, message);
   if (message.topic === "initiatives")
     return applyTopicMessage(initiativeReplica, state, message);
+  if (message.topic === "pullRequestReviewJobs")
+    return applyTopicMessage(reviewJobReplica, state, message);
   return applyTopicMessage(backgroundReplica, state, message);
 }
 
@@ -7221,6 +7267,8 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       return state;
     case "backgroundWorkList":
       return applyTopicMessage(backgroundReplica, state, msg);
+    case "pullRequestReviewJobList":
+      return applyTopicMessage(reviewJobReplica, state, msg);
     case "backgroundWorkStopAnswer": {
       // Control feedback only: it retires the pending flag on the button that
       // was pressed and records a deferred host close. Nothing here writes a
@@ -8780,6 +8828,7 @@ export function useAssistant({
   replicaTransportRef.current ??= createReplicaTransport<UIState>({
     topics: {
       background: backgroundReplica,
+      pullRequestReviewJobs: reviewJobReplica,
       tasks: taskReplica,
       projects: projectReplica,
       initiatives: initiativeReplica,
@@ -9089,6 +9138,19 @@ export function useAssistant({
           });
         }
       }
+      // A review job settling is announced as its message ARRIVES, against
+      // what this browser held until now (`lib/pullRequestReviewJobs.ts`).
+      if (!isolated) {
+        if (msg.type === "stateEvents" && msg.topic === "pullRequestReviewJobs")
+          reviewJobsArrived(
+            stateRef.current.pullRequestReviewJobs,
+            (msg as ReviewJobStateEventsMessage).events.flatMap((event) =>
+              event.kind === "upsert" ? [event.item] : [],
+            ),
+          );
+        if (msg.type === "pullRequestReviewJobList")
+          reviewJobsArrived(stateRef.current.pullRequestReviewJobs, msg.items);
+      }
       if (shouldFrameBatchServerMessage(msg)) {
         pendingFrameMessages.push(msg);
         frame ??= window.requestAnimationFrame(flushFrameMessages);
@@ -9103,6 +9165,8 @@ export function useAssistant({
         replicaTransport.snapshotReceived("projects", msg.seq);
       if (msg.type === "backgroundWorkList")
         replicaTransport.snapshotReceived("background", msg.seq);
+      if (msg.type === "pullRequestReviewJobList")
+        replicaTransport.snapshotReceived("pullRequestReviewJobs", msg.seq);
       if (msg.type === "initiativeList")
         replicaTransport.snapshotReceived("initiatives", msg.seq);
       if (msg.type === "sessionList")

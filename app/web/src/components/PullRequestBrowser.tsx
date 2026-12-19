@@ -18,6 +18,7 @@ import {
   GitPullRequest,
   GitPullRequestClosed,
   GitPullRequestDraft,
+  RotateCcw,
 } from "lucide-react";
 import type {
   IdleWorktree,
@@ -45,8 +46,9 @@ import {
   pullRequestRowId,
   pullRequestStateLabel,
   pullRequestTargetOf,
-  pullRequestTurn,
+  pullRequestRow,
   isPullRequestTarget,
+  type PullRequestRowTone,
   type PullRequestTarget,
 } from "../lib/pullRequestInbox.ts";
 import {
@@ -60,6 +62,9 @@ import type { RowDensity } from "../lib/rowDensity.ts";
 import { relativeTime } from "../lib/sessionRows.ts";
 import { useShortcuts, type ShortcutGroup } from "./common/shortcuts.tsx";
 import { ListRow } from "./common/ListRow.tsx";
+import { Spinner } from "./ui/spinner.tsx";
+import type { PullRequestReviewJob } from "@assistant/shared/pullRequestReviewJobs";
+import { latestReviewJobs } from "../lib/pullRequestReviewJobs.ts";
 import { ListGroupSection } from "./ListGroupSection.tsx";
 import { Badge } from "./ui/badge.tsx";
 import { Button } from "./ui/button.tsx";
@@ -74,6 +79,8 @@ import { PROPERTY_TRIGGER, PropertyLabel } from "./common/PropertyList.tsx";
 import { ListFilterPopover } from "./common/ListFilterPopover.tsx";
 import { ListToolbar } from "./common/ListToolbar.tsx";
 import type { OverflowAction } from "./common/OverflowMenu.tsx";
+
+const NO_JOBS: readonly PullRequestReviewJob[] = [];
 
 const PULL_REQUEST_SHORTCUTS: ShortcutGroup = {
   title: "Pull Requests",
@@ -152,8 +159,11 @@ const PullRequestRow = memo(function PullRequestRow({
   active,
   density,
   reviewing,
+  reviewJob,
   onOpen,
   onReview,
+  onRetryReviewJob,
+  onOpenSession,
   onFocusSibling,
 }: {
   item: PullRequestInventoryItem;
@@ -162,20 +172,81 @@ const PullRequestRow = memo(function PullRequestRow({
   density: RowDensity;
   /** This pull request's review draft is the one staged (B1). */
   reviewing: boolean;
+  /** Its newest Start review job: the replica's own object, so stable. */
+  reviewJob?: PullRequestReviewJob | undefined;
   onOpen: (target: PullRequestTarget) => void;
   onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
+  onRetryReviewJob?: ((jobId: string) => void) | undefined;
+  onOpenSession?: ((sessionId: string) => void) | undefined;
   onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
 }) {
   const state = pullRequestStateLabel(item);
-  const turn = pullRequestTurn(item);
+  // ONE source for the line and the action: the turn, or this head's job.
+  const row = pullRequestRow(item, reviewJob);
+  const { turn } = row;
   const lineClass =
-    turn.kind === "stale"
-      ? "text-warning"
-      : item.state === "merged"
-        ? "text-success"
-        : TURN_LINE_CLASS[turn.group];
+    row.tone !== "turn"
+      ? JOB_LINE_CLASS[row.tone]
+      : turn.kind === "stale"
+        ? "text-warning"
+        : item.state === "merged"
+          ? "text-success"
+          : TURN_LINE_CLASS[turn.group];
   const author = item.mine ? "you" : item.author;
   const reviewLabel = reviewing ? "Open review" : "Review";
+  const open = (
+    <Button
+      variant="outline"
+      size="xs"
+      aria-label={`Open #${item.number}`}
+      onClick={() => onOpen(pullRequestTargetOf(item))}
+    >
+      <ArrowRight />
+      Open
+    </Button>
+  );
+  const review =
+    turn.action === "review" && onReview ? (
+      <Button
+        variant="outline"
+        size="xs"
+        aria-label={`${reviewLabel} #${item.number}`}
+        onClick={() => onReview(item)}
+      >
+        <Eye />
+        {reviewLabel}
+      </Button>
+    ) : (
+      open
+    );
+  const { action } = row;
+  const actionButton =
+    action.kind === "open-session" && onOpenSession ? (
+      <Button
+        variant="outline"
+        size="xs"
+        aria-label={`Open review #${item.number}`}
+        onClick={() => onOpenSession(action.sessionId)}
+      >
+        <Eye />
+        Open review
+      </Button>
+    ) : action.kind === "retry" && onRetryReviewJob ? (
+      <Button
+        variant="outline"
+        size="xs"
+        aria-label={`Retry review of #${item.number}`}
+        onClick={() => onRetryReviewJob(action.jobId)}
+      >
+        <RotateCcw />
+        Retry
+      </Button>
+    ) : action.kind === "open" ? (
+      open
+    ) : (
+      // `review`, or a job action this host cannot take: the turn's own.
+      review
+    );
   return (
     <ListRow
       // The row holds a real button, so it is a group, not a button
@@ -190,7 +261,7 @@ const PullRequestRow = memo(function PullRequestRow({
         "data-pull-request-row-active": active ? "true" : undefined,
         "data-pull-request-turn": turn.group,
       }}
-      ariaLabel={`Pull request #${item.number} ${item.title} — ${GROUP_TITLE[turn.group]}: ${turn.line}${turn.blocker ? `, ${turn.blocker}` : ""}`}
+      ariaLabel={`Pull request #${item.number} ${item.title} — ${GROUP_TITLE[turn.group]}: ${row.line}${turn.blocker ? `, ${turn.blocker}` : ""}`}
       active={active}
       density={density}
       onOpen={() => onOpen(pullRequestTargetOf(item))}
@@ -236,12 +307,17 @@ const PullRequestRow = memo(function PullRequestRow({
       }
       // ONE line: it truncates, it never compacts to unlabeled icons.
       signals={
-        <span
-          className={`min-w-0 flex-1 basis-0 truncate ${lineClass}`}
-          title={turn.line}
-          data-pull-request-turn-line=""
-        >
-          {turn.line}
+        <span className="flex min-w-0 flex-1 basis-0 items-center gap-1">
+          {row.busy ? (
+            <Spinner className={`size-3 shrink-0 ${lineClass}`} aria-hidden />
+          ) : null}
+          <span
+            className={`min-w-0 truncate ${lineClass}`}
+            title={row.title}
+            data-pull-request-turn-line=""
+          >
+            {row.line}
+          </span>
         </span>
       }
       pinned={
@@ -257,7 +333,8 @@ const PullRequestRow = memo(function PullRequestRow({
         ) : undefined
       }
       // Exactly ONE action on every row: Review where a review is yours to
-      // give and the host can stage one, otherwise Open.
+      // give and the host can stage one, otherwise Open — unless this head's
+      // Start review job speaks (Open, Open review, or Retry).
       trailing={
         <span
           className="flex"
@@ -275,32 +352,19 @@ const PullRequestRow = memo(function PullRequestRow({
           }}
           onPointerDown={(event) => event.stopPropagation()}
         >
-          {turn.action === "review" && onReview ? (
-            <Button
-              variant="outline"
-              size="xs"
-              aria-label={`${reviewLabel} #${item.number}`}
-              onClick={() => onReview(item)}
-            >
-              <Eye />
-              {reviewLabel}
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              size="xs"
-              aria-label={`Open #${item.number}`}
-              onClick={() => onOpen(pullRequestTargetOf(item))}
-            >
-              <ArrowRight />
-              Open
-            </Button>
-          )}
+          {actionButton}
         </span>
       }
     />
   );
 });
+
+/** A Start review job's line: in flight, started, or failed. */
+const JOB_LINE_CLASS: Record<Exclude<PullRequestRowTone, "turn">, string> = {
+  progress: "text-primary",
+  success: "text-success",
+  failure: "text-destructive",
+};
 
 interface Props {
   /** The app's ONE inventory projection (`hooks/usePullRequestInventory.ts`). */
@@ -326,6 +390,12 @@ interface Props {
   onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
   /** The row id whose review draft is staged, which then offers "Open review". */
   reviewing?: string | null | undefined;
+  /** Every retained Start review job, from the topic's replica. */
+  reviewJobs?: readonly PullRequestReviewJob[] | undefined;
+  /** Retry a refused or failed job, from its row. Stable. */
+  onRetryReviewJob?: ((jobId: string) => void) | undefined;
+  /** Open a started job's review session, from its row. Stable. */
+  onOpenSession?: ((sessionId: string) => void) | undefined;
 }
 
 /** What the browser needs to draw and act on idle worktrees. */
@@ -367,6 +437,9 @@ export function PullRequestBrowser({
   listView: listViewProp,
   onReview,
   reviewing,
+  reviewJobs,
+  onRetryReviewJob,
+  onOpenSession,
 }: Props) {
   useShortcuts(PULL_REQUEST_SHORTCUTS);
   const listView = listViewProp ?? DEFAULT_PULL_REQUEST_VIEW;
@@ -399,6 +472,11 @@ export function PullRequestBrowser({
         projectLabels: projectTitles,
       }),
     [items, listView, projectTitles],
+  );
+
+  const jobsByRow = useMemo(
+    () => latestReviewJobs(reviewJobs ?? NO_JOBS),
+    [reviewJobs],
   );
 
   const handleFocusSibling = useCallback((delta: 1 | -1) => {
@@ -458,6 +536,9 @@ export function PullRequestBrowser({
             onReview={onReview}
             reviewing={reviewing ?? null}
             onFocusSibling={handleFocusSibling}
+            jobsByRow={jobsByRow}
+            onRetryReviewJob={onRetryReviewJob}
+            onOpenSession={onOpenSession}
           />
         )}
       </div>
@@ -506,6 +587,9 @@ function InventoryRows({
   onReview,
   reviewing,
   onFocusSibling,
+  jobsByRow,
+  onRetryReviewJob,
+  onOpenSession,
 }: {
   inventory: LoadState<PullRequestInventoryItem[]>;
   view: ReturnType<typeof buildPullRequestInbox>;
@@ -519,6 +603,9 @@ function InventoryRows({
   onReview: ((item: PullRequestInventoryItem) => void) | undefined;
   reviewing: string | null;
   onFocusSibling: (delta: 1 | -1) => void;
+  jobsByRow: ReadonlyMap<string, PullRequestReviewJob>;
+  onRetryReviewJob: ((jobId: string) => void) | undefined;
+  onOpenSession: ((sessionId: string) => void) | undefined;
 }) {
   const error = errorOf(inventory);
   return (
@@ -546,8 +633,11 @@ function InventoryRows({
             active={isPullRequestTarget(item, selected)}
             density={density}
             reviewing={reviewing === pullRequestRowId(item)}
+            reviewJob={jobsByRow.get(pullRequestRowId(item))}
             onOpen={onOpen}
             onReview={onReview}
+            onRetryReviewJob={onRetryReviewJob}
+            onOpenSession={onOpenSession}
             onFocusSibling={onFocusSibling}
           />
         ));

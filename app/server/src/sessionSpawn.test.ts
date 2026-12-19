@@ -2937,6 +2937,8 @@ test.each([
     const created = await prepared.create({
       worktree: null,
       evidence: { hasAttachments: false },
+      creating: () => undefined,
+      exists: () => undefined,
     });
     expect("live" in created).toBe(true);
     if ("live" in created)

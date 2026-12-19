@@ -322,10 +322,19 @@ export function pullRequestCheckoutOperationsForTests(): PullRequestViewCheckout
   return defaultOperations;
 }
 
-export async function checkoutPullRequestFromView(
+/**
+ * The project's main checkout and the provider it PROVES publishes to the
+ * requested repository: the one resolution both the checkout and the review
+ * job's recheck use, so they cannot disagree about which pull request "#N" is.
+ */
+async function resolveViewRepository(
   request: PullRequestViewCheckoutRequest,
-  operations: PullRequestViewCheckoutOperations = defaultOperations,
-): Promise<PullRequestViewCheckoutResponse> {
+  operations: PullRequestViewCheckoutOperations,
+): Promise<{
+  rows: WorktreeRow[];
+  main: WorktreeRow;
+  provider: GitHostingProvider;
+}> {
   const rows = (await operations.worktreeRows()).filter(
     (row) => row.projectId === request.projectId && row.status === "active",
   );
@@ -349,7 +358,47 @@ export async function checkoutPullRequestFromView(
       `The main checkout of project ${request.projectId} does not publish to ${request.repositoryKey} on ${request.provider}, so pull request #${request.number} cannot be checked out here.`,
       404,
     );
+  return { rows, main, provider };
+}
 
+/**
+ * What the provider says about this pull request NOW: its state and head. The
+ * review job reads this right before it starts a session, so a pull request
+ * closed or pushed to while its checkout was prepared is not reviewed at a
+ * head nobody asked for.
+ */
+export async function readPullRequestForView(
+  request: PullRequestViewCheckoutRequest,
+  operations: PullRequestViewCheckoutOperations = defaultOperations,
+): Promise<{
+  state: "open" | "merged" | "closed";
+  headSha: string;
+  headBranch: string;
+  baseBranch: string;
+}> {
+  const { provider } = await resolveViewRepository(request, operations);
+  const detail = await provider.pullRequestDetail(request.number);
+  if (!detail)
+    throw new PullRequestViewMergeError(
+      `Pull request #${request.number} could not be read from ${request.provider}. Nothing was done — try again.`,
+      409,
+    );
+  return {
+    state: detail.state,
+    headSha: detail.headSha,
+    headBranch: detail.headBranch,
+    baseBranch: detail.baseBranch,
+  };
+}
+
+export async function checkoutPullRequestFromView(
+  request: PullRequestViewCheckoutRequest,
+  operations: PullRequestViewCheckoutOperations = defaultOperations,
+): Promise<PullRequestViewCheckoutResponse> {
+  const { rows, main, provider } = await resolveViewRepository(
+    request,
+    operations,
+  );
   const response = await withPullRequestMutation(
     {
       side: checkoutSideOf(main),
