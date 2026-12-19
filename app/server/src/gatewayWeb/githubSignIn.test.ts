@@ -798,11 +798,17 @@ test("a callback that outlasts the page wait redirects with the fixed vault refu
   });
   const session = await signIn(port);
   const { state, pending } = await started(port, session);
-  const entered = Promise.withResolvers<void>();
-  const vault = Promise.withResolvers<void>();
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  let releaseVault!: () => void;
+  const vault = new Promise<void>((resolve) => {
+    releaseVault = resolve;
+  });
   fake.integrations.connectGithub = () => {
-    entered.resolve();
-    return vault.promise;
+    markEntered();
+    return vault;
   };
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
@@ -811,11 +817,11 @@ test("a callback that outlasts the page wait redirects with the fixed vault refu
       pending,
     ]);
     void answer.catch(() => {});
-    await entered.promise;
+    await entered;
     await vi.advanceTimersByTimeAsync(35_000);
     assert.equal(redirected(await answer), "/?github=vault_unavailable");
   } finally {
-    vault.resolve();
+    releaseVault();
     vi.useRealTimers();
   }
 });

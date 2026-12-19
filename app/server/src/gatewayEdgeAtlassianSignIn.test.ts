@@ -431,13 +431,16 @@ test.each(["local", "sealed"] as const)(
     // deadline. The watchdog is real, so a missing caller deadline resets the
     // actual HTTPS request while the grant is still held.
     const setTimeout = net.Socket.prototype.setTimeout;
-    const clearWaiting = Promise.withResolvers<void>();
+    let markClearWaiting!: () => void;
+    const clearWaiting = new Promise<void>((resolve) => {
+      markClearWaiting = resolve;
+    });
     vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
       this: net.Socket,
       ms: number,
       listener?: () => void,
     ) {
-      if (ms === 30_000) clearWaiting.resolve();
+      if (ms === 30_000) markClearWaiting();
       return setTimeout.call(this, ms === 30_000 ? 1500 : ms, listener);
     });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -447,7 +450,7 @@ test.each(["local", "sealed"] as const)(
       await refresh.arrived;
       const clearing = clear();
       void clearing.catch(() => {});
-      await clearWaiting.promise;
+      await clearWaiting;
       await vi.advanceTimersByTimeAsync(29_000);
       const answer = await clearing;
       assert.equal(answer.status, 503);
