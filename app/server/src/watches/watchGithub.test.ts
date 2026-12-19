@@ -38,7 +38,11 @@ interface Reply {
 
 /** Every local request: path, its bearer token, its conditional header. */
 let calls: { path: string; auth: string | null; ifNoneMatch: string | null }[];
-let reply: (path: string, signal: AbortSignal | undefined) => Promise<Reply>;
+let reply: (
+  path: string,
+  signal: AbortSignal | undefined,
+  url: URL,
+) => Promise<Reply>;
 /** The fake GitHub answers even once the request's signal fired. */
 let deliverDespiteAbort = false;
 let handle: RemoteGithubHandle | undefined;
@@ -94,13 +98,16 @@ beforeEach(() => {
       });
       const signal = init?.signal ?? undefined;
       signal?.throwIfAborted();
-      const answer = await reply(url.pathname, signal);
+      const answer = await reply(url.pathname, signal, url);
       if (!deliverDespiteAbort) signal?.throwIfAborted();
+      const status = answer.status ?? 200;
       return new Response(
-        typeof answer.body === "string"
-          ? answer.body
-          : JSON.stringify(answer.body ?? {}),
-        { status: answer.status ?? 200, headers: answer.headers ?? {} },
+        status === 304
+          ? null
+          : typeof answer.body === "string"
+            ? answer.body
+            : JSON.stringify(answer.body ?? {}),
+        { status, headers: answer.headers ?? {} },
       );
     }),
   );
@@ -1136,4 +1143,682 @@ test("gateway: conflict evidence comes from the one lane read; a same-login 304 
   ]);
   expect(edge.at(-1)?.ifNoneMatch).toBe('"v1"');
   expect(calls).toEqual([]);
+});
+
+/* ---------------------------- review list (M1) ---------------------------- */
+
+/*
+ * The client's ETag cache outlives a test, so each test that tags answers
+ * reads its own repository.
+ */
+const REVIEWS = "/repos/acme/web/pulls/7/reviews";
+const REVIEWS_PATH = /^\/repos\/([^/]+\/[^/]+)\/pulls\/7\/reviews$/;
+
+function submitted(
+  id: number,
+  over: Record<string, unknown> = {},
+  repo = "acme/web",
+): Record<string, unknown> {
+  return {
+    id,
+    user: { id: 1000 + id, login: SENTINEL },
+    body: SENTINEL,
+    state: "APPROVED",
+    html_url: SENTINEL,
+    pull_request_url: `https://api.github.com/repos/${repo}/pulls/7`,
+    submitted_at: "2026-12-18T20:51:42Z",
+    ...over,
+  };
+}
+
+const reviewRun = (from: number, count: number, repo = "acme/web") =>
+  Array.from({ length: count }, (_, index) =>
+    submitted(from + index, {}, repo),
+  );
+
+const pageOf = (query: URLSearchParams | Record<string, string> | undefined) =>
+  Number(
+    query instanceof URLSearchParams ? query.get("page") : query?.["page"],
+  );
+
+/** Local answers: reviews by page, everything else as by default. */
+function localReviews(
+  answerPage: (page: number, ifNoneMatch: string | null) => Reply,
+): void {
+  reply = async (path, _signal, url) =>
+    REVIEWS_PATH.test(path)
+      ? answerPage(pageOf(url.searchParams), calls.at(-1)!.ifNoneMatch)
+      : defaultReply(path);
+}
+
+/** A batch's handle for acme/web and its proven pull request 7. */
+async function provenPull(
+  options: Parameters<typeof watchGithubBatch>[0] = {},
+  locator = { owner: "acme", repo: "web" },
+) {
+  const github = await watchGithubBatch(options).connect(locator);
+  const pullRequest = await github.pullRequest(7);
+  return { github, pullRequest };
+}
+
+const reviewPaths = () => paths().filter((path) => path.includes("/reviews"));
+
+test("local: a proven pull request's reviews are one page read after it, keeping only the projection; the proven account's own review is not another's", async () => {
+  localReviews(() => ({
+    body: [
+      submitted(11),
+      submitted(12, { user: { id: 42, login: "octo" }, state: "COMMENTED" }),
+      submitted(13, { state: "PENDING", submitted_at: null, body: "" }),
+    ],
+  }));
+  const { github, pullRequest } = await provenPull();
+  const reviews = await github.reviews(pullRequest);
+  expect(paths()).toEqual([
+    "/user",
+    "/repos/acme/web/pulls/7",
+    `${REVIEWS}?per_page=100&page=1`,
+  ]);
+  expect(calls.every((call) => call.auth === `Bearer ${TOKEN}`)).toBe(true);
+  const at = Date.UTC(2026, 11, 18, 20, 51, 42);
+  expect(reviews).toEqual([
+    {
+      id: 11,
+      state: "approved",
+      submittedAt: at,
+      byOther: true,
+      summary: true,
+    },
+    {
+      id: 12,
+      state: "commented",
+      submittedAt: at,
+      byOther: false,
+      summary: true,
+    },
+    { id: 13, state: "pending", byOther: true, summary: false },
+  ]);
+  expect(JSON.stringify(reviews)).not.toContain(SENTINEL);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("reviews are read only for a lifecycle this batch proved on the same route for the same repository, by its proven number", async () => {
+  localReviews(() => ({ body: [submitted(1)] }));
+  const batch = watchGithubBatch();
+  const web = await batch.connect({ owner: "acme", repo: "web" });
+  const api = await batch.connect({ owner: "acme", repo: "api" });
+  const sibling = await batch.connect({ owner: "acme", repo: "web" });
+  const proven = await web.pullRequest(7);
+  const forged = { number: 7, nodeId: "PR_kwDOAbc123", state: "open" as const };
+  const elsewhere = await (
+    await watchGithubBatch().connect({ owner: "acme", repo: "web" })
+  ).pullRequest(7);
+  const before = calls.length;
+  for (const [handle, pull] of [
+    [web, forged],
+    [web, { ...proven }],
+    [web, elsewhere],
+    [api, proven],
+    [web, null],
+    [web, 7],
+  ] as const)
+    expect((await failure(handle.reviews(pull as typeof proven))).kind).toBe(
+      "invalid",
+    );
+  expect(calls).toHaveLength(before);
+
+  // A sibling of the same route and repository may use it; an edit of the
+  // object after the proof changes nothing.
+  (proven as { number: number }).number = 8;
+  expect((await sibling.reviews(proven)).map((r) => r.id)).toEqual([1]);
+  expect(reviewPaths()).toEqual([`${REVIEWS}?per_page=100&page=1`]);
+});
+
+test("review answers: statuses map to fixed kinds, a 404 is no empty list, and nothing after a refused page is sent", async () => {
+  const now = Date.now();
+  const reset = Math.ceil(now / 1000) + 3600;
+  const cases: [Reply, WatchGithubErrorKind][] = [
+    [{ status: 404, body: { message: SENTINEL } }, "notFound"],
+    [{ status: 401, body: { message: SENTINEL } }, "denied"],
+    [{ status: 403, body: { message: SENTINEL } }, "denied"],
+    [{ status: 500, body: { message: SENTINEL } }, "failed"],
+    [{ status: 304 }, "failed"],
+    [{ status: 206, body: [submitted(1)] }, "evidence"],
+    [{ body: `[${SENTINEL}` }, "evidence"],
+    [{ body: { message: SENTINEL } }, "evidence"],
+    [{ status: 429, headers: { "retry-after": "120" } }, "throttled"],
+    [
+      {
+        status: 403,
+        body: { message: SENTINEL },
+        headers: {
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(reset),
+        },
+      },
+      "throttled",
+    ],
+  ];
+  for (const [index, [answerPage, kind]] of cases.entries()) {
+    // Its own token: the client's rate map outlives a test.
+    updateGithubSettings({
+      enabled: true,
+      token: `fake-review-status-${index}`,
+    });
+    calls = [];
+    localReviews((page) =>
+      page === 1 ? answerPage : { body: reviewRun(1, 1, "acme/statuses") },
+    );
+    const { github, pullRequest } = await provenPull(
+      {},
+      { owner: "acme", repo: "statuses" },
+    );
+    const error = await failure(github.reviews(pullRequest));
+    expect([answerPage.status, error.kind]).toEqual([answerPage.status, kind]);
+    expect(reviewPaths()).toEqual([
+      "/repos/acme/statuses/pulls/7/reviews?per_page=100&page=1",
+    ]);
+    if (answerPage.status === 403 && kind === "throttled")
+      expect(error.retryAt).toBe(reset * 1000);
+    if (answerPage.status === 429)
+      expect(error.retryAt).toBeGreaterThanOrEqual(now + 120_000);
+  }
+});
+
+test("a list over 999 reviews fails with the fixed size text after ten pages, never asking for an eleventh", async () => {
+  localReviews((page) => ({ body: reviewRun((page - 1) * 100 + 1, 100) }));
+  const { github, pullRequest } = await provenPull();
+  const error = await failure(github.reviews(pullRequest));
+  expect(error.kind).toBe("reviewLimit");
+  expect(error.message).toContain("999");
+  expect(
+    reviewPaths().map((path) => pageOf(new URL(path, "x:/").searchParams)),
+  ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+});
+
+test("local: confirm reads the full first page once more as a same-token revalidation; a page that moved meanwhile refuses the list", async () => {
+  const repo = "acme/confirm";
+  let firstPage = reviewRun(1, 100, repo);
+  localReviews((page, ifNoneMatch) => {
+    if (page === 2) return { body: reviewRun(101, 1, repo) };
+    const etag = `"p1-${firstPage[0]!.id as number}"`;
+    return ifNoneMatch === etag
+      ? { status: 304 }
+      : { body: firstPage, headers: { etag } };
+  });
+  const { github, pullRequest } = await provenPull(
+    {},
+    { owner: "acme", repo: "confirm" },
+  );
+  expect(await github.reviews(pullRequest)).toHaveLength(101);
+  expect(reviewPaths()).toHaveLength(2);
+  calls = [];
+  const confirmed = await github.reviews(pullRequest, { confirm: true });
+  expect(confirmed).toHaveLength(101);
+  expect(
+    calls.map((call) => [
+      pageOf(new URL(call.path, "x:/").searchParams),
+      call.ifNoneMatch,
+    ]),
+  ).toEqual([
+    [1, '"p1-1"'],
+    [2, null],
+    [1, '"p1-1"'],
+  ]);
+
+  // A review removed before page 1 while page 2 is read: everything moved.
+  calls = [];
+  let reads = 0;
+  localReviews((page) => {
+    if (page === 2) {
+      firstPage = reviewRun(2, 100, repo);
+      return { body: reviewRun(102, 1, repo) };
+    }
+    reads += 1;
+    return { body: firstPage, headers: { etag: `"r${reads}"` } };
+  });
+  firstPage = reviewRun(1, 100, repo);
+  expect(
+    (await failure(github.reviews(pullRequest, { confirm: true }))).kind,
+  ).toBe("evidence");
+  expect(reviewPaths()).toHaveLength(3);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test.each([
+  ["local", 200, 1, 0, true, "evidence"],
+  ["local", 304, 1, 0, true, "evidence"],
+  ["local", 304, 2, 0, true, "evidence"],
+  ["app", 304, 1, 0, true, "evidence"],
+  ["pat", 200, 2, 0, true, "evidence"],
+  ["local", 304, 1, 1, true, 101],
+  ["local", 304, 2, 0, false, 200],
+  ["app", 200, 1, 0, false, 100],
+] as const)(
+  "%s: confirm re-reading a full page as HTTP %i (%i full, tail %i, next named %s) ends in %s, with no further send",
+  async (lane, status, full, tail, named, outcome) => {
+    // GitHub: full pages tagged per page, then the tail. Each full page's
+    // second read is the same projected reviews, now as a 304 or as a 200
+    // whose raw body was edited, and may name a next page.
+    const name = `next-${lane}-${status}-${full}-${tail}-${named}`;
+    const owner = lane === "pat" ? "beta" : "acme";
+    const repo = `${owner}/${name}`;
+    const link = (page: number) =>
+      `<https://api.github.com/repositories/9/pulls/7/reviews?per_page=100&page=${page + 1}>; rel="next", <https://api.github.com/repositories/9/pulls/7/reviews?per_page=100&page=${full + 1}>; rel="last"`;
+    const answerPage = (page: number, ifNoneMatch: string | null): Reply => {
+      if (page > full) return { body: reviewRun(full * 100 + 1, tail, repo) };
+      const body = reviewRun((page - 1) * 100 + 1, 100, repo);
+      if (ifNoneMatch === null)
+        return { body, headers: { etag: `"p${page}"` } };
+      const headers: Record<string, string> = named ? { link: link(page) } : {};
+      return status === 304
+        ? { status, headers }
+        : {
+            body: body.map((review) => ({ ...review, body: "edited" })),
+            headers: { ...headers, etag: `"q${page}"` },
+          };
+    };
+    let sent: () => [number, string | null][];
+    if (lane === "local") {
+      localReviews(answerPage);
+      sent = () =>
+        calls
+          .filter((call) => call.path.includes("/reviews"))
+          .map((call) => [
+            pageOf(new URL(call.path, "x:/").searchParams),
+            call.ifNoneMatch,
+          ]);
+    } else {
+      await clientMode();
+      answer = async (request) => {
+        if (!request.path.endsWith("/reviews")) return edgeDefault(request);
+        const out = answerPage(
+          pageOf(request.query),
+          request.ifNoneMatch ?? null,
+        );
+        return {
+          ok: true,
+          answer: {
+            status: out.status ?? 200,
+            headers: out.headers ?? {},
+            body: out.status === 304 ? "" : JSON.stringify(out.body),
+            login: lane === "pat" ? "octo-pat" : "octo",
+          },
+        };
+      };
+      sent = () =>
+        edge
+          .filter((request) => request.path.endsWith("/reviews"))
+          .map((request) => [
+            pageOf(request.query),
+            request.ifNoneMatch ?? null,
+          ]);
+    }
+    const { github, pullRequest } = await provenPull({}, { owner, repo: name });
+    const reading = github.reviews(pullRequest, { confirm: true });
+    if (outcome === "evidence")
+      expect((await failure(reading)).kind).toBe("evidence");
+    else expect(await reading).toHaveLength(outcome);
+    const pass = Array.from({ length: full + 1 }, (_, index) => index + 1);
+    expect(sent()).toEqual([
+      ...pass.map((page) => [page, null]),
+      ...pass.slice(0, full).map((page) => [page, `"p${page}"`]),
+    ]);
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test.each(["local", "gateway"] as const)(
+  "%s: a partial page is never revalidated into a whole one: the next scan asks unconditionally and counts only a 200",
+  async (route) => {
+    // GitHub: a 206 tagged "p" first; afterwards 304 for "p" (if asked) and
+    // the whole list tagged "w" otherwise.
+    const repo = `acme/partial-${route}`;
+    let partialSent = false;
+    const answerPage = (ifNoneMatch: string | null): Reply => {
+      if (!partialSent) {
+        partialSent = true;
+        return {
+          status: 206,
+          body: [submitted(1, {}, repo)],
+          headers: { etag: '"p"' },
+        };
+      }
+      if (ifNoneMatch === '"p"' || ifNoneMatch === '"w"')
+        return { status: 304 };
+      return {
+        body: [submitted(1, {}, repo), submitted(2, {}, repo)],
+        headers: { etag: '"w"' },
+      };
+    };
+    let validators: (string | null)[];
+    if (route === "local") {
+      localReviews((_page, ifNoneMatch) => answerPage(ifNoneMatch));
+      validators = [];
+    } else {
+      await clientMode();
+      answer = async (request) => {
+        if (!request.path.endsWith("/reviews")) return edgeDefault(request);
+        const out = answerPage(request.ifNoneMatch ?? null);
+        return {
+          ok: true,
+          answer: {
+            status: out.status ?? 200,
+            headers: out.headers ?? {},
+            body: out.status === 304 ? "" : JSON.stringify(out.body),
+            login: "octo",
+          },
+        };
+      };
+      validators = [];
+    }
+    const sentValidators = () =>
+      route === "local"
+        ? calls
+            .filter((call) => call.path.includes("/reviews"))
+            .map((call) => call.ifNoneMatch)
+        : edge
+            .filter((request) => request.path.endsWith("/reviews"))
+            .map((request) => request.ifNoneMatch ?? null);
+    const { github, pullRequest } = await provenPull(
+      {},
+      { owner: "acme", repo: `partial-${route}` },
+    );
+    expect((await failure(github.reviews(pullRequest))).kind).toBe("evidence");
+    expect((await github.reviews(pullRequest)).map((r) => r.id)).toEqual([
+      1, 2,
+    ]);
+    // An ordinary control: a whole page still revalidates and counts.
+    expect((await github.reviews(pullRequest)).map((r) => r.id)).toEqual([
+      1, 2,
+    ]);
+    validators.push(...sentValidators());
+    expect(validators).toEqual([null, null, '"w"']);
+  },
+);
+
+const TAIL = "/repos/acme/tail/pulls/7/reviews";
+
+test("gateway: both lanes read numbered pages with the default query, never tagged and never falling back; an unchanged full first page still reads the next page, which may have gained a tail", async () => {
+  await clientMode();
+  let tail = 0;
+  answer = async (request) => {
+    if (!request.path.endsWith("/reviews")) return edgeDefault(request);
+    const login = request.credential === "pat" ? "octo-pat" : "octo";
+    const repo = request.path.split("/").slice(2, 4).join("/");
+    const run = (from: number, count: number) =>
+      reviewRun(from, count).map((review) => ({
+        ...review,
+        pull_request_url: `https://api.github.com/repos/${repo}/pulls/7`,
+      }));
+    if (pageOf(request.query) === 2) return ok(run(101, tail), login);
+    if (request.ifNoneMatch === '"full"')
+      return {
+        ok: true,
+        answer: { status: 304, headers: {}, body: "", login },
+      };
+    return ok(run(1, 100), login, { etag: '"full"' });
+  };
+  const batch = watchGithubBatch();
+  const covered = await batch.connect({ owner: "acme", repo: "tail" });
+  const uncovered = await batch.connect({ owner: "beta", repo: "tail" });
+  const coveredPull = await covered.pullRequest(7);
+  const uncoveredPull = await uncovered.pullRequest(7);
+  expect(await covered.reviews(coveredPull)).toHaveLength(100);
+  tail = 1;
+  const grown = await covered.reviews(coveredPull);
+  expect(grown).toHaveLength(101);
+  expect(grown.at(-1)?.id).toBe(101);
+  expect(await uncovered.reviews(uncoveredPull)).toHaveLength(101);
+  const reviewSends = edge.filter((request) =>
+    request.path.endsWith("/reviews"),
+  );
+  expect(reviewSends).toEqual([
+    {
+      method: "GET",
+      path: TAIL,
+      query: { per_page: "100", page: "1" },
+    },
+    {
+      method: "GET",
+      path: TAIL,
+      query: { per_page: "100", page: "2" },
+    },
+    {
+      method: "GET",
+      path: TAIL,
+      query: { per_page: "100", page: "1" },
+      ifNoneMatch: '"full"',
+    },
+    {
+      method: "GET",
+      path: TAIL,
+      query: { per_page: "100", page: "2" },
+    },
+    {
+      method: "GET",
+      path: "/repos/beta/tail/pulls/7/reviews",
+      query: { per_page: "100", page: "1" },
+      credential: "pat",
+    },
+    {
+      method: "GET",
+      path: "/repos/beta/tail/pulls/7/reviews",
+      query: { per_page: "100", page: "2" },
+      credential: "pat",
+    },
+  ]);
+  expect(calls).toEqual([]);
+});
+
+test.each([200, 500])(
+  "gateway: a second page answered under another login (HTTP %i) refuses the list and ends the proof for the batch, also once the lane's login is restored",
+  async (status) => {
+    await clientMode();
+    answer = async (request) => {
+      if (!request.path.endsWith("/reviews")) return edgeDefault(request);
+      if (pageOf(request.query) === 1) return ok(reviewRun(1, 100), "octo");
+      return {
+        ok: true,
+        answer: {
+          status,
+          headers: {},
+          body: JSON.stringify(status === 200 ? reviewRun(101, 1) : {}),
+          login: "mallory",
+        },
+      };
+    };
+    const batch = watchGithubBatch();
+    const github = await batch.connect({ owner: "acme", repo: "web" });
+    const sibling = await batch.connect({ owner: "acme", repo: "web" });
+    const pullRequest = await github.pullRequest(7);
+    expect((await failure(github.reviews(pullRequest))).kind).toBe("account");
+    expect(github.isCurrent()).toBe(false);
+    // The lane answers under the proven login again.
+    answer = async (request) => edgeDefault(request);
+    await githubRequest(githubConfigForRepo("acme", "web")!, "GET", "/user");
+    const before = edge.length;
+    expect((await failure(sibling.reviews(pullRequest))).kind).toBe("account");
+    expect((await failure(github.pullRequest(7))).kind).toBe("account");
+    expect(edge).toHaveLength(before);
+    expect(
+      edge
+        .filter((request) => request.path.endsWith("/reviews"))
+        .map((request) => pageOf(request.query)),
+    ).toEqual([1, 2]);
+  },
+);
+
+test("cancellation: an abort as a page's answer arrives refuses it and sends no later page, on both routes", async () => {
+  await clientMode();
+  const controller = new AbortController();
+  answer = async (request) => {
+    if (!request.path.endsWith("/reviews")) return edgeDefault(request);
+    controller.abort();
+    return ok(reviewRun(1, 100), "octo");
+  };
+  const gateway = await provenPull({ signal: controller.signal });
+  expect(
+    (await failure(gateway.github.reviews(gateway.pullRequest))).kind,
+  ).toBe("aborted");
+  expect(gateway.github.isCurrent()).toBe(false);
+  expect(edge.filter((r) => r.path.endsWith("/reviews"))).toHaveLength(1);
+
+  handle?.uninstall();
+  handle = undefined;
+  deliverDespiteAbort = true;
+  const local = new AbortController();
+  localReviews(() => {
+    local.abort();
+    return { body: reviewRun(1, 100) };
+  });
+  const direct = await provenPull({ signal: local.signal });
+  expect((await failure(direct.github.reviews(direct.pullRequest))).kind).toBe(
+    "aborted",
+  );
+  expect(reviewPaths()).toHaveLength(1);
+});
+
+test("demand and beforeDispatch guard every page: withdrawn before the list, between pages or by a throw, the page and every later one stay unsent and the caller's error arrives unchanged", async () => {
+  localReviews((page) => ({ body: reviewRun((page - 1) * 100 + 1, 100) }));
+  const gone = new Error("no Watch needs the list");
+  const cooling = new Error("cooldown");
+  let wanted = true;
+  let allowed = true;
+  const budgets: unknown[] = [];
+  const { github, pullRequest } = await provenPull({
+    beforeDispatch: (budget) => {
+      budgets.push(budget);
+      if (!allowed) throw cooling;
+    },
+  });
+  const demand = () => {
+    if (!wanted) throw gone;
+  };
+  wanted = false;
+  await expect(github.reviews(pullRequest, { demand })).rejects.toBe(gone);
+  expect(reviewPaths()).toEqual([]);
+
+  // Withdrawn while page 1 is answered: page 2 is never sent.
+  wanted = true;
+  localReviews((page) => {
+    wanted = false;
+    return { body: reviewRun((page - 1) * 100 + 1, 100) };
+  });
+  await expect(github.reviews(pullRequest, { demand })).rejects.toBe(gone);
+  expect(reviewPaths()).toEqual([`${REVIEWS}?per_page=100&page=1`]);
+
+  // A cooldown that starts during page 1 leaves page 2 unsent.
+  calls = [];
+  wanted = true;
+  localReviews((page) => {
+    allowed = false;
+    return { body: reviewRun((page - 1) * 100 + 1, 100) };
+  });
+  budgets.length = 0;
+  await expect(github.reviews(pullRequest, { demand })).rejects.toBe(cooling);
+  expect(reviewPaths()).toEqual([`${REVIEWS}?per_page=100&page=1`]);
+  expect(budgets).toHaveLength(2);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test.each(["demand", "disable", "cooldown", "abort"] as const)(
+  "gateway: a review page queued behind another call is never sent after %s",
+  async (change) => {
+    await clientMode({ inFlight: 1 });
+    const controller = new AbortController();
+    let allowed = true;
+    let wanted = true;
+    const stop = new Error("cooldown");
+    const gone = new Error("unwanted");
+    const { github, pullRequest } = await provenPull({
+      signal: controller.signal,
+      beforeDispatch: () => {
+        if (!allowed) throw stop;
+      },
+    });
+    const slot = await holdTheSlot();
+    const reading = github
+      .reviews(pullRequest, {
+        demand: () => {
+          if (!wanted) throw gone;
+        },
+      })
+      .catch((err: unknown) => err);
+    if (change === "demand") wanted = false;
+    if (change === "disable") updateGithubSettings({ enabled: false });
+    if (change === "cooldown") allowed = false;
+    if (change === "abort") controller.abort();
+    slot.release();
+    await slot.done;
+    const result = await reading;
+    expect(edge.map((request) => request.path)).toEqual([
+      "/user",
+      "/repos/acme/web/pulls/7",
+      "/repos/acme/hold",
+    ]);
+    if (change === "demand") expect(result).toBe(gone);
+    else if (change === "cooldown") expect(result).toBe(stop);
+    else
+      expect((result as WatchGithubError).kind).toBe(
+        change === "abort" ? "aborted" : "changed",
+      );
+  },
+);
+
+test("gateway: a busy page is retried, guarded again, only while the list is still wanted", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let pages = 0;
+  let wanted = true;
+  let withdraw = true;
+  answer = async (request) => {
+    if (!request.path.endsWith("/reviews")) return edgeDefault(request);
+    pages += 1;
+    if (pages === 1) {
+      if (withdraw) wanted = false;
+      return { ok: false, code: "github_busy" };
+    }
+    return ok(reviewRun(1, 3), "octo");
+  };
+  let demands = 0;
+  const gone = new Error("unwanted");
+  const demand = () => {
+    demands += 1;
+    if (!wanted) throw gone;
+  };
+  const { github, pullRequest } = await provenPull();
+  await expect(github.reviews(pullRequest, { demand })).rejects.toBe(gone);
+  // Before the list, at the first send, at the refused retry.
+  expect([pages, demands]).toEqual([1, 3]);
+
+  pages = 0;
+  demands = 0;
+  wanted = true;
+  withdraw = false;
+  expect(await github.reviews(pullRequest, { demand })).toHaveLength(3);
+  expect([pages, demands]).toEqual([2, 3]);
+});
+
+test("one batch shares one identity read across a pull request, its CI-free siblings and their review lists; nothing of a list is shared or kept between calls", async () => {
+  let lists = 0;
+  localReviews(() => {
+    lists += 1;
+    return { body: reviewRun(lists, 1) };
+  });
+  const batch = watchGithubBatch();
+  const [a, b] = await Promise.all([
+    batch.connect({ owner: "acme", repo: "web" }),
+    batch.connect({ owner: "acme", repo: "web" }),
+  ]);
+  const pullRequest = await a.pullRequest(7);
+  const first = await a.reviews(pullRequest);
+  const second = await b.reviews(pullRequest);
+  expect([first[0]!.id, second[0]!.id]).toEqual([1, 2]);
+  expect((await b.pullRequest(8)).state).toBe("open");
+  expect(paths()).toEqual([
+    "/user",
+    "/repos/acme/web/pulls/7",
+    `${REVIEWS}?per_page=100&page=1`,
+    `${REVIEWS}?per_page=100&page=1`,
+    "/repos/acme/web/pulls/8",
+  ]);
 });

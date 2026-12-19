@@ -906,3 +906,81 @@ test("gateway: an answer under a login other than the one asked proves no overla
   expect(sent).toEqual([null, '"a"']);
   expect(again.data).toEqual({ n: 1 });
 });
+
+/**
+ * One route whose fake GitHub answers `answer`, or `304` when the request
+ * carries `answer`'s own ETag. `sent` holds each request's validator.
+ */
+function validatorRoute(kind: "token" | "gateway") {
+  const route = {
+    answer: { status: 200, body: {} as unknown, etag: '"0"' },
+    sent: [] as (string | null)[],
+    read: () => githubRequest(routeConfig, "GET", "/repos/acme/web/partial"),
+  };
+  const reply = (validator: string | null) => {
+    route.sent.push(validator);
+    const { status, body, etag } = route.answer;
+    return validator === etag
+      ? { status: 304, headers: {}, text: "" }
+      : { status, headers: { etag }, text: JSON.stringify(body) };
+  };
+  overlapSeq += 1;
+  let routeConfig: GithubApiConfig;
+  if (kind === "token") {
+    globalThis.fetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const out = reply(headerOf(init, "If-None-Match") ?? null);
+      return new Response(out.status === 304 ? null : out.text, {
+        status: out.status,
+        headers: out.headers,
+      });
+    }) as typeof fetch;
+    routeConfig = config(`fake-partial-${overlapSeq}`);
+  } else {
+    const login = `partial-${overlapSeq}`;
+    const transport: GithubGatewayTransport = {
+      get login() {
+        return login;
+      },
+      async send(request) {
+        const out = reply(request.ifNoneMatch ?? null);
+        return {
+          status: out.status,
+          headers: out.headers,
+          body: out.text,
+          login,
+        };
+      },
+    };
+    routeConfig = { gateway: transport, apiBaseUrl: "https://api.github.com" };
+  }
+  return route;
+}
+
+test.each(["token", "gateway"] as const)(
+  "%s: only a 200 is kept to revalidate: a later 304 never serves a 206 body as a 200, and a 206 replacing a kept 200 leaves nothing to revalidate",
+  async (kind) => {
+    const route = validatorRoute(kind);
+    route.answer = { status: 206, body: { part: 1 }, etag: '"p1"' };
+    expect((await route.read()).status).toBe(206);
+    const again = await route.read();
+    expect([again.status, again.data]).toEqual([206, { part: 1 }]);
+    expect(route.sent).toEqual([null, null]);
+
+    // A 200 is still kept, and its 304 still answers from it as a 200.
+    route.answer = { status: 200, body: { whole: 1 }, etag: '"w1"' };
+    expect((await route.read()).data).toEqual({ whole: 1 });
+    const revalidated = await route.read();
+    expect([revalidated.status, revalidated.data]).toEqual([200, { whole: 1 }]);
+    expect(route.sent.slice(2)).toEqual([null, '"w1"']);
+
+    // A partial answer to that revalidation replaces the kept 200.
+    route.answer = { status: 206, body: { part: 2 }, etag: '"p2"' };
+    expect((await route.read()).status).toBe(206);
+    const after = await route.read();
+    expect([after.status, after.data]).toEqual([206, { part: 2 }]);
+    expect(route.sent.slice(4)).toEqual(['"w1"', null]);
+  },
+);

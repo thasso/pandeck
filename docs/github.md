@@ -233,7 +233,13 @@ route. A GitHub CI Watch ([GitHub CI outcome](watches.md#github-ci-outcome))
 sends only these: `GET /user`, the pull request read when it follows one, and
 that check-runs and status pair. **Watch the resulting build**
 ([Watches](watches.md#watch-the-resulting-build)) reads the merged pull request
-once while creating its Watch, never while polling the pinned commit.
+once while creating its Watch, never while polling the pinned commit. A GitHub
+review Watch
+([GitHub pull request reviews](watches.md#github-pull-request-reviews)) sends
+`GET /user`, the pull request read and the review list
+([Review evidence reads](pull-requests.md#review-evidence-reads)) on the same
+lane, through the `pulls/{number}/reviews` route the edge already allows; it
+adds no route.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

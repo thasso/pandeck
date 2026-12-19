@@ -8,6 +8,7 @@ import {
   type GithubPullRequestChangeEvent,
   type GithubPullRequestEventRef,
   type GithubPullRequestWatchSource,
+  type GithubReviewWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
   type WatchDetail,
@@ -21,6 +22,7 @@ import {
   slackWatchTsAtMs,
   type SlackWatchBinding,
 } from "../slackWatchContract.ts";
+import { savedReviewBatch } from "../watches/watchGithubReviews.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
@@ -61,8 +63,22 @@ export type GithubWatchCursor = {
  * seen at: the observation, never the pull request's head now.
  */
 export type GithubCiWatchCursor = { sha: string; outcome: GithubCiOutcome };
+/**
+ * A review Watch's progress (`docs/watches.md`): every submitted review ID
+ * its checks have seen, ascending and unique, at most 999, never evicted.
+ * `closing` is set only with a match owed by the final check after the pull
+ * request merged or closed: delivering it ends the Watch.
+ */
+export type GithubReviewWatchCursor = {
+  submitted: number[];
+  closing?: "merged" | "closed";
+};
 export type WatchCursor =
-  JiraWatchCursor | SlackWatchCursor | GithubWatchCursor | GithubCiWatchCursor;
+  | JiraWatchCursor
+  | SlackWatchCursor
+  | GithubWatchCursor
+  | GithubCiWatchCursor
+  | GithubReviewWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -108,11 +124,19 @@ export type GithubCiWatchDefinition = DefinitionSettings & {
   pullRequestNodeId?: string;
 };
 
+/** Like {@link GithubWatchDefinition}, for new reviews on that pull request. */
+export type GithubReviewWatchDefinition = DefinitionSettings & {
+  source: GithubReviewWatchSource;
+  authority: GithubWatchAuthority;
+  pullRequestNodeId: string;
+};
+
 export type WatchDefinition =
   | JiraWatchDefinition
   | SlackWatchDefinition
   | GithubWatchDefinition
-  | GithubCiWatchDefinition;
+  | GithubCiWatchDefinition
+  | GithubReviewWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -163,6 +187,15 @@ export type GithubCiWatchRecord = WatchRecord & {
   progress: Progress & { cursor: GithubCiWatchCursor };
 };
 
+/**
+ * A review Watch's record. Its saved cursor is typed but unchecked: every
+ * check and delivery reads it strictly (`watchGithubReviews.ts`) first.
+ */
+export type GithubReviewWatchRecord = WatchRecord & {
+  definition: GithubReviewWatchDefinition;
+  progress: Progress & { cursor: GithubReviewWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -206,11 +239,21 @@ export function isGithubCiWatch(row: WatchRecord): row is GithubCiWatchRecord {
   );
 }
 
-/** Either kind of GitHub Watch: both poll, hold and deliver on one arm. */
+/**
+ * A review Watch, by its source alone: its check and delivery read the saved
+ * cursor strictly and fail only it, never as a default.
+ */
+export function isGithubReviewWatch(
+  row: WatchRecord,
+): row is GithubReviewWatchRecord {
+  return row.definition.source.kind === "githubPullRequestReview";
+}
+
+/** Any kind of GitHub Watch: all poll, hold and deliver on one arm. */
 export function isGithubSourceWatch(
   row: WatchRecord,
-): row is GithubWatchRecord | GithubCiWatchRecord {
-  return isGithubWatch(row) || isGithubCiWatch(row);
+): row is GithubWatchRecord | GithubCiWatchRecord | GithubReviewWatchRecord {
+  return isGithubWatch(row) || isGithubCiWatch(row) || isGithubReviewWatch(row);
 }
 
 interface Row {
@@ -336,7 +379,7 @@ function insert(
       JSON.stringify(definition),
       JSON.stringify(initial.progress),
     );
-    recordHistory(id, initial.progress);
+    recordHistory(id, definition.source, initial.progress);
     touched.add(id);
     return id;
   });
@@ -375,8 +418,11 @@ function createSlack(
  */
 function createGithub(
   sessionId: string,
-  definition: GithubWatchDefinition | GithubCiWatchDefinition,
-  cursor: GithubWatchCursor | GithubCiWatchCursor,
+  definition:
+    | GithubWatchDefinition
+    | GithubCiWatchDefinition
+    | GithubReviewWatchDefinition,
+  cursor: GithubWatchCursor | GithubCiWatchCursor | GithubReviewWatchCursor,
   now: number,
   nextCheckAtMs: number,
   match?: WatchMatchBatch,
@@ -393,10 +439,32 @@ function createGithub(
   });
 }
 
-/** Keep the batch's newest outcome as its history entry, newest 20 kept. */
-function recordHistory(id: string, progress: Progress): void {
+/**
+ * Keep the batch's newest outcome as its history entry, newest 20 kept.
+ *
+ * A review Watch's batch is recorded only in the shape its check writes,
+ * and joins history only from the save that made it new (`previous` is the
+ * stored batch's ID). A later save of the same batch (its delivery status,
+ * a retry, pause, restart or expiry) moves only the outcome of the entry the
+ * check recorded, and only while the stored batch still matches it: evidence
+ * its delivery refuses never rewrites, adds or evicts an entry.
+ */
+function recordHistory(
+  id: string,
+  source: WatchDefinition["source"],
+  progress: Progress,
+  previous?: string,
+): void {
   const batch = progress.lastMatch;
   if (!batch) return;
+  if (source.kind === "githubPullRequestReview") {
+    // Before any lookup: a restored ID no check writes isn't even bindable.
+    if (!savedReviewBatch(source, batch, "pending")) return;
+    if (batch.id === previous) {
+      recordReviewOutcome(id, batch, progress.delivery);
+      return;
+    }
+  }
   const entry: WatchHistoryEntry = {
     ...batch,
     ...(progress.delivery ? { delivery: progress.delivery } : {}),
@@ -411,6 +479,37 @@ function recordHistory(id: string, progress: Progress): void {
        SELECT batch_id FROM session_watch_history WHERE watch_id = ?
        ORDER BY matched_at_ms DESC, rowid DESC LIMIT ?)`,
   ).run(id, id, MAX_HISTORY);
+}
+
+/** The delivery outcome of a review batch's recorded entry, its facts kept. */
+function recordReviewOutcome(
+  id: string,
+  batch: WatchMatchBatch,
+  delivery: Progress["delivery"],
+): void {
+  const db = getDb();
+  const stored = db
+    .prepare(
+      "SELECT entry_json FROM session_watch_history WHERE watch_id = ? AND batch_id = ?",
+    )
+    .get(id, batch.id) as { entry_json: string } | undefined;
+  if (!stored) return;
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(stored.entry_json);
+  } catch {
+    return;
+  }
+  if (!recorded || typeof recorded !== "object") return;
+  const { delivery: _delivery, ...facts } = recorded as WatchHistoryEntry;
+  if (JSON.stringify(facts) !== JSON.stringify(batch)) return;
+  const entry: WatchHistoryEntry = {
+    ...facts,
+    ...(delivery ? { delivery } : {}),
+  };
+  db.prepare(
+    "UPDATE session_watch_history SET entry_json = ? WHERE watch_id = ? AND batch_id = ?",
+  ).run(JSON.stringify(entry), id, batch.id);
 }
 
 /**
@@ -433,7 +532,12 @@ function save(before: WatchRecord, after: WatchRecord): boolean {
           before.revision,
         ).changes === 1;
     if (saved) {
-      recordHistory(before.id, after.progress);
+      recordHistory(
+        before.id,
+        after.definition.source,
+        after.progress,
+        before.progress.lastMatch?.id,
+      );
       touched.add(before.id);
     }
     return saved;
@@ -571,15 +675,32 @@ function publicChangeRef(
 /**
  * A match as summaries and details show it, or undefined when it can't be
  * shown safely. The Watch's own definition decides, never the stored match:
- * a head change or conflict Watch shows only a batch rebuilt from checked
- * facts, and no other Watch shows a change ref, which only those write.
- * Delivery still checks the stored batch itself, never this projection.
+ * a head change, conflict or review Watch shows only a batch rebuilt from
+ * checked facts, and no other Watch shows a change or review ref, which
+ * only those write. Delivery still checks the stored batch itself, never
+ * this projection.
  */
 function publicMatch(
   source: WatchDefinition["source"],
   batch: WatchHistoryEntry,
   delivery: "keep" | "drop",
 ): WatchHistoryEntry | undefined {
+  // Rebuilt by source: a summary's batch in the exact shape a check saves
+  // it, a history entry with its own delivery outcome.
+  if (source.kind === "githubPullRequestReview")
+    return savedReviewBatch(
+      source,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
+  const { id, count, matchedAtMs } = batch;
+  const facts =
+    typeof id === "string" &&
+    typeof count === "number" &&
+    typeof matchedAtMs === "number";
+  const status =
+    delivery === "keep" && batch.delivery ? { delivery: batch.delivery } : {};
+  if ((batch as { reviews?: unknown }).reviews !== undefined) return;
   const ref: unknown = batch.pullRequest;
   if (
     source.kind !== "githubPullRequestState" ||
@@ -591,23 +712,8 @@ function publicMatch(
       ? undefined
       : batch;
   const pullRequest = publicChangeRef(source, source.event, ref);
-  const { id, count, matchedAtMs } = batch;
-  if (
-    !pullRequest ||
-    typeof id !== "string" ||
-    typeof count !== "number" ||
-    typeof matchedAtMs !== "number"
-  )
-    return;
-  return {
-    id,
-    count,
-    matchedAtMs,
-    pullRequest,
-    ...(delivery === "keep" && batch.delivery
-      ? { delivery: batch.delivery }
-      : {}),
-  };
+  if (!pullRequest || !facts) return;
+  return { id, count, matchedAtMs, pullRequest, ...status };
 }
 
 function summaryOf({
@@ -643,7 +749,8 @@ function summaryOf({
             ? source.number !== undefined
               ? { kind: source.kind, repo: source.repo, number: source.number }
               : { kind: source.kind, repo: source.repo, sha: source.sha }
-            : { kind: source.kind, repo: source.repo, number: source.number },
+            : // A pull request state or review Watch: its pull request.
+              { kind: source.kind, repo: source.repo, number: source.number },
     frequency: definition.frequency,
     ...(definition.expiresAtMs === undefined
       ? {}

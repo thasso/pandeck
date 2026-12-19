@@ -30,6 +30,9 @@ import {
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchEvent,
   type GithubPullRequestWatchSource,
+  type GithubReviewVerdict,
+  type GithubReviewWatchCreate,
+  type GithubReviewWatchEvent,
   type SlackWatchCreate,
   type WatchCommand,
   type WatchDelivery,
@@ -108,6 +111,51 @@ const CI_OUTCOME_LABEL: Record<GithubCiEventRef["outcome"], string> = {
   success: "All checks passed",
 };
 
+export const GITHUB_REVIEW_EVENT_LABEL: Record<GithubReviewWatchEvent, string> =
+  {
+    submitted: "Review submitted",
+    approved: "Approval received",
+    changesRequested: "Changes requested",
+  };
+
+/** What each review event is for, as the create form and approval say. */
+export const GITHUB_REVIEW_EVENT_HELP: Record<GithubReviewWatchEvent, string> =
+  {
+    submitted:
+      "Continue when a reviewer submits their review: an approval, a change request or a review with a written summary.",
+    approved: "Prepare the next step once approved.",
+    changesRequested: "Address requested changes when they arrive.",
+  };
+
+/**
+ * The rules every review Watch surface states (`docs/watches.md`): other
+ * accounts only, new reviews only, inline comments excluded, final check.
+ */
+export const GITHUB_REVIEW_RULES =
+  "Only reviews by other accounts than the connected one count, each the first time a check sees it; reviews already on the pull request don’t. An inline-only comment isn’t a review: watch its thread separately. GitHub is checked about every five minutes. After a merge or close, one final check still counts a review it finds, then the Watch ends.";
+
+const REVIEW_VERDICT_LABEL: Record<GithubReviewVerdict, string> = {
+  approved: "Approved",
+  changesRequested: "Changes requested",
+  commented: "Reviewed",
+};
+
+/** A review event's label, only for the event string itself. */
+export function githubReviewEventLabel(event: unknown): string | undefined {
+  return typeof event === "string" &&
+    Object.hasOwn(GITHUB_REVIEW_EVENT_LABEL, event)
+    ? GITHUB_REVIEW_EVENT_LABEL[event as GithubReviewWatchEvent]
+    : undefined;
+}
+
+/** What a matched review showed when first seen, only for a known verdict. */
+export function githubReviewVerdictLabel(verdict: unknown): string | undefined {
+  return typeof verdict === "string" &&
+    Object.hasOwn(REVIEW_VERDICT_LABEL, verdict)
+    ? REVIEW_VERDICT_LABEL[verdict as GithubReviewVerdict]
+    : undefined;
+}
+
 /**
  * A pull request event's label, only for the event string itself: an
  * imported origin's event is never coerced to a property key.
@@ -148,6 +196,8 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
   if (source.kind === "githubPullRequestState")
     return githubWatchLocator(source);
   if (source.kind === "githubCi") return `CI ${githubCiLocator(source)}`;
+  if (source.kind === "githubPullRequestReview")
+    return `Reviews ${githubWatchLocator(source)}`;
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -517,4 +567,43 @@ export function githubCiWatchFields(
   if (!isGithubWatchNumber(number))
     return { field: "number", error: "Enter the pull request number." };
   return { ...settings, number };
+}
+
+/** The GitHub review fields of the create form, as typed. */
+export interface GithubReviewWatchDraft {
+  repo: string;
+  number: string;
+  event: GithubReviewWatchEvent;
+}
+
+/**
+ * The review create fields a draft gives, or the first field that can't be
+ * sent and why. Exactly `owner/repo` and a number; the start is always now.
+ */
+export function githubReviewWatchFields(
+  draft: GithubReviewWatchDraft,
+):
+  | Pick<
+      GithubReviewWatchCreate,
+      "source" | "repo" | "number" | "event" | "start"
+    >
+  | { error: string; field: "repo" | "number" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,15}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubWatchNumber(number))
+    return { field: "number", error: "Enter the pull request number." };
+  return {
+    source: "githubPullRequestReview",
+    repo,
+    number,
+    event: draft.event,
+    start: "now",
+  };
 }

@@ -142,6 +142,34 @@ const ciRef = {
 const ciMatch = { id: "ci-batch", count: 1, matchedAtMs: 42, ci: ciRef };
 const ciCommitHref = `https://github.com/acme/web/commit/${ciSha}`;
 
+const reviewSource = {
+  kind: "githubPullRequestReview",
+  repo: "acme/web",
+  number: 7,
+} as const;
+const reviewRef = (
+  reviewId: number,
+  verdict: "approved" | "changesRequested" | "commented",
+) =>
+  ({
+    ...reviewSource,
+    reviewId,
+    verdict,
+    submittedAtMs: 1_700_000_000_000,
+  }) as const;
+const reviewMatch = {
+  id: "review-batch",
+  count: 4,
+  matchedAtMs: 42,
+  reviews: [
+    reviewRef(8, "commented"),
+    reviewRef(9, "changesRequested"),
+    reviewRef(3_520_011_234, "approved"),
+  ],
+};
+const reviewHref = (id: number) =>
+  `https://github.com/acme/web/pull/7#pullrequestreview-${id}`;
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -396,6 +424,82 @@ describe("the Watches page", () => {
     expect(text()).toContain(
       "The pull request closed without merging, so this Watch ended without a match.",
     );
+  });
+
+  it("identifies a review Watch, links each matched review by its anchor with the verdict first seen, and says the final check ended it", () => {
+    renderPage([
+      summary({ id: "w1", source: reviewSource, lastMatch: reviewMatch }),
+      summary({
+        id: "w2",
+        source: reviewSource,
+        state: "completed",
+        endedBy: "pullRequestMerged",
+      }),
+    ]);
+    expect(text()).toContain("Reviews acme/web#7");
+    expect(
+      [8, 9, 3_520_011_234].map(
+        (id) =>
+          container.querySelector(`a[href="${reviewHref(id)}"]`)?.textContent,
+      ),
+    ).toEqual(["Reviewed", "Changes requested", "Approved"]);
+    expect(
+      container
+        .querySelector(`a[href="${reviewHref(8)}"]`)
+        ?.getAttribute("title"),
+    ).toMatch(/^Submitted /);
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "The pull request merged and its final review check found no match, so this Watch ended.",
+    );
+    expect(text()).not.toContain("ended without a match");
+  });
+
+  it("drops a malformed or foreign review ref instead of linking it", () => {
+    const refs = [
+      { ...reviewRef(8, "approved"), reviewId: 0 },
+      { ...reviewRef(8, "approved"), reviewId: "8" },
+      { ...reviewRef(8, "approved"), reviewId: Number.MAX_SAFE_INTEGER + 1 },
+      { ...reviewRef(8, "approved"), repo: "acme/web/extra" },
+      { ...reviewRef(8, "approved"), verdict: "dismissed" },
+      { ...reviewRef(8, "approved"), kind: "githubCi" },
+      { ...reviewRef(8, "approved"), submittedAtMs: 8.64e16 },
+      null,
+    ];
+    for (const ref of refs) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: reviewSource,
+          lastMatch: {
+            ...reviewMatch,
+            reviews: [ref] as unknown as typeof reviewMatch.reviews,
+          },
+        }),
+      ]);
+      const links = [...container.querySelectorAll("a")].filter((link) =>
+        link.getAttribute("href")?.includes("#pullrequestreview-"),
+      );
+      if (
+        ref &&
+        typeof ref.submittedAtMs === "number" &&
+        ref.submittedAtMs > 1e16
+      )
+        // A time out of range only loses its title, never the link.
+        expect(links.map((link) => link.getAttribute("title"))).toEqual([null]);
+      else expect(links).toEqual([]);
+    }
+    renderPage([
+      summary({
+        id: "w1",
+        source: reviewSource,
+        lastMatch: {
+          ...reviewMatch,
+          reviews: "nope" as unknown as typeof reviewMatch.reviews,
+        },
+      }),
+    ]);
+    expect(text()).toContain("Reviews acme/web#7");
   });
 
   it("drops a malformed CI ref instead of linking it", () => {
@@ -681,6 +785,33 @@ describe("a Watch's detail", () => {
     expect(text()).toContain("two checks in a row");
     expect(text()).toContain("must clear before a new one can match");
     expect(text()).not.toContain("A reopen counts only");
+  });
+
+  it("shows a review Watch's pull request, event, start, rules and its review history", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: reviewSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...reviewSource,
+            event: "submitted",
+            start: { kind: "now" },
+          },
+          history: [reviewMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Review submitted");
+    expect(text()).toContain("With reviews first seen after it was created");
+    expect(text()).toContain("other accounts");
+    expect(text()).toContain("one final check");
+    expect(text()).not.toContain("Jira issue");
+    expect(
+      container.querySelector(`a[href="${githubHref}"]`)?.textContent,
+    ).toBe("acme/web#7");
+    expect(
+      container.querySelector(`a[href="${reviewHref(9)}"]`)?.textContent,
+    ).toBe("Changes requested");
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {

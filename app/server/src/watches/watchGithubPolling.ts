@@ -1,8 +1,8 @@
 /**
- * GitHub pull request and CI Watches (`docs/watches.md`): the lifecycle
- * state rules, the commit of one proven observation (the head change and
- * conflict rules are `watchGithubChanges.ts`), the shared dispatch budget
- * and the poll arm. A check reads only through `watchGithub.ts`, which
+ * GitHub pull request, CI and review Watches (`docs/watches.md`): the
+ * lifecycle state rules, the commit of one proven observation (the head
+ * change and conflict rules are `watchGithubChanges.ts`, the review rules
+ * `watchGithubReviews.ts`), the shared dispatch budget and the poll arm. A check reads only through `watchGithub.ts`, which
  * proves the Watch's own route and account first.
  */
 import { randomUUID } from "node:crypto";
@@ -16,12 +16,14 @@ import {
 import {
   isGithubCiWatch,
   githubLifecycleMerged,
+  isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubWatch,
   watchExpired,
   watchStore,
   type GithubCiWatchCursor,
   type GithubCiWatchRecord,
+  type GithubReviewWatchRecord,
   type GithubWatchCursor,
   type GithubWatchRecord,
 } from "../db/watchStore.ts";
@@ -36,9 +38,16 @@ import {
 } from "./watchGithub.ts";
 import { githubChangeStep } from "./watchGithubChanges.ts";
 import { githubCiMatches, githubCiMatchRef } from "./watchGithubCi.ts";
+import {
+  githubReviewStep,
+  savedReviewCursor,
+  savedReviewDefinition,
+} from "./watchGithubReviews.ts";
+import type { GithubReview } from "../githubReviewEvidence.ts";
 
-/** Either kind of GitHub Watch: lifecycle or CI. */
-type GithubSourceRecord = GithubWatchRecord | GithubCiWatchRecord;
+/** Any kind of GitHub Watch: lifecycle, CI or review. */
+type GithubSourceRecord =
+  GithubWatchRecord | GithubCiWatchRecord | GithubReviewWatchRecord;
 type WatchGithubCheck = Awaited<
   ReturnType<ReturnType<typeof watchGithubBatch>["connect"]>
 >;
@@ -273,6 +282,120 @@ function deferGithubCiCheck(row: GithubCiWatchRecord, now: number): void {
   });
 }
 
+/**
+ * Commit one complete review list to a review Watch (`githubReviewStep`):
+ * the grown set of submitted IDs, with a match pending in the same
+ * revision. On a merged or closed pull request this is the final check:
+ * without a match the Watch ends here, with one it stays owed, its cursor
+ * marked closing, and ends once that delivery settles
+ * (`watchDelivery.ts`), even when Continuous. A corrupt cursor or an
+ * overfull set fails only this Watch and keeps its cursor.
+ */
+function saveGithubReviewCheck(
+  row: GithubReviewWatchRecord,
+  state: PrState,
+  reviews: readonly GithubReview[],
+  now: number,
+): void {
+  const closing = state === "open" ? undefined : state;
+  const { source, frequency } = row.definition;
+  const step = githubReviewStep(
+    source,
+    frequency,
+    row.progress.cursor,
+    reviews,
+    closing,
+  );
+  if ("error" in step) {
+    failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
+    return;
+  }
+  if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
+    return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const ends = closing !== undefined && !step.match;
+  const next: GithubReviewWatchRecord = {
+    ...row,
+    state: ends ? "completed" : row.state,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: {
+      ...progress,
+      cursor: step.cursor,
+      lastCheckedAtMs: now,
+      ...(ends
+        ? {
+            endedBy:
+              closing === "merged"
+                ? ("pullRequestMerged" as const)
+                : ("pullRequestClosed" as const),
+          }
+        : {}),
+    },
+  };
+  if (step.match) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      ...step.match,
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+  }
+  if (
+    watchStore.save(row, next) &&
+    step.match &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
+}
+
+/** No review Watch of the group still needs the list: an unsent stop. */
+class GithubReviewDemandGone extends Error {}
+
+/**
+ * Read and commit one complete review list for a group's still-current
+ * review Watches, judged by the group's first pull request read, never the
+ * CI confirmation: a merged or closed pull request's list is the final
+ * check, each full page confirmed. A Watch whose saved cursor is corrupt
+ * fails without a read, and with no Watch left nothing is read; once no
+ * Watch still needs the list, no further page leaves and nothing fails. A
+ * read error is thrown to the caller, which fails only these Watches.
+ */
+async function checkGithubReviewRows(
+  github: WatchGithubCheck,
+  rows: readonly GithubReviewWatchRecord[],
+  pull: GithubPullRequestLifecycle,
+  now: () => number,
+): Promise<void> {
+  let at = now();
+  const live: GithubReviewWatchRecord[] = [];
+  for (const row of rows) {
+    if (!stillCurrent(row, at)) continue;
+    const cursor = savedReviewCursor(row.progress.cursor);
+    if (cursor && cursor.closing === undefined) live.push(row);
+    else failGithubCheck(row, new WatchGithubError("progress"), at, undefined);
+  }
+  if (!live.length) return;
+  let reviews: GithubReview[];
+  try {
+    reviews = await github.reviews(pull, {
+      confirm: pull.state !== "open",
+      demand: () => {
+        if (!live.some((row) => stillCurrent(row, now())))
+          throw new GithubReviewDemandGone();
+      },
+    });
+  } catch (error) {
+    if (error instanceof GithubReviewDemandGone) return;
+    throw error;
+  }
+  // Synchronous from here to every save.
+  github.assertCurrent();
+  at = now();
+  for (const row of live)
+    if (stillCurrent(row, at))
+      saveGithubReviewCheck(row, pull.state, reviews, at);
+}
+
 /** No new GitHub Watch read may leave before `until`; nothing was sent. */
 export class GithubWatchHold extends Error {
   constructor(readonly until: number) {
@@ -440,9 +563,9 @@ function settledByMerge(row: GithubWatchRecord): boolean {
 }
 
 /**
- * The group a due GitHub Watch is checked in: a pull request's lifecycle and
- * its followed-head CI Watches share one route, account, repository (ignoring
- * case), number and node ID; a pinned commit's CI Watches share the route,
+ * The group a due GitHub Watch is checked in: a pull request's lifecycle,
+ * review and followed-head CI Watches share one route, account, repository
+ * (ignoring case), number and node ID; a pinned commit's CI Watches share the route,
  * account, repository and commit instead, and never read a pull request.
  */
 function githubGroupKey(row: GithubSourceRecord): string {
@@ -553,8 +676,9 @@ async function checkGithubCiRows(
 /**
  * The GitHub arm of one poll tick: up to six groups of due Watches, two at a
  * time ({@link githubGroupKey}), across sessions and events: one identity
- * proof per route, one pull request read per pull request group and one CI
- * pair per commit.
+ * proof per route, one pull request read per pull request group, one CI
+ * pair per commit and one review list per pull request group with a due
+ * review Watch.
  */
 export async function checkGithubWatches(
   due: readonly GithubSourceRecord[],
@@ -570,6 +694,12 @@ export async function checkGithubWatches(
       (isGithubWatch(row) && settledByMerge(row))
     )
       continue;
+    // A review Watch restored without its exact source and pins fails alone,
+    // before its key is read and with nothing sent for it.
+    if (isGithubReviewWatch(row) && !savedReviewDefinition(row.definition)) {
+      failGithubCheck(row, new WatchGithubError("progress"), tickAt, undefined);
+      continue;
+    }
     const key = githubGroupKey(row);
     const group = groups.get(key);
     if (group) group.push(row);
@@ -595,6 +725,20 @@ export async function checkGithubWatches(
         const [owner, repo] = source.repo.split("/") as [string, string];
         const lifecycle = rows.filter(isGithubWatch);
         const ci = rows.filter(isGithubCiWatch);
+        const reviews = rows.filter(isGithubReviewWatch);
+        const fail = (
+          failed: readonly GithubSourceRecord[],
+          error: unknown,
+        ): void => {
+          const at = now();
+          // Learned even when no Watch of the group is still current.
+          const throttledUntil = noteGithubWatchThrottle(error, at);
+          for (const row of failed)
+            if (stillCurrent(row, at))
+              failGithubCheck(row, error, at, throttledUntil);
+            else if (throttledUntil !== undefined)
+              holdLatestCheck(row, throttledUntil, at);
+        };
         try {
           const github = await batch.connect({ owner, repo }, authority);
           if (!wanted()) continue;
@@ -613,17 +757,24 @@ export async function checkGithubWatches(
           const at = now();
           for (const row of lifecycle)
             if (stillCurrent(row, at)) saveGithubCheck(row, pull, at);
-          await checkGithubCiRows(github, ci, pull, now);
+          // The CI and review reads after it fail only their own Watches.
+          const reads: Array<
+            [readonly GithubSourceRecord[], () => Promise<void>]
+          > = [
+            [ci, () => checkGithubCiRows(github, ci, pull, now)],
+            [reviews, () => checkGithubReviewRows(github, reviews, pull, now)],
+          ];
+          for (const [served, read] of reads) {
+            try {
+              await read();
+            } catch (error) {
+              if (signal.aborted) return;
+              fail(served, error);
+            }
+          }
         } catch (error) {
           if (signal.aborted) return;
-          const at = now();
-          // Learned even when no Watch of the group is still current.
-          const throttledUntil = noteGithubWatchThrottle(error, at);
-          for (const row of rows)
-            if (stillCurrent(row, at))
-              failGithubCheck(row, error, at, throttledUntil);
-            else if (throttledUntil !== undefined)
-              holdLatestCheck(row, throttledUntil, at);
+          fail(rows, error);
         }
       }
     }),

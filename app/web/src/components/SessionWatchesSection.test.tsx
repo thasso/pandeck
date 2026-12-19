@@ -737,3 +737,61 @@ it("sends a CI Watch's chosen target only, lowercased, and refuses a short SHA i
   const [sent] = changeWatch.mock.lastCall as unknown as [object];
   expect(Object.keys(sent)).not.toContain("sha");
 });
+
+it("sends a review Watch's exact fields from now only, refuses a link in place, and states the review rules", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "review");
+  expect(named("repo")).toBeNull();
+  expect(bySuffix("rv-start")).toBeNull();
+  expect(form.textContent).toContain("The pull request must be open.");
+  expect(form.textContent).toContain("other accounts");
+  expect(form.textContent).toContain("inline-only");
+  expect(form.textContent).toContain("for the earliest new review");
+  named("name")!.value = "Approved";
+  named("prompt")!.value = "Merge once approved.";
+  typeInto(
+    bySuffix<HTMLInputElement>("rv-repo")!,
+    "https://github.com/acme/web",
+  );
+  typeInto(bySuffix<HTMLInputElement>("rv-number")!, "7");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  const repo = bySuffix<HTMLInputElement>("rv-repo")!;
+  expect(repo.getAttribute("aria-invalid")).toBe("true");
+  typeInto(repo, " acme/web ");
+  select("rv-event", "approved");
+  expect(form.textContent).toContain("Prepare the next step once approved.");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubPullRequestReview",
+    name: "Approved",
+    repo: "acme/web",
+    number: 7,
+    event: "approved",
+    start: "now",
+    frequency: "once",
+    prompt: "Merge once approved.",
+  });
+});

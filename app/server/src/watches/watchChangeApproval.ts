@@ -13,6 +13,7 @@ import {
 import {
   effectiveWatchState,
   hasPending,
+  isGithubReviewWatch,
   isGithubSourceWatch,
   isJiraWatch,
   isSlackWatch,
@@ -44,6 +45,7 @@ import {
   watchJiraReason,
 } from "./watchJira.ts";
 import { WatchGithubError, watchGithubBatch } from "./watchGithub.ts";
+import { savedReviewDefinition } from "./watchGithubReviews.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -226,6 +228,10 @@ function assertReviewedWatch(
  * synchronous check the resume repeats right before its write.
  */
 async function assertResumeConnection(row: WatchRecord): Promise<() => void> {
+  // A review Watch restored without its exact source and pins proves
+  // nothing: an unbound proof would resume it under today's account.
+  if (isGithubReviewWatch(row) && !savedReviewDefinition(row.definition))
+    throw new Error(new WatchGithubError("progress").message);
   if (isGithubSourceWatch(row)) {
     const { source, authority } = row.definition;
     const [owner, repo] = source.repo.split("/") as [string, string];
@@ -345,7 +351,7 @@ async function executeWatchChange(
             event: source.event,
             start: source.start.kind,
           }
-        : source.kind === "githubPullRequestState"
+        : source.kind === "githubPullRequestReview"
           ? {
               ...common,
               source: source.kind,
@@ -354,27 +360,36 @@ async function executeWatchChange(
               event: source.event,
               start: source.start.kind,
             }
-          : source.kind === "slackThreadReply"
+          : source.kind === "githubPullRequestState"
             ? {
                 ...common,
                 source: source.kind,
-                channelId: source.channelId,
-                threadTs: source.threadTs,
-                ...(source.actorUserId
-                  ? { actorUserId: source.actorUserId }
-                  : {}),
+                repo: source.repo,
+                number: source.number,
+                event: source.event,
                 start: source.start.kind,
               }
-            : {
-                ...common,
-                issueKey: source.issueKey,
-                ...(source.authorAccountId
-                  ? { authorAccountId: source.authorAccountId }
-                  : {}),
-                ...(source.start.kind === "afterComment"
-                  ? { afterCommentId: source.start.commentId }
-                  : {}),
-              },
+            : source.kind === "slackThreadReply"
+              ? {
+                  ...common,
+                  source: source.kind,
+                  channelId: source.channelId,
+                  threadTs: source.threadTs,
+                  ...(source.actorUserId
+                    ? { actorUserId: source.actorUserId }
+                    : {}),
+                  start: source.start.kind,
+                }
+              : {
+                  ...common,
+                  issueKey: source.issueKey,
+                  ...(source.authorAccountId
+                    ? { authorAccountId: source.authorAccountId }
+                    : {}),
+                  ...(source.start.kind === "afterComment"
+                    ? { afterCommentId: source.start.commentId }
+                    : {}),
+                },
       assertAllowed,
       binding,
     );

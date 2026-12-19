@@ -254,6 +254,56 @@ it("shows a GitHub create's pull request, event, start and polling limits, and n
   expect(host.textContent).not.toContain("right away");
 });
 
+it("shows a review create's pull request, event, approval-time baseline and rules, and never an account", () => {
+  const review: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubPullRequestReview",
+      repo: "acme/web",
+      number: 7,
+      event: "approved",
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: review },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Pull request");
+  expect(text).toContain("acme/web#7");
+  expect(text).toContain("Approval received");
+  expect(text).toContain("Reviews first seen after approval");
+  expect(text).toContain("Approving reads the pull request's reviews");
+  expect(text).toContain("must be open");
+  expect(text).toContain("other accounts");
+  expect(text).toContain("inline-only");
+  expect(text).toContain("one final check");
+  expect(text).toContain("grants no authority to merge");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("account ID");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...review, state: "paused" },
+  });
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the next check with the reviews the Watch has already seen",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
 it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
   const { before: _before, watchId: _id, ...rest } = body;
   const create = (event: "headChanged" | "conflict") =>

@@ -7,6 +7,7 @@ import {
   type FormEvent,
 } from "react";
 import {
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchStartAllowed,
   type WatchCommand,
@@ -14,8 +15,12 @@ import {
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
   GITHUB_CI_EVENT_LABEL,
+  GITHUB_REVIEW_EVENT_HELP,
+  GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
+  githubReviewWatchFields,
   githubWatchFields,
   localDateTimeValue,
   MERGED_BUILD_EXPIRY_MS,
@@ -23,6 +28,7 @@ import {
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
   type GithubCiWatchDraft,
+  type GithubReviewWatchDraft,
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
@@ -63,20 +69,23 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack" | "github" | "ci";
+type SourceKind = "jira" | "slack" | "github" | "ci" | "review";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
+type ReviewField = "repo" | "number";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
- * shown. The CI form's fields are controlled state, kept the same way.
+ * shown. The CI and review forms' fields are controlled state, kept the
+ * same way.
  */
 const SOURCE_FIELDS = {
   jira: ["issue", "anchor"],
   slack: ["channel", "thread", "actor"],
   github: ["repo", "number"],
   ci: [],
+  review: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -194,6 +203,19 @@ export function WatchCreateDialog({
     start: "now",
   });
   const [ciError, setCiError] = useState<{ field: CiField; error: string }>();
+  const [review, setReview] = useState<GithubReviewWatchDraft>({
+    repo: "",
+    number: "",
+    event: "submitted",
+  });
+  const [reviewError, setReviewError] = useState<{
+    field: ReviewField;
+    error: string;
+  }>();
+  const editReview = (change: Partial<GithubReviewWatchDraft>) => {
+    setReview((draft) => ({ ...draft, ...change }));
+    setReviewError(undefined);
+  };
   const editCi = (change: Partial<GithubCiWatchDraft>) => {
     setCi((draft) => ({ ...draft, ...change }));
     setCiError(undefined);
@@ -217,6 +239,17 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "review") {
+      const fieldsReview = githubReviewWatchFields(review);
+      if ("error" in fieldsReview) {
+        setReviewError(fieldsReview);
+        return;
+      }
+      setReviewError(undefined);
+      setSentFor("review");
+      onCreate({ ...settings, ...fieldsReview });
+      return;
+    }
     if (source === "ci") {
       const fieldsCi = githubCiWatchFields(ci);
       if ("error" in fieldsCi) {
@@ -312,6 +345,17 @@ export function WatchCreateDialog({
           "aria-describedby": `${id}-ci-${name}-error`,
         }
       : {};
+  const reviewInvalid = (name: ReviewField) =>
+    reviewError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": `${id}-rv-${name}-error`,
+        }
+      : {};
+  const reviewFieldError = (name: ReviewField) =>
+    reviewError?.field === name ? (
+      <FieldError id={`${id}-rv-${name}-error`}>{reviewError.error}</FieldError>
+    ) : null;
   const ciFieldError = (name: CiField) =>
     ciError?.field === name ? (
       <FieldError id={`${id}-ci-${name}-error`}>{ciError.error}</FieldError>
@@ -371,7 +415,10 @@ export function WatchCreateDialog({
                     setDrafts(draft);
                     const next = event.target.value;
                     setKind(
-                      next === "slack" || next === "github" || next === "ci"
+                      next === "slack" ||
+                        next === "github" ||
+                        next === "ci" ||
+                        next === "review"
                         ? next
                         : "jira",
                     );
@@ -379,6 +426,7 @@ export function WatchCreateDialog({
                     setSlackError(undefined);
                     setGithubError(undefined);
                     setCiError(undefined);
+                    setReviewError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -394,6 +442,9 @@ export function WatchCreateDialog({
                   <NativeSelectOption value="ci">
                     GitHub CI outcome
                   </NativeSelectOption>
+                  <NativeSelectOption value="review">
+                    GitHub pull request reviews
+                  </NativeSelectOption>
                 </NativeSelect>
               </Field>
             )}
@@ -408,7 +459,79 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {source === "ci" ? (
+            {source === "review" ? (
+              <Fragment key="review">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rv-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-rv-repo`}
+                    value={review.repo}
+                    onChange={(event) =>
+                      editReview({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...reviewInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {reviewFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rv-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-rv-number`}
+                    value={review.number}
+                    onChange={(event) =>
+                      editReview({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={16}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...reviewInvalid("number")}
+                  />
+                  <FieldDescription>
+                    The pull request must be open.
+                  </FieldDescription>
+                  {reviewFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-rv-event`}>Event</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-rv-event`}
+                    value={review.event}
+                    aria-describedby={`${id}-rv-event-help`}
+                    onChange={(event) =>
+                      editReview({
+                        event:
+                          GITHUB_REVIEW_WATCH_EVENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "submitted",
+                      })
+                    }
+                  >
+                    {GITHUB_REVIEW_WATCH_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_REVIEW_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-rv-event-help`}>
+                    {GITHUB_REVIEW_EVENT_HELP[review.event]}{" "}
+                    {GITHUB_REVIEW_RULES}
+                  </FieldDescription>
+                </Field>
+              </Fragment>
+            ) : source === "ci" ? (
               <Fragment key="ci">
                 <Field>
                   <FieldLabel htmlFor={`${id}-ci-repo`}>Repository</FieldLabel>
@@ -799,6 +922,13 @@ export function WatchCreateDialog({
                   {WATCH_FREQUENCY_LABEL.continuous}
                 </NativeSelectOption>
               </NativeSelect>
+              {source === "review" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new review.
+                  On new matches prompts once per check with every new review it
+                  found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : null}
             </Field>
             <Field>
               <FieldLabel htmlFor={`${id}-expiry`}>

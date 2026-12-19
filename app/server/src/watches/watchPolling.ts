@@ -10,6 +10,7 @@ import {
   watchExpired,
   watchStore,
   type GithubCiWatchRecord,
+  type GithubReviewWatchRecord,
   type GithubWatchRecord,
   type JiraWatchCursor,
   type JiraWatchRecord,
@@ -391,7 +392,7 @@ export function makeWatchPoller(
     }
   };
   const checkGithub = async (
-    rows: (GithubWatchRecord | GithubCiWatchRecord)[],
+    rows: (GithubWatchRecord | GithubCiWatchRecord | GithubReviewWatchRecord)[],
     signal: AbortSignal,
   ) => {
     if (githubRunning || !rows.length) return;

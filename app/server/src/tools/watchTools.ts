@@ -1,5 +1,6 @@
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
@@ -164,6 +165,14 @@ const slackCreateFields = {
       "now: only replies after the Watch is created. afterRoot: replies already in the thread match too.",
   },
 };
+/**
+ * `githubWatchRepo`'s grammar as a schema pattern, so the published review
+ * variant refuses what the runtime refuses: one slash, an owner, and a
+ * repository name that is neither `.` nor `..`. No lookahead, for any
+ * harness's validator.
+ */
+const GITHUB_REPO_PATTERN =
+  "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})$";
 const githubCreateFields = {
   ...editFields,
   targetSessionId: targetSchema,
@@ -218,6 +227,30 @@ const githubCiCreateFields = {
     default: "now",
     description:
       "now: only outcomes after creation. includeCurrent: an outcome already showing matches at once.",
+  },
+};
+const githubReviewCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubPullRequestReview" },
+  repo: { ...githubCreateFields.repo, pattern: GITHUB_REPO_PATTERN },
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    description: "Number of an open pull request.",
+  },
+  event: {
+    type: "string",
+    enum: GITHUB_REVIEW_WATCH_EVENTS,
+    description:
+      "A review first seen at a check, submitted by another account than the connected one. submitted: an approval, a change request, or a comment review with a written summary; inline-only comments never count. approved; changesRequested. Checked about every 5 minutes. After a merge or close, one final check runs, then the Watch ends.",
+  },
+  start: {
+    type: "string",
+    enum: ["now"],
+    default: "now",
+    description: "now: reviews already on the pull request never count.",
   },
 };
 const readFields = {
@@ -290,6 +323,29 @@ function createRequest(
           : { ...settings, number: fields.number as number },
     };
   }
+  if (fields.source === "githubPullRequestReview") {
+    exact(fields, ["operation", ...Object.keys(githubReviewCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubWatchNumber(fields.number))
+      throw new Error("number must be a positive whole number.");
+    const event = oneOf(fields.event, "event", GITHUB_REVIEW_WATCH_EVENTS);
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now"] as const);
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubPullRequestReview",
+        repo: fields.repo as string,
+        number: fields.number,
+        event,
+        start,
+      },
+    };
+  }
   if (fields.source === "githubPullRequestState") {
     exact(fields, ["operation", ...Object.keys(githubCreateFields)]);
     if (!githubWatchRepo(fields.repo))
@@ -320,6 +376,7 @@ function createRequest(
       "slackThreadReply",
       "githubPullRequestState",
       "githubCi",
+      "githubPullRequestReview",
     ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
@@ -540,9 +597,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, or with source githubCi the CI outcome of an open pull request's head or one commit, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, or with source githubPullRequestReview new reviews on one open GitHub.com pull request, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -591,6 +648,15 @@ const manage = defineAgentTool({
             ]),
             oneOf: [{ required: ["number"] }, { required: ["sha"] }],
           },
+          variant("create", githubReviewCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "number",
+            "event",
+            "frequency",
+          ]),
           variant(
             "update",
             {

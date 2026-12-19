@@ -22,6 +22,8 @@ import { sessionPath } from "../../lib/sessionRoutes.ts";
 import {
   formatWatchTime,
   GITHUB_CI_EVENT_LABEL,
+  GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubWatchLocator,
   WATCH_DELIVERY_LABEL,
@@ -188,12 +190,14 @@ export function WatchDetailPage({
   const slack = locator.kind === "slackThreadReply";
   const github = locator.kind === "githubPullRequestState";
   const ci = locator.kind === "githubCi";
+  const reviews = locator.kind === "githubPullRequestReview";
   const sourceHref =
     locator.kind === "githubCi"
       ? locator.sha !== undefined
         ? githubCommitHref(locator.repo, locator.sha)
         : githubPullRequestHref(locator.repo, locator.number)
-      : locator.kind === "githubPullRequestState"
+      : locator.kind === "githubPullRequestState" ||
+          locator.kind === "githubPullRequestReview"
         ? githubPullRequestHref(locator.repo, locator.number)
         : locator.kind === "slackThreadReply"
           ? slackThreadHref(locator.channelId, locator.threadTs)
@@ -203,7 +207,8 @@ export function WatchDetailPage({
       ? locator.sha !== undefined
         ? `${locator.repo}@${locator.sha}`
         : `${locator.repo}#${locator.number}`
-      : locator.kind === "githubPullRequestState"
+      : locator.kind === "githubPullRequestState" ||
+          locator.kind === "githubPullRequestReview"
         ? githubWatchLocator(locator)
         : locator.kind === "slackThreadReply"
           ? `${locator.channelId} / ${locator.threadTs}`
@@ -213,12 +218,15 @@ export function WatchDetailPage({
       ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
       : source?.kind === "githubPullRequestState"
         ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
-        : source?.kind === "slackThreadReply"
-          ? (source.actorUserId ?? "Anyone except the connected Slack account")
-          : source
-            ? (source.authorAccountId ??
-              "Anyone except the connected Jira account")
-            : "…";
+        : source?.kind === "githubPullRequestReview"
+          ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
+          : source?.kind === "slackThreadReply"
+            ? (source.actorUserId ??
+              "Anyone except the connected Slack account")
+            : source
+              ? (source.authorAccountId ??
+                "Anyone except the connected Jira account")
+              : "…";
   const starts =
     source?.kind === "githubCi"
       ? source.start.kind === "includeCurrent"
@@ -228,15 +236,17 @@ export function WatchDetailPage({
         ? source.start.kind === "includeCurrent"
           ? "Including its state when the Watch was created"
           : "With changes after it was created"
-        : source?.kind === "slackThreadReply"
-          ? source.start.kind === "afterRoot"
-            ? "After the thread root, including existing replies"
-            : "With replies after it was created"
-          : source
-            ? source.start.kind === "afterComment"
-              ? `After comment #${source.start.commentId}`
-              : "With comments after it was created"
-            : "…";
+        : source?.kind === "githubPullRequestReview"
+          ? "With reviews first seen after it was created"
+          : source?.kind === "slackThreadReply"
+            ? source.start.kind === "afterRoot"
+              ? "After the thread root, including existing replies"
+              : "With replies after it was created"
+            : source
+              ? source.start.kind === "afterComment"
+                ? `After comment #${source.start.commentId}`
+                : "With comments after it was created"
+              : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -526,7 +536,7 @@ export function WatchDetailPage({
                     ? locator.sha !== undefined
                       ? "Commit"
                       : "Pull request head (followed)"
-                    : github
+                    : github || reviews
                       ? "Pull request"
                       : slack
                         ? "Slack thread"
@@ -551,7 +561,7 @@ export function WatchDetailPage({
                 <dt className="text-xs text-muted-foreground">
                   {ci
                     ? "Outcome"
-                    : github
+                    : github || reviews
                       ? "Event"
                       : slack
                         ? "Slack user"
@@ -567,7 +577,7 @@ export function WatchDetailPage({
             <p className="text-xs text-muted-foreground">
               {ci
                 ? "The target, outcome and starting point"
-                : github
+                : github || reviews
                   ? "The pull request, event and starting point"
                   : slack
                     ? "The thread, user filter and starting point"
@@ -585,6 +595,10 @@ export function WatchDetailPage({
                       source.event === "conflict"
                     ? "A conflict counts once two checks in a row see it on the same head and base branch, so it arrives about five to ten minutes late, and one that clears in between doesn’t count. A conflict already showing must clear before a new one can match. A merge or close ends the Watch."
                     : "A reopen counts only after a check saw the pull request closed, and a change undone between checks, or while paused, isn’t seen. A merge ends the Watch."}
+              </p>
+            ) : reviews ? (
+              <p className="text-xs text-muted-foreground">
+                {GITHUB_REVIEW_RULES}
               </p>
             ) : ci ? (
               <p className="text-xs text-muted-foreground">
