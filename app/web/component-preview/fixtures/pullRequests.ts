@@ -463,6 +463,21 @@ export const yourReviewUnknownItem: PullRequestInventoryItem = {
   viewerReview: { login: VIEWER, standing: null, incomplete: "pending-draft" },
 };
 
+/**
+ * #421's history (a change request, then a comment), read when GitHub's list of
+ * opinionated reviewers was cut before yours: the comment is proven, whether
+ * your change request still stands is not, so the aggregate objection is
+ * nobody's in particular.
+ */
+export const youCommentedVerdictUnknownItem: PullRequestInventoryItem = {
+  ...youRequestedChangesItem,
+  viewerReview: {
+    login: VIEWER,
+    latest: youRequestedChangesItem.viewerReview!.latest!,
+    incomplete: "truncated",
+  },
+};
+
 /** Drop the team request #421 carries: these rows ask for YOU directly. */
 function direct(item: PullRequestInventoryItem): PullRequestInventoryItem {
   const { teamReviewRequests: _team, ...rest } = item;

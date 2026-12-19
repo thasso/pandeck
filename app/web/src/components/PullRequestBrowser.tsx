@@ -53,6 +53,7 @@ import {
   pullRequestCiState,
   pullRequestReasons,
   pullRequestReviewState,
+  pullRequestChangesRequestedBy,
   pullRequestViewerReviewState,
   type PullRequestViewerReviewState,
   type PullRequestViewerReviewTone,
@@ -159,10 +160,10 @@ const VIEWER_REVIEW_SIGNAL: Partial<
  * evidence allows: it counts your change request too.
  */
 function aggregateChangesTitle(viewer: PullRequestViewerReviewState): string {
-  if (viewer.tone === "changes-requested")
+  const by = pullRequestChangesRequestedBy(viewer);
+  if (by === "including-you")
     return "Changes requested — your own request counts here";
-  if (viewer.evidence && viewer.tone !== "unknown")
-    return "Changes requested by another reviewer";
+  if (by === "others") return "Changes requested by another reviewer";
   return "Changes requested";
 }
 
@@ -292,6 +293,11 @@ const PullRequestRow = memo(function PullRequestRow({
   const ci = pullRequestCiState(item);
   const review = pullRequestReviewState(item);
   const viewer = pullRequestViewerReviewState(item);
+  // A known comment with an unknown standing decision says so, not just
+  // "You commented".
+  const viewerTitle = viewer.standingUnknown
+    ? `${viewer.label} — ${viewer.standingUnknown}`
+    : viewer.label;
   const viewerSignal = viewer.evidence
     ? VIEWER_REVIEW_SIGNAL[viewer.tone]
     : undefined;
@@ -311,7 +317,7 @@ const PullRequestRow = memo(function PullRequestRow({
         "data-list-row-id": pullRequestRowId(item),
         "data-pull-request-row-active": active ? "true" : undefined,
       }}
-      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}${open && viewerSignal ? `, ${viewer.label}` : ""}${open && viewer.headChanged ? ", head changed since your review" : ""}`}
+      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}${open && viewerSignal ? `, ${viewerTitle}` : ""}${open && viewer.headChanged ? ", head changed since your review" : ""}`}
       active={active}
       density={density}
       onOpen={() => onOpen(pullRequestTargetOf(item))}
@@ -433,7 +439,7 @@ const PullRequestRow = memo(function PullRequestRow({
               className={viewerSignal.className}
               icon={<viewerSignal.icon size={12} aria-hidden />}
               label={viewerSignal.short}
-              title={viewer.label}
+              title={viewerTitle}
             />
           ) : null}
           {open && viewer.headChanged ? (

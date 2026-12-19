@@ -291,6 +291,39 @@ describe("the status block", () => {
       expect(text).toContain("Changes requested — yours counts here");
     });
 
+    it("does not settle whose change request it is from a later comment while your verdict is unknown", () => {
+      // You requested changes and then commented; GitHub's opinionated list was
+      // cut before your entry, so only the comment is proven.
+      const comment = { ...changes, id: "r2", verdict: "commented" as const };
+      const text = render(
+        pr({
+          headSha: changes.commitSha,
+          review: { changesRequested: true },
+          viewerReview: {
+            login: "me",
+            latest: comment,
+            incomplete: "truncated",
+          },
+        }),
+      ).textContent;
+      expect(text).not.toContain("by another reviewer");
+      expect(text).toContain("You commented · Oct 1 on aaaaaaaaaaaa");
+      expect(text).toContain(
+        "whether you still request changes or approve is unknown",
+      );
+      expect(text).toContain("ReviewChanges requested");
+    });
+
+    it("attributes the aggregate to another reviewer once you are proven never to have reviewed", () => {
+      const text = render(
+        pr({
+          review: { changesRequested: true },
+          viewerReview: { login: "me", latest: null, standing: null },
+        }),
+      ).textContent;
+      expect(text).toContain("Changes requested by another reviewer");
+    });
+
     it("leaves your own verdict out of the other reviewers' fact", () => {
       const approved = { ...changes, verdict: "approved" as const };
       const conversation: PullRequestConversationResponse = {

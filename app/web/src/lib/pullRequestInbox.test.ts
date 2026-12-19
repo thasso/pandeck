@@ -19,6 +19,7 @@ import {
   pullRequestMergeability,
   pullRequestMergeBlockedReason,
   pullRequestReviewState,
+  pullRequestChangesRequestedBy,
   pullRequestViewerReviewState,
   pullRequestRowId,
   pullRequestJoinSources,
@@ -430,6 +431,49 @@ describe("status vocabulary", () => {
       expect(truncated.tone).toBe("unknown");
       expect(truncated.evidence).toBe(true);
       expect(truncated.label).toMatch(/too many reviewers/);
+    });
+
+    it("keeps an unknown standing decision apart from a known comment", () => {
+      const comment = entry("commented", 2);
+      const state = pullRequestViewerReviewState(
+        pr({
+          viewerReview: {
+            login: "me",
+            latest: comment,
+            incomplete: "truncated",
+          },
+        }),
+      );
+      expect(state.tone).toBe("commented");
+      expect(state.standingKnown).toBe(false);
+      expect(state.standingUnknown).toMatch(
+        /whether you still request changes or approve is unknown \(.*too many reviewers/,
+      );
+      expect(pullRequestChangesRequestedBy(state)).toBe("unknown");
+      // A comment beside a proven absence of verdicts settles it.
+      const settled = pullRequestViewerReviewState(
+        pr({ viewerReview: { latest: comment, standing: null } }),
+      );
+      expect(settled.standingUnknown).toBeUndefined();
+      expect(pullRequestChangesRequestedBy(settled)).toBe("others");
+    });
+
+    it("says whose change request the aggregate is only from your standing decision", () => {
+      const by = (viewerReview?: PullRequestInventoryItem["viewerReview"]) =>
+        pullRequestChangesRequestedBy(
+          pullRequestViewerReviewState(
+            pr(viewerReview ? { viewerReview } : {}),
+          ),
+        );
+      const changes = entry("changes-requested", 1);
+      const approved = entry("approved", 1);
+      const dismissed = entry("dismissed", 1);
+      expect(by({ latest: changes, standing: changes })).toBe("including-you");
+      expect(by({ latest: approved, standing: approved })).toBe("others");
+      expect(by({ latest: dismissed, standing: dismissed })).toBe("others");
+      expect(by({ latest: null, standing: null })).toBe("others");
+      expect(by({ login: "me", incomplete: "unreadable" })).toBe("unknown");
+      expect(by(undefined)).toBe("unknown");
     });
 
     it("flags a moved head only on two proven SHAs", () => {

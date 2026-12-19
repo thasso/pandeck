@@ -81,6 +81,8 @@ import {
   DetailYouApprovedPhone as PullRequestsDetailYouApprovedPhone,
   DetailYourReviewUnknown as PullRequestsDetailYourReviewUnknown,
   DetailYourReviewUnknownPhone as PullRequestsDetailYourReviewUnknownPhone,
+  DetailYouCommentedVerdictUnknown as PullRequestsDetailYouCommentedVerdictUnknown,
+  DetailYouCommentedVerdictUnknownPhone as PullRequestsDetailYouCommentedVerdictUnknownPhone,
   PullRequestStory,
   type PullRequestStoryProps,
 } from "./stories/worktree/PullRequests.stories.tsx";
@@ -189,6 +191,16 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   "pull-requests--detail-your-review-unknown-phone": () => (
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsDetailYourReviewUnknownPhone)}
+    />
+  ),
+  "pull-requests--detail-you-commented-verdict-unknown": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouCommentedVerdictUnknown)}
+    />
+  ),
+  "pull-requests--detail-you-commented-verdict-unknown-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouCommentedVerdictUnknownPhone)}
     />
   ),
   "pull-requests--detail-real": () => (

@@ -37,6 +37,7 @@ import {
   viewerReviewInventory,
   youApprovedConversation,
   youApprovedItem,
+  youCommentedVerdictUnknownItem,
   youRequestedChangesConversation,
   youRequestedChangesItem,
   yourReviewUnknownItem,
@@ -102,6 +103,7 @@ type DetailState =
   | "you-requested-changes"
   | "you-approved"
   | "your-review-unknown"
+  | "you-commented-verdict-unknown"
   | "merged"
   | "real"
   | "loading"
@@ -209,6 +211,9 @@ function detailCase(state: DetailState): {
         item: yourReviewUnknownItem,
         conversation: ready(reviewConversation),
       };
+    // The conversation is still loading, so the aggregate fact stands alone.
+    case "you-commented-verdict-unknown":
+      return { item: youCommentedVerdictUnknownItem, conversation: loading() };
     case "merged":
       return { item: pandeck121, conversation: ready(pandeck121Conversation) };
     case "real": {
@@ -334,6 +339,7 @@ const meta = {
         "you-requested-changes",
         "you-approved",
         "your-review-unknown",
+        "you-commented-verdict-unknown",
         "merged",
         "real",
         "loading",
@@ -419,6 +425,22 @@ export const DetailYourReviewUnknownPhone: Story = {
     surface: "detail",
     frameWidth: 390,
     detailState: "your-review-unknown",
+  },
+  ...phone,
+};
+/** A comment is known, your standing verdict is not: no attribution. */
+export const DetailYouCommentedVerdictUnknown: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 760,
+    detailState: "you-commented-verdict-unknown",
+  },
+};
+export const DetailYouCommentedVerdictUnknownPhone: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 390,
+    detailState: "you-commented-verdict-unknown",
   },
   ...phone,
 };

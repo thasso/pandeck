@@ -1941,6 +1941,25 @@ already drops the repository's list, annotations and snapshot
 bump: an older snapshot simply lacks the field, which reads as unknown until the
 next build.
 
+**Your review is bound to the identity configured NOW.** `viewerReview.login` is
+the viewer GitHub named in the answer that carried it, and every inventory
+answer the client sees (`pullRequestInventoryResponse`) passes
+`bindGithubViewerReviews`: an item's evidence is served only while that login
+equals, ignoring case, `currentGithubViewerLogin(owner, repo)` — the login
+proven for the config `githubConfigForRepo` picks today. For a token config that
+is the login GitHub last named for that exact token (the list query's
+`viewer { login }`, or `/user`); for a gateway config, the login of the
+transport's latest answer. Evidence naming another login, naming none, or served
+while the current login is not yet proven (a fresh process before its first
+GitHub answer, a replaced PAT, GitHub turned off) is dropped to unknown in the
+answer; the snapshot file keeps what was read. So a replaced Settings PAT,
+another gateway connection or a coverage change never shows the previous
+account's review as yours, including from rows that failed refreshes retain or
+from a build that started under the old identity. A GitHub settings write (which
+a gateway coverage change also announces) additionally drops the project lists
+and rebuilds the inventory (`rereadPullRequestsForGithubIdentity`), so the new
+identity's evidence arrives at once rather than at the next cadence.
+
 The per-worktree projection batches too: every row of one GitHub repository is
 answered by ONE GraphQL query (`branchStatuses`: the branch's pull request, the
 local HEAD's check runs and commit statuses, and an open pull request's review),
@@ -2178,10 +2197,15 @@ dismissed", or a muted "You: unknown" when the provider sent evidence that could
 not prove it — and a "Head changed" signal when the head moved since your latest
 review. The standing decision leads, so a later comment still reads as your
 change request. The aggregate chip's tooltip says whether your own request
-counts toward it. The detail page's **Your review** fact names the verdict, its
-date, the reviewed commit and a later comment; once the conversation is read,
-the next fact is **Others**: the verdicts of everyone but your login. Grouping
-and the other chips are unchanged.
+counts toward it (`pullRequestChangesRequestedBy`): "by another reviewer" only
+when your standing decision is KNOWN not to be a change request (approved,
+dismissed, or proven none). A known later comment does not settle it: when the
+standing decision is unknown (a truncated or unreadable read), "You commented"
+carries the qualifier "whether you still request changes or approve is unknown",
+and the aggregate stays unattributed. The detail page's **Your review** fact
+names the verdict, its date, the reviewed commit and a later comment; once the
+conversation is read, the next fact is **Others**: the verdicts of everyone but
+your login. Grouping and the other chips are unchanged.
 
 **Absent means unknown, in the UI too.** The wire's rule is only worth anything
 if the surface honours it, so the vocabulary keeps apart answers that a naive

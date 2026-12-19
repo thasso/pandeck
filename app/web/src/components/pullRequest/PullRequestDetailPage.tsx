@@ -61,6 +61,7 @@ import {
   pullRequestSessionIds,
   pullRequestSessionTree,
   pullRequestStateLabel,
+  pullRequestChangesRequestedBy,
   pullRequestViewerReviewState,
   type PullRequestTarget,
   type PullRequestViewerReviewState,
@@ -217,11 +218,11 @@ function reviewStatusText(
       label,
       // The aggregate counts your own change request too.
       text: `Changes requested${
-        viewer.tone === "changes-requested"
-          ? " — yours counts here"
-          : viewer.evidence && viewer.tone !== "unknown"
-            ? " by another reviewer"
-            : ""
+        {
+          "including-you": " — yours counts here",
+          others: " by another reviewer",
+          unknown: "",
+        }[pullRequestChangesRequestedBy(viewer)]
       }${suffix}`,
       className: "text-destructive",
     };
@@ -255,7 +256,8 @@ function viewerReviewText(viewer: PullRequestViewerReviewState): string {
   const later = viewer.laterComment
     ? `, then commented · ${relativeTime(viewer.laterComment.submittedAt)}`
     : "";
-  return `${viewer.label} · ${relativeTime(viewer.entry.submittedAt)}${commit}${later}`;
+  const standing = viewer.standingUnknown ? ` — ${viewer.standingUnknown}` : "";
+  return `${viewer.label} · ${relativeTime(viewer.entry.submittedAt)}${commit}${later}${standing}`;
 }
 
 /** A part of "On this machine": its name, and the acts that add to it. */

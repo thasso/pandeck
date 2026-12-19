@@ -407,6 +407,22 @@ export const storyCatalog = {
     theme: "light",
     textScale: "100",
   },
+  "pull-requests--detail-you-commented-verdict-unknown": {
+    title: "Pull request detail, you commented, your verdict unknown",
+    frameWidth: 760,
+    canvasWidth: 1280,
+    canvasHeight: 2200,
+    theme: "light",
+    textScale: "100",
+  },
+  "pull-requests--detail-you-commented-verdict-unknown-phone": {
+    title: "Pull request detail, you commented, your verdict unknown, phone",
+    frameWidth: 390,
+    canvasWidth: 390,
+    canvasHeight: 2600,
+    theme: "light",
+    textScale: "100",
+  },
   "pull-requests--detail-real": {
     title: "Pull request detail, real review conversation",
     frameWidth: 760,

@@ -214,6 +214,61 @@ describe("PullRequestBrowser", () => {
     expect(row(4).textContent).not.toMatch(/You:|Your review/);
   });
 
+  it("does not call a change request another reviewer's while your standing verdict is unknown", () => {
+    const comment = {
+      id: "r2",
+      verdict: "commented" as const,
+      submittedAt: 2,
+      commitSha: "a".repeat(40),
+    };
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          // A later comment is proven; whether your change request still
+          // stands is not (the opinionated list was cut before you).
+          pr({
+            number: 1,
+            mine: false,
+            reviewRequested: true,
+            review: { changesRequested: true },
+            viewerReview: {
+              login: "me",
+              latest: comment,
+              incomplete: "truncated",
+            },
+          }),
+          // Proven never to have reviewed: the objection is someone else's.
+          pr({
+            number: 2,
+            mine: false,
+            reviewRequested: true,
+            review: { changesRequested: true },
+            viewerReview: { login: "me", latest: null, standing: null },
+          }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={NOOP}
+        density="comfortable"
+      />,
+    );
+    const row = (n: number) =>
+      el.querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!;
+    expect(row(1).textContent).toContain("You: commented");
+    expect(
+      row(1).querySelector('[title="Changes requested by another reviewer"]'),
+    ).toBeNull();
+    expect(row(1).querySelector('[title="Changes requested"]')).not.toBeNull();
+    expect(
+      row(1).querySelector(
+        '[title^="You commented — whether you still request changes or approve is unknown"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      row(2).querySelector('[title="Changes requested by another reviewer"]'),
+    ).not.toBeNull();
+  });
+
   it("says empty only once the source answered with nothing", () => {
     const el = render(
       <PullRequestBrowser
