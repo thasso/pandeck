@@ -19,6 +19,7 @@ import {
   GitPullRequestClosed,
   GitPullRequestDraft,
   RotateCcw,
+  MessageSquareReply,
 } from "lucide-react";
 import type {
   WorktreeCleanupItem,
@@ -26,6 +27,8 @@ import type {
   PullRequestInventoryItem,
 } from "@assistant/shared";
 import { WorktreeCleanupSection } from "./WorktreeCleanupSection.tsx";
+import { usePullRequestRepliesSeen } from "./pullRequest/usePullRequestRepliesSeen.tsx";
+import { LinkButton } from "./common/LinkButton.tsx";
 import {
   EmptyBox,
   ErrorNote,
@@ -47,6 +50,7 @@ import {
   pullRequestStateLabel,
   pullRequestTargetOf,
   pullRequestRow,
+  hostingProviderLabel,
   isPullRequestTarget,
   type PullRequestRowTone,
   type PullRequestTarget,
@@ -164,6 +168,7 @@ const PullRequestRow = memo(function PullRequestRow({
   onReview,
   onRetryReviewJob,
   onOpenSession,
+  onViewReply,
   onFocusSibling,
 }: {
   item: PullRequestInventoryItem;
@@ -178,12 +183,24 @@ const PullRequestRow = memo(function PullRequestRow({
   onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
   onRetryReviewJob?: ((jobId: string) => void) | undefined;
   onOpenSession?: ((sessionId: string) => void) | undefined;
+  /** "View reply"/"View comment" opened: mark exactly those ids read. */
+  onViewReply?:
+    | ((item: PullRequestInventoryItem, ids: readonly string[]) => void)
+    | undefined;
   onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
 }) {
   const state = pullRequestStateLabel(item);
   // ONE source for the line and the action: the turn, or this head's job.
   const row = pullRequestRow(item, reviewJob);
   const { turn } = row;
+  // Only unlisted replies unread: the link goes to the pull request's page
+  // and marks nothing, so it says so.
+  const replyLabel =
+    row.action.kind === "reply" && row.action.reply.ids.length === 0
+      ? `Open on ${hostingProviderLabel(item.provider)}`
+      : turn.action === "view-reply"
+        ? "View reply"
+        : "View comment";
   const lineClass =
     row.tone !== "turn"
       ? JOB_LINE_CLASS[row.tone]
@@ -221,7 +238,24 @@ const PullRequestRow = memo(function PullRequestRow({
     );
   const { action } = row;
   const actionButton =
-    action.kind === "open-session" && onOpenSession ? (
+    action.kind === "reply" && onViewReply ? (
+      <LinkButton
+        variant="outline"
+        size="xs"
+        href={action.reply.url}
+        target="_blank"
+        rel="noreferrer noopener"
+        aria-label={
+          action.reply.ids.length === 0
+            ? `Open #${item.number} on ${hostingProviderLabel(item.provider)} to read the replies to you`
+            : `${replyLabel} on #${item.number} (opens the provider)`
+        }
+        onClick={() => onViewReply(item, action.reply.ids)}
+      >
+        <MessageSquareReply />
+        {replyLabel}
+      </LinkButton>
+    ) : action.kind === "open-session" && onOpenSession ? (
       <Button
         variant="outline"
         size="xs"
@@ -244,7 +278,7 @@ const PullRequestRow = memo(function PullRequestRow({
     ) : action.kind === "open" ? (
       open
     ) : (
-      // `review`, or a job action this host cannot take: the turn's own.
+      // `review`, or an action this host cannot take: the turn's own.
       review
     );
   return (
@@ -332,9 +366,11 @@ const PullRequestRow = memo(function PullRequestRow({
           </Badge>
         ) : undefined
       }
-      // Exactly ONE action on every row: Review where a review is yours to
-      // give and the host can stage one, otherwise Open — unless this head's
-      // Start review job speaks (Open, Open review, or Retry).
+      // Exactly ONE action on every row: View reply/comment where somebody
+      // answered you (a real link, new tab; opening it marks those ids read),
+      // Review where a review is yours to give and the host can stage one,
+      // otherwise Open — unless this head's Start review job speaks (Open,
+      // Open review, or Retry), which it does ahead of a reply too.
       trailing={
         <span
           className="flex"
@@ -479,6 +515,12 @@ export function PullRequestBrowser({
     [reviewJobs],
   );
 
+  // View reply/comment: the row's link opens the provider; this marks it read
+  // and refetches so the row moves.
+  const { mark: handleViewReply } = usePullRequestRepliesSeen({
+    onDone: onReload,
+  });
+
   const handleFocusSibling = useCallback((delta: 1 | -1) => {
     // From the row or from its action: both move between rows.
     const from = document.activeElement?.closest<HTMLElement>(
@@ -533,6 +575,7 @@ export function PullRequestBrowser({
             density={density}
             onOpen={onOpen}
             onReview={onReview}
+            onViewReply={handleViewReply}
             reviewing={reviewing ?? null}
             onFocusSibling={handleFocusSibling}
             jobsByRow={jobsByRow}
@@ -584,6 +627,7 @@ function InventoryRows({
   density,
   onOpen,
   onReview,
+  onViewReply,
   reviewing,
   onFocusSibling,
   jobsByRow,
@@ -600,6 +644,7 @@ function InventoryRows({
   density: RowDensity;
   onOpen: (target: PullRequestTarget) => void;
   onReview: ((item: PullRequestInventoryItem) => void) | undefined;
+  onViewReply: (item: PullRequestInventoryItem, ids: readonly string[]) => void;
   reviewing: string | null;
   onFocusSibling: (delta: 1 | -1) => void;
   jobsByRow: ReadonlyMap<string, PullRequestReviewJob>;
@@ -637,6 +682,7 @@ function InventoryRows({
             onReview={onReview}
             onRetryReviewJob={onRetryReviewJob}
             onOpenSession={onOpenSession}
+            onViewReply={onViewReply}
             onFocusSibling={onFocusSibling}
           />
         ));

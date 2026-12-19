@@ -26,6 +26,7 @@ import { bindGithubViewerReviews } from "./githubViewerReview.ts";
 import { currentForgejoViewerLogin } from "./forgejoSettings.ts";
 import { bindForgejoViewerReviews } from "./forgejoViewerReview.ts";
 import { bindFollowsToViewer } from "./pullRequestFollows.ts";
+import { bindViewerReplies } from "./pullRequestRepliesSeen.ts";
 
 const CACHE_PATH = join(DATA_DIR, "cache", "pull-requests", "inventory.json");
 const CACHE_VERSION = 1;
@@ -98,10 +99,11 @@ export function writePullRequestInventorySnapshot(
 /**
  * Flatten the per-project cache while retaining the oldest source timestamp.
  * Every answer the client sees passes here, so this is where your review
- * evidence and your follows are bound to the identity configured NOW
- * (`bindGithubViewerReviews`, `bindForgejoViewerReviews`,
- * `bindFollowsToViewer`): the file keeps what was read, the answer drops what
- * another identity read or follows.
+ * evidence, your follows and replies to you are bound to the identity
+ * configured NOW (`bindGithubViewerReviews`, `bindForgejoViewerReviews`,
+ * `bindFollowsToViewer`, `bindViewerReplies`): the file keeps what was read,
+ * the answer drops what another identity read or follows, and marks the
+ * replies you have read.
  */
 export function pullRequestInventoryResponse(
   snapshot: PullRequestInventorySnapshot,
@@ -116,15 +118,18 @@ export function pullRequestInventoryResponse(
   const projects = Object.values(snapshot.projects);
   return {
     status: "ready",
-    items: bindForgejoViewerReviews(
-      bindGithubViewerReviews(
-        bindFollowsToViewer(
-          projects.flatMap((project) => project.items),
+    items: bindViewerReplies(
+      bindForgejoViewerReviews(
+        bindGithubViewerReviews(
+          bindFollowsToViewer(
+            projects.flatMap((project) => project.items),
+            viewerLoginFor,
+          ),
           viewerLoginFor,
         ),
-        viewerLoginFor,
+        forgejoLoginFor,
       ),
-      forgejoLoginFor,
+      viewerLoginFor,
     ),
     fetchedAt:
       projects.length > 0

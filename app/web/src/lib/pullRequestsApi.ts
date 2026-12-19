@@ -5,8 +5,9 @@
  * `POST /api/pull-requests/merge` and `POST /api/pull-requests/checkout` — and
  * `POST /api/pull-requests/refresh`, the user's "read the providers now",
  * `POST /api/pull-requests/unfollow`, which stops following one pull request,
- * and the one-click review job's start and retry
- * (`POST /api/pull-requests/review-jobs`, `…/review-jobs/retry`).
+ * the one-click review job's start and retry
+ * (`POST /api/pull-requests/review-jobs`, `…/review-jobs/retry`), and
+ * `POST /api/pull-requests/replies-seen`, which marks replies to you read.
  *
  * Not worktree endpoints, so they do not live in `worktrees.ts`. The server
  * builds the whole inventory — selection, CI, review, mergeability and the
@@ -19,6 +20,8 @@
 import type {
   PullRequestConversationResponse,
   PullRequestInventoryResponse,
+  PullRequestRepliesSeenRequest,
+  PullRequestRepliesSeenResponse,
   PullRequestUnfollowRequest,
   PullRequestUnfollowResponse,
   PullRequestViewCheckRequest,
@@ -197,6 +200,18 @@ export async function retryPullRequestReviewJob(
   request: PullRequestReviewJobRetryRequest,
 ): Promise<PullRequestReviewJobResponse> {
   return postJson("/api/pull-requests/review-jobs/retry", request);
+}
+
+/**
+ * Mark exactly these reply ids read on this head
+ * (`docs/pull-requests.md#replies-to-you`). `recorded: false` means the server
+ * could not store it (no proven login, an unwritable store), so the reply stays
+ * unread.
+ */
+export async function markPullRequestRepliesSeen(
+  request: PullRequestRepliesSeenRequest,
+): Promise<PullRequestRepliesSeenResponse> {
+  return postJson("/api/pull-requests/replies-seen", request);
 }
 
 async function postJson<T>(path: string, request: unknown): Promise<T> {

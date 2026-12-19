@@ -322,3 +322,161 @@ test("the checkout answers at once and leaves the inventory rebuild running behi
     vi.useRealTimers();
   }
 });
+
+async function postRepliesSeen(
+  body: unknown,
+): Promise<{ status: number; body: unknown }> {
+  const { Readable } = await import("node:stream");
+  let status = 0;
+  let text = "";
+  const req = Object.assign(
+    Readable.from([Buffer.from(JSON.stringify(body))]),
+    {
+      method: "POST",
+      headers: {},
+    },
+  ) as unknown as IncomingMessage;
+  const res = {
+    writeHead(next: number) {
+      status = next;
+      return this;
+    },
+    end(value?: string) {
+      text = value ?? "";
+      return this;
+    },
+  } as unknown as ServerResponse;
+  await handlePullRequestApi(
+    req,
+    res,
+    new URL("http://localhost/api/pull-requests/replies-seen"),
+    () => ({ "content-type": "application/json" }),
+  );
+  return { status, body: JSON.parse(text) as unknown };
+}
+
+test("replies-seen validates the head and ids before recording anything", async () => {
+  const identity = {
+    projectId: "pa",
+    provider: "github",
+    repositoryKey: "acme/pa",
+    number: 7,
+  };
+  for (const bad of [
+    { ...identity, headSha: "abc", ids: ["r1"] },
+    { ...identity, headSha: "a".repeat(40), ids: [] },
+    { ...identity, headSha: "a".repeat(40), ids: [42] },
+    { ...identity, headSha: "a".repeat(40), ids: ["x".repeat(201)] },
+    { ...identity, number: 0, headSha: "a".repeat(40), ids: ["r1"] },
+  ]) {
+    const answer = await postRepliesSeen(bad);
+    assert.equal(answer.status, 400, JSON.stringify(bad).slice(0, 80));
+  }
+  // Well-formed, but no GitHub login is proven in tests: nothing recorded.
+  const answer = await postRepliesSeen({
+    ...identity,
+    headSha: "A".repeat(40),
+    ids: ["r1"],
+  });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, { recorded: false });
+});
+
+test("replies-seen with unlisted marks the snapshot's unlisted replies on that head only", async () => {
+  const { setFollowViewerLoginForTests } =
+    await import("./pullRequestInventory.ts");
+  const { listRepliesSeenForTests, resetRepliesSeenForTests } =
+    await import("./pullRequestRepliesSeen.ts");
+  const head = "c".repeat(40);
+  const identity = {
+    projectId: "pa",
+    provider: "github",
+    repositoryKey: "acme/pa",
+    number: 7,
+  };
+  const reply = (id: string) => ({ id, at: 1, url: `u/${id}` });
+  // As stored: the unlisted ids ride on the snapshot item, never the wire.
+  const stored = {
+    ...item(),
+    provider: "github",
+    repoWebUrl: "https://github.com/acme/pa",
+    url: "https://github.com/acme/pa/pull/7",
+    mine: false,
+    headSha: head,
+    viewerReplies: {
+      login: "me",
+      threads: {
+        replies: [reply("listed")],
+        count: 3,
+        unlistedIds: ["old1", "old2"],
+        incomplete: "truncated",
+      },
+      comments: { replies: [], count: 2, unlistedIds: ["oldc"] },
+    },
+  } as PullRequestInventoryItem;
+  writePullRequestInventorySnapshot({
+    version: 1,
+    builtAt: 200,
+    projects: { pa: { fetchedAt: 123, items: [stored] } },
+  });
+  setFollowViewerLoginForTests(() => "me");
+  resetRepliesSeenForTests();
+  try {
+    // Another head: the snapshot's unlisted ids are not that head's.
+    assert.deepEqual(
+      (
+        await postRepliesSeen({
+          ...identity,
+          headSha: "d".repeat(40),
+          ids: [],
+          unlisted: true,
+        })
+      ).body,
+      { recorded: false },
+    );
+    assert.deepEqual(listRepliesSeenForTests(), []);
+
+    // `unlisted` must be `true` when present.
+    assert.equal(
+      (
+        await postRepliesSeen({
+          ...identity,
+          headSha: head,
+          ids: ["listed"],
+          unlisted: 1,
+        })
+      ).status,
+      400,
+    );
+
+    const answer = await postRepliesSeen({
+      ...identity,
+      headSha: head,
+      ids: ["listed"],
+      unlisted: true,
+    });
+    assert.deepEqual(answer.body, { recorded: true });
+    assert.deepEqual(listRepliesSeenForTests()[0]?.ids.sort(), [
+      "listed",
+      "old1",
+      "old2",
+      "oldc",
+    ]);
+
+    // Served: nothing unread, and no unlisted id on the wire.
+    const { pullRequestInventoryResponse, readPullRequestInventorySnapshot } =
+      await import("./pullRequestInventorySnapshot.ts");
+    const served = pullRequestInventoryResponse(
+      readPullRequestInventorySnapshot()!,
+      () => "me",
+    );
+    const replies = served.items[0]?.viewerReplies;
+    assert.equal(replies?.threads.count, 1);
+    assert.equal(replies?.comments.count, 0);
+    assert.equal(replies?.threads.replies[0]?.seen, true);
+    assert.equal(JSON.stringify(served).includes("unlistedIds"), false);
+  } finally {
+    setFollowViewerLoginForTests(undefined);
+    resetRepliesSeenForTests();
+  }
+});

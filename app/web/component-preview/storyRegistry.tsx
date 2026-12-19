@@ -81,6 +81,16 @@ import {
   BrowserTurnsOther as PullRequestsBrowserTurnsOther,
   BrowserTurnsOtherPhone as PullRequestsBrowserTurnsOtherPhone,
   BrowserTurnsPhone as PullRequestsBrowserTurnsPhone,
+  BrowserReplies as PullRequestsBrowserReplies,
+  BrowserRepliesPhone as PullRequestsBrowserRepliesPhone,
+  BrowserRepliesReviewJob as PullRequestsBrowserRepliesReviewJob,
+  BrowserRepliesReviewJobPhone as PullRequestsBrowserRepliesReviewJobPhone,
+  DetailReplied as PullRequestsDetailReplied,
+  DetailRepliedReviewJob as PullRequestsDetailRepliedReviewJob,
+  DetailRepliedReviewJobPhone as PullRequestsDetailRepliedReviewJobPhone,
+  DetailRepliedPhone as PullRequestsDetailRepliedPhone,
+  DetailRepliedCapped as PullRequestsDetailRepliedCapped,
+  DetailRepliedCappedPhone as PullRequestsDetailRepliedCappedPhone,
   DetailFollowing as PullRequestsDetailFollowing,
   DetailFollowingPhone as PullRequestsDetailFollowingPhone,
   DetailFollowingStale as PullRequestsDetailFollowingStale,
@@ -330,6 +340,46 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   "pull-requests--browser-turns-other-phone": () => (
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsBrowserTurnsOtherPhone)}
+    />
+  ),
+  "pull-requests--browser-replies": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserReplies)} />
+  ),
+  "pull-requests--browser-replies-phone": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserRepliesPhone)} />
+  ),
+  "pull-requests--browser-replies-review-job": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsBrowserRepliesReviewJob)}
+    />
+  ),
+  "pull-requests--browser-replies-review-job-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsBrowserRepliesReviewJobPhone)}
+    />
+  ),
+  "pull-requests--detail-replied-review-job": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailRepliedReviewJob)}
+    />
+  ),
+  "pull-requests--detail-replied-review-job-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailRepliedReviewJobPhone)}
+    />
+  ),
+  "pull-requests--detail-replied": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailReplied)} />
+  ),
+  "pull-requests--detail-replied-phone": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailRepliedPhone)} />
+  ),
+  "pull-requests--detail-replied-capped": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailRepliedCapped)} />
+  ),
+  "pull-requests--detail-replied-capped-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailRepliedCappedPhone)}
     />
   ),
   "pull-requests--detail-following": () => (

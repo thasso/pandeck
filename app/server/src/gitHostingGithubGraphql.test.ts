@@ -1190,3 +1190,77 @@ test("A2-F3: the one-by-one fallback stops once the re-read is aborted", async (
   // The batch, then #7 alone; #8 and #9 never start.
   assert.equal(calls.filter((call) => call.path === "/graphql").length, 2);
 });
+
+/* ------------------------------ replies to you ----------------------------- */
+
+function repliesAnswer(viewer: string) {
+  const node = (id: string, login: string, minute: number) => ({
+    id,
+    state: "SUBMITTED",
+    author: { login },
+    createdAt: `2026-12-01T10:${String(minute).padStart(2, "0")}:00Z`,
+    url: `https://github.com/acme/repo/pull/7#discussion_${id}`,
+  });
+  return {
+    data: {
+      viewer: { login: viewer },
+      repository: {
+        pr7: {
+          number: 7,
+          reviewThreads: {
+            totalCount: 1,
+            nodes: [
+              {
+                comments: {
+                  totalCount: 2,
+                  nodes: [node("c1", "me", 5), node("c2", "alex", 9)],
+                },
+              },
+            ],
+          },
+          comments: { totalCount: 0, nodes: [] },
+        },
+        pr8: {
+          number: 8,
+          reviewThreads: { totalCount: 0, nodes: [] },
+          comments: { totalCount: 0, nodes: [] },
+        },
+      },
+    },
+  };
+}
+
+test("replies to you on several pull requests are one GraphQL request", async () => {
+  const calls = stubFetch(() => repliesAnswer("me"));
+  const answers = await githubProvider(ref, config).readViewerReplies!([
+    { number: 7, login: "me", reviewedAt: 0 },
+    { number: 8, login: "me", reviewedAt: null },
+  ]);
+  assert.equal(calls.length, 1);
+  const query = calls[0]!.body?.query ?? "";
+  assert.match(query, /pr7: pullRequest\(number: 7\)/);
+  assert.match(query, /pr8: pullRequest\(number: 8\)/);
+  assert.match(query, /reviewThreads\(last: 30\)/);
+  assert.deepEqual(
+    answers.get(7)?.threads.replies.map((reply) => [reply.id, reply.author]),
+    [["c2", "alex"]],
+  );
+  assert.deepEqual(answers.get(8)?.threads, { replies: [], count: 0 });
+});
+
+test("replies read as another login answer nothing", async () => {
+  stubFetch(() => repliesAnswer("someone-else"));
+  const answers = await githubProvider(ref, config).readViewerReplies!([
+    { number: 7, login: "me", reviewedAt: 0 },
+  ]);
+  assert.equal(answers.size, 0);
+});
+
+test("a failed reply read throws rather than answering none", async () => {
+  stubFetch(() => ({ errors: [{ message: "Something went wrong" }] }));
+  await assert.rejects(
+    githubProvider(ref, config).readViewerReplies!([
+      { number: 7, login: "me", reviewedAt: 0 },
+    ]),
+  );
+});

@@ -12,6 +12,8 @@ import type {
   PullRequestConversationResponse,
   PullRequestFollow,
   PullRequestInventoryItem,
+  PullRequestReply,
+  PullRequestReplyPart,
   PullRequestViewerReview,
 } from "@assistant/shared";
 import { featureWorktree, NOW, pullRequest } from "./worktree.ts";
@@ -924,5 +926,175 @@ export const turnInventory: PullRequestInventoryItem[] = [
     capabilities: undefined,
     headSha: undefined,
     ci: { state: "success", total: 8 },
+  }),
+];
+
+/* ------------------------------ replies to you ----------------------------- */
+
+function replyOf(
+  number: number,
+  id: string,
+  author: string,
+  agoMs: number,
+  kind: "discussion" | "issuecomment",
+  seen = false,
+): PullRequestReply {
+  return {
+    id,
+    author,
+    at: staleAgo(agoMs),
+    url: `https://github.com/pandeck/pandeck/pull/${number}#${kind === "discussion" ? "discussion_r" : "issuecomment-"}${id.replace(/\D/g, "")}`,
+    ...(seen ? { seen: true as const } : {}),
+  };
+}
+
+function part(replies: PullRequestReply[]): PullRequestReplyPart {
+  return { replies, count: replies.length };
+}
+
+const NONE: PullRequestReplyPart = part([]);
+
+/**
+ * #440, where your change request stands on this head ("their turn" before):
+ * the author answered two of your review threads.
+ */
+export const repliedItem: PullRequestInventoryItem = turnRow({
+  number: 440,
+  title: "Keep the composer draft across reconnects",
+  headBranch: "composer-draft",
+  author: "ana-ruiz",
+  updatedAt: staleAgo(12 * MIN),
+  review: { changesRequested: true, unresolvedThreads: 2 },
+  viewerReview: reviewed("changes-requested", HEAD_NOW, 5 * HOUR),
+  followed: followedReview,
+  viewerReplies: {
+    login: VIEWER,
+    threads: part([
+      replyOf(440, "PRRC_1801", "ana-ruiz", 40 * MIN, "discussion"),
+      replyOf(440, "PRRC_1802", "ana-ruiz", 12 * MIN, "discussion"),
+    ]),
+    comments: NONE,
+  },
+});
+
+/**
+ * #436, approved on this head, with more replies than the read lists: 57
+ * found, the newest 50 listed, all read but the newest. The 7 older ones are
+ * not listed and not read on this head: counted, read on GitHub, and marked by
+ * Mark as read server-side.
+ */
+export const repliesCappedItem: PullRequestInventoryItem = turnRow({
+  number: 436,
+  title: "Split the session list projection by persona",
+  headBranch: "split-session-projection",
+  author: "lee-novak",
+  updatedAt: staleAgo(8 * MIN),
+  viewerReview: reviewed("approved", HEAD_NOW, 9 * HOUR),
+  followed: followedReview,
+  viewerReplies: {
+    login: VIEWER,
+    threads: {
+      replies: Array.from({ length: 50 }, (_, n) =>
+        replyOf(
+          436,
+          `PRRC_${2000 + n}`,
+          n % 3 === 0 ? "lee-novak" : "mia-schulz",
+          (8 + (49 - n) * 6) * MIN,
+          "discussion",
+          n < 49,
+        ),
+      ),
+      count: 57,
+      incomplete: "truncated",
+    },
+    comments: NONE,
+  },
+});
+
+/**
+ * The browser's "replies" case: a reply in your thread, a new top-level
+ * comment, more replies than the read lists, a reply you already read (back to
+ * its usual group), and evidence the provider could not prove (no claim either
+ * way).
+ */
+export const repliesInventory: PullRequestInventoryItem[] = [
+  repliedItem,
+  // Your turn: a new top-level comment after you approved this head.
+  turnRow({
+    number: 415,
+    title: "Drop the legacy worktree route",
+    headBranch: "drop-legacy-route",
+    author: "sam-ortiz",
+    updatedAt: staleAgo(25 * MIN),
+    viewerReview: reviewed("approved", HEAD_NOW, 3 * HOUR),
+    followed: followedReview,
+    viewerReplies: {
+      login: VIEWER,
+      threads: NONE,
+      comments: part([
+        replyOf(415, "IC_9021", "sam-ortiz", 25 * MIN, "issuecomment"),
+      ]),
+    },
+  }),
+  // Every LISTED reply read, 7 more found, unlisted and unread: still your
+  // turn, and the row's action is Open on GitHub.
+  turnRow({
+    number: 433,
+    title: "Retry the gateway handshake with backoff",
+    headBranch: "gateway-backoff",
+    author: "ana-ruiz",
+    updatedAt: staleAgo(50 * MIN),
+    viewerReview: reviewed("approved", HEAD_NOW, 7 * HOUR),
+    followed: followedReview,
+    viewerReplies: {
+      login: VIEWER,
+      threads: {
+        replies: Array.from({ length: 50 }, (_, n) =>
+          replyOf(
+            433,
+            `PRRC_${3000 + n}`,
+            "ana-ruiz",
+            (50 + (49 - n) * 5) * MIN,
+            "discussion",
+            true,
+          ),
+        ),
+        count: 57,
+        incomplete: "truncated",
+      },
+      comments: NONE,
+    },
+  }),
+  // Read already, on this head: back to "you approved" (done for now).
+  turnRow({
+    number: 412,
+    title: "Show the session's account in the header",
+    headBranch: "session-account",
+    author: "mia-schulz",
+    updatedAt: staleAgo(2 * HOUR),
+    viewerReview: reviewed("approved", HEAD_NOW, 4 * HOUR),
+    followed: followedReview,
+    viewerReplies: {
+      login: VIEWER,
+      threads: part([
+        replyOf(412, "PRRC_1750", "mia-schulz", 2 * HOUR, "discussion", true),
+      ]),
+      comments: NONE,
+    },
+  }),
+  // Unknown: a long thread the read could not see whole. No claim.
+  turnRow({
+    number: 410,
+    title: "Batch the worktree status reads",
+    headBranch: "batch-status",
+    author: "lee-novak",
+    updatedAt: staleAgo(3 * HOUR),
+    viewerReview: reviewed("commented", HEAD_NOW, 6 * HOUR),
+    followed: followedReview,
+    viewerReplies: {
+      login: VIEWER,
+      threads: { replies: [], count: 0, incomplete: "truncated" },
+      comments: NONE,
+    },
   }),
 ];

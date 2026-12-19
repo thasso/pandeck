@@ -2420,6 +2420,159 @@ slice; the persisted merge then keeps that project's last answer. A failed CI or
 review read leaves its field absent instead of inventing a clean answer, and
 neither a project's nor a pull request's failure may drop the others.
 
+### Replies to you
+
+Each open GitHub item you REVIEW may carry `viewerReplies`: who answered you
+since you last spoke, read by `githubViewerReplies.ts`. It is three-valued like
+your review — a listed reply, a complete part listing none, or a part marked
+`incomplete` (unknown) — and it never covers your own pull requests.
+
+- `threads` lists, in each review thread you commented in, every comment after
+  YOUR LAST one there. A PENDING comment (an unsubmitted draft) never counts,
+  yours or anyone's. A thread whose newest page does not show you but holds more
+  comments is `truncated`, as is a thread list longer than the page read.
+- `comments` lists the top-level comments posted after your latest submitted
+  review or comment (review-thread or top-level, whichever is newest). Without
+  either, nothing is a reply to you. Your review time unknown makes the part
+  `unreadable`; a page that does not reach back to that time is `truncated`.
+  Thread data the read did not see (an omitted older thread, an unreadable one)
+  may hold a newer comment of yours, so the part is then `truncated` and lists
+  nothing; a long thread whose newest page does not show you bounds that hidden
+  comment by the oldest comment read there, and only top-level comments after
+  that bound are listed.
+- Comments by a bot account (GraphQL `author.__typename` `Bot`: CI, coverage,
+  preview and review bots) are excluded from both parts: they post after every
+  push and are nobody answering you.
+- Each reply carries the provider node id, the author's login (absent for a
+  deleted account), `at` and the html `url` deep link; a part also carries
+  `count`. At most `PULL_REQUEST_REPLY_LIMIT` (50) replies per part: the NEWEST
+  50, listed oldest first, so a reply arriving after you marked a full list is
+  still listed. A part capped there is `truncated`. The ids of the unlisted
+  remainder (the oldest) stay on the server's snapshot only (`unlistedIds`,
+  stripped when served); the served `count` is the listed replies plus the
+  unlisted ones NOT read on the current head, so a reply you read that newer
+  ones pushed off the list stops counting.
+
+**Which pull requests are read.** Open, not yours, on a provider that implements
+`readViewerReplies` (GitHub), with `viewerReview.login` equal to the login
+proven for that repository NOW, and either a submitted review of yours
+(`viewerReview.latest`) or a follow under that login. A request with no review
+from you has nothing to reply to. Each build reads at most 50 pull requests, 10
+per aliased GraphQL query (`reviewThreads(last: 30)` × `comments(last: 20)` and
+`comments(last: 30)`, about 6,000 nodes per query), two queries at a time inside
+a 20 s budget. Answers are keyed by identity, login and review time. An answer
+younger than 5 minutes is served as is; older or missing ones are due, and each
+build reads the never-tried first, then the longest since its last ATTEMPT,
+failed or not — the 5 minutes equal the sync cadence, so a first-come pick would
+read the same 50 every build, and ordering by last success would let 50 reads
+that always fail take every turn. A due answer not yet re-read keeps serving its
+last value, so N candidates are all attempted within ceil(N / 50) builds (given
+the time budget). A re-read that fails or leaves the number out drops the old
+answer: the row is unknown until a read succeeds. Answers for pull requests that
+are no longer candidates are dropped, as is everything on the review and CI
+invalidation. The open-list query is deliberately not widened: it serves 50 pull
+requests to the Project page too, and threads × comments on every node would
+multiply its cost for rows that never need it.
+
+**Honesty rules.** A failed or cut-short query, an answer for another login, an
+unproven login or a pull request outside the read budget leaves `viewerReplies`
+ABSENT — unknown, never "no replies". `updatedAt` proves nothing about replies
+and is never used. Reply evidence is bound at serve time like your review
+(`bindViewerReplies`, inside `pullRequestInventoryResponse`): it reaches the
+client only while its `login` equals, ignoring case, the login proven for that
+repository now (`viewerFor`); any other answer, an unproven login (`null`) or a
+provider without accounts drops it. So does an item whose `headSha` is unknown:
+seen is stored against a head, so replies you already read would otherwise be
+served as unread. **Forgejo is unknown**: it implements no reply read, so its
+rows never carry the field and never move because of it.
+
+"You" is bound by LOGIN here, as for your reviews. The agent Watch on one review
+discussion
+([GitHub review discussion replies](watches.md#github-review-discussion-replies))
+instead proves you by numeric account id from a fresh identity read and keys
+comments by REST numeric id: the two seen sets are separate and cannot be
+joined, and a renamed or reused login is where they can disagree.
+
+**Whose turn.** `pullRequestTurn` reads it in ONE place (`replyTurn`), after the
+explicit review requests (first request, re-request, plain request keep their
+**Review**) and before every other reviewer rule, "head changed" included:
+
+- an UNSEEN thread reply: Your turn, "<author> replied to your review" (" · N
+  new" when several), action **View reply**;
+- else an unseen top-level comment: Your turn, "<author> commented", action
+  **View comment**.
+
+Unseen means listed and not marked read, or found over the cap, not listed and
+not read on this head (`count` above the list). Those keep the turn — "Others
+replied to your review · N new" when nothing listed is unread — and never fall
+through to Done. A part whose replies are all seen, or that is incomplete and
+proves nothing unseen, decides nothing and the row falls through to the review
+rules. Reply evidence can only ADD a turn, never remove Done: absent or
+incomplete evidence (Forgejo, an over-budget or failed read) leaves the review
+rules as they were, which may well say Done, or those rows could never reach it.
+The action is a real link (new tab) to the FIRST listed unseen reply of that
+kind, labelled **View reply**/**View comment**, and opening it marks exactly
+that kind's listed unseen ids read. When every unseen one is unlisted it is
+**Open on GitHub**: the pull request's page, marking nothing. The detail page's
+**Replies to you** card lists every listed unseen reply (author, kind, age,
+link), counts the unread unlisted ones with an "N more on GitHub" link to the
+pull request, says when a part was read only partially, and its **Mark as read**
+(offered while anything is unread) marks the listed ids and, with `unlisted`,
+every unlisted reply found on that head.
+
+**Seen.** `POST /api/pull-requests/replies-seen` with the four identity
+components, the `headSha` the client was shown (40 hex), up to 100 reply `ids`
+(each 1–200 characters) and optionally `"unlisted": true` answers
+`{ "recorded": boolean }`; `ids` may be empty only with `unlisted`. `unlisted`
+adds the unlisted ids of the snapshot's item, only when it still stands on that
+`headSha` and its evidence was read for the account proven now — the client
+never holds those ids. It records under the login proven for the repository now;
+with no proven login, an unknown provider account, a read-only store or a failed
+write it records nothing and answers `false` — memory changes only after the
+file holds the change — and the reply stays unread, with a toast naming the pull
+request. Seen is computed at SERVE time (`replySeen`): a reply is seen when the
+record for this pull request and account names its id on the CURRENT head. A new
+reply id is unseen; a new head makes every reply unseen again, because the
+change may answer differently than the reply said. Wall time is never compared.
+The inventory snapshot is not rewritten; the client refetches after marking.
+
+#### Storage
+
+`DATA_DIR/pull-requests/replies-seen.json` — user state beside `follows.json`,
+private (0600 in a 0700 directory) and written by tmp+rename:
+
+```json
+{
+  "version": 1,
+  "seen": [
+    {
+      "projectId": "pa",
+      "provider": "github",
+      "repositoryKey": "acme/app",
+      "number": 42,
+      "account": "me",
+      "headSha": "…40 hex, lowercase…",
+      "ids": ["PRRC_kwDO…", "IC_kwDO…"],
+      "at": 1797690000000
+    }
+  ]
+}
+```
+
+A sibling file rather than a `follows.json` format 3: follows stay untouched,
+and damage to one file cannot take the other down. The key is project, provider,
+lowercased repository, number and lowercased `account`. Marking on the recorded
+head adds ids; marking on another head replaces them. It is bounded: at most 700
+ids per record (above the 630 one read can find, so marking all found on a head
+fits; most recently marked kept) and 500 records (least recently marked dropped
+first). A follow RETIRED because its pull request merged or closed drops that
+pull request's records for every account; unfollowing alone keeps them. Reading
+follows the follows store's rules: a missing file is empty; unreadable is empty
+and READ-ONLY, retried next time; not JSON, an unknown shape or damaged entries
+are copied to `replies-seen.json.corrupt-<ms>` and the readable records
+rewritten (read-only if the copy fails); a NEWER `version` is left untouched and
+read-only.
+
 ## The Pull Requests view
 
 The inventory above has exactly one consumer: the **Pull Requests** sidebar
@@ -2463,8 +2616,9 @@ the shown inventory stays. The action's hint is the shown answer's age
 (the default), ONE classifier, `pullRequestTurn`, answers "whose move is it" for
 the group, the row's line and the detail page's whose-turn line, so the three
 cannot disagree. It returns a group, a one-line explanation, an actionable
-blocker ("CI failed", "Conflicts") the line does not already say, and whether
-the row offers Review. The groups, in order:
+blocker ("CI failed", "Conflicts") the line does not already say, and the row's
+action (Review, or View reply/View comment with the reply's link and the ids it
+marks read). The groups, in order:
 
 1. **Your turn** — a first direct request with nothing of yours on it ("Review
    requested"); the head moved past your review ("Head changed since you
@@ -2473,7 +2627,10 @@ the row offers Review. The groups, in order:
    assigned to you and proven unreviewed; your own pull request needing you
    ("Address feedback", "Fix CI", "Resolve conflicts", in that order). Feedback
    is a change request or a COUNTED unresolved thread ("Address feedback · 2
-   unresolved threads"); an uncounted total decides nothing.
+   unresolved threads"); an uncounted total decides nothing. An unseen reply in
+   your review thread or an unseen comment after your review ("<author> replied
+   to your review", "<author> commented") is your turn too, ahead of "head
+   changed" (see [Replies to you](#replies-to-you)).
 2. **Their turn** — you requested changes on this head ("You requested changes ·
    waiting for <author>"), you commented on this head with no decision, or your
    own pull request waits for review.
@@ -2512,34 +2669,39 @@ the row's identity, which makes the order total.
 
 **The row says one thing.** Project, author ("you" for your own) and age;
 `#number` and the title; then ONE line, the classifier's, with the blocker as
-one compact chip and exactly ONE action: **Review**, or **Open review** once
-that pull request's draft is staged (B1's preparation key), on a reviewer's
-your-turn row with a review host, and **Open** (the detail page) on every other
-row. The branch, the local-checkout mark, the other reasons, green CI and the
-aggregate review moved to the detail page, so the line never compacts into
-unlabeled icons at a 320 px rail or a 390 px phone; it truncates with its full
-text as a tooltip and in the row's accessible name.
+one compact chip and exactly ONE action: **View reply** or **View comment** (a
+link to the first unseen reply, in a new tab, that marks it read) on a reply
+turn, or **Open on GitHub** when only replies over the cap are unread;
+**Review**, or **Open review** once that pull request's draft is staged (B1's
+preparation key), on a reviewer's your-turn row with a review host; and **Open**
+(the detail page) on every other row. The branch, the local-checkout mark, the
+other reasons, green CI and the aggregate review moved to the detail page, so
+the line never compacts into unlabeled icons at a 320 px rail or a 390 px phone;
+it truncates with its full text as a tooltip and in the row's accessible name.
 
 **A Start review job speaks through the same line and action.**
 `pullRequestRow(item, job)` (beside `pullRequestTurn`) is the row's one source:
 the group and the blocker chip are ALWAYS the turn's, so a job never moves a row
 between groups. A job for the row's CURRENT head (the newest job for the pull
 request, compared with the inventory's `headSha`) replaces the line and the
-action:
+action, a reply turn's included: the job is the newer, local, actionable state,
+so it speaks ahead of **View reply**/**View comment** while the row stays on
+Your turn and the detail page's "Replies to you" card keeps listing the replies:
 
-| Job                              | Line                                                                           | Action                                                                |
-| -------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| queued / preparing / starting    | Review queued / Preparing review checkout / Starting review session, busy icon | **Open** (the detail page shows progress)                             |
-| started                          | Review session started                                                         | **Open review** (opens that session; nothing navigates by itself)     |
-| refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                             |
-| refused or failed, not retryable | the same                                                                       | the turn's own (**Review** / **Open review** of the draft / **Open**) |
+| Job                              | Line                                                                           | Action                                                                    |
+| -------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| queued / preparing / starting    | Review queued / Preparing review checkout / Starting review session, busy icon | **Open** (the detail page shows progress)                                 |
+| started                          | Review session started                                                         | **Open review** (opens that session; nothing navigates by itself)         |
+| refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                                 |
+| refused or failed, not retryable | the same                                                                       | the turn's own (**View reply** / **Review** / **Open review** / **Open**) |
 
-A job for an older head is history and says nothing on the row. Nor does any job
-on a terminal (**Needs cleanup**) row: a merged or closed pull request keeps its
-cleanup line and action, because a review is not its next step, and its detail
-page still shows the job. A stale (last-known) row DOES let a current-head job
-speak: the job is fresh local state, not provider data, so it claims nothing
-about the provider. The job adds no chip and no second action.
+A job for an older head is history and says nothing on the row, so a reply turn
+keeps its line and **View reply**. Nor does any job, or any reply, on a terminal
+(**Needs cleanup**) row: a merged or closed pull request keeps its cleanup line
+and action, because a review is not its next step, and its detail page still
+shows the job. A stale (last-known) row DOES let a current-head job speak: the
+job is fresh local state, not provider data, so it claims nothing about the
+provider. The job adds no chip and no second action.
 
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`

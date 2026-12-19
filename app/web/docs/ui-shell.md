@@ -874,9 +874,10 @@ shown answer's age as its hint (`docs/pull-requests.md`, The Pull Requests
 view); the detail page offers the same Refresh among its object actions. By
 turn, the groups answer "whose move is it", in this order:
 
-1. **Your turn** — a review to give or give again, or your own pull request
-   needing feedback addressed (a change request or unresolved threads), CI fixed
-   or conflicts resolved.
+1. **Your turn** — a review to give or give again, an unseen reply to your
+   review or comment after it, or your own pull request needing feedback
+   addressed (a change request or unresolved threads), CI fixed or conflicts
+   resolved.
 2. **Their turn** — you requested changes on this head, or yours waits for
    review.
 3. **Waiting on CI** — yours, and the running CI is all that blocks it.
@@ -912,15 +913,19 @@ A row is a `common/ListRow`, shared with the attention inbox, using three rows:
 the project and the author ("you" for your own), with the age closing the line;
 `#number` and the title under the state glyph; then ONE line saying whose turn
 it is and why, an actionable blocker (failing CI, conflicts) as one compact
-chip, and exactly one action: **Review** (or **Open review** once its draft is
-staged) where a review is yours to give, otherwise **Open**. A Start review job
-for the row's current head takes over the line and that one action through the
-same pure source (`pullRequestRow`): its stage with a busy icon and **Open**
+chip, and exactly one action: **View reply** / **View comment** (a link opening
+the first unseen reply in a new tab, which marks every listed unseen reply of
+that kind read) where somebody answered you — **Open on GitHub** (the pull
+request's page, marking nothing) when only replies over the cap are unread —
+**Review** (or **Open review** once its draft is staged) where a review is yours
+to give, otherwise **Open**. A Start review job for the row's current head takes
+over the line and that one action through the same pure source
+(`pullRequestRow`), ahead of a reply: its stage with a busy icon and **Open**
 while in flight, "Review session started" with **Open review** (that session),
 or "Review failed · reason" with **Retry**, or the turn's own action where a
 retry cannot help. It never adds a chip or moves the row to another group, and a
 job for an older head, or any job on a Needs cleanup row, says nothing
-(`docs/pull-requests.md`). Since the row holds a button it is a focusable group
+(`docs/pull-requests.md`). Since the row holds a control it is a focusable group
 rather than a button: it is a tab stop of its own and Enter on it opens the
 detail page, and ArrowUp/ArrowDown move between rows from the row or from its
 action. The branch, the local checkout, the other reasons and routine CI live on

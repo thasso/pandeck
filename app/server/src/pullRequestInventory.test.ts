@@ -35,6 +35,11 @@ import {
   unfollowPullRequest,
 } from "./pullRequestFollows.ts";
 import {
+  listRepliesSeenForTests,
+  markRepliesSeen,
+  resetRepliesSeenForTests,
+} from "./pullRequestRepliesSeen.ts";
+import {
   invalidateProjectPullRequests,
   invalidateWorktreeHosting,
 } from "./worktrees/worktreeHosting.ts";
@@ -243,6 +248,7 @@ function task(id: string): TaskSummary {
 afterEach(() => {
   resetPullRequestInventoryCacheForTests();
   resetPullRequestFollowsForTests();
+  resetRepliesSeenForTests();
   setFollowViewerLoginForTests(undefined);
   setForgejoViewerLoginForTests(undefined);
   // The per-project PR list is module state too: a project id reused by a later
@@ -1673,6 +1679,343 @@ test("A2-R2: a snapshot built for one account serves the next account its own fo
       served.map((item) => [item.number, item.followed, item.viewerReview]),
       [[82, { since: 320_000, reasons: ["review-requested"] }, undefined]],
     );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/* ------------------------------ replies to you ----------------------------- */
+
+const replyTo = (id: string) => ({
+  login: "me",
+  threads: {
+    replies: [
+      { id, author: "alex", at: 200, url: `https://github.com/x#${id}` },
+    ],
+    count: 1,
+  },
+  comments: { replies: [], count: 0 },
+});
+
+function servedAs(
+  projectId: string,
+  items: PullRequestInventoryItem[],
+  login: string | null,
+): PullRequestInventoryItem[] {
+  return pullRequestInventoryResponse(
+    {
+      version: 1,
+      builtAt: 1,
+      projects: { [projectId]: { items, fetchedAt: 1 } },
+    },
+    () => login,
+  ).items;
+}
+
+test("replies to you are read for pull requests you review, never your own", async () => {
+  const projectId = "replies-read";
+  setFollowViewerLoginForTests(() => "Me");
+  const asked: unknown[] = [];
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 80, { viewerReview: myReview }),
+        githubPull(projectId, 81, {
+          mine: true,
+          author: "me",
+          viewerReview: myReview,
+        }),
+        // Not reviewed, not followed: nothing of yours to reply to.
+        githubPull(projectId, 82, {
+          assignedToMe: true,
+          viewerReview: { login: "me", latest: null },
+        }),
+      ],
+      readViewerReplies: async (requests) => {
+        asked.push(...requests);
+        return new Map(
+          requests.map((request) => [request.number, replyTo("r1")]),
+        );
+      },
+    }),
+  });
+
+  const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+
+  assert.deepEqual(asked, [{ number: 80, login: "me", reviewedAt: 100 }]);
+  const byNumber = new Map(items.map((item) => [item.number, item]));
+  assert.deepEqual(byNumber.get(80)?.viewerReplies, replyTo("r1"));
+  assert.equal(byNumber.get(81)?.viewerReplies, undefined);
+  assert.equal(byNumber.get(82)?.viewerReplies, undefined);
+
+  // Served: unread until marked on the head it stands on.
+  const [served] = servedAs(projectId, [byNumber.get(80)!], "me");
+  assert.equal(served?.viewerReplies?.threads.replies[0]?.seen, undefined);
+  markRepliesSeen(
+    {
+      projectId,
+      provider: "github",
+      repositoryKey: served!.repositoryKey,
+      number: 80,
+    },
+    "me",
+    served!.headSha!,
+    ["r1"],
+  );
+  const [read] = servedAs(projectId, [byNumber.get(80)!], "me");
+  assert.equal(read?.viewerReplies?.threads.replies[0]?.seen, true);
+});
+
+test("a failed reply read leaves replies unknown, never none", async () => {
+  const projectId = "replies-failed";
+  setFollowViewerLoginForTests(() => "me");
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 83, { viewerReview: myReview }),
+      ],
+      readViewerReplies: async () => {
+        throw new Error("GraphQL down");
+      },
+    }),
+  });
+  const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.viewerReplies, undefined);
+});
+
+test("with no login proven, no replies are read or served", async () => {
+  const projectId = "replies-unbound";
+  let viewer: string | null = null;
+  setFollowViewerLoginForTests(() => viewer);
+  const read = vi.fn(
+    async (requests: { number: number }[]) =>
+      new Map(requests.map((request) => [request.number, replyTo("r1")])),
+  );
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 84, {
+          reviewRequested: true,
+          viewerReview: myReview,
+        }),
+      ],
+      readViewerReplies: read,
+    }),
+  });
+  const unbound = await buildPullRequestInventory([mainRow(projectId)]);
+  assert.equal(read.mock.calls.length, 0);
+  assert.equal(unbound.items[0]?.viewerReplies, undefined);
+
+  // Read as "me", then served while "you" are someone else or nobody.
+  viewer = "me";
+  const bound = await rebuild(projectId);
+  assert.ok(bound.items[0]?.viewerReplies);
+  assert.equal(
+    servedAs(projectId, bound.items, "bob")[0]?.viewerReplies,
+    undefined,
+  );
+  assert.equal(
+    servedAs(projectId, bound.items, null)[0]?.viewerReplies,
+    undefined,
+  );
+});
+
+test("a retired follow takes its read replies with it", async () => {
+  const projectId = "replies-retired";
+  setFollowViewerLoginForTests(() => "me");
+  let listed = true;
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        listed ? [githubPull(projectId, 85, { viewerReview: myReview })] : [],
+      readPullRequests: async (numbers: number[]) =>
+        new Map(
+          numbers.map((number) => [
+            number,
+            {
+              state: "merged" as const,
+              pull: githubPull(projectId, number, { viewerReview: myReview }),
+            },
+          ]),
+        ),
+      readViewerReplies: async () => new Map(),
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  const repositoryKey = `acme/${projectId}`;
+  markRepliesSeen(
+    { projectId, provider: "github", repositoryKey, number: 85 },
+    "me",
+    "a".repeat(40),
+    ["r1"],
+  );
+  assert.equal(listRepliesSeenForTests().length, 1);
+  listed = false;
+  await rebuild(projectId);
+  assert.equal(listPullRequestFollows().length, 0);
+  assert.deepEqual(listRepliesSeenForTests(), []);
+});
+
+test("reply reads rotate: every candidate is read within ceil(n / limit) builds", async () => {
+  const projectId = "replies-fair";
+  setFollowViewerLoginForTests(() => "me");
+  const numbers = Array.from({ length: 120 }, (_, index) => 1000 + index);
+  const builds: number[][] = [];
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        numbers.map((number) =>
+          githubPull(projectId, number, { viewerReview: myReview }),
+        ),
+      readViewerReplies: async (requests) => {
+        builds.at(-1)!.push(...requests.map((request) => request.number));
+        return new Map(
+          requests.map((request) => [request.number, replyTo("r1")]),
+        );
+      },
+    }),
+  });
+  vi.useFakeTimers({ now: 1_000_000, toFake: ["Date"] });
+  try {
+    let served = 0;
+    for (let build = 0; build < 3; build += 1) {
+      // The production cadence: the next build starts a sync period (and
+      // the build's own time) after the last one ended.
+      if (build > 0) vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+      invalidateProjectPullRequests(projectId);
+      builds.push([]);
+      const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+      served = items.filter((item) => item.viewerReplies).length;
+      assert.ok(builds.at(-1)!.length <= 50, `build ${build} read too many`);
+    }
+    assert.deepEqual(
+      [...new Set(builds.flat())].sort((a, b) => a - b),
+      numbers,
+    );
+    // Evidence once read keeps serving until its re-read comes round.
+    assert.equal(served, 120);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("reply reads rotate by last attempt: failing reads cannot starve the rest", async () => {
+  const projectId = "replies-fair-failing";
+  setFollowViewerLoginForTests(() => "me");
+  // The first fifty in inventory order always fail; seventy after them work.
+  const failing = Array.from({ length: 50 }, (_, index) => 2000 + index);
+  const healthy = Array.from({ length: 70 }, (_, index) => 3000 + index);
+  const read = new Set<number>();
+  let perBuild = 0;
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        [...failing, ...healthy].map((number) =>
+          githubPull(projectId, number, { viewerReview: myReview }),
+        ),
+      readViewerReplies: async (requests) => {
+        perBuild += requests.length;
+        if (requests.some((request) => request.number < 3000))
+          throw new Error("GraphQL error on this batch");
+        for (const request of requests) read.add(request.number);
+        return new Map(
+          requests.map((request) => [request.number, replyTo("r1")]),
+        );
+      },
+    }),
+  });
+  vi.useFakeTimers({ now: 2_000_000, toFake: ["Date"] });
+  try {
+    for (let build = 0; build < 3; build += 1) {
+      if (build > 0) vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+      invalidateProjectPullRequests(projectId);
+      perBuild = 0;
+      await buildPullRequestInventory([mainRow(projectId)]);
+      assert.ok(perBuild <= 50, `build ${build} read ${perBuild}`);
+    }
+    assert.deepEqual(
+      [...read].sort((a, b) => a - b),
+      healthy,
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed re-read drops the old answer: unknown, never the last one", async () => {
+  const projectId = "replies-warm-failed";
+  setFollowViewerLoginForTests(() => "me");
+  const none = {
+    login: "me",
+    threads: { replies: [], count: 0 },
+    comments: { replies: [], count: 0 },
+  };
+  let answer: "none" | "throw" | "omit" = "none";
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 90, { viewerReview: myReview }),
+        githubPull(projectId, 91, { viewerReview: myReview }),
+      ],
+      readViewerReplies: async (requests) => {
+        if (answer === "throw") throw new Error("GraphQL down");
+        return new Map(
+          requests
+            // "omit": the answer leaves #90 out.
+            .filter((request) => answer !== "omit" || request.number !== 90)
+            .map((request) => [request.number, none]),
+        );
+      },
+    }),
+  });
+  const replies = (items: PullRequestInventoryItem[]) =>
+    items
+      .map((item) => [item.number, item.viewerReplies] as const)
+      .sort(([a], [b]) => a - b);
+  vi.useFakeTimers({ now: 3_000_000, toFake: ["Date"] });
+  try {
+    // Warm: complete, and empty.
+    const warm = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(warm.items), [
+      [90, none],
+      [91, none],
+    ]);
+
+    // Due but not re-read (no read this build): the older answer serves.
+    answer = "throw";
+    invalidateProjectPullRequests(projectId);
+    const early = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(early.items), [
+      [90, none],
+      [91, none],
+    ]);
+
+    // Re-read and failed: unknown, now and on the builds after.
+    vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+    invalidateProjectPullRequests(projectId);
+    const failed = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(failed.items), [
+      [90, undefined],
+      [91, undefined],
+    ]);
+    answer = "none";
+    invalidateProjectPullRequests(projectId);
+    const back = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(back.items), [
+      [90, none],
+      [91, none],
+    ]);
+
+    // A re-read that leaves one number out: that one is unknown.
+    answer = "omit";
+    vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+    invalidateProjectPullRequests(projectId);
+    const omitted = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(omitted.items), [
+      [90, undefined],
+      [91, none],
+    ]);
   } finally {
     vi.useRealTimers();
   }

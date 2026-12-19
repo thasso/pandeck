@@ -17,6 +17,8 @@
 import type {
   GitHostingProviderKind,
   PullRequestInventoryItem,
+  PullRequestReply,
+  PullRequestReplyPart,
   PullRequestViewerReview,
   PullRequestViewerReviewEntry,
   SessionListItem,
@@ -196,7 +198,7 @@ export const PULL_REQUEST_GROUPS: readonly PullRequestGroupMeta[] = [
     id: "your-turn",
     title: "Your turn",
     description:
-      "Waiting on you: a review asked of you, a head changed since your review, or your own pull request needs action",
+      "Waiting on you: a review asked of you, a reply to you, a head changed since your review, or your own pull request needs action",
   },
   {
     id: "their-turn",
@@ -258,6 +260,8 @@ export type PullRequestTurnKind =
   | "address-feedback"
   | "fix-ci"
   | "resolve-conflicts"
+  | "replied"
+  | "commented"
   // their turn
   | "you-requested-changes"
   | "you-commented"
@@ -291,8 +295,29 @@ export interface PullRequestTurn {
    * "Conflicts", or both) — kept visible on the row as one compact chip.
    */
   blocker?: string;
-  /** The row's one real action: start (or reopen) your review. */
-  action?: "review";
+  /**
+   * The row's one real action: start (or reopen) your review, or open the
+   * first unseen reply (`reply` says which, and which ids that marks seen).
+   */
+  action?: PullRequestTurnAction;
+  /** For `view-reply`/`view-comment`: where to go and what it marks read. */
+  reply?: PullRequestTurnReply;
+}
+
+type PullRequestTurnAction = "review" | "view-reply" | "view-comment";
+
+interface PullRequestTurnReply {
+  /**
+   * The provider link of the FIRST listed unseen reply (oldest); the pull
+   * request's own page when every unseen one is unlisted.
+   */
+  url: string;
+  /**
+   * Exactly the LISTED unseen ids this turn is about — what its action marks
+   * seen. Empty when every unseen one is unlisted: the action then only opens
+   * the pull request ("Open on GitHub"); the detail page marks those.
+   */
+  ids: string[];
 }
 
 /** The verdict phrase after "since you …". */
@@ -334,7 +359,8 @@ function turn(
   line: string,
   item: PullRequestInventoryItem,
   extra: {
-    action?: "review";
+    action?: PullRequestTurnAction;
+    reply?: PullRequestTurnReply;
     said?: { ci?: boolean; conflicts?: boolean };
   } = {},
 ): PullRequestTurn {
@@ -345,6 +371,101 @@ function turn(
     line,
     ...(blocker ? { blocker } : {}),
     ...(extra.action ? { action: extra.action } : {}),
+    ...(extra.reply ? { reply: extra.reply } : {}),
+  };
+}
+
+/** The served replies the viewer has not marked read, oldest first. */
+function unseenOf(part: PullRequestReplyPart | undefined): PullRequestReply[] {
+  return part ? part.replies.filter((reply) => !reply.seen) : [];
+}
+
+/**
+ * Replies the server found but did not list (over the cap) and you have not
+ * read on this head: the server counts only those into `count`.
+ */
+function unlistedOf(part: PullRequestReplyPart | undefined): number {
+  return part ? Math.max(0, part.count - part.replies.length) : 0;
+}
+
+/**
+ * Your turn because somebody answered you (`docs/pull-requests.md#replies-to-you`):
+ * an UNSEEN reply in a review thread you took part in, else an unseen
+ * top-level comment after your latest review or comment. Unseen means listed
+ * and not marked read, or found over the cap, not listed and not read on
+ * this head (`count` above the list) — those are proven present, so they keep
+ * the turn rather than fall through to done. An incomplete part
+ * with nothing unseen is unknown, and seen or unknown evidence claims
+ * nothing: the row falls through to the review rules. Reply evidence only
+ * ever ADDS this turn; its absence never takes done away.
+ */
+function replyTurn(item: PullRequestInventoryItem): PullRequestTurn | null {
+  const evidence = item.viewerReplies;
+  if (!evidence) return null;
+  const threads = unseenOf(evidence.threads);
+  const threadTotal = threads.length + unlistedOf(evidence.threads);
+  const replied = threadTotal > 0;
+  const shown = replied ? threads : unseenOf(evidence.comments);
+  const total = replied
+    ? threadTotal
+    : shown.length + unlistedOf(evidence.comments);
+  if (total === 0) return null;
+  const first = shown[0];
+  const who = first ? (first.author ?? "Someone") : "Others";
+  const more = total > 1 || !first ? ` · ${total} new` : "";
+  return turn(
+    "your-turn",
+    replied ? "replied" : "commented",
+    replied
+      ? `${who} replied to your review${more}`
+      : `${who} commented${more}`,
+    item,
+    {
+      action: replied ? "view-reply" : "view-comment",
+      reply: {
+        url: first?.url ?? item.url,
+        ids: shown.map((reply) => reply.id),
+      },
+    },
+  );
+}
+
+/** One unseen reply as the detail page lists it. */
+export interface PullRequestUnseenReply extends PullRequestReply {
+  /** `thread`: in a review thread of yours; `comment`: a top-level comment. */
+  kind: "thread" | "comment";
+}
+
+/**
+ * Every listed unseen reply to the viewer, thread replies first, then
+ * top-level comments, each oldest first — the detail page's list and what its
+ * "Mark as read" marks. `unlisted` counts the unread replies found over the cap
+ * and not listed: read on the provider, marked by "Mark as read" too, server
+ * side. `incomplete` says
+ * the read was partial, so more may exist.
+ */
+export function pullRequestUnseenReplies(item: PullRequestInventoryItem): {
+  replies: PullRequestUnseenReply[];
+  unlisted: number;
+  incomplete: boolean;
+} {
+  const evidence = item.viewerReplies;
+  if (!evidence) return { replies: [], unlisted: 0, incomplete: false };
+  return {
+    replies: [
+      ...unseenOf(evidence.threads).map((reply) => ({
+        ...reply,
+        kind: "thread" as const,
+      })),
+      ...unseenOf(evidence.comments).map((reply) => ({
+        ...reply,
+        kind: "comment" as const,
+      })),
+    ],
+    unlisted: unlistedOf(evidence.threads) + unlistedOf(evidence.comments),
+    incomplete: Boolean(
+      evidence.threads.incomplete || evidence.comments.incomplete,
+    ),
   };
 }
 
@@ -438,6 +559,10 @@ function reviewerTurn(item: PullRequestInventoryItem): PullRequestTurn {
       );
     // A request that may simply have outlived your review: it decides.
   }
+  // An explicit request outranks a reply (its Review is the bigger ask); a
+  // reply outranks everything else, "head changed" included.
+  const replied = replyTurn(item);
+  if (replied) return replied;
   if (latest) return reviewedTurn(item, latest, evidence?.standing);
   const team = Boolean(item.teamReviewRequests?.length);
   if (latest === null) {
@@ -563,10 +688,12 @@ function reviewedTurn(
 }
 
 /**
- * The row's ONE action, by what decided it: A3's turn (`review`, else `open`),
- * or the user's own Start review job (`open-session`, `retry`).
+ * The row's ONE action, by what decided it: the turn (`reply` on a reply turn,
+ * `review`, else `open`), or the user's own Start review job (`open-session`,
+ * `retry`).
  */
 type PullRequestRowAction =
+  | { kind: "reply"; reply: PullRequestTurnReply }
   | { kind: "review" }
   | { kind: "open" }
   | { kind: "open-session"; sessionId: string }
@@ -610,7 +737,9 @@ function shortReason(reason: string | undefined): string | undefined {
 /**
  * One row of the inbox, from its pull request and that pull request's newest
  * Start review job. A job never moves a row between groups and never hides the
- * blocker; for the current head it replaces the line and the action:
+ * blocker; for the current head it replaces the line and the action, a reply
+ * turn's included (the job is the newer, local, actionable state; the detail
+ * page still lists the replies, and the group stays the turn's):
  *  - in flight: its stage, busy, and Open (the detail page shows progress);
  *  - started: "Review session started", and Open review opens that session;
  *  - refused or failed: "Review failed · reason", and Retry where the server
@@ -626,8 +755,11 @@ export function pullRequestRow(
   now = Date.now(),
 ): PullRequestRowView {
   const turn = pullRequestTurn(item, now);
-  const own: PullRequestRowAction =
-    turn.action === "review" ? { kind: "review" } : { kind: "open" };
+  const own: PullRequestRowAction = turn.reply
+    ? { kind: "reply", reply: turn.reply }
+    : turn.action === "review"
+      ? { kind: "review" }
+      : { kind: "open" };
   const base: PullRequestRowView = {
     turn,
     line: turn.line,

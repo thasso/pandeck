@@ -52,9 +52,11 @@ import {
 import {
   ciBesideReviewGates,
   hostingProviderForRepo,
+  MAX_VIEWER_REPLY_READS,
   repositoryCapabilitiesFor,
   type GitHostingProvider,
   type ProviderCiStatus,
+  type ViewerRepliesRequest,
 } from "./gitHosting.ts";
 import {
   pullRequestCardLinksByPullRequest,
@@ -89,6 +91,8 @@ import {
   type PullRequestFollowRetirement,
 } from "./pullRequestFollows.ts";
 import { pullRequestIdentity } from "./pullRequestIdentity.ts";
+import { forgetRepliesSeen } from "./pullRequestRepliesSeen.ts";
+import type { ReadViewerReplies } from "./githubViewerReplies.ts";
 import { checkoutSideOf } from "./worktrees/knowledgeCheckout.ts";
 import {
   isMainWorktreeId,
@@ -178,6 +182,21 @@ async function cachedRead<T>(
 const detailReads = readStore<PullRequestDetail>();
 const ciReads = readStore<ProviderCiStatus | null>();
 const reviewReads = readStore<WorktreePullRequestReview>();
+/**
+ * Replies to you, keyed `<key>@<login>@<reviewedAt>`: a review of yours moves
+ * the cursor and so reads again. Batched across pull requests, so it is filled
+ * by `readViewerReplies` below rather than through `cachedRead`. The sync
+ * period is the MINIMUM age before a re-read, not an expiry: an older answer
+ * serves until its turn to be read again comes round. A re-read that FAILS
+ * drops it: a failed read is unknown, never the old answer.
+ */
+const replyReads = readStore<ReadViewerReplies>();
+/**
+ * When each reply read was last ATTEMPTED, success or not, by the same keys:
+ * builds pick the least recently attempted, so pull requests whose reads keep
+ * failing cannot take every build's turns.
+ */
+const replyAttempts = new Map<string, number>();
 
 /**
  * Drop every cached and in-flight read, for a user-requested refresh: the user
@@ -186,7 +205,7 @@ const reviewReads = readStore<WorktreePullRequestReview>();
  */
 export function invalidateAllPullRequestInventoryReads(): void {
   invalidateFollowRechecks();
-  for (const store of [detailReads, ciReads, reviewReads]) {
+  for (const store of [detailReads, ciReads, reviewReads, replyReads]) {
     store.values.clear();
     store.inFlight.clear();
     store.generation += 1;
@@ -196,6 +215,7 @@ export function invalidateAllPullRequestInventoryReads(): void {
 /** Drop every cached read; the seam a test resets between cases. */
 export function resetPullRequestInventoryCacheForTests(): void {
   invalidateAllPullRequestInventoryReads();
+  replyAttempts.clear();
 }
 
 /**
@@ -215,7 +235,7 @@ export function resetPullRequestInventoryCacheForTests(): void {
  */
 export function invalidatePullRequestInventoryReads(key: string): void {
   invalidateFollowRechecks(key);
-  for (const store of [detailReads, ciReads, reviewReads]) {
+  for (const store of [detailReads, ciReads, reviewReads, replyReads]) {
     store.generation += 1;
     for (const cached of [...store.values.keys()])
       if (cached === key || cached.startsWith(`${key}@`))
@@ -470,6 +490,7 @@ export async function buildPullRequestInventory(
   );
 
   const units = await inventoryUnits(projects);
+  const replies = await readViewerReplies(units);
   const items: PullRequestInventoryItem[] = [];
   const queue = [...units];
   const workers = Array.from(
@@ -483,6 +504,7 @@ export async function buildPullRequestInventory(
               hostingByKey,
               worktreeByBranch,
               cardLinks,
+              replies,
             ),
           );
         } catch {
@@ -927,6 +949,8 @@ function recordFollows(
         );
   observePullRequestFollows(observations);
   retirePullRequestFollows(retired);
+  // A confirmed merged or closed pull request has nothing left to reply on.
+  forgetRepliesSeen(retired.map((retirement) => retirement.identity));
   markFollowed(items, projects);
 }
 
@@ -1010,6 +1034,158 @@ async function inventoryUnits(
 }
 
 /**
+ * Most pull requests whose replies are read per build; the rest wait for a
+ * later build, the never-tried first and then the longest since a try.
+ */
+const REPLY_READ_LIMIT = 50;
+/** Reply batches in flight at once, across providers. */
+const REPLY_READ_CONCURRENCY = 2;
+/** Nothing starts, and calls in flight abort, past this. */
+const REPLY_READ_BUDGET_MS = 20_000;
+
+/**
+ * Replies to you on the open pull requests you REVIEW — not yours, with a
+ * review of yours on record or followed by you — through providers that offer
+ * the read (`readViewerReplies`; GitHub). An answer younger than the sync
+ * period is served as is. Older or missing ones are DUE: at most
+ * {@link REPLY_READ_LIMIT} per build are read, never-tried first, then the
+ * longest since the last TRY — the period equals the sync cadence, so a
+ * first-come pick would read the same fifty every build and starve the rest,
+ * and ordering by success would let fifty that always fail do the same. A due
+ * answer not read this build keeps serving its last value. Reads go in batches
+ * of {@link MAX_VIEWER_REPLY_READS}, two at a time, inside
+ * {@link REPLY_READ_BUDGET_MS}. A pull request without an answer — not read
+ * yet, or its read failed or left it out, even after an earlier success — is
+ * simply absent: unknown, never "no replies" and never the old answer.
+ * Answers for pull requests that are no longer candidates go.
+ */
+async function readViewerReplies(
+  units: InventoryUnit[],
+): Promise<Map<string, ReadViewerReplies>> {
+  const out = new Map<string, ReadViewerReplies>();
+  const followOf = followLookup();
+  type Due = {
+    provider: GitHostingProvider;
+    key: string;
+    cacheKey: string;
+    request: ViewerRepliesRequest;
+    /** When last attempted, failed or not; -Infinity = never. */
+    triedAt: number;
+  };
+  const due: Due[] = [];
+  const candidates = new Set<string>();
+  const now = Date.now();
+  for (const unit of units) {
+    if (unit.kind !== "open" || !unit.provider?.readViewerReplies) continue;
+    const { candidate } = unit;
+    const { pull } = candidate;
+    const login = pull.viewerReview?.login;
+    if (pull.mine || !login) continue;
+    const viewer = followViewer(candidate.provider, candidate.repositoryKey);
+    // Only for the "you" proven now; evidence read as anyone else is no
+    // evidence about you (`boundToViewer`).
+    if (typeof viewer !== "string" || login.toLowerCase() !== viewer) continue;
+    const reviewed = Boolean(pull.viewerReview?.latest);
+    const followed = Boolean(
+      followOf(
+        {
+          projectId: unit.projectId,
+          provider: candidate.provider,
+          repositoryKey: candidate.repositoryKey,
+          number: pull.number,
+        },
+        viewer,
+      ),
+    );
+    if (!reviewed && !followed) continue;
+    const latest = pull.viewerReview?.latest;
+    const reviewedAt =
+      latest === undefined ? undefined : (latest?.submittedAt ?? null);
+    const cacheKey = `${candidate.key}@${viewer}@${String(reviewedAt)}`;
+    candidates.add(cacheKey);
+    const cached = replyReads.values.get(cacheKey);
+    if (cached) out.set(candidate.key, cached.value);
+    if (cached && now - cached.at < READ_CACHE_MS) continue;
+    due.push({
+      provider: unit.provider,
+      key: candidate.key,
+      cacheKey,
+      request: { number: pull.number, login: viewer, reviewedAt },
+      triedAt: replyAttempts.get(cacheKey) ?? Number.NEGATIVE_INFINITY,
+    });
+  }
+  // Only the current candidates' answers stay: bounded by the inventory.
+  for (const cacheKey of [...replyReads.values.keys()])
+    if (!candidates.has(cacheKey)) replyReads.values.delete(cacheKey);
+  for (const cacheKey of [...replyAttempts.keys()])
+    if (!candidates.has(cacheKey)) replyAttempts.delete(cacheKey);
+  if (!due.length) return out;
+
+  // Never tried first, then the longest since the last try — success or not.
+  // Stable: equally old candidates keep inventory order.
+  due.sort((a, b) =>
+    a.triedAt === b.triedAt ? 0 : a.triedAt < b.triedAt ? -1 : 1,
+  );
+  const misses = new Map<GitHostingProvider, Due[]>();
+  for (const entry of due.slice(0, REPLY_READ_LIMIT)) {
+    const list = misses.get(entry.provider) ?? [];
+    list.push(entry);
+    misses.set(entry.provider, list);
+  }
+
+  const batches: Array<() => Promise<void>> = [];
+  const budget = new AbortController();
+  const timer = setTimeout(() => budget.abort(), REPLY_READ_BUDGET_MS);
+  const generation = replyReads.generation;
+  for (const [provider, wanted] of misses)
+    for (
+      let start = 0;
+      start < wanted.length;
+      start += MAX_VIEWER_REPLY_READS
+    ) {
+      const batch = wanted.slice(start, start + MAX_VIEWER_REPLY_READS);
+      batches.push(async () => {
+        const triedAt = Date.now();
+        for (const entry of batch) replyAttempts.set(entry.cacheKey, triedAt);
+        const answers = await provider.readViewerReplies!(
+          batch.map((entry) => entry.request),
+          { signal: budget.signal },
+        ).catch(() => undefined);
+        const current = replyReads.generation === generation;
+        for (const entry of batch) {
+          const value = answers?.get(entry.request.number);
+          if (!value) {
+            // Failed or left out: unknown now, and until a read succeeds —
+            // never the answer from before.
+            out.delete(entry.key);
+            if (current) replyReads.values.delete(entry.cacheKey);
+            continue;
+          }
+          out.set(entry.key, value);
+          if (current)
+            replyReads.values.set(entry.cacheKey, { at: Date.now(), value });
+        }
+      });
+    }
+  try {
+    await Promise.all(
+      Array.from(
+        { length: Math.min(REPLY_READ_CONCURRENCY, batches.length) },
+        async () => {
+          for (let next = batches.shift(); next; next = batches.shift()) {
+            if (budget.signal.aborted) return;
+            await next();
+          }
+        },
+      ),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  return out;
+}
+
+/**
  * The provider object for one project, resolved from its MAIN checkout — the
  * repository whose list produced these open pull requests. `null` when the
  * project has no main checkout or its remote resolves to no configured
@@ -1030,6 +1206,7 @@ async function inventoryItem(
   hostingByKey: Map<string, HostingByKey>,
   worktreeByBranch: Map<string, WorktreeRow>,
   cardLinks: Map<string, PullRequestCardLinks>,
+  replies: Map<string, ReadViewerReplies>,
 ): Promise<PullRequestInventoryItem> {
   if (unit.kind === "stale") {
     // Last-known facts only: no CI, mergeability or capabilities, so nothing
@@ -1128,6 +1305,9 @@ async function inventoryItem(
     // Your own reviews come from the open-PR list alone: a per-pull-request
     // annotation or the branch projection never reads them.
     ...(pull.viewerReview ? { viewerReview: pull.viewerReview } : {}),
+    ...(replies.has(candidate.key)
+      ? { viewerReplies: replies.get(candidate.key)! }
+      : {}),
     ...("mergeable" in annotation ? { mergeable: annotation.mergeable } : {}),
     ...(annotation.headSha ? { headSha: annotation.headSha } : {}),
     ...(capabilities ? { capabilities } : {}),
