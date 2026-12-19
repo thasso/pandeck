@@ -8,6 +8,12 @@
  * gateway link only; no live GitHub, no credentials.
  */
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  decodeGithubApiRequest,
+  encodeClientMessage,
+} from "../gateway/clientMethods.ts";
+import { matchGithubApi } from "../gateway/githubApi.ts";
+import { matchGithubApiPrePr7 } from "../gateway/githubApiPrePr7.test.ts";
 import { githubRequest, type GithubGatewayRequest } from "../githubClient.ts";
 import {
   githubConfigForRepo,
@@ -1821,4 +1827,590 @@ test("one batch shares one identity read across a pull request, its CI-free sibl
     `${REVIEWS}?per_page=100&page=1`,
     "/repos/acme/web/pulls/8",
   ]);
+});
+
+/* ------------------------- review comments (M1) -------------------------- */
+
+const COMMENTS = "/repos/acme/web/pulls/7/comments";
+const COMMENTS_PATH = /^\/repos\/([^/]+\/[^/]+)\/pulls\/7\/comments$/;
+
+/** An inline review comment as GitHub lists it; `parent` makes it a reply. */
+function inline(
+  id: number,
+  parent?: number,
+  over: Record<string, unknown> = {},
+  repo = "acme/web",
+): Record<string, unknown> {
+  return {
+    id,
+    user: { id: 1000 + id, login: SENTINEL },
+    body: SENTINEL,
+    path: SENTINEL,
+    diff_hunk: SENTINEL,
+    html_url: SENTINEL,
+    pull_request_url: `https://api.github.com/repos/${repo}/pulls/7`,
+    created_at: "2026-12-18T20:51:42Z",
+    ...(parent !== undefined ? { in_reply_to_id: parent } : {}),
+    ...over,
+  };
+}
+
+/** `count` top-level comments from `from`. */
+const inlineRun = (from: number, count: number, repo = "acme/web") =>
+  Array.from({ length: count }, (_, index) =>
+    inline(from + index, undefined, {}, repo),
+  );
+
+/** Local answers: review comments by page, everything else as by default. */
+function localComments(
+  answerPage: (
+    page: number,
+    ifNoneMatch: string | null,
+  ) => Reply | Promise<Reply>,
+): void {
+  reply = async (path, _signal, url) =>
+    COMMENTS_PATH.test(path)
+      ? answerPage(pageOf(url.searchParams), calls.at(-1)!.ifNoneMatch)
+      : defaultReply(path);
+}
+
+const commentPaths = () => paths().filter((path) => path.includes("/comments"));
+const edgeComments = () =>
+  edge.filter((request) => request.path.endsWith("/comments"));
+
+/** A gateway answer of `out` under `login`. */
+function edgeAnswer(out: Reply, login: string): RemoteGithubResult {
+  return {
+    ok: true,
+    answer: {
+      status: out.status ?? 200,
+      headers: out.headers ?? {},
+      body:
+        out.status === 304
+          ? ""
+          : typeof out.body === "string"
+            ? out.body
+            : JSON.stringify(out.body),
+      login,
+    },
+  };
+}
+
+test("local: a proven pull request's review comments are one page read after it, keeping only ID, parent, creation time and the other-account fact", async () => {
+  localComments(() => ({
+    body: [
+      inline(51),
+      inline(90, 51, { user: { id: 42, login: "octo" } }),
+      inline(91, 51, { user: null }),
+      inline(92, 51),
+    ],
+  }));
+  const { github, pullRequest } = await provenPull();
+  const comments = await github.reviewComments(pullRequest);
+  expect(paths()).toEqual([
+    "/user",
+    "/repos/acme/web/pulls/7",
+    `${COMMENTS}?per_page=100&page=1`,
+  ]);
+  expect(calls.every((call) => call.auth === `Bearer ${TOKEN}`)).toBe(true);
+  const at = Date.UTC(2026, 11, 18, 20, 51, 42);
+  expect(comments).toEqual([
+    { id: 51, createdAt: at, byOther: true },
+    { id: 90, inReplyTo: 51, createdAt: at, byOther: false },
+    { id: 91, inReplyTo: 51, createdAt: at, byOther: false },
+    { id: 92, inReplyTo: 51, createdAt: at, byOther: true },
+  ]);
+  expect(JSON.stringify(comments)).not.toContain(SENTINEL);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("review comments are read only for a lifecycle this batch proved on the same route for the same repository, by its proven number", async () => {
+  localComments(() => ({ body: [inline(1)] }));
+  const batch = watchGithubBatch();
+  const web = await batch.connect({ owner: "acme", repo: "web" });
+  const api = await batch.connect({ owner: "acme", repo: "api" });
+  const sibling = await batch.connect({ owner: "acme", repo: "web" });
+  const proven = await web.pullRequest(7);
+  const forged = { number: 7, nodeId: "PR_kwDOAbc123", state: "open" as const };
+  const elsewhere = await (
+    await watchGithubBatch().connect({ owner: "acme", repo: "web" })
+  ).pullRequest(7);
+  const before = calls.length;
+  for (const [handle, pull] of [
+    [web, forged],
+    [web, { ...proven }],
+    [web, elsewhere],
+    [api, proven],
+    [web, null],
+    [web, 7],
+  ] as const)
+    expect(
+      (await failure(handle.reviewComments(pull as typeof proven))).kind,
+    ).toBe("invalid");
+  expect(calls).toHaveLength(before);
+
+  (proven as { number: number }).number = 8;
+  expect((await sibling.reviewComments(proven)).map((c) => c.id)).toEqual([1]);
+  expect(commentPaths()).toEqual([`${COMMENTS}?per_page=100&page=1`]);
+});
+
+test("review comment answers: statuses map to fixed kinds, a 404 is no empty list, and nothing after a refused page is sent", async () => {
+  const now = Date.now();
+  const reset = Math.ceil(now / 1000) + 3600;
+  const cases: [Reply, WatchGithubErrorKind][] = [
+    [{ status: 404, body: { message: SENTINEL } }, "notFound"],
+    [{ status: 401, body: { message: SENTINEL } }, "denied"],
+    [{ status: 403, body: { message: SENTINEL } }, "denied"],
+    [{ status: 500, body: { message: SENTINEL } }, "failed"],
+    [{ status: 304 }, "failed"],
+    [{ status: 206, body: [inline(1)] }, "evidence"],
+    [{ body: `[${SENTINEL}` }, "evidence"],
+    [{ body: { message: SENTINEL } }, "evidence"],
+    // Wrong pull request, malformed parent, author and time.
+    [{ body: [inline(1, undefined, {}, "acme/other")] }, "evidence"],
+    [{ body: [inline(2, 2)] }, "evidence"],
+    [{ body: [inline(1, undefined, { user: { id: "1" } })] }, "evidence"],
+    [{ body: [inline(1, undefined, { created_at: "yesterday" })] }, "evidence"],
+    [{ body: [inline(1), inline(1)] }, "evidence"],
+    [{ status: 429, headers: { "retry-after": "120" } }, "throttled"],
+    [
+      {
+        status: 403,
+        body: { message: SENTINEL },
+        headers: {
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(reset),
+        },
+      },
+      "throttled",
+    ],
+  ];
+  for (const [index, [answerPage, kind]] of cases.entries()) {
+    // Its own token: the client's rate map outlives a test.
+    updateGithubSettings({
+      enabled: true,
+      token: `fake-comment-status-${index}`,
+    });
+    calls = [];
+    const fixed = JSON.parse(
+      JSON.stringify(answerPage).replaceAll("acme/web", "acme/statuses"),
+    ) as Reply;
+    localComments((page) =>
+      page === 1 ? fixed : { body: inlineRun(1, 1, "acme/statuses") },
+    );
+    const { github, pullRequest } = await provenPull(
+      {},
+      { owner: "acme", repo: "statuses" },
+    );
+    const error = await failure(github.reviewComments(pullRequest));
+    expect([index, error.kind]).toEqual([index, kind]);
+    expect(commentPaths()).toEqual([
+      "/repos/acme/statuses/pulls/7/comments?per_page=100&page=1",
+    ]);
+    if (fixed.status === 403 && kind === "throttled")
+      expect(error.retryAt).toBe(reset * 1000);
+    if (fixed.status === 429)
+      expect(error.retryAt).toBeGreaterThanOrEqual(now + 120_000);
+  }
+});
+
+test("a list over 999 review comments fails with its own size text after ten pages, never asking for an eleventh", async () => {
+  localComments((page) => ({ body: inlineRun((page - 1) * 100 + 1, 100) }));
+  const { github, pullRequest } = await provenPull();
+  const error = await failure(github.reviewComments(pullRequest));
+  expect(error.kind).toBe("commentLimit");
+  expect(error.message).toContain("999");
+  expect(error.message).toContain("review comments");
+  expect(
+    commentPaths().map((path) => pageOf(new URL(path, "x:/").searchParams)),
+  ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+});
+
+test("local: confirm re-reads the full first page as a same-token revalidation of a valid 200; a page that moved meanwhile refuses the list", async () => {
+  const repo = "acme/comment-confirm";
+  localComments((page, ifNoneMatch) => {
+    if (page === 2) return { body: [inline(101, 1, {}, repo)] };
+    return ifNoneMatch === '"c1"'
+      ? { status: 304 }
+      : { body: inlineRun(1, 100, repo), headers: { etag: '"c1"' } };
+  });
+  const { github, pullRequest } = await provenPull(
+    {},
+    { owner: "acme", repo: "comment-confirm" },
+  );
+  const confirmed = await github.reviewComments(pullRequest, { confirm: true });
+  expect(confirmed).toHaveLength(101);
+  expect(
+    calls
+      .filter((call) => call.path.includes("/comments"))
+      .map((call) => [
+        pageOf(new URL(call.path, "x:/").searchParams),
+        call.ifNoneMatch,
+      ]),
+  ).toEqual([
+    [1, null],
+    [2, null],
+    [1, '"c1"'],
+  ]);
+
+  // An original removed before page 2 is read: the first page moved.
+  calls = [];
+  let reads = 0;
+  localComments((page) => {
+    if (page === 2) return { body: [inline(102, 2, {}, repo)] };
+    reads += 1;
+    return {
+      body: inlineRun(reads, 100, repo),
+      headers: { etag: `"m${reads}"` },
+    };
+  });
+  expect(
+    (await failure(github.reviewComments(pullRequest, { confirm: true }))).kind,
+  ).toBe("evidence");
+  expect(commentPaths()).toHaveLength(3);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test.each(["local", "gateway"] as const)(
+  "%s: a partial review comment page is never revalidated into a whole one",
+  async (route) => {
+    const repo = `acme/comment-partial-${route}`;
+    let partialSent = false;
+    const answerPage = (ifNoneMatch: string | null): Reply => {
+      if (!partialSent) {
+        partialSent = true;
+        return {
+          status: 206,
+          body: [inline(1, undefined, {}, repo)],
+          headers: { etag: '"p"' },
+        };
+      }
+      if (ifNoneMatch === '"p"' || ifNoneMatch === '"w"')
+        return { status: 304 };
+      return {
+        body: [inline(1, undefined, {}, repo), inline(2, 1, {}, repo)],
+        headers: { etag: '"w"' },
+      };
+    };
+    if (route === "local")
+      localComments((_page, ifNoneMatch) => answerPage(ifNoneMatch));
+    else {
+      await clientMode();
+      answer = async (request) =>
+        request.path.endsWith("/comments")
+          ? edgeAnswer(answerPage(request.ifNoneMatch ?? null), "octo")
+          : edgeDefault(request);
+    }
+    const { github, pullRequest } = await provenPull(
+      {},
+      { owner: "acme", repo: `comment-partial-${route}` },
+    );
+    expect((await failure(github.reviewComments(pullRequest))).kind).toBe(
+      "evidence",
+    );
+    expect((await github.reviewComments(pullRequest)).map((c) => c.id)).toEqual(
+      [1, 2],
+    );
+    expect((await github.reviewComments(pullRequest)).map((c) => c.id)).toEqual(
+      [1, 2],
+    );
+    const validators =
+      route === "local"
+        ? calls
+            .filter((call) => call.path.includes("/comments"))
+            .map((call) => call.ifNoneMatch)
+        : edgeComments().map((request) => request.ifNoneMatch ?? null);
+    expect(validators).toEqual([null, null, '"w"']);
+  },
+);
+
+test("gateway: both lanes read numbered review comment pages with exactly per_page and page, never tagged and never falling back", async () => {
+  await clientMode();
+  answer = async (request) => {
+    if (!request.path.endsWith("/comments")) return edgeDefault(request);
+    const login = request.credential === "pat" ? "octo-pat" : "octo";
+    const repo = request.path.split("/").slice(2, 4).join("/");
+    return pageOf(request.query) === 1
+      ? ok(inlineRun(1, 100, repo), login)
+      : ok([inline(101, 1, {}, repo)], login);
+  };
+  const batch = watchGithubBatch();
+  const covered = await batch.connect({ owner: "acme", repo: "web" });
+  const uncovered = await batch.connect({ owner: "beta", repo: "web" });
+  expect([covered.binding.route, uncovered.binding.route]).toEqual([
+    "gateway-app",
+    "gateway-pat",
+  ]);
+  const coveredPull = await covered.pullRequest(7);
+  const uncoveredPull = await uncovered.pullRequest(7);
+  const mine = await uncovered.reviewComments(uncoveredPull);
+  expect(await covered.reviewComments(coveredPull)).toHaveLength(101);
+  expect(mine).toHaveLength(101);
+  expect(edgeComments()).toEqual(
+    [
+      ...["acme", "beta"].flatMap((owner) =>
+        [1, 2].map((page) => ({
+          method: "GET",
+          path: `/repos/${owner}/web/pulls/7/comments`,
+          query: { per_page: "100", page: String(page) },
+          ...(owner === "beta" ? { credential: "pat" } : {}),
+        })),
+      ),
+    ].sort((a, b) =>
+      a.path === b.path ? 0 : a.path.startsWith("/repos/beta") ? -1 : 1,
+    ),
+  );
+  for (const request of edgeComments()) {
+    expect(request).not.toHaveProperty("tool");
+    expect(
+      matchGithubApi(decodeGithubApiRequest(encodeClientMessage(request)))?.id,
+    ).toBe("pulls.reviewComments");
+  }
+  expect(calls).toEqual([]);
+});
+
+test.each(["app", "pat"] as const)(
+  "gateway (%s lane): an edge older than the review comment route refuses it as unsupported, never an empty list or a local read; its review list still works",
+  async (lane) => {
+    updateGithubSettings({ enabled: true, token: TOKEN });
+    await clientMode();
+    // The edge's allowlist is the frozen pre-Task-1450 table.
+    answer = async (request) =>
+      matchGithubApiPrePr7(
+        decodeGithubApiRequest(encodeClientMessage(request)),
+      ) || request.path === "/user"
+        ? request.path.endsWith("/reviews")
+          ? ok(
+              [submitted(1, {}, `${lane === "pat" ? "beta" : "acme"}/web`)],
+              lane === "pat" ? "octo-pat" : "octo",
+            )
+          : edgeDefault(request)
+        : { ok: false, code: "github_not_allowed" };
+    const { github, pullRequest } = await provenPull(
+      {},
+      { owner: lane === "pat" ? "beta" : "acme", repo: "web" },
+    );
+    const error = await failure(github.reviewComments(pullRequest));
+    expect(error.kind).toBe("unsupported");
+    expect(error.message).toContain("Update the gateway");
+    expect(edgeComments()).toHaveLength(1);
+    expect(github.isCurrent()).toBe(true);
+    expect((await github.reviews(pullRequest)).map((r) => r.id)).toEqual([1]);
+    expect(calls).toEqual([]);
+  },
+);
+
+test.each([200, 500])(
+  "gateway: a second review comment page answered under another login (HTTP %i) refuses the list and ends the proof for the batch, also once the lane's login is restored",
+  async (status) => {
+    await clientMode();
+    answer = async (request) => {
+      if (!request.path.endsWith("/comments")) return edgeDefault(request);
+      if (pageOf(request.query) === 1) return ok(inlineRun(1, 100), "octo");
+      return edgeAnswer(
+        { status, body: status === 200 ? [inline(101, 1)] : {} },
+        "mallory",
+      );
+    };
+    const batch = watchGithubBatch();
+    const github = await batch.connect({ owner: "acme", repo: "web" });
+    const sibling = await batch.connect({ owner: "acme", repo: "web" });
+    const pullRequest = await github.pullRequest(7);
+    expect((await failure(github.reviewComments(pullRequest))).kind).toBe(
+      "account",
+    );
+    expect(github.isCurrent()).toBe(false);
+    answer = async (request) => edgeDefault(request);
+    await githubRequest(githubConfigForRepo("acme", "web")!, "GET", "/user");
+    const before = edge.length;
+    expect((await failure(sibling.reviewComments(pullRequest))).kind).toBe(
+      "account",
+    );
+    expect((await failure(github.reviews(pullRequest))).kind).toBe("account");
+    expect(edge).toHaveLength(before);
+    expect(edgeComments().map((request) => pageOf(request.query))).toEqual([
+      1, 2,
+    ]);
+  },
+);
+
+test("local: a token replaced while a review comment page is answered refuses it and sends no later page; restoring the token does not revive the handle, a new batch proves again", async () => {
+  const gate = deferred();
+  localComments(async (page) => {
+    if (page === 1) await gate.promise;
+    return { body: inlineRun((page - 1) * 100 + 1, 100) };
+  });
+  const { github, pullRequest } = await provenPull();
+  const reading = github.reviewComments(pullRequest);
+  await vi.waitFor(() => expect(commentPaths()).toHaveLength(1));
+  updateGithubSettings({ token: OTHER_TOKEN });
+  gate.resolve();
+  expect((await failure(reading)).kind).toBe("changed");
+  updateGithubSettings({ token: TOKEN });
+  expect(github.isCurrent()).toBe(false);
+  expect((await failure(github.reviewComments(pullRequest))).kind).toBe(
+    "changed",
+  );
+  expect(commentPaths()).toHaveLength(1);
+
+  localComments(() => ({ body: [inline(1)] }));
+  const fresh = await provenPull({}, { owner: "acme", repo: "web" });
+  expect(await fresh.github.reviewComments(fresh.pullRequest)).toHaveLength(1);
+  expect(commentPaths()).toHaveLength(2);
+});
+
+test("cancellation: an abort as a review comment page's answer arrives refuses it and sends no later page, on both routes", async () => {
+  await clientMode();
+  const controller = new AbortController();
+  answer = async (request) => {
+    if (!request.path.endsWith("/comments")) return edgeDefault(request);
+    controller.abort();
+    return ok(inlineRun(1, 100), "octo");
+  };
+  const gateway = await provenPull({ signal: controller.signal });
+  expect(
+    (await failure(gateway.github.reviewComments(gateway.pullRequest))).kind,
+  ).toBe("aborted");
+  expect(gateway.github.isCurrent()).toBe(false);
+  expect(edgeComments()).toHaveLength(1);
+
+  handle?.uninstall();
+  handle = undefined;
+  deliverDespiteAbort = true;
+  const local = new AbortController();
+  localComments(() => {
+    local.abort();
+    return { body: inlineRun(1, 100) };
+  });
+  const direct = await provenPull({ signal: local.signal });
+  expect(
+    (await failure(direct.github.reviewComments(direct.pullRequest))).kind,
+  ).toBe("aborted");
+  expect(commentPaths()).toHaveLength(1);
+});
+
+test("demand and beforeDispatch guard every review comment page: withdrawn before the list or between pages, or a cooldown, leaves the page and every later one unsent", async () => {
+  localComments((page) => ({ body: inlineRun((page - 1) * 100 + 1, 100) }));
+  const gone = new Error("no Watch needs the list");
+  const cooling = new Error("cooldown");
+  let wanted = true;
+  let allowed = true;
+  const budgets: unknown[] = [];
+  const { github, pullRequest } = await provenPull({
+    beforeDispatch: (budget) => {
+      budgets.push(budget);
+      if (!allowed) throw cooling;
+    },
+  });
+  const demand = () => {
+    if (!wanted) throw gone;
+  };
+  wanted = false;
+  await expect(github.reviewComments(pullRequest, { demand })).rejects.toBe(
+    gone,
+  );
+  expect(commentPaths()).toEqual([]);
+
+  wanted = true;
+  localComments((page) => {
+    wanted = false;
+    return { body: inlineRun((page - 1) * 100 + 1, 100) };
+  });
+  await expect(github.reviewComments(pullRequest, { demand })).rejects.toBe(
+    gone,
+  );
+  expect(commentPaths()).toEqual([`${COMMENTS}?per_page=100&page=1`]);
+
+  calls = [];
+  wanted = true;
+  localComments((page) => {
+    allowed = false;
+    return { body: inlineRun((page - 1) * 100 + 1, 100) };
+  });
+  budgets.length = 0;
+  await expect(github.reviewComments(pullRequest, { demand })).rejects.toBe(
+    cooling,
+  );
+  expect(commentPaths()).toEqual([`${COMMENTS}?per_page=100&page=1`]);
+  expect(budgets).toHaveLength(2);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test.each(["demand", "disable", "cooldown", "abort", "login"] as const)(
+  "gateway: a review comment page queued behind another call is never sent after %s",
+  async (change) => {
+    await clientMode({ inFlight: 1 });
+    const controller = new AbortController();
+    let allowed = true;
+    let wanted = true;
+    const stop = new Error("cooldown");
+    const gone = new Error("unwanted");
+    const { github, pullRequest } = await provenPull({
+      signal: controller.signal,
+      beforeDispatch: () => {
+        if (!allowed) throw stop;
+      },
+    });
+    const slot = await holdTheSlot(change === "login" ? "mallory" : "octo");
+    const reading = github
+      .reviewComments(pullRequest, {
+        demand: () => {
+          if (!wanted) throw gone;
+        },
+      })
+      .catch((err: unknown) => err);
+    if (change === "demand") wanted = false;
+    if (change === "disable") updateGithubSettings({ enabled: false });
+    if (change === "cooldown") allowed = false;
+    if (change === "abort") controller.abort();
+    slot.release();
+    await slot.done;
+    const result = await reading;
+    expect(edge.map((request) => request.path)).toEqual([
+      "/user",
+      "/repos/acme/web/pulls/7",
+      "/repos/acme/hold",
+    ]);
+    if (change === "demand") expect(result).toBe(gone);
+    else if (change === "cooldown") expect(result).toBe(stop);
+    else
+      expect((result as WatchGithubError).kind).toBe(
+        change === "abort" ? "aborted" : "changed",
+      );
+  },
+);
+
+test("gateway: a busy review comment page is retried, guarded again, only while the list is still wanted", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let pages = 0;
+  let wanted = true;
+  let withdraw = true;
+  answer = async (request) => {
+    if (!request.path.endsWith("/comments")) return edgeDefault(request);
+    pages += 1;
+    if (pages === 1) {
+      if (withdraw) wanted = false;
+      return { ok: false, code: "github_busy" };
+    }
+    return ok(inlineRun(1, 3), "octo");
+  };
+  let demands = 0;
+  const gone = new Error("unwanted");
+  const demand = () => {
+    demands += 1;
+    if (!wanted) throw gone;
+  };
+  const { github, pullRequest } = await provenPull();
+  await expect(github.reviewComments(pullRequest, { demand })).rejects.toBe(
+    gone,
+  );
+  // Before the list, at the first send, at the refused retry.
+  expect([pages, demands]).toEqual([1, 3]);
+
+  pages = 0;
+  demands = 0;
+  wanted = true;
+  withdraw = false;
+  expect(await github.reviewComments(pullRequest, { demand })).toHaveLength(3);
+  expect([pages, demands]).toEqual([2, 3]);
 });

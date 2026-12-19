@@ -239,7 +239,16 @@ review Watch
 `GET /user`, the pull request read and the review list
 ([Review evidence reads](pull-requests.md#review-evidence-reads)) on the same
 lane, through the `pulls/{number}/reviews` route the edge already allows; it
-adds no route.
+adds no route. A pull request's inline review comment list
+([Review comment evidence reads](pull-requests.md#review-comment-evidence-reads))
+is read the same way on the same lane, through `pulls/{number}/comments`, the
+edge's one entry added for it (`pulls.reviewComments`); an edge without that
+entry refuses it and the read fails as unsupported, with no fallback to the
+local token. A GitHub review discussion Watch
+([GitHub review discussion replies](watches.md#github-review-discussion-replies))
+reads only that list, `GET /user` and the pull request on the same lane: one
+list per pull request group, shared across the discussions it follows. Its
+create and delivery need no other route, and it never writes to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

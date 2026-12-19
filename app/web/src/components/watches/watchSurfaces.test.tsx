@@ -170,6 +170,27 @@ const reviewMatch = {
 const reviewHref = (id: number) =>
   `https://github.com/acme/web/pull/7#pullrequestreview-${id}`;
 
+const threadSource = {
+  kind: "githubReviewThreadReply",
+  repo: "acme/web",
+  number: 7,
+  rootCommentId: 51,
+} as const;
+const threadRef = (replyId: number) =>
+  ({
+    ...threadSource,
+    replyId,
+    createdAtMs: 1_700_000_000_000,
+  }) as const;
+const threadMatch = {
+  id: "thread-batch",
+  count: 4,
+  matchedAtMs: 42,
+  threadReplies: [threadRef(8), threadRef(9), threadRef(3_520_011_234)],
+};
+const threadHref = (id: number) =>
+  `https://github.com/acme/web/pull/7#discussion_r${id}`;
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -453,6 +474,62 @@ describe("the Watches page", () => {
       "The pull request merged and its final review check found no match, so this Watch ended.",
     );
     expect(text()).not.toContain("ended without a match");
+  });
+
+  it("identifies a discussion Watch, links each matched reply by its anchor and says the final check ended it", () => {
+    renderPage([
+      summary({ id: "w1", source: threadSource, lastMatch: threadMatch }),
+      summary({
+        id: "w2",
+        source: threadSource,
+        state: "completed",
+        endedBy: "pullRequestClosed",
+      }),
+    ]);
+    expect(text()).toContain("Discussion acme/web#7, comment 51");
+    expect(
+      [8, 9, 3_520_011_234].map((id) =>
+        container
+          .querySelector(`a[href="${threadHref(id)}"]`)
+          ?.textContent?.startsWith("Reply, "),
+      ),
+    ).toEqual([true, true, true]);
+    expect(
+      container
+        .querySelector(`a[href="${threadHref(8)}"]`)
+        ?.getAttribute("title"),
+    ).toMatch(/^Created /);
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "The pull request closed without merging and its final check found no new reply, so this Watch ended.",
+    );
+  });
+
+  it("drops a malformed or foreign discussion ref instead of linking it", () => {
+    for (const ref of [
+      { ...threadRef(9), replyId: 0 },
+      { ...threadRef(9), replyId: 51 },
+      { ...threadRef(9), replyId: "9" },
+      { ...threadRef(9), repo: "https://untrusted.test/x" },
+      { ...threadRef(9), kind: "githubPullRequestReview" },
+      null,
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: threadSource,
+          lastMatch: {
+            ...threadMatch,
+            threadReplies: [ref] as unknown as typeof threadMatch.threadReplies,
+          },
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.includes("#discussion_r"),
+        ),
+      ).toEqual([]);
+    }
   });
 
   it("drops a malformed or foreign review ref instead of linking it", () => {
@@ -812,6 +889,31 @@ describe("a Watch's detail", () => {
     expect(
       container.querySelector(`a[href="${reviewHref(9)}"]`)?.textContent,
     ).toBe("Changes requested");
+  });
+
+  it("shows a discussion Watch's original comment, start, rules and its reply history", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: threadSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: { ...threadSource, start: { kind: "now" } },
+          history: [threadMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Original comment");
+    expect(text()).toContain("Direct replies by other accounts");
+    expect(text()).toContain("With replies first seen after it was created");
+    expect(text()).toContain("one final check");
+    expect(text()).not.toContain("Jira issue");
+    expect(
+      container.querySelector(`a[href="${threadHref(51)}"]`)?.textContent,
+    ).toBe("acme/web#7, comment 51");
+    expect(
+      container
+        .querySelector(`a[href="${threadHref(9)}"]`)
+        ?.textContent?.startsWith("Reply"),
+    ).toBe(true);
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {

@@ -2,6 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import {
   githubCommitHref,
   githubPullRequestHref,
+  githubReviewCommentHref,
   githubReviewHref,
   jiraCommentHref,
   slackThreadHref,
@@ -12,6 +13,7 @@ import {
   formatWatchTime,
   githubCiOutcomeLabel,
   githubReviewVerdictLabel,
+  githubThreadReplyMatchRefs,
   githubWatchEventLabel,
   githubWatchLocator,
   shortCommit,
@@ -27,6 +29,30 @@ export function WatchMatchLinks({
   refs: WatchEventRefs;
   includeIssue?: boolean;
 }) {
+  if (refs.threadReplies !== undefined) {
+    // Only a batch exactly as a check writes it links: each reply's anchor
+    // on the pull request page, labeled with when it was created.
+    const replies = githubThreadReplyMatchRefs(refs);
+    if (!replies) return null;
+    return replies.map((ref) => {
+      const href = githubReviewCommentHref(ref.repo, ref.number, ref.replyId);
+      if (!href) return null;
+      const created = formatWatchTime(ref.createdAtMs);
+      return (
+        <a
+          key={ref.replyId}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={`Created ${created}`}
+        >
+          {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+          {`Reply, ${created}`}
+        </a>
+      );
+    });
+  }
   if (refs.reviews !== undefined) {
     // Only validated anchors on the pull request page, by review ID.
     if (!Array.isArray(refs.reviews)) return null;
@@ -225,6 +251,14 @@ export function WatchStatus({ watch }: { watch: WatchSummary }) {
             ? "merged"
             : "closed without merging"}{" "}
           and its final review check found no match, so this Watch ended.
+        </p>
+      ) : watch.endedBy && watch.source.kind === "githubReviewThreadReply" ? (
+        <p>
+          The pull request{" "}
+          {watch.endedBy === "pullRequestMerged"
+            ? "merged"
+            : "closed without merging"}{" "}
+          and its final check found no new reply, so this Watch ended.
         </p>
       ) : watch.endedBy === "pullRequestMerged" ? (
         <p>The pull request merged, so this Watch ended without a match.</p>

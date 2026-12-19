@@ -592,6 +592,53 @@ whether another account made it and whether it has a summary are kept: no body,
 reviewer identity, link or GitHub text. Nothing is shared within a batch or kept
 after a call.
 
+### Review comment evidence reads
+
+A pull request's complete inline review comment list
+(`githubReviewCommentEvidence.ts`, the read `githubPullRequestReviewComments` in
+`gitHosting.ts`, `reviewComments` in `watches/watchGithub.ts`) is the evidence a
+reply to one original inline discussion needs. The conversation read and the
+review threads keep only the last threads and first comments, with logins and
+bodies, so neither can prove a complete set of reply IDs.
+
+It is read exactly as the review list above: only for a lifecycle the same batch
+proved on the same route and account for the same repository, by that proven
+number; the same route, account proof, currency, `demand` and dispatch guard at
+each page's actual send, cancellation and throttle rules; the same page rules
+(`collectGithubPages` in `githubReviewEvidence.ts`, shared), with `confirm`
+re-reading each full page once after the last. It sends
+`GET /repos/{owner}/{repo}/pulls/{number}/comments` with exactly `per_page=100`
+and `page` counted from 1, each page bounded to 15 seconds including any gateway
+queue wait, never a `Link` URL. A full tenth page refuses the list with its own
+fixed size text (`commentLimit`), so a list holds at most 999 comments. 99, 100,
+101 and 999 comments take 1, 2, 2 and 10 reads, 19 for 999 confirmed. Through
+the gateway this route needs the edge's `pulls.reviewComments` entry
+(`docs/workers.md`); an older edge refuses it, and the read fails with the fixed
+`unsupported` text, never an empty list, a local token or another route.
+
+GitHub shows a pending review's comments only to their author, and a reply
+always names a top-level comment. Each comment needs a positive safe integer
+`id`, the review list's exact `pull_request_url` rule, and a real UTC calendar
+instant in `created_at` (creation, not publication). A missing `in_reply_to_id`
+makes a top-level comment; a present one, null included, must be a positive safe
+integer other than the comment's own ID. A comment replying to one the list
+shows as a reply itself refuses the list. A parent the list does not show, such
+as a deleted original, is no contradiction. A missing or null `user` is an
+unknown author. A present one needs a positive safe integer `id`, compared with
+the proven account's numeric ID, never by login. Anything missing, malformed,
+duplicated or contradictory refuses the whole list (`evidence`); a 404 is
+`notFound`. Only the ID, the parent ID, the creation time and whether another
+account wrote it are kept: no body, diff, path, author identity, link or GitHub
+text. Nothing is shared within a batch or kept after a call.
+
+This list, not the conversation read below, is a review discussion Watch's
+evidence
+([GitHub review discussion replies](watches.md#github-review-discussion-replies)).
+The conversation and the Pull Requests view show bounded threads with logins and
+bodies for people to read; the Watch keeps only reply IDs and creation times and
+never reads, shows or sends a comment's text or author. Neither one ever falls
+back to the other.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the

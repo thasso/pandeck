@@ -18,10 +18,12 @@ import {
   githubCiWatchFields,
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
+  GITHUB_THREAD_REPLY_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubReviewEventLabel,
   githubReviewVerdictLabel,
   githubReviewWatchFields,
+  githubThreadReplyWatchFields,
   githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
@@ -473,6 +475,67 @@ describe("githubReviewWatchFields", () => {
     ).toBe("Reviews acme/web#7");
     for (const rule of ["other accounts", "inline-only", "final check"])
       expect(GITHUB_REVIEW_RULES).toContain(rule);
+  });
+});
+
+describe("githubThreadReplyWatchFields", () => {
+  it("sends exactly the parsed repository, number and original comment, always starting now", () => {
+    expect(
+      githubThreadReplyWatchFields({
+        link: " https://github.com/acme/web.site/pull/42#discussion_r3520011234 ",
+      }),
+    ).toEqual({
+      source: "githubReviewThreadReply",
+      repo: "acme/web.site",
+      number: 42,
+      rootCommentId: 3_520_011_234,
+      start: "now",
+    });
+  });
+
+  it("refuses anything but the canonical link, on the link field", () => {
+    for (const link of [
+      "",
+      "acme/web#42",
+      "51",
+      "https://github.com/acme/web/pull/42",
+      "https://github.com/acme/web/pull/42#issuecomment-51",
+      "https://github.com/acme/web/pull/42/files#discussion_r51",
+      "https://github.com/acme/web/pull/042#discussion_r51",
+      "https://github.com/acme/web/pull/1000000000000#discussion_r51",
+      "http://github.com/acme/web/pull/42#discussion_r51",
+    ])
+      expect([link, githubThreadReplyWatchFields({ link })]).toEqual([
+        link,
+        { field: "link", error: expect.stringContaining("original comment") },
+      ]);
+  });
+
+  it("labels the source with its pull request and original comment, and states the rules", () => {
+    expect(
+      watchSourceLabel({
+        kind: "githubReviewThreadReply",
+        repo: "acme/web",
+        number: 7,
+        rootCommentId: 51,
+      }),
+    ).toBe("Discussion acme/web#7, comment 51");
+    // A damaged saved locator arrives as empty scalars and names nothing.
+    for (const damaged of [
+      { repo: "", number: 0, rootCommentId: 0 },
+      { repo: "acme/web", number: 7, rootCommentId: 0 },
+      { repo: "", number: 7, rootCommentId: 51 },
+    ])
+      expect(
+        watchSourceLabel({ kind: "githubReviewThreadReply", ...damaged }),
+      ).toBe("Discussion with an unreadable saved locator");
+    for (const rule of [
+      "direct replies",
+      "other accounts",
+      "your own",
+      "final check",
+    ])
+      expect(GITHUB_THREAD_REPLY_RULES).toContain(rule);
   });
 });
 

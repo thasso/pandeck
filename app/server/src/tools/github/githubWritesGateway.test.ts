@@ -1675,6 +1675,12 @@ describe("V7 behind the frozen pre-Task-1450 matcher", () => {
   });
 });
 
-test("every id Task-1450 adds was sent by a write tool above", () => {
-  expect(GITHUB_API_IDS.slice(22).filter((id) => !hits.has(id))).toEqual([]);
+test("every id Task-1450 adds was sent by a write tool above, and no later id", () => {
+  // PR5's 22, then Task-1450's 17, then the reply Watch's review comments.
+  const task1450 = GITHUB_API_IDS.slice(22, 39);
+  expect(task1450).toHaveLength(17);
+  expect(task1450[0]).toBe("user.get");
+  expect(task1450.filter((id) => !hits.has(id))).toEqual([]);
+  expect(GITHUB_API_IDS.slice(39)).toEqual(["pulls.reviewComments"]);
+  expect(hits.has("pulls.reviewComments")).toBe(false);
 });

@@ -15,9 +15,11 @@ import {
   hasPending,
   isGithubReviewWatch,
   isGithubSourceWatch,
+  isGithubThreadReplyWatch,
   isJiraWatch,
   isSlackWatch,
   watchStore,
+  type GithubThreadReplyWatchDefinition,
   type WatchDefinition,
   type WatchRecord,
 } from "../db/watchStore.ts";
@@ -46,6 +48,12 @@ import {
 } from "./watchJira.ts";
 import { WatchGithubError, watchGithubBatch } from "./watchGithub.ts";
 import { savedReviewDefinition } from "./watchGithubReviews.ts";
+import {
+  publicThreadReplySettings,
+  publicThreadReplySource,
+  savedThreadReplyDefinition,
+  savedThreadReplyState,
+} from "./watchGithubThreadReplies.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -75,12 +83,22 @@ function snapshot(
   row?: WatchRecord,
   now = Date.now(),
 ): WatchChangeSnapshot {
-  const { name, source, reaction, frequency, expiresAtMs } = definition;
+  const thread = definition.source.kind === "githubReviewThreadReply";
+  // A review discussion Watch's card shows only rebuilt scalars: a damaged
+  // restore never puts a stored object or foreign key on it.
+  const { name, source, prompt, frequency, expiresAtMs } = thread
+    ? {
+        ...publicThreadReplySettings(
+          definition as GithubThreadReplyWatchDefinition,
+        ),
+        source: publicThreadReplySource(definition.source),
+      }
+    : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
   return {
     name,
     source,
-    prompt: reaction.prompt,
+    prompt,
     frequency,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     state,
@@ -149,6 +167,9 @@ export async function proposeWatchChange(
     const now = Date.now();
     const current = snapshot(stored.definition, stored, now);
     assertLiveOperation(operation, current.state);
+    // An edit card would show rebuilt stand-ins as the settings to save; a
+    // resume card is refused at execution, before its account proof.
+    if (operation === "update") assertUsableWatch(operation, stored);
     if (input.operation === "update") {
       before = current;
       settings = snapshot(
@@ -199,6 +220,23 @@ function assertTarget(
     );
 }
 
+/**
+ * A review discussion Watch whose saved state is damaged can still be
+ * paused or removed, but no card edits it (it would save the card's rebuilt
+ * stand-ins) or resumes it (its checks and delivery would refuse it anyway).
+ */
+function assertUsableWatch(
+  operation: WatchChangeApprovalBody["operation"],
+  row: WatchRecord,
+) {
+  if (
+    isGithubThreadReplyWatch(row) &&
+    ((operation === "update" && !savedThreadReplyDefinition(row.definition)) ||
+      (operation === "resume" && "error" in savedThreadReplyState(row)))
+  )
+    throw new Error(new WatchGithubError("progress").message);
+}
+
 function assertReviewedWatch(
   body: WatchChangeApprovalBody,
   context: Record<string, unknown>,
@@ -220,6 +258,7 @@ function assertReviewedWatch(
       "This Watch changed after the proposal. Ask for the change again.",
     );
   assertLiveOperation(body.operation, effectiveWatchState(row, Date.now()));
+  assertUsableWatch(body.operation, row);
   return row;
 }
 
@@ -229,7 +268,8 @@ function assertReviewedWatch(
  */
 async function assertResumeConnection(row: WatchRecord): Promise<() => void> {
   // A review Watch restored without its exact source and pins proves
-  // nothing: an unbound proof would resume it under today's account.
+  // nothing: an unbound proof would resume it under today's account. A
+  // review discussion Watch's whole saved state was checked with the row.
   if (isGithubReviewWatch(row) && !savedReviewDefinition(row.definition))
     throw new Error(new WatchGithubError("progress").message);
   if (isGithubSourceWatch(row)) {
@@ -351,16 +391,16 @@ async function executeWatchChange(
             event: source.event,
             start: source.start.kind,
           }
-        : source.kind === "githubPullRequestReview"
+        : source.kind === "githubReviewThreadReply"
           ? {
               ...common,
               source: source.kind,
               repo: source.repo,
               number: source.number,
-              event: source.event,
+              rootCommentId: source.rootCommentId,
               start: source.start.kind,
             }
-          : source.kind === "githubPullRequestState"
+          : source.kind === "githubPullRequestReview"
             ? {
                 ...common,
                 source: source.kind,
@@ -369,27 +409,36 @@ async function executeWatchChange(
                 event: source.event,
                 start: source.start.kind,
               }
-            : source.kind === "slackThreadReply"
+            : source.kind === "githubPullRequestState"
               ? {
                   ...common,
                   source: source.kind,
-                  channelId: source.channelId,
-                  threadTs: source.threadTs,
-                  ...(source.actorUserId
-                    ? { actorUserId: source.actorUserId }
-                    : {}),
+                  repo: source.repo,
+                  number: source.number,
+                  event: source.event,
                   start: source.start.kind,
                 }
-              : {
-                  ...common,
-                  issueKey: source.issueKey,
-                  ...(source.authorAccountId
-                    ? { authorAccountId: source.authorAccountId }
-                    : {}),
-                  ...(source.start.kind === "afterComment"
-                    ? { afterCommentId: source.start.commentId }
-                    : {}),
-                },
+              : source.kind === "slackThreadReply"
+                ? {
+                    ...common,
+                    source: source.kind,
+                    channelId: source.channelId,
+                    threadTs: source.threadTs,
+                    ...(source.actorUserId
+                      ? { actorUserId: source.actorUserId }
+                      : {}),
+                    start: source.start.kind,
+                  }
+                : {
+                    ...common,
+                    issueKey: source.issueKey,
+                    ...(source.authorAccountId
+                      ? { authorAccountId: source.authorAccountId }
+                      : {}),
+                    ...(source.start.kind === "afterComment"
+                      ? { afterCommentId: source.start.commentId }
+                      : {}),
+                  },
       assertAllowed,
       binding,
     );

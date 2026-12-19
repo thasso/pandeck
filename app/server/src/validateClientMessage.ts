@@ -56,6 +56,7 @@ import {
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
+  isGithubThreadPullNumber,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -313,6 +314,14 @@ const GITHUB_CREATE_KEYS = new Set([
   "start",
 ]);
 const GITHUB_CI_CREATE_KEYS = new Set([...GITHUB_CREATE_KEYS, "sha"]);
+const GITHUB_THREAD_REPLY_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "rootCommentId",
+  "start",
+]);
 const MERGED_BUILD_CREATE_KEYS = new Set([
   ...CREATE_SETTINGS,
   "source",
@@ -327,6 +336,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const github = command.source === "githubPullRequestState";
   const ci = command.source === "githubCi";
   const review = command.source === "githubPullRequestReview";
+  const thread = command.source === "githubReviewThreadReply";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -334,18 +344,21 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !github &&
     !ci &&
     !review &&
+    !thread &&
     !mergedBuild
   )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : ci
-      ? GITHUB_CI_CREATE_KEYS
-      : github || review
-        ? GITHUB_CREATE_KEYS
-        : slack
-          ? SLACK_CREATE_KEYS
-          : JIRA_CREATE_KEYS;
+    : thread
+      ? GITHUB_THREAD_REPLY_CREATE_KEYS
+      : ci
+        ? GITHUB_CI_CREATE_KEYS
+        : github || review
+          ? GITHUB_CREATE_KEYS
+          : slack
+            ? SLACK_CREATE_KEYS
+            : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -377,6 +390,13 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         githubWatchSha(command.sha) !== undefined) &&
       GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
       (command.start === "now" || command.start === "includeCurrent")
+    );
+  if (thread)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadPullNumber(command.number) &&
+      isGithubWatchNumber(command.rootCommentId) &&
+      command.start === "now"
     );
   if (review)
     return (

@@ -5,6 +5,8 @@ import {
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
+  GITHUB_THREAD_PULL_NUMBER_MAX,
+  isGithubThreadPullNumber,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -12,10 +14,18 @@ import {
   type WatchDetail,
   type WatchEdit,
 } from "@assistant/shared/watches";
-import { effectiveWatchState, watchStore } from "../db/watchStore.ts";
+import {
+  effectiveWatchState,
+  watchStore,
+  type GithubThreadReplyWatchDefinition,
+} from "../db/watchStore.ts";
 import { defineAgentTool, type ToolResult } from "../mcp/tool.ts";
 import { approvalCardReference } from "../pendingApprovals.ts";
 import type { AgentWatchOperation } from "../watches/watchChangeApproval.ts";
+import {
+  publicThreadReplyLocator,
+  publicThreadReplySettings,
+} from "../watches/watchGithubThreadReplies.ts";
 
 const WATCH_ID = /^[a-f\d-]{36}$/;
 const STATES = ["active", "paused", "completed", "expired"] as const;
@@ -253,6 +263,31 @@ const githubReviewCreateFields = {
     description: "now: reviews already on the pull request never count.",
   },
 };
+const githubThreadReplyCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubReviewThreadReply" },
+  repo: githubReviewCreateFields.repo,
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: GITHUB_THREAD_PULL_NUMBER_MAX,
+    description: "Number of an open pull request.",
+  },
+  rootCommentId: {
+    type: "integer",
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    description:
+      "ID of the discussion's original inline review comment (the r… in its #discussion_r… link), never a reply's. Only direct replies to it by another account than the connected one, first seen at a check, count. Checked about every 5 minutes. After a merge or close, one final check runs, then the Watch ends.",
+  },
+  start: {
+    type: "string",
+    enum: ["now"],
+    default: "now",
+    description: "now: replies already in the discussion never count.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -323,6 +358,32 @@ function createRequest(
           : { ...settings, number: fields.number as number },
     };
   }
+  if (fields.source === "githubReviewThreadReply") {
+    exact(fields, ["operation", ...Object.keys(githubThreadReplyCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubThreadPullNumber(fields.number))
+      throw new Error(
+        "number must be a positive whole number of at most 12 digits.",
+      );
+    if (!isGithubWatchNumber(fields.rootCommentId))
+      throw new Error("rootCommentId must be a positive whole number.");
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now"] as const);
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubReviewThreadReply",
+        repo: fields.repo as string,
+        number: fields.number,
+        rootCommentId: fields.rootCommentId,
+        start,
+      },
+    };
+  }
   if (fields.source === "githubPullRequestReview") {
     exact(fields, ["operation", ...Object.keys(githubReviewCreateFields)]);
     if (!githubWatchRepo(fields.repo))
@@ -377,6 +438,7 @@ function createRequest(
       "githubPullRequestState",
       "githubCi",
       "githubPullRequestReview",
+      "githubReviewThreadReply",
     ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
@@ -482,6 +544,15 @@ function variant(
   };
 }
 
+/** A listed Watch's settings: never its prompt. */
+function listedSettings({
+  name,
+  frequency,
+  expiresAtMs,
+}: Pick<WatchDetail, "name" | "frequency" | "expiresAtMs">) {
+  return { name, frequency, expiresAtMs };
+}
+
 function historyOf(detail: WatchDetail) {
   return detail.history.map(({ delivery, ...match }) => ({
     ...match,
@@ -550,9 +621,18 @@ const read = defineAgentTool({
         id,
         version,
         state,
-        name: definition.name,
-        frequency: definition.frequency,
-        expiresAtMs: definition.expiresAtMs,
+        // A review discussion Watch shows only rebuilt scalars.
+        ...(definition.source.kind === "githubReviewThreadReply"
+          ? listedSettings(
+              publicThreadReplySettings(
+                definition as GithubThreadReplyWatchDefinition,
+              ),
+            )
+          : {
+              name: definition.name,
+              frequency: definition.frequency,
+              expiresAtMs: definition.expiresAtMs,
+            }),
         source:
           definition.source.kind === "jiraComment"
             ? {
@@ -566,20 +646,22 @@ const read = defineAgentTool({
                   channelId: definition.source.channelId,
                   threadTs: definition.source.threadTs,
                 }
-              : definition.source.kind === "githubCi" &&
-                  definition.source.sha !== undefined
-                ? {
-                    kind: definition.source.kind,
-                    repo: definition.source.repo,
-                    sha: definition.source.sha,
-                    event: definition.source.event,
-                  }
-                : {
-                    kind: definition.source.kind,
-                    repo: definition.source.repo,
-                    number: definition.source.number,
-                    event: definition.source.event,
-                  },
+              : definition.source.kind === "githubReviewThreadReply"
+                ? publicThreadReplyLocator(definition.source)
+                : definition.source.kind === "githubCi" &&
+                    definition.source.sha !== undefined
+                  ? {
+                      kind: definition.source.kind,
+                      repo: definition.source.repo,
+                      sha: definition.source.sha,
+                      event: definition.source.event,
+                    }
+                  : {
+                      kind: definition.source.kind,
+                      repo: definition.source.repo,
+                      number: definition.source.number,
+                      event: definition.source.event,
+                    },
         lastCheckedAtMs: progress.lastCheckedAtMs,
         checkFailed: progress.checkError !== undefined,
         delivery: progress.delivery?.state,
@@ -597,9 +679,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, or with source githubPullRequestReview new reviews on one open GitHub.com pull request, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, or with source githubReviewThreadReply new replies to one inline review discussion there, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -655,6 +737,15 @@ const manage = defineAgentTool({
             "repo",
             "number",
             "event",
+            "frequency",
+          ]),
+          variant("create", githubThreadReplyCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "number",
+            "rootCommentId",
             "frequency",
           ]),
           variant(

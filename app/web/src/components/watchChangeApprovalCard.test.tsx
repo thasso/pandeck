@@ -304,6 +304,57 @@ it("shows a review create's pull request, event, approval-time baseline and rule
   expect(host.textContent).not.toContain("Approving reads");
 });
 
+it("shows a discussion create's requested original comment, approval-time baseline and rules, and never an account", () => {
+  const thread: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubReviewThreadReply",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: thread },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Original comment (requested)");
+  expect(text).toContain("acme/web#7, comment 51");
+  expect(text).toContain("Direct replies by other accounts");
+  expect(text).toContain("Replies first seen after approval");
+  expect(text).toContain("Approving reads the pull request's inline comments");
+  expect(text).toContain("open pull request");
+  expect(text).toContain("other accounts");
+  expect(text).toContain("one final check");
+  expect(text).toContain("grants no authority to reply");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("account ID");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7#discussion_r51");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...thread, state: "paused" },
+  });
+  expect(host.textContent).toContain("Original comment");
+  expect(host.textContent).not.toContain("(requested)");
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the next check with the replies the Watch has already seen",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
 it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
   const { before: _before, watchId: _id, ...rest } = body;
   const create = (event: "headChanged" | "conflict") =>

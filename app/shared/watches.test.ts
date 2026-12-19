@@ -12,16 +12,19 @@ import {
   githubCiEventHolds,
   githubCommitHref,
   githubPullRequestHref,
+  githubReviewCommentHref,
   githubReviewEventHolds,
   githubReviewHref,
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
   isGithubPullRequestChangeEvent,
+  isGithubThreadPullNumber,
   isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
   mergedBuildWatchTarget,
+  parseGithubReviewCommentLink,
   slackThreadHref,
   watchEnded,
   watchHasPendingMatch,
@@ -243,6 +246,74 @@ describe("GitHub review Watch helpers", () => {
       expect(githubReviewHref("acme/web", 7, id)).toBeUndefined();
     expect(githubReviewHref("acme/../web", 7, 9)).toBeUndefined();
     expect(githubReviewHref("acme/web", 0, 9)).toBeUndefined();
+  });
+});
+
+describe("GitHub review discussion helpers", () => {
+  it("parses only an exact original inline comment link, trimmed, into its locator", () => {
+    expect(
+      parseGithubReviewCommentLink(
+        "  https://github.com/acme/web/pull/7#discussion_r51\n",
+      ),
+    ).toEqual({ repo: "acme/web", number: 7, rootCommentId: 51 });
+    expect(
+      parseGithubReviewCommentLink(
+        `https://github.com/o-1/r.x_y/pull/999999999999#discussion_r${Number.MAX_SAFE_INTEGER}`,
+      ),
+    ).toEqual({
+      repo: "o-1/r.x_y",
+      number: 999_999_999_999,
+      rootCommentId: Number.MAX_SAFE_INTEGER,
+    });
+    for (const bad of [
+      undefined,
+      51,
+      "",
+      "acme/web#7",
+      "http://github.com/acme/web/pull/7#discussion_r51",
+      "https://www.github.com/acme/web/pull/7#discussion_r51",
+      "https://github.com:443/acme/web/pull/7#discussion_r51",
+      "https://user@github.com/acme/web/pull/7#discussion_r51",
+      "https://GitHub.com/acme/web/pull/7#discussion_r51",
+      "https://github.com/acme/web/pull/7",
+      "https://github.com/acme/web/pull/7/files#discussion_r51",
+      "https://github.com/acme/web/pull/7?x=1#discussion_r51",
+      "https://github.com/acme/web/pull/7#discussion_r51x",
+      "https://github.com/acme/web/pull/7#discussion_r",
+      "https://github.com/acme/web/pull/7#issuecomment-51",
+      "https://github.com/acme/web/pull/7#pullrequestreview-51",
+      "https://github.com/acme/web/issues/7#discussion_r51",
+      "https://github.com/acme/web/pull/07#discussion_r51",
+      "https://github.com/acme/web/pull/0#discussion_r51",
+      "https://github.com/acme/web/pull/7#discussion_r051",
+      "https://github.com/acme/web/pull/7#discussion_r0",
+      "https://github.com/acme/web/pull/1000000000000#discussion_r51",
+      `https://github.com/acme/web/pull/7#discussion_r${Number.MAX_SAFE_INTEGER + 1}`,
+      "https://github.com/acme/../pull/7#discussion_r51",
+      "https://github.com/acme/%2e%2e/pull/7#discussion_r51",
+      "https://github.com/acme/web/extra/pull/7#discussion_r51",
+      "https://github.com/acme/we b/pull/7#discussion_r51",
+    ])
+      expect([bad, parseGithubReviewCommentLink(bad)]).toEqual([
+        bad,
+        undefined,
+      ]);
+  });
+
+  it("bounds the pull request number to 12 digits", () => {
+    expect(isGithubThreadPullNumber(999_999_999_999)).toBe(true);
+    for (const bad of [0, 1_000_000_000_000, 1.5, "7", -7])
+      expect(isGithubThreadPullNumber(bad)).toBe(false);
+  });
+
+  it("links a comment as its pull request's discussion anchor, and nothing unsafe", () => {
+    expect(githubReviewCommentHref("acme/web", 7, 51)).toBe(
+      "https://github.com/acme/web/pull/7#discussion_r51",
+    );
+    for (const id of [0, -1, 1.5, "9", Number.MAX_SAFE_INTEGER + 1, null])
+      expect(githubReviewCommentHref("acme/web", 7, id)).toBeUndefined();
+    expect(githubReviewCommentHref("acme/../web", 7, 9)).toBeUndefined();
+    expect(githubReviewCommentHref("acme/web", 0, 9)).toBeUndefined();
   });
 });
 

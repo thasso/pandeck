@@ -4,7 +4,10 @@ import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppearanceSettings, DisplayMessage } from "@assistant/shared";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
-import type { GithubReviewEventRef } from "@assistant/shared/watches";
+import type {
+  GithubReviewEventRef,
+  GithubReviewThreadReplyEventRef,
+} from "@assistant/shared/watches";
 import type { TurnStatsSeed } from "@assistant/shared/turnStats";
 import type { PromptQueueState } from "../hooks/useAssistant.ts";
 import type {
@@ -1452,6 +1455,125 @@ describe("MessageList prompt origins", () => {
       });
       if (!container.textContent?.includes("matched"))
         act(() => row()!.click());
+      expect(links()).toEqual([]);
+    }
+  });
+
+  it("labels a GitHub review discussion Watch turn with its count and links only valid reply anchors", () => {
+    const ref: GithubReviewThreadReplyEventRef = {
+      kind: "githubReviewThreadReply",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+      replyId: 3_520_011_234,
+      createdAtMs: 1_700_000_000_000,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Parser replies",
+      // As a check writes a Continuous batch of four: its newest three,
+      // oldest first by creation time, then ID.
+      count: 4,
+      threadReplies: [
+        { ...ref, replyId: 9 },
+        ref,
+        { ...ref, replyId: 3_520_011_240, createdAtMs: 1_700_000_060_000 },
+      ],
+    };
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Answer the reviewer." }],
+      promptOrigin: origin,
+    });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub review discussion Watch: Parser replies:"),
+      );
+    expect(row()).toBeDefined();
+    act(() => row()!.click());
+    expect(container.textContent).toContain("4 replies matched");
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#discussion_r9",
+      "https://github.com/acme/web/pull/7#discussion_r3520011234",
+      "https://github.com/acme/web/pull/7#discussion_r3520011240",
+    ]);
+    expect(container.textContent).toContain("acme/web#7 Reply");
+
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Answer the reviewer." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("matched"))
+        act(() => row()!.click());
+    };
+    // One clean reply of a Once batch links.
+    show({ count: 1, threadReplies: [ref] });
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#discussion_r3520011234",
+    ]);
+
+    const second = { ...ref, replyId: 3_520_011_235 };
+    const { rootCommentId: _root, ...noRoot } = ref;
+    const { createdAtMs: _time, ...noTime } = ref;
+    const invalid: Array<Record<string, unknown>> = [
+      { count: 1, threadReplies: [{ ...ref, replyId: -1 }] },
+      { count: 1, threadReplies: [{ ...ref, replyId: 51 }] },
+      {
+        count: 1,
+        threadReplies: [{ ...ref, repo: "https://untrusted.test/x" }],
+      },
+      {
+        count: 1,
+        threadReplies: [{ ...ref, kind: "githubPullRequestReview" }],
+      },
+      { count: 1, threadReplies: [noRoot] },
+      { count: 1, threadReplies: [{ ...ref, rootCommentId: -7 }] },
+      { count: 1, threadReplies: [{ ...ref, rootCommentId: "51" }] },
+      { count: 1, threadReplies: [{ ...ref, number: 1_000_000_000_000 }] },
+      { count: 1, threadReplies: [noTime] },
+      { count: 1, threadReplies: [{ ...ref, createdAtMs: -1 }] },
+      { count: 1, threadReplies: [{ ...ref, createdAtMs: 1e17 }] },
+      { count: 1, threadReplies: [{ ...ref, createdAtMs: 1.5 }] },
+      { count: 1, threadReplies: [{ ...ref, author: "someone" }] },
+      { count: 1, threadReplies: [ref], reviews: [] },
+      { count: 2, threadReplies: [ref, { ...second, rootCommentId: 52 }] },
+      { count: 2, threadReplies: [ref, { ...second, repo: "acme/other" }] },
+      { count: 2, threadReplies: [ref, { ...second, number: 8 }] },
+      { count: 2, threadReplies: [second, ref] },
+      { count: 2, threadReplies: [ref, ref] },
+      { count: 4, threadReplies: [ref, second] },
+      { count: 1, threadReplies: [ref, second] },
+      { count: 0, threadReplies: [ref] },
+      {
+        count: 1000,
+        threadReplies: [ref, second, { ...second, replyId: 9e9 }],
+      },
+      { count: "1", threadReplies: [ref] },
+      { count: 1, threadReplies: [] },
+      {
+        count: 5,
+        threadReplies: [
+          ref,
+          second,
+          { ...second, replyId: 9e9 },
+          { ...second, replyId: 9e10 },
+        ],
+      },
+    ];
+    for (const fields of invalid) {
+      show(fields);
       expect(links()).toEqual([]);
     }
   });

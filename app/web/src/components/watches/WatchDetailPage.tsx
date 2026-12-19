@@ -3,6 +3,7 @@ import { Eye, Pause, Play, Trash2 } from "lucide-react";
 import {
   githubCommitHref,
   githubPullRequestHref,
+  githubReviewCommentHref,
   jiraIssueHref,
   slackThreadHref,
   watchEnded,
@@ -24,7 +25,9 @@ import {
   GITHUB_CI_EVENT_LABEL,
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
+  GITHUB_THREAD_REPLY_RULES,
   GITHUB_WATCH_EVENT_LABEL,
+  githubThreadReplyLocator,
   githubWatchLocator,
   WATCH_DELIVERY_LABEL,
   WATCH_FREQUENCY_LABEL,
@@ -191,62 +194,75 @@ export function WatchDetailPage({
   const github = locator.kind === "githubPullRequestState";
   const ci = locator.kind === "githubCi";
   const reviews = locator.kind === "githubPullRequestReview";
+  const thread = locator.kind === "githubReviewThreadReply";
   const sourceHref =
-    locator.kind === "githubCi"
-      ? locator.sha !== undefined
-        ? githubCommitHref(locator.repo, locator.sha)
-        : githubPullRequestHref(locator.repo, locator.number)
-      : locator.kind === "githubPullRequestState" ||
-          locator.kind === "githubPullRequestReview"
-        ? githubPullRequestHref(locator.repo, locator.number)
-        : locator.kind === "slackThreadReply"
-          ? slackThreadHref(locator.channelId, locator.threadTs)
-          : jiraIssueHref(locator.site, locator.issueKey);
+    locator.kind === "githubReviewThreadReply"
+      ? githubReviewCommentHref(
+          locator.repo,
+          locator.number,
+          locator.rootCommentId,
+        )
+      : locator.kind === "githubCi"
+        ? locator.sha !== undefined
+          ? githubCommitHref(locator.repo, locator.sha)
+          : githubPullRequestHref(locator.repo, locator.number)
+        : locator.kind === "githubPullRequestState" ||
+            locator.kind === "githubPullRequestReview"
+          ? githubPullRequestHref(locator.repo, locator.number)
+          : locator.kind === "slackThreadReply"
+            ? slackThreadHref(locator.channelId, locator.threadTs)
+            : jiraIssueHref(locator.site, locator.issueKey);
   const sourceTitle =
-    locator.kind === "githubCi"
-      ? locator.sha !== undefined
-        ? `${locator.repo}@${locator.sha}`
-        : `${locator.repo}#${locator.number}`
-      : locator.kind === "githubPullRequestState" ||
-          locator.kind === "githubPullRequestReview"
-        ? githubWatchLocator(locator)
-        : locator.kind === "slackThreadReply"
-          ? `${locator.channelId} / ${locator.threadTs}`
-          : locator.issueKey;
+    locator.kind === "githubReviewThreadReply"
+      ? (githubThreadReplyLocator(locator) ?? "Unreadable saved locator")
+      : locator.kind === "githubCi"
+        ? locator.sha !== undefined
+          ? `${locator.repo}@${locator.sha}`
+          : `${locator.repo}#${locator.number}`
+        : locator.kind === "githubPullRequestState" ||
+            locator.kind === "githubPullRequestReview"
+          ? githubWatchLocator(locator)
+          : locator.kind === "slackThreadReply"
+            ? `${locator.channelId} / ${locator.threadTs}`
+            : locator.issueKey;
   const actor =
-    source?.kind === "githubCi"
-      ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
-      : source?.kind === "githubPullRequestState"
-        ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
-        : source?.kind === "githubPullRequestReview"
-          ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
-          : source?.kind === "slackThreadReply"
-            ? (source.actorUserId ??
-              "Anyone except the connected Slack account")
-            : source
-              ? (source.authorAccountId ??
-                "Anyone except the connected Jira account")
-              : "…";
+    source?.kind === "githubReviewThreadReply"
+      ? "Direct replies by other accounts"
+      : source?.kind === "githubCi"
+        ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
+        : source?.kind === "githubPullRequestState"
+          ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
+          : source?.kind === "githubPullRequestReview"
+            ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
+            : source?.kind === "slackThreadReply"
+              ? (source.actorUserId ??
+                "Anyone except the connected Slack account")
+              : source
+                ? (source.authorAccountId ??
+                  "Anyone except the connected Jira account")
+                : "…";
   const starts =
-    source?.kind === "githubCi"
-      ? source.start.kind === "includeCurrent"
-        ? "Including the outcome when the Watch was created"
-        : "With outcomes after it was created"
-      : source?.kind === "githubPullRequestState"
+    source?.kind === "githubReviewThreadReply"
+      ? "With replies first seen after it was created"
+      : source?.kind === "githubCi"
         ? source.start.kind === "includeCurrent"
-          ? "Including its state when the Watch was created"
-          : "With changes after it was created"
-        : source?.kind === "githubPullRequestReview"
-          ? "With reviews first seen after it was created"
-          : source?.kind === "slackThreadReply"
-            ? source.start.kind === "afterRoot"
-              ? "After the thread root, including existing replies"
-              : "With replies after it was created"
-            : source
-              ? source.start.kind === "afterComment"
-                ? `After comment #${source.start.commentId}`
-                : "With comments after it was created"
-              : "…";
+          ? "Including the outcome when the Watch was created"
+          : "With outcomes after it was created"
+        : source?.kind === "githubPullRequestState"
+          ? source.start.kind === "includeCurrent"
+            ? "Including its state when the Watch was created"
+            : "With changes after it was created"
+          : source?.kind === "githubPullRequestReview"
+            ? "With reviews first seen after it was created"
+            : source?.kind === "slackThreadReply"
+              ? source.start.kind === "afterRoot"
+                ? "After the thread root, including existing replies"
+                : "With replies after it was created"
+              : source
+                ? source.start.kind === "afterComment"
+                  ? `After comment #${source.start.commentId}`
+                  : "With comments after it was created"
+                : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -532,15 +548,17 @@ export function WatchDetailPage({
             <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
               <div className="flex min-w-0 flex-col">
                 <dt className="text-xs text-muted-foreground">
-                  {ci
-                    ? locator.sha !== undefined
-                      ? "Commit"
-                      : "Pull request head (followed)"
-                    : github || reviews
-                      ? "Pull request"
-                      : slack
-                        ? "Slack thread"
-                        : "Jira issue"}
+                  {thread
+                    ? "Original comment"
+                    : ci
+                      ? locator.sha !== undefined
+                        ? "Commit"
+                        : "Pull request head (followed)"
+                      : github || reviews
+                        ? "Pull request"
+                        : slack
+                          ? "Slack thread"
+                          : "Jira issue"}
                 </dt>
                 <dd className={ci ? "break-all font-mono" : "break-words"}>
                   {sourceHref ? (
@@ -559,13 +577,15 @@ export function WatchDetailPage({
               </div>
               <div className="flex min-w-0 flex-col">
                 <dt className="text-xs text-muted-foreground">
-                  {ci
-                    ? "Outcome"
-                    : github || reviews
-                      ? "Event"
-                      : slack
-                        ? "Slack user"
-                        : "Author"}
+                  {thread
+                    ? "Replies"
+                    : ci
+                      ? "Outcome"
+                      : github || reviews
+                        ? "Event"
+                        : slack
+                          ? "Slack user"
+                          : "Author"}
                 </dt>
                 <dd className="break-all">{actor}</dd>
               </div>
@@ -575,13 +595,15 @@ export function WatchDetailPage({
               </div>
             </dl>
             <p className="text-xs text-muted-foreground">
-              {ci
-                ? "The target, outcome and starting point"
-                : github || reviews
-                  ? "The pull request, event and starting point"
-                  : slack
-                    ? "The thread, user filter and starting point"
-                    : "The issue, author and starting point"}{" "}
+              {thread
+                ? "The discussion and starting point"
+                : ci
+                  ? "The target, outcome and starting point"
+                  : github || reviews
+                    ? "The pull request, event and starting point"
+                    : slack
+                      ? "The thread, user filter and starting point"
+                      : "The issue, author and starting point"}{" "}
               can&apos;t be changed. To watch something else, add a new Watch
               from the session.
             </p>
@@ -599,6 +621,10 @@ export function WatchDetailPage({
             ) : reviews ? (
               <p className="text-xs text-muted-foreground">
                 {GITHUB_REVIEW_RULES}
+              </p>
+            ) : thread ? (
+              <p className="text-xs text-muted-foreground">
+                {GITHUB_THREAD_REPLY_RULES}
               </p>
             ) : ci ? (
               <p className="text-xs text-muted-foreground">

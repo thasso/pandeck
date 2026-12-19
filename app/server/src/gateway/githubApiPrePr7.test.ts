@@ -756,17 +756,54 @@ const NEW_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
   ],
 ];
 
+/**
+ * One real request per id added after Task-1450, as Pandeck sends it: the
+ * reply Watch's review comment pages (`githubPullRequestReviewComments`).
+ */
+const LATER_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
+  [
+    "pulls.reviewComments",
+    request("GET", "/repos/acme/web/pulls/7/comments", {
+      per_page: "100",
+      page: "1",
+    }),
+  ],
+];
+
 test("the frozen table is the 22 ids before Task-1450, in the live table's order", () => {
   expect(PRE_PR7_GITHUB_API_IDS).toHaveLength(22);
   expect([...PRE_PR7_GITHUB_API_IDS]).toEqual(GITHUB_API_IDS.slice(0, 22));
 });
 
 test("every id Task-1450 adds is refused by the frozen matcher and admitted by the live one", () => {
-  expect(NEW_ID_REQUESTS.map(([id]) => id)).toEqual(GITHUB_API_IDS.slice(22));
+  expect(NEW_ID_REQUESTS).toHaveLength(17);
+  expect(NEW_ID_REQUESTS.map(([id]) => id)).toEqual(
+    GITHUB_API_IDS.slice(22, 39),
+  );
   for (const [id, sent] of NEW_ID_REQUESTS) {
     expect(matchGithubApiPrePr7(sent), id).toBeUndefined();
     expect(matchGithubApi(sent)?.id, id).toBe(id);
   }
+});
+
+test("every id added after Task-1450 is refused by the frozen matcher and admitted by the live one", () => {
+  expect(LATER_ID_REQUESTS.map(([id]) => id)).toEqual(GITHUB_API_IDS.slice(39));
+  expect(GITHUB_API_IDS).toHaveLength(
+    PRE_PR7_GITHUB_API_IDS.length +
+      NEW_ID_REQUESTS.length +
+      LATER_ID_REQUESTS.length,
+  );
+  for (const [id, sent] of LATER_ID_REQUESTS) {
+    expect(matchGithubApiPrePr7(sent), id).toBeUndefined();
+    expect(matchGithubApi(sent)?.id, id).toBe(id);
+  }
+  // The frozen table's own review list stays as it was beside it.
+  const reviews = request("GET", "/repos/acme/web/pulls/7/reviews", {
+    per_page: "100",
+    page: "1",
+  });
+  expect(matchGithubApiPrePr7(reviews)?.id).toBe("pulls.reviews");
+  expect(matchGithubApi(reviews)?.id).toBe("pulls.reviews");
 });
 
 test("the frozen matcher keeps the old rules: existing ids pass, an extra key and `%2F` in any segment are refused", () => {

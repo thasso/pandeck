@@ -26,11 +26,13 @@ import {
 import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
+  githubPullRequestReviewComments,
   hostingProviderFor,
   repositoryCapabilitiesFor,
   setGithubMergeWaitForTests,
   type GitHostingProvider,
 } from "./gitHosting.ts";
+import { githubAnswerIsFrom } from "./githubClient.ts";
 import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
@@ -103,6 +105,13 @@ const WRITE_TOOL_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
   "graphql.reviewThread",
   "graphql.resolveThread",
   "graphql.unresolveThread",
+]);
+/**
+ * Ids added after Task-1450 that the pull-request provider sends: the reply
+ * Watch's review comment pages, hit by their own flow below.
+ */
+const LATER_PROVIDER_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
+  "pulls.reviewComments",
 ]);
 const refusals: string[] = [];
 /** Each admitted request: its repository path and whether it asked for the PAT. */
@@ -359,6 +368,27 @@ function github(match: GithubApiMatch, body: unknown): Answer {
               },
             ],
           ];
+    case "pulls.reviewComments": {
+      // A full first page of originals, then one reply to the first.
+      const pullUrl = `https://api.github.com${match.path.replace(/\/comments$/, "")}`;
+      const of = (id: number, parent?: number) => ({
+        id,
+        user: { id: 500 + (id % 2), login },
+        body: "fake",
+        path: "src/a.ts",
+        created_at: "2026-11-30T09:30:00Z",
+        pull_request_url: pullUrl,
+        html_url: `https://github.com/acme/web/pull/7#discussion_r${id}`,
+        ...(parent !== undefined ? { in_reply_to_id: parent } : {}),
+      });
+      return page === 1
+        ? [
+            200,
+            Array.from({ length: 100 }, (_, i) => of(i + 1)),
+            linkTo(match.path, 2),
+          ]
+        : [200, [of(101, 1)]];
+    }
     case "stacks.get":
       return [200, { pull_requests: [{ number: 7, state: "open" }] }];
     case "checks.runs":
@@ -1036,13 +1066,67 @@ test("V5: the watch tool on an uncovered repository goes through the PAT config"
   ).toBe(true);
 });
 
+// --- reply Watches: one pull request's review comments ---------------------
+
+test("reply Watch: the review comment pages pass the real edge on the App user route and the PAT-request route, numbered from 1 with exactly per_page and page", async () => {
+  sent.length = 0;
+  const before = hits.get("pulls.reviewComments") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const comments = await githubPullRequestReviewComments(
+      config,
+      { owner, repo },
+      7,
+      {
+        accountId: 501,
+        confirm: true,
+        answeredBy: (principal) => githubAnswerIsFrom(config, principal, login),
+      },
+    );
+    expect(comments).toHaveLength(101);
+    expect(comments.at(-1)).toEqual({
+      id: 101,
+      inReplyTo: 1,
+      createdAt: Date.UTC(2026, 10, 30, 9, 30),
+      byOther: false,
+    });
+    expect(comments[1]).toMatchObject({ id: 2, byOther: true });
+    expect(JSON.stringify(comments)).not.toContain(login);
+  }
+  // Two pages and the full first page confirmed, on each route.
+  expect(hits.get("pulls.reviewComments")).toBe(before + 6);
+  expect(sent).toEqual(
+    [
+      ["/repos/acme/web/pulls/7/comments", false],
+      ["/repos/gamma/app/pulls/7/comments", true],
+    ].flatMap(([path, pat]) =>
+      Array.from({ length: 3 }, () => ({
+        id: "pulls.reviewComments",
+        path,
+        pat,
+      })),
+    ),
+  );
+});
+
 // --- the verdict ------------------------------------------------------------
 
 test("no request was refused, and every allowlist id was hit", () => {
   expect(refusals).toEqual([]);
-  // PR5's 22 ids, each hit here; the write tools' 17 belong to their V2.
+  // PR5's 22 ids and the later provider ids, each hit here; the write
+  // tools' 17 belong to their V2.
   expect(WRITE_TOOL_IDS.size).toBe(17);
-  expect(GITHUB_API_IDS.length - WRITE_TOOL_IDS.size).toBe(22);
+  expect([...LATER_PROVIDER_IDS]).toEqual(["pulls.reviewComments"]);
+  expect(
+    GITHUB_API_IDS.filter(
+      (id) => !WRITE_TOOL_IDS.has(id) && !LATER_PROVIDER_IDS.has(id),
+    ),
+  ).toHaveLength(22);
+  expect(GITHUB_API_IDS).toHaveLength(22 + 17 + 1);
   expect(
     GITHUB_API_IDS.filter((id) => !hits.has(id) && !WRITE_TOOL_IDS.has(id)),
   ).toEqual([]);

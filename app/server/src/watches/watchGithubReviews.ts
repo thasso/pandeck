@@ -45,7 +45,7 @@ const VERDICTS: readonly GithubReviewVerdict[] = [
 /** The latest instant a `Date` can hold, in ms. */
 const MAX_DATE_MS = 8.64e15;
 /** A batch ID as `randomUUID` writes it: a lowercase version 4 UUID. */
-const BATCH_ID =
+export const BATCH_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DELIVERY_STATES: ReadonlyArray<WatchDelivery["state"]> = [
   "pending",
@@ -58,7 +58,7 @@ const DELIVERY_STATES: ReadonlyArray<WatchDelivery["state"]> = [
 ];
 
 /** A whole epoch-ms time a `Date` can show, never before 1970. */
-function savedMs(value: unknown): value is number {
+export function savedMs(value: unknown): value is number {
   return (
     typeof value === "number" &&
     Number.isSafeInteger(value) &&
@@ -71,14 +71,14 @@ function reviewId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
+export function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
 }
 
 /** `value` has exactly these keys, `optional` ones aside. */
-function exactKeys(
+export function exactKeys(
   value: Record<string, unknown>,
   required: readonly string[],
   optional: readonly string[] = [],
@@ -321,7 +321,7 @@ function savedReviewRefs(
 }
 
 /** A history entry's delivery outcome, rebuilt, or undefined. */
-function savedDelivery(value: unknown): WatchDelivery | undefined {
+export function savedDelivery(value: unknown): WatchDelivery | undefined {
   const delivery = record(value);
   if (!delivery || !exactKeys(delivery, ["state", "atMs"], ["detail"])) return;
   const state = DELIVERY_STATES.find((item) => item === delivery.state);

@@ -16,9 +16,11 @@ import {
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
+  isGithubThreadPullNumber,
   isGithubWatchNumber,
   jiraSiteOf,
   mergedBuildWatchTarget,
+  parseGithubReviewCommentLink,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
@@ -30,6 +32,9 @@ import {
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchEvent,
   type GithubPullRequestWatchSource,
+  type GithubReviewThreadReplyEventRef,
+  type GithubReviewThreadReplyWatchCreate,
+  type GithubReviewThreadReplyWatchSource,
   type GithubReviewVerdict,
   type GithubReviewWatchCreate,
   type GithubReviewWatchEvent,
@@ -198,6 +203,12 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
   if (source.kind === "githubCi") return `CI ${githubCiLocator(source)}`;
   if (source.kind === "githubPullRequestReview")
     return `Reviews ${githubWatchLocator(source)}`;
+  if (source.kind === "githubReviewThreadReply") {
+    const locator = githubThreadReplyLocator(source);
+    return locator
+      ? `Discussion ${locator}`
+      : "Discussion with an unreadable saved locator";
+  }
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -606,4 +617,142 @@ export function githubReviewWatchFields(
     event: draft.event,
     start: "now",
   };
+}
+
+/**
+ * The rules every review discussion Watch surface states
+ * (`docs/watches.md`): direct replies by other accounts only, new replies
+ * only, final check.
+ */
+export const GITHUB_THREAD_REPLY_RULES =
+  "Only direct replies to the original comment by other accounts than the connected one count, each the first time a check sees it; replies already in the discussion, your own, edits and resolving it don’t. GitHub is checked about every five minutes. After a merge or close, one final check still counts a reply it finds, then the Watch ends.";
+
+/** The review discussion field of the create form, as typed. */
+export interface GithubThreadReplyWatchDraft {
+  link: string;
+}
+
+/**
+ * The review discussion create fields a draft gives, or why the link can't
+ * be sent. Only the original inline comment's canonical link on GitHub.com
+ * (`parseGithubReviewCommentLink`): parsed here, never fetched; the server
+ * proves the comment is the discussion's original one.
+ */
+export function githubThreadReplyWatchFields(
+  draft: GithubThreadReplyWatchDraft,
+):
+  | Pick<
+      GithubReviewThreadReplyWatchCreate,
+      "source" | "repo" | "number" | "rootCommentId" | "start"
+    >
+  | { error: string; field: "link" } {
+  const parsed = parseGithubReviewCommentLink(draft.link);
+  if (!parsed)
+    return {
+      field: "link",
+      error:
+        "Paste the original comment’s link, like https://github.com/octo-org/web/pull/7#discussion_r51.",
+    };
+  return { source: "githubReviewThreadReply", ...parsed, start: "now" };
+}
+
+/**
+ * A review discussion's `owner/repo#N, comment ID`, or undefined when a
+ * field isn't valid: the server sends a damaged saved locator as empty
+ * scalars (`""`, `0`), which must name nothing.
+ */
+export function githubThreadReplyLocator(
+  source: Pick<
+    GithubReviewThreadReplyWatchSource,
+    "repo" | "number" | "rootCommentId"
+  >,
+): string | undefined {
+  const { repo, number, rootCommentId } = source;
+  if (
+    !githubWatchRepo(repo) ||
+    !isGithubThreadPullNumber(number) ||
+    !isGithubWatchNumber(rootCommentId)
+  )
+    return;
+  return `${repo}#${number}, comment ${rootCommentId}`;
+}
+
+/** The latest instant a `Date` can hold, in ms. */
+const MAX_DATE_MS = 8.64e15;
+const REPLY_REF_KEYS = [
+  "kind",
+  "repo",
+  "number",
+  "rootCommentId",
+  "replyId",
+  "createdAtMs",
+];
+
+/**
+ * A review discussion match's reply refs exactly as a check writes them,
+ * or undefined: only `threadReplies` among the ref kinds, one to three refs
+ * with exactly their own keys for one discussion (same repository, pull
+ * request and original comment), valid IDs other than the original's,
+ * whole creation times a `Date` can show, unique and oldest first by
+ * creation time then ID, and a count of 1 to 999 that they cover (the
+ * newest three of a larger count). Imported chat origins may be anything.
+ */
+export function githubThreadReplyMatchRefs(
+  match: unknown,
+): GithubReviewThreadReplyEventRef[] | undefined {
+  if (!match || typeof match !== "object") return;
+  const { comments, replies, pullRequest, ci, reviews, threadReplies, count } =
+    match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    !Array.isArray(threadReplies) ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > 999 ||
+    threadReplies.length !== Math.min(count, 3)
+  )
+    return;
+  const refs: GithubReviewThreadReplyEventRef[] = [];
+  for (const value of threadReplies as unknown[]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const ref = value as Record<string, unknown>;
+    const keys = Object.keys(ref);
+    const first = refs[0];
+    const before = refs.at(-1);
+    if (
+      keys.length !== REPLY_REF_KEYS.length ||
+      !REPLY_REF_KEYS.every((key) => keys.includes(key)) ||
+      ref.kind !== "githubReviewThreadReply" ||
+      !githubWatchRepo(ref.repo) ||
+      !isGithubThreadPullNumber(ref.number) ||
+      !isGithubWatchNumber(ref.rootCommentId) ||
+      !isGithubWatchNumber(ref.replyId) ||
+      ref.replyId === ref.rootCommentId ||
+      typeof ref.createdAtMs !== "number" ||
+      !Number.isSafeInteger(ref.createdAtMs) ||
+      ref.createdAtMs < 0 ||
+      ref.createdAtMs > MAX_DATE_MS
+    )
+      return;
+    const checked = ref as unknown as GithubReviewThreadReplyEventRef;
+    if (
+      (first &&
+        (checked.repo !== first.repo ||
+          checked.number !== first.number ||
+          checked.rootCommentId !== first.rootCommentId)) ||
+      refs.some((kept) => kept.replyId === checked.replyId) ||
+      (before &&
+        (before.createdAtMs > checked.createdAtMs ||
+          (before.createdAtMs === checked.createdAtMs &&
+            before.replyId >= checked.replyId)))
+    )
+      return;
+    refs.push(checked);
+  }
+  return refs;
 }

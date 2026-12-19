@@ -62,7 +62,14 @@ import {
   GithubReviewRefusal,
   collectGithubReviews,
   type GithubReview,
+  type GithubReviewPage,
+  type GithubReviewTarget,
 } from "./githubReviewEvidence.ts";
+import {
+  GithubReviewCommentRefusal,
+  collectGithubReviewComments,
+  type GithubReviewComment,
+} from "./githubReviewCommentEvidence.ts";
 import {
   applyMarkReady,
   applyReviewThreadResolution,
@@ -2404,6 +2411,62 @@ export async function githubPullRequestLifecycle(
 /** How long one review page read may take, its gateway queue wait included. */
 const REVIEW_PAGE_READ_MS = 15_000;
 
+/** How a paged pull request evidence list is read. */
+interface GithubEvidenceListOptions {
+  accountId: number;
+  confirm: boolean;
+  signal?: AbortSignal;
+  answeredBy: (principal: string) => boolean;
+  dispatchGuard?: () => void;
+}
+
+/**
+ * The page reader and target of one paged evidence list of a pull request:
+ * `GET {path}` with `per_page=100` and the asked `page`, each page bounded on
+ * its own and guarded by `dispatchGuard` at its actual send, its principal
+ * checked by `answeredBy` (`wrongAccount` otherwise). Never a `Link` URL.
+ */
+function githubEvidencePages(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  list: "reviews" | "comments",
+  options: GithubEvidenceListOptions,
+  wrongAccount: () => Error,
+): {
+  readPage: (page: number) => Promise<GithubReviewPage>;
+  target: GithubReviewTarget;
+} {
+  const path = `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}/${list}`;
+  return {
+    readPage: async (page) => {
+      const signal = requestSignal(options.signal, REVIEW_PAGE_READ_MS);
+      const res = await githubRequest<unknown>(config, "GET", path, {
+        query: { per_page: GITHUB_REVIEW_PAGE_SIZE, page },
+        signal,
+        ...(options.dispatchGuard !== undefined
+          ? { dispatchGuard: options.dispatchGuard }
+          : {}),
+        answeredBy: options.answeredBy,
+      });
+      signal.throwIfAborted();
+      if (!options.answeredBy(res.principal)) throw wrongAccount();
+      return {
+        status: res.status,
+        data: res.data,
+        advertisesNext: res.nextLinked || res.nextUrl !== null,
+      };
+    },
+    target: {
+      apiBase: config.apiBaseUrl.replace(/\/$/, ""),
+      owner: ref.owner,
+      repo: ref.repo,
+      number: prNumber,
+      accountId: options.accountId,
+    },
+  };
+}
+
 /**
  * One GitHub pull request's complete review list (`githubReviewEvidence.ts`)
  * on `config`, with no fallback to another route, no other read and no tool
@@ -2427,44 +2490,47 @@ export async function githubPullRequestReviews(
   config: GithubApiConfig,
   ref: Pick<RemoteRepoRef, "owner" | "repo">,
   prNumber: number,
-  options: {
-    accountId: number;
-    confirm: boolean;
-    signal?: AbortSignal;
-    answeredBy: (principal: string) => boolean;
-    dispatchGuard?: () => void;
-  },
+  options: GithubEvidenceListOptions,
 ): Promise<GithubReview[]> {
-  const path = `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}/reviews`;
-  return collectGithubReviews(
-    async (page) => {
-      const signal = requestSignal(options.signal, REVIEW_PAGE_READ_MS);
-      const res = await githubRequest<unknown>(config, "GET", path, {
-        query: { per_page: GITHUB_REVIEW_PAGE_SIZE, page },
-        signal,
-        ...(options.dispatchGuard !== undefined
-          ? { dispatchGuard: options.dispatchGuard }
-          : {}),
-        answeredBy: options.answeredBy,
-      });
-      signal.throwIfAborted();
-      if (!options.answeredBy(res.principal))
-        throw new GithubReviewRefusal("account");
-      return {
-        status: res.status,
-        data: res.data,
-        advertisesNext: res.nextLinked || res.nextUrl !== null,
-      };
-    },
-    {
-      apiBase: config.apiBaseUrl.replace(/\/$/, ""),
-      owner: ref.owner,
-      repo: ref.repo,
-      number: prNumber,
-      accountId: options.accountId,
-    },
-    { confirm: options.confirm },
+  const { readPage, target } = githubEvidencePages(
+    config,
+    ref,
+    prNumber,
+    "reviews",
+    options,
+    () => new GithubReviewRefusal("account"),
   );
+  return collectGithubReviews(readPage, target, { confirm: options.confirm });
+}
+
+/**
+ * One GitHub pull request's complete inline review comment list
+ * (`githubReviewCommentEvidence.ts`) on `config`, read exactly as
+ * {@link githubPullRequestReviews} reads reviews, through
+ * `GET /repos/{owner}/{repo}/pulls/{number}/comments`: the same paging,
+ * per-page bound and guard, `confirm`, principal checks, failures and
+ * same-principal revalidation, refusing with a `GithubReviewCommentRefusal`.
+ * Through the gateway this route needs an edge whose allowlist holds
+ * `pulls.reviewComments`; an older edge refuses it, a failure as from
+ * `githubRequest`, never an empty list or another route.
+ */
+export async function githubPullRequestReviewComments(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  options: GithubEvidenceListOptions,
+): Promise<GithubReviewComment[]> {
+  const { readPage, target } = githubEvidencePages(
+    config,
+    ref,
+    prNumber,
+    "comments",
+    options,
+    () => new GithubReviewCommentRefusal("account"),
+  );
+  return collectGithubReviewComments(readPage, target, {
+    confirm: options.confirm,
+  });
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */
