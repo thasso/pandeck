@@ -6,6 +6,10 @@ import {
   resolveForgejoLogin,
   type ForgejoGatewayTransport,
 } from "./forgejoClient.ts";
+import {
+  forgejoViewerReview,
+  viewerReviewReadAs,
+} from "./forgejoViewerReview.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -131,4 +135,55 @@ test("the known login is the one /user proved under exactly this principal", asy
   owner = "gw-bob";
   await forgejoRequest(viaGateway, "GET", "/version");
   expect(knownForgejoLogin(viaGateway)).toBeNull();
+});
+
+test("a same-token account rename is seen within a minute, never bound as none", async () => {
+  let account = "original";
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(
+      async () => new Response(JSON.stringify({ login: account })),
+    );
+  let now = 1_000_000;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const config = {
+    baseUrl: "https://rename-identity.example",
+    token: "rename-fixture",
+  };
+  expect(await resolveForgejoLogin(config)).toBe("original");
+  const before = forgejoViewerReview(
+    { kind: "complete", reviews: [] },
+    "original",
+  );
+
+  // Renamed at Forgejo; the token is unchanged.
+  account = "renamed";
+  now += 30_000;
+  expect(await resolveForgejoLogin(config)).toBe("original");
+  now += 31_000;
+  const login = await resolveForgejoLogin(config);
+  expect(login).toBe("renamed");
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  // The review list names the renamed account: read as it, the review counts.
+  const evidence = forgejoViewerReview(
+    {
+      kind: "complete",
+      reviews: [
+        {
+          id: 1,
+          user: { login: "renamed" },
+          state: "APPROVED",
+          submitted_at: new Date(0).toISOString(),
+        },
+      ],
+    },
+    login ?? "",
+  );
+  expect(evidence.latest?.verdict).toBe("approved");
+  // Served against the login proven now, the old "none" is dropped.
+  const known = knownForgejoLogin(config);
+  expect(known).toBe("renamed");
+  expect(viewerReviewReadAs(evidence, known)).toBe(true);
+  expect(viewerReviewReadAs(before, known)).toBe(false);
 });

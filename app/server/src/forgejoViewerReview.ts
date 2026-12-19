@@ -230,6 +230,39 @@ interface CachedEvidence {
 
 const cache = new Map<string, CachedEvidence>();
 
+/**
+ * Bumped by every invalidation: `epoch` by a forget-all, a repository's entry
+ * by a forget of it. A read samples both before its first page; if either
+ * moved by the time it answers, a write landed meanwhile and the answer may
+ * predate it, so it is neither remembered nor served as current.
+ */
+let epoch = 0;
+const repositoryGenerations = new Map<string, number>();
+
+function generationOf(repository: string): string {
+  return `${epoch}:${repositoryGenerations.get(repository.toLowerCase()) ?? 0}`;
+}
+
+/**
+ * Pull requests whose last read hit {@link PAGES_PER_PULL}, keyed like the
+ * cache. Their evidence is never kept (a cut read is unknown, and a later
+ * read may finish); this only schedules them after the others, so a few very
+ * long review histories cannot spend the sweep budget every build and starve
+ * the rest.
+ */
+const capped = new Set<string>();
+
+function noteCapped(key: string, cut: boolean): void {
+  capped.delete(key);
+  if (!cut) return;
+  capped.add(key);
+  while (capped.size > CACHE_ENTRIES) {
+    const oldest = capped.values().next().value;
+    if (oldest === undefined) break;
+    capped.delete(oldest);
+  }
+}
+
 function cacheKey(
   principal: string,
   repository: string,
@@ -244,10 +277,15 @@ export function forgetForgejoViewerReviews(
   repo?: string,
 ): void {
   if (owner === undefined || repo === undefined) {
+    epoch += 1;
+    repositoryGenerations.clear();
     cache.clear();
+    capped.clear();
     return;
   }
-  const repository = `\n${owner}/${repo}`.toLowerCase();
+  const name = `${owner}/${repo}`.toLowerCase();
+  repositoryGenerations.set(name, (repositoryGenerations.get(name) ?? 0) + 1);
+  const repository = `\n${name}`;
   for (const key of cache.keys())
     if (key.slice(0, key.lastIndexOf("\n")).endsWith(repository))
       cache.delete(key);
@@ -291,8 +329,9 @@ export interface ForgejoViewerReviewSweep {
  * pull requests at once, {@link PAGES_PER_PULL} pages each and
  * {@link PAGES_PER_SWEEP} pages and {@link SWEEP_MS} in all. A pull request
  * the budget cut is `truncated`, one whose read failed `unreadable`: unknown
- * either way, never "none". A complete or capped read is remembered while
- * the pull request's head and `updated_at` stay the same.
+ * either way, never "none", and so is one whose repository was invalidated
+ * while it read. Only a complete read is remembered, while the pull request's
+ * head and `updated_at` stay the same.
  */
 export async function forgejoViewerReviews(
   targets: ForgejoViewerReviewTarget[],
@@ -315,6 +354,9 @@ export async function forgejoViewerReviews(
     else queue.push(target);
   }
   if (!queue.length) return out;
+  const isCapped = (target: ForgejoViewerReviewTarget): boolean =>
+    capped.has(cacheKey(sweep.principal, sweep.repository, target.number));
+  queue.sort((a, b) => Number(isCapped(a)) - Number(isCapped(b)));
 
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), SWEEP_MS);
@@ -323,9 +365,15 @@ export async function forgejoViewerReviews(
     : deadline.signal;
   let pagesLeft = PAGES_PER_SWEEP;
   const readOne = async (target: ForgejoViewerReviewTarget): Promise<void> => {
+    const key = cacheKey(sweep.principal, sweep.repository, target.number);
+    const generation = generationOf(sweep.repository);
     let budgetCut = false;
+    let pullCut = false;
     const takePage = (page: number): boolean => {
-      if (page > PAGES_PER_PULL) return false;
+      if (page > PAGES_PER_PULL) {
+        pullCut = true;
+        return false;
+      }
       if (pagesLeft <= 0 || signal.aborted) {
         budgetCut = true;
         return false;
@@ -344,16 +392,21 @@ export async function forgejoViewerReviews(
         ? { kind: "truncated" }
         : { kind: "unreadable" };
     }
-    const cut = budgetCut || signal.aborted;
+    if (generationOf(sweep.repository) !== generation) {
+      out.set(target.number, { login: sweep.login, incomplete: "truncated" });
+      return;
+    }
+    if (!budgetCut && !signal.aborted) noteCapped(key, pullCut);
     const evidence = forgejoViewerReview(read, sweep.login);
     out.set(target.number, evidence);
     if (
-      !cut &&
-      read.kind !== "unreadable" &&
+      read.kind === "complete" &&
+      !budgetCut &&
+      !signal.aborted &&
       target.headSha &&
       target.updatedAt
     )
-      remember(cacheKey(sweep.principal, sweep.repository, target.number), {
+      remember(key, {
         at: Date.now(),
         headSha: target.headSha,
         updatedAt: target.updatedAt,

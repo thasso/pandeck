@@ -410,11 +410,21 @@ async function fetchBounded(
   return Buffer.concat(chunks).subarray(0, maxBytes);
 }
 
-let cachedLogin: { key: string; login: string } | null = null;
+let cachedLogin: { key: string; login: string; at: number } | null = null;
+
+/**
+ * How long a local token's `/user` login is reused without asking again. The
+ * account behind an unchanged token can be renamed; Forgejo review rows then
+ * name the new login, so evidence read against the old one would claim "you
+ * have not reviewed". Shorter than the inventory's five-minute refresh, so
+ * every build asks once (repositories in one build share the answer) and a
+ * rename is seen by the next build.
+ */
+const LOGIN_FRESH_MS = 60_000;
 
 /**
  * The login the config's requests are made as. Local-token logins are cached
- * per principal ({@link forgejoPrincipal}). Gateway identity is probed on every
+ * per principal ({@link forgejoPrincipal}) for {@link LOGIN_FRESH_MS}. Gateway identity is probed on every
  * call because the token can change at the edge without notifying this server.
  * A list still costs one probe, not one per pull request. The authenticated
  * `/user` body is authoritative for this call: the vault record's login was
@@ -430,7 +440,11 @@ export async function resolveForgejoLogin(
   if (!hasForgejoCredential(config)) return null;
   try {
     const key = forgejoPrincipal(config);
-    if (!("gateway" in config) && cachedLogin?.key === key)
+    if (
+      !("gateway" in config) &&
+      cachedLogin?.key === key &&
+      Date.now() - cachedLogin.at < LOGIN_FRESH_MS
+    )
       return cachedLogin.login;
     const res = await forgejoRequest<{ login?: string }>(
       config,
@@ -440,7 +454,7 @@ export async function resolveForgejoLogin(
     );
     const login = typeof res.data?.login === "string" ? res.data.login : null;
     if (!login) return null;
-    if (!("gateway" in config)) cachedLogin = { key, login };
+    if (!("gateway" in config)) cachedLogin = { key, login, at: Date.now() };
     proveLogin(res.principal, login);
     return login;
   } catch {

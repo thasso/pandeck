@@ -348,6 +348,95 @@ test("the sweep's page budget cuts the rest to truncated, unremembered", async (
   assert.equal(asked.length, 5);
 });
 
+test("a read a write overtook is neither remembered nor served as current", async () => {
+  let release: (page: ForgejoReviewPage) => void = () => {};
+  let fresh = false;
+  const asked: number[] = [];
+  const options = {
+    repository: "acme/app",
+    login: "me",
+    principal: PRINCIPAL,
+    readPage: (number: number) => {
+      asked.push(number);
+      if (fresh) return Promise.resolve(onePage([review("APPROVED", 1_000)]));
+      return new Promise<ForgejoReviewPage>((resolve) => (release = resolve));
+    },
+  };
+  const target = { number: 7, headSha: SHA_A, updatedAt: "t1" };
+  const pending = forgejoViewerReviews([target], options);
+  // The write lands while the old answer is on its way.
+  forgetForgejoViewerReviews("acme", "APP");
+  release(onePage([]));
+  assert.deepEqual((await pending).get(7), {
+    login: "me",
+    incomplete: "truncated",
+  });
+  // Same head and updated_at: the next sweep still asks again.
+  fresh = true;
+  const after = await forgejoViewerReviews([target], options);
+  assert.equal(after.get(7)?.latest?.verdict, "approved");
+  assert.deepEqual(asked, [7, 7]);
+});
+
+test("a write to another repository leaves a read in flight current", async () => {
+  let release: (page: ForgejoReviewPage) => void = () => {};
+  const options = {
+    repository: "acme/app",
+    login: "me",
+    principal: PRINCIPAL,
+    readPage: () =>
+      new Promise<ForgejoReviewPage>((resolve) => (release = resolve)),
+  };
+  const pending = forgejoViewerReviews([{ number: 7 }], options);
+  forgetForgejoViewerReviews("acme", "other");
+  release(onePage([]));
+  assert.equal((await pending).get(7)?.latest, null);
+});
+
+test("a read cut by the per-pull page cap is not remembered", async () => {
+  // 150 reviews: an instance serving 30 a page cannot finish in four pages;
+  // once it serves 50, the same pull request finishes in three.
+  const rows = others(150);
+  let size = 30;
+  const { asked, options } = sweep((_number, page) => ({
+    data: rows.slice((page - 1) * size, page * size),
+    totalCount: rows.length,
+    principal: PRINCIPAL,
+  }));
+  const target = { number: 7, headSha: SHA_A, updatedAt: "t1" };
+  const first = await forgejoViewerReviews([target], options);
+  assert.equal(first.get(7)?.incomplete, "truncated");
+  assert.equal(asked.length, 4);
+  size = 50;
+  const second = await forgejoViewerReviews([target], options);
+  assert.equal(second.get(7)?.incomplete, undefined);
+  assert.equal(second.get(7)?.latest, null);
+  assert.equal(asked.length, 7);
+});
+
+test("a pull request the per-pull cap cut is read after the others next time", async () => {
+  const long = others(300);
+  const { asked, options } = sweep((number, page) =>
+    number === 1
+      ? {
+          data: long.slice((page - 1) * 50, page * 50),
+          totalCount: long.length,
+          principal: PRINCIPAL,
+        }
+      : onePage([]),
+  );
+  const targets = [1, 2, 3, 4, 5].map((number) => ({ number }));
+  await forgejoViewerReviews(targets, options);
+  assert.deepEqual(asked[0], [1, 1]);
+  asked.length = 0;
+  await forgejoViewerReviews(targets, options);
+  assert.deepEqual(
+    asked.slice(0, 4).map(([number]) => number),
+    [2, 3, 4, 5],
+  );
+  assert.equal(asked.filter(([number]) => number === 1).length, 4);
+});
+
 /* --------------------------------- binding --------------------------------- */
 
 function item(
