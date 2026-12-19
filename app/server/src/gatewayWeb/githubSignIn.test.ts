@@ -37,6 +37,7 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "../test/gatewayUiIssuer.ts";
+import { manualSocketWatchdogs } from "../test/manualSocketWatchdogs.ts";
 import { FAKE_SLACK_CLIENT, FAKE_SLACK_CODE } from "../test/slackFake.ts";
 import type { GatewayWebAccounts } from "./accounts.ts";
 import type { GatewayWebClients } from "./clients.ts";
@@ -793,9 +794,7 @@ test("each connect refusal maps to its fixed ?github= code; anything else thrown
 });
 
 test("a callback that outlasts the page wait redirects with the fixed vault refusal", async () => {
-  const { port, fake } = await startUi({
-    testIdleMs: { idle: 10_000, integration: 30_000, connect: 1500 },
-  });
+  const { port, fake } = await startUi();
   const session = await signIn(port);
   const { state, pending } = await started(port, session);
   let markEntered!: () => void;
@@ -810,6 +809,7 @@ test("a callback that outlasts the page wait redirects with the fixed vault refu
     markEntered();
     return vault;
   };
+  const watchdog = manualSocketWatchdogs(port, 40_000);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const answer = callback(port, { code: FAKE_GITHUB_CODE, state }, [
@@ -817,9 +817,11 @@ test("a callback that outlasts the page wait redirects with the fixed vault refu
       pending,
     ]);
     void answer.catch(() => {});
-    await entered;
-    await vi.advanceTimersByTimeAsync(35_000);
+    await Promise.all([entered, watchdog.armed(40_000)]);
+    await vi.advanceTimersByTimeAsync(39_999);
+    watchdog.advance(40_000);
     assert.equal(redirected(await answer), "/?github=vault_unavailable");
+    assert.deepEqual(watchdog.fired, [], "the page beat the socket watchdog");
   } finally {
     releaseVault();
     vi.useRealTimers();

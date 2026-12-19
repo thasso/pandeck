@@ -17,15 +17,23 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { recipientOf, writeRecipients } from "./gateway/sealedStore.ts";
 import { askVaultControl } from "./gateway/vaultControl.ts";
@@ -51,6 +59,7 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "./test/gatewayUiIssuer.ts";
+import { manualSocketWatchdogs } from "./test/manualSocketWatchdogs.ts";
 
 const EDGE_ISSUER = "https://issuer.test";
 const CALLBACK = `${PUBLIC_ORIGIN}/auth/atlassian/callback`;
@@ -320,6 +329,7 @@ async function startBrowser(topology: "local" | "remote" | "sealed") {
     atl,
     answers,
     lines,
+    port,
     request,
     session,
     status,
@@ -414,7 +424,7 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
 test.each(["local", "sealed"] as const)(
   "Task-1668: a %s vault clears the Atlassian record after Remove stops waiting",
   async (topology) => {
-    const { atl, request, session, status, startConnect, record, seal } =
+    const { atl, port, request, session, status, startConnect, record, seal } =
       await startBrowser(topology);
     atl.expiresInS = 60;
     assert.equal(
@@ -427,22 +437,7 @@ test.each(["local", "sealed"] as const)(
         headers: { ...MUTATION, cookie: session },
       });
     const refresh = atl.hold("token");
-    // Drive the caller deadline without reaching the vault's 30 s grant
-    // deadline. The watchdog is real, so a missing caller deadline resets the
-    // actual HTTPS request while the grant is still held.
-    const setTimeout = net.Socket.prototype.setTimeout;
-    let markClearWaiting!: () => void;
-    const clearWaiting = new Promise<void>((resolve) => {
-      markClearWaiting = resolve;
-    });
-    vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
-      this: net.Socket,
-      ms: number,
-      listener?: () => void,
-    ) {
-      if (ms === 30_000) markClearWaiting();
-      return setTimeout.call(this, ms === 30_000 ? 1500 : ms, listener);
-    });
+    const watchdog = manualSocketWatchdogs(port, 30_000);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const reading = status();
@@ -450,11 +445,15 @@ test.each(["local", "sealed"] as const)(
       await refresh.arrived;
       const clearing = clear();
       void clearing.catch(() => {});
-      await clearWaiting;
-      await vi.advanceTimersByTimeAsync(29_000);
+      await watchdog.armed(30_000);
+      // Give the page every tick before the watchdog. Then deliver the socket
+      // timeout if it is still armed, without expiring the held 30 s grant.
+      await vi.advanceTimersByTimeAsync(29_999);
+      watchdog.advance(30_000);
       const answer = await clearing;
       assert.equal(answer.status, 503);
       assert.deepEqual(JSON.parse(answer.body), { error: "vault_unavailable" });
+      assert.deepEqual(watchdog.fired, [], "the page beat the socket watchdog");
       assert.ok(existsSync(record), "the refresh still holds the record lane");
       if (seal) assert.ok(existsSync(seal));
       if (topology === "local") {
@@ -465,14 +464,26 @@ test.each(["local", "sealed"] as const)(
         });
       }
 
+      // Watch the directories that survive clear. Arm before releasing the
+      // grant so a fast clear cannot race the observer.
+      const paths = seal ? [record, seal] : [record];
+      const removed = new Promise<void>((resolve, reject) => {
+        const check = () => {
+          if (paths.every((path) => !existsSync(path))) resolve();
+        };
+        for (const path of paths) {
+          const watcher = watch(
+            dirname(dirname(path)),
+            { persistent: false },
+            check,
+          );
+          watcher.on("error", reject);
+          onTestFinished(() => watcher.close());
+        }
+        check();
+      });
       refresh.release();
-      await reading;
-      for (
-        let i = 0;
-        i < 100 && (existsSync(record) || (seal && existsSync(seal)));
-        i++
-      )
-        await delay(10);
+      await Promise.all([reading, removed]);
       assert.ok(!existsSync(record), "the queued clear removed the record");
       if (seal)
         assert.ok(!existsSync(seal), "the queued clear removed the seal");
