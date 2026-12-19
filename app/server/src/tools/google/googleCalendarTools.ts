@@ -20,17 +20,17 @@ const googleCalendarListEventsTool = defineAgentTool<ListCalendarEventsParams>({
   label: "Google Calendar: List Events",
   description: GOOGLE_CALENDAR_LIST_EVENTS_DESCRIPTION,
   parameters: googleCalendarListEventsParamsSchema,
-  async execute(params) {
+  async execute(params, ctx) {
     const timeZone = userTimeZone();
     const read = prepareCalendarEventsRead(params, timeZone);
     const config = getGoogleToolConfig();
     const accessToken = await ensureGoogleAccessToken(config);
     const payload = await runCalendarEventsRead(
       read,
-      localGoogleContext(accessToken, timeZone),
+      localGoogleContext(accessToken, timeZone, ctx.signal),
     );
     return {
-      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(payload) }],
       details: payload,
     };
   },

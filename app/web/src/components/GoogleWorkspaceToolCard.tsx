@@ -64,12 +64,19 @@ type CalendarPayload = {
   localTo?: string | null;
   eventCount?: number;
   events?: CalendarEvent[];
+  firstEventNumber?: number;
+  omittedEventCount?: number;
+  moreBeyondFetched?: boolean;
+  truncated?: boolean;
+  scanLimitReached?: boolean;
 };
 
 type CalendarEvent = {
   title?: string;
   htmlLink?: string | null;
   description?: string | null;
+  descriptionShortened?: boolean;
+  omittedDetails?: string[];
   localStart?: string | null;
   localEnd?: string | null;
   start?: string | null;
@@ -141,6 +148,7 @@ type MeetRecord = {
   endTime?: string | null;
   participantCount?: number;
   participants?: MeetParticipant[];
+  participantsOmitted?: number;
   calendarMatches?: CalendarMatch[];
   artifacts?: MeetArtifact[];
   artifactSummary?: {
@@ -304,20 +312,37 @@ export function GoogleWorkspaceToolCard({ block }: { block: ToolBlock }) {
 }
 
 function CalendarCard({ payload }: { payload: CalendarPayload }) {
-  const events = payload.events ?? [];
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  const first = payload.firstEventNumber ?? 1;
+  const last = first + events.length - 1;
+  const omitted = payload.omittedEventCount ?? 0;
+  const count =
+    events.length > 0 &&
+    (payload.truncated || payload.firstEventNumber !== undefined)
+      ? calendarPageLabel(
+          first,
+          last,
+          omitted,
+          payload.moreBeyondFetched === true,
+        )
+      : `${events.length} event${events.length === 1 ? "" : "s"}`;
+  const footer = payload.scanLimitReached
+    ? "Too many events in this range to page through. Ask for a shorter range or add a query."
+    : payload.truncated
+      ? `${omitted > 0 ? "More events follow." : "More events may follow."} The assistant continues from event ${last + 1}.`
+      : undefined;
   return (
     <ChatWideCard
       icon={<CalendarDays />}
       title="Calendar"
       description={payload.calendarSummary || "Primary calendar"}
+      footerNote={footer}
       meta={
         <>
           <div>
             {payload.date || rangeLabel(payload.localFrom, payload.localTo)}
           </div>
-          <div>
-            {events.length} event{events.length === 1 ? "" : "s"}
-          </div>
+          <div>{count}</div>
         </>
       }
     >
@@ -358,7 +383,11 @@ function CalendarCard({ payload }: { payload: CalendarPayload }) {
             />
           ))}
           {events.length === 0 && (
-            <EmptyRow span={7}>No calendar events found.</EmptyRow>
+            <EmptyRow span={7}>
+              {payload.truncated
+                ? "No events in this part of the range."
+                : "No calendar events found."}
+            </EmptyRow>
           )}
         </TableBody>
       </Table>
@@ -366,11 +395,26 @@ function CalendarCard({ payload }: { payload: CalendarPayload }) {
   );
 }
 
+function calendarPageLabel(
+  first: number,
+  last: number,
+  omitted: number,
+  more: boolean,
+) {
+  const range = `Events ${first}–${last}`;
+  if (!more) return `${range} of ${last + omitted}`;
+  return omitted > 0
+    ? `${range} of at least ${last + omitted}`
+    : `${range} (more may follow)`;
+}
+
 function CalendarEventRow({ event }: { event: CalendarEvent }) {
   const meetRecords = event.meetRecords ?? [];
   const minutesLinks = minutesLinksForEvent(event);
+  const withheld = Boolean(event.omittedDetails?.length);
   const hasDetails = Boolean(
     event.description?.trim() ||
+    event.descriptionShortened ||
     meetRecords.length > 0 ||
     minutesLinks.length > 0,
   );
@@ -401,15 +445,27 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
             <MeetingLinkIcon event={event} />
           </TableCell>
           <TableCell className="text-center align-top">
-            <MinutesIcon links={minutesLinks} />
+            {withheld ? (
+              <span className="text-muted-foreground">not shown</span>
+            ) : (
+              <MinutesIcon links={minutesLinks} />
+            )}
           </TableCell>
           <TableCell className="text-center align-top">
-            <AttendanceIcon records={meetRecords} />
+            {withheld ? (
+              <span className="text-muted-foreground">not shown</span>
+            ) : (
+              <AttendanceIcon records={meetRecords} />
+            )}
           </TableCell>
         </>
       }
       details={
-        hasDetails ? (
+        withheld ? (
+          <p className="text-muted-foreground">
+            Details not shown to fit the answer size.
+          </p>
+        ) : hasDetails ? (
           <div className="grid gap-3 lg:grid-cols-2">
             <Panel title="Description">
               {event.description?.trim() ? (
@@ -418,8 +474,14 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
                 </div>
               ) : event.location ? (
                 <LinkifiedText text={event.location} />
-              ) : (
+              ) : !event.descriptionShortened ? (
                 <p className="text-muted-foreground">No description.</p>
+              ) : null}
+              {event.descriptionShortened && (
+                <p className="text-muted-foreground">
+                  Shortened to fit the answer size. Open the event in Google
+                  Calendar for the full text.
+                </p>
               )}
             </Panel>
             <AttendancePanel
@@ -470,6 +532,7 @@ function AttendancePanel({
     .flatMap((r) => r.participants ?? [])
     .flatMap((p) => p.participantSessions ?? []).length;
   const artifactCount = records.flatMap((r) => r.artifacts ?? []).length;
+  const incomplete = records.some((r) => (r.participantsOmitted ?? 0) > 0);
   return (
     <Panel
       title="Meet attendance"
@@ -477,6 +540,7 @@ function AttendancePanel({
         records.length > 0 ? (
           <span>
             {records.length} record{records.length === 1 ? "" : "s"} ·{" "}
+            {incomplete ? "at least " : ""}
             {sessionCount} session{sessionCount === 1 ? "" : "s"} ·{" "}
             {artifactCount} artifact{artifactCount === 1 ? "" : "s"}
           </span>
@@ -516,6 +580,11 @@ function AttendancePanel({
                   participant={participant}
                 />
               ))}
+              {(record.participantsOmitted ?? 0) > 0 && (
+                <p className="text-muted-foreground">
+                  +{record.participantsOmitted} more participants not shown
+                </p>
+              )}
               <ArtifactList
                 artifacts={record.artifacts ?? []}
                 errors={record.artifactErrors ?? []}
@@ -1521,11 +1590,14 @@ function AttendanceIcon({ records }: { records: MeetRecord[] }) {
   const artifactText = artifactCount
     ? `, ${artifactCount} Meet artifact(s)`
     : "";
-  if (sessionCount > 0) {
+  const incomplete = records.some(
+    (record) => (record.participantsOmitted ?? 0) > 0,
+  );
+  if (sessionCount > 0 || incomplete) {
     return (
       <span
-        title={`${records.length} Meet record(s), ${sessionCount} participant session(s)${artifactText}`}
-        className="inline-flex justify-center text-success"
+        title={`${records.length} Meet record(s), ${incomplete ? "at least " : ""}${sessionCount} participant session(s)${artifactText}`}
+        className={`inline-flex justify-center ${sessionCount > 0 ? "text-success" : "text-warning"}`}
       >
         <Users className="size-4" />
       </span>
