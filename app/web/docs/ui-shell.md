@@ -875,7 +875,8 @@ view); the detail page offers the same Refresh among its object actions. By
 turn, the groups answer "whose move is it", in this order:
 
 1. **Your turn** — a review to give or give again, or your own pull request
-   needing feedback addressed, CI fixed or conflicts resolved.
+   needing feedback addressed (a change request or unresolved threads), CI fixed
+   or conflicts resolved.
 2. **Their turn** — you requested changes on this head, or yours waits for
    review.
 3. **Waiting on CI** — yours, and the running CI is all that blocks it.

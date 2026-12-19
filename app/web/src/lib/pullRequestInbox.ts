@@ -383,8 +383,18 @@ export function pullRequestTurn(
 }
 
 function ownTurn(item: PullRequestInventoryItem): PullRequestTurn {
-  if (item.review?.changesRequested)
-    return turn("your-turn", "address-feedback", "Address feedback", item);
+  // Only a COUNTED thread is feedback; an absent count stays unknown and
+  // decides nothing.
+  const threads = item.review?.unresolvedThreads ?? 0;
+  if (item.review?.changesRequested || threads > 0)
+    return turn(
+      "your-turn",
+      "address-feedback",
+      threads > 0
+        ? `Address feedback · ${threads} unresolved thread${threads === 1 ? "" : "s"}`
+        : "Address feedback",
+      item,
+    );
   if (item.ci?.state === "failure" || item.ci?.state === "error")
     return turn("your-turn", "fix-ci", "Fix CI", item, { said: { ci: true } });
   if (item.mergeable === false)

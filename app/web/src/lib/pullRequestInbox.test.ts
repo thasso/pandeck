@@ -371,6 +371,40 @@ describe("whose turn", () => {
       "Address feedback",
     ],
     [
+      "yours with counted unresolved threads and CI running is not waiting on CI",
+      yours({
+        review: { changesRequested: false, unresolvedThreads: 2 },
+        ci: { state: "pending", total: 3 },
+      }),
+      "your-turn",
+      "address-feedback",
+      "Address feedback · 2 unresolved threads",
+    ],
+    [
+      "yours with one counted unresolved thread and green CI is not waiting for review",
+      yours({ review: { changesRequested: false, unresolvedThreads: 1 } }),
+      "your-turn",
+      "address-feedback",
+      "Address feedback · 1 unresolved thread",
+    ],
+    [
+      "yours with zero counted threads still waits for review",
+      yours({ review: { changesRequested: false, unresolvedThreads: 0 } }),
+      "their-turn",
+      "awaiting-review",
+      "Waiting for review",
+    ],
+    [
+      "yours with an uncounted thread total and CI running waits on CI",
+      yours({
+        review: { changesRequested: false },
+        ci: { state: "pending", total: 3 },
+      }),
+      "waiting-on-ci",
+      "ci-running",
+      "CI running",
+    ],
+    [
       "yours with red CI and conflicts: CI first, conflicts as the chip",
       yours({ ci: { state: "failure", total: 3 }, mergeable: false }),
       "your-turn",

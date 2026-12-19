@@ -2362,12 +2362,15 @@ the row offers Review. The groups, in order:
    requested changes" / "… since you approved" / "… since you commented"); a
    CONFIRMED re-request ("Review requested again"); your review was dismissed;
    assigned to you and proven unreviewed; your own pull request needing you
-   ("Address feedback", "Fix CI", "Resolve conflicts", in that order).
+   ("Address feedback", "Fix CI", "Resolve conflicts", in that order). Feedback
+   is a change request or a COUNTED unresolved thread ("Address feedback · 2
+   unresolved threads"); an uncounted total decides nothing.
 2. **Their turn** — you requested changes on this head ("You requested changes ·
    waiting for <author>"), you commented on this head with no decision, or your
    own pull request waits for review.
-3. **Waiting on CI** — your own pull request whose only blocker is a running CI.
-   A reviewer's row never waits on CI: running checks do not stop a review.
+3. **Waiting on CI** — your own pull request whose only KNOWN blocker is a
+   running CI. A reviewer's row never waits on CI: running checks do not stop a
+   review.
 4. **Done for now** — your standing approval is on this exact head. Nothing else
    is done; a running CI is said in the line.
 5. **Other** — team-only requests, drafts (yours or requested), a stale follow,
