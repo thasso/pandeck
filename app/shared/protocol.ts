@@ -6021,8 +6021,9 @@ export interface HostedPullRequest {
   draft?: boolean;
   updatedAt?: number;
   /**
-   * The authenticated user's OWN reviews. Absent = the provider offers no such
-   * evidence (Forgejo today), which is unknown — never "not reviewed".
+   * The authenticated user's OWN reviews. Absent = no such evidence was read
+   * (e.g. Forgejo does not read it for your own pull requests), which is
+   * unknown — never "not reviewed".
    */
   viewerReview?: PullRequestViewerReview;
 }

@@ -682,7 +682,8 @@ with its fixed text. Server mode is unchanged.
   the current login. The gateway page keeps the stored label until replacement;
   Check validates the token without rewriting the record. Team caches are keyed
   by instance and login; an answer under another principal is neither kept nor
-  used. Local-token login caching is unchanged.
+  used. A local token's login is cached per principal for 60 s, so a same-token
+  account rename is seen by the next inventory build.
 - **Settings.** Settings → Forgejo keeps the default owner and toggle. In client
   mode it shows the effective instance read-only and checks the gateway's token
   status. Token patches and attempts to retarget the instance are refused
@@ -1969,10 +1970,12 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
 
 - **Start.** A pull request in a project's open list is followed when your
   review is directly requested, or when `viewerReview.latest` shows a review of
-  yours (GitHub only today), and it is not your own. Because the list carries
-  every open pull request of the repository, a pull request you reviewed earlier
-  is followed even when nothing else selects it. Forgejo has no viewer review
-  evidence yet, so it follows on a direct request only.
+  yours, and it is not your own. Because the list carries every open pull
+  request of the repository, a pull request you reviewed earlier is followed
+  even when nothing else selects it. Forgejo review evidence counts only while
+  its login is the one proven NOW (`currentForgejoViewerLogin`): the build drops
+  any other before selecting or recording (see
+  [Your own review](#your-own-review)).
 - **Recheck.** On every build, a followed pull request the project's list does
   not name is re-read directly (`GitHostingProvider.readPullRequests`,
   `pullRequestFollowRecheck.ts`): GitHub batches up to 10 numbers into one
@@ -2050,7 +2053,8 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   open item the build left unmarked is marked. So a snapshot kept through failed
   refreshes never shows another account's follows, nor why another account
   follows. Forgejo states no viewer, so its follows carry no account and apply
-  to any.
+  to any; its review EVIDENCE is bound instead, so a follow starts on it only
+  for the account proven now.
 - **Your stored review.** A record keeps `viewerReview` WHOLE — `latest`,
   `standing` and `incomplete` from one read. A read proving `latest` replaces
   it; one proving only a standing review replaces it unless the kept `latest` is
@@ -2172,13 +2176,55 @@ names the newer non-draft review, and the viewer's node in
 counts. "None" needs `viewerLatestReview: null` AND a complete `latestReviews`
 page without you; a draft makes it unknown. The added connection costs about
 half a GraphQL point per 50-PR list and about 5,000 nodes against the 500,000
-limit. Forgejo sends nothing yet: absent evidence is unknown, never "not
-reviewed". Review writes return links, not reviewed commits, so after a review
+limit. Review writes return links, not reviewed commits, so after a review
 submitted through Pandeck the next list read is the source of truth; the write
 already drops the repository's list, annotations and snapshot
 (`invalidateGithubPullRequestWrite`). The persisted snapshot needs no version
 bump: an older snapshot simply lacks the field, which reads as unknown until the
 next build.
+
+Forgejo's list carries no review, so its provider pages each listed pull
+request's `GET /repos/{owner}/{repo}/pulls/{n}/reviews`
+(`forgejoViewerReview.ts`) as the account that listed it
+(`resolveForgejoLogin`); every page must be answered as that principal. Your own
+pull requests are skipped (nothing reads your review of those), and no read
+happens while the login is unknown. The state mapping:
+
+| Forgejo review                               | Verdict               |
+| -------------------------------------------- | --------------------- |
+| `APPROVED`                                   | `approved`            |
+| `REQUEST_CHANGES`                            | `changes-requested`   |
+| `APPROVED` / `REQUEST_CHANGES` + `dismissed` | `dismissed`           |
+| `COMMENT`                                    | `commented`           |
+| `PENDING` (your draft), `REQUEST_REVIEW`     | not a review, skipped |
+| any other state, or no id or time            | unknown               |
+
+`stale` changes no verdict: the reviewed commit (`commit_id`, lowercased, 40 or
+64 hex) tells a moved head apart. `latest` is your newest review by
+`submitted_at`, then id; `standing` your newest opinionated one. A review of
+yours in an unknown state leaves unknown (`unreadable`) every part it could be
+newer than. Logins compare ignoring case.
+
+Only a list read to its END proves anything, "none" included. The end is proven
+by `X-Total-Count` alone: once pages × the largest page returned covers it,
+every row was served — sound when the instance caps the page size below the 50
+asked, and when an older Forgejo counts other users' drafts but leaves them out
+(it then reads one page more). Without the header nothing is proven
+(`unreadable`). The budget, per list read: at most 4 pages (200 rows, review
+requests included) per pull request, 4 pull requests at once, 75 pages and 20 s
+in all — one page each for a full 50-PR list plus headroom. A read the page cap
+or the budget cut is `truncated`; a failed one `unreadable`; either way `latest`
+and `standing` stay absent. Only a complete answer is remembered, per principal
+and pull request, while its head SHA and `updated_at` stay the same (Forgejo
+raises `updated_at` on a review or a dismissal), at most 15 minutes. A cut of
+either kind or a failure is not, so the next list read tries again: a pull
+request with more than 200 review rows costs its 4 pages every build (every 5
+minutes), never more, and one the page cap cut is read after the others next
+time, so a few long histories cannot spend the sweep budget and starve the rest.
+A Forgejo write through the PR tools forgets the repository's entries
+(`invalidateForgejoPullRequestWrite`) and bumps its generation: a review read
+already in flight when it lands is neither remembered nor served as current
+(`truncated`), so the answer may not predate the write.
 
 **Your review is bound to the identity configured NOW.** `viewerReview.login` is
 the viewer GitHub named in the answer that carried it, and every inventory
@@ -2198,6 +2244,18 @@ from a build that started under the old identity. A GitHub settings write (which
 a gateway coverage change also announces) additionally drops the project lists
 and rebuilds the inventory (`rereadPullRequestsForGithubIdentity`), so the new
 identity's evidence arrives at once rather than at the next cadence.
+
+Forgejo evidence is bound the same way (`bindForgejoViewerReviews`, in the same
+answer path) against `currentForgejoViewerLogin(repoWebUrl)`: the `/user` login
+`resolveForgejoLogin` last proved under exactly the configured principal
+(`knownForgejoLogin`) — the instance and token, or for the gateway the login of
+the transport's latest answer — and null when Forgejo is off, the repository is
+on another instance, or nothing proved it yet (a fresh process, a replaced
+token, an edge token that changed hands). A local token's login is reused for at
+most 60 s, shorter than the build cadence, so each build reads reviews against a
+login `/user` proved during that build. The account behind an unchanged token
+can be renamed, and its reviews then name the new login: the next build proves
+it, and evidence read as the old login is dropped.
 
 The per-worktree projection batches too: every row of one GitHub repository is
 answered by ONE GraphQL query (`branchStatuses`: the branch's pull request, the
@@ -2435,7 +2493,7 @@ A request is only a RE-request when the provider proves it: GitHub clears a
 direct request when you submit a review, and the request and `viewerReview` come
 from one list read, so a request beside a proven review was made after it.
 Elsewhere a request may persist through a review, so the review rules decide. A
-request whose review evidence is absent (Forgejo today) is your turn as plain
+request whose review evidence is absent or incomplete is your turn as plain
 "Review requested", never "again". Approval compares the STANDING approval's
 commit with the head; a change request and a comment compare the LATEST review's
 commit, since a later comment on a new head means you have seen it. Both commits

@@ -23,6 +23,8 @@ import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
 import { currentGithubViewerLogin } from "./githubSettings.ts";
 import { bindGithubViewerReviews } from "./githubViewerReview.ts";
+import { currentForgejoViewerLogin } from "./forgejoSettings.ts";
+import { bindForgejoViewerReviews } from "./forgejoViewerReview.ts";
 import { bindFollowsToViewer } from "./pullRequestFollows.ts";
 
 const CACHE_PATH = join(DATA_DIR, "cache", "pull-requests", "inventory.json");
@@ -96,9 +98,10 @@ export function writePullRequestInventorySnapshot(
 /**
  * Flatten the per-project cache while retaining the oldest source timestamp.
  * Every answer the client sees passes here, so this is where your review
- * evidence and your follows are bound to the GitHub identity configured NOW
- * (`bindGithubViewerReviews`, `bindFollowsToViewer`): the file keeps what was
- * read, the answer drops what another identity read or follows.
+ * evidence and your follows are bound to the identity configured NOW
+ * (`bindGithubViewerReviews`, `bindForgejoViewerReviews`,
+ * `bindFollowsToViewer`): the file keeps what was read, the answer drops what
+ * another identity read or follows.
  */
 export function pullRequestInventoryResponse(
   snapshot: PullRequestInventorySnapshot,
@@ -106,16 +109,22 @@ export function pullRequestInventoryResponse(
     owner: string,
     repo: string,
   ) => string | null = currentGithubViewerLogin,
+  forgejoLoginFor: (
+    repoWebUrl: string,
+  ) => string | null = currentForgejoViewerLogin,
 ): PullRequestInventoryResponse {
   const projects = Object.values(snapshot.projects);
   return {
     status: "ready",
-    items: bindGithubViewerReviews(
-      bindFollowsToViewer(
-        projects.flatMap((project) => project.items),
+    items: bindForgejoViewerReviews(
+      bindGithubViewerReviews(
+        bindFollowsToViewer(
+          projects.flatMap((project) => project.items),
+          viewerLoginFor,
+        ),
         viewerLoginFor,
       ),
-      viewerLoginFor,
+      forgejoLoginFor,
     ),
     fetchedAt:
       projects.length > 0

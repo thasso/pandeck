@@ -35,6 +35,9 @@ import {
   followedItem,
   followedStaleItem,
   followingInventory,
+  forgejoReviewedConversation,
+  forgejoReviewedItem,
+  forgejoUnreadItem,
   pandeck120,
   pandeck120Conversation,
   pandeck121,
@@ -91,6 +94,8 @@ type DetailState =
   | "you-approved"
   | "your-review-unknown"
   | "you-commented-verdict-unknown"
+  | "forgejo-unread"
+  | "forgejo-reviewed"
   | "following"
   | "following-stale"
   | "merged"
@@ -280,6 +285,16 @@ function detailCase(state: DetailState): {
     // The conversation is still loading, so the aggregate fact stands alone.
     case "you-commented-verdict-unknown":
       return { item: youCommentedVerdictUnknownItem, conversation: loading() };
+    case "forgejo-unread":
+      return {
+        item: forgejoUnreadItem,
+        conversation: ready(forgejoReviewedConversation),
+      };
+    case "forgejo-reviewed":
+      return {
+        item: forgejoReviewedItem,
+        conversation: ready(forgejoReviewedConversation),
+      };
     case "following":
       return {
         item: followedItem,
@@ -450,6 +465,8 @@ const meta = {
         "you-approved",
         "your-review-unknown",
         "you-commented-verdict-unknown",
+        "forgejo-unread",
+        "forgejo-reviewed",
         "following",
         "following-stale",
         "merged",
@@ -586,6 +603,22 @@ export const DetailYouCommentedVerdictUnknownPhone: Story = {
     frameWidth: 390,
     detailState: "you-commented-verdict-unknown",
   },
+  ...phone,
+};
+/** A Forgejo pull request whose review evidence was not read for you. */
+export const DetailForgejoUnread: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "forgejo-unread" },
+};
+export const DetailForgejoUnreadPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "forgejo-unread" },
+  ...phone,
+};
+/** The same Forgejo pull request with your review read from its reviews. */
+export const DetailForgejoReviewed: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "forgejo-reviewed" },
+};
+export const DetailForgejoReviewedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "forgejo-reviewed" },
   ...phone,
 };
 /** Followed after your approval: the Following property and Unfollow. */

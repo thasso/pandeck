@@ -66,6 +66,8 @@ import {
   type FollowRecheckRequest,
 } from "./pullRequestFollowRecheck.ts";
 import { currentGithubViewerLogin } from "./githubSettings.ts";
+import { currentForgejoViewerLogin } from "./forgejoSettings.ts";
+import { viewerReviewReadAs } from "./forgejoViewerReview.ts";
 import {
   boundToViewer,
   followAppliesTo,
@@ -434,6 +436,7 @@ export async function buildPullRequestInventory(
     worktreeHostingStatusesWithFailures(spawned),
   ]);
 
+  const lists = bindForgejoLists(listRead.lists);
   const hostingByKey = indexHosting(
     spawned,
     hostingRead.statuses,
@@ -444,16 +447,11 @@ export async function buildPullRequestInventory(
   const builtFrom = Date.now();
   const listReadAt = (projectId: string): number =>
     listRead.readAt[projectId] ?? builtFrom;
-  const projects = groupCandidates(
-    rows,
-    listRead.lists,
-    hostingByKey,
-    listReadAt,
-  );
+  const projects = groupCandidates(rows, lists, hostingByKey, listReadAt);
   const retired = await addFollowedCandidates(
     rows,
     projects,
-    listRead.lists,
+    lists,
     new Set(listRead.failedProjectIds),
   );
   const cardLinks = pullRequestCardLinksByPullRequest();
@@ -497,7 +495,7 @@ export async function buildPullRequestInventory(
   );
   await Promise.all(workers);
   if (options.current?.() ?? true)
-    recordFollows(items, listRead.lists, projects, retired, listReadAt);
+    recordFollows(items, lists, projects, retired, listReadAt);
   else markFollowed(items, projects);
 
   // A stable order for a client that groups and sorts again anyway: newest pull
@@ -659,6 +657,39 @@ export function setFollowViewerLoginForTests(
   loginFor: ((owner: string, repo: string) => string | null) | undefined,
 ): void {
   viewerLoginFor = loginFor ?? currentGithubViewerLogin;
+}
+
+let forgejoLoginFor: (repoWebUrl: string) => string | null =
+  currentForgejoViewerLogin;
+
+/** Test seam: who "you" are on Forgejo; `undefined` restores the real source. */
+export function setForgejoViewerLoginForTests(
+  loginFor: ((repoWebUrl: string) => string | null) | undefined,
+): void {
+  forgejoLoginFor = loginFor ?? currentForgejoViewerLogin;
+}
+
+/**
+ * The lists with Forgejo review evidence kept only where it was read as who
+ * "you" are on that instance NOW (`currentForgejoViewerLogin`), so that only
+ * evidence bound to the current login starts, updates or selects a follow.
+ * Forgejo follows carry no account (`viewerFor`), which is why this binds the
+ * evidence itself; GitHub's is bound through the follow's account instead.
+ */
+function bindForgejoLists(lists: ProjectPullRequests[]): ProjectPullRequests[] {
+  return lists.map((list) => {
+    if (list.provider !== "forgejo") return list;
+    const current = forgejoLoginFor(list.repoWebUrl);
+    let changed = false;
+    const pullRequests = list.pullRequests.map((pull) => {
+      if (!pull.viewerReview || viewerReviewReadAs(pull.viewerReview, current))
+        return pull;
+      changed = true;
+      const { viewerReview: _dropped, ...rest } = pull;
+      return rest;
+    });
+    return changed ? { ...list, pullRequests } : list;
+  });
 }
 
 /**

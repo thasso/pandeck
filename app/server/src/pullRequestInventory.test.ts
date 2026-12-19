@@ -77,6 +77,7 @@ const {
   invalidatePullRequestInventoryReads,
   resetPullRequestInventoryCacheForTests,
   setFollowViewerLoginForTests,
+  setForgejoViewerLoginForTests,
 } = await import("./pullRequestInventory.ts");
 const { pullRequestInventoryResponse } =
   await import("./pullRequestInventorySnapshot.ts");
@@ -243,6 +244,7 @@ afterEach(() => {
   resetPullRequestInventoryCacheForTests();
   resetPullRequestFollowsForTests();
   setFollowViewerLoginForTests(undefined);
+  setForgejoViewerLoginForTests(undefined);
   // The per-project PR list is module state too: a project id reused by a later
   // case must not be answered from this one.
   invalidateProjectPullRequests();
@@ -695,6 +697,8 @@ test("an open pull request carries CI, review and capabilities", async () => {
 // Your own review is list evidence, carried apart from the aggregate review;
 // a list without it (Forgejo) leaves it absent, which is unknown.
 test("an open pull request carries your review evidence from the list", async () => {
+  // These providers are Forgejo: its evidence holds only for who "you" are.
+  setForgejoViewerLoginForTests(() => "me");
   const projectId = "viewer-review";
   const viewerReview = {
     login: "me",
@@ -920,6 +924,8 @@ async function rebuild(projectId: string) {
 }
 
 test("a PR you reviewed is followed even after the request is gone", async () => {
+  // These providers are Forgejo: its evidence holds only for who "you" are.
+  setForgejoViewerLoginForTests(() => "me");
   const projectId = "follow-start";
   serveProviders({
     [mainPath(projectId)]: provider(projectId, {
@@ -942,6 +948,50 @@ test("a PR you reviewed is followed even after the request is gone", async () =>
   );
   assert.ok(items.every((item) => !item.followed?.unlisted && !item.stale));
   assert.equal(listPullRequestFollows().length, 2);
+});
+
+test("Forgejo review evidence selects, follows and is served only for the login proven now", async () => {
+  const projectId = "forgejo-viewer";
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 60, { viewerReview: myReview }),
+      ],
+    }),
+  });
+
+  // Unproven, or another account: the evidence proves nothing about you, so
+  // nothing selects the pull request and no follow starts.
+  for (const login of [null, "alex"]) {
+    setForgejoViewerLoginForTests(() => login);
+    const { items } = await rebuild(projectId);
+    assert.deepEqual(items, []);
+    assert.equal(listPullRequestFollows().length, 0);
+  }
+
+  // Proven as you (logins compare case-insensitively): the item carries your
+  // evidence and a follow starts on it.
+  setForgejoViewerLoginForTests(() => "ME");
+  const { items } = await rebuild(projectId);
+  assert.equal(items.length, 1);
+  assert.deepEqual(items[0]?.viewerReview, myReview);
+  assert.deepEqual(items[0]?.followed?.reasons, ["reviewed"]);
+  assert.equal(listPullRequestFollows().length, 1);
+
+  // Served under whoever "you" are when it is read.
+  const answerAs = (login: string | null) =>
+    pullRequestInventoryResponse(
+      {
+        version: 1,
+        builtAt: 1,
+        projects: { [projectId]: { items, fetchedAt: 1 } },
+      },
+      () => null,
+      () => login,
+    ).items[0];
+  assert.deepEqual(answerAs("me")?.viewerReview, myReview);
+  assert.equal(answerAs("alex")?.viewerReview, undefined);
+  assert.equal(answerAs(null)?.viewerReview, undefined);
 });
 
 test("a followed PR missing from the list is rechecked, not dropped or closed", async () => {
@@ -1044,6 +1094,8 @@ test("a confirmed merge or close retires the follow", async () => {
 });
 
 test("a failed recheck keeps the follow and shows it stale with its age", async () => {
+  // These providers are Forgejo: its evidence holds only for who "you" are.
+  setForgejoViewerLoginForTests(() => "me");
   const projectId = "follow-stale";
   let listed = true;
   let failing = true;
