@@ -3771,6 +3771,15 @@ export type DisplayBlock =
        * omits line numbers rather than inventing snippet-relative ones.
        */
       resultDiff?: string;
+      /**
+       * The result's rendering-only card payload (serialized JSON), never model
+       * context: inline when held, else a durable lazy ref or a live ref (kind
+       * `toolCardPayload`). A hydrated live ref keeps its ref beside the text.
+       * Any of the three makes a payload-reading card read it instead of `output`.
+       */
+      cardPayload?: string;
+      cardPayloadLazy?: import("./session/index.ts").LazyBlockRef;
+      cardPayloadLive?: import("./session/index.ts").LiveBodyRef;
     };
 
 export type TempoWorklogMutationAction = "create" | "update";
@@ -9846,6 +9855,12 @@ export type ServerMessage =
       isError: boolean;
       /** Provider display diff with real file line numbers (see DisplayBlock `resultDiff`). */
       resultDiff?: string;
+      /**
+       * Rendering-only card payload the server captured for this call. Carried
+       * only to the session's adapter events (the runtime projects it to
+       * viewers); never broadcast to viewers as part of this envelope.
+       */
+      cardPayload?: string;
     }
   | {
       type: "assistantEnd";

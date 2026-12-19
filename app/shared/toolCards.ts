@@ -8,8 +8,9 @@
  * that accepts less clips a card away on reconnect that was visible live.
  *
  * Everything here is a pure function of the block's name, arguments, output
- * text and error flag. The parsers double as the cards' own parsers, so "the
- * card would render this" and "the payload stays whole" are one decision.
+ * text, error flag and whether the result carries a card payload. The parsers
+ * double as the cards' own parsers, so "the card would render this" and "the
+ * payload stays whole" are one decision.
  */
 import type {
   CommitDisplay,
@@ -33,6 +34,12 @@ export interface ToolCardCandidate {
   args: unknown;
   output: string;
   isError: boolean;
+  /**
+   * The result carries a rendering-only card payload, held inline or only as a
+   * lazy or live ref. PRESENCE decides, never its parse: a log row, a snapshot
+   * with a ref and a hydrated block must reach the same card.
+   */
+  hasCardPayload?: boolean;
 }
 
 export type ToolCardKind =
@@ -96,6 +103,20 @@ export const GOOGLE_WORKSPACE_CARD_TOOLS = [
   "google_gmail_read",
 ] as const;
 
+/**
+ * The marker of a card-mode model answer: a compact digest of what the card
+ * payload shows, never something the card can draw from on its own.
+ */
+function isCardModeDigest(value: unknown): boolean {
+  return asRecord(value)?.cardShown === true;
+}
+
+/**
+ * A Google card draws from the result's card payload when it carries one, and
+ * from the output text otherwise. A card-mode digest whose payload was lost
+ * (dropped at capture, or the server stopped before the result was persisted)
+ * is a generic body, never an empty card.
+ */
 export function acceptsGoogleWorkspaceCard(c: ToolCardCandidate): boolean {
   if (c.isError) return false;
   if (
@@ -105,9 +126,11 @@ export function acceptsGoogleWorkspaceCard(c: ToolCardCandidate): boolean {
   )
     return false;
   if (renderArg(c.args) !== true) return false;
+  if (c.hasCardPayload === true) return true;
   // Any parsed JSON the card can take apart, exactly as the card matches it:
   // an array or a string is a card (of nothing much), not a generic body.
-  return Boolean(parseJsonValue(c.output));
+  const value = parseJsonValue(c.output);
+  return Boolean(value) && !isCardModeDigest(value);
 }
 
 export function acceptsJiraCard(c: ToolCardCandidate): boolean {
@@ -711,7 +734,15 @@ export function toolCardReadsInput(kind: ToolCardKind): boolean {
   return kind === "agentQuestion" || kind === "taskManage";
 }
 
-/** Whether a card reads the result payload at all (the question card does not). */
-export function toolCardReadsOutput(kind: ToolCardKind): boolean {
+/**
+ * Whether a card reads the result's output text at all: the question card
+ * does not, and a Google card drawn from a card payload reads that payload
+ * instead.
+ */
+export function toolCardReadsOutput(
+  kind: ToolCardKind,
+  c: Pick<ToolCardCandidate, "hasCardPayload">,
+): boolean {
+  if (kind === "googleWorkspace") return c.hasCardPayload !== true;
   return kind !== "agentQuestion";
 }

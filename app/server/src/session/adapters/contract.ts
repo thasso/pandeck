@@ -90,6 +90,8 @@ export type AdapterEvent =
       providerMessageId?: string;
       /** Rendering-only provider display diff with real file line numbers (pi edit tools). */
       resultDiff?: string;
+      /** Rendering-only card payload the server captured for the call; never model context. */
+      cardPayload?: string;
       run?: ProviderRunId;
     }
   /** The provider accepted the pending prompt and assigned it a native id. */

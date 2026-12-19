@@ -30,7 +30,6 @@ import {
   jsonSchemaToTypeBox,
   piAppToolBinding,
   toPiToolDefinitions,
-  type PiAgentToolAdapterConfig,
 } from "./agentToolAdapter.ts";
 
 const SESSION: ToolSession = {
@@ -198,7 +197,7 @@ test("session identity is read fresh per call", async () => {
 function routedDefinitions(
   sessionId: string,
   tools: AgentTool[],
-  config: PiAgentToolAdapterConfig,
+  config: Parameters<typeof piAppToolBinding>[1],
 ): { defs: ReturnType<typeof toPiToolDefinitions>; dispose: () => void } {
   return {
     defs: toPiToolDefinitions(tools, {
@@ -267,6 +266,62 @@ test("a routed app tool crosses the Worker with the same ctx, progress, details 
       inProcessWorkerServedMethodForTests("appTools.progress"),
       partials + 2,
     );
+  } finally {
+    dispose();
+  }
+});
+
+test("a card payload never reaches pi's result, run in place or routed", async () => {
+  const payload = JSON.stringify({ card: "rows" });
+  const tool = defineAgentTool({
+    name: "carded",
+    label: "Carded",
+    description: "renders a card",
+    parameters: { type: "object" },
+    async execute(_params, ctx) {
+      ctx.progress?.({
+        content: [{ type: "text", text: "working" }],
+        cardPayload: payload,
+      });
+      return {
+        content: [{ type: "text", text: "digest" }],
+        details: { rows: 1 },
+        cardPayload: payload,
+      };
+    },
+  });
+  const run = async (def: ReturnType<typeof toPiToolDefinitions>[number]) => {
+    const updates: unknown[] = [];
+    const result = await def.execute(
+      "call-card",
+      {},
+      undefined as never,
+      (partial) => updates.push(partial),
+      undefined as never,
+    );
+    assert.deepEqual(result, {
+      content: [{ type: "text", text: "digest" }],
+      details: { rows: 1 },
+    });
+    assert.deepEqual(updates, [
+      { content: [{ type: "text", text: "working" }], details: undefined },
+    ]);
+  };
+
+  // In place: no card route exists, so the payload is simply not carried.
+  const [local] = toPiToolDefinitions([tool], { session: () => SESSION });
+  await run(local!);
+
+  // Routed: the server's binding hands it to the live session instead.
+  const sessionId = "sess-adapter-card";
+  const routed: Array<[string, string]> = [];
+  const { defs, dispose } = routedDefinitions(sessionId, [tool], {
+    session: () => ({ ...SESSION, sessionId }),
+    captureCardPayload: (id) => (value) => routed.push([id, value]),
+  });
+  try {
+    await run(defs[0]!);
+    assert.deepEqual(routed, [["call-card", payload]]);
   } finally {
     dispose();
   }

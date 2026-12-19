@@ -29,6 +29,7 @@ import {
 import {
   lazyAssistantContent,
   lazyToolResultContent,
+  compactToolCardPayload,
   resultKeepsFullToolInput,
   shouldKeepFullToolInput,
   toolInputExceedsInline,
@@ -188,6 +189,9 @@ export function projectForClient(
         ...(entry.isError !== undefined ? { isError: entry.isError } : {}),
         ...(entry.resultDiff !== undefined
           ? { resultDiff: entry.resultDiff }
+          : {}),
+        ...(entry.cardPayload !== undefined
+          ? { cardPayload: entry.cardPayload }
           : {}),
       };
   }
@@ -447,17 +451,22 @@ function projectForClientLazy(
       },
       binding,
     );
-  if (entry.role === "toolResult")
-    return projectForClient(
-      {
-        ...entry,
-        content: lazyToolResultContent(
-          entry as ToolResultRawEntry,
-          index.toolCalls.get(entry.toolCallId),
-        ),
-      },
-      binding,
-    );
+  if (entry.role === "toolResult") {
+    const { cardPayload: _cardPayload, ...rest } = entry;
+    return {
+      ...projectForClient(
+        {
+          ...rest,
+          content: lazyToolResultContent(
+            entry as ToolResultRawEntry,
+            index.toolCalls.get(entry.toolCallId),
+          ),
+        },
+        binding,
+      ),
+      ...compactToolCardPayload(entry as ToolResultRawEntry),
+    };
+  }
   return projectForClient(entry, binding);
 }
 

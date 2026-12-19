@@ -180,7 +180,7 @@ describe("toolCardOf", () => {
     );
     expect(card("ask_questions", "anything", {}, true)).toBeNull();
     expect(toolCardReadsInput("agentQuestion")).toBe(true);
-    expect(toolCardReadsOutput("agentQuestion")).toBe(false);
+    expect(toolCardReadsOutput("agentQuestion", {})).toBe(false);
     expect(toolCardReadsInput("taskManage")).toBe(true);
     for (const kind of [
       "googleWorkspace",
@@ -193,8 +193,84 @@ describe("toolCardOf", () => {
       "knowledgeEntry",
     ] as const) {
       expect(toolCardReadsInput(kind), kind).toBe(false);
-      expect(toolCardReadsOutput(kind), kind).toBe(true);
+      expect(toolCardReadsOutput(kind, {}), kind).toBe(true);
     }
+  });
+
+  it("draws a Google card from a card payload's presence, before the output", () => {
+    const withPayload = (output: string, args: unknown = { render: true }) =>
+      toolCardOf(
+        {
+          name: "mcp__pa__google_calendar_list_events",
+          args,
+          output,
+          isError: false,
+          hasCardPayload: true,
+        },
+        relativeOnly,
+      );
+    const digest = JSON.stringify({ cardShown: true, eventCount: 3 });
+    // Inline, lazy or live: the candidate only says a payload is there, so an
+    // output that is a digest, a lazy preview or not JSON at all still cards.
+    expect(withPayload(digest)).toBe("googleWorkspace");
+    expect(withPayload('{"cardShown":true,"days":{"2026-')).toBe(
+      "googleWorkspace",
+    );
+    expect(withPayload("")).toBe("googleWorkspace");
+    // The call still has to ask for a card, and a failure is never one.
+    expect(withPayload(digest, { render: false })).toBeNull();
+    expect(
+      toolCardOf(
+        {
+          name: "google_calendar_list_events",
+          args: { render: true },
+          output: digest,
+          isError: true,
+          hasCardPayload: true,
+        },
+        relativeOnly,
+      ),
+    ).toBeNull();
+    // Only a Google tool reads one; elsewhere a payload decides nothing.
+    expect(
+      toolCardOf(
+        {
+          name: "jira_search_issues",
+          args: { render: true },
+          output: "[]",
+          isError: false,
+          hasCardPayload: true,
+        },
+        relativeOnly,
+      ),
+    ).toBe("jira");
+  });
+
+  it("refuses a card-mode digest that lost its payload", () => {
+    const digest = { cardShown: true, eventCount: 0, days: {} };
+    expect(
+      card("google_calendar_list_events", digest, { render: true }),
+    ).toBeNull();
+    // `cardShown` must be exactly true to mark a digest.
+    expect(
+      card(
+        "google_calendar_list_events",
+        { ...digest, cardShown: "yes" },
+        { render: true },
+      ),
+    ).toBe("googleWorkspace");
+  });
+
+  it("reads the output of a Google card only when no payload stands in for it", () => {
+    expect(toolCardReadsOutput("googleWorkspace", {})).toBe(true);
+    expect(
+      toolCardReadsOutput("googleWorkspace", { hasCardPayload: false }),
+    ).toBe(true);
+    expect(
+      toolCardReadsOutput("googleWorkspace", { hasCardPayload: true }),
+    ).toBe(false);
+    // Other cards read their output whatever the result carries beside it.
+    expect(toolCardReadsOutput("jira", { hasCardPayload: true })).toBe(true);
   });
 });
 

@@ -329,6 +329,8 @@ function renderableStart(
   return start;
 }
 
+const timelineByteEncoder = new TextEncoder();
+
 /**
  * Walk back from `end` while the slice stays within BOTH bounds, and start at
  * the FURTHEST-back turn boundary that fit. Budget first, boundary second: the
@@ -365,7 +367,10 @@ function boundedStart(
     const candidate = frontier - 1;
     const kept = end - candidate;
     if (kept > maxEntries) break;
-    const size = JSON.stringify(timeline[candidate]).length;
+    const json = JSON.stringify(timeline[candidate]);
+    const size = /[\u0080-\uFFFF]/.test(json)
+      ? timelineByteEncoder.encode(json).byteLength
+      : json.length;
     if (kept > minEntries && bytes + size > maxBytes) break;
     bytes += size;
     frontier = candidate;
@@ -508,7 +513,8 @@ export type RuntimeEventListener = (event: RuntimeEvent) => void;
  *   whose `offset` is the length the viewer must already hold.
  * - `toolEnded` is the projected stand-in for the live `toolEnd` envelope. A
  *   generic result carries only status and size; a visible rich card carries
- *   the exact fields that card reads.
+ *   the exact fields that card reads. A result's card payload rides inline
+ *   when small and as a `toolCardPayload` ref otherwise, sent whole once.
  * - Durable rows arrive as `timelineDelta`: every entry the append touched,
  *   projected exactly as a reconnect snapshot projects it (lazy bodies, rich-
  *   card payloads whole), so a live turn leaves the browser holding the same
@@ -545,6 +551,11 @@ export type ClientRuntimeEvent =
       card?: true;
       /** Exact arguments only when the visible card reads them. */
       input?: unknown;
+      /**
+       * The result's rendering-only card payload: inline when small, otherwise
+       * a `toolCardPayload` ref the viewer subscribes to. Absent when none.
+       */
+      cardPayload?: string | LiveBodyRef;
     }
   /** A live body exists / grew: its ref, no text. */
   | { type: "liveBodyProgress"; ref: LiveBodyRef }

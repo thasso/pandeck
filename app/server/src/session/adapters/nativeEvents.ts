@@ -141,6 +141,9 @@ export class NativeAdapterEventSource {
       ...(envelope.resultDiff !== undefined
         ? { resultDiff: envelope.resultDiff }
         : {}),
+      ...(envelope.cardPayload !== undefined
+        ? { cardPayload: envelope.cardPayload }
+        : {}),
       ...(run !== undefined ? { run } : {}),
     });
     this.emit({

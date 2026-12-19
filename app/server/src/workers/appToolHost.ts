@@ -11,9 +11,18 @@
  * with the harness's own unknown, inactive or Plan text), the session's
  * identity per call, and what to note once a call is admitted.
  *
+ * A result's card payload stops here: it is rendering-only, so the answer the
+ * Worker hands its engine never carries one, and the binding receives it for
+ * the call's tool-result entry instead (`mcp/tool.ts`).
+ *
  * Imports no connection acquisition, so `inProcessWorker.ts` can wire it.
  */
-import type { AgentTool, ToolSession } from "../mcp/tool.ts";
+import {
+  TOOL_CARD_PAYLOAD_MAX_BYTES,
+  withoutCardPayload,
+  type AgentTool,
+  type ToolSession,
+} from "../mcp/tool.ts";
 import {
   APP_TOOL_METHODS,
   decodeAppToolCall,
@@ -40,6 +49,33 @@ export interface AppToolBinding {
   session(): ToolSession;
   /** Called once a call is admitted, immediately before the tool executes. */
   onExecute?(name: string, queryEpoch?: string): void;
+  /**
+   * Bind the call to its current turn before the tool executes. If it returns
+   * a payload within the size limit, the callback receives it before the
+   * answer reaches the engine. Without a callback the payload is dropped.
+   */
+  captureCardPayload?(
+    toolCallId: string,
+  ): ((payload: string) => void) | undefined;
+}
+
+/**
+ * Route a finished call's card payload to its binding, or drop it with one
+ * line naming the tool and size (never the content) when it is too large.
+ */
+function routeCardPayload(
+  tool: string,
+  payload: string,
+  capture: ((payload: string) => void) | undefined,
+): void {
+  const bytes = Buffer.byteLength(payload);
+  if (bytes > TOOL_CARD_PAYLOAD_MAX_BYTES) {
+    console.warn(
+      `[app-tools] ${tool}: dropped a ${bytes}-byte card payload (limit ${TOOL_CARD_PAYLOAD_MAX_BYTES} bytes).`,
+    );
+    return;
+  }
+  capture?.(payload);
 }
 
 /** Each session's registrations, the newest last. */
@@ -98,6 +134,7 @@ export function appToolHandlers(
         );
       const tool = binding.resolve(call.tool);
       binding.onExecute?.(tool.name, call.queryEpoch);
+      const capture = binding.captureCardPayload?.(call.toolCallId);
       served += 1;
       const result = await tool.execute(call.args, {
         toolCallId: call.toolCallId,
@@ -109,14 +146,19 @@ export function appToolHandlers(
                 void asking.connection
                   .request(
                     APP_TOOL_METHODS.progress,
-                    encodeAppToolProgress({ callId: call.callId, partial }),
+                    encodeAppToolProgress({
+                      callId: call.callId,
+                      partial: withoutCardPayload(partial),
+                    }),
                   )
                   .catch(() => {});
               },
             }
           : {}),
       });
-      return encodeAppToolResult(result);
+      if (typeof result.cardPayload === "string")
+        routeCardPayload(tool.name, result.cardPayload, capture);
+      return encodeAppToolResult(withoutCardPayload(result));
     },
   };
 }

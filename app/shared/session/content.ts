@@ -12,7 +12,13 @@
 
 import { sha256Hex } from "./sha256.ts";
 
-export type LazyBlockKind = "thinking" | "toolInput" | "toolOutput";
+/**
+ * The bodies a projection may omit. `toolCardPayload` is a tool result's
+ * rendering-only card payload (`ToolResultSessionEntry.cardPayload`): never
+ * model context, always one whole string, `blockIndex` 0.
+ */
+export type LazyBlockKind =
+  "thinking" | "toolInput" | "toolOutput" | "toolCardPayload";
 
 /**
  * Names one live body: a thinking block of the in-flight assistant message
@@ -23,7 +29,7 @@ export type LazyBlockKind = "thinking" | "toolInput" | "toolOutput";
 export interface LiveBodyKey {
   streamId: string;
   blockIndex: number;
-  /** The same kinds as a lazy block: a thinking body, a tool's input or output. */
+  /** The same kinds as a lazy block: a thinking body, a tool's input, output or card payload. */
   kind: LazyBlockKind;
 }
 

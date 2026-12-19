@@ -461,6 +461,11 @@ export class SessionLog {
   ): unknown {
     const entry = this.entries.find((e) => e.id === entryId);
     if (!entry || !isConversationEntry(entry)) return undefined;
+    // A card payload is no content block: it is the result's one side body.
+    if (kind === "toolCardPayload")
+      return entry.role === "toolResult" && blockIndex === 0
+        ? entry.cardPayload
+        : undefined;
     const block = entry.content[blockIndex];
     if (!block) return undefined;
     if (

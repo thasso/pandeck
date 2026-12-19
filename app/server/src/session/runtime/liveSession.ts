@@ -1643,6 +1643,11 @@ export class LiveRuntimeSession {
           ...(event.resultDiff !== undefined
             ? { resultDiff: event.resultDiff }
             : {}),
+          // Written once, with the entry: the log is append-only, so a payload
+          // that had not arrived by now is never added later.
+          ...(event.cardPayload !== undefined
+            ? { cardPayload: event.cardPayload }
+            : {}),
           ...(event.providerMessageId !== undefined
             ? { providerMessageId: event.providerMessageId }
             : {}),
@@ -1744,6 +1749,10 @@ export class LiveRuntimeSession {
             stream.output = event.envelope.output;
             stream.isError = event.envelope.isError;
             stream.done = true;
+            // Final at completion: the transport serves it from here until
+            // the durable entry, which carries its own copy, replaces the stream.
+            if (event.envelope.cardPayload !== undefined)
+              stream.cardPayload = event.envelope.cardPayload;
           }
           if (this.creditsProgress(event.run))
             this.progress.toolEnded(
