@@ -17,6 +17,8 @@
 import type {
   GitHostingProviderKind,
   PullRequestInventoryItem,
+  PullRequestViewerReview,
+  PullRequestViewerReviewEntry,
   SessionListItem,
   TaskSummary,
   WorktreeRecord,
@@ -497,6 +499,112 @@ export function pullRequestReviewState(
   if (item.reviewRequested)
     return { tone: "requested", label: "Your review was requested" };
   return { tone: "clear", label: "No review objections" };
+}
+
+/**
+ * YOUR review, apart from the aggregate above. `none` is proven by the
+ * provider; `unknown` covers a provider without such evidence (`evidence:
+ * false`, Forgejo) and a read that could not prove it.
+ */
+export type PullRequestViewerReviewTone =
+  | "changes-requested"
+  | "approved"
+  | "commented"
+  | "dismissed"
+  | "none"
+  | "unknown";
+
+export interface PullRequestViewerReviewState extends PullRequestGlyphState<PullRequestViewerReviewTone> {
+  /** The provider sent viewer evidence at all; false = it offers none. */
+  evidence: boolean;
+  /** The review `label` describes, for its date and commit. */
+  entry?: PullRequestViewerReviewEntry;
+  /** A later comment-only review after the standing decision. */
+  laterComment?: PullRequestViewerReviewEntry;
+  /**
+   * Your latest review's provider-proven commit is not the current head.
+   * Never set when either SHA is unknown; whether commits were ADDED (rather
+   * than the branch rewritten) is not known, so it is only "changed".
+   */
+  headChanged: boolean;
+}
+
+const VIEWER_UNKNOWN_REASON: Record<
+  NonNullable<PullRequestViewerReview["incomplete"]>,
+  string
+> = {
+  truncated: "the provider listed too many reviewers to find yours",
+  "pending-draft": "a pending review draft of yours hides what you submitted",
+  unreadable: "the provider's answer did not prove it",
+};
+
+/**
+ * Your own review state for a row and the detail page. The STANDING decision
+ * (approve / request changes) leads, so a comment after a change request still
+ * reads "You requested changes"; then the latest review; absent evidence is
+ * unknown, never "not reviewed".
+ */
+export function pullRequestViewerReviewState(
+  item: PullRequestInventoryItem,
+): PullRequestViewerReviewState {
+  const evidence = item.viewerReview;
+  if (!evidence)
+    return {
+      tone: "unknown",
+      label: "Your review unknown",
+      evidence: false,
+      headChanged: false,
+    };
+  const { latest, standing } = evidence;
+  const reviewed = latest?.commitSha;
+  const headChanged =
+    reviewed !== undefined &&
+    item.headSha !== undefined &&
+    reviewed.toLowerCase() !== item.headSha.toLowerCase();
+  const base = { evidence: true, headChanged };
+  const laterComment =
+    latest?.verdict === "commented" &&
+    standing &&
+    latest.submittedAt > standing.submittedAt
+      ? { laterComment: latest }
+      : {};
+  if (standing?.verdict === "changes-requested")
+    return {
+      ...base,
+      tone: "changes-requested",
+      label: "You requested changes",
+      entry: standing,
+      ...laterComment,
+    };
+  if (standing?.verdict === "approved")
+    return {
+      ...base,
+      tone: "approved",
+      label: "You approved",
+      entry: standing,
+      ...laterComment,
+    };
+  if (latest?.verdict === "commented")
+    return {
+      ...base,
+      tone: "commented",
+      label: "You commented",
+      entry: latest,
+    };
+  if (latest?.verdict === "dismissed" || standing?.verdict === "dismissed")
+    return {
+      ...base,
+      tone: "dismissed",
+      label: "Your review was dismissed",
+      entry: latest?.verdict === "dismissed" ? latest : standing!,
+    };
+  if (latest === null)
+    return { ...base, tone: "none", label: "You have not reviewed it" };
+  return {
+    ...base,
+    tone: "unknown",
+    label: `Your review unknown — ${VIEWER_UNKNOWN_REASON[evidence.incomplete ?? "unreadable"]}`,
+  };
 }
 
 /**

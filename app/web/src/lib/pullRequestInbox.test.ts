@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { PullRequestInventoryItem } from "@assistant/shared";
+import type {
+  PullRequestInventoryItem,
+  PullRequestReviewVerdict,
+} from "@assistant/shared";
 import {
   buildPullRequestInbox,
   classifyPullRequest,
@@ -16,6 +19,7 @@ import {
   pullRequestMergeability,
   pullRequestMergeBlockedReason,
   pullRequestReviewState,
+  pullRequestViewerReviewState,
   pullRequestRowId,
   pullRequestJoinSources,
   pullRequestStateLabel,
@@ -359,6 +363,96 @@ describe("status vocabulary", () => {
     expect(pullRequestReviewState(pr({ reviewRequested: true })).tone).toBe(
       "requested",
     );
+  });
+
+  describe("your own review", () => {
+    const head = "b".repeat(40);
+    const entry = <V extends PullRequestReviewVerdict>(
+      verdict: V,
+      submittedAt: number,
+      commitSha = head,
+    ) => ({ id: `r-${submittedAt}`, verdict, submittedAt, commitSha });
+
+    it("states absent evidence as unknown, never as not reviewed", () => {
+      const state = pullRequestViewerReviewState(pr({ headSha: head }));
+      expect(state.tone).toBe("unknown");
+      expect(state.evidence).toBe(false);
+      expect(state.headChanged).toBe(false);
+    });
+
+    it("keeps a change request standing under a later comment", () => {
+      const changes = entry("changes-requested", 1);
+      const comment = entry("commented", 2);
+      const state = pullRequestViewerReviewState(
+        pr({
+          headSha: head,
+          viewerReview: { login: "me", latest: comment, standing: changes },
+        }),
+      );
+      expect(state.tone).toBe("changes-requested");
+      expect(state.label).toBe("You requested changes");
+      expect(state.entry).toEqual(changes);
+      expect(state.laterComment).toEqual(comment);
+      expect(state.headChanged).toBe(false);
+    });
+
+    it("names approvals, comments and dismissals", () => {
+      const approved = entry("approved", 1);
+      expect(
+        pullRequestViewerReviewState(
+          pr({ viewerReview: { latest: approved, standing: approved } }),
+        ).label,
+      ).toBe("You approved");
+      expect(
+        pullRequestViewerReviewState(
+          pr({
+            viewerReview: { latest: entry("commented", 1), standing: null },
+          }),
+        ).label,
+      ).toBe("You commented");
+      const dismissed = entry("dismissed", 1);
+      expect(
+        pullRequestViewerReviewState(
+          pr({ viewerReview: { latest: dismissed, standing: dismissed } }),
+        ).tone,
+      ).toBe("dismissed");
+    });
+
+    it("says none only when the provider proved it", () => {
+      expect(
+        pullRequestViewerReviewState(
+          pr({ viewerReview: { latest: null, standing: null } }),
+        ).tone,
+      ).toBe("none");
+      const truncated = pullRequestViewerReviewState(
+        pr({ viewerReview: { login: "me", incomplete: "truncated" } }),
+      );
+      expect(truncated.tone).toBe("unknown");
+      expect(truncated.evidence).toBe(true);
+      expect(truncated.label).toMatch(/too many reviewers/);
+    });
+
+    it("flags a moved head only on two proven SHAs", () => {
+      const old = entry("approved", 1, "a".repeat(40));
+      expect(
+        pullRequestViewerReviewState(
+          pr({ headSha: head, viewerReview: { latest: old, standing: old } }),
+        ).headChanged,
+      ).toBe(true);
+      // No provider head: nothing to compare against.
+      expect(
+        pullRequestViewerReviewState(
+          pr({ viewerReview: { latest: old, standing: old } }),
+        ).headChanged,
+      ).toBe(false);
+      // No reviewed commit: never filled from anything local.
+      const { commitSha: _drop, ...bare } = old;
+      expect(
+        pullRequestViewerReviewState(
+          pr({ headSha: head, viewerReview: { latest: bare, standing: bare } }),
+        ).headChanged,
+      ).toBe(false);
+    });
   });
 
   it("never renders an unfinished mergeability check as a conflict", () => {

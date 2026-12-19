@@ -353,7 +353,10 @@ const openListAnswer = () => ({
             baseRefName: "main",
             author: { login: "me" },
             reviewRequests: { nodes: [] },
-            latestOpinionatedReviews: { nodes: [] },
+            // Your own pull request: no review of yours, proven by both reads.
+            viewerLatestReview: null,
+            latestReviews: { totalCount: 0, nodes: [] },
+            latestOpinionatedReviews: { totalCount: 0, nodes: [] },
             commits: {
               nodes: [
                 {
@@ -390,7 +393,37 @@ const openListAnswer = () => ({
             reviewRequests: {
               nodes: [{ requestedReviewer: { login: "me" } }],
             },
-            latestOpinionatedReviews: { nodes: [] },
+            // You asked for changes, then left a comment-only review.
+            viewerLatestReview: {
+              id: "PRR_2",
+              state: "COMMENTED",
+              submittedAt: "2026-09-03T00:00:00Z",
+              commit: { oid: sha("c") },
+            },
+            latestReviews: {
+              totalCount: 1,
+              nodes: [
+                {
+                  id: "PRR_2",
+                  state: "COMMENTED",
+                  submittedAt: "2026-09-03T00:00:00Z",
+                  commit: { oid: sha("c") },
+                  author: { login: "me" },
+                },
+              ],
+            },
+            latestOpinionatedReviews: {
+              totalCount: 1,
+              nodes: [
+                {
+                  id: "PRR_1",
+                  state: "CHANGES_REQUESTED",
+                  submittedAt: "2026-09-02T00:00:00Z",
+                  commit: { oid: sha("c") },
+                  author: { __typename: "User", login: "me" },
+                },
+              ],
+            },
             // The listed commit is not the head: no annotation for it.
             commits: { nodes: [{ commit: { oid: sha("c") } }] },
           },
@@ -423,6 +456,7 @@ test("the open list reads ownership, review requests and annotations in one quer
       mine: true,
       reviewRequested: false,
       updatedAt: Date.parse("2026-09-01T00:00:00Z"),
+      viewerReview: { login: "me", latest: null, standing: null },
     },
     {
       number: 8,
@@ -434,8 +468,29 @@ test("the open list reads ownership, review requests and annotations in one quer
       mine: false,
       reviewRequested: true,
       draft: true,
+      viewerReview: {
+        login: "me",
+        latest: {
+          id: "PRR_2",
+          verdict: "commented",
+          submittedAt: Date.parse("2026-09-03T00:00:00Z"),
+          commitSha: sha("c"),
+        },
+        standing: {
+          id: "PRR_1",
+          verdict: "changes-requested",
+          submittedAt: Date.parse("2026-09-02T00:00:00Z"),
+          commitSha: sha("c"),
+        },
+      },
     },
   ]);
+  // Your own reviews ride on the same list query, never a per-PR read.
+  assert.match(
+    calls[0]!.body?.query ?? "",
+    /viewerLatestReview \{ id state submittedAt commit \{ oid \} \}/,
+  );
+  assert.match(calls[0]!.body?.query ?? "", /latestReviews\(first: 100\)/);
   assert.deepEqual(provider.openPullRequestAnnotation!(7), {
     detail: {
       number: 7,

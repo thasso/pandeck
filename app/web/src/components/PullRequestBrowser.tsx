@@ -20,7 +20,13 @@ import {
   GitPullRequest,
   GitPullRequestClosed,
   GitPullRequestDraft,
+  GitCommitHorizontal,
   MessageSquare,
+  MessageSquareDashed,
+  MessageSquareOff,
+  MessageSquareText,
+  MessageSquareX,
+  ThumbsUp,
 } from "lucide-react";
 import type {
   IdleWorktree,
@@ -47,6 +53,9 @@ import {
   pullRequestCiState,
   pullRequestReasons,
   pullRequestReviewState,
+  pullRequestViewerReviewState,
+  type PullRequestViewerReviewState,
+  type PullRequestViewerReviewTone,
   pullRequestRowId,
   pullRequestStateLabel,
   pullRequestTargetOf,
@@ -104,6 +113,58 @@ const CI_CLASS: Record<PullRequestCiTone, string> = {
   none: "text-muted-foreground",
   unknown: "text-muted-foreground",
 };
+
+/**
+ * YOUR review on a row, apart from the aggregate chip: shown only when the
+ * provider sent evidence and it says something — `none` is the review reason
+ * badge's business, and a provider without evidence (Forgejo) stays quiet.
+ * Labels stay short because one overlong signal compacts the whole line to
+ * icons; the full sentence is the tooltip.
+ */
+const VIEWER_REVIEW_SIGNAL: Partial<
+  Record<
+    PullRequestViewerReviewTone,
+    { className: string; icon: typeof MessageSquare; short: string }
+  >
+> = {
+  "changes-requested": {
+    className: "text-destructive",
+    icon: MessageSquareX,
+    short: "You: changes",
+  },
+  approved: {
+    className: "text-success",
+    icon: ThumbsUp,
+    short: "You: approved",
+  },
+  commented: {
+    className: "text-muted-foreground",
+    icon: MessageSquareText,
+    short: "You: commented",
+  },
+  dismissed: {
+    className: "text-muted-foreground",
+    icon: MessageSquareOff,
+    short: "You: dismissed",
+  },
+  unknown: {
+    className: "text-muted-foreground",
+    icon: MessageSquareDashed,
+    short: "You: unknown",
+  },
+};
+
+/**
+ * The aggregate chip's tooltip, told apart from your own review where the
+ * evidence allows: it counts your change request too.
+ */
+function aggregateChangesTitle(viewer: PullRequestViewerReviewState): string {
+  if (viewer.tone === "changes-requested")
+    return "Changes requested — your own request counts here";
+  if (viewer.evidence && viewer.tone !== "unknown")
+    return "Changes requested by another reviewer";
+  return "Changes requested";
+}
 
 const REVIEW_CLASS: Record<PullRequestReviewTone, string> = {
   "changes-requested": "text-destructive",
@@ -230,6 +291,10 @@ const PullRequestRow = memo(function PullRequestRow({
 }) {
   const ci = pullRequestCiState(item);
   const review = pullRequestReviewState(item);
+  const viewer = pullRequestViewerReviewState(item);
+  const viewerSignal = viewer.evidence
+    ? VIEWER_REVIEW_SIGNAL[viewer.tone]
+    : undefined;
   const state = pullRequestStateLabel(item);
   const open = item.state === "open";
   // Why it is yours, leading the signals: what involves YOU personally (a
@@ -246,7 +311,7 @@ const PullRequestRow = memo(function PullRequestRow({
         "data-list-row-id": pullRequestRowId(item),
         "data-pull-request-row-active": active ? "true" : undefined,
       }}
-      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}`}
+      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}${open && viewerSignal ? `, ${viewer.label}` : ""}${open && viewer.headChanged ? ", head changed since your review" : ""}`}
       active={active}
       density={density}
       onOpen={() => onOpen(pullRequestTargetOf(item))}
@@ -355,7 +420,28 @@ const PullRequestRow = memo(function PullRequestRow({
                   ? "Changes requested"
                   : review.label.replace(" unresolved", "")
               }
-              title={review.label}
+              title={
+                review.tone === "changes-requested"
+                  ? aggregateChangesTitle(viewer)
+                  : review.label
+              }
+            />
+          ) : null}
+          {/* YOUR review, apart from the aggregate chip before it. */}
+          {open && viewerSignal ? (
+            <Signal
+              className={viewerSignal.className}
+              icon={<viewerSignal.icon size={12} aria-hidden />}
+              label={viewerSignal.short}
+              title={viewer.label}
+            />
+          ) : null}
+          {open && viewer.headChanged ? (
+            <Signal
+              className="text-warning"
+              icon={<GitCommitHorizontal size={12} aria-hidden />}
+              label="Head changed"
+              title="Head changed since your review"
             />
           ) : null}
         </>

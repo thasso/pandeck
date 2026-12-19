@@ -702,6 +702,9 @@ async function inventoryItem(
     state: "open",
     ...(annotation.ci ? { ci: annotation.ci } : {}),
     ...(review ? { review } : {}),
+    // Your own reviews come from the open-PR list alone: a per-pull-request
+    // annotation or the branch projection never reads them.
+    ...(pull.viewerReview ? { viewerReview: pull.viewerReview } : {}),
     ...("mergeable" in annotation ? { mergeable: annotation.mergeable } : {}),
     ...(annotation.headSha ? { headSha: annotation.headSha } : {}),
     ...(capabilities ? { capabilities } : {}),

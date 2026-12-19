@@ -367,3 +367,162 @@ export const reviewConversation: PullRequestConversationResponse = {
     ],
   },
 };
+
+/* ----------------------- your own review (viewer evidence) ------------------ */
+
+/** The authenticated user in these fixtures: the reviewer #421 asks for. */
+const VIEWER = "thasso";
+/** A head #421 had before its author pushed again. */
+const EARLIER_HEAD = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807";
+
+const viewerChanges = {
+  id: "PRR_v1",
+  verdict: "changes-requested" as const,
+  submittedAt: NOW - 22 * HOUR,
+  commitSha: EARLIER_HEAD,
+};
+
+/**
+ * You asked for changes on an earlier head, then left a comment-only review;
+ * the author has pushed since. The aggregate objection counts yours too.
+ */
+export const youRequestedChangesItem: PullRequestInventoryItem = {
+  ...reviewRequestedItem,
+  review: { changesRequested: true, unresolvedThreads: 2 },
+  viewerReview: {
+    login: VIEWER,
+    latest: {
+      id: "PRR_v2",
+      verdict: "commented",
+      submittedAt: NOW - 21 * HOUR,
+      commitSha: EARLIER_HEAD,
+    },
+    standing: viewerChanges,
+  },
+};
+
+export const youRequestedChangesConversation: PullRequestConversationResponse =
+  {
+    ...reviewConversation,
+    timeline: [
+      {
+        kind: "review",
+        verdict: "changes-requested",
+        id: "PRR_v1",
+        author: VIEWER,
+        body: "The picker must not offer a method the repository refuses.",
+        createdAt: viewerChanges.submittedAt,
+      },
+      {
+        kind: "review",
+        verdict: "commented",
+        id: "PRR_v2",
+        author: VIEWER,
+        body: "One more: the tooltip should name the setting.",
+        createdAt: NOW - 21 * HOUR,
+      },
+      ...(reviewConversation.timeline ?? []),
+    ],
+  };
+
+const viewerApproval = {
+  id: "PRR_v3",
+  verdict: "approved" as const,
+  submittedAt: NOW - 90 * MIN,
+  commitSha: reviewRequestedItem.headSha!,
+};
+
+/** You approved the current head. */
+export const youApprovedItem: PullRequestInventoryItem = {
+  ...reviewRequestedItem,
+  viewerReview: {
+    login: VIEWER,
+    latest: viewerApproval,
+    standing: viewerApproval,
+  },
+};
+
+export const youApprovedConversation: PullRequestConversationResponse = {
+  ...reviewConversation,
+  timeline: [
+    ...(reviewConversation.timeline ?? []),
+    {
+      kind: "review",
+      verdict: "approved",
+      id: "PRR_v3",
+      author: VIEWER,
+      body: "",
+      createdAt: viewerApproval.submittedAt,
+    },
+  ],
+};
+
+/** A pending draft of yours hides what you last submitted: unknown. */
+export const yourReviewUnknownItem: PullRequestInventoryItem = {
+  ...reviewRequestedItem,
+  viewerReview: { login: VIEWER, standing: null, incomplete: "pending-draft" },
+};
+
+/** Drop the team request #421 carries: these rows ask for YOU directly. */
+function direct(item: PullRequestInventoryItem): PullRequestInventoryItem {
+  const { teamReviewRequests: _team, ...rest } = item;
+  return rest;
+}
+
+/**
+ * The browser's "your review" case: one row per viewer state, all asking for
+ * your review, plus a Forgejo row whose provider reports no evidence.
+ */
+const viewerReviewRows: PullRequestInventoryItem[] = [
+  { ...youRequestedChangesItem, number: 421, updatedAt: NOW - 20 * MIN },
+  {
+    ...youRequestedChangesItem,
+    number: 433,
+    url: "https://github.com/pandeck/pandeck/pull/433",
+    title: "Retry the gateway token refresh once",
+    headBranch: "token-refresh-retry",
+    author: "lee-novak",
+    updatedAt: NOW - 35 * MIN,
+    // Unchanged head: your change request is the latest word.
+    viewerReview: {
+      login: VIEWER,
+      latest: { ...viewerChanges, commitSha: reviewRequestedItem.headSha! },
+      standing: { ...viewerChanges, commitSha: reviewRequestedItem.headSha! },
+    },
+  },
+  {
+    ...youApprovedItem,
+    number: 436,
+    url: "https://github.com/pandeck/pandeck/pull/436",
+    title: "Name the merge method in the success toast",
+    headBranch: "merge-toast",
+    author: "mia-schulz",
+    updatedAt: NOW - 50 * MIN,
+    // Others still object: the aggregate chip is theirs, not yours.
+    review: { changesRequested: true },
+  },
+  {
+    ...yourReviewUnknownItem,
+    number: 438,
+    url: "https://github.com/pandeck/pandeck/pull/438",
+    title: "Drop the legacy worktree route",
+    headBranch: "drop-legacy-route",
+    author: "ari-kim",
+    updatedAt: NOW - 70 * MIN,
+  },
+  {
+    ...reviewRequestedItem,
+    provider: "forgejo",
+    repositoryKey: "pandeck/infra",
+    repoWebUrl: "https://forge.example/pandeck/infra",
+    number: 52,
+    url: "https://forge.example/pandeck/infra/pulls/52",
+    title: "Rotate the runner registration token",
+    headBranch: "rotate-runner-token",
+    author: "sam-ortiz",
+    updatedAt: NOW - 90 * MIN,
+    review: { changesRequested: true },
+  },
+];
+
+export const viewerReviewInventory = viewerReviewRows.map(direct);

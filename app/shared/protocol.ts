@@ -5961,6 +5961,54 @@ export interface HostedPullRequest {
   teamReviewRequests?: string[];
   draft?: boolean;
   updatedAt?: number;
+  /**
+   * The authenticated user's OWN reviews. Absent = the provider offers no such
+   * evidence (Forgejo today), which is unknown — never "not reviewed".
+   */
+  viewerReview?: PullRequestViewerReview;
+}
+
+/** One SUBMITTED review by the authenticated user; a pending draft never is one. */
+export interface PullRequestViewerReviewEntry {
+  /** Provider id of the review. */
+  id: string;
+  verdict: PullRequestReviewVerdict;
+  submittedAt: number;
+  /**
+   * The commit the PROVIDER says this review was made on. Absent = not proven;
+   * never filled from a local checkout's SHA.
+   */
+  commitSha?: string;
+}
+
+/**
+ * What the authenticated user has said on a pull request, kept apart from the
+ * aggregate {@link WorktreePullRequestReview}. Each part is three-valued: an
+ * entry, `null` (proven none) or absent (unknown); `incomplete` says why a
+ * part is unknown.
+ */
+export interface PullRequestViewerReview {
+  /** Your provider login, the "you" this evidence is about. Absent = unknown. */
+  login?: string;
+  /** Your latest submitted review, whatever its verdict. */
+  latest?: PullRequestViewerReviewEntry | null;
+  /**
+   * Your latest OPINIONATED review — approve or request changes, `dismissed`
+   * once a maintainer withdrew it. A later comment-only review leaves it
+   * standing, which is the reason it is separate from `latest`.
+   */
+  standing?:
+    | (PullRequestViewerReviewEntry & {
+        verdict: Exclude<PullRequestReviewVerdict, "commented">;
+      })
+    | null;
+  /**
+   * Why some part is unknown: a provider page held more reviewers than it
+   * returned (`truncated`), you hold a pending draft that hides what you last
+   * submitted (`pending-draft`), or the answer lacked what proves it
+   * (`unreadable`, e.g. no viewer login). Absent = every part was proven.
+   */
+  incomplete?: "truncated" | "pending-draft" | "unreadable";
 }
 
 /**
@@ -6039,8 +6087,16 @@ export interface PullRequestInventoryItem {
   state: "open" | "merged" | "closed";
   /** Combined CI status for the pull request's head commit. */
   ci?: WorktreeCiStatus;
-  /** Review state, read only for an OPEN pull request. */
+  /**
+   * Review state, read only for an OPEN pull request. AGGREGATE: your own
+   * change request counts here too; {@link viewerReview} tells it apart.
+   */
   review?: WorktreePullRequestReview;
+  /**
+   * Your own reviews, from the open-PR list (open pull requests only). Absent =
+   * the provider offers no such evidence: unknown, never "not reviewed".
+   */
+  viewerReview?: PullRequestViewerReview;
   /**
    * THREE-valued, exactly as {@link PullRequestDetail#mergeable}: `null` means
    * the provider cannot answer yet and a surface must ask again rather than

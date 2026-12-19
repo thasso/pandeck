@@ -128,6 +128,12 @@ import {
   resolveForgejoLogin,
 } from "./forgejoClient.ts";
 import { errorText } from "./errors.ts";
+import {
+  GITHUB_VIEWER_REVIEW_FIELDS,
+  githubViewerReview,
+  type GithubReviewConnection,
+  type GithubViewerReviewFields,
+} from "./githubViewerReview.ts";
 
 /** The same ref verdict for the provider and agent-facing ref waits. */
 export function githubRefChecksVerdict(
@@ -1810,18 +1816,17 @@ function ciFromGithubRollup(
   );
 }
 
+/**
+ * Each reviewer's latest approval or change request. `id`, `commit` and
+ * `totalCount` are for the viewer's own standing review (`githubViewerReview.ts`).
+ */
 const GITHUB_REVIEW_FIELDS = `latestOpinionatedReviews(first: 100) {
-  nodes { state submittedAt author { __typename login } }
+  totalCount
+  nodes { id state submittedAt commit { oid } author { __typename login } }
 }`;
 
 interface GithubGraphqlReviews {
-  latestOpinionatedReviews?: {
-    nodes?: Array<{
-      state?: string;
-      submittedAt?: string | null;
-      author?: { __typename?: string; login?: string } | null;
-    } | null>;
-  };
+  latestOpinionatedReviews?: GithubReviewConnection;
 }
 
 function reviewFromGithubGraphql(
@@ -2010,7 +2015,8 @@ interface GithubRollupHolder {
   statusCheckRollup?: GithubRollup | null;
 }
 
-interface GithubOpenPull extends GithubGraphqlReviews {
+interface GithubOpenPull
+  extends GithubGraphqlReviews, GithubViewerReviewFields {
   number: number;
   title: string;
   url: string;
@@ -2050,6 +2056,7 @@ const GITHUB_OPEN_PULLS_QUERY = `query($owner: String!, $name: String!) {
         assignees(first: 20) { nodes { login } }
         reviewRequests(first: 100) { totalCount nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug combinedSlug } } } }
         ${GITHUB_REVIEW_FIELDS}
+        ${GITHUB_VIEWER_REVIEW_FIELDS}
         commits(last: 1) { nodes { commit { oid ${GITHUB_ROLLUP_FIELDS} } } }
       }
     }
@@ -2322,6 +2329,7 @@ async function githubOpenPullRequests(
       : {}),
     ...(pull.isDraft === true ? { draft: true } : {}),
     ...updatedAtFragment(pull.updatedAt),
+    viewerReview: githubViewerReview(pull, login),
   }));
 }
 
