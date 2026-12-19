@@ -2598,7 +2598,16 @@ server.listen(PORT, HOST, () => {
   // Keep the sidebar inventory current even when no browser has that view open.
   // Its HTTP endpoint serves only the persisted snapshot written by this loop.
   void import("./pullRequestInventorySync.ts")
-    .then((m) => m.startPullRequestInventorySync())
+    .then((m) => {
+      m.startPullRequestInventorySync();
+      // A GitHub write (a replaced PAT, a changed gateway coverage) may change
+      // who "you" are: re-read the lists under it now. The served answer is
+      // bound to the current identity regardless (`bindGithubViewerReviews`).
+      onSettingsChanged(({ sections }) => {
+        if (sections.includes("github"))
+          m.rereadPullRequestsForGithubIdentity();
+      });
+    })
     .catch((err) =>
       console.warn(
         "[pull-requests] inventory sync start failed:",

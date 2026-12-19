@@ -4,6 +4,8 @@ import {
   githubPrincipal,
   githubRateLimit,
   githubRequest,
+  knownGithubLogin,
+  rememberGithubLogin,
   resolveAuthenticatedLogin,
   type GithubApiConfig,
   type GithubGatewayConfig,
@@ -403,6 +405,40 @@ test("gateway @me: GET /user through the transport, on first use with no prior a
     gw.sent.map((r) => [r.method, r.path, r.query, r.ifNoneMatch]),
   ).toEqual([["GET", "/user", {}, undefined]]);
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("the known login is bound to the exact token, and to a gateway config's latest answer", async () => {
+  const fetchMock = vi.fn(async () => {
+    throw new Error("no request expected");
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const alice = config("known-login-token-a");
+  const bob = config("known-login-token-b");
+  expect(knownGithubLogin(alice)).toBeNull();
+  rememberGithubLogin(alice, "alice");
+  expect(knownGithubLogin(alice)).toBe("alice");
+  // The same answer saves a later `/user`.
+  expect(await resolveAuthenticatedLogin(alice)).toBe("alice");
+  // A replaced token proves nothing about who it acts as.
+  expect(knownGithubLogin(bob)).toBeNull();
+  // Neither does a stateless one, nor is it kept.
+  const stateless: GithubTokenConfig = { ...alice, stateless: true };
+  rememberGithubLogin(stateless, "mallory");
+  expect(knownGithubLogin(stateless)).toBeNull();
+  expect(knownGithubLogin(alice)).toBe("alice");
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  let who = "octo-user";
+  const gw = gateway(() => ({ status: 200, body: {}, login: who }));
+  expect(knownGithubLogin(gw.config)).toBeNull();
+  await githubRequest(gw.config, "GET", "/repos/acme/web");
+  expect(knownGithubLogin(gw.config)).toBe("octo-user");
+  who = "other-user";
+  await githubRequest(gw.config, "GET", "/repos/acme/other");
+  expect(knownGithubLogin(gw.config)).toBe("other-user");
+  // A gateway config's login is its transport's, never one remembered here.
+  rememberGithubLogin(gw.config, "mallory");
+  expect(knownGithubLogin(gw.config)).toBe("other-user");
 });
 
 test("gateway @me is never cached: a login changed between two calls is the new one", async () => {

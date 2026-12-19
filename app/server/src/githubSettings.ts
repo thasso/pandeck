@@ -22,6 +22,7 @@ import {
   type GithubApiConfig,
   type GithubTokenConfig,
   githubRequest,
+  knownGithubLogin,
   resolveAuthenticatedLogin,
 } from "./githubClient.ts";
 import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
@@ -160,6 +161,21 @@ export function githubConfigForRepo(
     githubGatewayPatConfig() ??
     getGithubConfigIfAvailable()
   );
+}
+
+/**
+ * Who "you" are on GitHub for `owner/repo` right now: the login proven for
+ * the config {@link githubConfigForRepo} would use, or null when no config
+ * serves it or nothing has proven its login yet. Evidence about "you" read
+ * under another identity (a replaced PAT, a different gateway connection)
+ * must not be served against it.
+ */
+export function currentGithubViewerLogin(
+  owner: string,
+  repo: string,
+): string | null {
+  const config = githubConfigForRepo(owner, repo);
+  return config ? knownGithubLogin(config) : null;
 }
 
 /**

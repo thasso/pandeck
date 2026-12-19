@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
-import type { GithubTokenConfig } from "./githubClient.ts";
+import { knownGithubLogin, type GithubTokenConfig } from "./githubClient.ts";
 import { getGithubToolConfig } from "./githubSettings.ts";
 vi.mock("./githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("./githubSettings.ts")>()),
@@ -491,6 +491,9 @@ test("the open list reads ownership, review requests and annotations in one quer
     /viewerLatestReview \{ id state submittedAt commit \{ oid \} \}/,
   );
   assert.match(calls[0]!.body?.query ?? "", /latestReviews\(first: 100\)/);
+  // The same answer proves who "you" are for this token, to which the served
+  // inventory binds the evidence above.
+  assert.equal(knownGithubLogin(config), "me");
   assert.deepEqual(provider.openPullRequestAnnotation!(7), {
     detail: {
       number: 7,

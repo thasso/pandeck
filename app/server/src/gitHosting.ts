@@ -40,6 +40,7 @@ import {
   githubPrincipal,
   githubRateLimit,
   githubRequest,
+  rememberGithubLogin,
   type GithubApiConfig,
   type GithubRefChecksSummary,
   type GithubResponse,
@@ -2232,6 +2233,9 @@ async function githubOpenPullRequests(
       `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
     );
   const login = data.viewer?.login ?? null;
+  // Who "you" are for this token from now on: the inventory serves your review
+  // evidence only while it matches (`currentGithubViewerLogin`).
+  if (login) rememberGithubLogin(config, login);
   const pulls = requireGraphqlNodes(
     data.repository.pullRequests,
     "the open pull requests",

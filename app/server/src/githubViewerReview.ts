@@ -9,6 +9,7 @@
  * `commit.oid`, never a local checkout's head.
  */
 import type {
+  PullRequestInventoryItem,
   PullRequestReviewVerdict,
   PullRequestViewerReview,
   PullRequestViewerReviewEntry,
@@ -169,4 +170,41 @@ export function githubViewerReview(
       ? { incomplete }
       : {}),
   };
+}
+
+/**
+ * Serve your review evidence only against the GitHub identity it was read
+ * under. `loginFor(owner, repo)` is who "you" are for that repository NOW
+ * (`currentGithubViewerLogin`); evidence naming another login, or none, or
+ * served while the current login is not yet proven, is dropped to unknown.
+ * A replaced Settings PAT or a different gateway connection therefore never
+ * shows the previous account's review as yours, even from a snapshot that
+ * failed refreshes keep or a build that started under the old identity.
+ * Items that need no change keep their identity.
+ */
+export function bindGithubViewerReviews(
+  items: PullRequestInventoryItem[],
+  loginFor: (owner: string, repo: string) => string | null,
+): PullRequestInventoryItem[] {
+  const logins = new Map<string, string | null>();
+  const current = (repositoryKey: string): string | null => {
+    if (!logins.has(repositoryKey)) {
+      const [owner, repo] = repositoryKey.split("/");
+      logins.set(
+        repositoryKey,
+        owner && repo ? loginFor(owner, repo)?.toLowerCase() || null : null,
+      );
+    }
+    return logins.get(repositoryKey)!;
+  };
+  let changed = false;
+  const bound = items.map((item) => {
+    if (item.provider !== "github" || !item.viewerReview) return item;
+    const login = item.viewerReview.login?.toLowerCase();
+    if (login && login === current(item.repositoryKey)) return item;
+    changed = true;
+    const { viewerReview: _dropped, ...rest } = item;
+    return rest;
+  });
+  return changed ? bound : items;
 }
