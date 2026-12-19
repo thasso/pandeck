@@ -5,9 +5,12 @@
  * is who its certificate names; every method acts on that client's leases and
  * its user's accounts only.
  *
- * - `client.hello {}` answers `{clientId, userId, forgejoInstance}`. From
- *   1.15 the instance is the canonical pinned HTTPS base URL, or null when
- *   the edge serves no Forgejo instance. Older edges omit it.
+ * - `client.hello {}` answers `{clientId, userId, forgejoInstance,
+ *   pageOrigin?}`. From 1.15 the instance is the canonical pinned HTTPS base
+ *   URL, or null when the edge serves no Forgejo instance. Older edges omit
+ *   it. `pageOrigin` is the gateway page's origin, where the user connects
+ *   their accounts and integrations: absent when the edge serves no page, and
+ *   from an edge older than it. Optional both ways, so it needs no minor.
  * - `accounts.list {}` answers `{accounts}`: the user's Claude and Codex
  *   accounts, `{id, provider, name, enabled, needsLogin}`. From 1.17 they
  *   also carry `loginRunning`, including in `accounts.changed`.
@@ -732,6 +735,8 @@ export interface CompatSave {
 export interface ClientIdentity {
   clientId: string;
   userId: string;
+  /** The gateway page's origin; only an `http(s)` origin is kept. */
+  pageOrigin?: string;
 }
 
 export interface ClientGrant {
@@ -758,6 +763,23 @@ export function encodeClientMessage(value: object): Payload {
   return { json: { ...value } };
 }
 
+/**
+ * An `http(s)` origin, or undefined: the page link is shown to the user, so
+ * anything else (another scheme, a path, credentials) is dropped, never an
+ * error, and an edge without one still connects.
+ */
+function webOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 512) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+    if (url.username || url.password) return undefined;
+    return url.origin === value ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function decodeClientIdentity(payload: Payload): ClientIdentity {
   const answer = record(payload.json);
   if (
@@ -766,7 +788,12 @@ export function decodeClientIdentity(payload: Payload): ClientIdentity {
     typeof answer.userId !== "string"
   )
     malformed("hello answer");
-  return { clientId: answer.clientId, userId: answer.userId };
+  const pageOrigin = webOrigin(answer.pageOrigin);
+  return {
+    clientId: answer.clientId,
+    userId: answer.userId,
+    ...(pageOrigin ? { pageOrigin } : {}),
+  };
 }
 
 /** A named instance, explicitly no instance, or an absent/malformed hello field. */

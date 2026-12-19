@@ -351,6 +351,17 @@ function loginUnavailable(): Error {
   return new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
 }
 
+let pageOrigin: string | undefined;
+
+/**
+ * The gateway page's origin its last hello named (`docs/onboarding.md`), where
+ * the user connects accounts and integrations. Undefined before the first
+ * connect, and from an edge that serves no page or predates the field.
+ */
+export function gatewayPageOrigin(): string | undefined {
+  return pageOrigin;
+}
+
 /** Starts the remote link and installs it; it never throws on a dial. */
 export function startGatewayClientLink(
   options: GatewayClientLinkOptions,
@@ -665,7 +676,7 @@ export function startGatewayClientLink(
         CLIENT_METHODS.hello,
         encodeClientMessage({}),
       );
-      const { clientId, userId } = decodeClientIdentity(hello);
+      const identity = decodeClientIdentity(hello);
       await listAndMirrorAccounts(opened);
       if (!reconciled) {
         // This boot holds no lease yet: an earlier boot's engines died with it.
@@ -704,17 +715,18 @@ export function startGatewayClientLink(
       } catch {
         log("could not update the remembered Forgejo instance");
       }
+      pageOrigin = identity.pageOrigin;
       connection = opened;
       stateChanged();
       log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);
-      log(`ready as client ${clientId} of user ${userId}`);
+      log(`ready as client ${identity.clientId} of user ${identity.userId}`);
       if (changedWhileConnecting.has(opened)) relist();
       remoteLoginsReconnected();
       resolveReady(true);
       // Never awaited: the settings catch-up starts after publication (AC11).
       settingsMirror.connected(
         opened,
-        userId,
+        identity.userId,
         gatewayClientSpeaks(opened.peerVersion, SETTINGS_MINOR),
       );
       void readIntegrationStatus(opened);

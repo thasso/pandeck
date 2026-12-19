@@ -146,6 +146,7 @@ import type {
   EntryLibraryList,
   LibraryTopic,
   CodeDeliveryWorkflowConfig,
+  GatewayClientStatus,
   WorkflowRunCard,
   WorkflowRunDelivery,
   WorkflowCeilingRaise,
@@ -1074,6 +1075,11 @@ export interface UIState {
   /** The credential gateway's state; `ok` until the server says otherwise. */
   gatewayStatus: Extract<ServerMessage, { type: "gatewayStatus" }>["state"];
   /**
+   * A gateway client's link as the server last said (connected, and the
+   * gateway page's origin); null on any other server.
+   */
+  gatewayClient: GatewayClientStatus | null;
+  /**
    * The install's first-run state as the LIVE server last said it
    * (`docs/onboarding.md`); null until then, and never restored from the shell
    * cache, so a cached boot can never show first run.
@@ -1302,6 +1308,7 @@ const emptyInitial: UIState = {
   reloading: null,
   accountLoginAlerts: [],
   gatewayStatus: "ok",
+  gatewayClient: null,
   onboarding: null,
   setupFinishedRefusals: 0,
   objectLinks: {},
@@ -7638,7 +7645,11 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
     case "accountLoginAlerts":
       return { ...state, accountLoginAlerts: msg.accounts };
     case "gatewayStatus":
-      return { ...state, gatewayStatus: msg.state };
+      return {
+        ...state,
+        gatewayStatus: msg.state,
+        gatewayClient: msg.client ?? null,
+      };
     case "onboarding":
       return { ...state, onboarding: msg.state };
     case "devReload":

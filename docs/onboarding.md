@@ -19,13 +19,15 @@ mode 0600. It only moves forward: `pending → setup → complete`.
 
 - **Decided once, at boot.** With no file, boot classifies the install before
   anything it does can change the answer. It is fresh only when it has no app
-  settings file (`DATA_DIR/settings/app.json`), no session rows, no credential
-  profiles, and is not a gateway client (`ASSISTANT_GATEWAY_RELAY`), whose
-  accounts arrive from the remote gateway after boot. A fresh install is written
-  `pending`, anything else `complete`. Later boots read the file, so an
-  established install never sees first run and is never renamed or re-pinned. A
-  file holding `setup` reads back as `setup`, so a reload or restart returns to
-  the setup chat. An unreadable file, or an unknown state, reads as `complete`.
+  settings file (`DATA_DIR/settings/app.json`), no session rows and no
+  credential profiles. A gateway client (`ASSISTANT_GATEWAY_RELAY`) is no
+  exception: its accounts arrive from the gateway after boot, and their first
+  mirror (`mirrorRemoteCredentialProfiles`) is an account change that begins
+  setup like any other (below). A fresh install is written `pending`, anything
+  else `complete`. Later boots read the file, so an established install never
+  sees first run and is never renamed or re-pinned. A file holding `setup` reads
+  back as `setup`, so a reload or restart returns to the setup chat. An
+  unreadable file, or an unknown state, reads as `complete`.
 - **Boot never fails over the marker.** If the decision cannot be read or
   persisted (no space, read-only disk, a blocked path), the server warns and
   treats the install as `complete` in memory for this boot: no welcome, no
@@ -40,7 +42,12 @@ mode 0600. It only moves forward: `pending → setup → complete`.
   (`status: "ready"`) and offers at least one model. The model check is what
   makes a Claude account count only while Settings → Claude SDK is on. Each
   check first persists the memory opt-out (below) and goes no further when it
-  fails. Checks never overlap, and once past `pending` they cost nothing.
+  fails. On a gateway client a check also goes no further until the link is
+  published (`gatewayClientConnected`): accounts mirror before the link finishes
+  connecting, and a link that stalls or fails after that could run nothing, so
+  setup waits, and the link's connect triggers another check (the same accounts
+  fire no further change). Checks never overlap, and once past `pending` they
+  cost nothing.
 - **Order into setup.** Leaving `pending` runs in an order where any failure
   leaves it `pending` for the next check to retry: pin the assistant's model
   (below; a no-op once it can run), name the assistant (below; a no-op once
@@ -61,9 +68,9 @@ mode 0600. It only moves forward: `pending → setup → complete`.
   stored slot that can run is never touched. The runnability check is async, so
   the write re-reads the slot in its synchronous step and leaves a model another
   writer saved meanwhile in place. The normal settings effects run. While
-  gateway-resolved settings are active, the pin, the naming and the memory write
-  below are skipped (`settings.md` "Gateway client mode: shared settings", First
-  run).
+  gateway-resolved settings are active, the pin, the naming, the memory write
+  and the gateway Claude SDK switch below are skipped (`settings.md` "Gateway
+  client mode: shared settings", First run).
 - **Naming.** When no Personal Assistant name is saved (none, blank, or the
   default "Personal Assistant"), the server saves **Larry**. It is a leaf write:
   the stored name is re-read and the rest of the section taken from the current
@@ -92,8 +99,8 @@ mode 0600. It only moves forward: `pending → setup → complete`.
     covers the moment before the write lands, the transition into setup, and a
     saved "on" until setup begins.
 
-  Established installs and gateway clients are `complete` from their first boot,
-  so neither part ever applies there.
+  Established installs are `complete` from their first boot, so neither part
+  ever applies there.
 
 - **Account health is not read**, on purpose. An enabled, signed-in account
   whose login the provider later rejects (`needs-login`) keeps the normal shell
@@ -190,6 +197,42 @@ endpoints: the card creates the account and opens that section. Settings' Close
 returns to the welcome screen on wide layouts, and the nav bar's New Session on
 every layout.
 
+### On a gateway client
+
+A gateway client's accounts are the gateway's (`docs/workers.md`, "Client
+mode"). The card's rows still work, because creating an account there starts its
+first login on the gateway (`remoteLogins.ts`, `remoteCompatAccounts.ts`), but
+they are not the way on. The screen reads `gatewayStatus.client` (Wire, below):
+
+- **Not connected yet.** The greeting and a card headed **Connecting to your
+  Pandeck gateway** with a spinner, and no account rows: none could work before
+  the link is up, and one already connected on the gateway may be about to
+  arrive. After 20 s (`GATEWAY_SLOW_MS`) the card becomes **Can't reach your
+  Pandeck gateway**, without the spinner, and says (as an alert) that this
+  Pandeck keeps trying and moves on by itself once it connects, and to ask
+  whoever runs the gateway whether it is up. The link keeps dialling; nothing
+  here retries, and a connect replaces the card.
+- **Connected, with a page.** The card is headed **Connect your AI
+  subscription**: the accounts live on the gateway, and its primary action is
+  **Open your gateway's page**, an external link to the origin the gateway
+  named. A row that continues an account the gateway already has (turn on,
+  finish a sign-in, Continue for the Claude SDK) stays in view, being this
+  machine's step; the rows that create a new account are behind **Or connect one
+  from here**. The greeting points to the page.
+- **Connected, without a page** (none, or an older edge). The card as in
+  standalone mode, adding that accounts connected here are kept on the gateway;
+  the greeting says to connect one below.
+
+Setup begins once the link is published and the gateway's mirror carries a
+usable account, whether it was connected from this card or on the gateway's
+page. A gateway Claude account counts as soon as it is signed in: while
+`pending`, each check first turns the Claude SDK on when the gateway holds an
+enabled, signed-in Claude account and `claudeSdk.enabled` was never saved (a
+saved value, on or off, stands; while the gateway's shared settings are active
+the switch is the profile's and nothing is written). A user whose gateway
+already had one sees only the connecting card, briefly. A standalone install
+keeps the card's Continue.
+
 ### The assistant's name
 
 The greeting introduces the saved name as plain text, or **Larry** while none is
@@ -222,10 +265,14 @@ replacing their history entry so Back does not bounce.
   side panels, desktop top bar or edge-back. The sidebar's reduced nav (New
   Session and Settings) applies too.
 - A compact header headed **Welcome to Pandeck** with **Finish setup**
-  (`components/GuidedSetup.tsx`, `GuidedSetupHeader`). The button shows busy
-  while the request runs; a failure shows under the header and setup stays.
-  Success needs nothing local: the server's broadcast removes the header and
-  brings back the normal shell around the same chat.
+  (`components/GuidedSetup.tsx`, `GuidedSetupHeader`), an outline button that
+  asks once, in the shared `ConfirmDialog` ("Skip the rest of setup?", with
+  **Keep going** and **Finish setup**), before it ends setup: right after an
+  account connects it is the only button on screen, and read as the way on it
+  ended setup before the user had said a word. The dialog's button shows busy
+  while the request runs; a failure shows in the dialog and setup stays. Success
+  needs nothing local: the server's broadcast removes the header and brings back
+  the normal shell around the same chat.
 - When setup ends while `/assistant` shows the setup conversation (by the button
   or the tool), the view stays on it until its current turn has ended, so the
   assistant's closing reply is not cut off, and then opens the assistant's
@@ -241,6 +288,16 @@ replacing their history entry so Back does not bounce.
   (`MessageList`'s `intro`, shown once the transcript reaches its start). It
   shows on every load while `setup` lasts.
 - The real composer, enabled.
+
+### After setup
+
+An empty Personal Assistant conversation outside setup, the one setup's end
+opens included, shows an app-authored introduction in place of a blank page
+(`AssistantIntro`, text from `assistantIntro` in `lib/firstRun.ts`): the saved
+name as is, and a few things to ask in the user's own words (what it can do, a
+task, a Knowledge Base note, a coding session in its own worktree, connecting
+GitHub or integrations). Like the greetings it is never stored or generated, and
+it goes once the conversation has its first message.
 
 ### The setup conversation
 
@@ -270,7 +327,11 @@ other Personal Assistant session, where it refuses.
 ### Developer steps (3b)
 
 The section orders them; each tool's description carries its own rules
-(`settings.md` for the tools, `github.md` for the token).
+(`settings.md` for the tools, `github.md` for the token). On a gateway client
+the credentials are the gateway's, entered on its page (`github.md` "Client
+mode", `settings.md`), so the tools say so instead of offering a token card;
+their answers carry the page origin as `page` (null when the gateway named
+none).
 
 1. **Git.** `git_setup_read` reports whether `git` runs on the session's Worker,
    its version, and whether the global `user.name` and `user.email` are set,
@@ -280,8 +341,20 @@ The section orders them; each tool's description carries its own rules
    description has the assistant call it before saying anything about Git,
    report what it returns and never change the host's Git config. It is
    read-only, and a check that could not run is an error, never "not installed".
-2. **GitHub**, if the user wants it. The assistant asks for their GitHub
-   username, never a token, and calls `github_pat_setup_link`, which refuses an
+2. **GitHub**, if the user wants it. The assistant calls `github_pat_setup_link`
+   without a username first. On a gateway client it answers `gateway: true` and
+   a note: GitHub connects on the gateway's page, no `github.token` is
+   requested, and once the user says GitHub is connected one `settings_update`
+   turns `github.enabled` on. The answer also carries `gatewayPat`, the
+   gateway's personal access token as the client link's status port reports it
+   now, asked with a bound (`gatewaySetupStatus.ts`; its login when connected,
+   else absent, off, a problem, or unavailable), because the `github` test on a
+   gateway client checks only this machine and returns only `ok` and a message
+   to the agent; calling the tool again after the user connects shows the new
+   state. `settings_read`'s `github.gatewayCoverage` names the owners the
+   gateway's GitHub App covers, and a connected `gatewayPat` login is the tested
+   login for `github.defaultOwner`. Otherwise the assistant asks for their
+   GitHub username, never a token, and calls it again with it, which refuses an
    invalid login and returns the classic token link with the scopes and what
    each is for, which the assistant shows. The token is entered only in the
    private card `settings_request_input` raises for `github.token`; that card
@@ -329,7 +402,33 @@ name from then on.
    after Jira, and the assistant asks before setting up Jira if the user chose
    only Confluence. A service the user did not choose is never turned on. The
    Jira and Brave cards link to where the credential is created (`setupLink`,
-   `settings.md`).
+   `settings.md`). On a gateway client, a section whose projection says
+   `credentialStore: "gateway"` reports `setup.connectOnGateway` instead of
+   `setup.credential`, with no `credentialSet`; the tool's answer adds
+   `gateway.page`. The user connects it on the gateway's page and says when it
+   is done; then the switch goes on and the test runs as above. A credential
+   store on the gateway does not prove the gateway offers the service, so each
+   such section also reports `gatewayState`: what the client link's status port
+   says, asked in parallel and each bounded (connected, absent, a problem or
+   outdated; `unavailable` when it did not answer; `unknown` for Jira and Tempo,
+   which it cannot be asked about). `off` (the gateway does not offer Forgejo or
+   web search) makes the section unavailable with that blocker; for the rest the
+   tool tells the assistant that a page with no card for it means the gateway
+   does not offer it. Forgejo's instance is the gateway's to pin: its
+   `forgejo.baseUrl` is never asked there but reported as `setup.fixed`, and a
+   gateway that names none makes Forgejo unavailable. Such a section needs no
+   OAuth client of this server's (the gateway brings its own), and Tempo needs
+   no Atlassian site of this server's (the gateway's Tempo reads and tests
+   without it). Jira is page-only while the gateway signs in with Atlassian
+   (`jira.gatewaySignIn`): then it asks no email, the gateway keeping it with
+   the sign-in. A gateway that does not sign in with Atlassian takes Jira's
+   email and token from Settings → Jira, which sends them together
+   (`updateGatewayJira`, which refuses a new email without its token, while
+   `settings_request_input` saves only the token): there Jira reports
+   `setup.connectInSettings` (`/settings/jira`) with `credentialSet` and no
+   `ask` or `credential`, the assistant links that form, and once the user says
+   it is saved the switch goes on and the test runs, with or without a gateway
+   page. Jira and Confluence still need this server's Atlassian site.
 
    GitHub has its own step above. Context7 is not offered: it is a coding docs
    lookup few users need, a one-key setup in Settings when they do. The browser
@@ -345,8 +444,7 @@ name from then on.
 
 ### Not yet built
 
-- Task-1469 follow-ups: aligning setup with gateway client mode and pulling
-  configuration from a gateway.
+- Task-1469 follow-up: an orientation step that explains how Pandeck works.
 
 ## Wire
 
@@ -356,3 +454,9 @@ names the assistant before Settings has ever been read. `OnboardingState` is
 broadcast. An `error` answering a send to the finished setup conversation
 carries `setupFinished: true`; the client counts them (`setupFinishedRefusals`)
 rather than reading the sentence.
+
+A gateway client's `gatewayStatus` message (replayed on connect, broadcast on
+change) also carries `client: { connected, pageOrigin? }`
+(`GatewayClientStatus`): whether its link to the gateway is up, and the page
+origin from the gateway's `client.hello`. No other server's carries `client`.
+The browser keeps it as `gatewayClient`, null until such a message arrives.
