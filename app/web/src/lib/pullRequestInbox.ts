@@ -1048,8 +1048,9 @@ export function pullRequestReviewState(
 
 /**
  * YOUR review, apart from the aggregate above. `none` is proven by the
- * provider; `unknown` covers a provider without such evidence (`evidence:
- * false`, Forgejo) and a read that could not prove it.
+ * provider; `unknown` covers an item without such evidence (`evidence:
+ * false`: not read for it, or bound to another account) and a read that could
+ * not prove it.
  */
 export type PullRequestViewerReviewTone =
   | "changes-requested"

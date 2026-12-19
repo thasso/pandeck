@@ -461,6 +461,57 @@ export const yourReviewUnknownItem: PullRequestInventoryItem = {
   viewerReview: { login: VIEWER, standing: null, incomplete: "pending-draft" },
 };
 
+/** #421 on a Forgejo repository: same pull request, Forgejo's identity. */
+const forgejoReviewRequested: PullRequestInventoryItem = {
+  ...direct(reviewRequestedItem),
+  provider: "forgejo",
+  repositoryKey: "pandeck/infra",
+  repoWebUrl: "https://forge.example/pandeck/infra",
+  number: 52,
+  url: "https://forge.example/pandeck/infra/pulls/52",
+  title: "Rotate the runner registration token",
+  headBranch: "rotate-runner-token",
+  review: { changesRequested: true },
+};
+
+/**
+ * A Forgejo pull request whose review evidence was not read for you — the
+ * login was not proven yet, or the snapshot predates Forgejo evidence — which
+ * is what every Forgejo pull request showed before it.
+ */
+export const forgejoUnreadItem: PullRequestInventoryItem =
+  forgejoReviewRequested;
+
+/**
+ * The same Forgejo pull request with your evidence read from its reviews: you
+ * asked for changes on an earlier head, and the request Forgejo keeps beside
+ * it is no re-request.
+ */
+export const forgejoReviewedItem: PullRequestInventoryItem = {
+  ...forgejoReviewRequested,
+  viewerReview: {
+    login: VIEWER,
+    latest: { ...viewerChanges, id: "381" },
+    standing: { ...viewerChanges, id: "381" },
+  },
+};
+
+export const forgejoReviewedConversation: PullRequestConversationResponse = {
+  ...reviewConversation,
+  number: 52,
+  requestedReviewers: { users: [VIEWER], teams: [] },
+  timeline: [
+    {
+      kind: "review",
+      verdict: "changes-requested",
+      id: "381",
+      author: VIEWER,
+      body: "Rotate the token before the old one is revoked, not after.",
+      createdAt: viewerChanges.submittedAt,
+    },
+  ],
+};
+
 /**
  * #421's history (a change request, then a comment), read when GitHub's list of
  * opinionated reviewers was cut before yours: the comment is proven, whether
@@ -484,7 +535,7 @@ function direct(item: PullRequestInventoryItem): PullRequestInventoryItem {
 
 /**
  * The browser's "your review" case: one row per viewer state, all asking for
- * your review, plus a Forgejo row whose provider reports no evidence.
+ * your review, plus a Forgejo row whose evidence was not read for you.
  */
 const viewerReviewRows: PullRequestInventoryItem[] = [
   { ...youRequestedChangesItem, number: 421, updatedAt: NOW - 20 * MIN },
@@ -721,7 +772,9 @@ export const turnInventory: PullRequestInventoryItem[] = [
     viewerReview: reviewed("commented", HEAD_BEFORE, 26 * HOUR),
     followed: followedReview,
   }),
-  // Your turn on Forgejo: requested; the provider reports no reviews.
+  // Your turn on Forgejo: you asked for changes on an earlier head. Forgejo
+  // keeps the request through a review, so it is no re-request; the moved
+  // head decides.
   turnRow({
     provider: "forgejo",
     repositoryKey: "pandeck/infra",
@@ -733,6 +786,8 @@ export const turnInventory: PullRequestInventoryItem[] = [
     author: "ari-kim",
     reviewRequested: true,
     updatedAt: staleAgo(3 * HOUR),
+    review: { changesRequested: true },
+    viewerReview: reviewed("changes-requested", HEAD_BEFORE, 20 * HOUR),
   }),
   // Yours: a reviewer requested changes.
   turnRow({

@@ -18,6 +18,7 @@ import {
 } from "./gitHosting.ts";
 import { GITHUB_WEB_BASE } from "./githubClient.ts";
 import { normalizeForgejoBaseUrl } from "./forgejoClient.ts";
+import { forgetForgejoViewerReviews } from "./forgejoViewerReview.ts";
 import {
   buildPullRequestInventory,
   followViewer,
@@ -442,6 +443,7 @@ export function invalidateForgejoPullRequestWrite(
 ): void {
   const webBase = normalizeForgejoBaseUrl(baseUrl);
   forgetOpenPullAnnotations({ host: new URL(webBase).host, owner, repo });
+  forgetForgejoViewerReviews(owner, repo);
   invalidateProjectPullRequests();
   const identity =
     number === undefined

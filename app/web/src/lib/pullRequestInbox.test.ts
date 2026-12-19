@@ -303,6 +303,18 @@ describe("whose turn", () => {
     ],
     // ---- your turn: head changed
     [
+      "a Forgejo review on an older head, beside its persistent request, is your turn",
+      theirs({
+        provider: "forgejo",
+        reviewRequested: true,
+        viewerReview: decided("changes-requested", OLD),
+      }),
+      "your-turn",
+      "head-changed",
+      "Head changed since you requested changes",
+      { action: "review" },
+    ],
+    [
       "head changed since you requested changes",
       theirs({ followed, viewerReview: decided("changes-requested", OLD) }),
       "your-turn",

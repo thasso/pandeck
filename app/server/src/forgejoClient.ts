@@ -441,10 +441,37 @@ export async function resolveForgejoLogin(
     const login = typeof res.data?.login === "string" ? res.data.login : null;
     if (!login) return null;
     if (!("gateway" in config)) cachedLogin = { key, login };
+    proveLogin(res.principal, login);
     return login;
   } catch {
     return null;
   }
+}
+
+/** The `/user` login each principal last answered with, for {@link knownForgejoLogin}. */
+const provenLogins = new Map<string, string>();
+const PROVEN_LOGINS = 16;
+
+function proveLogin(principal: string, login: string): void {
+  provenLogins.delete(principal);
+  provenLogins.set(principal, login);
+  for (const oldest of provenLogins.keys()) {
+    if (provenLogins.size <= PROVEN_LOGINS) break;
+    provenLogins.delete(oldest);
+  }
+}
+
+/**
+ * The login proven for `config` so far, without asking: the authenticated
+ * `/user` login {@link resolveForgejoLogin} last read under this very
+ * principal — for a gateway config, under the login of the transport's latest
+ * answer, so a token that changed hands at the edge proves nothing until it is
+ * asked again. `null` while nothing proved it: after a restart, or once the
+ * token changed.
+ */
+export function knownForgejoLogin(config: ForgejoApiConfig): string | null {
+  if (!hasForgejoCredential(config)) return null;
+  return provenLogins.get(forgejoPrincipal(config)) ?? null;
 }
 
 /** Page through a Gitea list endpoint (`?page=&limit=`) up to `maxItems`. */

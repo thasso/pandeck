@@ -143,6 +143,10 @@ import {
   type GithubReviewConnection,
   type GithubViewerReviewFields,
 } from "./githubViewerReview.ts";
+import {
+  FORGEJO_REVIEW_PAGE_SIZE,
+  forgejoViewerReviews,
+} from "./forgejoViewerReview.ts";
 
 /** The same ref verdict for the provider and agent-facing ref waits. */
 export function githubRefChecksVerdict(
@@ -4098,7 +4102,43 @@ function forgejoProvider(
       const pulls = requireData(res, "pull requests");
       if (!Array.isArray(pulls)) return null;
       const myTeams = await forgejoViewerTeams(config, signal());
-      return pulls.map((pull) => forgejoHostedPull(pull, login, myTeams));
+      const hosted = pulls.map((pull) =>
+        forgejoHostedPull(pull, login, myTeams),
+      );
+      if (!login) return hosted;
+      // Your reviews are not on the list: read them per pull request, within
+      // the sweep's budget (`forgejoViewerReview.ts`). Your own pull requests
+      // are skipped — nothing reads your review of those.
+      const reviews = await forgejoViewerReviews(
+        pulls
+          .filter((pull) => pull.user?.login !== login)
+          .map((pull) => ({
+            number: pull.number,
+            ...(pull.head?.sha ? { headSha: pull.head.sha } : {}),
+            ...(pull.updated_at ? { updatedAt: pull.updated_at } : {}),
+          })),
+        {
+          repository: `${ref.owner}/${ref.repo}`,
+          login,
+          principal: forgejoPrincipal(config),
+          readPage: (number, page, sweepSignal) =>
+            forgejoRequest<unknown>(
+              config,
+              "GET",
+              `${repoApi}/pulls/${number}/reviews`,
+              {
+                query: { page, limit: FORGEJO_REVIEW_PAGE_SIZE },
+                signal: requestSignal(sweepSignal),
+              },
+            ),
+          ...(parentSignal ? { signal: parentSignal } : {}),
+        },
+      );
+      parentSignal?.throwIfAborted();
+      return hosted.map((pull) => {
+        const viewerReview = reviews.get(pull.number);
+        return viewerReview ? { ...pull, viewerReview } : pull;
+      });
     },
     async readPullRequests(numbers, options) {
       // One REST read per pull request, one at a time: the caller already

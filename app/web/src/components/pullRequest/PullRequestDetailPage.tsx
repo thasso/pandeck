@@ -256,7 +256,8 @@ const VIEWER_REVIEW_CLASS: Record<PullRequestViewerReviewTone, string> = {
  * comment, and the commit it was made on when the provider proved one.
  */
 function viewerReviewText(viewer: PullRequestViewerReviewState): string {
-  // Forgejo today, or a snapshot from before the provider reported it.
+  // Not read for this item (your own Forgejo pull request, an unproven
+  // login), or a snapshot from before the provider reported it.
   if (!viewer.evidence) return "Unknown — not reported for this pull request";
   if (!viewer.entry) return viewer.label;
   const commit = viewer.entry.commitSha

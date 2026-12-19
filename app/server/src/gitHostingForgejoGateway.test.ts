@@ -6,15 +6,19 @@
  * one. The link is a stub; nothing goes out by `fetch`.
  */
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type {
-  ForgejoGatewayAnswer,
-  ForgejoGatewayRequest,
+import {
+  forgejoRequest,
+  type ForgejoGatewayAnswer,
+  type ForgejoGatewayRequest,
 } from "./forgejoClient.ts";
 import {
+  currentForgejoViewerLogin,
   forgetGatewayForgejoInstance,
+  getForgejoConfigIfAvailable,
   rememberGatewayForgejoInstance,
   updateForgejoSettings,
 } from "./forgejoSettings.ts";
+import { forgetForgejoViewerReviews } from "./forgejoViewerReview.ts";
 import { hostingProviderFor } from "./gitHosting.ts";
 import {
   installRemoteForgejo,
@@ -33,6 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   handle?.uninstall();
   handle = undefined;
+  forgetForgejoViewerReviews();
   vi.restoreAllMocks();
 });
 
@@ -40,6 +45,7 @@ afterEach(() => {
 function gateway(
   answer: (request: ForgejoGatewayRequest) => unknown,
   loginOf: (request: ForgejoGatewayRequest) => string,
+  totalCountOf: (request: ForgejoGatewayRequest) => number | null = () => null,
 ) {
   const sent: ForgejoGatewayRequest[] = [];
   handle = installRemoteForgejo({
@@ -47,7 +53,7 @@ function gateway(
       sent.push(request);
       const result: ForgejoGatewayAnswer = {
         status: request.method === "POST" ? 201 : 200,
-        totalCount: null,
+        totalCount: totalCountOf(request),
         location: null,
         body: Buffer.from(JSON.stringify(answer(request))),
         truncated: false,
@@ -303,4 +309,88 @@ test("A2-F3: an aborted re-read starts no further request", async () => {
     sent.filter((request) => request.path.startsWith("/repos/acme/app/pulls/"))
       .length,
   ).toBe(1);
+});
+
+test("A4: each listed pull request carries your Forgejo reviews, read as the account that listed it", async () => {
+  const reviewsOf: Record<string, unknown[]> = {
+    "/repos/acme/app/pulls/7/reviews": [
+      {
+        id: 11,
+        user: { login: "Bob" },
+        state: "REQUEST_CHANGES",
+        submitted_at: "2026-12-01T10:00:00Z",
+        commit_id: "A".repeat(40),
+      },
+      {
+        id: 12,
+        user: { login: "alice" },
+        state: "APPROVED",
+        submitted_at: "2026-12-02T10:00:00Z",
+        commit_id: "b".repeat(40),
+      },
+    ],
+    "/repos/acme/app/pulls/8/reviews": [],
+  };
+  let login = "bob";
+  const sent = gateway(
+    (request) => {
+      if (request.path === "/user") return { login };
+      if (request.path === "/user/teams") return [];
+      if (request.path in reviewsOf) return reviewsOf[request.path];
+      return [
+        PULL,
+        { ...PULL, number: 8, html_url: `${INSTANCE}/acme/app/pulls/8` },
+        {
+          ...PULL,
+          number: 9,
+          html_url: `${INSTANCE}/acme/app/pulls/9`,
+          user: { login: "bob" },
+        },
+      ];
+    },
+    () => login,
+    (request) =>
+      request.path in reviewsOf ? reviewsOf[request.path]!.length : null,
+  );
+  const pulls = await hostingProviderFor({
+    service: "forgejo",
+    owner: "acme",
+    repo: "app",
+  }).listOpenPullRequests();
+  const byNumber = new Map(pulls?.map((pull) => [pull.number, pull]));
+
+  const changes = {
+    id: "11",
+    verdict: "changes-requested",
+    submittedAt: Date.parse("2026-12-01T10:00:00Z"),
+    commitSha: "a".repeat(40),
+  };
+  expect(byNumber.get(7)?.viewerReview).toEqual({
+    login: "bob",
+    latest: changes,
+    standing: changes,
+  });
+  expect(byNumber.get(8)?.viewerReview).toEqual({
+    login: "bob",
+    latest: null,
+    standing: null,
+  });
+  // Your own pull request: nothing reads your review of it, so none is read.
+  expect(byNumber.get(9)?.mine).toBe(true);
+  expect(byNumber.get(9)?.viewerReview).toBeUndefined();
+  expect(
+    sent.filter((request) => request.path.endsWith("/reviews")),
+  ).toHaveLength(2);
+  expect(fetchSpy).not.toHaveBeenCalled();
+
+  // The login the evidence is bound to is the one proven for the config now.
+  const repoWebUrl = `${INSTANCE}/acme/app`;
+  expect(currentForgejoViewerLogin(repoWebUrl)).toBe("bob");
+  expect(currentForgejoViewerLogin("https://elsewhere.test/acme/app")).toBe(
+    null,
+  );
+  // The gateway's token changed hands: unproven until "you" are asked again.
+  login = "carol";
+  await forgejoRequest(getForgejoConfigIfAvailable()!, "GET", "/version");
+  expect(currentForgejoViewerLogin(repoWebUrl)).toBe(null);
 });

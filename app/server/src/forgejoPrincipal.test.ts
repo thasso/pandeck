@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import {
   forgejoPrincipal,
   forgejoRequest,
+  knownForgejoLogin,
   resolveForgejoLogin,
   type ForgejoGatewayTransport,
 } from "./forgejoClient.ts";
@@ -87,4 +88,47 @@ test("local-token login caching and token/instance separation stay unchanged", a
   );
   expect(await resolveForgejoLogin({ ...config, token: "" })).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("the known login is the one /user proved under exactly this principal", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(
+    async () => new Response(JSON.stringify({ login: "Known-Alice" })),
+  );
+  const config = {
+    baseUrl: "https://known-identity.example",
+    token: "known-fixture",
+  };
+  expect(knownForgejoLogin(config)).toBeNull();
+  expect(await resolveForgejoLogin(config)).toBe("Known-Alice");
+  expect(knownForgejoLogin(config)).toBe("Known-Alice");
+  // A replaced token proves nothing until it is asked.
+  expect(knownForgejoLogin({ ...config, token: "replaced" })).toBeNull();
+  expect(knownForgejoLogin({ ...config, token: "" })).toBeNull();
+
+  // Through the gateway: the /user login of the account that answered last,
+  // unproven once the edge's token answers as someone else.
+  let owner = "gw-alice";
+  let latest: string | null = null;
+  const gateway: ForgejoGatewayTransport = {
+    get login() {
+      return latest;
+    },
+    async send() {
+      latest = owner;
+      return {
+        status: 200,
+        totalCount: null,
+        location: null,
+        truncated: false,
+        login: owner,
+        body: Buffer.from(JSON.stringify({ login: "Renamed-Alice" })),
+      };
+    },
+  };
+  const viaGateway = { baseUrl: "https://known-gateway.example", gateway };
+  expect(await resolveForgejoLogin(viaGateway)).toBe("Renamed-Alice");
+  expect(knownForgejoLogin(viaGateway)).toBe("Renamed-Alice");
+  owner = "gw-bob";
+  await forgejoRequest(viaGateway, "GET", "/version");
+  expect(knownForgejoLogin(viaGateway)).toBeNull();
 });

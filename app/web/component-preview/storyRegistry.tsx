@@ -91,6 +91,10 @@ import {
   DetailYouApprovedPhone as PullRequestsDetailYouApprovedPhone,
   DetailYourReviewUnknown as PullRequestsDetailYourReviewUnknown,
   DetailYourReviewUnknownPhone as PullRequestsDetailYourReviewUnknownPhone,
+  DetailForgejoUnread as PullRequestsDetailForgejoUnread,
+  DetailForgejoUnreadPhone as PullRequestsDetailForgejoUnreadPhone,
+  DetailForgejoReviewed as PullRequestsDetailForgejoReviewed,
+  DetailForgejoReviewedPhone as PullRequestsDetailForgejoReviewedPhone,
   DetailYouCommentedVerdictUnknown as PullRequestsDetailYouCommentedVerdictUnknown,
   DetailYouCommentedVerdictUnknownPhone as PullRequestsDetailYouCommentedVerdictUnknownPhone,
   BrowserReviewJobs as PullRequestsBrowserReviewJobs,
@@ -272,6 +276,24 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   "pull-requests--detail-your-review-unknown-phone": () => (
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsDetailYourReviewUnknownPhone)}
+    />
+  ),
+  "pull-requests--detail-forgejo-unread": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailForgejoUnread)} />
+  ),
+  "pull-requests--detail-forgejo-unread-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailForgejoUnreadPhone)}
+    />
+  ),
+  "pull-requests--detail-forgejo-reviewed": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailForgejoReviewed)}
+    />
+  ),
+  "pull-requests--detail-forgejo-reviewed-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailForgejoReviewedPhone)}
     />
   ),
   "pull-requests--detail-you-commented-verdict-unknown": () => (
