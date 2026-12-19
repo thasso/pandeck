@@ -822,6 +822,33 @@ function recordCoreRateLimit(
 let cachedLogin: { token: string; login: string } | null = null;
 
 /**
+ * The login `config` is KNOWN to act as right now, without asking: a gateway
+ * config's latest answer, or the login GitHub last named for this exact token.
+ * Null when nothing has proven it yet (a fresh process, a new token, a
+ * stateless config), so a caller binding evidence to "you" treats it as
+ * unknown rather than trusting an older answer.
+ */
+export function knownGithubLogin(config: GithubApiConfig): string | null {
+  if (!("token" in config)) return config.gateway.login;
+  if (config.stateless || cachedLogin?.token !== config.token) return null;
+  return cachedLogin.login;
+}
+
+/**
+ * GitHub named `login` as the viewer of an answer made with `config` (a
+ * GraphQL `viewer { login }`), so {@link resolveAuthenticatedLogin} and
+ * {@link knownGithubLogin} need not ask `/user`. A gateway config records its
+ * own login per answer, and a stateless one keeps nothing.
+ */
+export function rememberGithubLogin(
+  config: GithubApiConfig,
+  login: string,
+): void {
+  if (!("token" in config) || config.stateless || !login) return;
+  cachedLogin = { token: config.token, login };
+}
+
+/**
  * Resolve the authenticated user's login via `/user`. A token config caches
  * it per token. A gateway config (Task-1450) asks the edge every time, never
  * cached, so a changed GitHub connection or personal access token is seen at

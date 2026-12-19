@@ -73,6 +73,16 @@ import {
   DetailPhone as PullRequestsDetailPhone,
   DetailReal as PullRequestsDetailReal,
   DetailReview as PullRequestsDetailReview,
+  BrowserYourReview as PullRequestsBrowserYourReview,
+  BrowserYourReviewPhone as PullRequestsBrowserYourReviewPhone,
+  DetailYouRequestedChanges as PullRequestsDetailYouRequestedChanges,
+  DetailYouRequestedChangesPhone as PullRequestsDetailYouRequestedChangesPhone,
+  DetailYouApproved as PullRequestsDetailYouApproved,
+  DetailYouApprovedPhone as PullRequestsDetailYouApprovedPhone,
+  DetailYourReviewUnknown as PullRequestsDetailYourReviewUnknown,
+  DetailYourReviewUnknownPhone as PullRequestsDetailYourReviewUnknownPhone,
+  DetailYouCommentedVerdictUnknown as PullRequestsDetailYouCommentedVerdictUnknown,
+  DetailYouCommentedVerdictUnknownPhone as PullRequestsDetailYouCommentedVerdictUnknownPhone,
   PullRequestStory,
   type PullRequestStoryProps,
 } from "./stories/worktree/PullRequests.stories.tsx";
@@ -146,6 +156,52 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   ),
   "pull-requests--detail-merged": () => (
     <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailMerged)} />
+  ),
+  "pull-requests--browser-your-review": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserYourReview)} />
+  ),
+  "pull-requests--browser-your-review-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsBrowserYourReviewPhone)}
+    />
+  ),
+  "pull-requests--detail-you-requested-changes": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouRequestedChanges)}
+    />
+  ),
+  "pull-requests--detail-you-requested-changes-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouRequestedChangesPhone)}
+    />
+  ),
+  "pull-requests--detail-you-approved": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailYouApproved)} />
+  ),
+  "pull-requests--detail-you-approved-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouApprovedPhone)}
+    />
+  ),
+  "pull-requests--detail-your-review-unknown": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYourReviewUnknown)}
+    />
+  ),
+  "pull-requests--detail-your-review-unknown-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYourReviewUnknownPhone)}
+    />
+  ),
+  "pull-requests--detail-you-commented-verdict-unknown": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouCommentedVerdictUnknown)}
+    />
+  ),
+  "pull-requests--detail-you-commented-verdict-unknown-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailYouCommentedVerdictUnknownPhone)}
+    />
   ),
   "pull-requests--detail-real": () => (
     <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailReal)} />

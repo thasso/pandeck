@@ -303,6 +303,17 @@ export function invalidateGithubPullRequestWrite(
   invalidatePullRequestInventorySnapshot();
 }
 
+/**
+ * The GitHub settings changed, and with them possibly the identity the lists
+ * were read as: the project lists (authorship, review requests, your reviews)
+ * are dropped and the inventory rebuilt, and a build already running under the
+ * old identity may not land.
+ */
+export function rereadPullRequestsForGithubIdentity(): void {
+  invalidateProjectPullRequests();
+  invalidatePullRequestInventorySnapshot();
+}
+
 /** Forget cached Forgejo PR state after an approval-gated provider write. */
 export function invalidateForgejoPullRequestWrite(
   baseUrl: string,

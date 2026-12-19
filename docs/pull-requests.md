@@ -1905,6 +1905,61 @@ real answer "this head has no checks" and is cached as one. Skipping the review
 read because the worktree projection has one writes nothing, so a later build
 without that projection still performs it.
 
+### Your own review
+
+Each open item may carry `viewerReview`: what the AUTHENTICATED user has said on
+it, kept apart from the aggregate `review` (whose `changesRequested` counts your
+own change request too). It comes from the open-PR list alone, so it reaches the
+inventory with the list and its 60 s cache, never through a per-pull-request
+read. Each part is three-valued — an entry, `null` (proven none) or absent
+(unknown):
+
+- `latest` is your latest SUBMITTED review: id, verdict (`approved`,
+  `changes-requested`, `commented`, `dismissed`), `submittedAt` and `commitSha`.
+- `standing` is your latest OPINIONATED review (approve or request changes,
+  `dismissed` once withdrawn), so a comment-only review after a change request
+  leaves the change request standing.
+- `commitSha` is the provider's own record of the reviewed commit, absent when
+  it proves none. It is never filled from a local checkout's head.
+- `incomplete` names why a part is unknown: `truncated` (a reviewer page held
+  more than it returned and you were not on it), `pending-draft` (a draft of
+  yours hides what you last submitted) or `unreadable` (no viewer login, no node
+  list, a state this build does not know).
+
+GitHub fills it from the same GraphQL list query (`githubViewerReview.ts`):
+`viewerLatestReview` and `latestReviews(first: 100)` for `latest`, whichever
+names the newer non-draft review, and the viewer's node in
+`latestOpinionatedReviews(first: 100)` for `standing`. A PENDING review never
+counts. "None" needs `viewerLatestReview: null` AND a complete `latestReviews`
+page without you; a draft makes it unknown. The added connection costs about
+half a GraphQL point per 50-PR list and about 5,000 nodes against the 500,000
+limit. Forgejo sends nothing yet: absent evidence is unknown, never "not
+reviewed". Review writes return links, not reviewed commits, so after a review
+submitted through Pandeck the next list read is the source of truth; the write
+already drops the repository's list, annotations and snapshot
+(`invalidateGithubPullRequestWrite`). The persisted snapshot needs no version
+bump: an older snapshot simply lacks the field, which reads as unknown until the
+next build.
+
+**Your review is bound to the identity configured NOW.** `viewerReview.login` is
+the viewer GitHub named in the answer that carried it, and every inventory
+answer the client sees (`pullRequestInventoryResponse`) passes
+`bindGithubViewerReviews`: an item's evidence is served only while that login
+equals, ignoring case, `currentGithubViewerLogin(owner, repo)` — the login
+proven for the config `githubConfigForRepo` picks today. For a token config that
+is the login GitHub last named for that exact token (the list query's
+`viewer { login }`, or `/user`); for a gateway config, the login of the
+transport's latest answer. Evidence naming another login, naming none, or served
+while the current login is not yet proven (a fresh process before its first
+GitHub answer, a replaced PAT, GitHub turned off) is dropped to unknown in the
+answer; the snapshot file keeps what was read. So a replaced Settings PAT,
+another gateway connection or a coverage change never shows the previous
+account's review as yours, including from rows that failed refreshes retain or
+from a build that started under the old identity. A GitHub settings write (which
+a gateway coverage change also announces) additionally drops the project lists
+and rebuilds the inventory (`rereadPullRequestsForGithubIdentity`), so the new
+identity's evidence arrives at once rather than at the next cadence.
+
 The per-worktree projection batches too: every row of one GitHub repository is
 answered by ONE GraphQL query (`branchStatuses`: the branch's pull request, the
 local HEAD's check runs and commit statuses, and an open pull request's review),
@@ -2135,9 +2190,26 @@ one of them is reachable: two projects; two repositories of ONE project (a
 two numbers. Addressing on a subset gives two pull requests one URL, highlights
 both rows, and opens whichever came first.
 
+**Your review is stated apart from the aggregate**
+(`pullRequestViewerReviewState`). A row adds one signal after the aggregate
+review chip — "You: changes", "You: approved", "You: commented", "You:
+dismissed", or a muted "You: unknown" when the provider sent evidence that could
+not prove it — and a "Head changed" signal when the head moved since your latest
+review. The standing decision leads, so a later comment still reads as your
+change request. The aggregate chip's tooltip says whether your own request
+counts toward it (`pullRequestChangesRequestedBy`): "by another reviewer" only
+when your standing decision is KNOWN not to be a change request (approved,
+dismissed, or proven none). A known later comment does not settle it: when the
+standing decision is unknown (a truncated or unreadable read), "You commented"
+carries the qualifier "whether you still request changes or approve is unknown",
+and the aggregate stays unattributed. The detail page's **Your review** fact
+names the verdict, its date, the reviewed commit and a later comment; once the
+conversation is read, the next fact is **Others**: the verdicts of everyone but
+your login. Grouping and the other chips are unchanged.
+
 **Absent means unknown, in the UI too.** The wire's rule is only worth anything
-if the surface honours it, so the vocabulary keeps six answers apart that a
-naive renderer collapses into two:
+if the surface honours it, so the vocabulary keeps apart answers that a naive
+renderer collapses into two:
 
 - CI absent on an OPEN pull request is "CI unknown"; absent on a terminal one is
   "no checks", because there is nothing left to have checked. Neither is a pass.
@@ -2147,6 +2219,12 @@ naive renderer collapses into two:
   literally right after a push, and the Forgejo seam maps every draft's `false`
   onto it. It is never drawn as a conflict. `undefined` is "not read at all",
   and a terminal pull request has nothing to merge.
+- Your own review absent is "unknown", never "not reviewed": the row then says
+  nothing about you and the detail page says "Unknown". `none` is drawn only
+  from a provider-proven `latest: null`. "Head changed since your review" needs
+  BOTH the provider-proven reviewed commit and the provider head (`headSha`);
+  whether commits were added or the branch rewritten is not known, so it never
+  says "new commits".
 
 **The local joins are resolved by the client**, against state it already holds:
 `worktreeId` against `state.worktrees` plus one live git watch for the detail

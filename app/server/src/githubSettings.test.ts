@@ -18,6 +18,7 @@
  */
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
+  currentGithubViewerLogin,
   getGithubSettings,
   githubConfigForRepo,
   githubConfigForUnscopedSearch,
@@ -29,6 +30,7 @@ import { installRemoteGatewayStatusPort } from "./remoteIntegrations.ts";
 import {
   githubPrincipal,
   githubRequest,
+  rememberGithubLogin,
   type GithubApiConfig,
   type GithubGatewayRequest,
 } from "./githubClient.ts";
@@ -507,4 +509,35 @@ test("Task-1631 AC7: client mode's test carries the gateway's token state, a che
     state: "unavailable",
     reason: "gateway_unavailable",
   });
+});
+
+// --- Who "you" are, for review evidence bound to it (Task-1670) ---------------
+
+test("server mode: you are the login proven for the configured PAT, and nobody after it is replaced or GitHub is off", () => {
+  const first = "fake-pat-viewer-a";
+  updateGithubSettings({ token: first });
+  expect(currentGithubViewerLogin("acme", "web")).toBeNull();
+  rememberGithubLogin(
+    { token: first, apiBaseUrl: "https://api.github.com" },
+    "alice",
+  );
+  expect(currentGithubViewerLogin("acme", "web")).toBe("alice");
+  updateGithubSettings({ token: "fake-pat-viewer-b" });
+  expect(currentGithubViewerLogin("acme", "web")).toBeNull();
+  updateGithubSettings({ token: first });
+  expect(currentGithubViewerLogin("acme", "web")).toBe("alice");
+  updateGithubSettings({ enabled: false });
+  expect(currentGithubViewerLogin("acme", "web")).toBeNull();
+});
+
+test("client mode: a covered repository's you is the gateway connection's latest login, an uncovered one keeps the PAT's", async () => {
+  updateGithubSettings({ token: "fake-pat-viewer-c" });
+  await clientMode();
+  expect(currentGithubViewerLogin("acme", "web")).toBe("octo-user");
+  // Unproven for this PAT: unknown rather than the gateway's login.
+  expect(currentGithubViewerLogin("gamma", "web")).toBeNull();
+  // Uninstalled (server mode again): the gateway's login no longer applies.
+  handle!.uninstall();
+  handle = undefined;
+  expect(currentGithubViewerLogin("acme", "web")).toBeNull();
 });

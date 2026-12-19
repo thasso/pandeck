@@ -676,6 +676,43 @@ test("an open pull request carries CI, review and capabilities", async () => {
   assert.equal(items[0]?.repoWebUrl, repoWebUrl(projectId));
 });
 
+// Your own review is list evidence, carried apart from the aggregate review;
+// a list without it (Forgejo) leaves it absent, which is unknown.
+test("an open pull request carries your review evidence from the list", async () => {
+  const projectId = "viewer-review";
+  const viewerReview = {
+    login: "me",
+    latest: {
+      id: "PRR_1",
+      verdict: "changes-requested" as const,
+      submittedAt: 1_000,
+      commitSha: "a".repeat(40),
+    },
+    standing: {
+      id: "PRR_1",
+      verdict: "changes-requested" as const,
+      submittedAt: 1_000,
+      commitSha: "a".repeat(40),
+    },
+  };
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 90, { reviewRequested: true, viewerReview }),
+        pull(projectId, 91, { reviewRequested: true }),
+      ],
+      pullRequestReview: async () => ({ changesRequested: true }),
+    }),
+  });
+
+  const items = await pullRequestInventory([mainRow(projectId)]);
+  const byNumber = new Map(items.map((item) => [item.number, item]));
+
+  assert.deepEqual(byNumber.get(90)?.viewerReview, viewerReview);
+  assert.deepEqual(byNumber.get(90)?.review, { changesRequested: true });
+  assert.equal("viewerReview" in byNumber.get(91)!, false);
+});
+
 /* ---------------------------- reads: cache + retry ------------------------- */
 
 // Only ANSWERS are cached, and each read is cached on its own: a CI outage is

@@ -61,8 +61,13 @@ import {
   pullRequestSessionIds,
   pullRequestSessionTree,
   pullRequestStateLabel,
+  pullRequestChangesRequestedBy,
+  pullRequestViewerReviewState,
   type PullRequestTarget,
+  type PullRequestViewerReviewState,
+  type PullRequestViewerReviewTone,
 } from "../../lib/pullRequestInbox.ts";
+import { relativeTime } from "../../lib/sessionRows.ts";
 import {
   dataOf,
   errorOf,
@@ -157,35 +162,102 @@ function reviewStatusText(
   timeline: PullRequestTimelineEntry[] | undefined,
   review: PullRequestInventoryItem["review"],
   reviewRequested: boolean,
-): { text: string; className: string } {
+  viewer: PullRequestViewerReviewState,
+  viewerLogin: string | undefined,
+): { label: string; text: string; className: string } {
   const threads = review?.unresolvedThreads ?? 0;
   const suffix =
     threads > 0
       ? ` · ${threads} unresolved ${threads === 1 ? "thread" : "threads"}`
       : "";
-  if (timeline) {
-    const status = reviewStatusOf(timeline);
+  // With your login known, the conversation's verdicts are told apart: yours
+  // are the "Your review" fact, this one is everybody else's.
+  if (timeline && viewerLogin) {
+    const me = viewerLogin.toLowerCase();
+    const status = reviewStatusOf(
+      timeline.filter((entry) => entry.author?.toLowerCase() !== me),
+    );
+    const label = "Others";
     if (status.kind === "changes-requested")
       return {
+        label,
         text: `Changes requested by ${status.by.join(", ")}${suffix}`,
         className: "text-destructive",
       };
     if (status.kind === "approved")
       return {
+        label,
+        text: `Approved by ${status.by.join(", ")}${suffix}`,
+        className: "text-success",
+      };
+    return { label, text: `No verdict yet${suffix}`, className: "" };
+  }
+  const label = "Review";
+  if (timeline) {
+    const status = reviewStatusOf(timeline);
+    if (status.kind === "changes-requested")
+      return {
+        label,
+        text: `Changes requested by ${status.by.join(", ")}${suffix}`,
+        className: "text-destructive",
+      };
+    if (status.kind === "approved")
+      return {
+        label,
         text: `Approved by ${status.by.join(", ")}${suffix}`,
         className: "text-success",
       };
     return {
+      label,
       text: `${reviewRequested ? "Unreviewed — your review is requested" : "Unreviewed"}${suffix}`,
       className: "",
     };
   }
   if (review?.changesRequested)
     return {
-      text: `Changes requested${suffix}`,
+      label,
+      // The aggregate counts your own change request too.
+      text: `Changes requested${
+        {
+          "including-you": " — yours counts here",
+          others: " by another reviewer",
+          unknown: "",
+        }[pullRequestChangesRequestedBy(viewer)]
+      }${suffix}`,
       className: "text-destructive",
     };
-  return { text: review ? `Not yet known${suffix}` : "Unknown", className: "" };
+  return {
+    label,
+    text: review ? `Not yet known${suffix}` : "Unknown",
+    className: "",
+  };
+}
+
+const VIEWER_REVIEW_CLASS: Record<PullRequestViewerReviewTone, string> = {
+  "changes-requested": "text-destructive",
+  approved: "text-success",
+  commented: "",
+  dismissed: "text-muted-foreground",
+  none: "",
+  unknown: "text-muted-foreground",
+};
+
+/**
+ * The "Your review" fact: your standing verdict with its date, a later
+ * comment, and the commit it was made on when the provider proved one.
+ */
+function viewerReviewText(viewer: PullRequestViewerReviewState): string {
+  // Forgejo today, or a snapshot from before the provider reported it.
+  if (!viewer.evidence) return "Unknown — not reported for this pull request";
+  if (!viewer.entry) return viewer.label;
+  const commit = viewer.entry.commitSha
+    ? ` on ${viewer.entry.commitSha.slice(0, 12)}`
+    : "";
+  const later = viewer.laterComment
+    ? `, then commented · ${relativeTime(viewer.laterComment.submittedAt)}`
+    : "";
+  const standing = viewer.standingUnknown ? ` — ${viewer.standingUnknown}` : "";
+  return `${viewer.label} · ${relativeTime(viewer.entry.submittedAt)}${commit}${later}${standing}`;
 }
 
 /** A part of "On this machine": its name, and the acts that add to it. */
@@ -622,10 +694,13 @@ export function PullRequestDetailPage({
         : ci.tone === "pending"
           ? "text-primary"
           : "";
+  const viewer = pullRequestViewerReviewState(item);
   const reviewStatus = reviewStatusText(
     talk?.timeline,
     item.review,
     item.reviewRequested,
+    viewer,
+    item.viewerReview?.login,
   );
   const reviewers = talk?.requestedReviewers
     ? [
@@ -823,7 +898,16 @@ export function PullRequestDetailPage({
                   </>
                 ) : null}
               </PropertyText>
-              <PropertyLabel>Review</PropertyLabel>
+              <PropertyLabel>Your review</PropertyLabel>
+              <PropertyText className={VIEWER_REVIEW_CLASS[viewer.tone]}>
+                {viewerReviewText(viewer)}
+                {viewer.headChanged ? (
+                  <span className="block text-warning">
+                    Head changed since your review
+                  </span>
+                ) : null}
+              </PropertyText>
+              <PropertyLabel>{reviewStatus.label}</PropertyLabel>
               <PropertyText className={reviewStatus.className}>
                 {reviewStatus.text}
               </PropertyText>

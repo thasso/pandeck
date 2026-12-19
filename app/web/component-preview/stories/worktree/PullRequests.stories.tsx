@@ -34,6 +34,13 @@ import {
   pandeck121Conversation,
   reviewConversation,
   reviewRequestedItem,
+  viewerReviewInventory,
+  youApprovedConversation,
+  youApprovedItem,
+  youCommentedVerdictUnknownItem,
+  youRequestedChangesConversation,
+  youRequestedChangesItem,
+  yourReviewUnknownItem,
 } from "../../fixtures/pullRequests.ts";
 
 /**
@@ -54,7 +61,8 @@ const localDetails = local["../../fixtures/local/details.json"] as
     }>
   | undefined;
 
-type BrowserState = "populated" | "real" | "loading" | "empty" | "error";
+type BrowserState =
+  "populated" | "your-review" | "real" | "loading" | "empty" | "error";
 
 /**
  * The cleanup queue's worktree half under the populated browser: what an idle
@@ -92,6 +100,10 @@ function idleWorktrees(): IdleWorktree[] {
 type DetailState =
   | "open"
   | "review"
+  | "you-requested-changes"
+  | "you-approved"
+  | "your-review-unknown"
+  | "you-commented-verdict-unknown"
   | "merged"
   | "real"
   | "loading"
@@ -112,6 +124,8 @@ function inventoryState(
   switch (state) {
     case "populated":
       return ready(pullRequestInventory);
+    case "your-review":
+      return ready(viewerReviewInventory);
     case "real":
       return ready(localInventory?.items ?? pullRequestInventory);
     case "loading":
@@ -182,6 +196,24 @@ function detailCase(state: DetailState): {
         item: reviewRequestedItem,
         conversation: ready(reviewConversation),
       };
+    case "you-requested-changes":
+      return {
+        item: youRequestedChangesItem,
+        conversation: ready(youRequestedChangesConversation),
+      };
+    case "you-approved":
+      return {
+        item: youApprovedItem,
+        conversation: ready(youApprovedConversation),
+      };
+    case "your-review-unknown":
+      return {
+        item: yourReviewUnknownItem,
+        conversation: ready(reviewConversation),
+      };
+    // The conversation is still loading, so the aggregate fact stands alone.
+    case "you-commented-verdict-unknown":
+      return { item: youCommentedVerdictUnknownItem, conversation: loading() };
     case "merged":
       return { item: pandeck121, conversation: ready(pandeck121Conversation) };
     case "real": {
@@ -290,13 +322,24 @@ const meta = {
     surface: { control: "inline-radio", options: ["browser", "detail"] },
     browserState: {
       control: "inline-radio",
-      options: ["populated", "real", "loading", "empty", "error"],
+      options: [
+        "populated",
+        "your-review",
+        "real",
+        "loading",
+        "empty",
+        "error",
+      ],
     },
     detailState: {
       control: "inline-radio",
       options: [
         "open",
         "review",
+        "you-requested-changes",
+        "you-approved",
+        "your-review-unknown",
+        "you-commented-verdict-unknown",
         "merged",
         "real",
         "loading",
@@ -322,6 +365,14 @@ export const BrowserPhone: Story = {
   args: { frameWidth: 390, browserState: "real" },
   ...phone,
 };
+/** Your own review on each row, apart from the aggregate chip. */
+export const BrowserYourReview: Story = {
+  args: { browserState: "your-review" },
+};
+export const BrowserYourReviewPhone: Story = {
+  args: { frameWidth: 390, browserState: "your-review" },
+  ...phone,
+};
 export const BrowserLoading: Story = { args: { browserState: "loading" } };
 export const BrowserEmpty: Story = { args: { browserState: "empty" } };
 export const BrowserError: Story = { args: { browserState: "error" } };
@@ -337,6 +388,61 @@ export const DetailReview: Story = {
 };
 export const DetailMerged: Story = {
   args: { surface: "detail", frameWidth: 760, detailState: "merged" },
+};
+/** You asked for changes, commented later, and the head has moved since. */
+export const DetailYouRequestedChanges: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 760,
+    detailState: "you-requested-changes",
+  },
+};
+export const DetailYouRequestedChangesPhone: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 390,
+    detailState: "you-requested-changes",
+  },
+  ...phone,
+};
+export const DetailYouApproved: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "you-approved" },
+};
+export const DetailYouApprovedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "you-approved" },
+  ...phone,
+};
+/** A pending draft of yours hides what you submitted: unknown, not "none". */
+export const DetailYourReviewUnknown: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 760,
+    detailState: "your-review-unknown",
+  },
+};
+export const DetailYourReviewUnknownPhone: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 390,
+    detailState: "your-review-unknown",
+  },
+  ...phone,
+};
+/** A comment is known, your standing verdict is not: no attribution. */
+export const DetailYouCommentedVerdictUnknown: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 760,
+    detailState: "you-commented-verdict-unknown",
+  },
+};
+export const DetailYouCommentedVerdictUnknownPhone: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 390,
+    detailState: "you-commented-verdict-unknown",
+  },
+  ...phone,
 };
 export const DetailReal: Story = {
   args: { surface: "detail", frameWidth: 760, detailState: "real" },

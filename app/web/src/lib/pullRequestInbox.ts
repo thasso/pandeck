@@ -17,6 +17,8 @@
 import type {
   GitHostingProviderKind,
   PullRequestInventoryItem,
+  PullRequestViewerReview,
+  PullRequestViewerReviewEntry,
   SessionListItem,
   TaskSummary,
   WorktreeRecord,
@@ -497,6 +499,145 @@ export function pullRequestReviewState(
   if (item.reviewRequested)
     return { tone: "requested", label: "Your review was requested" };
   return { tone: "clear", label: "No review objections" };
+}
+
+/**
+ * YOUR review, apart from the aggregate above. `none` is proven by the
+ * provider; `unknown` covers a provider without such evidence (`evidence:
+ * false`, Forgejo) and a read that could not prove it.
+ */
+export type PullRequestViewerReviewTone =
+  | "changes-requested"
+  | "approved"
+  | "commented"
+  | "dismissed"
+  | "none"
+  | "unknown";
+
+export interface PullRequestViewerReviewState extends PullRequestGlyphState<PullRequestViewerReviewTone> {
+  /** The provider sent viewer evidence at all; false = it offers none. */
+  evidence: boolean;
+  /** The review `label` describes, for its date and commit. */
+  entry?: PullRequestViewerReviewEntry;
+  /** A later comment-only review after the standing decision. */
+  laterComment?: PullRequestViewerReviewEntry;
+  /**
+   * Your standing decision (approve / request changes / dismissed, or proven
+   * none) is known. A known latest COMMENT alone does not make it known: a
+   * change request may still stand behind it.
+   */
+  standingKnown: boolean;
+  /**
+   * Set when a comment is known but the standing decision is not: the
+   * qualifier to state beside "You commented", with the reason.
+   */
+  standingUnknown?: string;
+  /**
+   * Your latest review's provider-proven commit is not the current head.
+   * Never set when either SHA is unknown; whether commits were ADDED (rather
+   * than the branch rewritten) is not known, so it is only "changed".
+   */
+  headChanged: boolean;
+}
+
+const VIEWER_UNKNOWN_REASON: Record<
+  NonNullable<PullRequestViewerReview["incomplete"]>,
+  string
+> = {
+  truncated: "the provider listed too many reviewers to find yours",
+  "pending-draft": "a pending review draft of yours hides what you submitted",
+  unreadable: "the provider's answer did not prove it",
+};
+
+/**
+ * Your own review state for a row and the detail page. The STANDING decision
+ * (approve / request changes) leads, so a comment after a change request still
+ * reads "You requested changes"; then the latest review; absent evidence is
+ * unknown, never "not reviewed".
+ */
+export function pullRequestViewerReviewState(
+  item: PullRequestInventoryItem,
+): PullRequestViewerReviewState {
+  const evidence = item.viewerReview;
+  if (!evidence)
+    return {
+      tone: "unknown",
+      label: "Your review unknown",
+      evidence: false,
+      headChanged: false,
+      standingKnown: false,
+    };
+  const { latest, standing } = evidence;
+  // Never reviewed at all proves no standing decision either.
+  const standingKnown = standing !== undefined || latest === null;
+  const reviewed = latest?.commitSha;
+  const headChanged =
+    reviewed !== undefined &&
+    item.headSha !== undefined &&
+    reviewed.toLowerCase() !== item.headSha.toLowerCase();
+  const base = { evidence: true, headChanged, standingKnown };
+  const laterComment =
+    latest?.verdict === "commented" &&
+    standing &&
+    latest.submittedAt > standing.submittedAt
+      ? { laterComment: latest }
+      : {};
+  if (standing?.verdict === "changes-requested")
+    return {
+      ...base,
+      tone: "changes-requested",
+      label: "You requested changes",
+      entry: standing,
+      ...laterComment,
+    };
+  if (standing?.verdict === "approved")
+    return {
+      ...base,
+      tone: "approved",
+      label: "You approved",
+      entry: standing,
+      ...laterComment,
+    };
+  if (latest?.verdict === "commented")
+    return {
+      ...base,
+      tone: "commented",
+      label: "You commented",
+      entry: latest,
+      ...(standingKnown
+        ? {}
+        : {
+            standingUnknown: `whether you still request changes or approve is unknown (${VIEWER_UNKNOWN_REASON[evidence.incomplete ?? "unreadable"]})`,
+          }),
+    };
+  if (latest?.verdict === "dismissed" || standing?.verdict === "dismissed")
+    return {
+      ...base,
+      tone: "dismissed",
+      label: "Your review was dismissed",
+      entry: latest?.verdict === "dismissed" ? latest : standing!,
+    };
+  if (latest === null)
+    return { ...base, tone: "none", label: "You have not reviewed it" };
+  return {
+    ...base,
+    tone: "unknown",
+    label: `Your review unknown — ${VIEWER_UNKNOWN_REASON[evidence.incomplete ?? "unreadable"]}`,
+  };
+}
+
+/**
+ * Whose objection an aggregate "changes requested" can be said to be, from
+ * your own review: `including-you` when your change request stands (others
+ * may have one too), `others` only when your standing decision is KNOWN not
+ * to be one, else `unknown` — never guessed from a later comment or from a
+ * read that could not find your verdict.
+ */
+export function pullRequestChangesRequestedBy(
+  viewer: PullRequestViewerReviewState,
+): "including-you" | "others" | "unknown" {
+  if (viewer.tone === "changes-requested") return "including-you";
+  return viewer.standingKnown ? "others" : "unknown";
 }
 
 /**
