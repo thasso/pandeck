@@ -633,7 +633,6 @@ export const DetailYouCommentedVerdictUnknownPhone: Story = {
   },
   ...phone,
 };
-/** Followed after your approval: the Following property and Unfollow. */
 /** A Forgejo pull request whose review evidence was not read for you. */
 export const DetailForgejoUnread: Story = {
   args: { surface: "detail", frameWidth: 760, detailState: "forgejo-unread" },
@@ -650,6 +649,7 @@ export const DetailForgejoReviewedPhone: Story = {
   args: { surface: "detail", frameWidth: 390, detailState: "forgejo-reviewed" },
   ...phone,
 };
+/** Followed after your approval: the Following property and Unfollow. */
 export const DetailFollowing: Story = {
   args: { surface: "detail", frameWidth: 760, detailState: "following" },
 };
