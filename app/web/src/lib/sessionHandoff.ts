@@ -163,6 +163,21 @@ export function pullRequestReviewContext(
   };
 }
 
+/**
+ * The Task a pull request's OWN links name, before its checkout has answered.
+ *
+ * Only the weakest tier of `pullRequestReviewContext`, and so only
+ * provisional: the review draft shows it while the checkout is prepared and
+ * Send is disabled, and the checkout's answer re-decides it with the stronger
+ * tiers. Same liveness and ambiguity rules: one live candidate or none.
+ */
+export function pullRequestLinkedTask(
+  pullRequestTaskIds: readonly string[],
+  lists: PullRequestReviewLists,
+): { taskId: string; title: string } | undefined {
+  return pickOne(liveCandidates(pullRequestTaskIds, lists), lists);
+}
+
 function reviewTask(
   source: PullRequestReviewSource,
   lists: PullRequestReviewLists,

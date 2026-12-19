@@ -4,6 +4,7 @@ import type { PullRequestInventoryItem } from "@assistant/shared";
 import {
   forgetWorktreeInPullRequestInventory,
   invalidatePullRequestInventorySnapshot,
+  joinWorktreeInPullRequestInventory,
   mergePullRequestInventoryBuild,
   obsoletePullRequestInventoryBuild,
   refreshPullRequestInventoryNow,
@@ -485,6 +486,90 @@ test("forgetting a worktree the snapshot never joined writes nothing", () => {
   });
 
   forgetWorktreeInPullRequestInventory("wt");
+
+  assert.equal(write.mock.calls.length, 0);
+  stopPullRequestInventorySync();
+});
+
+test("a review checkout joins its pull request in the snapshot at once", () => {
+  const target = { ...item("pa", 2), taskIds: ["t-pr"] };
+  const neighbour = item("pa", 3);
+  const elsewhere = item("other", 2);
+  const write = vi.fn();
+  setPullRequestInventorySyncOperationsForTests({
+    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    read: () => ({
+      version: 1,
+      builtAt: 1,
+      projects: {
+        pa: { items: [target, neighbour], fetchedAt: 1 },
+        other: { items: [elsewhere], fetchedAt: 1 },
+      },
+    }),
+    write,
+    now: () => 2,
+  });
+
+  joinWorktreeInPullRequestInventory(
+    {
+      projectId: "pa",
+      provider: "forgejo",
+      repositoryKey: "acme/pa",
+      number: 2,
+    },
+    "wt-review",
+    ["t-checkout", "t-pr"],
+  );
+
+  // Written with no provider read: the checkout answer no longer waits for a
+  // rebuild, so this is what the client's next local GET sees.
+  const written = write.mock.calls[0]?.[0] as PullRequestInventorySnapshot;
+  assert.deepEqual(written.projects.pa?.items, [
+    { ...target, worktreeId: "wt-review", taskIds: ["t-pr", "t-checkout"] },
+    neighbour,
+  ]);
+  assert.deepEqual(written.projects.other?.items, [elsewhere]);
+  stopPullRequestInventorySync();
+});
+
+test("joining a checkout the snapshot already shows writes nothing", () => {
+  const write = vi.fn();
+  setPullRequestInventorySyncOperationsForTests({
+    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    read: () => ({
+      version: 1,
+      builtAt: 1,
+      projects: {
+        pa: {
+          items: [{ ...item("pa", 1), worktreeId: "wt", taskIds: ["t"] }],
+          fetchedAt: 1,
+        },
+      },
+    }),
+    write,
+    now: () => 2,
+  });
+
+  joinWorktreeInPullRequestInventory(
+    {
+      projectId: "pa",
+      provider: "forgejo",
+      repositoryKey: "acme/pa",
+      number: 1,
+    },
+    "wt",
+    ["t"],
+  );
+  joinWorktreeInPullRequestInventory(
+    {
+      projectId: "cold",
+      provider: "forgejo",
+      repositoryKey: "acme/x",
+      number: 1,
+    },
+    "wt",
+    [],
+  );
 
   assert.equal(write.mock.calls.length, 0);
   stopPullRequestInventorySync();

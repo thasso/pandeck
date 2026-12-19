@@ -87,6 +87,15 @@ import {
   type PullRequestStoryProps,
 } from "./stories/worktree/PullRequests.stories.tsx";
 import {
+  Failed as ReviewDraftFailed,
+  FailedPhone as ReviewDraftFailedPhone,
+  Preparing as ReviewDraftPreparing,
+  PreparingPhone as ReviewDraftPreparingPhone,
+  Ready as ReviewDraftReady,
+  ReadyPhone as ReviewDraftReadyPhone,
+  ReviewDraftPreview,
+} from "./stories/worktree/PullRequestReviewDraft.stories.tsx";
+import {
   ChatPhoneLongContentStory,
   PhoneDark as LongContentPhoneDark,
 } from "./stories/chat/ChatPhoneLongContent.stories.tsx";
@@ -211,6 +220,24 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   ),
   "pull-requests--detail-merged-phone": () => (
     <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailMergedPhone)} />
+  ),
+  "pull-request-review-draft--preparing": () => (
+    <ReviewDraftPreview {...ReviewDraftPreparing.args} />
+  ),
+  "pull-request-review-draft--ready": () => (
+    <ReviewDraftPreview {...ReviewDraftReady.args} />
+  ),
+  "pull-request-review-draft--failed": () => (
+    <ReviewDraftPreview {...ReviewDraftFailed.args} />
+  ),
+  "pull-request-review-draft--preparing-phone": () => (
+    <ReviewDraftPreview {...ReviewDraftPreparingPhone.args} />
+  ),
+  "pull-request-review-draft--ready-phone": () => (
+    <ReviewDraftPreview {...ReviewDraftReadyPhone.args} />
+  ),
+  "pull-request-review-draft--failed-phone": () => (
+    <ReviewDraftPreview {...ReviewDraftFailedPhone.args} />
   ),
   "chat-activity-transcript--narrow-large-text": () => (
     <ChatActivityTranscript {...TranscriptNarrowLargeText.args} />

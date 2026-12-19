@@ -11,7 +11,6 @@ import type {
   CredentialProfileSummary,
   ModelOption,
   PullRequestInventoryItem,
-  PullRequestCheckoutOutcome,
   ServerMessage,
 } from "@assistant/shared";
 import type { UsageIndicator } from "@assistant/shared/usage";
@@ -87,13 +86,10 @@ class NoopObserver {
  * owns it for the panel and the page alike; the inspector stand-in calls it.
  */
 const reviewSeam = vi.hoisted(() => ({
-  onReview: undefined as
-    | ((
-        item: PullRequestInventoryItem,
-        id: string,
-        outcome: PullRequestCheckoutOutcome,
-      ) => void)
-    | undefined,
+  onReview: undefined as ((item: PullRequestInventoryItem) => void) | undefined,
+  /** Holds the review checkout's answer while a test looks at the draft. */
+  checkoutGate: undefined as Promise<void> | undefined,
+  checkouts: 0,
 }));
 
 vi.mock(
@@ -141,20 +137,7 @@ vi.mock("./components/objectInspectors.tsx", async (importOriginal) => {
     PullRequestInspector: () => (
       <button
         data-testid="fresh-pr-review"
-        onClick={() =>
-          reviewSeam.onReview?.(reviewFixture, "wt-reset", {
-            status: "already-current",
-            worktreeId: "wt-reset",
-            branch: "feature",
-            head: "test-head",
-            base: {
-              branch: "main",
-              pullRequestBase: "main",
-              matchesPullRequestBase: true,
-            },
-            taskIds: [],
-          })
-        }
+        onClick={() => reviewSeam.onReview?.(reviewFixture)}
       >
         Review pull request
       </button>
@@ -355,6 +338,26 @@ async function openNewSession(
       }
       if (String(url).endsWith("/api/pull-requests"))
         return json({ status: "ready", items: [], fetchedAt: 0 });
+      if (String(url).endsWith("/api/pull-requests/checkout")) {
+        reviewSeam.checkouts += 1;
+        await reviewSeam.checkoutGate;
+        return json({
+          number: 1,
+          headBranch: "feature",
+          outcome: {
+            status: "already-current",
+            worktreeId: "wt-reset",
+            branch: "feature",
+            head: "0123456789abcdef",
+            base: {
+              branch: "main",
+              pullRequestBase: "main",
+              matchesPullRequestBase: true,
+            },
+            taskIds: [],
+          },
+        });
+      }
       return json(projection(profiles, initial.modelsByProfile));
     }),
   );
@@ -1477,6 +1480,54 @@ describe("new-session account choice", () => {
     expect(refines).toHaveLength(1);
     expect(refines[0]).toMatchObject({ text: "tidy this up" });
     expect("requiresEnterprise" in refines[0]!).toBe(false);
+  });
+});
+
+describe("a pull request's review draft", () => {
+  it("opens at once, holds Send until the checkout is verified, then starts in it", async () => {
+    let release!: () => void;
+    reviewSeam.checkoutGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    reviewSeam.checkouts = 0;
+    try {
+      const socket = await openNewSession([PERSONAL]);
+      await act(async () => {
+        window.history.pushState(null, "", pullRequestPath(reviewFixture));
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await settle();
+      await click(
+        container!.querySelector<HTMLElement>(
+          '[data-testid="fresh-pr-review"]',
+        ),
+      );
+
+      // The editable draft is on screen while the checkout is still running.
+      expect(window.location.pathname).toBe("/sessions/create");
+      expect(reviewSeam.checkouts).toBe(1);
+      expect(container!.querySelector("textarea")?.value).toContain("#1");
+      expect(container!.textContent).toContain(
+        "Preparing the checkout of feature for #1",
+      );
+      const sendButton = () =>
+        container!.querySelector<HTMLButtonElement>(
+          'button[aria-label="Send message"]',
+        );
+      expect(sendButton()?.disabled).toBe(true);
+      await sendPrompt("Review it");
+      expect(firstSend(socket)).toBeUndefined();
+
+      await act(async () => release());
+      await settle();
+      expect(container!.textContent).toContain("Checkout ready:");
+      expect(sendButton()?.disabled).toBe(false);
+      await sendPrompt("Review it");
+      expect(firstSend(socket)).toMatchObject({ worktreeId: "wt-reset" });
+      expect(reviewSeam.checkouts).toBe(1);
+    } finally {
+      reviewSeam.checkoutGate = undefined;
+    }
   });
 });
 

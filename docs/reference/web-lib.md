@@ -793,21 +793,21 @@ capability logic.
   object dock), both review handoff directions (`/review`'s
   `startReviewSessionForSession` and the worktree comment draft's
   `startWorktreeReviewDraft`) and the Pull Requests view's Review
-  (`startPullRequestReviewDraft`, whose `pullRequestReviewContext` decides WHICH
-  Task from SERVER ids only, in three tiers: the checkout's own `taskIds` out of
-  the checkout answer, a Task claiming a session that runs in the checkout, then
-  the pull request's links. SEVERAL live candidates in a tier is ambiguity and
-  stops; NONE is a spent tier and hands over to the next, as the worktree rule
-  already did for an edge whose Tasks are all archived. The browser's lists
-  travel WITH their currency and answer only what they can: the middle tier is
-  the client-side rule, skipped unless both lists are fresh and with UNKNOWN
-  stopping the derivation rather than falling through; a FRESH Tasks list is the
-  live projection, so an id it does not hold is SPENT (an archived Task leaves
-  that list rather than carrying `archivedAt`, and staging it would link an
-  archived Task); a list that has not answered rules nothing out, and the chosen
-  id is then staged under the canonical `Task-<id>` label; and whose
-  `buildPullRequestReviewPrompt` names the pull request, its number, its
-  `base...head` range and its URL, because the agent lands in a checkout and
+  (`bindPullRequestReviewCheckout`, whose `pullRequestReviewContext` decides
+  WHICH Task from SERVER ids only, in three tiers: the checkout's own `taskIds`
+  out of the checkout answer, a Task claiming a session that runs in the
+  checkout, then the pull request's links. SEVERAL live candidates in a tier is
+  ambiguity and stops; NONE is a spent tier and hands over to the next, as the
+  worktree rule already did for an edge whose Tasks are all archived. The
+  browser's lists travel WITH their currency and answer only what they can: the
+  middle tier is the client-side rule, skipped unless both lists are fresh and
+  with UNKNOWN stopping the derivation rather than falling through; a FRESH
+  Tasks list is the live projection, so an id it does not hold is SPENT (an
+  archived Task leaves that list rather than carrying `archivedAt`, and staging
+  it would link an archived Task); a list that has not answered rules nothing
+  out, and the chosen id is then staged under the canonical `Task-<id>` label;
+  and whose `buildPullRequestReviewPrompt` names the pull request, its number,
+  its `base...head` range and its URL, because the agent lands in a checkout and
   that prose is all it has to tell which change it is looking at). It answers
   what Task / project / persona that session inherits, plus the `/review` draft
   text (`buildSessionReviewPrompt` — one editable paragraph naming the source
@@ -941,20 +941,21 @@ capability logic.
   `POST /api/pull-requests/checkout`. None is a worktree endpoint, so they are
   not in `worktrees.ts`; `hooks/usePullRequestInventory.ts` is the read's only
   caller, `components/pullRequest/usePullRequestMergeCleanup.tsx` the merge's
-  and `components/pullRequest/usePullRequestReview.tsx` the checkout's. The
-  checkout answers 200 with what it DID — created, updated, already-current, or
-  refused with its kind and reason — so a dirty or diverged checkout arrives as
-  data to render on the pull request rather than as a transport error. The merge
-  answers 200 with a PER-PHASE outcome — a cleanup that refused beside a merge
-  that landed — so only a refusal of the whole action throws. That refusal
-  throws `PullRequestApiError`, and the CLASS is the point: the endpoint reports
-  a landed merge as landed even when its own follow-up work fails, so an
-  answered refusal means nothing landed, while any other throw (no response, a
-  failed connection) leaves the outcome unknown — a distinction the surface has
-  to make and cannot make from message text. `checkPullRequestFromView` is the
-  read that ENDS that uncertainty (`POST /api/pull-requests/check`): it attempts
-  nothing, so unlike a re-issued merge it stays answerable once a guard has
-  turned against merging.
+  and `components/pullRequest/usePullRequestCheckout.tsx` (Create worktree) and
+  `usePullRequestReviewPreparation.ts` (Review) the checkout's. The checkout
+  answers 200 with what it DID — created, updated, already-current, or refused
+  with its kind and reason — so a dirty or diverged checkout arrives as data to
+  render on the pull request rather than as a transport error. The merge answers
+  200 with a PER-PHASE outcome — a cleanup that refused beside a merge that
+  landed — so only a refusal of the whole action throws. That refusal throws
+  `PullRequestApiError`, and the CLASS is the point: the endpoint reports a
+  landed merge as landed even when its own follow-up work fails, so an answered
+  refusal means nothing landed, while any other throw (no response, a failed
+  connection) leaves the outcome unknown — a distinction the surface has to make
+  and cannot make from message text. `checkPullRequestFromView` is the read that
+  ENDS that uncertainty (`POST /api/pull-requests/check`): it attempts nothing,
+  so unlike a re-issued merge it stays answerable once a guard has turned
+  against merging.
 - `worktreeRetire.ts` is the two rules a retirement's surface must not get
   wrong, shared by the worktree's Remove and the Pull Requests view's cleanup:
   which `refusalKind` `force` may answer (never `sessions`), and the outcome

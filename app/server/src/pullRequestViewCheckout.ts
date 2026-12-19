@@ -46,7 +46,7 @@ import {
   type GitHostingProvider,
 } from "./gitHosting.ts";
 import { pullRequestIdentityThrough } from "./pullRequestIdentity.ts";
-import { invalidatePullRequestInventorySnapshot } from "./pullRequestInventorySync.ts";
+import { joinWorktreeInPullRequestInventory } from "./pullRequestInventorySync.ts";
 import { withPullRequestMutation } from "./pullRequestMerge.ts";
 import type { CheckoutSide } from "./workers/placement.ts";
 import { checkoutSideOf } from "./worktrees/knowledgeCheckout.ts";
@@ -173,8 +173,15 @@ export interface PullRequestViewCheckoutOperations {
    * "no live Task", in exactly the sense a browser's fresh list means it.
    */
   taskIdsFor(worktreeId: string): string[];
-  /** Schedule the persisted inventory to pick up a changed local checkout. */
-  inventoryChanged?(): void;
+  /**
+   * Join the checkout in the persisted inventory now and schedule its rebuild.
+   * The HTTP answer no longer waits for that rebuild, so the join is what keeps
+   * a client's next local GET from missing the checkout.
+   */
+  inventoryChanged?(
+    request: PullRequestViewCheckoutRequest,
+    outcome: Exclude<PullRequestCheckoutOutcome, { status: "refused" }>,
+  ): void;
 }
 
 /**
@@ -302,7 +309,12 @@ const defaultOperations: PullRequestViewCheckoutOperations = {
     taskIdsForWorktree(worktreeId).filter(
       (taskId) => taskSummaryFor(taskId) !== null,
     ),
-  inventoryChanged: invalidatePullRequestInventorySnapshot,
+  inventoryChanged: (request, outcome) =>
+    joinWorktreeInPullRequestInventory(
+      request,
+      outcome.worktreeId,
+      outcome.taskIds,
+    ),
 };
 
 /** Test seam: the production git operations, for exercising them for real. */
@@ -349,7 +361,8 @@ export async function checkoutPullRequestFromView(
     "a review checkout",
     () => checkout(request, provider, main, rows, operations),
   );
-  if (response.outcome.status !== "refused") operations.inventoryChanged?.();
+  if (response.outcome.status !== "refused")
+    operations.inventoryChanged?.(request, response.outcome);
   return response;
 }
 
