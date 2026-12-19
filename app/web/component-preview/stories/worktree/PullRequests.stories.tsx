@@ -10,6 +10,7 @@ import { PullRequestBrowser } from "../../../src/components/PullRequestBrowser.t
 import { PullRequestActionsProvider } from "../../../src/components/pullRequest/PullRequestActions.tsx";
 import { PullRequestDetailPage } from "../../../src/components/pullRequest/PullRequestDetailPage.tsx";
 import {
+  pullRequestRowId,
   pullRequestTargetOf,
   type PullRequestJoinSources,
   type PullRequestTarget,
@@ -37,6 +38,7 @@ import {
   pandeck121Conversation,
   reviewConversation,
   reviewRequestedItem,
+  turnInventory,
   viewerReviewInventory,
   youApprovedConversation,
   youApprovedItem,
@@ -64,10 +66,15 @@ const localDetails = local["../../fixtures/local/details.json"] as
     }>
   | undefined;
 
+/** The row whose review draft is already staged: its button reads "Open review". */
+const stagedReview = turnInventory.find((item) => item.number === 433);
+const TURNS_REVIEWING = stagedReview ? pullRequestRowId(stagedReview) : null;
+
 type BrowserState =
   | "populated"
   | "your-review"
   | "following"
+  | "turns"
   | "real"
   | "loading"
   | "empty"
@@ -127,6 +134,8 @@ export interface PullRequestStoryProps {
   surface: "browser" | "detail";
   browserState: BrowserState;
   detailState: DetailState;
+  /** Opens the quiet "Other" group, which starts closed. */
+  openOther?: boolean;
 }
 
 function inventoryState(
@@ -139,6 +148,8 @@ function inventoryState(
       return ready(viewerReviewInventory);
     case "following":
       return ready(followingInventory);
+    case "turns":
+      return ready(turnInventory);
     case "real":
       return ready(localInventory?.items ?? pullRequestInventory);
     case "loading":
@@ -271,8 +282,13 @@ export function PullRequestStory({
   surface,
   browserState,
   detailState,
+  openOther = false,
 }: PullRequestStoryProps) {
   const [selected, setSelected] = useState<PullRequestTarget | null>(null);
+  // Seeded before the first render so the group reads it as its saved state.
+  useState(() => {
+    window.sessionStorage.setItem("list-group-open:other", String(openOther));
+  });
   const { item, conversation } = detailCase(detailState);
   const projects =
     browserState === "real" && localInventory
@@ -288,9 +304,11 @@ export function PullRequestStory({
             projects={projects}
             selected={selected}
             onOpen={setSelected}
+            onReview={() => {}}
+            reviewing={browserState === "turns" ? TURNS_REVIEWING : null}
             density="comfortable"
             idle={
-              browserState === "populated"
+              browserState === "populated" || browserState === "turns"
                 ? {
                     state: ready(idleWorktrees()),
                     fetchedAt: NOW,
@@ -349,6 +367,7 @@ const meta = {
         "populated",
         "your-review",
         "following",
+        "turns",
         "real",
         "loading",
         "empty",
@@ -405,6 +424,25 @@ export const BrowserFollowing: Story = {
 };
 export const BrowserFollowingPhone: Story = {
   args: { frameWidth: 390, browserState: "following" },
+  ...phone,
+};
+/**
+ * A realistic inbox: your turn, their turn, waiting on CI, done for now, team
+ * requests, a draft, an unknown review, a stale follow and cleanup.
+ */
+export const BrowserTurns: Story = {
+  args: { browserState: "turns" },
+};
+export const BrowserTurnsPhone: Story = {
+  args: { frameWidth: 390, browserState: "turns" },
+  ...phone,
+};
+/** The same inbox with the quiet "Other" group opened. */
+export const BrowserTurnsOther: Story = {
+  args: { browserState: "turns", openOther: true },
+};
+export const BrowserTurnsOtherPhone: Story = {
+  args: { frameWidth: 390, browserState: "turns", openOther: true },
   ...phone,
 };
 export const BrowserLoading: Story = { args: { browserState: "loading" } };

@@ -1,34 +1,22 @@
-import { memo, useCallback, useMemo, type ReactNode } from "react";
+import { memo, useCallback, useMemo } from "react";
 import {
-  Bookmark,
   ChevronDown,
+  CircleArrowRight,
   Eye,
-  History,
-  UserCheck,
-  Users,
+  Hourglass,
   Layers,
   CalendarDays,
   ListFilter,
   RefreshCw,
   CircleCheck,
   CircleDashed,
-  CircleDot,
   CircleX,
   FolderKanban,
-  GitBranch,
   GitMerge,
-  HardDrive,
   User,
   GitPullRequest,
   GitPullRequestClosed,
   GitPullRequestDraft,
-  GitCommitHorizontal,
-  MessageSquare,
-  MessageSquareDashed,
-  MessageSquareOff,
-  MessageSquareText,
-  MessageSquareX,
-  ThumbsUp,
 } from "lucide-react";
 import type {
   IdleWorktree,
@@ -47,25 +35,17 @@ import {
   DEFAULT_PULL_REQUEST_VIEW,
   pullRequestFilterCount,
   PULL_REQUEST_GROUPS,
+  PULL_REQUEST_REASON_FILTERS,
   reasonFilterActive,
   type PullRequestGroupBy,
   type PullRequestGroupId,
   type PullRequestListView,
-  type PullRequestReasonKind,
-  pullRequestCiState,
-  pullRequestReasons,
-  pullRequestReviewState,
-  pullRequestChangesRequestedBy,
-  pullRequestViewerReviewState,
-  type PullRequestViewerReviewState,
-  type PullRequestViewerReviewTone,
+  type PullRequestReasonFilterId,
   pullRequestRowId,
-  pullRequestStaleState,
   pullRequestStateLabel,
   pullRequestTargetOf,
+  pullRequestTurn,
   isPullRequestTarget,
-  type PullRequestCiTone,
-  type PullRequestReviewTone,
   type PullRequestTarget,
 } from "../lib/pullRequestInbox.ts";
 import {
@@ -109,74 +89,19 @@ interface RowProject {
   color: string;
 }
 
-const CI_CLASS: Record<PullRequestCiTone, string> = {
-  success: "text-success",
-  failure: "text-destructive",
-  pending: "text-primary",
-  error: "text-destructive",
-  none: "text-muted-foreground",
-  unknown: "text-muted-foreground",
+/** The explanatory line's tone, by turn: what asks something of you stands out. */
+const TURN_LINE_CLASS: Record<PullRequestGroupId, string> = {
+  "your-turn": "font-medium text-primary",
+  "their-turn": "text-muted-foreground",
+  "waiting-on-ci": "text-muted-foreground",
+  done: "text-success",
+  other: "text-muted-foreground",
+  cleanup: "text-muted-foreground",
 };
 
-/**
- * YOUR review on a row, apart from the aggregate chip: shown only when the
- * provider sent evidence and it says something — `none` is the review reason
- * badge's business, and a provider without evidence (Forgejo) stays quiet.
- * Labels stay short because one overlong signal compacts the whole line to
- * icons; the full sentence is the tooltip.
- */
-const VIEWER_REVIEW_SIGNAL: Partial<
-  Record<
-    PullRequestViewerReviewTone,
-    { className: string; icon: typeof MessageSquare; short: string }
-  >
-> = {
-  "changes-requested": {
-    className: "text-destructive",
-    icon: MessageSquareX,
-    short: "You: changes",
-  },
-  approved: {
-    className: "text-success",
-    icon: ThumbsUp,
-    short: "You: approved",
-  },
-  commented: {
-    className: "text-muted-foreground",
-    icon: MessageSquareText,
-    short: "You: commented",
-  },
-  dismissed: {
-    className: "text-muted-foreground",
-    icon: MessageSquareOff,
-    short: "You: dismissed",
-  },
-  unknown: {
-    className: "text-muted-foreground",
-    icon: MessageSquareDashed,
-    short: "You: unknown",
-  },
-};
-
-/**
- * The aggregate chip's tooltip, told apart from your own review where the
- * evidence allows: it counts your change request too.
- */
-function aggregateChangesTitle(viewer: PullRequestViewerReviewState): string {
-  const by = pullRequestChangesRequestedBy(viewer);
-  if (by === "including-you")
-    return "Changes requested — your own request counts here";
-  if (by === "others") return "Changes requested by another reviewer";
-  return "Changes requested";
-}
-
-const REVIEW_CLASS: Record<PullRequestReviewTone, string> = {
-  "changes-requested": "text-destructive",
-  unresolved: "text-warning",
-  requested: "text-primary",
-  clear: "text-success",
-  unknown: "text-muted-foreground",
-};
+const GROUP_TITLE = Object.fromEntries(
+  PULL_REQUEST_GROUPS.map((group) => [group.id, group.title]),
+) as Record<PullRequestGroupId, string>;
 
 /**
  * The state glyph, which is also the row's leading identity: an open pull
@@ -211,125 +136,59 @@ function StateIcon({ item }: { item: PullRequestInventoryItem }) {
 }
 
 /**
- * Each reason's badge tone: a review asked of you SOLID — someone is blocked
- * on it — an assignment in the attention tint, yours in blue, your teams
- * neutral.
- */
-const REASON_BADGE_CLASS: Record<PullRequestReasonKind, string> = {
-  "review-requested": "border-transparent bg-primary text-primary-foreground",
-  assignee: "border-primary/40 bg-primary/10 text-primary",
-  // The theme's `info` blue: green is taken by Merged, and the other two
-  // hues the theme has (warning, destructive) mean trouble.
-  author: "w-16 justify-center border-info/40 bg-info/12 text-info",
-  // The same blue and the same width as "mine", outlined rather than filled:
-  // yours through a team, one step removed from yours.
-  "team-review": "w-16 justify-center border-info/40 text-info",
-  // Outlined in the review tone: what was asked of you, no longer asked.
-  following: "border-primary/40 text-primary",
-  "local-worktree": "",
-};
-
-/** The same glyphs the reason groups carry, so a compacted badge still reads. */
-const REASON_BADGE_ICON: Record<PullRequestReasonKind, typeof Layers> = {
-  "review-requested": Eye,
-  author: User,
-  assignee: UserCheck,
-  "team-review": Users,
-  following: Bookmark,
-  "local-worktree": HardDrive,
-};
-
-/**
- * A short signal on the row's bottom line: icon plus one or two words. The
- * words go first when the line is tight (`ListRow`), the icon stays.
- */
-function Signal({
-  className,
-  icon,
-  label,
-  title,
-}: {
-  className: string;
-  icon: ReactNode;
-  label: string;
-  title?: string | undefined;
-}) {
-  return (
-    <span
-      className={`session-status-responsive-badge flex shrink-0 items-center gap-1 ${className}`}
-      title={title ?? label}
-    >
-      {icon}
-      <span className="session-status-badge-label">{label}</span>
-    </span>
-  );
-}
-
-function CiIcon({ tone }: { tone: PullRequestCiTone }) {
-  const size = 12;
-  if (tone === "success") return <CircleCheck size={size} aria-hidden />;
-  if (tone === "failure" || tone === "error")
-    return <CircleX size={size} aria-hidden />;
-  if (tone === "pending") return <CircleDashed size={size} aria-hidden />;
-  return <CircleDot size={size} aria-hidden />;
-}
-
-/**
- * One row, in the attention inbox's three rows: context with the age, identity
- * with the state in the leading slot, then signals. Memoized and id-taking by
- * the rule in `components/CLAUDE.md`: it closes over nothing from the list and
- * its handler receives the target, so the browser can hand every row the same
- * stable callback.
+ * One row: project, author and age; `#number` and title; then ONE line saying
+ * whose turn it is and why, an actionable blocker as one labelled chip, and
+ * the one real action where there is one. Everything else — branch, local
+ * checkout, other reasons, routine CI — is the detail page's. Words, never
+ * bare icons: the line truncates rather than collapsing to glyphs.
+ *
+ * Memoized and id-taking by the rule in `components/CLAUDE.md`: its handlers
+ * receive the target or item, so every row gets the same stable callbacks.
  */
 const PullRequestRow = memo(function PullRequestRow({
   item,
   project,
   active,
   density,
+  reviewing,
   onOpen,
+  onReview,
   onFocusSibling,
 }: {
   item: PullRequestInventoryItem;
   project?: RowProject | undefined;
   active: boolean;
   density: RowDensity;
+  /** This pull request's review draft is the one staged (B1). */
+  reviewing: boolean;
   onOpen: (target: PullRequestTarget) => void;
+  onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
   onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
 }) {
-  const ci = pullRequestCiState(item);
-  const review = pullRequestReviewState(item);
-  const viewer = pullRequestViewerReviewState(item);
-  // A known comment with an unknown standing decision says so, not just
-  // "You commented".
-  const viewerTitle = viewer.standingUnknown
-    ? `${viewer.label} — ${viewer.standingUnknown}`
-    : viewer.label;
-  const viewerSignal = viewer.evidence
-    ? VIEWER_REVIEW_SIGNAL[viewer.tone]
-    : undefined;
   const state = pullRequestStateLabel(item);
-  const open = item.state === "open";
-  const stale = pullRequestStaleState(item);
-  // Why it is yours, leading the signals: what involves YOU personally (a
-  // review asked of you, a pull request you opened, an assignment) first and
-  // in the attention tone, then your teams. Shown whatever the grouping, since
-  // a group heading names only one reason.
-  const askedOf = pullRequestReasons(item).filter(
-    (reason) => reason.kind !== "local-worktree",
-  );
+  const turn = pullRequestTurn(item);
+  const lineClass =
+    turn.kind === "stale"
+      ? "text-warning"
+      : item.state === "merged"
+        ? "text-success"
+        : TURN_LINE_CLASS[turn.group];
+  const author = item.mine ? "you" : item.author;
+  const reviewLabel = reviewing ? "Open review" : "Review";
   return (
     <ListRow
       rowProps={{
         "data-pull-request-row": "",
         "data-list-row-id": pullRequestRowId(item),
         "data-pull-request-row-active": active ? "true" : undefined,
+        "data-pull-request-turn": turn.group,
       }}
-      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}${open && viewerSignal ? `, ${viewerTitle}` : ""}${open && viewer.headChanged ? ", head changed since your review" : ""}${stale ? `, ${stale.label}` : ""}`}
+      ariaLabel={`Pull request #${item.number} ${item.title} — ${GROUP_TITLE[turn.group]}: ${turn.line}${turn.blocker ? `, ${turn.blocker}` : ""}`}
       active={active}
       density={density}
       onOpen={() => onOpen(pullRequestTargetOf(item))}
       onFocusSibling={onFocusSibling}
-      // Context: where it lives and whose it is. Only the branch shortens.
+      // Context: where it lives and whose it is.
       context={
         <>
           {project ? (
@@ -346,22 +205,15 @@ const PullRequestRow = memo(function PullRequestRow({
               <span className="min-w-0 truncate">{project.key}</span>
             </span>
           ) : null}
-          {!item.mine && item.author ? (
+          {author ? (
             <span
-              className="flex shrink-0 items-center gap-1"
-              title={`Opened by ${item.author}`}
+              className="flex min-w-0 items-center gap-1"
+              title={`Opened by ${item.author ?? author}`}
             >
               <User size={12} className="shrink-0" aria-hidden />
-              {item.author}
+              <span className="min-w-0 truncate">{author}</span>
             </span>
           ) : null}
-          <span
-            className="flex min-w-0 max-w-max flex-1 basis-0 items-center gap-1"
-            title={item.headBranch}
-          >
-            <GitBranch size={12} className="shrink-0" aria-hidden />
-            <span className="min-w-0 truncate">{item.headBranch}</span>
-          </span>
         </>
       }
       age={item.updatedAt ? relativeTime(item.updatedAt) : undefined}
@@ -375,125 +227,45 @@ const PullRequestRow = memo(function PullRequestRow({
           {item.title}
         </>
       }
-      // Signals, in drop order: why it is yours, what blocks it, then CI and
-      // review.
+      // ONE line: it truncates, it never compacts to unlabeled icons.
       signals={
-        <>
-          {askedOf.map((reason) => {
-            const Icon = REASON_BADGE_ICON[reason.kind];
-            return (
-              <Badge
-                key={reason.kind}
-                variant="outline"
-                title={reason.label}
-                className={`session-status-responsive-badge max-w-32 ${REASON_BADGE_CLASS[reason.kind]}`}
-              >
-                <Icon aria-hidden />
-                <span className="session-status-badge-label truncate">
-                  {reason.short}
-                </span>
-              </Badge>
-            );
-          })}
-          {/* Last-known facts, never a confident answer: right after why it
-              is yours, so it is the last thing to compact away. */}
-          {stale ? (
-            <Signal
-              className="text-warning"
-              icon={<History size={12} aria-hidden />}
-              label={stale.short}
-              title={stale.label}
-            />
-          ) : null}
-          {!open ? (
-            <Signal
-              className={
-                item.state === "merged" ? "text-success" : "text-destructive"
-              }
-              icon={<StateIcon item={item} />}
-              label={item.state === "merged" ? "Merged" : "Closed"}
-            />
-          ) : null}
-          {item.draft ? (
-            // Amber: not ready yet — the warning tint the app uses for that.
-            <Badge
-              variant="outline"
-              title="Draft"
-              className="session-status-responsive-badge border-warning/40 bg-warning-soft text-warning"
-            >
-              <GitPullRequestDraft aria-hidden />
-              <span className="session-status-badge-label">Draft</span>
-            </Badge>
-          ) : null}
-          {open && item.mergeable === false ? (
-            <Signal
-              className="text-destructive"
-              icon={<GitMerge size={12} aria-hidden />}
-              label="Conflicts"
-            />
-          ) : null}
-          {open &&
-          (review.tone === "changes-requested" ||
-            review.tone === "unresolved") ? (
-            <Signal
-              className={REVIEW_CLASS[review.tone]}
-              icon={<MessageSquare size={12} aria-hidden />}
-              label={
-                review.tone === "changes-requested"
-                  ? "Changes requested"
-                  : review.label.replace(" unresolved", "")
-              }
-              title={
-                review.tone === "changes-requested"
-                  ? aggregateChangesTitle(viewer)
-                  : review.label
-              }
-            />
-          ) : null}
-          {/* YOUR review, apart from the aggregate chip before it. */}
-          {open && viewerSignal ? (
-            <Signal
-              className={viewerSignal.className}
-              icon={<viewerSignal.icon size={12} aria-hidden />}
-              label={viewerSignal.short}
-              title={viewerTitle}
-            />
-          ) : null}
-          {open && viewer.headChanged ? (
-            <Signal
-              className="text-warning"
-              icon={<GitCommitHorizontal size={12} aria-hidden />}
-              label="Head changed"
-              title="Head changed since your review"
-            />
-          ) : null}
-        </>
+        <span
+          className={`min-w-0 flex-1 basis-0 truncate ${lineClass}`}
+          title={turn.line}
+          data-pull-request-turn-line=""
+        >
+          {turn.line}
+        </span>
       }
-      // The bottom line closes on what is true of THIS machine and of the
-      // head: a local checkout, then CI — as the age closes the top line.
+      pinned={
+        turn.blocker ? (
+          <Badge
+            variant="outline"
+            title={turn.blocker}
+            className="border-destructive/40 text-destructive"
+          >
+            <CircleX aria-hidden />
+            {turn.blocker}
+          </Badge>
+        ) : undefined
+      }
       trailing={
-        item.worktreeId || open ? (
-          <span className="flex items-center gap-2.5">
-            {item.worktreeId ? (
-              // The one relation a ROW states: a checkout on this machine,
-              // which is what makes it actionable from here.
-              <Signal
-                className="text-foreground"
-                icon={<HardDrive size={12} aria-hidden />}
-                label="local"
-                title="A local worktree holds this branch"
-              />
-            ) : null}
-            {open ? (
-              <Signal
-                className={CI_CLASS[ci.tone]}
-                icon={<CiIcon tone={ci.tone} />}
-                // The icon and its colour say how CI went; the word only says
-                // what the glyph is about. The full sentence is the tooltip.
-                label="CI"
-                title={ci.label}
-              />
-            ) : null}
+        turn.action === "review" && onReview ? (
+          <span
+            className="flex"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <Button
+              variant="outline"
+              size="xs"
+              aria-label={`${reviewLabel} #${item.number}`}
+              onClick={() => onReview(item)}
+            >
+              <Eye />
+              {reviewLabel}
+            </Button>
           </span>
         ) : undefined
       }
@@ -518,6 +290,13 @@ interface Props {
   idle?: IdleWorktreesProps | undefined;
   /** Grouping and filters, from the bar above (`PullRequestListToolbar`). */
   listView?: PullRequestListView | undefined;
+  /**
+   * Review: open the draft and prepare its checkout (the App's
+   * `usePullRequestReviewPreparation`). Absent = rows offer no Review.
+   */
+  onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
+  /** The row id whose review draft is staged, which then offers "Open review". */
+  reviewing?: string | null | undefined;
 }
 
 /** What the browser needs to draw and act on idle worktrees. */
@@ -557,6 +336,8 @@ export function PullRequestBrowser({
   onOpen,
   idle,
   listView: listViewProp,
+  onReview,
+  reviewing,
 }: Props) {
   useShortcuts(PULL_REQUEST_SHORTCUTS);
   const listView = listViewProp ?? DEFAULT_PULL_REQUEST_VIEW;
@@ -642,6 +423,8 @@ export function PullRequestBrowser({
             selected={selected}
             density={density}
             onOpen={onOpen}
+            onReview={onReview}
+            reviewing={reviewing ?? null}
             onFocusSibling={handleFocusSibling}
           />
         )}
@@ -688,6 +471,8 @@ function InventoryRows({
   selected,
   density,
   onOpen,
+  onReview,
+  reviewing,
   onFocusSibling,
 }: {
   inventory: LoadState<PullRequestInventoryItem[]>;
@@ -699,6 +484,8 @@ function InventoryRows({
   selected: PullRequestTarget | null | undefined;
   density: RowDensity;
   onOpen: (target: PullRequestTarget) => void;
+  onReview: ((item: PullRequestInventoryItem) => void) | undefined;
+  reviewing: string | null;
   onFocusSibling: (delta: 1 | -1) => void;
 }) {
   const error = errorOf(inventory);
@@ -713,7 +500,7 @@ function InventoryRows({
         <EmptyBox>
           {filtered
             ? "No pull requests match these filters."
-            : "No pull requests need you right now. Ones you open, are assigned or asked to review (yourself or through a team), and merged ones still checked out locally appear here."}
+            : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
         </EmptyBox>
       ) : null}
 
@@ -726,7 +513,9 @@ function InventoryRows({
             // All FOUR components, or two rows highlight as one.
             active={isPullRequestTarget(item, selected)}
             density={density}
+            reviewing={reviewing === pullRequestRowId(item)}
             onOpen={onOpen}
+            onReview={onReview}
             onFocusSibling={onFocusSibling}
           />
         ));
@@ -758,7 +547,7 @@ function InventoryRows({
                   aria-hidden
                 />
               ) : (
-                <ReasonIcon id={group.id} />
+                <TurnIcon id={group.id} />
               )
             }
             // The open pull request must stay visible in its list.
@@ -774,19 +563,19 @@ function InventoryRows({
   );
 }
 
-const REASON_ICON: Record<string, typeof Layers> = {
-  "needs-review": Eye,
-  following: Bookmark,
-  yours: User,
-  assigned: UserCheck,
-  "team-review": Users,
+const TURN_ICON: Record<string, typeof Layers> = {
+  "your-turn": CircleArrowRight,
+  "their-turn": Hourglass,
+  "waiting-on-ci": CircleDashed,
+  done: CircleCheck,
+  other: Layers,
   cleanup: GitMerge,
 };
 
-function ReasonIcon({ id }: { id: string }) {
+function TurnIcon({ id }: { id: string }) {
   const Icon = id.startsWith("date:")
     ? CalendarDays
-    : (REASON_ICON[id] ?? Layers);
+    : (TURN_ICON[id] ?? Layers);
   return <Icon size={14} className="shrink-0" aria-hidden />;
 }
 
@@ -794,10 +583,10 @@ const GROUP_BY_META: Record<
   PullRequestGroupBy,
   { label: string; Icon: typeof Layers; title: string }
 > = {
-  reason: {
-    label: "By reason",
-    Icon: Layers,
-    title: "Why each is yours: review requests first, cleanup last",
+  turn: {
+    label: "By turn",
+    Icon: CircleArrowRight,
+    title: "Whose move it is: your turn first, cleanup last",
   },
   project: {
     label: "By project",
@@ -1020,7 +809,7 @@ function PullRequestFilterFields({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      <PropertyLabel>Show</PropertyLabel>
+      <PropertyLabel>Listed for</PropertyLabel>
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
@@ -1037,31 +826,31 @@ function PullRequestFilterFields({
             className={`min-w-0 truncate ${reasonsFiltered ? "" : "text-muted-foreground"}`}
           >
             {reasonsFiltered
-              ? PULL_REQUEST_GROUPS.filter((group) =>
-                  view.reasons.includes(group.id),
+              ? PULL_REQUEST_REASON_FILTERS.filter((reason) =>
+                  view.reasons.includes(reason.id),
                 )
-                  .map((group) => group.title)
+                  .map((reason) => reason.title)
                   .join(", ") || "Nothing"
               : "Every reason"}
           </span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-56">
-          {PULL_REQUEST_GROUPS.map((group) => (
+          {PULL_REQUEST_REASON_FILTERS.map((reason) => (
             <DropdownMenuCheckboxItem
-              key={group.id}
-              checked={view.reasons.includes(group.id)}
+              key={reason.id}
+              checked={view.reasons.includes(reason.id)}
               closeOnClick={false}
               onCheckedChange={(checked) =>
                 onChange({
                   reasons: checked
-                    ? [...view.reasons, group.id]
+                    ? [...view.reasons, reason.id]
                     : view.reasons.filter(
-                        (id: PullRequestGroupId) => id !== group.id,
+                        (id: PullRequestReasonFilterId) => id !== reason.id,
                       ),
                 })
               }
             >
-              {group.title}
+              {reason.title}
             </DropdownMenuCheckboxItem>
           ))}
         </DropdownMenuContent>

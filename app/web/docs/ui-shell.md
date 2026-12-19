@@ -866,24 +866,27 @@ keeps the position rather than finding the replacement at its default one.
 
 The browser lists what wants something from you, never a repository's whole open
 list (that is the Project page). A toolbar above it groups and filters, like the
-Tasks list: group by reason (the default), by project or by date of the last
-update; filter by project, by reason and by hiding drafts. The choices are
-browser-local preferences. The bar's `⋯` holds **Refresh**, with the shown
-answer's age as its hint (`docs/pull-requests.md`, The Pull Requests view); the
-detail page offers the same Refresh among its object actions. By reason, the
-groups are, in this order:
+Tasks list: group by turn (the default), by project or by date of the last
+update; filter by project, by the reasons a pull request is listed for (review
+requested, following, yours, assigned, team, cleanup) and by hiding drafts. The
+choices are browser-local preferences. The bar's `⋯` holds **Refresh**, with the
+shown answer's age as its hint (`docs/pull-requests.md`, The Pull Requests
+view); the detail page offers the same Refresh among its object actions. By
+turn, the groups answer "whose move is it", in this order:
 
-1. **Needs your review** — your review was requested. It leads because somebody
-   else is blocked on it, and a review request outranks your own authorship on
-   the same pull request.
-2. **Yours** — the ones you opened, with drafts marked rather than hidden.
-3. **Assigned to you** — you are an assignee.
-4. **Team review requests** — a team you are in was asked to review. It starts
-   folded: a CODEOWNERS rule can request a team on every pull request of a
-   repository.
-5. **Needs cleanup** — merged or closed, with a local worktree still holding the
+1. **Your turn** — a review to give or give again, or your own pull request
+   needing feedback addressed, CI fixed or conflicts resolved.
+2. **Their turn** — you requested changes on this head, or yours waits for
+   review.
+3. **Waiting on CI** — yours, and the running CI is all that blocks it.
+4. **Done for now** — you approved this exact head.
+5. **Other** — team-only requests, drafts, stale follows and anything the
+   evidence cannot decide. It starts folded and is never counted as yours.
+6. **Needs cleanup** — merged or closed, with a local worktree still holding the
    head branch. The checkout is what is left to deal with, and it is what keeps
    a finished pull request visible until it is gone.
+
+The exact rules are the classifier's (`docs/pull-requests.md`).
 
 Every group is a `ListGroupSection` band: sticky, collapsible, its open state
 remembered for the tab. The same band divides Tasks Focus and the Backlog
@@ -904,31 +907,30 @@ worktree publishing to a `pushurl` fork). Addressing on project and number would
 give two rows one URL, highlight both, and open whichever came first.
 
 A row is a `common/ListRow`, shared with the attention inbox, using three rows:
-the project, the author when it is not you, and the head branch, with the age
-closing the line; `#number` and the title under the state glyph; then the
-signals. The signals lead with WHY it is yours — **review**, **mine**,
-**assigned**, **team**, each with its group's icon — then merged or closed,
-draft, conflicts and an open review, with the local-checkout mark and CI closing
-the line on the right. When the line is too narrow every signal drops its words
-and keeps its icon before any signal is dropped. The whole vocabulary
-distinguishes UNKNOWN from a negative answer, because absence on the wire means
-the provider was not reached: an unread CI reads as unknown, never as passing,
-and an unread review as unknown, never as agreement. Threads are only counted
-when the provider actually counted them.
+the project and the author ("you" for your own), with the age closing the line;
+`#number` and the title under the state glyph; then ONE line saying whose turn
+it is and why, an actionable blocker (failing CI, conflicts) as one compact
+chip, and at most one action, **Review** or **Open review**. The branch, the
+local checkout, the other reasons and routine CI live on the detail page, so the
+row reads the same at a 320 px rail and a 390 px phone instead of compacting
+into unlabeled icons. The line distinguishes UNKNOWN from a negative answer,
+because absence on the wire means the provider was not reached: an unread review
+reads as unknown and files under Other, never as done.
 
 One pull request opens at
 `/pull-requests/:projectId/:provider/:repositoryKey/:number` — the detail page.
 The repository key (`owner/repo`) is ONE percent-encoded segment, because it is
 a single opaque identifier rather than two path components, and a provider this
-build does not have is rejected rather than parsed. It states the provider's
-answer (checks, review, mergeability, the exact head) and the local objects the
-pull request is joined to: the worktree with its dirt and drift and a link into
-its changes, the sessions — each in its whole spawn tree, so the coordinator and
-the peers beside a linked session show too — and the linked Tasks. Below those
-it renders the conversation read (`docs/pull-requests.md`): the description, the
-individual checks, the timeline of comments and reviews, and the review threads,
-each block with its own load state. A `mergeable: null` is the provider still
-computing and says so; it is never rendered as a conflict.
+build does not have is rejected rather than parsed. Its first line is the row's
+whose-turn line. It states the provider's answer (checks, review, mergeability,
+the exact head) and the local objects the pull request is joined to: the
+worktree with its dirt and drift and a link into its changes, the sessions —
+each in its whole spawn tree, so the coordinator and the peers beside a linked
+session show too — and the linked Tasks. Below those it renders the conversation
+read (`docs/pull-requests.md`): the description, the individual checks, the
+timeline of comments and reviews, and the review threads, each block with its
+own load state. A `mergeable: null` is the provider still computing and says so;
+it is never rendered as a conflict.
 
 The joins keep four answers apart, because the ids are authoritative and the
 lists that resolve them are not. No ids is the only "none" the page may claim —

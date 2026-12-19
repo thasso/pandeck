@@ -255,6 +255,10 @@ interface Props {
   selectedPullRequest?: PullRequestTarget | null;
   /** Open one pull request's detail route. */
   onOpenPullRequest: (target: PullRequestTarget) => void;
+  /** A row's Review: open the draft and prepare its checkout. */
+  onReviewPullRequest?: ((item: PullRequestInventoryItem) => void) | undefined;
+  /** The row id whose review draft is staged ("Open review"). */
+  reviewingPullRequest?: string | null | undefined;
   /** Worktree id currently open in the detail route, for highlighting. */
   selectedWorktreeId?: string | null;
   selectedWorktreeFile?: SelectedWorktreeFile | undefined;
@@ -547,6 +551,8 @@ function SidebarImpl({
   idleWorktrees,
   selectedPullRequest,
   onOpenPullRequest,
+  onReviewPullRequest,
+  reviewingPullRequest,
   selectedWorktreeId,
   selectedWorktreeFile,
   knowledgeEnabled = true,
@@ -1070,6 +1076,8 @@ function SidebarImpl({
               density={browserRowDensity(mobile)}
               idle={idleWorktrees}
               listView={pullRequestListView}
+              onReview={onReviewPullRequest}
+              reviewing={reviewingPullRequest}
             />
           ) : section === "schedules" ? (
             <SchedulesBrowser

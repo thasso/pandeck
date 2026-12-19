@@ -64,6 +64,8 @@ function pr(
     mine: true,
     reviewRequested: false,
     state: "open",
+    // Read and unobjected: yours, waiting for review (their turn).
+    review: { changesRequested: false },
     sessionIds: [],
     taskIds: [],
     ...patch,
@@ -96,12 +98,12 @@ describe("PullRequestBrowser", () => {
     expect(el.querySelector("[data-pull-request-row]")).toBeNull();
   });
 
-  it("names the groups in order and puts a review request first", () => {
+  it("groups by whose turn it is, your turn first and cleanup last", () => {
     const el = render(
       <PullRequestBrowser
         inventory={ready([
           pr({ number: 1, updatedAt: 100 }),
-          pr({ number: 2, reviewRequested: true, updatedAt: 1 }),
+          pr({ number: 2, mine: false, reviewRequested: true, updatedAt: 1 }),
           pr({ number: 3, state: "merged", worktreeId: "wt", updatedAt: 500 }),
         ])}
         onReload={NOOP}
@@ -114,7 +116,7 @@ describe("PullRequestBrowser", () => {
       [...el.querySelectorAll("h2")].map((node) =>
         node.textContent?.replace(/\d+$/, ""),
       ),
-    ).toEqual(["Needs your review", "Yours", "Needs cleanup"]);
+    ).toEqual(["Your turn", "Their turn", "Needs cleanup"]);
     // …and the freshest pull request of all does not jump the groups.
     expect(
       [...el.querySelectorAll("[data-pull-request-row]")].map((node) =>
@@ -127,22 +129,14 @@ describe("PullRequestBrowser", () => {
     ]);
   });
 
-  it("keeps followed pull requests in Following, marking last-known ones", () => {
+  it("counts each group's rows in its header, the quiet group too", () => {
     const el = render(
       <PullRequestBrowser
         inventory={ready([
-          pr({ number: 5, reviewRequested: true, updatedAt: 1 }),
-          pr({
-            number: 6,
-            mine: false,
-            followed: { since: 1, reasons: ["reviewed"] },
-          }),
-          pr({
-            number: 7,
-            mine: false,
-            followed: { since: 1, reasons: ["reviewed"], unlisted: true },
-            stale: { observedAt: Date.now() - 3_600_000, reason: "failed" },
-          }),
+          pr({ number: 1, review: { changesRequested: true } }),
+          pr({ number: 2, mine: false, reviewRequested: true }),
+          pr({ number: 3, mine: false, teamReviewRequests: ["core"] }),
+          pr({ number: 4, draft: true }),
         ])}
         onReload={NOOP}
         projects={PROJECTS}
@@ -151,34 +145,13 @@ describe("PullRequestBrowser", () => {
       />,
     );
     expect(
-      [...el.querySelectorAll("h2")].map((node) =>
-        node.textContent?.replace(/\d+$/, ""),
-      ),
-    ).toEqual(["Needs your review", "Following"]);
-    const row = (number: number) =>
-      el.querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${number}"]`)!;
-    expect(row(6).textContent).toContain("following");
-    expect(row(6).textContent).not.toContain("Last known");
-    expect(row(7).textContent).toContain("Last known 1h");
+      [...el.querySelectorAll("h2")].map((node) => node.textContent),
+    ).toEqual(["Your turn2", "Other2"]);
+    // Other starts closed: its rows are not drawn until it is opened.
+    expect(el.querySelectorAll("[data-pull-request-row]")).toHaveLength(2);
   });
 
-  it("marks a local checkout and a draft on the row", () => {
-    const el = render(
-      <PullRequestBrowser
-        inventory={ready([pr({ number: 4, draft: true, worktreeId: "wt-4" })])}
-        onReload={NOOP}
-        projects={PROJECTS}
-        onOpen={NOOP}
-        density="tight"
-      />,
-    );
-    const row = el.querySelector("[data-pull-request-row]")!;
-    expect(row.textContent).toContain("Draft");
-    expect(row.textContent).toContain("local");
-    expect(row.textContent).toContain("PA");
-  });
-
-  it("states your own review apart from the aggregate chip", () => {
+  it("says whose turn in ONE line of words, with a blocker chip and no badges", () => {
     const head = "b".repeat(40);
     const changes = {
       id: "r1",
@@ -186,122 +159,170 @@ describe("PullRequestBrowser", () => {
       submittedAt: 1,
       commitSha: "a".repeat(40),
     };
-    const approved = { ...changes, id: "r2", verdict: "approved" as const };
     const el = render(
       <PullRequestBrowser
         inventory={ready([
           pr({
             number: 1,
+            provider: "github",
             mine: false,
-            reviewRequested: true,
+            author: "lee",
+            reviewRequested: false,
             headSha: head,
             review: { changesRequested: true },
             viewerReview: { login: "me", latest: changes, standing: changes },
+            followed: { since: 1, reasons: ["reviewed"] },
+            worktreeId: "wt-1",
           }),
           pr({
             number: 2,
+            provider: "github",
             mine: false,
-            reviewRequested: true,
+            author: "alex",
             headSha: changes.commitSha,
             review: { changesRequested: true },
-            viewerReview: { login: "me", latest: approved, standing: approved },
+            viewerReview: { login: "me", latest: changes, standing: changes },
+            followed: { since: 1, reasons: ["reviewed"] },
           }),
           pr({
             number: 3,
-            mine: false,
-            reviewRequested: true,
-            review: { changesRequested: false },
-            viewerReview: { login: "me", incomplete: "truncated" },
-          }),
-          // Forgejo: no evidence, so the row claims nothing about you.
-          pr({
-            number: 4,
-            mine: false,
-            reviewRequested: true,
-            review: { changesRequested: true },
+            ci: { state: "failure", total: 4 },
+            mergeable: false,
           }),
         ])}
         onReload={NOOP}
         projects={PROJECTS}
         onOpen={NOOP}
+        onReview={NOOP}
         density="comfortable"
       />,
     );
     const row = (n: number) =>
-      el.querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!;
-    expect(row(1).textContent).toContain("Changes requested");
-    expect(row(1).textContent).toContain("You: changes");
-    expect(
-      row(1).querySelector('[title="You requested changes"]'),
-    ).not.toBeNull();
-    expect(row(1).textContent).toContain("Head changed");
-    expect(
-      row(1).querySelector(
-        '[title="Changes requested — your own request counts here"]',
-      ),
-    ).not.toBeNull();
-    expect(row(2).textContent).toContain("You: approved");
-    expect(row(2).textContent).not.toContain("Head changed");
-    expect(
-      row(2).querySelector('[title="Changes requested by another reviewer"]'),
-    ).not.toBeNull();
-    expect(row(3).textContent).toContain("You: unknown");
-    expect(row(4).textContent).not.toMatch(/You:|Your review/);
+      el.querySelector(`[data-list-row-id$="#acme/pa#${n}"]`)!;
+    const line = (n: number) =>
+      row(n).querySelector("[data-pull-request-turn-line]")!.textContent;
+    expect(line(1)).toBe("Head changed since you requested changes");
+    expect(line(2)).toBe("You requested changes · waiting for alex");
+    expect(line(3)).toBe("Fix CI");
+    expect(row(3).textContent).toContain("Conflicts");
+    expect(row(3).textContent).toContain("you");
+    expect(row(1).textContent).toContain("lee");
+    // Branch, local checkout, reasons and routine CI are the page's.
+    for (const n of [1, 2, 3]) {
+      expect(row(n).textContent).not.toContain(`branch-${n}`);
+      expect(row(n).textContent).not.toMatch(/local|following|mine|CI$/);
+    }
+    expect(row(1).getAttribute("aria-label")).toBe(
+      "Pull request #1 Pull request 1 — Your turn: Head changed since you requested changes",
+    );
+    expect(row(3).getAttribute("aria-label")).toBe(
+      "Pull request #3 Pull request 3 — Your turn: Fix CI, Conflicts",
+    );
   });
 
-  it("does not call a change request another reviewer's while your standing verdict is unknown", () => {
-    const comment = {
+  it("offers Review on a review that is your turn, and Open review on the staged one", () => {
+    const reviewed: number[] = [];
+    const opened: number[] = [];
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 1, mine: false, reviewRequested: true }),
+          pr({ number: 2, mine: false, reviewRequested: true }),
+          pr({ number: 3 }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={(target) => opened.push(target.number)}
+        onReview={(item) => reviewed.push(item.number)}
+        reviewing="pa#forgejo#acme/pa#2"
+        density="tight"
+      />,
+    );
+    const button = (n: number) =>
+      el
+        .querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!
+        .querySelector("button");
+    expect(button(1)!.textContent).toBe("Review");
+    expect(button(2)!.textContent).toBe("Open review");
+    // Your own pull request has no review to start.
+    expect(button(3)).toBeNull();
+    act(() => button(1)!.click());
+    // The press reviews; it does not also open the row.
+    expect(reviewed).toEqual([1]);
+    expect(opened).toEqual([]);
+  });
+
+  it("offers no Review where the host cannot start one", () => {
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 1, mine: false, reviewRequested: true }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={NOOP}
+        density="tight"
+      />,
+    );
+    expect(el.querySelector("[data-pull-request-row] button")).toBeNull();
+  });
+
+  it("files unknown evidence and last-known follows under Other, never Done", () => {
+    const approved = {
       id: "r2",
-      verdict: "commented" as const,
-      submittedAt: 2,
+      verdict: "approved" as const,
+      submittedAt: 1,
       commitSha: "a".repeat(40),
     };
     const el = render(
       <PullRequestBrowser
         inventory={ready([
-          // A later comment is proven; whether your change request still
-          // stands is not (the opinionated list was cut before you).
           pr({
-            number: 1,
+            number: 6,
+            provider: "github",
             mine: false,
-            reviewRequested: true,
-            review: { changesRequested: true },
-            viewerReview: {
-              login: "me",
-              latest: comment,
-              incomplete: "truncated",
-            },
+            headSha: approved.commitSha,
+            viewerReview: { login: "me", latest: approved, standing: approved },
+            followed: { since: 1, reasons: ["reviewed"] },
           }),
-          // Proven never to have reviewed: the objection is someone else's.
           pr({
-            number: 2,
+            number: 7,
+            provider: "github",
             mine: false,
-            reviewRequested: true,
-            review: { changesRequested: true },
-            viewerReview: { login: "me", latest: null, standing: null },
+            headSha: approved.commitSha,
+            viewerReview: { login: "me", latest: approved, standing: approved },
+            followed: { since: 1, reasons: ["reviewed"], unlisted: true },
+            stale: { observedAt: Date.now() - 3_600_000, reason: "failed" },
+          }),
+          pr({
+            number: 8,
+            provider: "github",
+            mine: false,
+            viewerReview: { login: "me", incomplete: "truncated" },
+            followed: { since: 1, reasons: ["reviewed"] },
           }),
         ])}
         onReload={NOOP}
         projects={PROJECTS}
         onOpen={NOOP}
-        density="comfortable"
+        density="tight"
       />,
     );
-    const row = (n: number) =>
-      el.querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!;
-    expect(row(1).textContent).toContain("You: commented");
     expect(
-      row(1).querySelector('[title="Changes requested by another reviewer"]'),
-    ).toBeNull();
-    expect(row(1).querySelector('[title="Changes requested"]')).not.toBeNull();
-    expect(
-      row(1).querySelector(
-        '[title^="You commented — whether you still request changes or approve is unknown"]',
-      ),
-    ).not.toBeNull();
-    expect(
-      row(2).querySelector('[title="Changes requested by another reviewer"]'),
-    ).not.toBeNull();
+      [...el.querySelectorAll("h2")].map((node) => node.textContent),
+    ).toEqual(["Done for now1", "Other2"]);
+    act(() =>
+      [...el.querySelectorAll<HTMLElement>("h2 button")]
+        .find((node) => node.textContent?.startsWith("Other"))!
+        .click(),
+    );
+    const line = (n: number) =>
+      el
+        .querySelector(`[data-list-row-id$="#acme/pa#${n}"]`)!
+        .querySelector("[data-pull-request-turn-line]")!.textContent;
+    expect(line(6)).toBe("You approved");
+    expect(line(7)).toBe("Last known 1h · You approved");
+    expect(line(8)).toBe("Your review unknown");
   });
 
   it("says empty only once the source answered with nothing", () => {
