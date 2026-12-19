@@ -296,7 +296,8 @@ export const storyCatalog = {
     textScale: "100",
   },
   "pull-requests--browser": {
-    title: "Pull requests browser, every group, desktop rail",
+    title:
+      "Pull requests browser, every group and the cleanup queue, desktop rail",
     frameWidth: 320,
     canvasWidth: 1280,
     canvasHeight: 1100,
@@ -428,6 +429,14 @@ export const storyCatalog = {
     frameWidth: 390,
     canvasWidth: 390,
     canvasHeight: 2400,
+    theme: "light",
+    textScale: "100",
+  },
+  "pull-requests--browser-cleanup-phone": {
+    title: "Pull requests browser with the worktree cleanup queue, phone",
+    frameWidth: 390,
+    canvasWidth: 390,
+    canvasHeight: 2000,
     theme: "light",
     textScale: "100",
   },

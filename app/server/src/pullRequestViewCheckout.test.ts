@@ -119,6 +119,7 @@ interface Recorded {
     headBranch: string;
     headCommit: string;
     preferredBaseBranch: string;
+    pullRequest: { provider: string; repositoryKey: string; number: number };
   }[];
   updates: { worktreeId: string; expected: WorktreeSyncExpectation }[];
 }
@@ -222,6 +223,13 @@ test("creates a tracking checkout and records the pull request's base", async ()
       headBranch: "feature-7",
       headCommit: HEAD_SHA,
       preferredBaseBranch: "main",
+      // Persisted as the new checkout's review purpose: the pull request it
+      // was created for, by the identity the request addressed.
+      pullRequest: {
+        provider: "forgejo",
+        repositoryKey: REPOSITORY_KEY,
+        number: 7,
+      },
     },
   ]);
   assert.equal(result.headBranch, "feature-7");

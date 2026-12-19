@@ -1,7 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import type {
-  IdleWorktree,
   ProjectRecord,
   PullRequestConversationResponse,
   PullRequestInventoryItem,
@@ -51,6 +50,7 @@ import {
   youRequestedChangesItem,
   yourReviewUnknownItem,
 } from "../../fixtures/pullRequests.ts";
+import { cleanupQueue } from "../../fixtures/worktreeCleanup.ts";
 
 /**
  * Real data from other repositories, present only on the machine that pulled
@@ -83,39 +83,6 @@ type BrowserState =
   | "loading"
   | "empty"
   | "error";
-
-/**
- * The cleanup queue's worktree half under the populated browser: what an idle
- * checkout holds decides whether the bulk act may take it.
- */
-function idleWorktrees(): IdleWorktree[] {
-  const day = 86_400_000;
-  const at = (id: string, branch: string) => ({
-    ...featureWorktree,
-    id,
-    branch,
-    path: `/work/${branch}`,
-    sessionIds: [],
-    treeSessionIds: ["pd-coordinator"],
-  });
-  return [
-    {
-      worktree: {
-        ...at("pd-idle-merged", "pd-row-density"),
-        pullRequest: { status: "merged", number: 312 },
-      },
-      kind: "delivered",
-      lastActivityAt: NOW - 9 * day,
-    },
-    {
-      worktree: at("pd-idle-spike", "pd-cache-spike"),
-      kind: "unmerged",
-      ahead: 3,
-      pushed: false,
-      lastActivityAt: NOW - 4 * day,
-    },
-  ];
-}
 
 type DetailState =
   | "open"
@@ -384,14 +351,14 @@ export function PullRequestStory({
             onReview={() => {}}
             reviewing={browserState === "turns" ? TURNS_REVIEWING : null}
             density="comfortable"
-            idle={
+            cleanup={
               browserState === "populated" || browserState === "turns"
                 ? {
-                    state: ready(idleWorktrees()),
+                    state: ready(cleanupQueue),
                     fetchedAt: NOW,
                     onReload: () => {},
                     onOpenWorktree: () => {},
-                    onRetired: () => {},
+                    onRemoveWorktree: () => {},
                   }
                 : undefined
             }
@@ -543,6 +510,11 @@ export const BrowserTurnsOther: Story = {
 };
 export const BrowserTurnsOtherPhone: Story = {
   args: { frameWidth: 390, browserState: "turns", openOther: true },
+  ...phone,
+};
+/** The populated browser on a phone, scrolled to the cleanup queue. */
+export const BrowserCleanupPhone: Story = {
+  args: { frameWidth: 390 },
   ...phone,
 };
 export const BrowserLoading: Story = { args: { browserState: "loading" } };

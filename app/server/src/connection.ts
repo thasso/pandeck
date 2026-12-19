@@ -348,6 +348,7 @@ import {
   taskWorktreeName,
 } from "./worktrees/worktreeNaming.ts";
 import { worktreeIdForSession } from "./db/worktreeStore.ts";
+import { WorktreeBeingRemovedError } from "./db/worktreeAdmission.ts";
 import {
   acknowledgeMissingSessionWorktree,
   checkSessionCheckoutRefused,
@@ -2416,6 +2417,7 @@ export class Connection implements Viewer {
         name: finalName,
         ...(taskId !== undefined ? { taskId } : {}),
         ...(sessionId !== undefined ? { sessionId } : {}),
+        purpose: { kind: "user", source: "dialog" },
       });
     } catch (err) {
       this.send({
@@ -4785,6 +4787,7 @@ export class Connection implements Viewer {
         projectId,
         name,
         ...(taskId !== undefined ? { taskId } : {}),
+        purpose: { kind: "feature", source: "first-send" },
         // The submodule clone is network-bound and can take minutes; report it
         // rather than leaving "creating…" on screen for the whole checkout.
         onSubmodules: () =>
@@ -5164,7 +5167,20 @@ export class Connection implements Viewer {
     const ref = this.resolveSessionRef(id);
     if (!ref) return;
     const key = id;
-    sessionStore.setArchived(key, archived);
+    try {
+      sessionStore.setArchived(key, archived);
+    } catch (err) {
+      // Restoring a session whose worktree is being removed right now: the
+      // removal already decided it was idle (`db/worktreeAdmission.ts`).
+      if (!(err instanceof WorktreeBeingRemovedError)) throw err;
+      this.send({
+        type: "error",
+        message: `Failed to restore session: ${err.message}`,
+        target: { type: "session", id },
+      });
+      publishSessionRowsNow();
+      return;
+    }
     // A child archived while it waited for a slot never starts, restored or not.
     if (archived) cancelHeldForArchivedSessions([key]);
     // Restoring from the archive brings the session back into the WORKING

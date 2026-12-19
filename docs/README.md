@@ -255,8 +255,9 @@ only binding rules; everything else lives here.
   `in_worktree` and `created_worktree` edges, the spawn-tree ownership rule
   shared by server and browser, the `worktree_status` tree read, a tree's pull
   requests, a session settling itself and removing its own worktree at turn end,
-  the idle-worktree half of the cleanup queue, and the one-time creator backfill
-  from session logs.
+  the cleanup queue (creation purpose, Ready/Blocked/Needs-inspection
+  classification, preflight, per-row removal; bulk removal deferred), and the
+  one-time creator backfill from session logs.
 - `approvals.md` — the approval cards every agent-proposed mutation goes
   through, which tool raises which card, and "Approve for session" grants:
   operation-level keys, full-coverage rule, idle-edge execution, revocation,

@@ -65,6 +65,7 @@ import {
 } from "./stories/worktree/MarkdownFile.stories.tsx";
 import {
   Browser as PullRequestsBrowser,
+  BrowserCleanupPhone as PullRequestsBrowserCleanupPhone,
   BrowserPhone as PullRequestsBrowserPhone,
   BrowserReal as PullRequestsBrowserReal,
   Detail as PullRequestsDetail,
@@ -228,6 +229,9 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsDetailReviewFailedPhone)}
     />
+  ),
+  "pull-requests--browser-cleanup-phone": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserCleanupPhone)} />
   ),
   "pull-requests--detail": () => (
     <PullRequestStory {...pullRequestArgsOf(PullRequestsDetail)} />

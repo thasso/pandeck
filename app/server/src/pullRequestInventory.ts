@@ -12,7 +12,7 @@
  * - NEEDS CLEANUP comes from the per-worktree hosting projection
  *   (`worktreeHostingStatuses`, 15 s cache), which already reads a branch's
  *   latest pull request in WHATEVER state. A merged or closed pull request
- *   whose head branch still has a local worktree is the cleanup queue — that
+ *   whose head branch still has a local worktree is Needs cleanup — that
  *   checkout is the thing left to deal with, and this is what keeps the pull
  *   request visible until it is gone.
  *

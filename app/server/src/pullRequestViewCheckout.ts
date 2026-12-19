@@ -36,6 +36,7 @@ import type {
   PullRequestCheckoutRefusalKind,
   PullRequestViewCheckoutRequest,
   PullRequestViewCheckoutResponse,
+  WorktreePurposePullRequest,
   WorktreeSyncResponse,
 } from "@assistant/shared";
 import type { WorktreeRow } from "./db/worktreeStore.ts";
@@ -51,7 +52,10 @@ import { withPullRequestMutation } from "./pullRequestMerge.ts";
 import type { CheckoutSide } from "./workers/placement.ts";
 import { checkoutSideOf } from "./worktrees/knowledgeCheckout.ts";
 import { PullRequestViewMergeError } from "./pullRequestViewMerge.ts";
-import { taskIdsForWorktree } from "./db/worktreeStore.ts";
+import {
+  recordWorktreeReviewedHead,
+  taskIdsForWorktree,
+} from "./db/worktreeStore.ts";
 import { taskSummaryFor } from "./tasks.ts";
 import { sanitizeWorktreeSuffix } from "./worktrees/worktreeNaming.ts";
 import { isMainWorktreeId } from "./worktrees/worktreeResolve.ts";
@@ -153,6 +157,12 @@ export interface PullRequestViewCheckoutOperations {
     /** The verified commit to check out; the branch is created AT it. */
     headCommit: string;
     preferredBaseBranch: string;
+    /**
+     * The pull request this checkout is created to review, persisted as the
+     * worktree's purpose. Only a NEW checkout records one: an existing tree
+     * this action reuses keeps whatever purpose it was created with.
+     */
+    pullRequest: WorktreePurposePullRequest;
   }): Promise<CreatedCheckout>;
   /**
    * `pull-rebase`, which takes the repository lock itself — and which is given
@@ -284,6 +294,13 @@ const defaultOperations: PullRequestViewCheckoutOperations = {
         headCommit: input.headCommit,
         preferredBaseBranch: input.preferredBaseBranch,
       },
+      purpose: {
+        kind: "review",
+        source: "pull-request-checkout",
+        pullRequest: input.pullRequest,
+        // The creation pins this exact commit.
+        reviewedHead: input.headCommit,
+      },
     });
     return {
       worktreeId: record.id,
@@ -302,7 +319,21 @@ const defaultOperations: PullRequestViewCheckoutOperations = {
       ).stdout.trim(),
     };
   },
-  update: (row, expected) => syncWorktree(row, "pull-rebase", { expected }),
+  async update(row, expected) {
+    const sync = await syncWorktree(row, "pull-rebase", { expected });
+    // Recorded only when THIS update moved the checkout from the head the app
+    // last recorded onto the head the provider reported. "Already there"
+    // records nothing: a checkout can stand on the pull request's head because
+    // its own commit was pushed there, and that tip is local work, not a head
+    // the app placed it at. A replayed local commit lands elsewhere and proves
+    // nothing either.
+    if (sync.head === expected.upstream && sync.head !== expected.head)
+      recordWorktreeReviewedHead(row.id, {
+        from: expected.head,
+        to: expected.upstream,
+      });
+    return sync;
+  },
   // Filtered through the SAME projection a client's Tasks list is built from,
   // so the two agree on what "it has no Task" means.
   taskIdsFor: (worktreeId) =>
@@ -508,6 +539,11 @@ async function create(
       // moved by another fetch.
       headCommit,
       preferredBaseBranch: detail.baseBranch,
+      pullRequest: {
+        provider: request.provider,
+        repositoryKey: request.repositoryKey,
+        number: request.number,
+      },
     });
     return {
       status: "created",

@@ -893,10 +893,11 @@ Every group is a `ListGroupSection` band: sticky, collapsible, its open state
 remembered for the tab. The same band divides Tasks Focus and the Backlog
 grouped by project, so a sidebar list is sectioned one way everywhere.
 
-Under them, **Idle worktrees** lists the checkouts nobody is working in that no
-pull-request row covers, each saying what retiring it would lose
-(`docs/worktree-ownership.md`). A row opens the worktree; the group's one bulk
-act retires only the ones with nothing unmerged, behind a confirmation.
+Under them, **Worktree cleanup** lists every spawned worktree as Ready, Blocked
+or Needs inspection, each with the fact that decided it
+(`docs/worktree-ownership.md`, The cleanup queue). A row opens the worktree; its
+one action, **Remove worktree…** (marked out on Ready rows), opens the same
+verified removal dialog as the worktree page. There is no bulk act yet.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,

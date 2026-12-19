@@ -21,11 +21,11 @@ import {
   RotateCcw,
 } from "lucide-react";
 import type {
-  IdleWorktree,
+  WorktreeCleanupItem,
   ProjectRecord,
   PullRequestInventoryItem,
 } from "@assistant/shared";
-import { IdleWorktreesSection } from "./IdleWorktreesSection.tsx";
+import { WorktreeCleanupSection } from "./WorktreeCleanupSection.tsx";
 import {
   EmptyBox,
   ErrorNote,
@@ -377,10 +377,10 @@ interface Props {
   onOpen: (target: PullRequestTarget) => void;
   density: RowDensity;
   /**
-   * The cleanup queue's worktree half (`hooks/useIdleWorktrees.ts`), drawn
-   * under the pull-request groups. Absent on a host that does not offer it.
+   * The cleanup queue (`hooks/useWorktreeCleanup.ts`), drawn under the
+   * pull-request groups. Absent on a host that does not offer it.
    */
-  idle?: IdleWorktreesProps | undefined;
+  cleanup?: WorktreeCleanupProps | undefined;
   /** Grouping and filters, from the bar above (`PullRequestListToolbar`). */
   listView?: PullRequestListView | undefined;
   /**
@@ -398,15 +398,15 @@ interface Props {
   onOpenSession?: ((sessionId: string) => void) | undefined;
 }
 
-/** What the browser needs to draw and act on idle worktrees. */
-export interface IdleWorktreesProps {
-  state: LoadState<IdleWorktree[]>;
-  /** When the server built that answer; "idle N" and the bulk set count from it. */
+/** What the browser needs to draw and act on the cleanup queue. */
+export interface WorktreeCleanupProps {
+  state: LoadState<WorktreeCleanupItem[]>;
+  /** When the server built that answer; the rows' ages count from it. */
   fetchedAt: number | undefined;
   onReload: () => void;
   onOpenWorktree: (id: string) => void;
-  /** A retirement landed: refetch both halves of the queue. */
-  onRetired: () => void;
+  /** Open one worktree's removal dialog (the app's removal overlay). */
+  onRemoveWorktree?: ((id: string) => void) | undefined;
 }
 
 /**
@@ -433,7 +433,7 @@ export function PullRequestBrowser({
   selected,
   density,
   onOpen,
-  idle,
+  cleanup,
   listView: listViewProp,
   onReview,
   reviewing,
@@ -492,27 +492,26 @@ export function PullRequestBrowser({
     if (next) next.focus({ preventScroll: false });
   }, []);
 
-  // The idle half of the cleanup queue is its own read: an inventory that has
-  // not answered — or failed — must not hide checkouts the idle read found.
-  // Before the inventory answers it covers nothing, so nothing is deduplicated.
-  const idleSection = idle ? (
-    <IdleWorktreesSection
-      idle={idle.state}
-      fetchedAt={idle.fetchedAt}
-      pullRequests={items}
+  // The cleanup queue is its own read: an inventory that has not answered — or
+  // failed — must not hide the checkouts it found. A checkout whose pull
+  // request sits in Needs cleanup is listed here too, and the row above opens
+  // its pull request.
+  const cleanupSection = cleanup ? (
+    <WorktreeCleanupSection
+      cleanup={cleanup.state}
+      fetchedAt={cleanup.fetchedAt}
       projects={projectsById}
       query=""
       density={density}
-      onReload={idle.onReload}
-      onOpenWorktree={idle.onOpenWorktree}
-      onRetired={idle.onRetired}
+      onReload={cleanup.onReload}
+      onOpenWorktree={cleanup.onOpenWorktree}
+      onRemoveWorktree={cleanup.onRemoveWorktree}
     />
   ) : null;
 
-  // ONE tree whatever the inventory says, with the idle section in a fixed
-  // place after it: an element that moved between two shapes would remount,
-  // and the idle section owns a bulk retirement's dialog — including its
-  // outcome — for as long as the user has not dismissed it.
+  // ONE tree whatever the inventory says, with the cleanup section in a fixed
+  // place after it: an element that moved between two shapes would remount
+  // and lose its filter.
   return (
     <div className="flex flex-col">
       {/* No gap between groups: a project band meets the last row above it
@@ -542,7 +541,7 @@ export function PullRequestBrowser({
           />
         )}
       </div>
-      {idleSection}
+      {cleanupSection}
     </div>
   );
 }
