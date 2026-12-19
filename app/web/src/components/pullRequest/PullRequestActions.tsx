@@ -12,9 +12,11 @@
  * be invisible to the other. The flows are owned by a HOST keyed by the pull
  * request, exactly as the panel used to own them, so moving to another pull
  * request unmounts the old one mid-flight, and no consent-bearing refusal
- * survives into another pull request. Review alone is the App's: it opens the
- * draft at once and prepares the checkout behind it
- * (`usePullRequestReviewPreparation`), so its answer outlives this surface. The host is a
+ * survives into another pull request. Review alone is the App's — Start review
+ * hands the pull request to a durable server job (`usePullRequestReviewJobs`),
+ * Customize… opens the draft at once and prepares the checkout behind it
+ * (`usePullRequestReviewPreparation`) — so its answer outlives this surface.
+ * The host is a
  * SIBLING of the shell, never its parent, so that keying remounts nothing else.
  * @related PullRequestInspector, PullRequestDetailPage,
  * usePullRequestMergeCleanup, usePullRequestCheckout
@@ -29,7 +31,12 @@ import {
   type ReactNode,
 } from "react";
 import type { PullRequestInventoryItem } from "@assistant/shared";
+import {
+  pullRequestReviewJobInFlight,
+  type PullRequestReviewJob,
+} from "@assistant/shared/pullRequestReviewJobs";
 import { pullRequestRowId } from "../../lib/pullRequestInbox.ts";
+import { reviewJobFor } from "../../lib/pullRequestReviewJobs.ts";
 import {
   usePullRequestWorktree,
   type PullRequestCheckoutAction,
@@ -44,10 +51,20 @@ export interface PullRequestActions {
   /** The pull request these acts are bound to (`pullRequestRowId`). */
   key: string;
   /**
-   * Open the review draft now and prepare the checkout behind it. Never busy:
-   * the press leaves this surface, and pressing it again returns to the draft.
+   * Customize…: open the review draft now and prepare the checkout behind it.
+   * Never busy: the press leaves this surface, and pressing it again returns
+   * to the draft.
    */
   review: PullRequestCheckoutAction;
+  /**
+   * Start review: the one-click server job with the saved defaults (the
+   * draft instead while none are saved). Busy while this pull request's job
+   * for its current head is in flight.
+   */
+  startReview: PullRequestCheckoutAction;
+  /** This pull request's newest Start review job, if any. */
+  reviewJob: PullRequestReviewJob | undefined;
+  retryReviewJob: (jobId: string) => void;
   /** Create or update the local worktree, without a session. */
   checkout: PullRequestCheckoutAction;
   /** Merge & clean up (Clean up for a terminal pull request). */
@@ -83,6 +100,9 @@ export function PullRequestActionsProvider({
   onReload,
   onStartSession,
   onReview,
+  onStartReview,
+  onRetryReviewJob,
+  reviewJobs,
   children,
 }: {
   /** The routed pull request; `null` off a pull request route. */
@@ -92,6 +112,11 @@ export function PullRequestActionsProvider({
   onStartSession: (worktreeId: string) => void;
   /** Review: open the draft and prepare its checkout (App-owned). */
   onReview: (item: PullRequestInventoryItem) => void;
+  /** Start review: the one-click job (App-owned). */
+  onStartReview: (item: PullRequestInventoryItem) => void;
+  onRetryReviewJob: (jobId: string) => void;
+  /** Every retained Start review job, from the topic's replica. */
+  reviewJobs: readonly PullRequestReviewJob[];
   children: ReactNode;
 }) {
   const [published, setPublished] = useState<PullRequestActions | null>(null);
@@ -108,6 +133,9 @@ export function PullRequestActionsProvider({
           onReload={onReload}
           onStartSession={onStartSession}
           onReview={onReview}
+          onStartReview={onStartReview}
+          onRetryReviewJob={onRetryReviewJob}
+          reviewJobs={reviewJobs}
           onPublish={setPublished}
         />
       ) : null}
@@ -120,19 +148,39 @@ function PullRequestActionsHost({
   onReload,
   onStartSession,
   onReview,
+  onStartReview,
+  onRetryReviewJob,
+  reviewJobs,
   onPublish,
 }: {
   item: PullRequestInventoryItem;
   onReload: () => void;
   onStartSession: (worktreeId: string) => void;
   onReview: (item: PullRequestInventoryItem) => void;
+  onStartReview: (item: PullRequestInventoryItem) => void;
+  onRetryReviewJob: (jobId: string) => void;
+  reviewJobs: readonly PullRequestReviewJob[];
   onPublish: (
     update: (current: PullRequestActions | null) => PullRequestActions | null,
   ) => void;
 }) {
   const key = pullRequestRowId(item);
   const merge = usePullRequestMergeCleanup({ item, onDone: onReload });
-  const startReview = useCallback(() => onReview(item), [onReview, item]);
+  const customize = useCallback(() => onReview(item), [onReview, item]);
+  const startReview = useCallback(
+    () => onStartReview(item),
+    [onStartReview, item],
+  );
+  const reviewJob = useMemo(
+    () => reviewJobFor(reviewJobs, item),
+    [reviewJobs, item],
+  );
+  const reviewJobBusy = Boolean(
+    reviewJob &&
+    item.headSha &&
+    reviewJob.headSha === item.headSha.toLowerCase() &&
+    pullRequestReviewJobInFlight(reviewJob.state),
+  );
   const checkout = usePullRequestWorktree({
     item,
     onDone: onReload,
@@ -142,7 +190,10 @@ function PullRequestActionsHost({
   const actions = useMemo<PullRequestActions>(
     () => ({
       key,
-      review: { start: startReview, busy: false },
+      review: { start: customize, busy: false },
+      startReview: { start: startReview, busy: reviewJobBusy },
+      reviewJob,
+      retryReviewJob: onRetryReviewJob,
       checkout: { start: checkout.start, busy: checkout.busy },
       merge: {
         open: merge.open,
@@ -154,7 +205,11 @@ function PullRequestActionsHost({
     }),
     [
       key,
+      customize,
       startReview,
+      reviewJobBusy,
+      reviewJob,
+      onRetryReviewJob,
       checkout.start,
       checkout.busy,
       merge.open,

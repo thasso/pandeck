@@ -210,6 +210,9 @@ async function render(
       onReload={onReload}
       onStartSession={(worktreeId) => sessions.push(worktreeId)}
       onReview={(handed) => reviews.push(handed.number)}
+      onStartReview={() => {}}
+      onRetryReviewJob={() => {}}
+      reviewJobs={[]}
     >
       <PullRequestInspector
         state={state}
@@ -270,7 +273,7 @@ async function release(): Promise<void> {
 it("hands Review to the App at once and checks nothing out itself", async () => {
   answer = created();
   await render(pr({ worktreeId: "wt-stale" }));
-  await click(button(/Review in a session/));
+  await click(button(/Customize review/));
 
   // The draft opens immediately and the App prepares the checkout behind it
   // (`usePullRequestReviewPreparation.test.tsx`); this surface sends nothing.
@@ -281,9 +284,9 @@ it("hands Review to the App at once and checks nothing out itself", async () => 
 
 it("never busies Review: pressing it again is how the user returns to the draft", async () => {
   await render(pr({ worktreeId: "wt-1" }));
-  await click(button(/Review in a session/));
+  await click(button(/Customize review/));
 
-  const review = button(/Review in a session/);
+  const review = button(/Customize review/);
   expect(review.disabled).toBe(false);
   expect(review.getAttribute("aria-busy")).not.toBe("true");
   expect(button(/Merge & clean up/).disabled).toBe(false);
@@ -316,7 +319,7 @@ it("offers neither review nor a checkout for a terminal pull request", async () 
 
   // Its head branch is normally deleted, so the only possible answer would be
   // that the branch is gone — that is not an offer.
-  expect(optionalButton(/Review in a session/)).toBeUndefined();
+  expect(optionalButton(/Customize review/)).toBeUndefined();
   expect(optionalButton(/(Create|Update) worktree/)).toBeUndefined();
   expect(optionalButton(/Clean up/)).toBeDefined();
 });
@@ -395,7 +398,7 @@ it("busies the checkout row alone, and states a refusal on the toast", async () 
   await click(button(/Update worktree/));
 
   expect(button(/Update worktree/).disabled).toBe(true);
-  expect(button(/Review in a session/).disabled).toBe(false);
+  expect(button(/Customize review/).disabled).toBe(false);
 
   await release();
   expect(button(/Update worktree/).disabled).toBe(false);

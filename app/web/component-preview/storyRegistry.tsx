@@ -93,6 +93,18 @@ import {
   DetailYourReviewUnknownPhone as PullRequestsDetailYourReviewUnknownPhone,
   DetailYouCommentedVerdictUnknown as PullRequestsDetailYouCommentedVerdictUnknown,
   DetailYouCommentedVerdictUnknownPhone as PullRequestsDetailYouCommentedVerdictUnknownPhone,
+  BrowserReviewJobs as PullRequestsBrowserReviewJobs,
+  BrowserReviewJobsPhone as PullRequestsBrowserReviewJobsPhone,
+  DetailStartReview as PullRequestsDetailStartReview,
+  DetailStartReviewPhone as PullRequestsDetailStartReviewPhone,
+  DetailReviewQueued as PullRequestsDetailReviewQueued,
+  DetailReviewQueuedPhone as PullRequestsDetailReviewQueuedPhone,
+  DetailReviewPreparing as PullRequestsDetailReviewPreparing,
+  DetailReviewPreparingPhone as PullRequestsDetailReviewPreparingPhone,
+  DetailReviewStarted as PullRequestsDetailReviewStarted,
+  DetailReviewStartedPhone as PullRequestsDetailReviewStartedPhone,
+  DetailReviewFailed as PullRequestsDetailReviewFailed,
+  DetailReviewFailedPhone as PullRequestsDetailReviewFailedPhone,
   PullRequestStory,
   type PullRequestStoryProps,
 } from "./stories/worktree/PullRequests.stories.tsx";
@@ -166,6 +178,56 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   ),
   "pull-requests--browser-phone": () => (
     <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserPhone)} />
+  ),
+  "pull-requests--browser-review-jobs": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserReviewJobs)} />
+  ),
+  "pull-requests--browser-review-jobs-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsBrowserReviewJobsPhone)}
+    />
+  ),
+  "pull-requests--detail-start-review": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailStartReview)} />
+  ),
+  "pull-requests--detail-start-review-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailStartReviewPhone)}
+    />
+  ),
+  "pull-requests--detail-review-queued": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailReviewQueued)} />
+  ),
+  "pull-requests--detail-review-queued-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailReviewQueuedPhone)}
+    />
+  ),
+  "pull-requests--detail-review-preparing": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailReviewPreparing)}
+    />
+  ),
+  "pull-requests--detail-review-preparing-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailReviewPreparingPhone)}
+    />
+  ),
+  "pull-requests--detail-review-started": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailReviewStarted)} />
+  ),
+  "pull-requests--detail-review-started-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailReviewStartedPhone)}
+    />
+  ),
+  "pull-requests--detail-review-failed": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailReviewFailed)} />
+  ),
+  "pull-requests--detail-review-failed-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailReviewFailedPhone)}
+    />
   ),
   "pull-requests--detail": () => (
     <PullRequestStory {...pullRequestArgsOf(PullRequestsDetail)} />

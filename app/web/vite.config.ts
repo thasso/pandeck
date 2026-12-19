@@ -219,6 +219,9 @@ export const webAliases: Record<string, string> = {
   "@assistant/shared/sessionTreeWorktrees": fileURLToPath(
     new URL("../shared/sessionTreeWorktrees.ts", import.meta.url),
   ),
+  "@assistant/shared/pullRequestReviewJobs": fileURLToPath(
+    new URL("../shared/pullRequestReviewJobs.ts", import.meta.url),
+  ),
   "@assistant/shared/gatewayUi": fileURLToPath(
     new URL("../shared/gatewayUi.ts", import.meta.url),
   ),

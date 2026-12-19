@@ -6,12 +6,15 @@ import {
   type TopicSurface,
 } from "./broadcastTopics.ts";
 
-/** The surface-dependent topics; `sessions`, `schedules` and `watches` are held everywhere. */
+/** The surface-dependent topics, without the ones held everywhere. */
+const HELD_EVERYWHERE = new Set([
+  "sessions",
+  "schedules",
+  "watches",
+  "pullRequestReviewJobs",
+]);
 const domainTopics = (surface: TopicSurface) =>
-  topicsForSurface(surface).filter(
-    (topic) =>
-      topic !== "sessions" && topic !== "schedules" && topic !== "watches",
-  );
+  topicsForSurface(surface).filter((topic) => !HELD_EVERYWHERE.has(topic));
 
 describe("topicsForSurface", () => {
   it("a new-session Schedule's detail holds what its Target editors read", () => {
@@ -62,7 +65,7 @@ describe("topicsForSurface", () => {
         sidebarSection: "settings",
         routeName: "settings",
       }),
-    ).toEqual(["sessions", "schedules", "watches"]);
+    ).toEqual(["sessions", "schedules", "watches", "pullRequestReviewJobs"]);
     // No surface renders Schedules yet; the topic is held anyway.
     for (const routeName of ["tasks", "session", "projects"])
       expect(
@@ -71,7 +74,14 @@ describe("topicsForSurface", () => {
           sidebarSection: "tasks",
           routeName,
         }),
-      ).toEqual(expect.arrayContaining(["sessions", "schedules", "watches"]));
+      ).toEqual(
+        expect.arrayContaining([
+          "sessions",
+          "schedules",
+          "watches",
+          "pullRequestReviewJobs",
+        ]),
+      );
   });
 
   it.each([

@@ -18,6 +18,8 @@ import {
   GitPullRequest,
   GitPullRequestClosed,
   GitPullRequestDraft,
+  CircleAlert,
+  RotateCcw,
 } from "lucide-react";
 import type {
   IdleWorktree,
@@ -60,6 +62,13 @@ import type { RowDensity } from "../lib/rowDensity.ts";
 import { relativeTime } from "../lib/sessionRows.ts";
 import { useShortcuts, type ShortcutGroup } from "./common/shortcuts.tsx";
 import { ListRow } from "./common/ListRow.tsx";
+import { Spinner } from "./ui/spinner.tsx";
+import type { PullRequestReviewJob } from "@assistant/shared/pullRequestReviewJobs";
+import {
+  latestReviewJobs,
+  reviewJobPresentation,
+  type ReviewJobTone,
+} from "../lib/pullRequestReviewJobs.ts";
 import { ListGroupSection } from "./ListGroupSection.tsx";
 import { Badge } from "./ui/badge.tsx";
 import { Button } from "./ui/button.tsx";
@@ -74,6 +83,8 @@ import { PROPERTY_TRIGGER, PropertyLabel } from "./common/PropertyList.tsx";
 import { ListFilterPopover } from "./common/ListFilterPopover.tsx";
 import { ListToolbar } from "./common/ListToolbar.tsx";
 import type { OverflowAction } from "./common/OverflowMenu.tsx";
+
+const NO_JOBS: readonly PullRequestReviewJob[] = [];
 
 const PULL_REQUEST_SHORTCUTS: ShortcutGroup = {
   title: "Pull Requests",
@@ -152,8 +163,10 @@ const PullRequestRow = memo(function PullRequestRow({
   active,
   density,
   reviewing,
+  reviewJob,
   onOpen,
   onReview,
+  onRetryReviewJob,
   onFocusSibling,
 }: {
   item: PullRequestInventoryItem;
@@ -162,10 +175,15 @@ const PullRequestRow = memo(function PullRequestRow({
   density: RowDensity;
   /** This pull request's review draft is the one staged (B1). */
   reviewing: boolean;
+  /** Its newest Start review job: the replica's own object, so stable. */
+  reviewJob?: PullRequestReviewJob | undefined;
   onOpen: (target: PullRequestTarget) => void;
   onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
+  onRetryReviewJob?: ((jobId: string) => void) | undefined;
   onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
 }) {
+  const job = reviewJob ? reviewJobPresentation(reviewJob) : undefined;
+  const JobIcon = job ? REVIEW_JOB_ICON[job.tone] : undefined;
   const state = pullRequestStateLabel(item);
   const turn = pullRequestTurn(item);
   const lineClass =
@@ -190,7 +208,7 @@ const PullRequestRow = memo(function PullRequestRow({
         "data-pull-request-row-active": active ? "true" : undefined,
         "data-pull-request-turn": turn.group,
       }}
-      ariaLabel={`Pull request #${item.number} ${item.title} — ${GROUP_TITLE[turn.group]}: ${turn.line}${turn.blocker ? `, ${turn.blocker}` : ""}`}
+      ariaLabel={`Pull request #${item.number} ${item.title} — ${GROUP_TITLE[turn.group]}: ${turn.line}${turn.blocker ? `, ${turn.blocker}` : ""}${job ? `, ${job.short}` : ""}`}
       active={active}
       density={density}
       onOpen={() => onOpen(pullRequestTargetOf(item))}
@@ -245,15 +263,35 @@ const PullRequestRow = memo(function PullRequestRow({
         </span>
       }
       pinned={
-        turn.blocker ? (
-          <Badge
-            variant="outline"
-            title={turn.blocker}
-            className="border-destructive/40 text-destructive"
-          >
-            <CircleX aria-hidden />
-            {turn.blocker}
-          </Badge>
+        turn.blocker || (job && JobIcon) ? (
+          <>
+            {turn.blocker ? (
+              <Badge
+                variant="outline"
+                title={turn.blocker}
+                className="border-destructive/40 text-destructive"
+              >
+                <CircleX aria-hidden />
+                {turn.blocker}
+              </Badge>
+            ) : null}
+            {/* The user's own Start review, where it stands; the reason of a
+                refusal or failure is the tooltip here and text on the page. */}
+            {job && JobIcon ? (
+              <Badge
+                variant="outline"
+                title={job.sentence}
+                className={REVIEW_JOB_CLASS[job.tone]}
+              >
+                {job.inFlight ? (
+                  <Spinner className="size-3" aria-hidden />
+                ) : (
+                  <JobIcon aria-hidden />
+                )}
+                {job.short}
+              </Badge>
+            ) : null}
+          </>
         ) : undefined
       }
       // Exactly ONE action on every row: Review where a review is yours to
@@ -275,6 +313,17 @@ const PullRequestRow = memo(function PullRequestRow({
           }}
           onPointerDown={(event) => event.stopPropagation()}
         >
+          {job?.canRetry && reviewJob && onRetryReviewJob ? (
+            <Button
+              variant="outline"
+              size="xs"
+              aria-label={`Retry review of #${item.number}`}
+              onClick={() => onRetryReviewJob(reviewJob.id)}
+            >
+              <RotateCcw />
+              Retry review
+            </Button>
+          ) : null}
           {turn.action === "review" && onReview ? (
             <Button
               variant="outline"
@@ -302,6 +351,18 @@ const PullRequestRow = memo(function PullRequestRow({
   );
 });
 
+const REVIEW_JOB_CLASS: Record<ReviewJobTone, string> = {
+  progress: "text-primary",
+  success: "text-success",
+  failure: "text-destructive",
+};
+
+const REVIEW_JOB_ICON: Record<ReviewJobTone, typeof Eye> = {
+  progress: Eye,
+  success: Eye,
+  failure: CircleAlert,
+};
+
 interface Props {
   /** The app's ONE inventory projection (`hooks/usePullRequestInventory.ts`). */
   inventory: LoadState<PullRequestInventoryItem[]>;
@@ -326,6 +387,10 @@ interface Props {
   onReview?: ((item: PullRequestInventoryItem) => void) | undefined;
   /** The row id whose review draft is staged, which then offers "Open review". */
   reviewing?: string | null | undefined;
+  /** Every retained Start review job, from the topic's replica. */
+  reviewJobs?: readonly PullRequestReviewJob[] | undefined;
+  /** Retry a refused or failed job, from its row. Stable. */
+  onRetryReviewJob?: ((jobId: string) => void) | undefined;
 }
 
 /** What the browser needs to draw and act on idle worktrees. */
@@ -367,6 +432,8 @@ export function PullRequestBrowser({
   listView: listViewProp,
   onReview,
   reviewing,
+  reviewJobs,
+  onRetryReviewJob,
 }: Props) {
   useShortcuts(PULL_REQUEST_SHORTCUTS);
   const listView = listViewProp ?? DEFAULT_PULL_REQUEST_VIEW;
@@ -399,6 +466,11 @@ export function PullRequestBrowser({
         projectLabels: projectTitles,
       }),
     [items, listView, projectTitles],
+  );
+
+  const jobsByRow = useMemo(
+    () => latestReviewJobs(reviewJobs ?? NO_JOBS),
+    [reviewJobs],
   );
 
   const handleFocusSibling = useCallback((delta: 1 | -1) => {
@@ -458,6 +530,8 @@ export function PullRequestBrowser({
             onReview={onReview}
             reviewing={reviewing ?? null}
             onFocusSibling={handleFocusSibling}
+            jobsByRow={jobsByRow}
+            onRetryReviewJob={onRetryReviewJob}
           />
         )}
       </div>
@@ -506,6 +580,8 @@ function InventoryRows({
   onReview,
   reviewing,
   onFocusSibling,
+  jobsByRow,
+  onRetryReviewJob,
 }: {
   inventory: LoadState<PullRequestInventoryItem[]>;
   view: ReturnType<typeof buildPullRequestInbox>;
@@ -519,6 +595,8 @@ function InventoryRows({
   onReview: ((item: PullRequestInventoryItem) => void) | undefined;
   reviewing: string | null;
   onFocusSibling: (delta: 1 | -1) => void;
+  jobsByRow: ReadonlyMap<string, PullRequestReviewJob>;
+  onRetryReviewJob: ((jobId: string) => void) | undefined;
 }) {
   const error = errorOf(inventory);
   return (
@@ -546,8 +624,10 @@ function InventoryRows({
             active={isPullRequestTarget(item, selected)}
             density={density}
             reviewing={reviewing === pullRequestRowId(item)}
+            reviewJob={jobsByRow.get(pullRequestRowId(item))}
             onOpen={onOpen}
             onReview={onReview}
+            onRetryReviewJob={onRetryReviewJob}
             onFocusSibling={onFocusSibling}
           />
         ));

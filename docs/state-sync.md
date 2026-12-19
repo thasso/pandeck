@@ -652,6 +652,15 @@ per-surface sub-tasks — no page invents its own delta format.
   maintenance purges it after 30 days. A successful `changeWatch` flushes the
   topic before `mutationSettled`; the web tracks each write by control key
   (`mutationLifecycle`) and recovers through the reconnect catch-up.
+- Pull-request review jobs: every retained Start review job
+  (`docs/pull-requests.md` "Start review"). Every connection holds the topic,
+  because a job's settlement is announced wherever the user is. The subscribe
+  answer is `pullRequestReviewJobList` with its revision sidecar. Every store
+  transition is one change set stamping the job from the
+  `pull_request_review_job_revision` sequence, so a runner step's progress is
+  its event; the start and retry replies carry the one job, never a list. Jobs
+  leave only through boot pruning, which emits nothing: the next subscribe
+  answer is authoritative about absence.
 - Gateway settings profile (Task-1652): not a hub topic but the gateway client
   link (`docs/workers.md` "Settings profile", gateway client 1.19). The edge's
   one write seam stamps a per-user persisted revision and returns the touched

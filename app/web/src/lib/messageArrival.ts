@@ -293,7 +293,9 @@ export interface FailureHomes {
    * states), and the object's failure note for the writes no control tracks —
    * archiving a Task.
    *
-   * At most one id per type, since the app opens one of each at a time.
+   * At most one id per type, since the app opens one of each at a time. A
+   * pull request is claimed by its row id (`pullRequestRowId`): its page
+   * renders its Start review job's failure in place.
    *
    * Empty where nothing of that type is on screen, which includes a member that
    * is only a ROW in a list (a row has no failure surface, so a failure about it
@@ -303,7 +305,7 @@ export interface FailureHomes {
    * suppressing the failure into nothing.
    */
   openObjects: Record<"project" | "task", readonly string[]> &
-    Partial<Record<"schedule", readonly string[]>>;
+    Partial<Record<"schedule" | "pullRequest", readonly string[]>>;
   /**
    * The write controls currently rendered AND visible that draw their own
    * refusal in place, by lifecycle control key (`docs/messaging.md`): the

@@ -23,13 +23,33 @@ export function PullRequestReviewPreparationNote({
   preparation,
   onRetry,
   onCancel,
+  remember,
 }: {
   preparation: ReviewPreparation;
   onRetry: () => void;
   /** Cancel review checkout: the draft goes on without the pull request. */
   onCancel: () => void;
+  /**
+   * "Remember these choices": save the draft's runtime, persona and agent as
+   * Start review's defaults. Absent when the draft names nothing a review
+   * could run on.
+   */
+  remember?: { remembered: boolean; onRemember: () => void } | undefined;
 }) {
   const { item, phase } = preparation;
+  const rememberLine = remember ? (
+    <div className="mt-1 flex justify-end">
+      {remember.remembered ? (
+        <span className="text-xs text-muted-foreground" role="status">
+          Start review uses these choices.
+        </span>
+      ) : (
+        <Button size="xs" variant="ghost" onClick={remember.onRemember}>
+          Remember these choices for Start review
+        </Button>
+      )}
+    </div>
+  ) : null;
   const cancel = (
     <Button size="xs" variant="ghost" onClick={onCancel}>
       Cancel review checkout
@@ -75,6 +95,7 @@ export function PullRequestReviewPreparationNote({
           <ItemActions>{cancel}</ItemActions>
         </Item>
       )}
+      {rememberLine}
     </div>
   );
 }

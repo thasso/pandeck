@@ -953,15 +953,16 @@ The pull request's ACTS are the object panel's, in the one Actions list every
 object type has (Object panel below; `docs/pull-requests.md` owns each contract,
 including the endpoints and the shared seams): on a wide layout the page
 header's `…` menu, on a phone the object dock. In order: **Start session in
-worktree**, **Review in a session**, **Create worktree** (**Update worktree**
-once one exists), **Merge & clean up…** (**Clean up…** for a terminal pull
-request), and **Open on GitHub/Forgejo**. The page draws no action bar, but it
-offers the same acts where their subject is: Create worktree beside the
-worktree, Start session and Review in a session beside the sessions, Merge &
-clean up under the description, Clean up in a note on a terminal pull request
-whose checkout remains, and a plain link to the provider in the title's line.
-One `PullRequestActionsProvider` owns those flows for the routed pull request,
-so the page and the panel share one busy state and one merge dialog.
+worktree**, **Start review**, **Customize review…**, **Create worktree**
+(**Update worktree** once one exists), **Merge & clean up…** (**Clean up…** for
+a terminal pull request), and **Open on GitHub/Forgejo**. The page draws no
+action bar, but it offers the same acts where their subject is: Create worktree
+beside the worktree, Start session, Start review and Customize… beside the
+sessions (with the Start review job's line under them), Merge & clean up under
+the description, Clean up in a note on a terminal pull request whose checkout
+remains, and a plain link to the provider in the title's line. One
+`PullRequestActionsProvider` owns those flows for the routed pull request, so
+the page and the panel share one busy state and one merge dialog.
 
 Start session in worktree is the primary action — the one the wide header and
 the dock's action row draw in the primary slot — but only once a local worktree

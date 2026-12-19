@@ -98,6 +98,8 @@ export function ReviewDraftPreview({
   const [requiresEnterprise, setRequiresEnterprise] = useState(false);
   const [model, setModel] = useState(chatModels[0]);
   const [thinking, setThinking] = useState<ThinkingLevel>("high");
+  // Remember these choices for Start review (App writes the saved defaults).
+  const [remembered, setRemembered] = useState(false);
   const preparation = preparationFor(state);
   const worktrees =
     preparation.phase.status === "ready"
@@ -162,6 +164,7 @@ export function ReviewDraftPreview({
         preparation={preparation}
         onRetry={noop}
         onCancel={noop}
+        remember={{ remembered, onRemember: () => setRemembered(true) }}
       />
       <Composer
         key={state}

@@ -2954,18 +2954,19 @@ draft takes the answer. Merge keeps the bounded two-second wait for its rebuild,
 because what it changes is provider state (an open pull request leaving the
 list) that only a rebuild can show.
 
-**The session.** Review opens the draft AT ONCE and prepares the checkout behind
-it ([Task-1675](pa://task/1675)). The press navigates straight to the staged
-new-session composer, with the project, the PR-flavoured review prompt
-(prefilled, NOT sent) and a provisional Task from the pull request's own links
-(below), while `POST /api/pull-requests/checkout` runs. Staging reuses
-`App.tsx`'s existing mechanism — the staged context states plus the composer
-draft, shared with the worktree comment review and the `/review` handoff —
-rather than building a second one. The prompt is an editable draft, so the
-shared review-report convention is appended at the first send exactly as
-`/review`'s is. The prompt names the pull request, its number, its `base...head`
-range and its URL, because the agent lands in a checkout and that prose is all
-it has to tell which change it is looking at.
+**The session.** Review (**Customize…** beside Start review, below) opens the
+draft AT ONCE and prepares the checkout behind it ([Task-1675](pa://task/1675)).
+The press navigates straight to the staged new-session composer, with the
+project, the PR-flavoured review prompt (prefilled, NOT sent) and a provisional
+Task from the pull request's own links (below), while
+`POST /api/pull-requests/checkout` runs. Staging reuses `App.tsx`'s existing
+mechanism — the staged context states plus the composer draft, shared with the
+worktree comment review and the `/review` handoff — rather than building a
+second one. The prompt is an editable draft, so the shared review-report
+convention is appended at the first send exactly as `/review`'s is. The prompt
+names the pull request, its number, its `base...head` range and its URL, because
+the agent lands in a checkout and that prose is all it has to tell which change
+it is looking at.
 
 The draft's dock line (`PullRequestReviewPreparationNote`) says what the
 checkout is doing: **Preparing the checkout…**, then **Checkout ready** with the
@@ -3017,8 +3018,8 @@ somewhere. The rules:
   failure says why. An answer for a draft that is still staged while the user is
   elsewhere is staged, and a toast carries **Open draft**.
 - Progress is browser-local: a reload loses an in-flight preparation. The server
-  finishes the checkout anyway, and Review again finds it. A durable server job
-  is the follow-up.
+  finishes the checkout anyway, and Review again finds it. Start review (below)
+  is the durable server-side job.
 
 The Task is derived by the shared rule (`lib/sessionHandoff.ts`), and WHICH Task
 it is comes from server ids only. Three tiers, strongest relationship first: the
@@ -3050,3 +3051,167 @@ SILENT, because the draft's own line says Ready. A refusal and a dropped
 response stay on the draft, the object they are about, with its retry. That is
 honest because the act converges: a checkout whose answer was lost is found by
 the next attempt as the existing checkout and merely brought up to date.
+
+### Start review
+
+**Start review** is the one-click review ([Task-1676](pa://task/1676)): one
+press, and the server prepares the checkout and starts a review session there in
+the background, with choices saved once. The draft flow above becomes
+**Customize…** (**Customize review…** in the Actions list), for choosing for one
+review. On the detail page both sit beside the sessions; the row's Actions list
+has both; once a review of the current head has started, **Open review** takes
+Start review's place.
+
+**Saved defaults.** `settings.pullRequestReview` holds the model slot (provider,
+model, effort, account pin), the persona (`developer` or `workshop`), an agent
+definition name, a prompt template, and `defaultsSaved`. The user sets them in
+Settings → Pull request ("Start review"), or from a review draft with **Remember
+these choices for Start review**, which writes the draft's runtime, persona and
+agent and switches `defaultsSaved` on. Without saved defaults, Start review
+opens the draft instead, and the endpoint refuses (409). The template's
+placeholders are `{number} {title} {repository} {base} {head} {url}`; empty uses
+the built-in one, which names the same facts the draft's prompt does. The
+review-report convention is always appended.
+
+**The job.** `POST /api/pull-requests/review-jobs` with the pull request's
+identity and the head the user saw returns `{ job, created }` at once; the job
+runs on. The job PINS the saved defaults as they stand at that press (engine,
+model, effort, account, persona, agent, prompt template): every retry, resume
+and boot recovery runs on the pinned runtime, never on the defaults as they
+stand later, so the engine (and with it whose id a session takes) cannot change
+under a job that reserved an id or attempted a creation. A second press for the
+same identity and head returns the existing job (`created: false`). When that
+job settled `refused` or `failed`:
+
+- if it provably created nothing (no creation attempt, no session) and is
+  `retryable` or failed because its pinned runtime cannot run, the press starts
+  it over on the CURRENT defaults (re-pinned, any unused Claude reservation
+  dropped): a new job in all but its row;
+- if it has a session and is `retryable`, the press runs its Retry, on the
+  pinned runtime;
+- otherwise the job is answered as it stands.
+
+The client says what a press that found a settled job means, so a press is never
+a silent no-op: a started job offers **Open review** in a toast (never opens
+it), and a job that cannot run again states its reason. A different head is a
+new job. The job is refused before it exists when the pull request is not in the
+inventory (404) or not open (409). `POST /api/pull-requests/review-jobs/retry`
+with `{ id }` runs a refused or failed job again on its pinned runtime, refused
+with 409 when it is not `retryable` or a session may exist that it cannot name
+(below).
+
+A pinned runtime that can no longer run at all (its engine is switched off, its
+pinned account was deleted) is checked before the checkout of a job that has
+created nothing, and fails the job NOT retryable: Retry would only run the same
+runtime again. Its reason says to press Start review, which starts it over on
+the current defaults. A refusal that may pass (an account at its limit, a model
+or agent the account does not offer now) is the first send's and stays
+retryable.
+
+The states are `queued → preparing → starting → started`, or `refused`/`failed`
+with a reason. `refused` means a rule said no (the checkout was refused, the
+pull request closed or moved); `failed` means something broke. The runner
+(`pullRequestReviewJobRunner.ts`):
+
+- **preparing** runs the same checkout as Review (`checkoutPullRequestFromView`,
+  its per-pull-request lock and its git guards). A checkout whose verified head
+  is not the job's head refuses the job, not retryable: the checkout moved to
+  the new head, and that head is a new Start review.
+- **starting** first rechecks the pull request through the provider: it must
+  still be open and at the job's head, or the job is refused, not retryable, and
+  no session starts. It then derives the Task by the three tiers above (the
+  checkout's `taskIds`, a live Task claiming a session in the checkout, the pull
+  request's own links; several candidates in a tier means none), and runs the
+  ordinary first send (`firstSendFlow.ts`, shared with `Connection`): the same
+  persona gate, account admission, model checks, developer-worktree guard and
+  runtime-prompt door. The staged worktree is the verified checkout's id, so the
+  session is bound to it exactly as Review's draft is. No session exists before
+  creation; there is no placeholder.
+- **started** is written when the prompt is APPENDED to the session's log. The
+  job then carries the session id. A receipt that settles without an append
+  fails the job, retryable, and the retry prompts the same session.
+
+The job always knows whether its session exists. The first-send flow tells its
+host twice: `creating` right before the engine creates the session (recorded as
+`session_attempted_at_ms`), and `sessionExists` the moment creation returns,
+before the window step, the staged context or the prompt can refuse or throw.
+The job writes the session id then. Claude takes the job's id, which is RESERVED
+on the row before creation but stays server-side: the wire's `sessionId` (and
+every **Open session**) names only a session that exists. A retry creates under
+the same reserved id on the pinned Claude runtime, so it can never be a second
+session.
+
+**The retry rule.** A retry (explicit Retry, Start review's auto-retry, or a job
+boot recovery fails with Retry) is allowed only when the absence of a created
+session is provable (`creating` never fired) or the created session's id is on
+the row: confirmed by `sessionExists`, or the id reserved for the pinned engine
+that creates under it. Every other job fails NOT retryable, live or at boot,
+because a retry could start a second session:
+
+- a pi job whose creation began and never reported a session (pi mints its own
+  id); the reason says to look among the checkout's sessions;
+- a job whose engine reported the session but whose id the job then failed to
+  write, for any reason (the reason names the session). The send stops there:
+  nothing more runs on a session the job cannot name.
+
+A refusal before `creating` created nothing, and Retry stays.
+
+A retry of a job with a session (or a reserved id that turns out to hold one)
+never creates another session. It acquires that session and prompts it, unless
+its log already has messages (the prompt landed; the job is `started`). The
+resumed prompt carries the first-send context a fresh start applies: the Task
+the job derived before creation (recorded on the row, so the resume links the
+same one) and the project context, through the same resolution
+(`firstSendContext`, `resumeFirstSendContext`). The step that failed may have
+come before the context was applied or after, so applying it again is
+idempotent: Task and Project links are upserts, and the attachments ride the one
+prompt. A session that failed its window step after creation is resumed the same
+way, with the window it got at creation. A recorded session that no longer
+exists is forgotten, and fails the job, not retryable, when the user deleted it.
+
+**On the client.** Jobs travel on the `pullRequestReviewJobs` state topic
+(`docs/state-sync.md`), held on every surface because a job's outcome is
+announced wherever the user is. The mutation replies carry the one job, never a
+list. The list row shows the newest job for the pull request as a signal
+(spinner while in flight, the reason in its title) with **Retry review** when
+retryable; the detail page shows it as a line under Sessions, a failure as an
+`ErrorNote` with Retry and the session link. Nothing navigates. A job that
+SETTLES while held raises one toast naming the pull request: started carries
+**Open session**; a refusal or failure says why, except while that pull
+request's detail page is open and claims it (`lib/messageArrival.ts`). Jobs
+already settled in the first snapshot raise nothing.
+
+#### Storage
+
+Table `pull_request_review_jobs` (migration `0115`):
+
+| Column                                               | Meaning                                                                                                                                                          |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                                                 | Job id (UUID).                                                                                                                                                   |
+| `project_id`, `provider`, `repository_key`, `number` | The pull request identity.                                                                                                                                       |
+| `head_sha`                                           | The head the user pressed Start review on.                                                                                                                       |
+| `state`                                              | One of the six states (`CHECK`).                                                                                                                                 |
+| `revision`                                           | Stamped from a sequence on every write; the state topic's row revision.                                                                                          |
+| `format_version`                                     | The shape of `detail_json`; version 1.                                                                                                                           |
+| `session_id`                                         | The review session once it exists; before that, Claude's reserved id.                                                                                            |
+| `session_attempted_at_ms`                            | When the engine was first asked to create the session.                                                                                                           |
+| `selection_json`                                     | The pinned runtime: harness, provider, model, effort, account pin, persona, agent, prompt template. Replaced only by a restart.                                  |
+| `created_at_ms`, `updated_at_ms`                     | Timestamps.                                                                                                                                                      |
+| `detail_json`                                        | v1: title, url, harness, reason, retryable, worktreeId, promptAppended, sessionExists (`session_id` names a session that exists), attachTaskId, runtimeUnusable. |
+
+A unique index on identity + `head_sha` is the dedup key. Every transition is a
+compare-and-set on the expected state in one change set, so the topic event
+follows the commit and a step that lost its job to a retry or a recovery writes
+nothing. A recorded `session_id` is never replaced by a different one. A row of
+another `format_version` is reported unreadable and left for a migration, never
+read as v1.
+
+At boot (`recoverPullRequestReviewJobs`), settled jobs older than 7 days are
+dropped, and settled jobs beyond the newest 200; no in-flight job is ever
+pruned. Then nothing stays in flight: `queued` and `preparing` jobs have created
+nothing and run again; a `starting` job whose prompt was appended is `started`;
+any other `starting` job is `failed` with Retry, except one the retry rule above
+refuses (a creation attempt with neither a confirmed session nor a reservation
+for the pinned engine), which fails NOT retryable so a retry cannot start a
+second session. A deployment drain stops new runs; queued jobs wait for the
+restart.
