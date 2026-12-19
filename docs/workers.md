@@ -6199,7 +6199,17 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   session, the user only from it (a body `userId` is ignored), over the same
   seam as `gateway-client/1.0`, through the `GatewayWebIntegrations` and
   `GatewayWebClients` adapters in `gatewayEdge.ts`
-  (`gatewayWeb/integrations.ts`, `gatewayWeb/clients.ts`):
+  (`gatewayWeb/integrations.ts`, `gatewayWeb/clients.ts`). For integration
+  routes that wait on the vault, the page caps the whole adapter wait at 27 s
+  under the 30 s socket idle bound. OAuth callbacks other than Atlassian get 35
+  s under a 40 s socket bound. Atlassian status and callback have their own
+  bounds below; the GitHub repository check has the vault's own call budget. A
+  page deadline answers `503 {error: "vault_unavailable"}` or the callback's
+  existing unavailable redirect. It does not withdraw the operation. A save,
+  remove or sign-in that answers unavailable may still complete. Reload the page
+  to check the stored result; a reload before the operation settles can still
+  show the old record. In process, a timed-out change keeps its mutation slot
+  until the operation settles, including its write and seal.
   - `GET /api/integrations/atlassian` →
     `{connected, kind?, connectWith, site?, email?, problem?, preset?}` with
     `kind` (`token` or `oauth`) whenever a record is stored, `connectWith`
@@ -6218,7 +6228,9 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     with Atlassian (15 s from the check's start) then stores, as
     `integrations.set` does, →
     `{connected: true, kind: "token", connectWith: "token", site, email, displayName?, preset?}`;
-    `POST /api/integrations/atlassian/clear` → 204. While a set, clear or
+    `POST /api/integrations/atlassian/clear` → 204 on success, or
+    `503 vault_unavailable` if the page stops waiting. A clear queued behind a
+    grant still runs when the record lane reaches it. While a set, clear or
     sign-in callback's connect of the user's Atlassian credential runs (from
     this page, another tab or a client), another of them is refused
     `409 integration_busy` (a callback: `?atlassian=busy`) and changes nothing;
@@ -6259,18 +6271,14 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     `303 /?atlassian=<code>` with `code` one of `rejected`, `unreachable`,
     `site_missing`, `site_ambiguous`, `not_configured`, `vault_locked`,
     `vault_unavailable`, `busy`, `tools_unavailable`, `signed_out`, `expired`,
-    `failed`, `denied`; both clear the cookie and say `no-store`. A
-    `vault_unavailable` redirect does not withdraw the connect. If the vault
-    finishes it later, status shows the new record. In process, the connect
-    holds the mutation slot until it settles, even after the callback redirects.
-    Log lines are `ui atlassian connect: started|ok user=<id>`,
-    `refused, busy user=<id>` and `failed (<code>|state)[ user=<id>]`. The page
-    reads `?atlassian=` once at load and removes it from the address; an unknown
-    value is ignored, never shown. Signed in, the Jira section shows the code's
-    fixed text until the user acts; signed out, only `signed_out` shows, on the
-    sign-in card. Success is silent. Pending sign-ins are in memory, so an edge
-    restart between start and callback answers `failed` or `expired`, and the
-    user starts again.
+    `failed`, `denied`; both clear the cookie and say `no-store`. Log lines are
+    `ui atlassian connect: started|ok user=<id>`, `refused, busy user=<id>` and
+    `failed (<code>|state)[ user=<id>]`. The page reads `?atlassian=` once at
+    load and removes it from the address; an unknown value is ignored, never
+    shown. Signed in, the Jira section shows the code's fixed text until the
+    user acts; signed out, only `signed_out` shows, on the sign-in card. Success
+    is silent. Pending sign-ins are in memory, so an edge restart between start
+    and callback answers `failed` or `expired`, and the user starts again.
   - **Slack sign-in** (Task-1453), the same flow with its own pending table,
     cookie and codes, so an Atlassian state never completes a Slack callback or
     the other way round. `GET /api/integrations/slack` →
@@ -6866,10 +6874,12 @@ local gateway does.
   wait that ends before a vault answer is `unavailable`. The caller's signal is
   not passed to `WorkerConnection.request` in `integrationCall`, and a vault
   integration handler does not give the link's signal to the record's writer
-  lane. A late reply settles a wait nobody reads. A put or clear that times out
-  has an unknown result, which the next status shows. A connect or refresh the
-  edge stopped waiting for still runs to its own bound and stores its record on
-  success.
+  lane. The page also caps its whole adapter wait, which can include several
+  link calls (see "The gateway's sign-in and UI"). Neither deadline withdraws
+  work sent to the vault. A put, clear or connect that answers unavailable may
+  still take effect; status shows the result once the operation settles. A
+  refresh the edge stopped waiting for still runs to its own bound and stores
+  its record on success.
 
   Ordinary tools and two-phase prepares have a 30 s edge budget (40 s on the
   Pandeck client link); `jira.api` also has 30 s at the edge and 40 s on the

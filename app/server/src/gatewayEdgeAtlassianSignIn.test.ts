@@ -12,19 +12,28 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { recipientOf, writeRecipients } from "./gateway/sealedStore.ts";
 import { askVaultControl } from "./gateway/vaultControl.ts";
@@ -50,6 +59,7 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "./test/gatewayUiIssuer.ts";
+import { manualSocketWatchdogs } from "./test/manualSocketWatchdogs.ts";
 
 const EDGE_ISSUER = "https://issuer.test";
 const CALLBACK = `${PUBLIC_ORIGIN}/auth/atlassian/callback`;
@@ -319,6 +329,7 @@ async function startBrowser(topology: "local" | "remote" | "sealed") {
     atl,
     answers,
     lines,
+    port,
     request,
     session,
     status,
@@ -409,6 +420,84 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
   ])
     assert.ok(!seen.includes(secret), "an edge answer or line leaked");
 });
+
+test.each(["local", "sealed"] as const)(
+  "Task-1668: a %s vault clears the Atlassian record after Remove stops waiting",
+  async (topology) => {
+    const { atl, port, request, session, status, startConnect, record, seal } =
+      await startBrowser(topology);
+    atl.expiresInS = 60;
+    assert.equal(
+      (await (await startConnect()).callback()).headers.location,
+      "/",
+    );
+    const clear = () =>
+      request("/api/integrations/atlassian/clear", {
+        method: "POST",
+        headers: { ...MUTATION, cookie: session },
+      });
+    const refresh = atl.hold("token");
+    const watchdog = manualSocketWatchdogs(port, 30_000);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const reading = status();
+      void reading.catch(() => {});
+      await refresh.arrived;
+      const clearing = clear();
+      void clearing.catch(() => {});
+      await watchdog.armed(30_000);
+      // Give the page every tick before the watchdog. Then deliver the socket
+      // timeout if it is still armed, without expiring the held 30 s grant.
+      await vi.advanceTimersByTimeAsync(29_999);
+      watchdog.advance(30_000);
+      const answer = await clearing;
+      assert.equal(answer.status, 503);
+      assert.deepEqual(JSON.parse(answer.body), { error: "vault_unavailable" });
+      assert.deepEqual(watchdog.fired, [], "the page beat the socket watchdog");
+      assert.ok(existsSync(record), "the refresh still holds the record lane");
+      if (seal) assert.ok(existsSync(seal));
+      if (topology === "local") {
+        const competing = await clear();
+        assert.equal(competing.status, 409);
+        assert.deepEqual(JSON.parse(competing.body), {
+          error: "integration_busy",
+        });
+      }
+
+      // Watch the directories that survive clear. Arm before releasing the
+      // grant so a fast clear cannot race the observer.
+      const paths = seal ? [record, seal] : [record];
+      const removed = new Promise<void>((resolve, reject) => {
+        const check = () => {
+          if (paths.every((path) => !existsSync(path))) resolve();
+        };
+        for (const path of paths) {
+          const watcher = watch(
+            dirname(dirname(path)),
+            { persistent: false },
+            check,
+          );
+          watcher.on("error", reject);
+          onTestFinished(() => watcher.close());
+        }
+        check();
+      });
+      refresh.release();
+      await Promise.all([reading, removed]);
+      assert.ok(!existsSync(record), "the queued clear removed the record");
+      if (seal)
+        assert.ok(!existsSync(seal), "the queued clear removed the seal");
+      assert.deepEqual(await status(), {
+        connected: false,
+        connectWith: "oauth",
+      });
+      assert.equal((await clear()).status, 204);
+    } finally {
+      refresh.release();
+      vi.useRealTimers();
+    }
+  },
+);
 
 test.each(["local", "sealed"] as const)(
   "F001: a %s vault outlives the page's status and callback waits",

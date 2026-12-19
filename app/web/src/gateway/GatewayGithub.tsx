@@ -43,6 +43,7 @@ import {
 } from "./GatewayGithubPat.tsx";
 import { goTo } from "./navigate.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 export interface GatewayGithubProps {
   status: LoadState<GatewayUiGithub>;
@@ -72,8 +73,7 @@ const CONNECT_TEXT: Record<GatewayUiGithubConnectCode, string> = {
     "This gateway is not set up to finish GitHub connections. Ask its operator.",
   vault_locked:
     "The gateway's vault is locked, so the connection could not be kept. Ask its operator to unlock it.",
-  vault_unavailable:
-    "The gateway's vault did not answer, so the connection may not have been kept. Reload the page to see it.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   busy: "Another change to this connection was still running. Connect GitHub again.",
   signed_out:
     "Your gateway session ended before GitHub answered. Sign in, then use Connect GitHub again.",
@@ -101,7 +101,7 @@ const PAT_OTHER_USER_TEXT =
 /** Fixed text per connect or Disconnect refusal. */
 const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
   vault_locked: "The gateway's vault is locked. Ask its operator to unlock it.",
-  vault_unavailable: "The gateway's vault did not answer. Try again.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   integration_busy:
     "Another change to this connection is still running. Try again.",
   signed_out: "Your session ended. Reload the page and sign in again.",

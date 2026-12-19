@@ -28,6 +28,7 @@ import { Input } from "../components/ui/input.tsx";
 import type { LoadState } from "../lib/loadState.ts";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { vaultWriteUnknownText } from "./vaultWriteText.ts";
 
 export interface GatewayGithubPatProps {
   /** `null`: this gateway offers no personal access tokens. */
@@ -126,7 +127,9 @@ export function GatewayGithubPat({
         (err: unknown) => {
           running.current = false;
           setBusy(null);
-          onError(refusalText(err, fallback));
+          const unknownWrite =
+            kind === "check" ? undefined : vaultWriteUnknownText(err);
+          onError(unknownWrite ?? refusalText(err, fallback));
         },
       );
     },

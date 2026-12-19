@@ -193,16 +193,11 @@ const ATLASSIAN_SET_PATH = "/api/integrations/atlassian/set";
 const SWEEP_MS = 60_000;
 /** An idle socket is destroyed after this. */
 const IDLE_MS = 10_000;
-/**
- * The idle bound while an integration adapter runs: a set's check (15 s)
- * then the vault's write (10 s). The baseline is back before its response.
- */
+/** Allow a set's 15 s check and 10 s remote write, with room to answer. */
+const INTEGRATION_WAIT_MS = 27_000;
 const INTEGRATION_IDLE_MS = 30_000;
-/**
- * The idle bound while an integration callback's connect, or the GitHub
- * check's `github.token`, runs: above the remote vault's 30 s bound on each
- * (`gateway/remoteVault.ts`), so the edge answers before the socket is cut.
- */
+/** Above the 30 s remote connect wait, below the callback socket watchdog. */
+const CONNECT_WAIT_MS = 35_000;
 const CONNECT_IDLE_MS = 40_000;
 /** Past the edge's Atlassian status (35 s) and connect (45 s) waits. */
 const ATLASSIAN_STATUS_IDLE_MS = 40_000;
@@ -434,6 +429,34 @@ export async function startGatewayWeb(
   const integrationIdleMs =
     options.testIdleMs?.integration ?? INTEGRATION_IDLE_MS;
   const connectIdleMs = options.testIdleMs?.connect ?? CONNECT_IDLE_MS;
+  // Bound the page's wait outside the adapter. A timeout does not cancel a
+  // vault request or exit the user operation that owns its mutation slot.
+  const waitOnVault = async <T>(
+    req: IncomingMessage,
+    run: () => Promise<T>,
+    socketIdleMs: number,
+    waitMs?: number,
+  ): Promise<T> => {
+    req.socket.setTimeout(socketIdleMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const answer = run();
+      // Atlassian status and callback already have their own caller bounds.
+      if (waitMs === undefined) return await answer;
+      return await Promise.race([
+        answer,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new IntegrationsRefusal("vault_unavailable")),
+            waitMs,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      req.socket.setTimeout(idleMs);
+    }
+  };
   const now = options.now ?? Date.now;
   const files = staticFiles(config.distDir);
   const enrollmentBudget = new EnrollmentBudget(now);
@@ -668,21 +691,22 @@ export async function startGatewayWeb(
         const code = url.searchParams.get("code");
         if (code === null || !AUTHORIZATION_CODE.test(code))
           return failed("failed");
-        const callbackIdleMs =
-          provider.name === "atlassian"
-            ? (options.testIdleMs?.connect ?? ATLASSIAN_CONNECT_IDLE_MS)
-            : connectIdleMs;
-        req.socket.setTimeout(callbackIdleMs);
+        const atlassian = provider.name === "atlassian";
         try {
-          await provider.connect(session.userId, code, redirectUri);
+          await waitOnVault(
+            req,
+            () => provider.connect(session.userId, code, redirectUri),
+            atlassian
+              ? (options.testIdleMs?.connect ?? ATLASSIAN_CONNECT_IDLE_MS)
+              : connectIdleMs,
+            atlassian ? undefined : CONNECT_WAIT_MS,
+          );
         } catch (err) {
           return failed(
             (err instanceof IntegrationsRefusal
               ? provider.codes[err.code]
               : undefined) ?? "failed",
           );
-        } finally {
-          req.socket.setTimeout(idleMs);
         }
         log(`ui ${provider.name} connect: ok user=${session.userId}`);
         toPageFor(res);
@@ -1290,20 +1314,8 @@ export async function startGatewayWeb(
             return text(res, 404, "not found");
           return googleSignIn.start(userId, res);
         }
-        // Atlassian and the vault may take longer than the idle bound: the
-        // socket has the longer one while the adapter runs, and the baseline
-        // back before the response, so keep-alive handling is as for any route.
-        const held = async <T>(
-          run: () => Promise<T>,
-          waitMs = integrationIdleMs,
-        ): Promise<T> => {
-          req.socket.setTimeout(waitMs);
-          try {
-            return await run();
-          } finally {
-            req.socket.setTimeout(idleMs);
-          }
-        };
+        const held = <T>(run: () => Promise<T>): Promise<T> =>
+          waitOnVault(req, run, integrationIdleMs, INTEGRATION_WAIT_MS);
         if (path === "/api/integrations/slack" && method === "GET") {
           // Answered without a vault or tools call where Slack is not offered.
           if (slackSignIn === undefined && !slackPaste)
@@ -1442,7 +1454,8 @@ export async function startGatewayWeb(
             res,
             200,
             withPreset(
-              await held(
+              await waitOnVault(
+                req,
                 () => integrations.status(userId),
                 options.testIdleMs?.integration ?? ATLASSIAN_STATUS_IDLE_MS,
               ),
