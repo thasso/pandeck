@@ -1017,7 +1017,7 @@ test("an OAuth record connected in a vault process reaches Jira with Bearer thro
   assert.equal(rejected.isError, true);
   assert.equal(
     textOf(rejected),
-    "Atlassian rejected the credential; reconnect Jira on the gateway's page.",
+    "Atlassian rejected the refresh; use Sign in with Atlassian on the gateway's page.",
   );
   assert.equal(outbound.length, 0);
   assert.deepEqual(await linkA.status(), {

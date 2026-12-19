@@ -324,7 +324,7 @@ test("credential outcomes become fixed tool errors; an undecodable credential is
     ],
     [
       { ok: false, rejected: true },
-      "Atlassian rejected the credential; reconnect Jira on the gateway's page.",
+      "Atlassian rejected the refresh; use Sign in with Atlassian on the gateway's page.",
     ],
     [{ ok: false, locked: true }, "The vault is locked."],
     [{ ok: false, unavailable: true }, "The vault did not answer; try again."],

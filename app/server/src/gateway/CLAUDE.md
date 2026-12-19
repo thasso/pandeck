@@ -2,7 +2,7 @@
 
 # Credential gateway
 
-Contract: ADR-0005; `docs/workers.md` "Credentials", "Client mode" (registry).
+Contracts: ADR-0005; `docs/workers.md` "Credentials", "Client mode".
 
 - `gateway/` imports only `node:`, itself and closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test` lists import it.
@@ -18,17 +18,18 @@ Contract: ADR-0005; `docs/workers.md` "Credentials", "Client mode" (registry).
   the CLI's locks, CAS, same-dir rename, no new dir; Codex's only via the pi
   port's lock-fenced atomic store. Exception: a login's ingest
   (`vaultLogins.ts`) renames a checked credential in, in that lane; its driver
-  writes only its fresh dir. Integration records: only vault
-  put/clear/connect/refresh (`vaultIntegrations.ts`), serialized per record,
-  sealed at once; a stop finishes the running one, refuses the rest.
+  writes only its fresh dir. Integration writes run only in
+  `vaultIntegrations.ts`, serial per record, sealed at once. Stop drains the
+  running writer, refuses the rest. Caller aborts end the wait, never a rotating
+  grant.
 - No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
   no gateway-built tool errors. Model-port `/mcp` and `/github-git/` need the
   client certificate, no `Origin`, and the MCP token or ticket (hashed); they,
   `tools.*` and `*.api` read the registry user's credential per call. Enrollment
-  collect never writes a token. Vault integration calls: bounded, typed.
-  Installation tokens only read one proven repo. GitHub writes use the user's
-  App token or R0-proven `github-pat` (git: C′-uncovered or PAT-only edge).
-  Parse git framing, never packs.
+  collect never writes a token. Vault calls: bounded, typed. Installation tokens
+  only read one proven repo. GitHub writes use the user's App token or R0-proven
+  `github-pat` (git: C′-uncovered or PAT-only edge). Parse git framing, never
+  packs.
 - Outside the page, only `approveAutomatically` decides enrollment, after a
   devbox proof: a Google token for Coder's client the allow rule admits, still
   before the `notAfter` fixed at token info under the registry lock, once per

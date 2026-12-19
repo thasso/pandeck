@@ -20,6 +20,11 @@ import {
   type IntegrationFailure,
 } from "./clientMethods.ts";
 import { INVALID_PARAMS } from "./controlMethods.ts";
+import {
+  ATLASSIAN_CONNECT_WAIT_MS,
+  ATLASSIAN_GET_WAIT_MS,
+  waitForAtlassianVault,
+} from "./atlassianWait.ts";
 import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import {
   createCompatAccounts,
@@ -1021,7 +1026,10 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     endActor: (actor) => logins.endActor(actor),
     async atlassianStatus(userId, { check }) {
       const tools = atlassian();
-      const record = await deps.vault.integrationGet(userId, "atlassian", {});
+      const record = await waitForAtlassianVault(
+        deps.vault.integrationGet(userId, "atlassian", {}),
+        ATLASSIAN_GET_WAIT_MS,
+      );
       if (!record.ok) {
         if ("absent" in record) return { connected: false, connectWith };
         // The vault's refresh of an OAuth record was refused: reconnect.
@@ -1096,24 +1104,25 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     },
     async connectAtlassian(userId, { code, redirectUri, site }) {
       atlassian();
-      return alone(
-        "atlassian",
-        userId,
-        async (): Promise<AtlassianConnected> => {
-          const outcome = await deps.vault.integrationConnect(
-            userId,
-            "atlassian",
-            { code, redirectUri, ...(site !== undefined ? { site } : {}) },
-          );
-          if (!outcome.ok) throw connectRefusal(outcome);
-          return {
-            connected: true,
-            kind: "oauth",
-            site: outcome.site,
-            connectWith,
-          };
-        },
+      // Bound the caller outside the mutation slot. With an in-process vault
+      // the slot stays held until the connect itself settles, including a seal.
+      const outcome = await waitForAtlassianVault(
+        alone("atlassian", userId, () =>
+          deps.vault.integrationConnect(userId, "atlassian", {
+            code,
+            redirectUri,
+            ...(site !== undefined ? { site } : {}),
+          }),
+        ),
+        ATLASSIAN_CONNECT_WAIT_MS,
       );
+      if (!outcome.ok) throw connectRefusal(outcome);
+      return {
+        connected: true,
+        kind: "oauth",
+        site: outcome.site,
+        connectWith,
+      };
     },
     async slackStatus(userId) {
       const tools = slack();

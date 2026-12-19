@@ -125,7 +125,7 @@ export async function atlassianCredentialFor(
       "Jira is not connected for this user; connect it in Pandeck's Settings.",
     );
   throw new ToolError(
-    "Atlassian rejected the credential; reconnect Jira on the gateway's page.",
+    "Atlassian rejected the refresh; use Sign in with Atlassian on the gateway's page.",
   );
 }
 

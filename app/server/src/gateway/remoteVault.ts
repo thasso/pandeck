@@ -15,6 +15,10 @@
 import { randomBytes, X509Certificate } from "node:crypto";
 import tls from "node:tls";
 import {
+  ATLASSIAN_CONNECT_WAIT_MS,
+  ATLASSIAN_GET_WAIT_MS,
+} from "./atlassianWait.ts";
+import {
   WorkerConnection,
   WorkerRequestError,
   WorkerRequestNotSentError,
@@ -71,13 +75,7 @@ const CREDENTIAL_TIMEOUT_MS = 30_000;
 const KEEPALIVE_MS = 15_000;
 /** Dial, TLS handshake and `vault.hello` each get this long. */
 const CONNECT_TIMEOUT_MS = 10_000;
-/**
- * An integration call the vault has not answered by then is unavailable. A
- * get may wait for a refresh (8 s at the vault, behind its record's lane) and
- * a connect for an exchange and a site list (8 s each); the vault finishes
- * either way, so a late answer loses nothing there. A put or clear only
- * writes, behind the lane.
- */
+/** These bounds stop the edge's wait, not the vault's writer lane. */
 const INTEGRATION_WRITE_TIMEOUT_MS = 10_000;
 const INTEGRATION_GET_TIMEOUT_MS = 20_000;
 const INTEGRATION_CONNECT_TIMEOUT_MS = 30_000;
@@ -111,8 +109,7 @@ export interface RemoteVaultOptions {
   port: number;
   tls: VaultLinkTls;
   /**
-   * Test seam: every integration call's deadline; else 10 s for a put or
-   * clear, 20 s for a get, 30 s for a connect.
+   * Test seam: overrides the edge's wait bound for every integration call.
    */
   integrationTimeoutMs?: number;
 }
@@ -437,7 +434,9 @@ export function createRemoteVault(
   /**
    * One integration request, bounded (Task-1397): no link, the deadline or
    * `signal` first, or any request error answers unavailable; `VAULT_LOCKED`
-   * answers locked. A late reply settles a promise nobody reads.
+   * answers locked. The signal and timer only end this wait. Do not pass them
+   * to WorkerConnection.request: a vault get can start a rotating grant, and
+   * it must finish and store its result even when the caller is gone.
    */
   const integrationCall = async <T>(
     method: string,
@@ -627,7 +626,7 @@ export function createRemoteVault(
           ...(site !== undefined ? { site } : {}),
         },
         decodeConnect.atlassian,
-        INTEGRATION_CONNECT_TIMEOUT_MS,
+        ATLASSIAN_CONNECT_WAIT_MS,
       ),
     slack: (userId, { code, redirectUri, team }) =>
       integrationCall(
@@ -777,7 +776,9 @@ export function createRemoteVault(
               VAULT_METHODS.integrationGet,
               { userId, integration },
               decodeRecord,
-              INTEGRATION_GET_TIMEOUT_MS,
+              integration === "atlassian"
+                ? ATLASSIAN_GET_WAIT_MS
+                : INTEGRATION_GET_TIMEOUT_MS,
               signal,
             ),
     integrationClear: (userId, integration) =>

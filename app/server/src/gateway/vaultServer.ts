@@ -496,6 +496,8 @@ export async function startVaultServer(
       refuseLocked();
       return wrote(await vault.integrationPut(userId, integration, credential));
     },
+    // No link signal reaches the vault lane. Even a cancelled/disconnected
+    // peer may have started a rotating grant, which must finish and seal.
     [VAULT_METHODS.integrationGet]: async (body) => {
       const { userId, integration } = integrationOf(body);
       return {

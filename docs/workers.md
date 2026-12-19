@@ -4467,9 +4467,9 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   client's user's credential from the vault and keeps nothing: no cache, no
   disk. The gateway hands tools typed outcomes (`ok`, `absent`, `rejected`,
   `locked`, `unavailable`), and `gatewayTools/toolCredential.ts` turns them into
-  fixed tool errors (`rejected`: "Atlassian rejected the credential; reconnect
-  Jira on the gateway's page."); a credential arriving after the call was
-  aborted is dropped before any Atlassian request.
+  fixed tool errors (`rejected`: "Atlassian rejected the refresh; use Sign in
+  with Atlassian on the gateway's page."). If the tool stops waiting, it drops a
+  late access token without calling the Jira or Confluence API.
 - **Atlassian OAuth records** (Task-1411, ADR-0005). The vault can also hold a
   user's Atlassian OAuth 2.0 (3LO) credential. It holds the confidential client
   (below), exchanges an authorization code itself (`integrations.connect`),
@@ -4485,20 +4485,35 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   unlock refreshes. Atlassian rotates the refresh token on every use, so a
   refresh is single-flight per record, re-reads the record in its lane, and
   writes and seals the rotated record before it caches or answers anything;
-  neither a refresh nor a connect follows a caller's signal. A refresh Atlassian
-  refuses (400, 401 or 403 from the token endpoint) answers `rejected` and keeps
-  the record until a reconnect or clear; any other failure answers `unavailable`
-  and the next get retries with the same stored token. Every Atlassian call from
-  the vault goes to the fixed `auth.atlassian.com` or `api.atlassian.com` (TLS
-  name and `Host` fixed), follows no redirect, reads at most 64 KiB and is
-  bounded at 8 s (`gateway/vaultHttps.ts`, shared with Slack); no answer, log
-  line or refusal holds provider text, a token, a code or the secret. API-token
-  records stay opaque and are answered verbatim; only connect creates an OAuth
-  record, so an edge cannot plant a refresh token through a put (a put claiming
-  either provider's record kind is refused). "Sign in with Atlassian" on the
-  gateway's page starts every connect (Task-1411, "The gateway's sign-in and
-  UI"); the edge hands the callback's code and redirect URI to the vault, which
-  exchanges, picks the site and stores the record.
+  neither a refresh nor a connect follows a caller's signal. Later gets join the
+  running refresh even if its first caller is gone.
+
+  A token grant gets 30 s from connect to last byte, enough for the observed
+  15–25 s answers (Task-1476). The site list keeps the default 8 s. Only a
+  refresh whose vault HTTPS timer expires retries immediately once with the same
+  token, inside the single flight.
+  [Atlassian's 3LO refresh docs](https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/#faq1)
+  describe a 10-minute default reuse interval;
+  [Atlassian's retry guidance](https://community.developer.atlassian.com/t/the-old-access-token-will-be-revoked-during-the-refresh-token-exchange/83103)
+  says this is for a client that missed the new pair. Both attempts fit the
+  interval (up to 60 s combined), but reuse is not a guarantee of success. The
+  retry must return a replacement refresh token. Caller timeout or abort does
+  not trigger a retry, and neither does a rejected grant. Code exchange is not
+  retried. A 400, 401 or 403 from the refresh endpoint, including
+  `invalid_grant`, answers `rejected` and asks the user to sign in again. A
+  timeout without recovery stays transient (`unavailable`), not `rejected`. On
+  failure the stored record stays unchanged; a later get may try it again.
+
+  Vault requests go to fixed `auth.atlassian.com` or `api.atlassian.com` (TLS
+  name and `Host` fixed), follow no redirect, and read at most 64 KiB. No log or
+  refusal holds provider text, a token, a code or the secret. API-token records
+  stay opaque and are answered verbatim; only connect creates an OAuth record,
+  so an edge cannot plant a refresh token through a put (a put claiming either
+  provider's record kind is refused). "Sign in with Atlassian" on the gateway's
+  page starts every connect (Task-1411, "The gateway's sign-in and UI"); the
+  edge hands the callback's code and redirect URI to the vault, which exchanges,
+  picks the site and stores the record.
+
 - **Slack OAuth records** (Task-1452, Task-1420 PR1). The vault holds a user's
   Slack user token with token rotation the same way, beside an Atlassian record
   of the same user (records are per user and integration). "Sign in with Slack"
@@ -4665,15 +4680,14 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   rename can succeed while the seal fails (logged, the sweep retries), or the
   vault can die between the two. The rotated record then exists only in the
   tmpfs `accounts/` and is gone at restart; the sealed record holds the previous
-  refresh token, which Atlassian still accepts within its 10-minute reuse
-  interval and Slack within a "short grace period" (length undocumented). After
-  that the provider answers `rejected` and the user connects again. A Slack
-  refresh whose answer is unusable has the same outcome: within the grace period
-  the next get's refresh may still succeed with the stored token, after it Slack
-  refuses it and the user reconnects; it never counts as a success. GitHub
-  refuses a spent refresh token at once (S1a), so a lost GitHub seal means a
-  reconnect. Google does not rotate: a lost seal loses only a fresher access
-  token.
+  refresh token. It may still work within Atlassian's documented reuse interval
+  (above) or Slack's "short grace period" (length undocumented). If the provider
+  refuses it, the user connects again. A Slack refresh whose answer is unusable
+  has the same outcome: within the grace period the next get's refresh may still
+  succeed with the stored token, after it Slack refuses it and the user
+  reconnects; it never counts as a success. GitHub refuses a spent refresh token
+  at once (S1a), so a lost GitHub seal means a reconnect. Google does not
+  rotate: a lost seal loses only a fresher access token.
 - **OAuth client config.** A remote vault reads its OAuth clients from
   `--integrations-config <file>` (`gateway/integrationClients.ts`), a regular
   0600 JSON file keyed by provider, `atlassian`, `slack` and `google`, each
@@ -6191,8 +6205,11 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     `kind` (`token` or `oauth`) whenever a record is stored, `connectWith`
     `oauth` where the config names `atlassian.clientId` (else `token`), and
     `problem` one of `vault_locked`, `vault_unavailable`, `invalid`, `rejected`
-    (Atlassian refused an OAuth record's refresh; the record stays until a new
-    sign-in or a clear); no live check. `preset` (`{site?, email?}`) is what the
+    (Atlassian refused an OAuth record's refresh; use Sign in with Atlassian
+    again); no live check. `UserOperations.atlassianStatus` waits up to 35 s for
+    the vault read in either topology, below the 40 s socket idle bound. If that
+    wait expires the page answers `problem: "vault_unavailable"`; any refresh in
+    progress continues in the vault. `preset` (`{site?, email?}`) is what the
     config's `atlassian` fixes, and in it the signed-in user's email; it is on
     every answer of this route and of a set. A set uses the preset's values
     whatever the request says, and a preset bound to the sign-in for a user with
@@ -6236,15 +6253,17 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     with the scopes granted, 2,581 for the 29-scope list). Only then does the
     code go, with the same redirect URI and the preset `site` if any, to the
     vault's connect (`UserOperations.connectAtlassian`, one per user at a time
-    with set and clear), while the socket idles up to 40 s (above the remote
-    vault's 30 s connect bound; the 10 s bound is back before the answer). It
-    answers `303 /` on success, else `303 /?atlassian=<code>` with `code` one of
-    `rejected`, `unreachable`, `site_missing`, `site_ambiguous`,
-    `not_configured`, `vault_locked`, `vault_unavailable`, `busy`,
-    `tools_unavailable`, `signed_out`, `expired`, `failed`, `denied`; both clear
-    the cookie and say `no-store`. A `vault_unavailable` may still have stored
-    the record (the vault's unknown-result rule); the next status shows it. Log
-    lines are `ui atlassian connect: started|ok user=<id>`,
+    with set and clear). The edge waits up to 45 s for the vault in either
+    topology, below the 50 s socket idle bound. The 10 s idle bound is back
+    before the answer. It answers `303 /` on success, else
+    `303 /?atlassian=<code>` with `code` one of `rejected`, `unreachable`,
+    `site_missing`, `site_ambiguous`, `not_configured`, `vault_locked`,
+    `vault_unavailable`, `busy`, `tools_unavailable`, `signed_out`, `expired`,
+    `failed`, `denied`; both clear the cookie and say `no-store`. A
+    `vault_unavailable` redirect does not withdraw the connect. If the vault
+    finishes it later, status shows the new record. In process, the connect
+    holds the mutation slot until it settles, even after the callback redirects.
+    Log lines are `ui atlassian connect: started|ok user=<id>`,
     `refused, busy user=<id>` and `failed (<code>|state)[ user=<id>]`. The page
     reads `?atlassian=` once at load and removes it from the address; an unknown
     value is ignored, never shown. Signed in, the Jira section shows the code's
@@ -6839,15 +6858,31 @@ local gateway does.
   refusal (503) at once, or after 30 s without an answer, never needs-login, so
   no account shows as logged out; `needsLogin()` answers the last set the vault
   told. A login needs the link. No access token is cached on the edge: one round
-  trip per forwarded request. Every integration call is bounded: a put or clear
-  at 10 s, a get at 20 s (it may wait for a refresh, at most 8 s plus its lane),
-  a connect at 30 s (two 8 s Atlassian, Slack or Google calls plus its lane), a
-  `github.token` at 30 s (25 s in the vault); a get, a connect and a
-  `github.token` also by the caller's signal. No link, the deadline, the abort
-  or any request error answers `unavailable`, and a late reply settles a promise
-  nobody reads. A put or clear that timed out has an unknown result, which the
-  next status shows; a connect or refresh the edge stopped waiting for still
-  finishes in the vault and stores its record.
+  trip per forwarded request. The edge waits up to 10 s for a put or clear, 20 s
+  for a get, and 30 s for a connect or `github.token` (25 s in the vault).
+  Atlassian instead gets 35 s for a get (past one 30 s refresh attempt) and 45 s
+  for a connect (30 s grant plus 8 s site list, with time for the lane and
+  link). A get or `github.token` also stops waiting on caller abort. An edge
+  wait that ends before a vault answer is `unavailable`. The caller's signal is
+  not passed to `WorkerConnection.request` in `integrationCall`, and a vault
+  integration handler does not give the link's signal to the record's writer
+  lane. A late reply settles a wait nobody reads. A put or clear that times out
+  has an unknown result, which the next status shows. A connect or refresh the
+  edge stopped waiting for still runs to its own bound and stores its record on
+  success.
+
+  Ordinary tools and two-phase prepares have a 30 s edge budget (40 s on the
+  Pandeck client link); `jira.api` also has 30 s at the edge and 40 s on the
+  client. Those budgets include the credential read and the actual tool or API
+  work. An Atlassian grant that takes 25 s can leave only about 5 s for that
+  work, and a 60 s refresh with retry can outlast all of those waits. The next
+  call can join the refresh still in flight or use its result. The Atlassian
+  Settings status client has a 10 s link-readiness wait, then awaits the status
+  answer. User operations cap the vault read at 35 s in either topology. A
+  checked status has its own 15 s live check once the vault returns a usable
+  credential, for up to 50 s at the edge; the gateway page does not run that
+  check.
+
 - **No control.** An edge with a remote vault serves no gateway control 1.4 (its
   holds are the in-process vault's); it is a client-mode edge.
 - **Pairing.**
