@@ -220,7 +220,7 @@ describe("PullRequestBrowser", () => {
     );
   });
 
-  it("offers Review on a review that is your turn, and Open review on the staged one", () => {
+  it("offers ONE action per row: Review, Open review on the staged one, else Open", () => {
     const reviewed: number[] = [];
     const opened: number[] = [];
     const el = render(
@@ -244,15 +244,27 @@ describe("PullRequestBrowser", () => {
         .querySelector("button");
     expect(button(1)!.textContent).toBe("Review");
     expect(button(2)!.textContent).toBe("Open review");
-    // Your own pull request has no review to start.
-    expect(button(3)).toBeNull();
+    // Your own pull request has no review to start: it opens.
+    expect(button(3)!.textContent).toBe("Open");
+    expect(button(3)!.getAttribute("aria-label")).toBe("Open #3");
+    for (const n of [1, 2, 3]) {
+      expect(
+        el
+          .querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!
+          .querySelectorAll("button"),
+      ).toHaveLength(1);
+    }
     act(() => button(1)!.click());
     // The press reviews; it does not also open the row.
     expect(reviewed).toEqual([1]);
     expect(opened).toEqual([]);
+    act(() => button(3)!.click());
+    // Open opens exactly once (the row's own handler does not run too).
+    expect(opened).toEqual([3]);
+    expect(reviewed).toEqual([1]);
   });
 
-  it("offers no Review where the host cannot start one", () => {
+  it("offers Open instead of Review where the host cannot start one", () => {
     const el = render(
       <PullRequestBrowser
         inventory={ready([
@@ -264,7 +276,9 @@ describe("PullRequestBrowser", () => {
         density="tight"
       />,
     );
-    expect(el.querySelector("[data-pull-request-row] button")).toBeNull();
+    const buttons = el.querySelectorAll("[data-pull-request-row] button");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.textContent).toBe("Open");
   });
 
   it("files unknown evidence and last-known follows under Other, never Done", () => {

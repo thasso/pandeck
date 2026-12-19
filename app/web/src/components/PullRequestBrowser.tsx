@@ -1,5 +1,6 @@
 import { memo, useCallback, useMemo } from "react";
 import {
+  ArrowRight,
   ChevronDown,
   CircleArrowRight,
   Eye,
@@ -249,14 +250,16 @@ const PullRequestRow = memo(function PullRequestRow({
           </Badge>
         ) : undefined
       }
+      // Exactly ONE action on every row: Review where a review is yours to
+      // give and the host can stage one, otherwise Open.
       trailing={
-        turn.action === "review" && onReview ? (
-          <span
-            className="flex"
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => event.stopPropagation()}
-            onPointerDown={(event) => event.stopPropagation()}
-          >
+        <span
+          className="flex"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          {turn.action === "review" && onReview ? (
             <Button
               variant="outline"
               size="xs"
@@ -266,8 +269,18 @@ const PullRequestRow = memo(function PullRequestRow({
               <Eye />
               {reviewLabel}
             </Button>
-          </span>
-        ) : undefined
+          ) : (
+            <Button
+              variant="outline"
+              size="xs"
+              aria-label={`Open #${item.number}`}
+              onClick={() => onOpen(pullRequestTargetOf(item))}
+            >
+              <ArrowRight />
+              Open
+            </Button>
+          )}
+        </span>
       }
     />
   );

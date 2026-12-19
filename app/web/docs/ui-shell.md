@@ -910,7 +910,8 @@ A row is a `common/ListRow`, shared with the attention inbox, using three rows:
 the project and the author ("you" for your own), with the age closing the line;
 `#number` and the title under the state glyph; then ONE line saying whose turn
 it is and why, an actionable blocker (failing CI, conflicts) as one compact
-chip, and at most one action, **Review** or **Open review**. The branch, the
+chip, and exactly one action: **Review** (or **Open review** once its draft is
+staged) where a review is yours to give, otherwise **Open**. The branch, the
 local checkout, the other reasons and routine CI live on the detail page, so the
 row reads the same at a 320 px rail and a 390 px phone instead of compacting
 into unlabeled icons. The line distinguishes UNKNOWN from a negative answer,

@@ -2400,12 +2400,13 @@ the row's identity, which makes the order total.
 
 **The row says one thing.** Project, author ("you" for your own) and age;
 `#number` and the title; then ONE line, the classifier's, with the blocker as
-one compact chip and ONE action: **Review**, or **Open review** once that pull
-request's draft is staged (B1's preparation key), on a reviewer's your-turn row
-with a review host. The branch, the local-checkout mark, the other reasons,
-green CI and the aggregate review moved to the detail page, so the line never
-compacts into unlabeled icons at a 320 px rail or a 390 px phone; it truncates
-with its full text as a tooltip and in the row's accessible name.
+one compact chip and exactly ONE action: **Review**, or **Open review** once
+that pull request's draft is staged (B1's preparation key), on a reviewer's
+your-turn row with a review host, and **Open** (the detail page) on every other
+row. The branch, the local-checkout mark, the other reasons, green CI and the
+aggregate review moved to the detail page, so the line never compacts into
+unlabeled icons at a 320 px rail or a 390 px phone; it truncates with its full
+text as a tooltip and in the row's accessible name.
 
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`
