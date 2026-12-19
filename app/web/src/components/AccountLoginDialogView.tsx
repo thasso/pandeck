@@ -53,11 +53,13 @@ import {
 import { Field, FieldDescription, FieldLabel } from "./ui/field.tsx";
 import { Input } from "./ui/input.tsx";
 
+/** The official CLI's authorization page: `claude.ai/oauth/authorize` today,
+ * `claude.com/cai/oauth/authorize` in earlier releases. */
 export function claudeLoginAuthorizationUrl(
   output: string,
 ): string | undefined {
   return output.match(
-    /https:\/\/claude\.com\/cai\/oauth\/authorize\?[^\s]+/,
+    /https:\/\/(?:claude\.ai|claude\.com\/cai)\/oauth\/authorize\?[^\s]+/,
   )?.[0];
 }
 
