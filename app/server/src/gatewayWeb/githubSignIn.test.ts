@@ -792,6 +792,34 @@ test("each connect refusal maps to its fixed ?github= code; anything else thrown
   assert.equal(fake.ops("connectGithub").length, cases.length);
 });
 
+test("a callback that outlasts the page wait redirects with the fixed vault refusal", async () => {
+  const { port, fake } = await startUi({
+    testIdleMs: { idle: 10_000, integration: 30_000, connect: 1500 },
+  });
+  const session = await signIn(port);
+  const { state, pending } = await started(port, session);
+  const entered = Promise.withResolvers<void>();
+  const vault = Promise.withResolvers<void>();
+  fake.integrations.connectGithub = () => {
+    entered.resolve();
+    return vault.promise;
+  };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const answer = callback(port, { code: FAKE_GITHUB_CODE, state }, [
+      session,
+      pending,
+    ]);
+    void answer.catch(() => {});
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(35_000);
+    assert.equal(redirected(await answer), "/?github=vault_unavailable");
+  } finally {
+    vault.resolve();
+    vi.useRealTimers();
+  }
+});
+
 // --- provider separation ----------------------------------------------------
 
 test("a GitHub state never completes on the Atlassian or Slack callback, and the GitHub flow still completes", async () => {

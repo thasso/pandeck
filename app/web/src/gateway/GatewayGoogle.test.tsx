@@ -256,7 +256,7 @@ test("the unavailable note makes no claim about the outcome and points to the st
   // A connect the edge stopped waiting for may still finish in the vault.
   mount(<GatewayGoogle {...props({ callback: "unavailable" })} />);
   expect(text()).toContain(
-    "Google or the gateway's vault could not be reached. Reload the page to see whether the connection was kept, and connect again if it was not.",
+    "The connection may still complete. Reload the page to see the result.",
   );
   expect(text()).not.toMatch(/was not kept|not stored|nothing was/);
 });

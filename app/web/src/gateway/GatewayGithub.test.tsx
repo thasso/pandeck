@@ -209,7 +209,7 @@ const CALLBACK_TEXT: [string, RegExp][] = [
   ["unreachable", /GitHub could not be reached/],
   ["not_configured", /not set up to finish GitHub connections/],
   ["vault_locked", /vault is locked, so the connection could not be kept/],
-  ["vault_unavailable", /may not have been kept/],
+  ["vault_unavailable", /may still complete\. Reload the page/],
   ["busy", /Another change to this connection was still running/],
   ["signed_out", /session ended before GitHub answered/],
   ["expired", /took too long or was started in another browser/],

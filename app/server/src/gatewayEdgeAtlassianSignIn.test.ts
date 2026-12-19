@@ -12,6 +12,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -409,6 +410,80 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
   ])
     assert.ok(!seen.includes(secret), "an edge answer or line leaked");
 });
+
+test.each(["local", "sealed"] as const)(
+  "Task-1668: a %s vault clears the Atlassian record after Remove stops waiting",
+  async (topology) => {
+    const { atl, request, session, status, startConnect, record, seal } =
+      await startBrowser(topology);
+    atl.expiresInS = 60;
+    assert.equal(
+      (await (await startConnect()).callback()).headers.location,
+      "/",
+    );
+    const clear = () =>
+      request("/api/integrations/atlassian/clear", {
+        method: "POST",
+        headers: { ...MUTATION, cookie: session },
+      });
+    const refresh = atl.hold("token");
+    // Drive the caller deadline without reaching the vault's 30 s grant
+    // deadline. The watchdog is real, so a missing caller deadline resets the
+    // actual HTTPS request while the grant is still held.
+    const setTimeout = net.Socket.prototype.setTimeout;
+    const clearWaiting = Promise.withResolvers<void>();
+    vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
+      this: net.Socket,
+      ms: number,
+      listener?: () => void,
+    ) {
+      if (ms === 30_000) clearWaiting.resolve();
+      return setTimeout.call(this, ms === 30_000 ? 1500 : ms, listener);
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const reading = status();
+      void reading.catch(() => {});
+      await refresh.arrived;
+      const clearing = clear();
+      void clearing.catch(() => {});
+      await clearWaiting.promise;
+      await vi.advanceTimersByTimeAsync(29_000);
+      const answer = await clearing;
+      assert.equal(answer.status, 503);
+      assert.deepEqual(JSON.parse(answer.body), { error: "vault_unavailable" });
+      assert.ok(existsSync(record), "the refresh still holds the record lane");
+      if (seal) assert.ok(existsSync(seal));
+      if (topology === "local") {
+        const competing = await clear();
+        assert.equal(competing.status, 409);
+        assert.deepEqual(JSON.parse(competing.body), {
+          error: "integration_busy",
+        });
+      }
+
+      refresh.release();
+      await reading;
+      for (
+        let i = 0;
+        i < 100 && (existsSync(record) || (seal && existsSync(seal)));
+        i++
+      )
+        await delay(10);
+      assert.ok(!existsSync(record), "the queued clear removed the record");
+      if (seal)
+        assert.ok(!existsSync(seal), "the queued clear removed the seal");
+      assert.deepEqual(await status(), {
+        connected: false,
+        connectWith: "oauth",
+      });
+      assert.equal((await clear()).status, 204);
+    } finally {
+      refresh.release();
+      vi.useRealTimers();
+    }
+  },
+);
 
 test.each(["local", "sealed"] as const)(
   "F001: a %s vault outlives the page's status and callback waits",
