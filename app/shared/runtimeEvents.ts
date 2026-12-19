@@ -565,7 +565,7 @@ export type ClientRuntimeEvent =
       key: LiveBodyKey;
       mode: "replace" | "append";
       offset: number;
-      /** The text (thinking/output) or JSON value (`toolInput`, always `replace`). */
+      /** Text or a `toolInput` JSON value. Input and card payloads only use `replace`. */
       content: unknown;
       /** Body length after applying this frame. */
       length: number;

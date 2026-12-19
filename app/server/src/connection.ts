@@ -1696,11 +1696,13 @@ export class Connection implements Viewer {
           reason: "unavailable",
           message: "That timeline block is no longer available.",
         });
-        this.send({
-          type: "notice",
-          severity: "warning",
-          message: "That timeline block is no longer available.",
-        });
+        if (kind !== "toolCardPayload") {
+          this.send({
+            type: "notice",
+            severity: "warning",
+            message: "That timeline block is no longer available.",
+          });
+        }
         return;
       }
       this.send({
@@ -1721,11 +1723,15 @@ export class Connection implements Viewer {
         reason: "error",
         message: errorText(err),
       });
-      this.send({
-        type: "error",
-        message: `Failed to load timeline block: ${errorText(err)}`,
-        target: { type: "session", id: viewedSessionId },
-      });
+      // The card owns its correlated failure. A session error would also
+      // clear the browser's running transcript for an unrelated turn.
+      if (kind !== "toolCardPayload") {
+        this.send({
+          type: "error",
+          message: `Failed to load timeline block: ${errorText(err)}`,
+          target: { type: "session", id: viewedSessionId },
+        });
+      }
     }
   }
 

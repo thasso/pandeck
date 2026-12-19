@@ -151,6 +151,29 @@ Together those take a cold open of the heaviest session in this data set from
 is reading and parsing the log file itself (~5ms/MB; the median session's log is
 0.29 MB and the p99 is 5.35 MB); a session already resident answers in ~40ms.
 
+## Tool card bodies
+
+`ToolResult.cardPayload` is serialized JSON for the browser, never model
+context. It's separate from the tool's output text. The runtime projects a
+payload up to 16 KiB (UTF-8) inline in `toolEnded`, live snapshots and durable
+results. Larger live payloads travel as a `toolCardPayload` ref. A card that
+needs it subscribes with `setLiveBodySubscriptions` and gets one `replace`.
+
+The runtime appends the payload with the tool result at `messageCompleted`.
+Afterward, `timelineDelta`, reload, resync and fork read the same durable entry.
+A large durable payload arrives as a `cardPayloadLazy` ref and the card requests
+it via `loadTimelineBlock(entryId, 0, "toolCardPayload")`. Inline bytes count
+against the window budget; for lazy bodies only the ref counts. The browser
+keeps a hydrated live payload only if its body hash matches the durable ref.
+Otherwise it loads from storage. The card shows the standard loading or error
+state while the referenced payload is missing; it does not parse the model
+output in its place.
+
+Abort preserves completed tool results with their payloads. A process crash
+before `messageCompleted` can leave no tool-result entry at all. Old results
+without a payload can still draw cards from output. A `cardShown: true` digest
+without a payload stays a generic tool body rather than drawing an empty card.
+
 ## What a coordinator costs
 
 A session that spawned siblings pays for what they SAY, not for how many there

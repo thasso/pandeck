@@ -113,9 +113,8 @@ function isCardModeDigest(value: unknown): boolean {
 
 /**
  * A Google card draws from the result's card payload when it carries one, and
- * from the output text otherwise. A card-mode digest whose payload was lost
- * (dropped at capture, or the server stopped before the result was persisted)
- * is a generic body, never an empty card.
+ * from the output text otherwise. A card-mode digest without its payload
+ * (for example, dropped at capture) is a generic body, never an empty card.
  */
 export function acceptsGoogleWorkspaceCard(c: ToolCardCandidate): boolean {
   if (c.isError) return false;

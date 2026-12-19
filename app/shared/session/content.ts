@@ -22,9 +22,8 @@ export type LazyBlockKind =
 
 /**
  * Names one live body: a thinking block of the in-flight assistant message
- * (`blockIndex` into the stream's content), or a tool stream's input/output
- * (`blockIndex` 0). Transient like the stream itself — it is never persisted
- * and stops meaning anything once the stream's durable entry lands.
+ * (`blockIndex` into the stream's content), or a tool stream's input, output or
+ * card payload (`blockIndex` 0). It expires when the durable entry lands.
  */
 export interface LiveBodyKey {
   streamId: string;
@@ -37,8 +36,8 @@ export interface LiveBodyKey {
  * Reference to a live block body the wire projection OMITS. The runtime keeps
  * the full body; a viewer that renders it subscribes
  * (`setLiveBodySubscriptions`) and receives a replacement snapshot followed by
- * ordered deltas. `length`/`lineCount` are what a collapsed row shows and what
- * the client compares its hydrated copy against.
+ * ordered deltas for bodies that are still growing. A final card payload
+ * only needs the replacement. `length`/`lineCount` describe the held body.
  */
 export interface LiveBodyRef extends LiveBodyKey {
   /** Characters accumulated so far (JSON bytes for `toolInput`). */
