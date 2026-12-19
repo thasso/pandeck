@@ -21,6 +21,7 @@ import {
 } from "../../confluenceSettings.ts";
 import { updateGithubSettings } from "../../githubSettings.ts";
 import { GOOGLE_EDGE_READS } from "../../gatewayTools/googleReads.ts";
+import { createToolHost } from "../../gatewayTools/host.ts";
 import { renderProperty } from "../../googleRenderArgs.ts";
 import { updateGoogleSettings } from "../../googleSettings.ts";
 import { updateJiraSettings } from "../../jiraSettings.ts";
@@ -40,6 +41,12 @@ import {
   observeGoogleUse,
   seedStaleGoogleCredential,
 } from "../../test/googleUseOracle.ts";
+import {
+  calendarRangeFake,
+  calendarRouteBoundaryRow,
+  calendarRouteRows,
+} from "../../test/googleCalendarRangeFake.ts";
+import { GOOGLE_TEST_TOKEN } from "../../test/googleReadFixtures.ts";
 import { remoteToolsFor } from "./remoteToolGroup.ts";
 
 const listed = (overrides: Record<string, unknown> = {}) => ({
@@ -557,6 +564,122 @@ test("rendered Google answers correct guidance, preserve payload, and never turn
         });
       }
     }
+  }
+});
+
+test("Calendar keeps the edge's byte bound, disclosure, cursors and error text in client mode", async () => {
+  const name = "google_calendar_list_events";
+  const edge = GOOGLE_EDGE_READS.find((entry) => entry.name === name)!;
+  applyListing(
+    acceptRemoteTools([
+      listed({
+        name,
+        description: edge.description,
+        actionKey: edge.actionKey,
+        inputSchema: edge.inputSchema,
+      }),
+    ]),
+  );
+  updateGoogleSettings({ enabled: true });
+  const tool = remoteToolsFor("google").find((entry) => entry.name === name)!;
+  const host = createToolHost([edge], { log: () => {} });
+  let edgeText = "";
+  answer = async () => {
+    const request = calls.at(-1)!;
+    const result = await host.call(request.name, request.args, {
+      clientId: "synthetic-calendar-client",
+      exposed: () => true,
+      signal: request.signal,
+      credential: async () => ({
+        ok: true,
+        credential: JSON.stringify({
+          kind: "google-oauth",
+          subject: "synthetic-subject",
+          email: "calendar@example.test",
+          scope:
+            "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/meetings.space.readonly",
+          accessToken: GOOGLE_TEST_TOKEN,
+          expiresAt: Date.now() + 100_000,
+        }),
+      }),
+    });
+    if (result.ok) edgeText = result.text;
+    return result;
+  };
+  const args = {
+    date: "2026-07-06",
+    detailLevel: "full",
+    timeZone: "Europe/Berlin",
+  };
+  try {
+    for (const render of [false, true]) {
+      calendarRangeFake({ rows: [calendarRouteBoundaryRow()] }).install();
+      const nearLimit = await tool.execute({ ...args, render }, ctx());
+      const boundaryContent = nearLimit.content[0];
+      assert.ok(boundaryContent?.type === "text");
+      assert.ok(Buffer.byteLength(boundaryContent.text) <= 4500);
+      assert.ok(Buffer.byteLength(edgeText) >= 4228);
+      assert.equal(
+        JSON.parse(boundaryContent.text).events[0].id,
+        "near-limit-complete",
+      );
+
+      calendarRangeFake({ rows: calendarRouteRows() }).install();
+      const result = await tool.execute({ ...args, render }, ctx());
+      const text =
+        result.content[0]?.type === "text" ? result.content[0].text : "";
+      assert.ok(Buffer.byteLength(text) <= 4500);
+      if (!render) assert.equal(text, edgeText);
+      const { presentationGuidance, renderRequested, ...data } =
+        JSON.parse(text);
+      const {
+        presentationGuidance: edgeGuidance,
+        renderRequested: edgeRender,
+        ...edgeData
+      } = JSON.parse(edgeText);
+      assert.deepEqual(data, edgeData);
+      assert.equal(renderRequested, render);
+      assert.equal(edgeRender, false);
+      assert.equal(presentationGuidance === edgeGuidance, !render);
+      assert.equal(data.truncated, true);
+      assert.equal(data.nextOffset, 1);
+      assert.equal(data.firstEventNumber, 1);
+      assert.equal(data.omittedEventCount, 1);
+      assert.equal(data.moreBeyondFetched, false);
+      assert.ok(data.continuation.includes("offset=1"));
+      assert.ok(data.reducedFields.includes("markdownLink"));
+      const tail = await tool.execute(
+        { ...args, offset: data.nextOffset, render },
+        ctx(),
+      );
+      const tailText =
+        tail.content[0]?.type === "text" ? tail.content[0].text : "";
+      assert.ok(Buffer.byteLength(tailText) <= 4500);
+      const tailPage = JSON.parse(tailText);
+      assert.deepEqual(tailPage.events, JSON.parse(edgeText).events);
+      assert.ok(tailPage.events[0].omittedDetails.includes("location"));
+      assert.equal(tailPage.firstEventNumber, 2);
+    }
+    await assert.rejects(
+      tool.execute({ ...args, offset: 2001, render: true }, ctx()),
+      {
+        message:
+          "offset must be a whole number from 0 to 2000; pass nextOffset from a truncated answer.",
+      },
+    );
+    const sizeMessage =
+      "The Calendar answer could not be reduced below the tool output limit. Narrow the date range or add a query.";
+    answer = async () => ({
+      ok: false,
+      code: "tool_error",
+      message: sizeMessage,
+    });
+    await assert.rejects(tool.execute({ ...args, render: true }, ctx()), {
+      message: sizeMessage,
+    });
+  } finally {
+    vi.unstubAllGlobals();
+    updateGoogleSettings({ enabled: false });
   }
 });
 

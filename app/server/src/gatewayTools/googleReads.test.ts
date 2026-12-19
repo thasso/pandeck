@@ -23,6 +23,11 @@ import {
   googleGmailReadParamsSchema,
   googleMeetListRecordsParamsSchema,
 } from "../googleReadSchemas.ts";
+import {
+  calendarRangeFake,
+  calendarRouteBoundaryRow,
+  calendarRouteRows,
+} from "../test/googleCalendarRangeFake.ts";
 import * as L from "../test/googleReadLiterals.ts";
 import {
   GOOGLE_401_BODY,
@@ -42,6 +47,23 @@ import { GOOGLE_EDGE_READS } from "./googleReads.ts";
 import { createToolHost, type ToolCaller } from "./host.ts";
 import type { CredentialOutcome } from "./toolCredential.ts";
 import { EDGE_TOOLS } from "./tools.ts";
+
+vi.mock("../googleCalendarRead.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../googleCalendarRead.ts")>();
+  return {
+    ...actual,
+    runCalendarEventsRead: (
+      read: Parameters<typeof actual.runCalendarEventsRead>[0],
+      ctx: Parameters<typeof actual.runCalendarEventsRead>[1],
+    ) =>
+      actual.runCalendarEventsRead(
+        read,
+        ctx,
+        read.calendarId === "synthetic-small-budget" ? 300 : undefined,
+      ),
+  };
+});
 
 const SCOPE = (...names: string[]) =>
   names.map((name) => `https://www.googleapis.com/auth/${name}`).join(" ");
@@ -159,6 +181,85 @@ const json = (value: unknown, status = 200) =>
     status,
     headers: { "content-type": "application/json" },
   });
+
+describe("Calendar byte-bounded edge contract", () => {
+  const tool = "google_calendar_list_events";
+  test("the descriptor tells callers when to continue and when to narrow", () => {
+    const calendar = GOOGLE_EDGE_READS.find((entry) => entry.name === tool)!;
+    assert.ok(
+      calendar.description.endsWith(
+        "Answers are size-bounded: reducedFields and omittedDetails name trimmed detail; when nextOffset is present, repeat the call with offset=nextOffset; when scanLimitReached is true, narrow the range or add a query instead.",
+      ),
+    );
+    assert.ok(calendar.description.length <= 1024);
+    assert.ok(JSON.stringify(calendar.inputSchema).length <= 4096);
+    assert.deepEqual(calendar.inputSchema.properties.offset, {
+      type: "number",
+      description:
+        "Continuation cursor, a whole number from 0 to 2000. Pass nextOffset from a truncated answer, with every other argument unchanged.",
+    });
+  });
+
+  test("the host serializes a near-limit complete answer", async () => {
+    calendarRangeFake({ rows: [calendarRouteBoundaryRow()] }).install();
+    const args = { date: GOOGLE_TEST_DATE, detailLevel: "full", ...BERLIN };
+    const answer = await call(tool, args);
+    assert.ok(answer.ok, JSON.stringify(answer));
+    const edge = JSON.parse(answer.text);
+    const { timeZone, ...core } = edge;
+    assert.equal(timeZone, "Europe/Berlin");
+    const coreBytes = Buffer.byteLength(JSON.stringify(core));
+    assert.ok(
+      coreBytes >= 4228 && coreBytes <= 4244,
+      `Core page was ${coreBytes} bytes`,
+    );
+    assert.ok(Buffer.byteLength(answer.text) <= 4500);
+    assert.equal(core.nextOffset, undefined);
+  });
+
+  test("the host serializes a paged answer and its floored continuation", async () => {
+    calendarRangeFake({ rows: calendarRouteRows() }).install();
+    const args = { date: GOOGLE_TEST_DATE, detailLevel: "full", ...BERLIN };
+    const answer = await call(tool, args);
+    assert.ok(answer.ok, JSON.stringify(answer));
+    assert.ok(Buffer.byteLength(answer.text) <= 4500);
+    const page = JSON.parse(answer.text);
+    assert.equal(page.nextOffset, 1);
+    assert.ok(page.reducedFields.includes("markdownLink"));
+    assert.equal(page.events[0].descriptionShortened, true);
+    const tail = await call(tool, { ...args, offset: 1 });
+    assert.ok(tail.ok, JSON.stringify(tail));
+    assert.ok(Buffer.byteLength(tail.text) <= 4500);
+    assert.ok(
+      JSON.parse(tail.text).events[0].omittedDetails.includes("location"),
+    );
+  });
+
+  test("the host classifies offset and size refusals without substituting a generic Google error", async () => {
+    const fake = calendarRangeFake({ rows: [] });
+    fake.install();
+    const caller = callerOf();
+    await failsWith(
+      tool,
+      { date: GOOGLE_TEST_DATE, offset: 2001, ...BERLIN },
+      "offset must be a whole number from 0 to 2000; pass nextOffset from a truncated answer.",
+      caller,
+    );
+    assert.deepEqual(caller.reads, []);
+    assert.deepEqual(fake.calendarRequests, []);
+    await failsWith(
+      tool,
+      {
+        date: GOOGLE_TEST_DATE,
+        calendarId: "synthetic-small-budget",
+        ...BERLIN,
+      },
+      "The Calendar answer could not be reduced below the tool output limit. Narrow the date range or add a query.",
+      caller,
+    );
+    assert.equal(fake.calendarRequests.length, 1);
+  });
+});
 
 // ---------------------------------------------------------------- AC1
 

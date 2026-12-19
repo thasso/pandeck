@@ -7,7 +7,7 @@
  */
 
 export const GOOGLE_CALENDAR_LIST_EVENTS_DESCRIPTION =
-  "List read-only Google Calendar events for a date/range from a calendar, including attendees, response status, links, and Meet conference details. An event does not prove attendance on its own — ask for includeMeetRecords, or use google_meet_list_records, and weigh selfAttendee.responseStatus (a declined meeting is normally not attended). Cite an event with its markdownLink, or htmlLink as the href; never write a placeholder link like [title](...), and leave the title unlinked if you have neither.";
+  "List read-only Google Calendar events for a date/range from a calendar, including attendees, response status, links, and Meet conference details. An event does not prove attendance on its own — ask for includeMeetRecords, or use google_meet_list_records, and weigh selfAttendee.responseStatus (a declined meeting is normally not attended). Cite an event with its markdownLink, or htmlLink as the href; never write a placeholder link like [title](...), and leave the title unlinked if you have neither. Answers are size-bounded: reducedFields and omittedDetails name trimmed detail; when nextOffset is present, repeat the call with offset=nextOffset; when scanLimitReached is true, narrow the range or add a query instead.";
 
 export const googleCalendarListEventsParamsSchema = {
   type: "object",
@@ -73,7 +73,13 @@ export const googleCalendarListEventsParamsSchema = {
     },
     maxResults: {
       type: "number",
-      description: "Maximum events to return. Defaults to 25, maximum 500.",
+      description:
+        "Maximum events to return from offset on. Defaults to 25, maximum 500.",
+    },
+    offset: {
+      type: "number",
+      description:
+        "Continuation cursor, a whole number from 0 to 2000. Pass nextOffset from a truncated answer, with every other argument unchanged.",
     },
   },
 } as const;

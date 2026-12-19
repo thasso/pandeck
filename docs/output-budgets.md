@@ -38,6 +38,9 @@ text variant
 test uses that exact payload, matching the review-time hook execution probe.
 Pi's inline extension is loaded even when discovered extensions are disabled.
 
+The [Calendar answer budget](google-read-tools.md#calendar-answer-budget) fits
+each Calendar page before serialization without changing the global MCP cap.
+
 ## Diagnostics and retained raw output
 
 - Pi shell failures replace the provider-facing result with the command, exit
