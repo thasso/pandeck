@@ -615,7 +615,10 @@ function shortReason(reason: string | undefined): string | undefined {
  *  - started: "Review session started", and Open review opens that session;
  *  - refused or failed: "Review failed · reason", and Retry where the server
  *    says a retry may help, else the turn's own action.
- * A job for an older head is history and says nothing here.
+ * A job for an older head is history and says nothing here. Neither does any
+ * job on a terminal (cleanup) row: a merged or closed pull request's next step
+ * is the cleanup, and its detail page still shows the job. A stale row DOES
+ * let a job speak: the job is fresh local state, not provider data.
  */
 export function pullRequestRow(
   item: PullRequestInventoryItem,
@@ -633,7 +636,12 @@ export function pullRequestRow(
     busy: false,
     action: own,
   };
-  if (!job || !item.headSha || job.headSha !== item.headSha.toLowerCase())
+  if (
+    !job ||
+    turn.kind === "terminal" ||
+    !item.headSha ||
+    job.headSha !== item.headSha.toLowerCase()
+  )
     return base;
   if (pullRequestReviewJobInFlight(job.state)) {
     const line = IN_FLIGHT_LINE[job.state] ?? "Review queued";

@@ -2425,8 +2425,12 @@ action:
 | refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                             |
 | refused or failed, not retryable | the same                                                                       | the turn's own (**Review** / **Open review** of the draft / **Open**) |
 
-A job for an older head is history and says nothing on the row. The job adds no
-chip and no second action.
+A job for an older head is history and says nothing on the row. Nor does any job
+on a terminal (**Needs cleanup**) row: a merged or closed pull request keeps its
+cleanup line and action, because a review is not its next step, and its detail
+page still shows the job. A stale (last-known) row DOES let a current-head job
+speak: the job is fresh local state, not provider data, so it claims nothing
+about the provider. The job adds no chip and no second action.
 
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`

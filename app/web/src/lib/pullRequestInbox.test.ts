@@ -835,6 +835,41 @@ describe("the row: turn, or this head's Start review job", () => {
     const { headSha: _head, ...unknownHead } = asked;
     expect(pullRequestRow(unknownHead, job("queued")).busy).toBe(false);
   });
+
+  it("keeps a terminal row's cleanup line and action under a current-head job", () => {
+    for (const state of ["merged", "closed"] as const) {
+      const done = pr({ state, worktreeId: "wt", headSha: HEAD });
+      for (const jobState of ["queued", "started", "failed"] as const) {
+        const row = pullRequestRow(
+          done,
+          job(jobState, { sessionId: "s-1", reason: "It broke." }),
+        );
+        expect(row).toEqual(pullRequestRow(done));
+        expect(row.line).toMatch(/· a local worktree still holds it$/);
+        expect(row.turn.group).toBe("cleanup");
+      }
+    }
+  });
+
+  it("lets a current-head job speak on a stale row, which stays in Other", () => {
+    const lastKnown = pr({
+      ...asked,
+      stale: { observedAt: Date.now() - 3 * 3_600_000, reason: "failed" },
+    });
+    expect(pullRequestRow(lastKnown).line).toMatch(/^Last known /);
+    expect(pullRequestRow(lastKnown, job("preparing"))).toMatchObject({
+      line: "Preparing review checkout",
+      busy: true,
+      action: { kind: "open" },
+      turn: { group: "other", kind: "stale" },
+    });
+    expect(
+      pullRequestRow(lastKnown, job("failed", { reason: "No checkout." })),
+    ).toMatchObject({
+      line: "Review failed · No checkout",
+      action: { kind: "retry", jobId: "job-failed" },
+    });
+  });
 });
 
 describe("ordering", () => {

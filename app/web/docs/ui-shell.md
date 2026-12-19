@@ -918,15 +918,15 @@ same pure source (`pullRequestRow`): its stage with a busy icon and **Open**
 while in flight, "Review session started" with **Open review** (that session),
 or "Review failed · reason" with **Retry**, or the turn's own action where a
 retry cannot help. It never adds a chip or moves the row to another group, and a
-job for an older head says nothing (`docs/pull-requests.md`). Since the row
-holds a button it is a focusable group rather than a button: it is a tab stop of
-its own and Enter on it opens the detail page, and ArrowUp/ArrowDown move
-between rows from the row or from its action. The branch, the local checkout,
-the other reasons and routine CI live on the detail page, so the row reads the
-same at a 320 px rail and a 390 px phone instead of compacting into unlabeled
-icons. The line distinguishes UNKNOWN from a negative answer, because absence on
-the wire means the provider was not reached: an unread review reads as unknown
-and files under Other, never as done.
+job for an older head, or any job on a Needs cleanup row, says nothing
+(`docs/pull-requests.md`). Since the row holds a button it is a focusable group
+rather than a button: it is a tab stop of its own and Enter on it opens the
+detail page, and ArrowUp/ArrowDown move between rows from the row or from its
+action. The branch, the local checkout, the other reasons and routine CI live on
+the detail page, so the row reads the same at a 320 px rail and a 390 px phone
+instead of compacting into unlabeled icons. The line distinguishes UNKNOWN from
+a negative answer, because absence on the wire means the provider was not
+reached: an unread review reads as unknown and files under Other, never as done.
 
 One pull request opens at
 `/pull-requests/:projectId/:provider/:repositoryKey/:number` — the detail page.
