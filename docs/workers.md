@@ -1888,6 +1888,15 @@ path above.
   the connection. The source table holds at most 4,096 addresses and refuses new
   sources until entries expire if full. A lease names its client and is spent
   only on that client's connection; the loopback listener refuses client leases.
+  - **Revoked certificates.** On a new connection, mutual TLS must first prove
+    possession of a valid certificate under the gateway's CA. If its exact
+    registry entry is revoked, the model port sends HTTP 403 with
+    `{"error":"client_revoked"}`. The client port answers the protocol `hello`
+    with `refused` and reason `client_revoked`. Both close without admitting the
+    connection to any route or method. The answer reveals only that the
+    credential the peer already holds has been revoked. A missing, invalid,
+    unrecognized or not-yet-enrolled credential gets no application reply. A
+    client ID alone cannot be used to look up revocation.
 - **Enrollment.** `gateway/adminMain.ts` adds users, prints a one-time code (15
   minutes, kept hashed) and lists, revokes clients and prints the CA. The client
   sends the code and its EC P-256 public key to `POST /enroll` and gets a
@@ -2303,12 +2312,36 @@ path above.
   account, `node:` only) is the only holder of the client key. It pipes its
   loopback port to the model port (git push requests through the push tunnel
   below) and each connection on its 0600 Unix socket to the client-protocol
-  port, understanding neither. Model requests and answers keep their header
-  fields as received, in order and with every repeat, without hop-by-hop fields;
-  a request with no `Host` gets the edge's address, as Node would set it. Its
-  TLS checks the edge's certificate for the enrolled address, never a forwarded
-  `Host`: a DNS name is the SNI, and an IP sends none and is matched as an IP
-  (Task-1424 transport amendment).
+  port. Model requests and answers keep their header fields as received, in
+  order and with every repeat, without hop-by-hop fields; a request with no
+  `Host` gets the edge's address, as Node would set it. Its TLS checks the
+  edge's certificate for the enrolled address, never a forwarded `Host`: a DNS
+  name is the SNI, and an IP sends none and is matched as an IP (Task-1424
+  transport amendment).
+  - **Revocation.** At startup the relay checks the client port first. A valid
+    welcome needs no model probe. If the client port cannot decide admission,
+    the relay tries the model port. An edge 403 on a model, push or reporting
+    stream, or the loss of an authenticated client-protocol connection, prompts
+    a fresh check of both ports. Only one check runs at a time. The model probe
+    sends no HTTP bytes, so an upstream provider cannot match the refusal even
+    if its own body says `client_revoked`. The client probe sends only the
+    protocol `hello`. The same `refused` frame is also definitive when it is the
+    gateway's first frame on an authenticated client bridge. An explicit
+    admission refusal on either port logs
+    `this client was revoked on the gateway; re-enroll`, publishes a fixed
+    owner-only status at `<client socket>.revoked`, and stops `run` with status
+    3 after its bounded drain. A reset, timeout, 502, or gateway restart is not
+    revocation. The relay does not remove its credentials or re-enroll. Its
+    systemd unit uses `RestartPreventExitStatus=3`.
+  - **Pandeck client status.** The server reads the last relay run's marker even
+    if the relay has already exited. It shows "Revoked on gateway. Re-enroll."
+    and checks only that local file every two seconds, without dialing. A
+    successful relay start retires the old marker after both listeners bind.
+    Pandeck can then connect even if it started before the relay. A failed relay
+    start leaves the marker in place. The server also recognizes the
+    gateway-client handshake refusal on the trusted local Unix socket. If it
+    receives that refusal without a valid local marker, it stops reconnecting
+    until Pandeck's server is restarted. Other connection failures still retry.
   - **`git-credential`** (Task-1446, `relay/gitCredential.ts`):
     `relay.js git-credential --socket <relay socket> <operation>` is git's
     credential helper for `https://github.com`, through the relay's own socket.

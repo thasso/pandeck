@@ -266,6 +266,7 @@ export function createModelTraffic(options: {
   edge: https.RequestOptions;
   edgeHost: string;
   log(line: string): void;
+  onEdgeForbidden?(): void;
 }) {
   const { observations, log } = options;
   let n = 0;
@@ -471,6 +472,7 @@ export function createModelTraffic(options: {
       }
       headersArrived = true;
       edgeResponse = edgeRes;
+      if (edgeRes.statusCode === 403) options.onEdgeForbidden?.();
       slot.release();
       count(base.host, "forwarded", base.clientCredential);
       res.writeHead(edgeRes.statusCode ?? 502, forwardable(edgeRes.rawHeaders));

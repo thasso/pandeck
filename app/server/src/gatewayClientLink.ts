@@ -65,6 +65,7 @@
  * `settings.events` pushes in `DATA_DIR/settings/gateway-settings.json`.
  * Nothing reads that copy yet, and model links never wait for it.
  */
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type {
   GatewayCheckReason,
@@ -87,6 +88,7 @@ import {
   ACCOUNT_ROUTING_MINOR,
   ACCOUNT_UPDATE_MINOR,
   CLIENT_METHODS,
+  CLIENT_REVOKED,
   FORGEJO_API_MINOR,
   FORGEJO_KEYED_STATUS_MINOR,
   COMPAT_ACCOUNTS_MINOR,
@@ -351,6 +353,35 @@ function loginUnavailable(): Error {
   return new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
 }
 
+/** The relay's status survives exit, even if Pandeck did not have a dial open. */
+function relayRevoked(socketPath: string): boolean {
+  const expected = `${CLIENT_REVOKED}\n`;
+  try {
+    const fd = openSync(
+      `${socketPath}.revoked`,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const entry = fstatSync(fd);
+      if (
+        !entry.isFile() ||
+        entry.uid !== process.geteuid?.() ||
+        (entry.mode & 0o777) !== 0o600 ||
+        entry.size !== expected.length
+      )
+        return false;
+      const bytes = Buffer.alloc(expected.length);
+      return (
+        readSync(fd, bytes) === bytes.length && bytes.toString() === expected
+      );
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** Starts the remote link and installs it; it never throws on a dial. */
 export function startGatewayClientLink(
   options: GatewayClientLinkOptions,
@@ -362,6 +393,7 @@ export function startGatewayClientLink(
   let connection: WorkerConnection | undefined;
   let connecting: WorkerConnection | undefined;
   let closing = false;
+  let revoked: "marker" | "handshake" | undefined;
   let reconciled = false;
   let redial: ReturnType<typeof setTimeout> | undefined;
   const needsLogin = new Map<string, boolean>();
@@ -372,17 +404,31 @@ export function startGatewayClientLink(
   let relistAgain = false;
   const serverLeases = new Map<string, Promise<EngineGatewayAccess>>();
   const stateListeners = new Set<(state: GatewayConnectionState) => void>();
-  /** Connected or connecting only: client mode reports no unreachable yet. */
   const stateNow = (): GatewayConnectionState =>
-    connection ? "connected" : "connecting";
+    revoked ? "revoked" : connection ? "connected" : "connecting";
   const stateChanged = (): void => {
     const state = stateNow();
     for (const listener of [...stateListeners]) listener(state);
   };
   let resolveReady!: (ok: boolean) => void;
-  const ready = new Promise<boolean>((resolve) => {
-    resolveReady = resolve;
-  });
+  const nextReadiness = () =>
+    new Promise<boolean>((resolve) => {
+      resolveReady = resolve;
+    });
+  let ready = nextReadiness();
+  const markRevoked = (source: NonNullable<typeof revoked>): void => {
+    if (closing || revoked) return;
+    revoked = source;
+    clearTimeout(redial);
+    redial = undefined;
+    serverLeases.clear();
+    connection?.end("the client is revoked on the gateway");
+    connecting?.end("the client is revoked on the gateway");
+    resolveReady(false);
+    stateChanged();
+    log("this client was revoked on the gateway; re-enroll");
+    if (source === "marker") schedule();
+  };
 
   // Client mode from the start: no local account shows before the mirror.
   mirrorRemoteCredentialProfiles([]);
@@ -638,15 +684,25 @@ export function startGatewayClientLink(
           return Promise.resolve(encodeControlDone());
         },
       },
-      onEnd: (reason) => {
+      onEnd: (reason, { refusal }) => {
         settingsMirror.disconnected(opened);
-        if (connection === opened) {
+        const wasConnected = connection === opened;
+        if (wasConnected) {
           connection = undefined;
           markDisconnected();
           // Login events sent meanwhile are lost (the gateway keeps none).
           remoteLoginsDisconnected();
-          stateChanged();
         }
+        if (revoked) return;
+        if (!closing) {
+          if (relayRevoked(options.socketPath)) return markRevoked("marker");
+          if (
+            refusal?.reason === CLIENT_REVOKED &&
+            GATEWAY_CLIENT_PROTOCOL.compatible(refusal.version)
+          )
+            return markRevoked("handshake");
+        }
+        if (wasConnected) stateChanged();
         if (closing) return;
         log(`connection ended: ${reason}`);
         schedule();
@@ -657,6 +713,22 @@ export function startGatewayClientLink(
 
   const connect = async (): Promise<void> => {
     redial = undefined;
+    if (closing || revoked === "handshake") return;
+    if (relayRevoked(options.socketPath)) {
+      if (revoked === "marker") schedule();
+      else markRevoked("marker");
+      return;
+    }
+    if (revoked === "marker") {
+      // A marker belongs to the last relay run. While it exists, the timer
+      // only checks the file. A successful relay start retires it, so even
+      // a link that started first can try the new relay.
+      revoked = undefined;
+      reconciled = false;
+      ready = nextReadiness();
+      stateChanged();
+      if (closing) return;
+    }
     let opened: WorkerConnection | undefined;
     try {
       opened = await dial();
@@ -722,6 +794,8 @@ export function startGatewayClientLink(
         gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
       );
     } catch (err) {
+      if (closing || revoked) return;
+      if (relayRevoked(options.socketPath)) return markRevoked("marker");
       log(`unavailable: ${failure(err)}`);
       // An unpublished dial goes with its failed connect; the redial replaces it.
       if (opened && connection !== opened) opened.end("the connect failed");
@@ -824,19 +898,21 @@ export function startGatewayClientLink(
   };
 
   const schedule = (): void => {
-    if (closing || redial) return;
+    if (closing || revoked === "handshake" || redial) return;
     redial = setTimeout(() => void connect(), REDIAL_MS);
     redial.unref();
   };
 
   const readyWithin = (ms: number): Promise<boolean> =>
-    new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), ms);
-      void ready.then((ok) => {
-        clearTimeout(timer);
-        resolve(ok);
-      });
-    });
+    revoked
+      ? Promise.resolve(false)
+      : new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), ms);
+          void ready.then((ok) => {
+            clearTimeout(timer);
+            resolve(ok);
+          });
+        });
 
   const relayConnection = (): WorkerConnection => {
     if (!connection) throw new Error("the relay is not connected");
@@ -869,7 +945,8 @@ export function startGatewayClientLink(
   // Discovery and server-side runs own the same single-flight server lease.
   // A second grant would revoke the first at the edge.
   const serverAccess = (profileId: string): Promise<EngineGatewayAccess> => {
-    if (closing) return Promise.reject(new GatewayUnavailableError());
+    if (closing || revoked)
+      return Promise.reject(new GatewayUnavailableError());
     const known = serverLeases.get(profileId);
     if (known) return known;
     const granting = grantClientLease(profileId);
@@ -1739,7 +1816,9 @@ export function startGatewayClientLink(
   });
   let uninstall: () => void = () => {};
   const link: GatewayLink = {
-    ready,
+    get ready() {
+      return ready;
+    },
     connectionState: stateNow,
     onConnectionState(listener) {
       stateListeners.add(listener);
@@ -1814,6 +1893,7 @@ export function startGatewayClientLink(
     async close() {
       if (closing) return;
       closing = true;
+      resolveReady(false);
       serverLeases.clear();
       uninstall();
       uninstallProfileUpdater();

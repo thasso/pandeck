@@ -1461,10 +1461,21 @@ Both units have `restartIfChanged = false`. Deploys do not restart the relay or
 rerun enrollment. Apply a relay release with
 `sudo systemctl restart pandeck-relay` at a quiet moment, since a restart drops
 open model streams. The relay wants enrollment, never requires it. Enrollment
-failure skips the relay without disturbing the production server. Lost or
-revoked identity needs operator recovery: stop the relay, revoke the old client
-on the gateway, remove only its relay identity files, then restart enrollment
-and the relay. Never remove identity state while it serves the main instance.
+failure skips the relay without disturbing the production server. When the relay
+verifies that its credential was revoked, `pandeck-relay run` logs
+`this client was revoked on the gateway; re-enroll` and exits 3. The unit sets
+`RestartPreventExitStatus=3`; other failures keep the existing restart policy.
+It preserves the private runtime directory across stops so the local Pandeck
+server can read the relay's fixed status file beside the socket even after exit.
+The relay clears that file after both listeners bind and checks the enrolled
+identity again. A failed start leaves the previous result in place.
+
+Lost or revoked identity needs operator recovery: stop the relay, revoke the old
+client on the gateway if it is still active, remove only its relay identity
+files, then restart enrollment and the relay. Pandeck resumes connecting when
+its relay clears the old status. If it learned of revocation only through the
+handshake and had no status file, restart the Pandeck server as well. Never
+remove identity state while it serves the main instance.
 
 `gatewayClient.gitConfigFile` always names a generated file. It includes
 `/home/<user>/.config/git/config` then `/home/<user>/.gitconfig` before the

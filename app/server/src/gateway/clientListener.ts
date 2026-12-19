@@ -795,15 +795,27 @@ export async function startClientListener(
     rejectUnauthorized: true,
   };
 
+  /** TLS verifies the chain, dates and key possession before the registry check. */
+  const admitClient = (
+    socket: net.Socket,
+  ): GatewayClient | typeof CLIENT_REVOKED | undefined => {
+    const identity = peerIdentity(socket);
+    if (!identity) return undefined;
+    const client = registry.matchCertificate(
+      identity.clientId,
+      identity.fingerprint,
+    );
+    if (!client) return undefined;
+    if (client.revokedAt !== undefined) return CLIENT_REVOKED;
+    authenticated.set(socket, client);
+    knownClients.add(client.id);
+    return client;
+  };
+
   /** The socket's client while it is enrolled with that certificate. */
   const activeClient = (socket: net.Socket): GatewayClient | undefined => {
-    const identity = peerIdentity(socket);
-    const client = registry.active(identity?.clientId, identity?.fingerprint);
-    if (client) {
-      authenticated.set(socket, client);
-      knownClients.add(client.id);
-    }
-    return client;
+    const admission = admitClient(socket);
+    return admission === CLIENT_REVOKED ? undefined : admission;
   };
 
   // --- accounts ---------------------------------------------------------
@@ -1851,6 +1863,28 @@ export async function startClientListener(
     socket.destroy();
   };
 
+  const revokedBody = JSON.stringify({ error: CLIENT_REVOKED });
+  const revokedHttp = Buffer.from(
+    `HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(revokedBody)}\r\nconnection: close\r\n\r\n${revokedBody}`,
+  );
+  const refuseRevokedModel = (socket: tls.TLSSocket): void => {
+    // Refuse the connection before either model handler takes it. Discard any
+    // bytes already on the way; the endpoint flushes with a bounded close.
+    const endpoint = socketEndpoint(socket);
+    socket.resume();
+    endpoint.write(revokedHttp);
+    endpoint.close();
+  };
+
+  const refuseRevokedClient = (socket: tls.TLSSocket): void => {
+    // Use the ordinary hello/refused exchange and its handshake/close bounds.
+    // No method handler or authenticated connection is installed.
+    new WorkerConnection(socketEndpoint(socket), {
+      protocol: GATEWAY_CLIENT_PROTOCOL,
+      handshake: { role: "server", admit: () => CLIENT_REVOKED },
+    });
+  };
+
   /**
    * `/mcp` (Task-1397), in order: no `Origin`, then the client's own MCP
    * token. It never forwards, so a lease token opens no tool and an MCP token
@@ -2137,7 +2171,9 @@ export async function startClientListener(
     (socket) => {
       track(socket);
       try {
-        if (!activeClient(socket)) return refuseClient(socket);
+        const admission = admitClient(socket);
+        if (admission === CLIENT_REVOKED) return refuseRevokedModel(socket);
+        if (!admission) return refuseClient(socket);
       } catch {
         socket.destroy();
         return;
@@ -2153,9 +2189,10 @@ export async function startClientListener(
   const clientServer = tls.createServer(mutualTls, (socket) => {
     track(socket);
     try {
-      const client = activeClient(socket);
-      if (!client) return refuseClient(socket);
-      attachClient(socket, client);
+      const admission = admitClient(socket);
+      if (admission === CLIENT_REVOKED) return refuseRevokedClient(socket);
+      if (!admission) return refuseClient(socket);
+      attachClient(socket, admission);
     } catch {
       socket.destroy();
     }
