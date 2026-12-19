@@ -7,6 +7,47 @@ import {
 } from "./usePrefs.ts";
 
 describe("normalizeStoredPrefs", () => {
+  const olderReasons = [
+    "needs-review",
+    "yours",
+    "assigned",
+    "team-review",
+    "cleanup",
+  ];
+
+  test("A2-F6: hiding Following survives a reload", () => {
+    const shown = olderReasons;
+    const saved = JSON.parse(
+      JSON.stringify({
+        ...normalizeStoredPrefs({}),
+        pullRequestShownReasons: shown,
+      }),
+    ) as Partial<Prefs>;
+    expect(normalizeStoredPrefs(saved).pullRequestShownReasons).toEqual(shown);
+  });
+
+  test("a reason filter saved before Following existed is migrated once", () => {
+    const legacy = (value: unknown) =>
+      normalizeStoredPrefs({
+        pullRequestReasonFilter: value,
+      } as unknown as Partial<Prefs>);
+    // Every reason then: every reason now, Following included.
+    expect(legacy(olderReasons).pullRequestShownReasons).toContain("following");
+    // A narrowed one stays narrowed.
+    expect(legacy(["yours", "bogus"]).pullRequestShownReasons).toEqual([
+      "yours",
+    ]);
+    // The old key is not written back: the migration cannot run again.
+    expect("pullRequestReasonFilter" in legacy(olderReasons)).toBe(false);
+    // The new key wins over a leftover old one.
+    expect(
+      normalizeStoredPrefs({
+        pullRequestReasonFilter: olderReasons,
+        pullRequestShownReasons: ["yours"],
+      } as unknown as Partial<Prefs>).pullRequestShownReasons,
+    ).toEqual(["yours"]);
+  });
+
   test("preserves every active optional preference", () => {
     const optional = {
       lastModelKey: "provider:model",

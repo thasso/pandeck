@@ -74,6 +74,12 @@ import {
   DetailReal as PullRequestsDetailReal,
   DetailReview as PullRequestsDetailReview,
   BrowserYourReview as PullRequestsBrowserYourReview,
+  BrowserFollowing as PullRequestsBrowserFollowing,
+  BrowserFollowingPhone as PullRequestsBrowserFollowingPhone,
+  DetailFollowing as PullRequestsDetailFollowing,
+  DetailFollowingPhone as PullRequestsDetailFollowingPhone,
+  DetailFollowingStale as PullRequestsDetailFollowingStale,
+  DetailFollowingStalePhone as PullRequestsDetailFollowingStalePhone,
   BrowserYourReviewPhone as PullRequestsBrowserYourReviewPhone,
   DetailYouRequestedChanges as PullRequestsDetailYouRequestedChanges,
   DetailYouRequestedChangesPhone as PullRequestsDetailYouRequestedChangesPhone,
@@ -210,6 +216,32 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   "pull-requests--detail-you-commented-verdict-unknown-phone": () => (
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsDetailYouCommentedVerdictUnknownPhone)}
+    />
+  ),
+  "pull-requests--browser-following": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserFollowing)} />
+  ),
+  "pull-requests--browser-following-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsBrowserFollowingPhone)}
+    />
+  ),
+  "pull-requests--detail-following": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailFollowing)} />
+  ),
+  "pull-requests--detail-following-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailFollowingPhone)}
+    />
+  ),
+  "pull-requests--detail-following-stale": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailFollowingStale)}
+    />
+  ),
+  "pull-requests--detail-following-stale-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailFollowingStalePhone)}
     />
   ),
   "pull-requests--detail-real": () => (

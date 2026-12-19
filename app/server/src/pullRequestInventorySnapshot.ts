@@ -23,6 +23,7 @@ import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
 import { currentGithubViewerLogin } from "./githubSettings.ts";
 import { bindGithubViewerReviews } from "./githubViewerReview.ts";
+import { bindFollowsToViewer } from "./pullRequestFollows.ts";
 
 const CACHE_PATH = join(DATA_DIR, "cache", "pull-requests", "inventory.json");
 const CACHE_VERSION = 1;
@@ -95,9 +96,9 @@ export function writePullRequestInventorySnapshot(
 /**
  * Flatten the per-project cache while retaining the oldest source timestamp.
  * Every answer the client sees passes here, so this is where your review
- * evidence is bound to the GitHub identity configured NOW
- * (`bindGithubViewerReviews`): the file keeps what was read, the answer drops
- * what another identity read.
+ * evidence and your follows are bound to the GitHub identity configured NOW
+ * (`bindGithubViewerReviews`, `bindFollowsToViewer`): the file keeps what was
+ * read, the answer drops what another identity read or follows.
  */
 export function pullRequestInventoryResponse(
   snapshot: PullRequestInventorySnapshot,
@@ -110,7 +111,10 @@ export function pullRequestInventoryResponse(
   return {
     status: "ready",
     items: bindGithubViewerReviews(
-      projects.flatMap((project) => project.items),
+      bindFollowsToViewer(
+        projects.flatMap((project) => project.items),
+        viewerLoginFor,
+      ),
       viewerLoginFor,
     ),
     fetchedAt:

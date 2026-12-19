@@ -6024,6 +6024,44 @@ export interface ProjectPullRequests {
   pullRequests: HostedPullRequest[];
 }
 
+/** Why a follow record keeps a pull request in your inventory. */
+export type PullRequestFollowReason = "review-requested" | "reviewed";
+
+/**
+ * A durable follow on a pull request your review was requested on, or that you
+ * reviewed (`docs/pull-requests.md#follows`). Providers stop listing such a pull
+ * request for you as soon as the request is cleared — typically the moment you
+ * submit a review — and their open lists are capped, so the follow is what
+ * keeps it here until it is confirmed merged or closed, or you unfollow it.
+ */
+export interface PullRequestFollow {
+  /** When the follow started. */
+  since: number;
+  /** Every reason observed so far, in the order first seen. */
+  reasons: PullRequestFollowReason[];
+  /**
+   * The provider's open list did not include it this build: only the follow
+   * keeps it here, re-read directly or, with {@link PullRequestInventoryItem#stale},
+   * shown from its last-known record. Never read as "closed".
+   */
+  unlisted?: true;
+}
+
+/**
+ * The item's provider facts are its follow record's LAST-KNOWN ones, not a
+ * fresh answer. CI, mergeability and capabilities are then absent (unknown).
+ */
+export interface PullRequestInventoryStale {
+  /** When a provider last confirmed these facts. */
+  observedAt: number;
+  /**
+   * `failed`: the direct re-read errored or found nothing. `skipped`: it did
+   * not fit this build's budget. `unavailable`: no provider for its repository
+   * could be resolved.
+   */
+  reason: "failed" | "skipped" | "unavailable";
+}
+
 /**
  * ONE pull request as the Pull Requests view inventories it: its identity, what
  * the provider currently says about it, and the LOCAL objects it is joined to.
@@ -6098,6 +6136,10 @@ export interface PullRequestInventoryItem {
    * the provider offers no such evidence: unknown, never "not reviewed".
    */
   viewerReview?: PullRequestViewerReview;
+  /** You follow it (open pull requests only); absent = not followed. */
+  followed?: PullRequestFollow;
+  /** Present when the facts here are last-known, not this build's answer. */
+  stale?: PullRequestInventoryStale;
   /**
    * THREE-valued, exactly as {@link PullRequestDetail#mergeable}: `null` means
    * the provider cannot answer yet and a surface must ask again rather than
@@ -6460,6 +6502,19 @@ export interface PullRequestViewCheckoutRequest {
   /** `owner/repo`, lowercased — the same identity the other two carry. */
   repositoryKey: string;
   number: number;
+}
+
+/**
+ * POST /api/pull-requests/unfollow — stop following one pull request. Addressed
+ * by the same four components as the other view actions. It drops the follow
+ * record and remembers what you had seen, so only NEW evidence (a fresh direct
+ * request, a newer review of yours) follows it again.
+ */
+export type PullRequestUnfollowRequest = PullRequestViewCheckoutRequest;
+
+export interface PullRequestUnfollowResponse {
+  /** False when there was no follow to drop. */
+  unfollowed: boolean;
 }
 
 /**

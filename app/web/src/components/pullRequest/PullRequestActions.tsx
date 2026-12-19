@@ -1,7 +1,7 @@
 /**
  * @component PullRequestActionsProvider
  * @purpose ONE owner for the acts on the pull request the route shows — review,
- * create/update the worktree, merge & clean up — read by every surface that
+ * create/update the worktree, merge & clean up, unfollow — read by every surface that
  * offers them: the object panel's Actions list and the detail page's inline
  * buttons.
  * @useWhen Wrapping the app shell, so the page and the panel both sit under it.
@@ -35,6 +35,10 @@ import {
   type PullRequestCheckoutAction,
 } from "./usePullRequestCheckout.tsx";
 import { usePullRequestMergeCleanup } from "./usePullRequestMergeCleanup.tsx";
+import {
+  usePullRequestUnfollow,
+  type PullRequestUnfollowAction,
+} from "./usePullRequestUnfollow.tsx";
 
 export interface PullRequestActions {
   /** The pull request these acts are bound to (`pullRequestRowId`). */
@@ -54,6 +58,8 @@ export interface PullRequestActions {
     suspended: boolean;
   };
   startSession: (worktreeId: string) => void;
+  /** Stop following it (`docs/pull-requests.md#follows`). */
+  unfollow: PullRequestUnfollowAction;
 }
 
 const PullRequestActionsContext = createContext<PullRequestActions | null>(
@@ -132,6 +138,7 @@ function PullRequestActionsHost({
     onDone: onReload,
     onStartSession,
   });
+  const unfollow = usePullRequestUnfollow({ item, onDone: onReload });
   const actions = useMemo<PullRequestActions>(
     () => ({
       key,
@@ -143,6 +150,7 @@ function PullRequestActionsHost({
         suspended: merge.suspended,
       },
       startSession: onStartSession,
+      unfollow: { start: unfollow.start, busy: unfollow.busy },
     }),
     [
       key,
@@ -153,6 +161,8 @@ function PullRequestActionsHost({
       merge.busy,
       merge.suspended,
       onStartSession,
+      unfollow.start,
+      unfollow.busy,
     ],
   );
   useLayoutEffect(() => {

@@ -210,10 +210,6 @@ export const pandeck121: PullRequestInventoryItem = pullRequest({
   author: "thasso",
   mine: false,
   state: "merged",
-  ci: undefined,
-  review: undefined,
-  mergeable: undefined,
-  capabilities: undefined,
   sessionIds: [],
   taskIds: [],
 });
@@ -541,3 +537,96 @@ const viewerReviewRows: PullRequestInventoryItem[] = [
 ];
 
 export const viewerReviewInventory = viewerReviewRows.map(direct);
+
+/* ------------------------------- follows ---------------------------------- */
+
+/**
+ * When a last-known row was last confirmed, pinned to the REAL clock: the
+ * "Last known 3h" signal reads its age against now, so a `NOW`-relative time
+ * would age with the calendar (it read "73d" two months after `NOW`).
+ */
+function staleAgo(ms: number): number {
+  return Date.now() - ms;
+}
+
+/** A last-known row: built from the follow record, so no CI, review or acts. */
+function lastKnown(item: PullRequestInventoryItem): PullRequestInventoryItem {
+  const {
+    ci: _ci,
+    review: _review,
+    mergeable: _mergeable,
+    capabilities: _capabilities,
+    ...rest
+  } = direct(item);
+  return rest;
+}
+
+/**
+ * #436 after you approved it: GitHub cleared the request, so the list no
+ * longer names it for you, and a direct re-read keeps it in the inventory.
+ */
+export const followedItem: PullRequestInventoryItem = direct({
+  ...youApprovedItem,
+  number: 436,
+  url: "https://github.com/pandeck/pandeck/pull/436",
+  title: "Name the merge method in the success toast",
+  headBranch: "merge-toast",
+  author: "mia-schulz",
+  reviewRequested: false,
+  updatedAt: NOW - 40 * MIN,
+  followed: {
+    since: NOW - 26 * HOUR,
+    reasons: ["review-requested", "reviewed"],
+    unlisted: true,
+  },
+});
+
+/**
+ * #433, followed after your change request, whose re-read failed this build:
+ * shown from the follow record, with no CI, mergeability or acts.
+ */
+export const followedStaleItem: PullRequestInventoryItem = lastKnown({
+  ...youRequestedChangesItem,
+  number: 433,
+  url: "https://github.com/pandeck/pandeck/pull/433",
+  title: "Retry the gateway token refresh once",
+  headBranch: "token-refresh-retry",
+  author: "lee-novak",
+  reviewRequested: false,
+  updatedAt: NOW - 5 * HOUR,
+  followed: {
+    since: NOW - 30 * HOUR,
+    reasons: ["review-requested", "reviewed"],
+    unlisted: true,
+  },
+  stale: { observedAt: staleAgo(3 * HOUR), reason: "failed" },
+});
+
+/**
+ * The browser's "following" case: one request still waiting on you, then the
+ * pull requests you reviewed that only the follow keeps — one re-read, one
+ * last-known, and a Forgejo one whose provider was not configured this build.
+ */
+export const followingInventory: PullRequestInventoryItem[] = [
+  direct({ ...reviewRequestedItem, updatedAt: NOW - 20 * MIN }),
+  followedItem,
+  followedStaleItem,
+  lastKnown({
+    ...reviewRequestedItem,
+    provider: "forgejo",
+    repositoryKey: "pandeck/infra",
+    repoWebUrl: "https://forge.example/pandeck/infra",
+    number: 52,
+    url: "https://forge.example/pandeck/infra/pulls/52",
+    title: "Rotate the runner registration token",
+    headBranch: "rotate-runner-token",
+    author: "sam-ortiz",
+    updatedAt: NOW - 9 * HOUR,
+    followed: {
+      since: NOW - 2 * 24 * HOUR,
+      reasons: ["review-requested"],
+      unlisted: true,
+    },
+    stale: { observedAt: staleAgo(9 * HOUR), reason: "unavailable" },
+  }),
+];

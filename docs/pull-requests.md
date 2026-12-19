@@ -1877,6 +1877,8 @@ Selection has two halves, and they come from different reads:
   only each team's `slug`/`combinedSlug` and matches those against the
   membership. Unknown membership leaves `teamReviewRequests` ABSENT, never
   empty.
+- An open pull request you FOLLOW is inventoried too, whether or not the list
+  still names it for you (see [Follows](#follows)).
 - A MERGED or CLOSED pull request is inventoried while a local active worktree
   still holds its head branch. That is the cleanup queue: the checkout is the
   thing left to deal with, and this is what keeps a merged pull request visible
@@ -1904,6 +1906,191 @@ determined" (detail, review) counts as a failed read; `ciStatus`'s `null` is the
 real answer "this head has no checks" and is cached as one. Skipping the review
 read because the worktree projection has one writes nothing, so a later build
 without that projection still performs it.
+
+### Follows
+
+Providers list a pull request for you only while your review is requested (or it
+is yours, assigned to you, or asked of your team), and the open list holds only
+the 50 most recently updated. Submitting a review clears the request, so the
+pull request you just reviewed — the one to look at again once the author
+answers — used to leave the inventory at exactly that moment. A FOLLOW keeps it
+(`pullRequestFollows.ts`).
+
+- **Start.** A pull request in a project's open list is followed when your
+  review is directly requested, or when `viewerReview.latest` shows a review of
+  yours (GitHub only today), and it is not your own. Because the list carries
+  every open pull request of the repository, a pull request you reviewed earlier
+  is followed even when nothing else selects it. Forgejo has no viewer review
+  evidence yet, so it follows on a direct request only.
+- **Recheck.** On every build, a followed pull request the project's list does
+  not name is re-read directly (`GitHostingProvider.readPullRequests`,
+  `pullRequestFollowRecheck.ts`): GitHub batches up to 10 numbers into one
+  GraphQL query with one alias each, reading the same fields as the open list,
+  and an open answer seeds `openPullRequestAnnotation` so the inventory reads no
+  more; Forgejo reads `GET /pulls/{n}` one at a time. At most 2 calls run at
+  once, at most 50 uncached pull requests are re-read per build, nothing starts
+  or is awaited past 30 seconds — the budget ABORTS calls in flight, and a
+  provider looping over numbers (Forgejo, GitHub's per-number fallback) starts
+  no further request — and no call starts while the provider reports fewer than
+  250 requests left. The limit rotates: never-tried pull requests first, then
+  the longest since their last ATTEMPT, answered or not, so follows that keep
+  failing cannot starve the rest. Answers are cached per pull request for the
+  sync period, with the time the provider was asked, and dropped by the
+  inventory's usual invalidations — and by the follow itself: a cached answer
+  read before the follow's newest observation is superseded, so it is dropped
+  and the pull request read again (a cached "closed" never outlives the reopen a
+  newer list showed). A GitHub batch that fails because one alias cannot be
+  resolved is retried number by number.
+- **Missing is not closed.** A re-read open pull request joins the inventory as
+  an ordinary open item (head, CI, review, capabilities, `viewerReview`) with
+  `followed.unlisted: true`. A re-read that failed, was skipped or had no
+  provider for its repository shows the item from its follow record with
+  `stale: { observedAt, reason }` — `failed`, `skipped` or `unavailable` — and
+  no CI, mergeability or capabilities, so nothing offers to merge on it. A
+  project whose LIST read failed is not rechecked at all: the snapshot keeps its
+  previous items. Leaving the list never retires a follow.
+- **Retire.** Only a CONFIRMED merged or closed state ends a follow — every
+  account's, with every unfollow of it: a direct re-read's answer with an
+  explicit state, or the worktree projection's terminal pull request for the
+  same identity. A re-read whose state the provider did not state, or states in
+  a way not known here, is left unanswered (`failed`), never read as closed. The
+  confirmation carries its READ time — the re-read's, or the time the worktree
+  projection asked the provider (kept by its 15 s cache) — and ends only records
+  that have seen nothing newer: a record whose `since` or `observedAt` is later
+  (a reopened pull request observed open since) is kept, and so is an unfollow
+  seen since. Each record is judged against the store as it is when the build
+  records. A terminal re-read older than the record shows the item last-known
+  (`skipped`). Checkout cleanup is separate and unchanged.
+- **Time decides what is new.** Every observation carries the time the provider
+  was READ — the open list's request time (kept by its 60 s cache) or the
+  re-read's — not the time it is recorded. A read older than a record's
+  `observedAt` changes nothing, so a late build never puts older facts under a
+  newer age. A build that is no longer current — made obsolete by a mutation
+  (the epoch bump) or abandoned at its 90 s deadline — writes nothing to the
+  follow store at all.
+- **Unfollow.** `POST /api/pull-requests/unfollow` (the four-component identity)
+  drops YOUR record — the current account's; another account's is not yours to
+  end, and with no login proven nothing is — and remembers what it knew: the
+  request flag and the newest read and review times. The follow comes back only
+  on a read made after the unfollow that shows something NEW: a direct request
+  made again after it was seen cleared, or a review of yours submitted after
+  both the unfollow and the newest review the follow knew. A read from before
+  the unfollow, and an older or the same review, prove nothing. The snapshot is
+  rewritten at once with no provider read: an item only the follow kept
+  (unlisted, or listed for nobody but your old review) leaves, any other loses
+  `followed`; then the epoch is bumped and a rebuild requested.
+- **Account scope.** "You" on GitHub are the login `currentGithubViewerLogin`
+  proves now — the source that binds your review evidence on every answer (see
+  [Your own review](#your-own-review)). Records and unfollows are keyed by
+  account, so each account has its own follow and its own unfollow of the same
+  pull request. Only an answer read as the current login (its
+  `viewerReview.login`) may start, update or select a follow, its review request
+  included, and only that login's record. Another account's record, or any while
+  no login is proven, is dormant: not shown, rechecked, rewritten or unfollowed.
+  A re-read answered as another login shows the item last-known (`skipped`).
+  Every snapshot answer binds follows to the store's record for the current
+  login (`bindFollowsToViewer`), beside the review binding, and takes every
+  follow-derived field from that record only: an item marked followed with no
+  record of the current account loses `followed`, and an item only a follow kept
+  is not served; with a record, `followed.since` and `reasons` are the current
+  account's (`unlisted` is the build's list fact), a last-known item is rebuilt
+  from that record whole — title, request flag, review, head and
+  `stale.observedAt`, keeping only the stale reason and local joins — and an
+  open item the build left unmarked is marked. So a snapshot kept through failed
+  refreshes never shows another account's follows, nor why another account
+  follows. Forgejo states no viewer, so its follows carry no account and apply
+  to any.
+- **Your stored review.** A record keeps `viewerReview` WHOLE — `latest`,
+  `standing` and `incomplete` from one read. A read proving `latest` replaces
+  it; one proving only a standing review replaces it unless the kept `latest` is
+  at least as new (a proven none, `latest: null`, is not a review); one proving
+  no standing review replaces it only while `latest` is unknown; a read proving
+  nothing keeps it. `reviewedAt`, the newest review time seen, is only ever
+  raised, and only by the review the kept evidence names, so no partial read
+  loses what an unfollow is measured by.
+
+Every open item that is followed carries
+`followed: { since, reasons, unlisted? }` (`reasons`: `review-requested`,
+`reviewed`). The view groups a followed pull request nothing else selects under
+**Following**, below Needs your review, with a `following` reason badge and,
+when stale, a "Last known 2h" signal; the detail page states "Following" with an
+Unfollow action and the stale sentence. The reason filter is stored as
+`pullRequestShownReasons`; a filter saved before Following existed (the retired
+`pullRequestReasonFilter` key) that showed every reason is read once as every
+reason and never written back, so hiding Following later stays hidden.
+
+#### Storage
+
+`DATA_DIR/pull-requests/follows.json` — user state, not a cache, private (0600
+in a 0700 directory) and written by tmp+rename:
+
+```json
+{
+  "version": 2,
+  "follows": [
+    {
+      "projectId": "pa",
+      "provider": "github",
+      "repositoryKey": "acme/app",
+      "number": 42,
+      "repoWebUrl": "https://github.com/acme/app",
+      "account": "me",
+      "since": 1797600000000,
+      "reasons": ["review-requested", "reviewed"],
+      "observedAt": 1797690000000,
+      "title": "…",
+      "url": "https://github.com/acme/app/pull/42",
+      "headBranch": "feature",
+      "baseBranch": "main",
+      "author": "alex",
+      "requested": false,
+      "headSha": "…40 hex…",
+      "viewerReview": {
+        "login": "me",
+        "latest": {
+          "id": "PRR_…",
+          "verdict": "changes-requested",
+          "submittedAt": 1797680000000,
+          "commitSha": "…"
+        }
+      },
+      "reviewedAt": 1797680000000
+    }
+  ],
+  "unfollowed": [
+    {
+      "projectId": "pa",
+      "provider": "github",
+      "repositoryKey": "acme/app",
+      "number": 7,
+      "account": "me",
+      "at": 1797600000000,
+      "seenAt": 1797690000000,
+      "requested": false,
+      "reviewedAt": 1797590000000
+    }
+  ]
+}
+```
+
+The key is project, provider, lowercased repository, number and `account` — a
+GitHub record or unfollow must name its account, a Forgejo one names none; one
+that breaks this is a damaged entry. `observedAt` and an unfollow's `seenAt` are
+provider READ times; `at` is when you unfollowed; `reviewedAt` is the newest
+`submittedAt` of a review of yours seen. A newer observation that does not prove
+a fact keeps the known one (an absent `viewerReview` never erases a stored one).
+Unfollow entries are dropped 90 days after the pull request was last seen.
+Format 1 (account-independent keys, a review id instead of review times) never
+shipped in a release: a file in it is treated like any unknown format below.
+Reading never crashes the build and never wipes data:
+
+- missing file: empty store, nothing written until there is something to keep;
+- unreadable (permissions, I/O): empty in memory and READ-ONLY, retried on the
+  next read;
+- not JSON, an unknown shape or damaged entries: the file is copied to
+  `follows.json.corrupt-<ms>` first, the readable entries kept and rewritten; if
+  the copy fails the store stays read-only;
+- a NEWER `version`: left untouched, read-only for this process.
 
 ### Your own review
 

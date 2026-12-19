@@ -861,13 +861,13 @@ function SidebarImpl({
     () => ({
       groupBy: prefs.pullRequestGroupBy,
       projectId: prefs.pullRequestProjectFilter,
-      reasons: prefs.pullRequestReasonFilter,
+      reasons: prefs.pullRequestShownReasons,
       hideDrafts: prefs.pullRequestHideDrafts,
     }),
     [
       prefs.pullRequestGroupBy,
       prefs.pullRequestProjectFilter,
-      prefs.pullRequestReasonFilter,
+      prefs.pullRequestShownReasons,
       prefs.pullRequestHideDrafts,
     ],
   );
@@ -881,7 +881,7 @@ function SidebarImpl({
           ? { pullRequestProjectFilter: patch.projectId }
           : {}),
         ...(patch.reasons !== undefined
-          ? { pullRequestReasonFilter: [...patch.reasons] }
+          ? { pullRequestShownReasons: [...patch.reasons] }
           : {}),
         ...(patch.hideDrafts !== undefined
           ? { pullRequestHideDrafts: patch.hideDrafts }

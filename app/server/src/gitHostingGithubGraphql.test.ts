@@ -1074,3 +1074,119 @@ test("the conversation reads comments, verdicts and threads in one query", async
     },
   ]);
 });
+
+/* --------------------------- follows: direct re-read ------------------------ */
+
+/** The open list's pull requests, keyed as the by-number query aliases them. */
+function byNumberAnswer(states: Record<number, string>) {
+  const nodes = openListAnswer().data.repository.pullRequests.nodes;
+  return {
+    data: {
+      viewer: { login: "me" },
+      repository: Object.fromEntries(
+        nodes
+          .filter((node) => node.number in states)
+          .map((node) => [
+            `pr${node.number}`,
+            { ...node, state: states[node.number] },
+          ]),
+      ),
+    },
+  };
+}
+
+test("followed pull requests are re-read by number in one query, whatever their state", async () => {
+  const calls = stubFetch((request) =>
+    request.path === "/graphql"
+      ? byNumberAnswer({ 7: "OPEN", 8: "MERGED" })
+      : [],
+  );
+  const provider = githubProvider(ref, config);
+
+  const answers = await provider.readPullRequests!([7, 8]);
+
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    ["/graphql", "/user/teams"],
+  );
+  const query = calls[0]!.body?.query ?? "";
+  assert.match(query, /pr7: pullRequest\(number: 7\)/);
+  assert.match(query, /pr8: pullRequest\(number: 8\)/);
+  assert.match(query, /viewerLatestReview/);
+  assert.equal(answers.get(7)?.state, "open");
+  assert.equal(answers.get(8)?.state, "merged");
+  // The same list-shaped facts the open list gives, your review included.
+  assert.equal(answers.get(8)?.pull.reviewRequested, true);
+  assert.equal(answers.get(8)?.pull.viewerReview?.latest?.id, "PRR_2");
+  // An OPEN answer annotates like the list, so the inventory reads no more.
+  assert.equal(
+    provider.openPullRequestAnnotation!(7)?.detail.headSha,
+    sha("a"),
+  );
+  assert.equal(provider.openPullRequestAnnotation!(8), undefined);
+});
+
+test("one unresolvable number does not hide the others' answers", async () => {
+  const calls = stubFetch((request) => {
+    if (request.path !== "/graphql") return [];
+    const query = request.body?.query ?? "";
+    if (query.includes("pr9:"))
+      return {
+        errors: [
+          {
+            message: "Could not resolve to a PullRequest with the number of 9.",
+          },
+        ],
+      };
+    return byNumberAnswer({ 7: "OPEN" });
+  });
+  const provider = githubProvider(ref, config);
+
+  const answers = await provider.readPullRequests!([7, 9]);
+
+  assert.equal(answers.get(7)?.state, "open");
+  // Unanswered is unknown — never closed.
+  assert.equal(answers.has(9), false);
+  assert.equal(calls.filter((call) => call.path === "/graphql").length, 3);
+});
+
+test("A2-F2: a re-read node without a known state proves nothing, never closed", async () => {
+  stubFetch((request) => {
+    if (request.path !== "/graphql") return [];
+    const answer = byNumberAnswer({ 7: "OPEN", 8: "CLOSED" });
+    const repository = answer.data.repository as Record<
+      string,
+      { state?: string }
+    >;
+    delete repository["pr7"]!.state;
+    repository["pr8"]!.state = "SOMETHING_NEW";
+    return answer;
+  });
+  const answers = await githubProvider(ref, config).readPullRequests!([7, 8]);
+  assert.equal(answers.has(7), false);
+  assert.equal(answers.has(8), false);
+});
+
+test("A2-F3: the one-by-one fallback stops once the re-read is aborted", async () => {
+  const controller = new AbortController();
+  const calls = stubFetch((request) => {
+    if (request.path !== "/graphql") return [];
+    const query = request.body?.query ?? "";
+    if (query.includes("pr9:"))
+      return {
+        errors: [
+          {
+            message: "Could not resolve to a PullRequest with the number of 9.",
+          },
+        ],
+      };
+    // The first single-number read uses up the budget.
+    if (!query.includes("pr8:")) controller.abort();
+    return byNumberAnswer({ 7: "OPEN", 8: "OPEN" });
+  });
+  await githubProvider(ref, config).readPullRequests!([7, 8, 9], {
+    signal: controller.signal,
+  }).catch(() => undefined);
+  // The batch, then #7 alone; #8 and #9 never start.
+  assert.equal(calls.filter((call) => call.path === "/graphql").length, 2);
+});

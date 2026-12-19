@@ -252,7 +252,7 @@ export const settingsPrefs: Prefs = {
   diffExpandContext: false,
   pullRequestGroupBy: "reason",
   pullRequestProjectFilter: null,
-  pullRequestReasonFilter: [...PULL_REQUEST_GROUP_IDS],
+  pullRequestShownReasons: [...PULL_REQUEST_GROUP_IDS],
   pullRequestHideDrafts: false,
   projectGroupBy: "hierarchy",
   projectFilterId: null,

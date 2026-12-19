@@ -51,10 +51,21 @@ const CACHE_MS = 15_000;
  * worktrees does not open one connection per row against the same host. */
 const BULK_CONCURRENCY = 4;
 
+/**
+ * `readAt` is when the provider was ASKED — the time the payload's facts are
+ * as of, which a cached answer keeps (`pullRequestFollows.ts` orders reads by
+ * it, so a cached "merged" cannot retire a follow observed open since).
+ */
 const cache = new Map<
   string,
-  { at: number; payload: WorktreeHostingStatusResponse }
+  { at: number; readAt: number; payload: WorktreeHostingStatusResponse }
 >();
+
+/** One answered row, with when its provider was asked. */
+interface StatusRead {
+  payload: WorktreeHostingStatusResponse;
+  readAt: number;
+}
 
 export function invalidateWorktreeHosting(worktreeId: string): void {
   cache.delete(worktreeId);
@@ -102,7 +113,7 @@ export async function worktreeHostingStatus(
   if (cached && Date.now() - cached.at < CACHE_MS) return cached.payload;
   const [answer] = await readStatuses([await resolveRow(row)]);
   if (answer!.status === "rejected") throw answer!.reason;
-  return answer!.value;
+  return answer!.value.payload;
 }
 
 /**
@@ -112,9 +123,8 @@ export async function worktreeHostingStatus(
  */
 async function readStatuses(
   rows: ResolvedRow[],
-): Promise<PromiseSettledResult<WorktreeHostingStatusResponse>[]> {
-  const results: PromiseSettledResult<WorktreeHostingStatusResponse>[] =
-    new Array(rows.length);
+): Promise<PromiseSettledResult<StatusRead>[]> {
+  const results: PromiseSettledResult<StatusRead>[] = new Array(rows.length);
   const batches = new Map<
     string,
     { provider: GitHostingProvider; indexes: number[] }
@@ -136,6 +146,7 @@ async function readStatuses(
   for (const { provider, indexes } of batches.values())
     jobs.push(async () => {
       const members = indexes.map((index) => rows[index]!);
+      const askedAt = Date.now();
       try {
         const answers = await provider.branchStatuses!(
           members.map(({ row, head }) => ({
@@ -147,7 +158,7 @@ async function readStatuses(
         await Promise.all(
           indexes.map(async (index, position) => {
             results[index] = await settle(
-              batchedStatus(members[position]!, answers[position]!),
+              batchedStatus(members[position]!, answers[position]!, askedAt),
             );
           }),
         );
@@ -204,17 +215,19 @@ async function hostingPayload(
 async function batchedStatus(
   { row, provider }: ResolvedRow,
   answer: BranchStatus,
-): Promise<WorktreeHostingStatusResponse> {
+  readAt: number,
+): Promise<StatusRead> {
   const payload = await hostingPayload(row, provider!, answer);
-  cache.set(row.id, { at: Date.now(), payload });
-  return payload;
+  cache.set(row.id, { at: Date.now(), readAt, payload });
+  return { payload, readAt };
 }
 
 async function perRowStatus({
   row,
   provider,
   head,
-}: ResolvedRow): Promise<WorktreeHostingStatusResponse> {
+}: ResolvedRow): Promise<StatusRead> {
+  const readAt = Date.now();
   let payload: WorktreeHostingStatusResponse = { worktreeId: row.id };
   // Set by any read that failed WITHOUT taking the payload down with it; such a
   // payload is answered but not cached, so the failure is retried next time.
@@ -245,8 +258,8 @@ async function perRowStatus({
         : null;
     payload = await hostingPayload(row, provider, { pr, ci, review });
   }
-  if (!degraded) cache.set(row.id, { at: Date.now(), payload });
-  return payload;
+  if (!degraded) cache.set(row.id, { at: Date.now(), readAt, payload });
+  return { payload, readAt };
 }
 
 /**
@@ -261,7 +274,13 @@ async function perRowStatus({
 const PR_CACHE_MS = 60_000;
 const prCache = new Map<
   string,
-  { at: number; payload: ProjectPullRequests | null; failed: boolean }
+  {
+    at: number;
+    /** When the provider was asked: what the list's facts are as of. */
+    readAt: number;
+    payload: ProjectPullRequests | null;
+    failed: boolean;
+  }
 >();
 
 /**
@@ -295,6 +314,11 @@ export interface ProjectPullRequestRead {
   lists: ProjectPullRequests[];
   /** Projects whose provider read failed; their persisted inventory stays put. */
   failedProjectIds: string[];
+  /**
+   * When each listed project's provider was asked — the time its facts are as
+   * of, which a cached list keeps (`pullRequestFollows.ts` orders reads by it).
+   */
+  readAt: Record<string, number>;
 }
 
 export async function projectPullRequestsWithFailures(
@@ -302,6 +326,7 @@ export async function projectPullRequestsWithFailures(
 ): Promise<ProjectPullRequestRead> {
   const out: ProjectPullRequests[] = [];
   const failedProjectIds = new Set<string>();
+  const readAt: Record<string, number> = {};
   const queue = mains.filter((row) => isMainWorktreeId(row.id));
   const workers = Array.from(
     { length: Math.min(BULK_CONCURRENCY, queue.length) },
@@ -309,11 +334,15 @@ export async function projectPullRequestsWithFailures(
       for (let row = queue.shift(); row; row = queue.shift()) {
         const cached = prCache.get(row.projectId);
         if (cached && Date.now() - cached.at < PR_CACHE_MS) {
-          if (cached.payload) out.push(cached.payload);
+          if (cached.payload) {
+            out.push(cached.payload);
+            readAt[row.projectId] = cached.readAt;
+          }
           if (cached.failed) failedProjectIds.add(row.projectId);
           continue;
         }
         const generation = prCacheGeneration;
+        const askedAt = Date.now();
         let payload: ProjectPullRequests | null = null;
         let failed = false;
         try {
@@ -335,14 +364,22 @@ export async function projectPullRequestsWithFailures(
           failed = true;
         }
         if (generation === prCacheGeneration)
-          prCache.set(row.projectId, { at: Date.now(), payload, failed });
-        if (payload) out.push(payload);
+          prCache.set(row.projectId, {
+            at: Date.now(),
+            readAt: askedAt,
+            payload,
+            failed,
+          });
+        if (payload) {
+          out.push(payload);
+          readAt[row.projectId] = askedAt;
+        }
         if (failed) failedProjectIds.add(row.projectId);
       }
     },
   );
   await Promise.all(workers);
-  return { lists: out, failedProjectIds: [...failedProjectIds] };
+  return { lists: out, failedProjectIds: [...failedProjectIds], readAt };
 }
 
 /**
@@ -362,6 +399,8 @@ export interface WorktreeHostingStatusRead {
   statuses: WorktreeHostingStatusResponse[];
   /** Worktrees whose provider identity or pull-request lookup failed. */
   failedWorktreeIds: string[];
+  /** When each answered worktree's provider was asked, by worktree id. */
+  readAt: Record<string, number>;
 }
 
 export async function worktreeHostingStatuses(
@@ -374,12 +413,15 @@ export async function worktreeHostingStatusesWithFailures(
   rows: WorktreeRow[],
 ): Promise<WorktreeHostingStatusRead> {
   const out: WorktreeHostingStatusResponse[] = [];
+  const readAt: Record<string, number> = {};
   const failedWorktreeIds = new Set<string>();
   const misses: WorktreeRow[] = [];
   for (const row of rows) {
     const cached = cache.get(row.id);
-    if (cached && Date.now() - cached.at < CACHE_MS) out.push(cached.payload);
-    else misses.push(row);
+    if (cached && Date.now() - cached.at < CACHE_MS) {
+      out.push(cached.payload);
+      readAt[row.id] = cached.readAt;
+    } else misses.push(row);
   }
   const resolved: ResolvedRow[] = [];
   const queue = [...misses];
@@ -398,12 +440,15 @@ export async function worktreeHostingStatusesWithFailures(
   await Promise.all(workers);
   const answers = await readStatuses(resolved);
   answers.forEach((answer, index) => {
-    if (answer.status === "fulfilled") out.push(answer.value);
+    if (answer.status === "fulfilled") {
+      out.push(answer.value.payload);
+      readAt[answer.value.payload.worktreeId] = answer.value.readAt;
+    }
     // Omit: absence means unknown, and preserve this project's persisted
     // inventory rather than turning an outage into a confident deletion.
     else failedWorktreeIds.add(resolved[index]!.row.id);
   });
-  return { statuses: out, failedWorktreeIds: [...failedWorktreeIds] };
+  return { statuses: out, failedWorktreeIds: [...failedWorktreeIds], readAt };
 }
 
 export async function createWorktreePullRequest(

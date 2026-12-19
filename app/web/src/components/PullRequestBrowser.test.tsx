@@ -127,6 +127,41 @@ describe("PullRequestBrowser", () => {
     ]);
   });
 
+  it("keeps followed pull requests in Following, marking last-known ones", () => {
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 5, reviewRequested: true, updatedAt: 1 }),
+          pr({
+            number: 6,
+            mine: false,
+            followed: { since: 1, reasons: ["reviewed"] },
+          }),
+          pr({
+            number: 7,
+            mine: false,
+            followed: { since: 1, reasons: ["reviewed"], unlisted: true },
+            stale: { observedAt: Date.now() - 3_600_000, reason: "failed" },
+          }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={NOOP}
+        density="tight"
+      />,
+    );
+    expect(
+      [...el.querySelectorAll("h2")].map((node) =>
+        node.textContent?.replace(/\d+$/, ""),
+      ),
+    ).toEqual(["Needs your review", "Following"]);
+    const row = (number: number) =>
+      el.querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${number}"]`)!;
+    expect(row(6).textContent).toContain("following");
+    expect(row(6).textContent).not.toContain("Last known");
+    expect(row(7).textContent).toContain("Last known 1h");
+  });
+
   it("marks a local checkout and a draft on the row", () => {
     const el = render(
       <PullRequestBrowser

@@ -3,7 +3,8 @@
  * `GET /api/pull-requests/conversation`, one pull request's description,
  * conversation and checks for its detail page — its writes:
  * `POST /api/pull-requests/merge` and `POST /api/pull-requests/checkout` — and
- * `POST /api/pull-requests/refresh`, the user's "read the providers now".
+ * `POST /api/pull-requests/refresh`, the user's "read the providers now" — and
+ * `POST /api/pull-requests/unfollow`, which stops following one pull request.
  *
  * Not worktree endpoints, so they do not live in `worktrees.ts`. The server
  * builds the whole inventory — selection, CI, review, mergeability and the
@@ -16,6 +17,8 @@
 import type {
   PullRequestConversationResponse,
   PullRequestInventoryResponse,
+  PullRequestUnfollowRequest,
+  PullRequestUnfollowResponse,
   PullRequestViewCheckRequest,
   PullRequestViewCheckResponse,
   PullRequestViewCheckoutRequest,
@@ -147,6 +150,23 @@ export async function checkoutPullRequestFromView(
 ): Promise<PullRequestViewCheckoutResponse> {
   return json(
     await fetch(`${serverHttpOrigin()}/api/pull-requests/checkout`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authHeaders() },
+      body: JSON.stringify(request),
+    }),
+  );
+}
+
+/**
+ * Stop following one pull request (`docs/pull-requests.md#follows`). Local to
+ * the server — no provider is asked — and it answers with whether there was a
+ * follow to drop; the inventory snapshot already reflects it.
+ */
+export async function unfollowPullRequestFromView(
+  request: PullRequestUnfollowRequest,
+): Promise<PullRequestUnfollowResponse> {
+  return json(
+    await fetch(`${serverHttpOrigin()}/api/pull-requests/unfollow`, {
       method: "POST",
       headers: { "content-type": "application/json", ...authHeaders() },
       body: JSON.stringify(request),
