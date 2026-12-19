@@ -178,6 +178,12 @@ const PullRequestRow = memo(function PullRequestRow({
   const reviewLabel = reviewing ? "Open review" : "Review";
   return (
     <ListRow
+      // The row holds a real button, so it is a group, not a button
+      // (`components/CLAUDE.md`). It stays a tab stop of its own: no host
+      // moves focus into this list, and Enter on it opens the detail page.
+      interaction="content"
+      role="group"
+      tabIndex={0}
       rowProps={{
         "data-pull-request-row": "",
         "data-list-row-id": pullRequestRowId(item),
@@ -256,7 +262,17 @@ const PullRequestRow = memo(function PullRequestRow({
         <span
           className="flex"
           onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            // Row movement works from the action too.
+            if (
+              onFocusSibling &&
+              (event.key === "ArrowDown" || event.key === "ArrowUp")
+            ) {
+              event.preventDefault();
+              onFocusSibling(event.key === "ArrowDown" ? 1 : -1);
+            }
+          }}
           onPointerDown={(event) => event.stopPropagation()}
         >
           {turn.action === "review" && onReview ? (
@@ -386,7 +402,10 @@ export function PullRequestBrowser({
   );
 
   const handleFocusSibling = useCallback((delta: 1 | -1) => {
-    const from = document.activeElement as HTMLElement | null;
+    // From the row or from its action: both move between rows.
+    const from = document.activeElement?.closest<HTMLElement>(
+      "[data-pull-request-row]",
+    );
     if (!from) return;
     const rows = [
       ...document.querySelectorAll<HTMLElement>("[data-pull-request-row]"),

@@ -264,6 +264,62 @@ describe("PullRequestBrowser", () => {
     expect(reviewed).toEqual([1]);
   });
 
+  it("keeps every row keyboard-openable beside its action, and arrows move from either", () => {
+    const reviewed: number[] = [];
+    const opened: number[] = [];
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 1, mine: false, reviewRequested: true }),
+          pr({ number: 2, mine: false, reviewRequested: true }),
+          pr({ number: 3 }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={(target) => opened.push(target.number)}
+        onReview={(item) => reviewed.push(item.number)}
+        density="tight"
+      />,
+    );
+    const row = (n: number) =>
+      el.querySelector<HTMLElement>(
+        `[data-list-row-id="pa#forgejo#acme/pa#${n}"]`,
+      )!;
+    const press = (target: HTMLElement, key: string) =>
+      act(() => {
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", { key, bubbles: true }),
+        );
+      });
+    // The row is a tab stop of its own, not only its action.
+    for (const n of [1, 2, 3]) {
+      expect(row(n).tabIndex).toBe(0);
+      // A row holding a button is not itself a button.
+      expect(row(n).getAttribute("role")).not.toBe("button");
+    }
+    // Enter on the row opens the detail page, not the review.
+    act(() => row(1).focus());
+    press(row(1), "Enter");
+    expect(opened).toEqual([1]);
+    expect(reviewed).toEqual([]);
+    // ArrowDown from the row's action moves to the next row.
+    const review = row(1).querySelector("button")!;
+    act(() => review.focus());
+    press(review, "ArrowDown");
+    expect(document.activeElement).toBe(row(2));
+    press(row(2), "ArrowDown");
+    expect(document.activeElement).toBe(row(3));
+    const open = row(3).querySelector("button")!;
+    act(() => open.focus());
+    press(open, "ArrowUp");
+    expect(document.activeElement).toBe(row(2));
+    // Neither a key on the action nor its press reaches the row's open.
+    press(review, "Enter");
+    act(() => review.click());
+    expect(reviewed).toEqual([1]);
+    expect(opened).toEqual([1]);
+  });
+
   it("offers Open instead of Review where the host cannot start one", () => {
     const el = render(
       <PullRequestBrowser

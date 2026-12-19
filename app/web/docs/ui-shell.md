@@ -912,12 +912,15 @@ the project and the author ("you" for your own), with the age closing the line;
 `#number` and the title under the state glyph; then ONE line saying whose turn
 it is and why, an actionable blocker (failing CI, conflicts) as one compact
 chip, and exactly one action: **Review** (or **Open review** once its draft is
-staged) where a review is yours to give, otherwise **Open**. The branch, the
-local checkout, the other reasons and routine CI live on the detail page, so the
-row reads the same at a 320 px rail and a 390 px phone instead of compacting
-into unlabeled icons. The line distinguishes UNKNOWN from a negative answer,
-because absence on the wire means the provider was not reached: an unread review
-reads as unknown and files under Other, never as done.
+staged) where a review is yours to give, otherwise **Open**. Since the row holds
+a button it is a focusable group rather than a button: it is a tab stop of its
+own and Enter on it opens the detail page, and ArrowUp/ArrowDown move between
+rows from the row or from its action. The branch, the local checkout, the other
+reasons and routine CI live on the detail page, so the row reads the same at a
+320 px rail and a 390 px phone instead of compacting into unlabeled icons. The
+line distinguishes UNKNOWN from a negative answer, because absence on the wire
+means the provider was not reached: an unread review reads as unknown and files
+under Other, never as done.
 
 One pull request opens at
 `/pull-requests/:projectId/:provider/:repositoryKey/:number` — the detail page.
