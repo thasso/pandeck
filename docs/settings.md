@@ -1171,8 +1171,8 @@ A fourth, `models_read`, lists the models each enabled, signed-in account
 offers, each with its `provider:modelId` key and whether the model picker shows
 it (not in `models.hidden`), plus the Personal Assistant's own model key. An
 account whose models cannot be listed is reported as such rather than guessed.
-It reads only, so Plan mode keeps it. First-run guided setup uses it to ask
-which models the picker shows (`onboarding.md`).
+It reads only, so Plan mode keeps it. First-run guided setup no longer asks
+about the picker; its models keep their defaults (`onboarding.md`).
 
 ### Clear a gateway login
 

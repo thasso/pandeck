@@ -19,6 +19,7 @@ import {
 import { getSettings } from "../../settings.ts";
 import { saveSettings } from "../../settingsService.ts";
 import "../../settingsInput.ts";
+import { setGatewayClientMode } from "../../gatewayStatus.ts";
 import { settingsTools } from "./settingsTools.ts";
 import { seedLegacyDefaultAccounts } from "../../test/legacyDefaultAccounts.ts";
 
@@ -276,6 +277,24 @@ describe("review fixes", () => {
       );
     } finally {
       setSignInReconcileIntervalForTests(3_000);
+    }
+  });
+});
+
+describe("accounts_update on a gateway client", () => {
+  test("create points to Settings and the gateway's page instead of failing on the registry", async () => {
+    setGatewayClientMode(() => "https://gateway.example");
+    try {
+      await assert.rejects(
+        call("accounts_update", {
+          operation: "create",
+          provider: "claude",
+          name: "Work Claude",
+        }),
+        /kept on its gateway[\s\S]*\/settings\/claude-sdk[\s\S]*https:\/\/gateway\.example/,
+      );
+    } finally {
+      setGatewayClientMode(undefined);
     }
   });
 });
