@@ -16,7 +16,10 @@ import {
   stopPullRequestInventorySync,
   type PullRequestInventorySyncOperations,
 } from "./pullRequestInventorySync.ts";
-import type { PullRequestInventorySnapshot } from "./pullRequestInventorySnapshot.ts";
+import {
+  pullRequestInventoryResponse,
+  type PullRequestInventorySnapshot,
+} from "./pullRequestInventorySnapshot.ts";
 
 function item(projectId: string, number: number): PullRequestInventoryItem {
   return {
@@ -529,6 +532,55 @@ test("a review checkout joins its pull request in the snapshot at once", () => {
     neighbour,
   ]);
   assert.deepEqual(written.projects.other?.items, [elsewhere]);
+  stopPullRequestInventorySync();
+});
+
+test("a joined checkout keeps your review evidence, still bound to the identity at serve time", () => {
+  const review = {
+    login: "alice",
+    latest: { id: "PRR_1", verdict: "approved" as const, submittedAt: 100 },
+    standing: { id: "PRR_1", verdict: "approved" as const, submittedAt: 100 },
+  };
+  const pull: PullRequestInventoryItem = {
+    ...item("pa", 7),
+    provider: "github",
+    repositoryKey: "acme/pa",
+    repoWebUrl: "https://github.com/acme/pa",
+    url: "https://github.com/acme/pa/pull/7",
+    viewerReview: review,
+  };
+  const write = vi.fn();
+  setPullRequestInventorySyncOperationsForTests({
+    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    read: () => ({
+      version: 1,
+      builtAt: 1,
+      projects: { pa: { items: [pull], fetchedAt: 1 } },
+    }),
+    write,
+    now: () => 2,
+  });
+
+  joinWorktreeInPullRequestInventory(
+    {
+      projectId: "pa",
+      provider: "github",
+      repositoryKey: "acme/pa",
+      number: 7,
+    },
+    "wt-review",
+    [],
+  );
+
+  // The join writes what was read, evidence included; the answer still binds
+  // it to whoever is configured when it is served.
+  const written = write.mock.calls[0]?.[0] as PullRequestInventorySnapshot;
+  const served = (login: string | null) =>
+    pullRequestInventoryResponse(written, () => login).items[0];
+  assert.equal(served("alice")?.worktreeId, "wt-review");
+  assert.deepEqual(served("alice")?.viewerReview, review);
+  assert.equal(served("bob")?.worktreeId, "wt-review");
+  assert.equal(served("bob")?.viewerReview, undefined);
   stopPullRequestInventorySync();
 });
 
