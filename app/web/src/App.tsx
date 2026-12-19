@@ -43,7 +43,6 @@ import {
   modelKey,
   type ModelOption,
   type PromptAttachment,
-  type PullRequestCheckoutOutcome,
   type PullRequestInventoryItem,
   type SessionListItem,
   type SettableSpawnOwnership,
@@ -193,6 +192,7 @@ import {
   appendReviewReportConvention,
   buildPullRequestReviewPrompt,
   buildSessionReviewPrompt,
+  pullRequestLinkedTask,
   pullRequestReviewContext,
   reviewAgentType,
   reviewContextForSession,
@@ -276,6 +276,9 @@ import {
   type SessionActionInputs,
 } from "./components/objectInspectors.tsx";
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
+import { PullRequestReviewPreparationNote } from "./components/pullRequest/PullRequestReviewPreparationNote.tsx";
+import { usePullRequestReviewPreparation } from "./components/pullRequest/usePullRequestReviewPreparation.ts";
+import type { ReadyCheckout } from "./lib/pullRequestReviewPreparation.ts";
 import type { SendCommentsTarget } from "./components/review/SessionTargetSheet.tsx";
 import {
   DocumentCommentHostProvider,
@@ -1285,6 +1288,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     text: string;
     token: number;
   } | null>(null);
+  /** The last review draft token handed out; tokens only ever increase. */
+  const reviewDraftTokenRef = useRef(0);
+  /**
+   * The project a pull request's review draft is locked to while its checkout
+   * prepares or has failed (`usePullRequestReviewPreparation`'s `lock`). The
+   * staging callbacks below are declared before that hook, so they read it
+   * here, at the moment of the pick.
+   */
+  const reviewLockRef = useRef<{ projectId: string } | null>(null);
   const pendingPreviewSaveRef = useRef<SessionPreview | null>(null);
   const previewSaveTimerRef = useRef<number | null>(null);
   const requestedObjectLinkUris = useRef(new Set<string>());
@@ -3601,8 +3613,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // clears any staged Knowledge entry/review.
   const stageProjectContext = useCallback(
     (projectId: string | null) => {
-      setPendingFileContext(null);
       const norm = projectId?.trim() || null;
+      // A review draft waiting on its checkout runs in that checkout's project.
+      if (reviewLockRef.current && norm !== reviewLockRef.current.projectId)
+        return;
+      setPendingFileContext(null);
       setPendingProjectContext(norm);
       // Re-picking the project can drop the staged worktree; a staged Developer
       // must fall back to Assistant with it (same rule as removing the chip).
@@ -3658,6 +3673,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       /** Passed straight to `switchStagedAgentType` — see its `fresh`. */
       opts?: { fresh?: boolean },
     ) => {
+      // A review draft waiting on its checkout runs in that checkout and in
+      // no other worktree. A fresh start replaces that draft, so it may.
+      if (reviewLockRef.current && !opts?.fresh) return;
       projectDefaultRef.current = null;
       setPendingFileContext(null);
       if (
@@ -3701,6 +3719,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    */
   const stageNewWorktree = useCallback(
     (staged: boolean) => {
+      if (reviewLockRef.current) return;
       projectDefaultRef.current = null;
       setPendingFileContext(null);
       setPendingWorktreeReview(null);
@@ -3730,10 +3749,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
   const stageTaskContext = useCallback(
     (task: { taskId: string; title: string } | null) => {
+      const pid = task ? projectIdForTask(task.taskId) : null;
+      // A review draft waiting on its checkout keeps its project and worktree:
+      // a Task of that project may still ride along, and none of another.
+      const lock = reviewLockRef.current;
+      if (lock && pid && pid !== lock.projectId) return;
       setPendingFileContext(null);
       if (task) setPendingWorktreeReview(null);
       setPendingTaskAttach(task);
-      const pid = task ? projectIdForTask(task.taskId) : null;
+      if (lock) return;
       if (pid) setPendingProjectContext(pid);
       // One-tap resume: a Task already being worked somewhere stages that
       // worktree too, and with it the coding persona. It never CLEARS one —
@@ -3979,63 +4003,60 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
 
   /**
-   * The Pull Requests view's Review, once its checkout exists on the server.
+   * The Pull Requests view's Review: the editable draft, staged at once, while
+   * its checkout is still being prepared (`usePullRequestReviewPreparation`).
    *
    * The SAME staging path as the worktree review below and the `/review`
-   * handoff — staged project/worktree/Task plus a prefilled, editable draft —
-   * because a second one would drift from it. Nothing is sent: the composer
-   * lands with the prompt in it and runtime, persona and the text itself are
-   * the user's. The navigation IS the confirmation, so nothing announces it.
+   * handoff — staged project/Task plus a prefilled, editable draft — because a
+   * second one would drift from it. Nothing is sent: the composer lands with
+   * the prompt in it and runtime, persona and the text itself are the user's.
+   * The worktree is NOT staged here: only the server's verified checkout may
+   * be, by `bindPullRequestReviewCheckout`, and Send waits for it. The
+   * navigation IS the confirmation, so nothing announces it.
    */
   const startPullRequestReviewDraft = useCallback(
-    (
-      item: PullRequestInventoryItem,
-      worktreeId: string,
-      outcome: PullRequestCheckoutOutcome,
-    ) => {
+    (item: PullRequestInventoryItem) => {
       beginFreshDraft();
       resetStagedAccount();
-      // WHICH Task is decided by server ids only — the checkout's own edges
-      // from this very answer, then the pull request's links — so a cold or
-      // stale browser list can never be read as "there is no Task". The lists
-      // travel WITH their currency for what they alone can answer
-      // (`lib/sessionHandoff.ts`).
-      const context = pullRequestReviewContext(
-        {
-          worktreeId,
-          projectId: item.projectId,
-          checkoutTaskIds: outcome.status === "refused" ? [] : outcome.taskIds,
-          pullRequestTaskIds: item.taskIds,
+      // Until the checkout answers, only the pull request's OWN links can name
+      // a Task. The checkout's edges outrank them, so this one is provisional:
+      // `bindPullRequestReviewCheckout` re-decides it from the answer.
+      const task = pullRequestLinkedTask(item.taskIds, {
+        sessions: {
+          rows: sessionListRef.current.sessions,
+          fresh: state.sessionListFresh,
         },
-        {
-          sessions: {
-            rows: sessionListRef.current.sessions,
-            fresh: state.sessionListFresh,
-          },
-          tasks: { rows: backlogTasks, fresh: state.taskListFresh },
-        },
-      );
-      setPendingTaskAttach(context.task ?? null);
+        tasks: { rows: backlogTasks, fresh: state.taskListFresh },
+      });
+      setPendingTaskAttach(task ?? null);
       setPendingFileContext(null);
       setPendingWorktreeReview(null);
-      setPendingProjectContext(context.projectId ?? item.projectId);
-      setPendingWorktreeContext(worktreeId);
+      setPendingNewWorktree(false);
+      setPendingProjectContext(item.projectId);
+      setPendingWorktreeContext(null);
+      // Strictly increasing: the token names THIS draft to the preparation, so
+      // two presses in one millisecond must not share one.
+      const draftToken = Math.max(Date.now(), reviewDraftTokenRef.current + 1);
+      reviewDraftTokenRef.current = draftToken;
       setSessionReviewDraft({
         sessionId: "pending-pull-request-review",
         text: buildPullRequestReviewPrompt(item),
-        token: Date.now(),
+        token: draftToken,
       });
       navigate(SESSIONS_CREATE_PATH);
       // Mobile only: the sheet is a full-screen overlay over the surface we are
       // landing on. A wide layout leaves the panel exactly as the user set it.
       if (mobileLayout) setInspectorOpen(false);
+      // The coding persona from the start: the draft is ABOUT a checkout, and
+      // Send stays disabled until that checkout is staged.
       startStagedSession({
         ...newSessionRuntimeDefaults(
           defaultNewSessionModel,
           defaultNewSessionThinking,
         ),
-        agentType: reviewAgentType(context, defaultCodingAgentType),
+        agentType: defaultCodingAgentType,
       });
+      return { draftToken, provisionalTaskId: task?.taskId ?? null };
     },
     [
       beginFreshDraft,
@@ -4052,6 +4073,80 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       defaultCodingAgentType,
     ],
   );
+
+  /**
+   * The review checkout exists on the server: stage it into the draft that
+   * `startPullRequestReviewDraft` opened, exactly as the old wait-then-stage
+   * path staged it, so the first send runs in that checkout.
+   *
+   * WHICH Task is decided by server ids only — the checkout's own edges from
+   * this very answer, then the pull request's links — so a cold or stale
+   * browser list can never be read as "there is no Task". The lists travel
+   * WITH their currency for what they alone can answer
+   * (`lib/sessionHandoff.ts`). A Task the user picked while the checkout was
+   * being prepared is theirs and stays.
+   */
+  const bindPullRequestReviewCheckout = useCallback(
+    (
+      item: PullRequestInventoryItem,
+      outcome: ReadyCheckout,
+      provisionalTaskId: string | null,
+    ) => {
+      const worktreeId = outcome.worktreeId;
+      const context = pullRequestReviewContext(
+        {
+          worktreeId,
+          projectId: item.projectId,
+          checkoutTaskIds: outcome.taskIds,
+          pullRequestTaskIds: item.taskIds,
+        },
+        {
+          sessions: {
+            rows: sessionListRef.current.sessions,
+            fresh: state.sessionListFresh,
+          },
+          tasks: { rows: backlogTasks, fresh: state.taskListFresh },
+        },
+      );
+      setPendingTaskAttach((current) =>
+        (current?.taskId ?? null) === provisionalTaskId
+          ? (context.task ?? null)
+          : current,
+      );
+      setPendingWorktreeContext(worktreeId);
+    },
+    [backlogTasks, state.sessionListFresh, state.taskListFresh],
+  );
+  /**
+   * "Cancel review checkout": the draft stops being the pull request's review.
+   * Its text stays in the composer, editable; the review convention is no
+   * longer appended and the worktree is the user's to pick. The provisional
+   * Task stays: it is the pull request's own link, and removable like any.
+   */
+  const releasePullRequestReviewDraft = useCallback(() => {
+    setSessionReviewDraft(null);
+  }, []);
+  const openStagedDraft = useCallback(() => {
+    navigate(SESSIONS_CREATE_PATH);
+    if (mobileLayout) setInspectorOpen(false);
+  }, [navigate, mobileLayout, setInspectorOpen]);
+  const pullRequestReview = usePullRequestReviewPreparation({
+    view: {
+      draftToken: sessionReviewDraft?.token ?? null,
+      worktreeId: pendingWorktreeContext,
+      newWorktree: pendingNewWorktree,
+      projectId: pendingProjectContext,
+    },
+    onDraftRoute: route.name === "new" || route.name === "sessions",
+    stage: startPullRequestReviewDraft,
+    bind: bindPullRequestReviewCheckout,
+    openDraft: openStagedDraft,
+    inventoryChanged: pullRequestInventory.reload,
+    release: releasePullRequestReviewDraft,
+  });
+  reviewLockRef.current = pullRequestReview.lock
+    ? { projectId: pullRequestReview.lock.item.projectId }
+    : null;
 
   // A review handoff is a normal, editable new-session draft rather than an
   // immediate server-side spawn. The structured thread ids stay staged beside
@@ -4665,6 +4760,26 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     displayAgentType === "developer" &&
     !pendingWorktreeContext &&
     !pendingNewWorktree;
+  // A pull request's review draft opens before its checkout exists: Send waits
+  // for the server's verified checkout, so the session can only start in it.
+  // The draft's preparation line says why, so no hint repeats it.
+  const reviewCheckoutPending =
+    isNewChatRoute &&
+    !displayHasUserPrompt &&
+    !sendInFlight &&
+    pullRequestReview.blocksSend;
+  const showReviewPreparation =
+    isNewChatRoute && !displayHasUserPrompt && !sendInFlight;
+  // The quick start's worktree row shows the checkout the draft is locked to.
+  const reviewLock = pullRequestReview.lock;
+  const reviewCheckout = reviewLock
+    ? {
+        number: reviewLock.item.number,
+        branch: reviewLock.item.headBranch,
+        failed: reviewLock.phase.status === "error",
+        onRetry: pullRequestReview.retry,
+      }
+    : null;
   // The worktree an EXISTING session ran in is gone (Task 321). The server
   // refuses every run until the user acknowledges running in the app directory,
   // so the composer stays disabled behind the banner that offers exactly that.
@@ -5560,6 +5675,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // required worktree — or one whose worktree disappeared — must never reach
     // the server (which would reject it).
     if (
+      reviewCheckoutPending ||
       newSessionNeedsWorktree ||
       credentialProfileSendBlockedReason ||
       worktreeMissing
@@ -6896,11 +7012,20 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       }
       // The bootstrap's one line, under the prompt it belongs to: the session the
       // surface is already rendering does not exist yet.
+      //
+      // Before that send, a pull request's review draft uses the same line for
+      // the checkout it waits on.
       dockLead={
         sessionShell.narration ? (
           <SessionBootstrapNarration
             narration={sessionShell.narration}
             onRetry={onRetryFirstSend}
+          />
+        ) : showReviewPreparation && pullRequestReview.preparation ? (
+          <PullRequestReviewPreparationNote
+            preparation={pullRequestReview.preparation}
+            onRetry={pullRequestReview.retry}
+            onCancel={pullRequestReview.cancel}
           />
         ) : null
       }
@@ -6915,10 +7040,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         draftAutoFocus: !mobileLayout,
         branchInfo,
         reserveHintSlot: showContextPicker,
-        sendBlockedReason: newSessionNeedsWorktree
-          ? "Developer sessions run in a worktree — pick one to continue."
-          : credentialProfileSendBlockedReason,
-        sendBlocked: credentialProfileSendBlocked,
+        sendBlockedReason: reviewCheckoutPending
+          ? undefined
+          : newSessionNeedsWorktree
+            ? "Developer sessions run in a worktree — pick one to continue."
+            : credentialProfileSendBlockedReason,
+        sendBlocked: credentialProfileSendBlocked || reviewCheckoutPending,
         inertPlaceholder: welcomeScreen
           ? "Connect an account to start chatting"
           : undefined,
@@ -7034,6 +7161,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 onSelectWorktree={stageWorktreeContext}
                 newWorktreeStaged={pendingNewWorktree}
                 onSelectNewWorktree={stageNewWorktree}
+                reviewCheckout={reviewCheckout}
                 models={pickerModels}
                 selectedModel={displaySession?.model}
                 onSelectModel={(m) => runtimeActions.setModel(m.provider, m.id)}
@@ -7898,7 +8026,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 }
                 onReload={pullRequestInventory.reload}
                 onStartSession={startSessionInWorktree}
-                onReview={startPullRequestReviewDraft}
+                onReview={pullRequestReview.review}
               >
                 <AppShell
                   mobile={mobileLayout}

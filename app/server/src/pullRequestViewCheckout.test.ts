@@ -242,6 +242,55 @@ test("creates a tracking checkout and records the pull request's base", async ()
   });
 });
 
+test("joins the checkout it answered with in the inventory, and never a refusal", async () => {
+  const main = repo();
+  const joined: {
+    request: PullRequestViewCheckoutRequest;
+    worktreeId: string;
+    taskIds: string[];
+  }[] = [];
+  const watch = (ops: PullRequestViewCheckoutOperations) => ({
+    ...ops,
+    inventoryChanged: (
+      changed: PullRequestViewCheckoutRequest,
+      outcome: { worktreeId: string; taskIds: string[] },
+    ) =>
+      joined.push({
+        request: changed,
+        worktreeId: outcome.worktreeId,
+        taskIds: outcome.taskIds,
+      }),
+  });
+
+  await checkoutPullRequestFromView(
+    request(),
+    watch(
+      operations({
+        rows: [row(mainWorktreeId(PROJECT), main, "main")],
+        providers: { [main]: fakeProvider() },
+        taskIds: { "wt-new": ["t-1"] },
+      }),
+    ),
+  );
+  // The HTTP answer no longer waits for a rebuild, so this join, made before
+  // answering, is what a client's next local GET relies on.
+  assert.deepEqual(joined, [
+    { request: request(), worktreeId: "wt-new", taskIds: ["t-1"] },
+  ]);
+
+  await checkoutPullRequestFromView(
+    request(),
+    watch(
+      operations({
+        rows: [row(mainWorktreeId(PROJECT), main, "main")],
+        providers: { [main]: fakeProvider() },
+        fetch: { status: "unreachable", error: "no such ref" },
+      }),
+    ),
+  );
+  assert.equal(joined.length, 1);
+});
+
 // The creation falls back when the pull request's base is not a local branch,
 // and the answer SAYS so: where the work would merge back is not something a
 // surface may infer from a request it sent.

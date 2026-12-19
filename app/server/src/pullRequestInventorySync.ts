@@ -278,6 +278,56 @@ export function forgetWorktreeInPullRequestInventory(worktreeId: string): void {
 }
 
 /**
+ * A review checkout now stands on this pull request's head. Join it in the
+ * snapshot NOW, with no provider read, so the client's next local GET shows the
+ * checkout without waiting for the rebuild. The checkout endpoint used to hold
+ * its answer for up to two seconds so that rebuild could land first. Then
+ * rebuild as usual: the epoch bump discards a build that started before the
+ * checkout existed, so that build cannot write the old join back.
+ */
+export function joinWorktreeInPullRequestInventory(
+  target: {
+    projectId: string;
+    provider: string;
+    repositoryKey: string;
+    number: number;
+  },
+  worktreeId: string,
+  taskIds: readonly string[],
+): void {
+  const snapshot = operations.read();
+  const project = snapshot?.projects[target.projectId];
+  if (snapshot && project) {
+    let changed = false;
+    const items = project.items.map((item) => {
+      if (
+        item.provider !== target.provider ||
+        item.repositoryKey !== target.repositoryKey ||
+        item.number !== target.number
+      )
+        return item;
+      const joinedTaskIds = [...new Set([...item.taskIds, ...taskIds])];
+      if (
+        item.worktreeId === worktreeId &&
+        joinedTaskIds.length === item.taskIds.length
+      )
+        return item;
+      changed = true;
+      return { ...item, worktreeId, taskIds: joinedTaskIds };
+    });
+    if (changed)
+      operations.write({
+        ...snapshot,
+        projects: {
+          ...snapshot.projects,
+          [target.projectId]: { ...project, items },
+        },
+      });
+  }
+  invalidatePullRequestInventorySnapshot();
+}
+
+/**
  * A GitHub pull-request write from the generic PR tools. Inventory invalidation
  * stays here while provider annotations are also evicted by port mutators.
  * Forget what the open list, its annotations and the per-pull-request reads hold

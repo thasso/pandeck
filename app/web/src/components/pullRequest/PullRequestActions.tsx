@@ -11,15 +11,17 @@
  * and two merge dialogs for one pull request, and a refusal shown in one would
  * be invisible to the other. The flows are owned by a HOST keyed by the pull
  * request, exactly as the panel used to own them, so moving to another pull
- * request unmounts the old one mid-flight — a review checkout that lands after
- * that becomes a toast instead of a navigation (`usePullRequestReview`), and no
- * consent-bearing refusal survives into another pull request. The host is a
+ * request unmounts the old one mid-flight, and no consent-bearing refusal
+ * survives into another pull request. Review alone is the App's: it opens the
+ * draft at once and prepares the checkout behind it
+ * (`usePullRequestReviewPreparation`), so its answer outlives this surface. The host is a
  * SIBLING of the shell, never its parent, so that keying remounts nothing else.
  * @related PullRequestInspector, PullRequestDetailPage,
  * usePullRequestMergeCleanup, usePullRequestCheckout
  */
 import {
   createContext,
+  useCallback,
   useContext,
   useLayoutEffect,
   useMemo,
@@ -29,17 +31,18 @@ import {
 import type { PullRequestInventoryItem } from "@assistant/shared";
 import { pullRequestRowId } from "../../lib/pullRequestInbox.ts";
 import {
-  usePullRequestReview,
   usePullRequestWorktree,
   type PullRequestCheckoutAction,
-  type PullRequestReviewHandoff,
 } from "./usePullRequestCheckout.tsx";
 import { usePullRequestMergeCleanup } from "./usePullRequestMergeCleanup.tsx";
 
 export interface PullRequestActions {
   /** The pull request these acts are bound to (`pullRequestRowId`). */
   key: string;
-  /** Check the head out (if needed), then stage a review session. */
+  /**
+   * Open the review draft now and prepare the checkout behind it. Never busy:
+   * the press leaves this surface, and pressing it again returns to the draft.
+   */
   review: PullRequestCheckoutAction;
   /** Create or update the local worktree, without a session. */
   checkout: PullRequestCheckoutAction;
@@ -81,8 +84,8 @@ export function PullRequestActionsProvider({
   /** Something changed on the server — refetch the inventory that shows it. */
   onReload: () => void;
   onStartSession: (worktreeId: string) => void;
-  /** The checkout exists — hand the review off to the staged composer. */
-  onReview: PullRequestReviewHandoff;
+  /** Review: open the draft and prepare its checkout (App-owned). */
+  onReview: (item: PullRequestInventoryItem) => void;
   children: ReactNode;
 }) {
   const [published, setPublished] = useState<PullRequestActions | null>(null);
@@ -116,14 +119,14 @@ function PullRequestActionsHost({
   item: PullRequestInventoryItem;
   onReload: () => void;
   onStartSession: (worktreeId: string) => void;
-  onReview: PullRequestReviewHandoff;
+  onReview: (item: PullRequestInventoryItem) => void;
   onPublish: (
     update: (current: PullRequestActions | null) => PullRequestActions | null,
   ) => void;
 }) {
   const key = pullRequestRowId(item);
   const merge = usePullRequestMergeCleanup({ item, onDone: onReload });
-  const review = usePullRequestReview({ item, onReady: onReview });
+  const startReview = useCallback(() => onReview(item), [onReview, item]);
   const checkout = usePullRequestWorktree({
     item,
     onDone: onReload,
@@ -132,7 +135,7 @@ function PullRequestActionsHost({
   const actions = useMemo<PullRequestActions>(
     () => ({
       key,
-      review: { start: review.start, busy: review.busy },
+      review: { start: startReview, busy: false },
       checkout: { start: checkout.start, busy: checkout.busy },
       merge: {
         open: merge.open,
@@ -143,8 +146,7 @@ function PullRequestActionsHost({
     }),
     [
       key,
-      review.start,
-      review.busy,
+      startReview,
       checkout.start,
       checkout.busy,
       merge.open,

@@ -2708,16 +2708,82 @@ Two checkouts standing on the head branch is `ambiguous-checkout`, on the same
 rule as the cleanup's: it is not "no checkout", and adding a third is the one
 thing nobody asked for. Nothing is fetched or created in that case.
 
-**The session.** On success the web NAVIGATES to the staged new-session composer
-with the project, the returned worktree and the linked Task attached and a
-PR-flavoured review prompt prefilled but NOT sent. It reuses `App.tsx`'s
-existing staging mechanism — the staged context states plus the composer draft,
-shared with the worktree comment review and the `/review` handoff — rather than
-building a second one; the prompt is an editable draft, so the shared
-review-report convention is appended at the first send exactly as `/review`'s
-is. The prompt names the pull request, its number, its `base...head` range and
-its URL, because the agent lands in a checkout and that prose is all it has to
-tell which change it is looking at.
+The answer does not wait for the inventory rebuild. Before answering, a
+non-refused checkout joins itself in the persisted snapshot
+(`joinWorktreeInPullRequestInventory`: the item's `worktreeId` and the
+checkout's `taskIds`, with no provider read) and bumps the build epoch so an
+older build cannot write the old join back. The coalesced rebuild then starts in
+the background. A client's next local `GET` therefore already shows the
+checkout: Create worktree refetches on its answer, and Review refetches when its
+draft takes the answer. Merge keeps the bounded two-second wait for its rebuild,
+because what it changes is provider state (an open pull request leaving the
+list) that only a rebuild can show.
+
+**The session.** Review opens the draft AT ONCE and prepares the checkout behind
+it ([Task-1675](pa://task/1675)). The press navigates straight to the staged
+new-session composer, with the project, the PR-flavoured review prompt
+(prefilled, NOT sent) and a provisional Task from the pull request's own links
+(below), while `POST /api/pull-requests/checkout` runs. Staging reuses
+`App.tsx`'s existing mechanism — the staged context states plus the composer
+draft, shared with the worktree comment review and the `/review` handoff —
+rather than building a second one. The prompt is an editable draft, so the
+shared review-report convention is appended at the first send exactly as
+`/review`'s is. The prompt names the pull request, its number, its `base...head`
+range and its URL, because the agent lands in a checkout and that prose is all
+it has to tell which change it is looking at.
+
+The draft's dock line (`PullRequestReviewPreparationNote`) says what the
+checkout is doing: **Preparing the checkout…**, then **Checkout ready** with the
+branch and the verified head, or the server's refusal or the failure with
+**Retry checkout**. Send stays disabled until the server has answered with a
+verified checkout, and only that answer's worktree id is staged as the draft's
+worktree. The session is therefore bound to that checkout exactly as before, and
+it can never start in another cwd. The Send guard reads the preparation alone,
+never what a picker shows.
+
+While the checkout prepares or has failed, the draft's worktree and project are
+LOCKED to it. The quick start's worktree row shows the checkout as the selected
+card: the head branch over **PR #N · Preparing…**, or **PR #N · Failed ·
+Retry**, which retries. Every other worktree card, **+ New worktree** and every
+other project are disabled, and a line under the row says why (**Waiting for the
+pull request checkout**). The App's staging callbacks refuse the same picks, so
+no other path (the Task picker's worktree derivation, a chip, a keyboard press)
+can claim the draft either. A Task of the pull request's project may still be
+picked; one of another project is refused. Once the checkout is ready the lock
+lifts and the draft is an ordinary one: picking another worktree is the user's
+choice, as it was before Task-1675, and the **Checkout ready** line stands down
+while the draft no longer stands in that checkout. The way out before then is to
+discard the draft (any fresh draft retires it) or **Cancel review checkout** on
+the dock line: the draft drops the pull request's review context and goes on as
+an ordinary draft. Its text stays editable, the review-report convention is no
+longer appended, the worktree is the user's to pick, and the provisional Task
+stays staged (it is the pull request's own link, removable like any). The
+cancelled request's answer lands silently. The decisions live in
+`lib/pullRequestReviewPreparation.ts`. The request, the React state and the
+toasts live in `usePullRequestReviewPreparation`, which the App owns, because
+the press leaves the pull request's surface and the answer still has to land
+somewhere. The rules:
+
+- One request per pull request. A double click, or Review again while it
+  prepares, returns to the draft and starts nothing. A to B to A shares the
+  first request for A, which the server's per-pull-request lock would otherwise
+  refuse as busy. Review again after a failure is the retry.
+- The draft is named by its staged token. Any other fresh draft, and the first
+  send, retire it. Until the checkout is ready, the token alone decides whether
+  the preparation speaks for the draft.
+- Nothing is left preparing. An answer binds or fails the draft waiting on it.
+  One whose draft is gone retires the preparation that waited, cancel retires it
+  at once, and a retry starts from a failure only.
+- A verified checkout re-decides the Task with the full rule below. It replaces
+  the provisional Task only while the user has not changed it.
+- An answer never navigates. One whose draft is gone (replaced or closed, not
+  cancelled) is a toast NAMING the pull request: a ready checkout carries
+  **Review it**, which stages a fresh draft already holding it, and a refusal or
+  failure says why. An answer for a draft that is still staged while the user is
+  elsewhere is staged, and a toast carries **Open draft**.
+- Progress is browser-local: a reload loses an in-flight preparation. The server
+  finishes the checkout anyway, and Review again finds it. A durable server job
+  is the follow-up.
 
 The Task is derived by the shared rule (`lib/sessionHandoff.ts`), and WHICH Task
 it is comes from server ids only. Three tiers, strongest relationship first: the
@@ -2741,22 +2807,11 @@ is chosen is staged under the canonical `Task-<id>` label when no answered list
 can name it, since dropping a server-authoritative link because a browser has
 not caught up is the other half of the loss this shape exists to prevent.
 
-Runtime and persona stay the ordinary new-session defaults — a review wants an
-independent look. The row busies only itself (R5), and success is SILENT: the
-navigation is the confirmation. A refusal, and a failure that is not a stated
-refusal — a dropped response — are said on a toast NAMING the pull request,
-because the row that asked is a menu entry with no durable inline home (closed
-on a wide layout the moment it was chosen; a button rather than a failure
-surface in the dock); this is the rule the worktree panel's delivery rows
-already follow, never a banner. The row stays the retry and the failure says so,
-which is honest because the act converges: a checkout whose answer was lost is
-found by the next attempt as the existing checkout and merely brought up to
-date.
-
-One case is not silent either. A checkout takes seconds and the panel is keyed
-by the pull request, so the answer can land after the reader has moved to
-another one or out of the section entirely. NAVIGATING then would yank them into
-a composer for something they left, so the hand-off does not happen by itself:
-the outcome is said in the sanctioned toast NAMING the pull request, carrying
-the hand-off as its ACTION. This is the messaging rule's own case — an event
-whose surface is gone — not an exception to it.
+Runtime stays the ordinary new-session default — a review wants an independent
+look — and the persona is the coding one from the start, since the draft is
+about a checkout. Review never busies its row: the press leaves the surface, and
+pressing it again is how the user returns to the draft. Success on the draft is
+SILENT, because the draft's own line says Ready. A refusal and a dropped
+response stay on the draft, the object they are about, with its retry. That is
+honest because the act converges: a checkout whose answer was lost is found by
+the next attempt as the existing checkout and merely brought up to date.

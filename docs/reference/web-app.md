@@ -204,10 +204,15 @@ tasks/projects and browser-side helpers.
   the source session (`lib/sessionHandoff.ts`'s `buildSessionReviewPrompt`;
   nothing structured is staged or persisted for it). The Pull Requests view's
   Review (`startPullRequestReviewDraft`) is the same shape as `/review` and
-  deliberately not a fourth mechanism: once `POST /api/pull-requests/checkout`
-  reports the checkout, it stages that worktree, its project and the derived
-  Task and puts `buildPullRequestReviewPrompt`'s draft in the composer WITHOUT
-  sending it, so runtime, persona and the text stay the user's.
+  deliberately not a fourth mechanism: it stages the project, a provisional Task
+  and `buildPullRequestReviewPrompt`'s draft at once, WITHOUT sending it, while
+  `usePullRequestReviewPreparation` prepares the checkout. Send waits for
+  `POST /api/pull-requests/checkout` to report a verified checkout, which
+  `bindPullRequestReviewCheckout` then stages with the derived Task. Until then
+  the hook's `lock` holds the draft's worktree and project: `reviewLockRef`
+  makes `stageProjectContext`, `stageWorktreeContext`, `stageNewWorktree` and
+  `stageTaskContext`'s derivation refuse other picks, and
+  `releasePullRequestReviewDraft` is "Cancel review checkout".
   `startReviewSessionForSession`, `startPullRequestReviewDraft` and
   `startWorktreeReviewDraft` resolve the Task/project/persona a review session
   inherits through `lib/sessionHandoff.ts`'s shared derivation rule (origin

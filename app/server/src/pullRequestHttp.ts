@@ -175,8 +175,13 @@ async function handleCheckout(
     json(req, res, headers, 400, { error: errorText(err) });
     return;
   }
+  // The answer does NOT wait for the inventory rebuild: Review opens its draft
+  // at once and waits on exactly this response, so every second here is a
+  // second the user stares at "Preparing checkout". The checkout joins itself
+  // in the persisted snapshot before answering (`inventoryChanged`), which is
+  // what a following local GET needs; the rebuild only catches up the rest.
   await answer(req, res, headers, () =>
-    runThenRefreshInventory(() => checkoutPullRequestFromView(request)),
+    runThenStartInventoryRefresh(() => checkoutPullRequestFromView(request)),
   );
 }
 
@@ -234,20 +239,16 @@ async function handleConversation(
 
 /**
  * Give a mutation's background refresh a short chance to land before the
- * client performs its following local GET. Never hold an already-completed
- * provider mutation open for a whole inventory fan-out, and never let cache
- * bookkeeping report that mutation as failed.
+ * client performs its following local GET. Merge keeps this wait: its answer
+ * changes PROVIDER state (an open pull request leaves the list), which only the
+ * rebuild can show, and the client refetches the moment the merge answers.
+ * Never hold an already-completed provider mutation open for a whole inventory
+ * fan-out, and never let cache bookkeeping report that mutation as failed.
  */
 async function runThenRefreshInventory<T>(run: () => Promise<T>): Promise<T> {
   const result = await run();
-  if (!BACKGROUND_PR_SYNC_ENABLED) return result;
-
-  const refresh = refreshPullRequestInventorySnapshot().catch((err) =>
-    console.warn(
-      "[pull-requests] post-action inventory refresh failed:",
-      errorText(err),
-    ),
-  );
+  const refresh = startInventoryRefresh();
+  if (!refresh) return result;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, 2_000);
@@ -256,6 +257,32 @@ async function runThenRefreshInventory<T>(run: () => Promise<T>): Promise<T> {
   await Promise.race([refresh, deadline]);
   if (timer) clearTimeout(timer);
   return result;
+}
+
+/**
+ * The same background refresh, without holding the answer for it. For an
+ * action whose own answer already carries what the client needs next, and which
+ * writes its local effect into the snapshot itself (the review checkout).
+ */
+async function runThenStartInventoryRefresh<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  const result = await run();
+  void startInventoryRefresh();
+  return result;
+}
+
+/** Start the coalesced provider rebuild; its failure is only logged. */
+function startInventoryRefresh(): Promise<void> | undefined {
+  if (!BACKGROUND_PR_SYNC_ENABLED) return undefined;
+  return refreshPullRequestInventorySnapshot().then(
+    () => undefined,
+    (err: unknown) =>
+      console.warn(
+        "[pull-requests] post-action inventory refresh failed:",
+        errorText(err),
+      ),
+  );
 }
 
 /** One status classification for both, so they cannot disagree about a refusal. */
