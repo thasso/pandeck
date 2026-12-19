@@ -401,6 +401,21 @@ describe("the client's answer decoders", () => {
     expect(hello("http://10.0.0.1:8080").pageOrigin).toBe(
       "http://10.0.0.1:8080",
     );
+    // Known page offers only; a non-array names none.
+    expect(
+      decodeClientIdentity({
+        json: {
+          clientId: "c1",
+          userId: "u1",
+          pageOffers: ["tempo", "telepathy", 3, "github"],
+        },
+      }).pageOffers,
+    ).toEqual(["github", "tempo"]);
+    expect(
+      decodeClientIdentity({
+        json: { clientId: "c1", userId: "u1", pageOffers: "github" },
+      }).pageOffers,
+    ).toBeUndefined();
     for (const bad of [
       "javascript:alert(1)",
       "https://gateway.example/path",

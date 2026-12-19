@@ -308,6 +308,25 @@ describe("github_pat_setup_link", () => {
     }
   });
 
+  test("a gateway that offers no GitHub says so instead of a page link", async () => {
+    setGatewayClientMode(
+      () => "https://gateway.example",
+      () => ["jira"],
+    );
+    const answer = (await link(undefined)).details as {
+      offered: boolean;
+      note: string;
+    };
+    assert.equal(answer.offered, false);
+    assert.match(answer.note, /offers no GitHub/);
+    setGatewayClientMode(
+      () => "https://gateway.example",
+      () => ["github"],
+    );
+    const offered = (await link(undefined)).details as { page: string };
+    assert.equal(offered.page, "https://gateway.example");
+  });
+
   test("a gateway that does not answer is unavailable, not a wait", async () => {
     vi.useFakeTimers();
     setGatewayClientMode(() => undefined);

@@ -296,6 +296,54 @@ describe("integration_setup_read", () => {
     }
   });
 
+  test("on a gateway client only what its page offers is available", () => {
+    const settings = deployment(false);
+    settings.jira.jiraHost = "example.atlassian.net";
+    for (const section of [
+      settings.jira,
+      settings.google,
+      settings.slack,
+      settings.tempo,
+      settings.brave,
+    ])
+      section.credentialStore = "gateway";
+    settings.jira.gatewaySignIn = true;
+    // A page with Jira and Tempo only: no Google or Slack sign-in configured,
+    // even though their status would read `absent` (no stored login).
+    const absent = new Map<SettingsSectionId, string>([
+      ["google", "absent"],
+      ["slack", "absent"],
+    ]);
+    const offered = new Map(
+      chatIntegrationStates(settings, absent, ["jira", "tempo"]).map(
+        (entry) => [entry.section, entry as Reported],
+      ),
+    );
+    assert.equal(offered.get("tempo")?.available, true);
+    assert.equal(offered.get("jira")?.available, true);
+    for (const section of ["google", "slack", "web-search"] as const) {
+      assert.equal(offered.get(section)?.available, false, section);
+      assert.match(offered.get(section)!.blocker!, /does not offer/, section);
+    }
+    // Tempo switched off on the page.
+    const noTempo = new Map(
+      chatIntegrationStates(settings, absent, ["jira"]).map((entry) => [
+        entry.section,
+        entry as Reported,
+      ]),
+    );
+    assert.equal(noTempo.get("tempo")?.available, false);
+    // An older gateway names no offers: nothing is blocked on them.
+    const older = new Map(
+      chatIntegrationStates(settings, absent, null).map((entry) => [
+        entry.section,
+        entry as Reported,
+      ]),
+    );
+    assert.equal(older.get("tempo")?.available, true);
+    assert.equal(older.get("google")?.available, true);
+  });
+
   test("the tool answers from the current settings", async () => {
     const result = await integrationSetupTools[0]!.execute({}, {} as never);
     const { integrations } = result.details as {

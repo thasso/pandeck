@@ -2111,8 +2111,13 @@ path above.
   `client.hello` with `pageOrigin` beside `clientId` and `userId`: the page's
   public origin, the one its enrollment approval links name. The client keeps it
   only as a bare `http(s)` origin and shows it to the user as the place to
-  connect accounts and integrations (`onboarding.md`). It is optional both ways,
-  so it needs no minor: an edge without a page, or older, omits it.
+  connect accounts and integrations (`onboarding.md`). The same answer names
+  `pageOffers`, the integrations the page offers (`PAGE_OFFERS`: `github`,
+  `jira`, `tempo`, `google`, `slack`, `forgejo`, `brave`, `context7`), from the
+  page's deployment switches only (`pageOffersFor` in `gatewayEdge.ts`), never a
+  credential's state; the client drops names it does not know. Both are optional
+  both ways, so they need no minor: an edge without a page, or older, omits
+  them.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and

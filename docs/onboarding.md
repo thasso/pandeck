@@ -342,8 +342,10 @@ none).
    report what it returns and never change the host's Git config. It is
    read-only, and a check that could not run is an error, never "not installed".
 2. **GitHub**, if the user wants it. The assistant calls `github_pat_setup_link`
-   without a username first. On a gateway client it answers `gateway: true` and
-   a note: GitHub connects on the gateway's page, no `github.token` is
+   without a username first. On a gateway client whose page offers no GitHub
+   (`pageOffers` without `github`), it answers `offered: false` and the
+   assistant leaves GitHub off. On a gateway client it answers `gateway: true`
+   and a note: GitHub connects on the gateway's page, no `github.token` is
    requested, and once the user says GitHub is connected one `settings_update`
    turns `github.enabled` on. The answer also carries `gatewayPat`, the
    gateway's personal access token as the client link's status port reports it
@@ -411,24 +413,28 @@ name from then on.
    such section also reports `gatewayState`: what the client link's status port
    says, asked in parallel and each bounded (connected, absent, a problem or
    outdated; `unavailable` when it did not answer; `unknown` for Jira and Tempo,
-   which it cannot be asked about). `off` (the gateway does not offer Forgejo or
-   web search) makes the section unavailable with that blocker; for the rest the
-   tool tells the assistant that a page with no card for it means the gateway
-   does not offer it. Forgejo's instance is the gateway's to pin: its
-   `forgejo.baseUrl` is never asked there but reported as `setup.fixed`, and a
-   gateway that names none makes Forgejo unavailable. Such a section needs no
-   OAuth client of this server's (the gateway brings its own), and Tempo needs
-   no Atlassian site of this server's (the gateway's Tempo reads and tests
-   without it). Jira is page-only while the gateway signs in with Atlassian
-   (`jira.gatewaySignIn`): then it asks no email, the gateway keeping it with
-   the sign-in. A gateway that does not sign in with Atlassian takes Jira's
-   email and token from Settings → Jira, which sends them together
-   (`updateGatewayJira`, which refuses a new email without its token, while
-   `settings_request_input` saves only the token): there Jira reports
-   `setup.connectInSettings` (`/settings/jira`) with `credentialSet` and no
-   `ask` or `credential`, the assistant links that form, and once the user says
-   it is saved the switch goes on and the test runs, with or without a gateway
-   page. Jira and Confluence still need this server's Atlassian site.
+   which it cannot be asked about). Whether the gateway offers the service at
+   all is the page's `pageOffers` from `client.hello` (`workers.md`, "The
+   gateway page"), never a credential state: a section whose offer is missing
+   from it, Confluence with Jira's, is unavailable ("your gateway does not offer
+   it"), as is one whose status is `off`. An older edge names no offers; then
+   the answer says `gateway.offersKnown: false` and the tool tells the assistant
+   that a page with no card for a service means the gateway does not offer it.
+   Forgejo's instance is the gateway's to pin: its `forgejo.baseUrl` is never
+   asked there but reported as `setup.fixed`, and a gateway that names none
+   makes Forgejo unavailable. Such a section needs no OAuth client of this
+   server's (the gateway brings its own), and Tempo needs no Atlassian site of
+   this server's (the gateway's Tempo reads and tests without it). Jira is
+   page-only while the gateway signs in with Atlassian (`jira.gatewaySignIn`):
+   then it asks no email, the gateway keeping it with the sign-in. A gateway
+   that does not sign in with Atlassian takes Jira's email and token from
+   Settings → Jira, which sends them together (`updateGatewayJira`, which
+   refuses a new email without its token, while `settings_request_input` saves
+   only the token): there Jira reports `setup.connectInSettings`
+   (`/settings/jira`) with `credentialSet` and no `ask` or `credential`, the
+   assistant links that form, and once the user says it is saved the switch goes
+   on and the test runs, with or without a gateway page. Jira and Confluence
+   still need this server's Atlassian site.
 
    GitHub has its own step above. Context7 is not offered: it is a coding docs
    lookup few users need, a one-key setup in Settings when they do. The browser

@@ -70,6 +70,11 @@ export interface ChatIntegration {
    * gateway does not offer it. Absent, the gateway cannot say beforehand.
    */
   gatewayStatus?: (port: RemoteGatewayStatusPort) => Promise<GatewayStatusView>;
+  /**
+   * Which of the gateway page's offers (`client.hello`'s `pageOffers`,
+   * `PAGE_OFFERS` in `gateway/clientMethods.ts`) it needs there.
+   */
+  gatewayOffer: string;
   note?: string;
   requires?: readonly Requirement[];
 }
@@ -91,6 +96,7 @@ const ATLASSIAN_SITE: Requirement = {
 export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   {
     section: "forgejo",
+    gatewayOffer: "forgejo",
     turnOn: "forgejo.enabled",
     ask: ["forgejo.baseUrl"],
     optional: ["forgejo.defaultOwner"],
@@ -105,6 +111,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
   {
     section: "jira",
+    gatewayOffer: "jira",
     turnOn: "jira.enabled",
     ask: ["jira.atlassianEmail"],
     gatewayKeeps: ["jira.atlassianEmail"],
@@ -118,6 +125,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
   {
     section: "confluence",
+    gatewayOffer: "jira",
     turnOn: "confluence.enabled",
     uses: "jira",
     // It signs in with Jira's credentials, which exist only with a Jira site.
@@ -131,6 +139,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
   {
     section: "google",
+    gatewayOffer: "google",
     turnOn: "google.enabled",
     credential: "google.connection",
     gatewayStatus: (port) => port.google(),
@@ -144,6 +153,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
   {
     section: "slack",
+    gatewayOffer: "slack",
     turnOn: "slack.enabled",
     credential: "slack.connection",
     gatewayStatus: (port) => port.slack(),
@@ -157,6 +167,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
   {
     section: "tempo",
+    gatewayOffer: "tempo",
     turnOn: "tempo.enabled",
     credential: "tempo.connection",
     requires: [
@@ -172,6 +183,7 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
   {
     section: "web-search",
+    gatewayOffer: "brave",
     turnOn: "brave.enabled",
     credential: "brave.apiKey",
     gatewayStatus: (port) => port.apiKey("brave", false),
@@ -204,6 +216,8 @@ function credentialRoute(
 export function chatIntegrationStates(
   settings: AppSettings,
   gatewayStates: GatewayCredentialStates = new Map(),
+  /** What the gateway's page offers; null when it did not say. */
+  gatewayOffers: readonly string[] | null = null,
 ) {
   return CHAT_INTEGRATIONS.map((integration) => {
     const { section, turnOn, optional, uses, note } = integration;
@@ -235,7 +249,17 @@ export function chatIntegrationStates(
       .filter(({ path }) => !valueAtPath(settings, path))
       .map(({ missing }) => missing);
     if (fixed && !fixedValue) blockers.push(fixed.emptyMeans);
-    if (gatewayState === "off") blockers.push("your gateway does not offer it");
+    // A credential kept on the gateway does not prove its page offers it.
+    const settingsKey = turnOn.slice(0, turnOn.indexOf("."));
+    const viaGateway =
+      valueAtPath(settings, `${settingsKey}.credentialStore`) === "gateway";
+    if (
+      gatewayState === "off" ||
+      (viaGateway &&
+        gatewayOffers !== null &&
+        !gatewayOffers.includes(integration.gatewayOffer))
+    )
+      blockers.push("your gateway does not offer it");
     const credentialDescriptor = integration.credential
       ? settingDescriptor(integration.credential)
       : undefined;
@@ -298,7 +322,7 @@ const integrationSetupReadTool = defineAgentTool<Record<string, unknown>>({
   name: "integration_setup_read",
   label: "Integrations to Set Up",
   description:
-    "The optional integrations the user can set up from chat, whether each is on and its credential set, and how to set it up. setup.fixed values are set by the gateway: never ask for them. One that is not available names its blocker: explain it, never ask for credentials it cannot use. Set up one chosen integration at a time: save its setup.ask values (and setup.optional ones the user wants) with settings_update first, then request setup.credential with settings_request_input, never in chat; with setup.connectOnGateway instead, the user connects it on their Pandeck gateway's page (`gateway.page`): gatewayState is what the gateway said (connected, absent, a problem; unknown or unavailable when it could not say, so if its page has no card for it, the gateway does not offer it: say so and skip it), and with setup.connectInSettings they enter its values and credential together in that Settings form (share it as a link); either way they tell you when it is done. Once the credential is in place, turn setup.turnOn on and test setup.test in one settings_update. setup.uses names the integration whose sign-in it shares, which must be set up and on first: ask before setting that one up if the user did not choose it. Never turn on one the user did not choose.",
+    "The optional integrations the user can set up from chat, whether each is on and its credential set, and how to set it up. setup.fixed values are set by the gateway: never ask for them. One that is not available names its blocker: explain it, never ask for credentials it cannot use. Set up one chosen integration at a time: save its setup.ask values (and setup.optional ones the user wants) with settings_update first, then request setup.credential with settings_request_input, never in chat; with setup.connectOnGateway instead, the user connects it on their Pandeck gateway's page (`gateway.page`): gatewayState is the gateway's credential state (connected, absent, a problem; unknown or unavailable when it could not say); one the gateway does not offer is already unavailable, except when gateway.offersKnown is false (an older gateway): then if its page has no card for it, say so and skip it. With setup.connectInSettings they enter its values and credential together in that Settings form (share it as a link); either way they tell you when it is done. Once the credential is in place, turn setup.turnOn on and test setup.test in one settings_update. setup.uses names the integration whose sign-in it shares, which must be set up and on first: ask before setting that one up if the user did not choose it. Never turn on one the user did not choose.",
   parameters: { type: "object", additionalProperties: false, properties: {} },
   execute: async () => {
     const gateway = gatewayClientPage();
@@ -307,8 +331,19 @@ const integrationSetupReadTool = defineAgentTool<Record<string, unknown>>({
       ? await gatewayCredentialStates(settings)
       : new Map<SettingsSectionId, string>();
     return jsonResult({
-      integrations: chatIntegrationStates(settings, states),
-      ...(gateway ? { gateway: { page: gateway.pageOrigin } } : {}),
+      integrations: chatIntegrationStates(
+        settings,
+        states,
+        gateway?.offers ?? null,
+      ),
+      ...(gateway
+        ? {
+            gateway: {
+              page: gateway.pageOrigin,
+              offersKnown: gateway.offers !== null,
+            },
+          }
+        : {}),
     });
   },
 });

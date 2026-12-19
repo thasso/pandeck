@@ -62,6 +62,7 @@ import {
   encodeSettingsWriteRequest,
   type ClientCompatAccount,
   type ClientLoginAccount,
+  type PageOffer,
 } from "./clientMethods.ts";
 import { encodeAtlassianCredential } from "../gatewayTools/atlassian.ts";
 import { createEdgeTools } from "../gatewayTools/index.ts";
@@ -174,6 +175,7 @@ async function gatewayWithClients(
     modelDeadlines?: ModelDeadlines;
     upstreams?: FakeUpstreams;
     approvalOrigin?: string;
+    pageOffers?: readonly PageOffer[];
   } = {},
 ): Promise<RunningGateway> {
   const stateDir = await mkdtemp(join(DATA_DIR, "client-listener-"));
@@ -185,7 +187,10 @@ async function gatewayWithClients(
     now: () => clock,
     log: (line) => logs?.push(line),
     clients: extra.approvalOrigin
-      ? { approvalOrigin: extra.approvalOrigin }
+      ? {
+          approvalOrigin: extra.approvalOrigin,
+          ...(extra.pageOffers ? { pageOffers: extra.pageOffers } : {}),
+        }
       : {},
   });
   open.push(gateway);
@@ -377,6 +382,7 @@ test("hello names the client, its user and, with a page, the page's origin", asy
   ]);
   const paged = await gatewayWithClients(undefined, undefined, {
     approvalOrigin: "https://gateway.example/",
+    pageOffers: ["jira", "tempo"],
   });
   const identity = await enroll(paged);
   const client = await dialClient(paged, identity);
@@ -387,6 +393,7 @@ test("hello names the client, its user and, with a page, the page's origin", asy
       userId: "u1",
       forgejoInstance: null,
       pageOrigin: "https://gateway.example",
+      pageOffers: ["jira", "tempo"],
     },
   );
 });

@@ -26,6 +26,7 @@ let broadcast: ((message: ServerMessage) => void) | undefined;
 /** The last broadcast, as JSON; browsers start from `ok` without `client`. */
 let announced = JSON.stringify({ type: "gatewayStatus", state: "ok" });
 let pageOrigin: (() => string | undefined) | undefined;
+let pageOffers: (() => readonly string[] | undefined) | undefined;
 const followed = new WeakSet<GatewayLink>();
 
 function statusOf(
@@ -36,22 +37,28 @@ function statusOf(
 
 /**
  * Marks this server a gateway client: from now on every status carries
- * `client`, with the page origin `origin` answers (`index.ts`). `undefined`
- * clears it again (tests).
+ * `client`, with the page origin `origin` answers (`index.ts`), and
+ * `offers` answers what that page offers. `undefined` clears it again
+ * (tests).
  */
 export function setGatewayClientMode(
   origin: (() => string | undefined) | undefined,
+  offers?: () => readonly string[] | undefined,
 ): void {
   pageOrigin = origin;
+  pageOffers = offers;
 }
 
 /**
  * On a gateway client, the gateway page's origin, null until the gateway named
- * one; undefined on any other server. First-run setup's tools point the user
- * there for the credentials the gateway keeps.
+ * one, and what that page offers, null when the gateway did not say (no page,
+ * or an older edge); undefined on any other server. First-run setup's tools
+ * point the user there for the credentials the gateway keeps.
  */
-export function gatewayClientPage(): { pageOrigin: string | null } | undefined {
-  return pageOrigin ? { pageOrigin: pageOrigin() ?? null } : undefined;
+export function gatewayClientPage():
+  { pageOrigin: string | null; offers: readonly string[] | null } | undefined {
+  if (!pageOrigin) return undefined;
+  return { pageOrigin: pageOrigin() ?? null, offers: pageOffers?.() ?? null };
 }
 
 /**

@@ -110,6 +110,7 @@ import {
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
+  type PageOffer,
   decodeCompatSaved,
   decodeFileAnswer,
   decodeForgejoApiAnswer,
@@ -352,6 +353,7 @@ function loginUnavailable(): Error {
 }
 
 let pageOrigin: string | undefined;
+let pageOffers: readonly PageOffer[] | undefined;
 
 /**
  * The gateway page's origin its last hello named (`docs/onboarding.md`), where
@@ -360,6 +362,15 @@ let pageOrigin: string | undefined;
  */
 export function gatewayPageOrigin(): string | undefined {
   return pageOrigin;
+}
+
+/**
+ * What the gateway's page offers, as its last hello named it. Undefined
+ * before the first connect, and from an edge that serves no page or predates
+ * the field: then setup cannot tell what the gateway offers.
+ */
+export function gatewayPageOffers(): readonly PageOffer[] | undefined {
+  return pageOffers;
 }
 
 /** Starts the remote link and installs it; it never throws on a dial. */
@@ -716,6 +727,7 @@ export function startGatewayClientLink(
         log("could not update the remembered Forgejo instance");
       }
       pageOrigin = identity.pageOrigin;
+      pageOffers = identity.pageOffers;
       connection = opened;
       stateChanged();
       log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);

@@ -134,6 +134,12 @@ const githubPatSetupLinkTool = defineAgentTool<{ username?: string }>({
   },
   async execute({ username }) {
     const gateway = gatewayClientPage();
+    if (gateway?.offers && !gateway.offers.includes("github"))
+      return jsonResult({
+        gateway: true,
+        offered: false,
+        note: "This Pandeck uses the user's Pandeck gateway for GitHub, and the gateway offers no GitHub connection: say so and leave GitHub off.",
+      });
     if (gateway)
       return jsonResult({
         gateway: true,

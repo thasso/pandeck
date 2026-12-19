@@ -39,6 +39,7 @@ import type {
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
 import type { GatewayUser } from "./gateway/clientRegistry.ts";
 import type { RunningClientListener } from "./gateway/clientListener.ts";
+import { PAGE_OFFERS, type PageOffer } from "./gateway/clientMethods.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
 import type { CodexRenewPort } from "./gateway/renewal.ts";
@@ -79,6 +80,7 @@ import {
   admittedEmail,
   loadGatewayWebConfig,
   requestedAtlassianScopes,
+  type GatewayWebConfig,
 } from "./gatewayWeb/config.ts";
 import {
   IntegrationsRefusal,
@@ -656,6 +658,27 @@ export function integrationClientsFor(
   };
 }
 
+/**
+ * The integrations a page configured by `ui` offers its users, as
+ * `client.hello` names them: GitHub with the App or personal access tokens,
+ * Jira always (sign-in or token), Slack and Google with their sign-in or
+ * Slack's pasted token, Forgejo with its instance, and the keyed services
+ * with their switches.
+ */
+export function pageOffersFor(ui: GatewayWebConfig): PageOffer[] {
+  const offered: Record<PageOffer, boolean> = {
+    github: ui.github !== undefined || ui.githubPersonalTokens === true,
+    jira: true,
+    tempo: ui.tempo === true,
+    google: ui.google?.clientId !== undefined,
+    slack: ui.slack?.clientId !== undefined || ui.slack?.userTokens === true,
+    forgejo: ui.forgejo !== undefined,
+    brave: ui.braveSearch === true,
+    context7: ui.context7 === true,
+  };
+  return PAGE_OFFERS.filter((offer) => offered[offer]);
+}
+
 export interface EdgeExtras {
   /** The entry's own lines: the ports line, the topology warning. */
   log: (line: string) => void;
@@ -743,6 +766,9 @@ export async function startEdge(
       // The page approves enrollment requests, so only with it may machines
       // start them; the link they show points at it.
       ...(ui ? { approvalOrigin: ui.publicOrigin } : {}),
+      // What the page offers, so first-run setup on a client offers only
+      // those (`docs/onboarding.md`); deployment switches, never a state.
+      ...(ui ? { pageOffers: pageOffersFor(ui) } : {}),
       // D2: with an Atlassian OAuth client the page is the only way to
       // connect Jira; new API tokens are refused on page and client.
       ...(ui?.atlassian?.clientId !== undefined

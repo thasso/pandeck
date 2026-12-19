@@ -54,6 +54,7 @@ import { startSpawnBroker } from "./spawnBroker.ts";
 import { ignoreCollectedFileHandle } from "./collectedFileHandle.ts";
 import { startInProcessWorker } from "./workers/inProcessWorker.ts";
 import {
+  gatewayPageOffers,
   gatewayPageOrigin,
   startGatewayClientLink,
 } from "./gatewayClientLink.ts";
@@ -2086,7 +2087,7 @@ if (homeImportRefusal !== undefined) {
 // without starting or stopping the gateway. Every profiled open gets a lease.
 if (GATEWAY_RELAY) {
   // Client mode: a remote gateway owns the accounts; logins wait for it.
-  setGatewayClientMode(gatewayPageOrigin);
+  setGatewayClientMode(gatewayPageOrigin, gatewayPageOffers);
   startGatewayClientLink({
     socketPath: GATEWAY_RELAY.socketPath,
     relayPort: GATEWAY_RELAY.port,
