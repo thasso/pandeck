@@ -28,6 +28,9 @@ import {
   worktreeProject,
 } from "../../fixtures/worktree.ts";
 import {
+  followedItem,
+  followedStaleItem,
+  followingInventory,
   pandeck120,
   pandeck120Conversation,
   pandeck121,
@@ -62,7 +65,13 @@ const localDetails = local["../../fixtures/local/details.json"] as
   | undefined;
 
 type BrowserState =
-  "populated" | "your-review" | "real" | "loading" | "empty" | "error";
+  | "populated"
+  | "your-review"
+  | "following"
+  | "real"
+  | "loading"
+  | "empty"
+  | "error";
 
 /**
  * The cleanup queue's worktree half under the populated browser: what an idle
@@ -104,6 +113,8 @@ type DetailState =
   | "you-approved"
   | "your-review-unknown"
   | "you-commented-verdict-unknown"
+  | "following"
+  | "following-stale"
   | "merged"
   | "real"
   | "loading"
@@ -126,6 +137,8 @@ function inventoryState(
       return ready(pullRequestInventory);
     case "your-review":
       return ready(viewerReviewInventory);
+    case "following":
+      return ready(followingInventory);
     case "real":
       return ready(localInventory?.items ?? pullRequestInventory);
     case "loading":
@@ -214,6 +227,16 @@ function detailCase(state: DetailState): {
     // The conversation is still loading, so the aggregate fact stands alone.
     case "you-commented-verdict-unknown":
       return { item: youCommentedVerdictUnknownItem, conversation: loading() };
+    case "following":
+      return {
+        item: followedItem,
+        conversation: ready(youApprovedConversation),
+      };
+    case "following-stale":
+      return {
+        item: followedStaleItem,
+        conversation: ready(youRequestedChangesConversation),
+      };
     case "merged":
       return { item: pandeck121, conversation: ready(pandeck121Conversation) };
     case "real": {
@@ -325,6 +348,7 @@ const meta = {
       options: [
         "populated",
         "your-review",
+        "following",
         "real",
         "loading",
         "empty",
@@ -340,6 +364,8 @@ const meta = {
         "you-approved",
         "your-review-unknown",
         "you-commented-verdict-unknown",
+        "following",
+        "following-stale",
         "merged",
         "real",
         "loading",
@@ -371,6 +397,14 @@ export const BrowserYourReview: Story = {
 };
 export const BrowserYourReviewPhone: Story = {
   args: { frameWidth: 390, browserState: "your-review" },
+  ...phone,
+};
+/** Pull requests you reviewed, kept after the list stopped naming them. */
+export const BrowserFollowing: Story = {
+  args: { browserState: "following" },
+};
+export const BrowserFollowingPhone: Story = {
+  args: { frameWidth: 390, browserState: "following" },
   ...phone,
 };
 export const BrowserLoading: Story = { args: { browserState: "loading" } };
@@ -442,6 +476,22 @@ export const DetailYouCommentedVerdictUnknownPhone: Story = {
     frameWidth: 390,
     detailState: "you-commented-verdict-unknown",
   },
+  ...phone,
+};
+/** Followed after your approval: the Following property and Unfollow. */
+export const DetailFollowing: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "following" },
+};
+export const DetailFollowingPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "following" },
+  ...phone,
+};
+/** Followed, but this build's re-read failed: last-known data and its age. */
+export const DetailFollowingStale: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "following-stale" },
+};
+export const DetailFollowingStalePhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "following-stale" },
   ...phone,
 };
 export const DetailReal: Story = {

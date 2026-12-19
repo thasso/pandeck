@@ -4,7 +4,8 @@
  * `/api/pull-requests/checkout`, its two actions, and
  * POST `/api/pull-requests/check`, the state read that answers a client whose
  * action went unanswered, and POST `/api/pull-requests/refresh`, the user's
- * explicit "read the providers now".
+ * explicit "read the providers now", and POST `/api/pull-requests/unfollow`,
+ * which stops following one pull request.
  *
  * The GET is a local persisted-snapshot read. Provider calls belong to
  * `pullRequestInventorySync.ts`, which refreshes that cache independently of
@@ -20,6 +21,7 @@ import {
   type GitHostingProviderKind,
   type PullRequestInventoryResponse,
   type PullRequestMergeMethod,
+  type PullRequestUnfollowRequest,
   type PullRequestViewCheckRequest,
   type PullRequestViewCheckoutRequest,
   type PullRequestViewMergeRequest,
@@ -38,6 +40,7 @@ import {
 import {
   refreshPullRequestInventoryNow,
   refreshPullRequestInventorySnapshot,
+  unfollowPullRequestInInventory,
 } from "./pullRequestInventorySync.ts";
 import { readPullRequestConversation } from "./pullRequestConversation.ts";
 import { checkoutPullRequestFromView } from "./pullRequestViewCheckout.ts";
@@ -69,6 +72,10 @@ export async function handlePullRequestApi(
   }
   if (url.pathname === "/api/pull-requests/refresh") {
     await handleRefresh(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/unfollow") {
+    await handleUnfollow(req, res, headers);
     return;
   }
   if (url.pathname === "/api/pull-requests/conversation") {
@@ -182,6 +189,31 @@ async function handleCheckout(
   // what a following local GET needs; the rebuild only catches up the rest.
   await answer(req, res, headers, () =>
     runThenStartInventoryRefresh(() => checkoutPullRequestFromView(request)),
+  );
+}
+
+/**
+ * `POST /api/pull-requests/unfollow` — stop following one pull request. Local
+ * only: the follow record and the snapshot change, no provider is asked.
+ */
+async function handleUnfollow(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let request: PullRequestUnfollowRequest;
+  try {
+    request = parseIdentity(await readJsonBody(req, MAX_BODY_BYTES));
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(req, res, headers, async () =>
+    unfollowPullRequestInInventory(request),
   );
 }
 

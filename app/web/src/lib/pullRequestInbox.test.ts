@@ -11,7 +11,10 @@ import {
   DEFAULT_PULL_REQUEST_VIEW,
   matchesPullRequestView,
   pullRequestFilterCount,
+  normalizePullRequestShownReasons,
+  PULL_REQUEST_GROUP_IDS,
   pullRequestReasons,
+  pullRequestStaleState,
   pullRequestSessionIds,
   pullRequestSessionTree,
   pullRequestCiState,
@@ -56,11 +59,69 @@ describe("grouping", () => {
   it("renders the groups in a fixed order", () => {
     expect(PULL_REQUEST_GROUPS.map((group) => group.id)).toEqual([
       "needs-review",
+      "following",
       "yours",
       "assigned",
       "team-review",
       "cleanup",
     ]);
+  });
+
+  it("puts a followed pull request nothing else claims in Following", () => {
+    const followed = { since: 1, reasons: ["reviewed" as const] };
+    expect(
+      classifyPullRequest(
+        pr({ mine: false, reviewRequested: false, followed }),
+      ),
+    ).toBe("following");
+    // Still asked of you, or yours: those reasons lead, as before.
+    expect(
+      classifyPullRequest(pr({ mine: false, reviewRequested: true, followed })),
+    ).toBe("needs-review");
+    expect(
+      pullRequestReasons(
+        pr({ mine: false, reviewRequested: true, followed }),
+      ).map((reason) => reason.kind),
+    ).toEqual(["review-requested"]);
+    expect(
+      pullRequestReasons(pr({ mine: false, followed })).map((r) => r.label),
+    ).toEqual(["You reviewed it — followed until it is merged or closed"]);
+  });
+
+  it("says how old last-known facts are and why", () => {
+    const now = Date.UTC(2026, 11, 19, 12);
+    expect(pullRequestStaleState(pr({}), now)).toBeUndefined();
+    expect(
+      pullRequestStaleState(
+        pr({ stale: { observedAt: now - 3 * 3_600_000, reason: "failed" } }),
+        now,
+      ),
+    ).toEqual({
+      short: "Last known 3h",
+      label:
+        "Last known 3h ago — the provider could not be re-read. Shown from what was last seen; it is not known to be closed.",
+    });
+  });
+
+  it("keeps an unnarrowed legacy reason filter unnarrowed after Following is added", () => {
+    const older = [
+      "needs-review",
+      "yours",
+      "assigned",
+      "team-review",
+      "cleanup",
+    ];
+    expect(normalizePullRequestShownReasons(undefined, older)).toEqual(
+      PULL_REQUEST_GROUP_IDS,
+    );
+    expect(
+      normalizePullRequestShownReasons(undefined, ["yours", "bogus"]),
+    ).toEqual(["yours"]);
+    expect(normalizePullRequestShownReasons(undefined)).toEqual(
+      PULL_REQUEST_GROUP_IDS,
+    );
+    // Saved under the current key, the same five mean Following is hidden.
+    expect(normalizePullRequestShownReasons(older)).toEqual(older);
   });
 
   it("puts a review request above your own authorship", () => {

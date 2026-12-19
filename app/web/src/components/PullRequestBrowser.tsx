@@ -1,7 +1,9 @@
 import { memo, useCallback, useMemo, type ReactNode } from "react";
 import {
+  Bookmark,
   ChevronDown,
   Eye,
+  History,
   UserCheck,
   Users,
   Layers,
@@ -58,6 +60,7 @@ import {
   type PullRequestViewerReviewState,
   type PullRequestViewerReviewTone,
   pullRequestRowId,
+  pullRequestStaleState,
   pullRequestStateLabel,
   pullRequestTargetOf,
   isPullRequestTarget,
@@ -221,6 +224,8 @@ const REASON_BADGE_CLASS: Record<PullRequestReasonKind, string> = {
   // The same blue and the same width as "mine", outlined rather than filled:
   // yours through a team, one step removed from yours.
   "team-review": "w-16 justify-center border-info/40 text-info",
+  // Outlined in the review tone: what was asked of you, no longer asked.
+  following: "border-primary/40 text-primary",
   "local-worktree": "",
 };
 
@@ -230,6 +235,7 @@ const REASON_BADGE_ICON: Record<PullRequestReasonKind, typeof Layers> = {
   author: User,
   assignee: UserCheck,
   "team-review": Users,
+  following: Bookmark,
   "local-worktree": HardDrive,
 };
 
@@ -303,6 +309,7 @@ const PullRequestRow = memo(function PullRequestRow({
     : undefined;
   const state = pullRequestStateLabel(item);
   const open = item.state === "open";
+  const stale = pullRequestStaleState(item);
   // Why it is yours, leading the signals: what involves YOU personally (a
   // review asked of you, a pull request you opened, an assignment) first and
   // in the attention tone, then your teams. Shown whatever the grouping, since
@@ -317,7 +324,7 @@ const PullRequestRow = memo(function PullRequestRow({
         "data-list-row-id": pullRequestRowId(item),
         "data-pull-request-row-active": active ? "true" : undefined,
       }}
-      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}${open && viewerSignal ? `, ${viewerTitle}` : ""}${open && viewer.headChanged ? ", head changed since your review" : ""}`}
+      ariaLabel={`Pull request #${item.number} ${item.title} — ${state.label}, ${ci.label}, ${review.label}${open && viewerSignal ? `, ${viewerTitle}` : ""}${open && viewer.headChanged ? ", head changed since your review" : ""}${stale ? `, ${stale.label}` : ""}`}
       active={active}
       density={density}
       onOpen={() => onOpen(pullRequestTargetOf(item))}
@@ -388,6 +395,16 @@ const PullRequestRow = memo(function PullRequestRow({
               </Badge>
             );
           })}
+          {/* Last-known facts, never a confident answer: right after why it
+              is yours, so it is the last thing to compact away. */}
+          {stale ? (
+            <Signal
+              className="text-warning"
+              icon={<History size={12} aria-hidden />}
+              label={stale.short}
+              title={stale.label}
+            />
+          ) : null}
           {!open ? (
             <Signal
               className={
@@ -759,6 +776,7 @@ function InventoryRows({
 
 const REASON_ICON: Record<string, typeof Layers> = {
   "needs-review": Eye,
+  following: Bookmark,
   yours: User,
   assigned: UserCheck,
   "team-review": Users,

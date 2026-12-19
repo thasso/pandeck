@@ -221,3 +221,86 @@ test("AC10: team ids are cached under the answering login; another login's answe
   expect(teamCalls()).toBe(3);
   expect(fetchSpy).not.toHaveBeenCalled();
 });
+
+test("followed pull requests are re-read one by one; an unreadable one stays unanswered", async () => {
+  const sent = gateway(
+    (request) => {
+      if (request.path === "/user") return { login: "bob", id: 2 };
+      if (request.path === "/user/teams") return [];
+      if (request.path === "/repos/acme/app/pulls/7")
+        return { ...PULL, requested_reviewers: [{ login: "bob" }] };
+      if (request.path === "/repos/acme/app/pulls/8")
+        return { ...PULL, number: 8, state: "closed", merged: true };
+      return {};
+    },
+    () => "bob",
+  );
+  const answers = await hostingProviderFor({
+    service: "forgejo",
+    owner: "acme",
+    repo: "app",
+  }).readPullRequests!([7, 8, 9]);
+  expect(answers.get(7)).toMatchObject({
+    state: "open",
+    pull: { number: 7, reviewRequested: true, mine: false },
+  });
+  expect(answers.get(8)?.state).toBe("merged");
+  // Unanswered is unknown, never closed.
+  expect(answers.has(9)).toBe(false);
+  expect(
+    sent.filter((request) => request.path.startsWith("/repos/")).length,
+  ).toBe(3);
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+test("A2-F2: a re-read without a known lifecycle state proves nothing, never closed", async () => {
+  gateway(
+    (request) => {
+      if (request.path === "/user") return { login: "bob", id: 2 };
+      if (request.path === "/user/teams") return [];
+      if (request.path === "/repos/acme/app/pulls/7") {
+        const { state: _state, ...noState } = PULL;
+        return noState;
+      }
+      if (request.path === "/repos/acme/app/pulls/8")
+        return { ...PULL, number: 8, state: "archived" };
+      if (request.path === "/repos/acme/app/pulls/9")
+        return { ...PULL, number: 9, state: "closed", merged: false };
+      return {};
+    },
+    () => "bob",
+  );
+  const answers = await hostingProviderFor({
+    service: "forgejo",
+    owner: "acme",
+    repo: "app",
+  }).readPullRequests!([7, 8, 9]);
+  expect(answers.has(7)).toBe(false);
+  expect(answers.has(8)).toBe(false);
+  expect(answers.get(9)?.state).toBe("closed");
+});
+
+test("A2-F3: an aborted re-read starts no further request", async () => {
+  const controller = new AbortController();
+  const sent = gateway(
+    (request) => {
+      if (request.path === "/user") return { login: "bob", id: 2 };
+      if (request.path === "/user/teams") return [];
+      // The budget runs out while the first pull request is answered.
+      if (request.path.startsWith("/repos/acme/app/pulls/")) controller.abort();
+      return { ...PULL, number: Number(request.path.split("/").pop()) };
+    },
+    () => "bob",
+  );
+  await hostingProviderFor({
+    service: "forgejo",
+    owner: "acme",
+    repo: "app",
+  }).readPullRequests!([7, 8, 9], { signal: controller.signal }).catch(
+    () => undefined,
+  );
+  expect(
+    sent.filter((request) => request.path.startsWith("/repos/acme/app/pulls/"))
+      .length,
+  ).toBe(1);
+});

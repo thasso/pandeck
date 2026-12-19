@@ -36,6 +36,7 @@ import { getGithubToolConfig, githubConfigForRepo } from "./githubSettings.ts";
 import {
   GITHUB_WEB_BASE,
   githubCommitCiRead,
+  GithubGraphqlError,
   githubGraphql,
   githubPrincipal,
   githubRateLimit,
@@ -573,6 +574,20 @@ export interface GitHostingProvider {
    */
   listOpenPullRequests(): Promise<HostedPullRequest[] | null>;
   /**
+   * OPTIONAL: re-read these pull requests directly, whatever their state, for
+   * followed ones the open list no longer names (`pullRequestFollows.ts`). At
+   * most {@link MAX_PULL_REQUEST_RECHECKS} numbers. A number missing from the
+   * answer could not be read — unknown, NEVER closed; a THROW means none could.
+   * Only an explicit state answers: one the provider did not state, or states
+   * in a way not known here, leaves the number unanswered. Once `signal`
+   * aborts, no further request starts. An open answer may also seed
+   * {@link openPullRequestAnnotation}.
+   */
+  readPullRequests?(
+    numbers: number[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Map<number, PullRequestRecheck>>;
+  /**
    * OPTIONAL batched `findPullRequestForBranch` + `ciStatus` + (for an open
    * pull request) `pullRequestReview` for many branches of this repository in
    * ONE provider request, answered in request order. A provider without a
@@ -993,6 +1008,41 @@ interface OpenPullRequestAnnotation {
 
 /** Cap per repo: a browse list, not an archive. */
 const MAX_PULL_REQUESTS = 50;
+
+/**
+ * {@link GitHostingProvider.readPullRequests}' answer for one pull request:
+ * its state and the same list-shaped facts `listOpenPullRequests` gives.
+ */
+export interface PullRequestRecheck {
+  state: "open" | "merged" | "closed";
+  pull: HostedPullRequest;
+}
+
+/** Most pull requests one {@link GitHostingProvider.readPullRequests} call takes. */
+export const MAX_PULL_REQUEST_RECHECKS = 10;
+
+/**
+ * A re-read's lifecycle state, only when the provider stated it: `merged` set,
+ * or a known state. Anything else proves nothing — and a follow must never be
+ * retired on a guess (`pullRequestFollows.ts`).
+ */
+function recheckState(
+  state: unknown,
+  merged: unknown,
+): PullRequestRecheck["state"] | undefined {
+  if (merged === true || state === "MERGED") return "merged";
+  if (state === "open" || state === "OPEN") return "open";
+  if (state === "closed" || state === "CLOSED") return "closed";
+  return undefined;
+}
+
+/** Both a caller's cancellation and the provider's own, whichever is set. */
+function eitherSignal(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined,
+): AbortSignal | undefined {
+  return a && b ? AbortSignal.any([a, b]) : (a ?? b);
+}
 
 /**
  * What one branch's pull requests are, for a caller that must be able to say
@@ -2047,22 +2097,46 @@ interface GithubOpenPull
   };
 }
 
-const GITHUB_OPEN_PULLS_QUERY = `query($owner: String!, $name: String!) {
-  viewer { login }
-  repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: ${MAX_PULL_REQUESTS}, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
+/** What the open list reads per pull request; a direct re-read reads the same. */
+const GITHUB_OPEN_PULL_FIELDS = `number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
         author { login }
         assignees(first: 20) { nodes { login } }
         reviewRequests(first: 100) { totalCount nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug combinedSlug } } } }
         ${GITHUB_REVIEW_FIELDS}
         ${GITHUB_VIEWER_REVIEW_FIELDS}
-        commits(last: 1) { nodes { commit { oid ${GITHUB_ROLLUP_FIELDS} } } }
+        commits(last: 1) { nodes { commit { oid ${GITHUB_ROLLUP_FIELDS} } } }`;
+
+const GITHUB_OPEN_PULLS_QUERY = `query($owner: String!, $name: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: ${MAX_PULL_REQUESTS}, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        ${GITHUB_OPEN_PULL_FIELDS}
       }
     }
   }
 }`;
+
+/**
+ * Specific pull requests by number, one alias each, in ONE request. Numbers
+ * are validated positive integers before they are spliced in.
+ */
+function githubPullsByNumberQuery(numbers: number[]): string {
+  const aliases = numbers
+    .map(
+      (number) => `pr${number}: pullRequest(number: ${number}) {
+        state
+        ${GITHUB_OPEN_PULL_FIELDS}
+      }`,
+    )
+    .join("\n    ");
+  return `query($owner: String!, $name: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    ${aliases}
+  }
+}`;
+}
 
 /**
  * Per-repository annotations from the latest open-pull-request list, so the
@@ -2242,36 +2316,137 @@ async function githubOpenPullRequests(
   );
   const byNumber = new Map<number, OpenPullRequestAnnotation>();
   for (const pull of pulls) {
-    const head = pull.commits?.nodes?.[0]?.commit;
-    // Only a rollup for the EXACT head annotates; anything else is unknown and
-    // the inventory reads it per pull request.
-    if (!pull.headRefOid || head?.oid !== pull.headRefOid) continue;
-    byNumber.set(pull.number, {
-      detail: {
-        number: pull.number,
-        state: "open",
-        merged: false,
-        // `UNKNOWN` is GitHub still computing it; never read as a conflict.
-        mergeable:
-          pull.mergeable === "MERGEABLE"
-            ? true
-            : pull.mergeable === "CONFLICTING"
-              ? false
-              : null,
-        draft: pull.isDraft === true,
-        headSha: pull.headRefOid,
-        headBranch: pull.headRefName ?? "",
-        baseBranch: pull.baseRefName ?? "",
-      },
-      ci: ciFromGithubRollup(
-        head.statusCheckRollup,
-        `${repoWebUrl}/commit/${pull.headRefOid}`,
-      ),
-      review: reviewFromGithubGraphql(pull),
-    });
+    const annotation = githubOpenPullAnnotation(pull, repoWebUrl);
+    if (annotation) byNumber.set(pull.number, annotation);
   }
   if (openPullAnnotationGeneration(key) === generation)
     openPullAnnotations.set(key, { at: Date.now(), byNumber });
+  return githubHostedPulls(config, ref, login, pulls, signal);
+}
+
+/**
+ * Specific pull requests by number, whatever their state, in ONE GraphQL
+ * request — the followed ones the open list stopped naming. Open answers also
+ * annotate (`openPullRequestAnnotation`), so the inventory reads them no
+ * further. GitHub fails the WHOLE query when one alias cannot be resolved (a
+ * deleted or transferred pull request), so a failed batch is retried one
+ * number at a time and only the numbers that still fail are left unanswered.
+ */
+async function githubPullRequestRechecks(
+  config: GithubApiConfig,
+  ref: RemoteRepoRef,
+  repoWebUrl: string,
+  numbers: number[],
+  signal: AbortSignal,
+  cancel?: AbortSignal,
+): Promise<Map<number, PullRequestRecheck>> {
+  const wanted = [
+    ...new Set(
+      numbers.filter((number) => Number.isInteger(number) && number > 0),
+    ),
+  ].slice(0, MAX_PULL_REQUEST_RECHECKS);
+  const out = new Map<number, PullRequestRecheck>();
+  if (!wanted.length) return out;
+  const read = async (batch: number[]): Promise<void> => {
+    const key = githubRepoKey(ref);
+    const generation = openPullAnnotationGeneration(key);
+    const data = await githubGraphql<{
+      viewer?: { login?: string };
+      repository?: Record<
+        string,
+        (GithubOpenPull & { state?: string }) | null
+      > | null;
+    }>(
+      config,
+      githubPullsByNumberQuery(batch),
+      { owner: ref.owner, name: ref.repo },
+      signal,
+    );
+    if (!data.repository)
+      throw new Error(
+        `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
+      );
+    const login = data.viewer?.login ?? null;
+    const pulls = batch.flatMap((number) => {
+      const pull = data.repository?.[`pr${number}`];
+      return pull && pull.number === number ? [pull] : [];
+    });
+    const hosted = await githubHostedPulls(config, ref, login, pulls, signal);
+    const annotations = new Map<number, OpenPullRequestAnnotation>();
+    pulls.forEach((pull, index) => {
+      const state = recheckState(pull.state, undefined);
+      if (!state) return;
+      out.set(pull.number, { state, pull: hosted[index]! });
+      if (state !== "open") return;
+      const annotation = githubOpenPullAnnotation(pull, repoWebUrl);
+      if (annotation) annotations.set(pull.number, annotation);
+    });
+    if (annotations.size && openPullAnnotationGeneration(key) === generation) {
+      const entry = openPullAnnotations.get(key);
+      if (entry && Date.now() - entry.at < OPEN_PULL_ANNOTATION_MS)
+        for (const [number, annotation] of annotations)
+          entry.byNumber.set(number, annotation);
+      else
+        openPullAnnotations.set(key, {
+          at: Date.now(),
+          byNumber: annotations,
+        });
+    }
+  };
+  try {
+    await read(wanted);
+  } catch (err) {
+    if (!(err instanceof GithubGraphqlError) || wanted.length === 1) throw err;
+    for (const number of wanted) {
+      if (cancel?.aborted) break;
+      await read([number]).catch(() => undefined);
+    }
+  }
+  return out;
+}
+
+/** Detail, CI and review an open list entry already carries, or nothing. */
+function githubOpenPullAnnotation(
+  pull: GithubOpenPull,
+  repoWebUrl: string,
+): OpenPullRequestAnnotation | undefined {
+  const head = pull.commits?.nodes?.[0]?.commit;
+  // Only a rollup for the EXACT head annotates; anything else is unknown and
+  // the inventory reads it per pull request.
+  if (!pull.headRefOid || head?.oid !== pull.headRefOid) return undefined;
+  return {
+    detail: {
+      number: pull.number,
+      state: "open",
+      merged: false,
+      // `UNKNOWN` is GitHub still computing it; never read as a conflict.
+      mergeable:
+        pull.mergeable === "MERGEABLE"
+          ? true
+          : pull.mergeable === "CONFLICTING"
+            ? false
+            : null,
+      draft: pull.isDraft === true,
+      headSha: pull.headRefOid,
+      headBranch: pull.headRefName ?? "",
+      baseBranch: pull.baseRefName ?? "",
+    },
+    ci: ciFromGithubRollup(
+      head.statusCheckRollup,
+      `${repoWebUrl}/commit/${pull.headRefOid}`,
+    ),
+    review: reviewFromGithubGraphql(pull),
+  };
+}
+
+/** GraphQL pull requests as the list-shaped facts, in input order. */
+async function githubHostedPulls(
+  config: GithubApiConfig,
+  ref: RemoteRepoRef,
+  login: string | null,
+  pulls: GithubOpenPull[],
+  signal: AbortSignal,
+): Promise<HostedPullRequest[]> {
   const reviewRequested = new Set<number>();
   if (login)
     await Promise.all(
@@ -3050,6 +3225,16 @@ function githubProvider(
     },
     listOpenPullRequests() {
       return githubOpenPullRequests(config, ref, repoWebUrl, signal());
+    },
+    readPullRequests(numbers, options) {
+      return githubPullRequestRechecks(
+        config,
+        ref,
+        repoWebUrl,
+        numbers,
+        requestSignal(eitherSignal(parentSignal, options?.signal)),
+        options?.signal,
+      );
     },
     rateLimit() {
       return githubRateLimit(config);
@@ -3847,37 +4032,83 @@ function forgejoProvider(
       const pulls = requireData(res, "pull requests");
       if (!Array.isArray(pulls)) return null;
       const myTeams = await forgejoViewerTeams(config, signal());
-      return pulls.map((pull) => ({
-        number: pull.number,
-        url: pull.html_url,
-        title: pull.title,
-        headBranch: pull.head?.ref ?? "",
-        baseBranch: pull.base?.ref ?? "",
-        ...(pull.user?.login ? { author: pull.user.login } : {}),
-        mine: Boolean(login) && pull.user?.login === login,
-        reviewRequested:
-          Boolean(login) &&
-          (pull.requested_reviewers ?? []).some((r) => r?.login === login),
-        ...(login && (pull.assignees ?? []).some((a) => a?.login === login)
-          ? { assignedToMe: true }
-          : {}),
-        ...(myTeams
-          ? {
-              teamReviewRequests: (pull.requested_reviewers_teams ?? [])
-                .filter(
-                  (team) =>
-                    typeof team?.id === "number" &&
-                    myTeams.has(team.id) &&
-                    team.name,
-                )
-                .map((team) => team.name!),
-            }
-          : {}),
-        ...(pull.draft === true || /^(?:WIP:|\[WIP\])/i.test(pull.title)
-          ? { draft: true }
-          : {}),
-        ...updatedAtFragment(pull.updated_at),
-      }));
+      return pulls.map((pull) => forgejoHostedPull(pull, login, myTeams));
     },
+    async readPullRequests(numbers, options) {
+      // One REST read per pull request, one at a time: the caller already
+      // bounds how many rechecks run at once across repositories, and its
+      // cancellation stops the loop before the next request.
+      const cancel = options?.signal;
+      const readSignal = () =>
+        requestSignal(eitherSignal(parentSignal, cancel));
+      const wanted = [
+        ...new Set(
+          numbers.filter((number) => Number.isInteger(number) && number > 0),
+        ),
+      ].slice(0, MAX_PULL_REQUEST_RECHECKS);
+      const out = new Map<number, PullRequestRecheck>();
+      if (!wanted.length) return out;
+      const login = await resolveForgejoLogin(config, readSignal());
+      const myTeams = await forgejoViewerTeams(config, readSignal());
+      for (const number of wanted) {
+        if (cancel?.aborted) break;
+        const pull = await forgejoRequest<ForgejoPull>(
+          config,
+          "GET",
+          `${repoApi}/pulls/${number}`,
+          { signal: readSignal() },
+        ).then(
+          (res) => res.data,
+          () => undefined,
+        );
+        if (!pull || pull.number !== number) continue;
+        const state = recheckState(pull.state, pull.merged);
+        if (!state) continue;
+        out.set(number, {
+          state,
+          pull: forgejoHostedPull(pull, login, myTeams),
+        });
+      }
+      return out;
+    },
+  };
+}
+
+/** One Forgejo pull request as the list-shaped facts. */
+function forgejoHostedPull(
+  pull: ForgejoPull,
+  login: string | null | undefined,
+  myTeams: Set<number> | null,
+): HostedPullRequest {
+  return {
+    number: pull.number,
+    url: pull.html_url,
+    title: pull.title,
+    headBranch: pull.head?.ref ?? "",
+    baseBranch: pull.base?.ref ?? "",
+    ...(pull.user?.login ? { author: pull.user.login } : {}),
+    mine: Boolean(login) && pull.user?.login === login,
+    reviewRequested:
+      Boolean(login) &&
+      (pull.requested_reviewers ?? []).some((r) => r?.login === login),
+    ...(login && (pull.assignees ?? []).some((a) => a?.login === login)
+      ? { assignedToMe: true }
+      : {}),
+    ...(myTeams
+      ? {
+          teamReviewRequests: (pull.requested_reviewers_teams ?? [])
+            .filter(
+              (team) =>
+                typeof team?.id === "number" &&
+                myTeams.has(team.id) &&
+                team.name,
+            )
+            .map((team) => team.name!),
+        }
+      : {}),
+    ...(pull.draft === true || /^(?:WIP:|\[WIP\])/i.test(pull.title)
+      ? { draft: true }
+      : {}),
+    ...updatedAtFragment(pull.updated_at),
   };
 }

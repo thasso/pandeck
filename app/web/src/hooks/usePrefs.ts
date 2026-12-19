@@ -1,6 +1,7 @@
 import {
   normalizePullRequestGroupBy,
   PULL_REQUEST_GROUP_IDS,
+  normalizePullRequestShownReasons,
   type PullRequestGroupBy,
   type PullRequestGroupId,
 } from "../lib/pullRequestInbox.ts";
@@ -171,8 +172,12 @@ export interface Prefs {
   pullRequestGroupBy: PullRequestGroupBy;
   /** Pull Requests list: the one project shown, or null for all. */
   pullRequestProjectFilter: string | null;
-  /** Pull Requests list: the reasons (strongest per row) shown. */
-  pullRequestReasonFilter: PullRequestGroupId[];
+  /**
+   * Pull Requests list: the reasons (strongest per row) shown. Replaces
+   * `pullRequestReasonFilter`, saved before Following existed and migrated
+   * once on read (`normalizePullRequestShownReasons`).
+   */
+  pullRequestShownReasons: PullRequestGroupId[];
   /** Pull Requests list: leave drafts out. */
   pullRequestHideDrafts: boolean;
   /** Projects browser: how projects are grouped. */
@@ -269,7 +274,7 @@ const defaults: Prefs = {
   attentionFilters: DEFAULT_ATTENTION_FILTERS,
   pullRequestGroupBy: "reason",
   pullRequestProjectFilter: null,
-  pullRequestReasonFilter: [...PULL_REQUEST_GROUP_IDS],
+  pullRequestShownReasons: [...PULL_REQUEST_GROUP_IDS],
   pullRequestHideDrafts: false,
   projectGroupBy: "hierarchy",
   projectFilterId: null,
@@ -302,6 +307,10 @@ export function normalizeStoredPrefs(parsed: Partial<Prefs>): Prefs {
     backlogView: normalizeBacklogView(known.backlogView),
     attentionFilters: normalizeAttentionFilters(known.attentionFilters),
     pullRequestGroupBy: normalizePullRequestGroupBy(known.pullRequestGroupBy),
+    pullRequestShownReasons: normalizePullRequestShownReasons(
+      known.pullRequestShownReasons,
+      (parsed as { pullRequestReasonFilter?: unknown }).pullRequestReasonFilter,
+    ),
     projectGroupBy: normalizeProjectGroupBy(known.projectGroupBy),
     ...(workflowRoleRuntimes !== undefined ? { workflowRoleRuntimes } : {}),
   };

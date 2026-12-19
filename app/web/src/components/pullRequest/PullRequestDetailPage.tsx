@@ -21,6 +21,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  BookmarkMinus,
   CircleDot,
   ClipboardList,
   ExternalLink,
@@ -60,6 +61,7 @@ import {
   pullRequestMergeBlockedReason,
   pullRequestSessionIds,
   pullRequestSessionTree,
+  pullRequestStaleState,
   pullRequestStateLabel,
   pullRequestChangesRequestedBy,
   pullRequestViewerReviewState,
@@ -622,7 +624,8 @@ export function PullRequestDetailPage({
           <EmptyBox>
             This pull request is not in your inventory. It is listed while you
             opened it, are assigned, or are asked to review it (yourself or
-            through a team), or while a local worktree still holds its branch.
+            through a team), while you follow it after reviewing it, or while a
+            local worktree still holds its branch.
           </EmptyBox>
         ) : null}
       </Shell>
@@ -635,6 +638,7 @@ export function PullRequestDetailPage({
   const pullRequestState = pullRequestStateLabel(item);
   const mergeBlocked = pullRequestMergeBlockedReason(item);
   const open = item.state === "open";
+  const stale = pullRequestStaleState(item);
   const providerLabel = hostingProviderLabel(item.provider);
   // The worktree join runs through the SAME three answers as the groups below,
   // so a stale list cannot report a checkout gone.
@@ -771,6 +775,8 @@ export function PullRequestDetailPage({
         {open && mergeBlocked ? (
           <p className="text-sm text-warning">{mergeBlocked}</p>
         ) : null}
+        {/* Last-known facts, said before any of them is read as current. */}
+        {stale ? <p className="text-sm text-warning">{stale.label}</p> : null}
       </div>
 
       {/* A finished pull request is listed for ONE reason — its checkout —
@@ -907,6 +913,33 @@ export function PullRequestDetailPage({
                   </span>
                 ) : null}
               </PropertyText>
+              {item.followed ? (
+                <>
+                  <PropertyLabel>Following</PropertyLabel>
+                  <PropertyText>
+                    <span className="flex flex-wrap items-center gap-x-3">
+                      <span>
+                        {item.followed.reasons.includes("reviewed")
+                          ? "You reviewed it"
+                          : "You were asked to review it"}
+                        {" · since "}
+                        {relativeTime(item.followed.since)}
+                        {item.followed.unlisted
+                          ? " · no longer listed for you"
+                          : ""}
+                      </span>
+                      {acts ? (
+                        <InlineAction
+                          icon={<BookmarkMinus />}
+                          label="Unfollow"
+                          busy={acts.unfollow.busy}
+                          onClick={acts.unfollow.start}
+                        />
+                      ) : null}
+                    </span>
+                  </PropertyText>
+                </>
+              ) : null}
               <PropertyLabel>{reviewStatus.label}</PropertyLabel>
               <PropertyText className={reviewStatus.className}>
                 {reviewStatus.text}

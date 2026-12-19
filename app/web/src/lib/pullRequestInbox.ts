@@ -44,7 +44,12 @@ import {
  * sections' headings and the tests below.
  */
 export type PullRequestGroupId =
-  "needs-review" | "yours" | "assigned" | "team-review" | "cleanup";
+  | "needs-review"
+  | "following"
+  | "yours"
+  | "assigned"
+  | "team-review"
+  | "cleanup";
 
 export interface PullRequestGroupMeta {
   id: PullRequestGroupId;
@@ -56,6 +61,7 @@ export interface PullRequestGroupMeta {
 /** Every reason group, in render order. */
 export const PULL_REQUEST_GROUP_IDS: readonly PullRequestGroupId[] = [
   "needs-review",
+  "following",
   "yours",
   "assigned",
   "team-review",
@@ -116,6 +122,29 @@ export const DEFAULT_PULL_REQUEST_VIEW: PullRequestListView = {
   hideDrafts: false,
 };
 
+/**
+ * The stored reason filter, read back: `shown` as saved now, else `legacy`, a
+ * filter saved before `following` existed (under another key). A legacy
+ * filter that showed every reason then shows every reason now — followed pull
+ * requests must not vanish from a list the user never narrowed. The legacy key
+ * is never written back, so this migration runs once and a later choice to
+ * hide Following stays.
+ */
+export function normalizePullRequestShownReasons(
+  shown: unknown,
+  legacy?: unknown,
+): PullRequestGroupId[] {
+  const known = (value: unknown[]) =>
+    PULL_REQUEST_GROUP_IDS.filter((id) => value.includes(id));
+  if (Array.isArray(shown)) return known(shown);
+  if (!Array.isArray(legacy)) return [...PULL_REQUEST_GROUP_IDS];
+  const kept = known(legacy);
+  const before = PULL_REQUEST_GROUP_IDS.filter((id) => id !== "following");
+  return before.every((id) => kept.includes(id))
+    ? [...PULL_REQUEST_GROUP_IDS]
+    : kept;
+}
+
 /** Whether the reason filter leaves anything out. */
 export function reasonFilterActive(
   reasons: readonly PullRequestGroupId[],
@@ -137,6 +166,12 @@ export const PULL_REQUEST_GROUPS: readonly PullRequestGroupMeta[] = [
     id: "needs-review",
     title: "Needs your review",
     description: "Your review was requested",
+  },
+  {
+    id: "following",
+    title: "Following",
+    description:
+      "You reviewed it or were asked to — kept until it is merged or closed",
   },
   { id: "yours", title: "Yours", description: "Pull requests you opened" },
   {
@@ -176,13 +211,21 @@ export function classifyPullRequest(
   if (item.mine) return "yours";
   if (item.assignedToMe) return "assigned";
   if (item.teamReviewRequests?.length) return "team-review";
+  // Only the follow keeps it here: you reviewed it, or were asked to, and the
+  // provider no longer lists it for you (`docs/pull-requests.md#follows`).
+  if (item.followed) return "following";
   // Nothing the server selects on is set — an older snapshot. Listed by the
   // server as yours, so it stays where it always was.
   return "yours";
 }
 
 export type PullRequestReasonKind =
-  "review-requested" | "author" | "assignee" | "team-review" | "local-worktree";
+  | "review-requested"
+  | "author"
+  | "assignee"
+  | "team-review"
+  | "following"
+  | "local-worktree";
 
 export interface PullRequestReason {
   kind: PullRequestReasonKind;
@@ -243,7 +286,49 @@ export function pullRequestReasons(
       // the detail page) names them.
       short: "team",
     });
+  // The follow is a reason only where nothing else is: a pull request still
+  // asked of you does not need a second badge saying you follow it.
+  if (item.followed && reasons.length === 0)
+    reasons.push({
+      kind: "following",
+      label: item.followed.reasons.includes("reviewed")
+        ? "You reviewed it — followed until it is merged or closed"
+        : "You were asked to review it — followed until it is merged or closed",
+      short: "following",
+    });
   return reasons;
+}
+
+/**
+ * The item shows LAST-KNOWN facts (`item.stale`): how old they are and why,
+ * for the row's short signal and the page's sentence. `undefined` = fresh.
+ */
+export function pullRequestStaleState(
+  item: PullRequestInventoryItem,
+  now = Date.now(),
+): { short: string; label: string } | undefined {
+  const stale = item.stale;
+  if (!stale) return undefined;
+  const age = formatAge(Math.max(0, now - stale.observedAt));
+  const why =
+    stale.reason === "skipped"
+      ? "it was not re-read this time"
+      : stale.reason === "unavailable"
+        ? "its repository's provider is not available"
+        : "the provider could not be re-read";
+  return {
+    short: `Last known ${age}`,
+    label: `Last known ${age} ago — ${why}. Shown from what was last seen; it is not known to be closed.`,
+  };
+}
+
+function formatAge(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
 }
 
 /**

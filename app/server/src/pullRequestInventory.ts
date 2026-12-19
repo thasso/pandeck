@@ -60,6 +60,32 @@ import {
   pullRequestCardLinksByPullRequest,
   type PullRequestCardLinks,
 } from "./pullRequestCards.ts";
+import {
+  invalidateFollowRechecks,
+  recheckFollows,
+  type FollowRecheckRequest,
+} from "./pullRequestFollowRecheck.ts";
+import { currentGithubViewerLogin } from "./githubSettings.ts";
+import {
+  boundToViewer,
+  followAppliesTo,
+  followIdentityOf,
+  followKey,
+  followLookup,
+  followMarker,
+  followsPullRequest,
+  type FollowViewer,
+  lastKnownFields,
+  listPullRequestFollows,
+  observePullRequestFollows,
+  readIsCurrentFor,
+  retirePullRequestFollows,
+  selectedWithoutFollow,
+  viewerFor,
+  type PullRequestFollowObservation,
+  type PullRequestFollowRecord,
+  type PullRequestFollowRetirement,
+} from "./pullRequestFollows.ts";
 import { pullRequestIdentity } from "./pullRequestIdentity.ts";
 import { checkoutSideOf } from "./worktrees/knowledgeCheckout.ts";
 import {
@@ -157,6 +183,7 @@ const reviewReads = readStore<WorktreePullRequestReview>();
  * would hand back the one they are trying to replace.
  */
 export function invalidateAllPullRequestInventoryReads(): void {
+  invalidateFollowRechecks();
   for (const store of [detailReads, ciReads, reviewReads]) {
     store.values.clear();
     store.inFlight.clear();
@@ -185,6 +212,7 @@ export function resetPullRequestInventoryCacheForTests(): void {
  * before the change, so it may not settle into the cache afterwards.
  */
 export function invalidatePullRequestInventoryReads(key: string): void {
+  invalidateFollowRechecks(key);
   for (const store of [detailReads, ciReads, reviewReads]) {
     store.generation += 1;
     for (const cached of [...store.values.keys()])
@@ -290,6 +318,8 @@ interface TerminalCandidate {
   url: string;
   title: string;
   state: "merged" | "closed";
+  /** When the branch projection asked the provider for that state. */
+  readAt: number;
 }
 
 /** One selected OPEN pull request, with the repository that listed it. */
@@ -299,6 +329,17 @@ interface OpenCandidate {
   provider: GitHostingProviderKind;
   repoWebUrl: string;
   pull: HostedPullRequest;
+  /** Not in the open list: a followed pull request re-read directly. */
+  unlisted?: true;
+  /** When the provider was read for `pull` (`pullRequestFollows.ts`). */
+  readAt: number;
+}
+
+/** A followed pull request shown from its last-known record. */
+interface StaleCandidate {
+  key: string;
+  record: PullRequestFollowRecord;
+  reason: "failed" | "skipped" | "unavailable";
 }
 
 /** Everything one project contributes, before annotation and local joins. */
@@ -308,6 +349,7 @@ interface ProjectCandidates {
   mainPath?: string;
   open: OpenCandidate[];
   terminal: TerminalCandidate[];
+  stale: StaleCandidate[];
 }
 
 /** One pull request to project, with the context it needs. */
@@ -330,7 +372,8 @@ type InventoryUnit =
        * state authorship. Matched by identity, never by number.
        */
       listed?: HostedPullRequest;
-    };
+    }
+  | { kind: "stale"; projectId: string; stale: StaleCandidate };
 
 /** The hosting projection of the worktree that published one pull request. */
 interface HostingByKey {
@@ -339,6 +382,8 @@ interface HostingByKey {
   provider: GitHostingProviderKind;
   repoWebUrl: string;
   status: WorktreeHostingStatusResponse;
+  /** When the provider was asked for `status` (`worktreeHosting.ts`). */
+  readAt: number;
 }
 
 /**
@@ -362,9 +407,19 @@ export async function pullRequestInventory(
   return (await buildPullRequestInventory(rows)).items;
 }
 
+export interface PullRequestInventoryBuildOptions {
+  /**
+   * Whether this build still describes the world: false once a mutation made
+   * it obsolete or its deadline abandoned it. Such a build writes nothing to
+   * the follow store — it would put back what an unfollow just removed.
+   */
+  current?: () => boolean;
+}
+
 /** Build the inventory plus the failure metadata persistence needs. */
 export async function buildPullRequestInventory(
   rows: WorktreeRow[],
+  options: PullRequestInventoryBuildOptions = {},
 ): Promise<PullRequestInventoryBuild> {
   // Synthetic main records are never inventoried and never joined: the main
   // checkout IS the base branch, so it has no pull request of its own.
@@ -379,8 +434,28 @@ export async function buildPullRequestInventory(
     worktreeHostingStatusesWithFailures(spawned),
   ]);
 
-  const hostingByKey = indexHosting(spawned, hostingRead.statuses);
-  const projects = groupCandidates(rows, listRead.lists, hostingByKey);
+  const hostingByKey = indexHosting(
+    spawned,
+    hostingRead.statuses,
+    hostingRead.readAt,
+  );
+  // A list without a read time (none today) counts as read when this build
+  // started: never newer than it is.
+  const builtFrom = Date.now();
+  const listReadAt = (projectId: string): number =>
+    listRead.readAt[projectId] ?? builtFrom;
+  const projects = groupCandidates(
+    rows,
+    listRead.lists,
+    hostingByKey,
+    listReadAt,
+  );
+  const retired = await addFollowedCandidates(
+    rows,
+    projects,
+    listRead.lists,
+    new Set(listRead.failedProjectIds),
+  );
   const cardLinks = pullRequestCardLinksByPullRequest();
   // The branch-name fallback below may only claim a worktree whose own
   // projection found NO pull request. One that did belongs to that pull request
@@ -421,6 +496,9 @@ export async function buildPullRequestInventory(
     },
   );
   await Promise.all(workers);
+  if (options.current?.() ?? true)
+    recordFollows(items, listRead.lists, projects, retired, listReadAt);
+  else markFollowed(items, projects);
 
   // A stable order for a client that groups and sorts again anyway: newest pull
   // request first within a project, projects by id. The repository breaks the
@@ -453,6 +531,7 @@ export async function buildPullRequestInventory(
 function indexHosting(
   spawned: WorktreeRow[],
   hostingStatuses: WorktreeHostingStatusResponse[],
+  readAt: Record<string, number>,
 ): Map<string, HostingByKey> {
   const rowById = new Map(spawned.map((row) => [row.id, row]));
   const out = new Map<string, HostingByKey>();
@@ -471,6 +550,9 @@ function indexHosting(
       provider: status.provider,
       repoWebUrl: status.repoWebUrl,
       status,
+      // A projection without a read time (none today) outranks no follow's
+      // observation: it can still show the branch terminal, never retire.
+      readAt: readAt[status.worktreeId] ?? 0,
     });
   }
   return out;
@@ -487,6 +569,7 @@ function groupCandidates(
   rows: WorktreeRow[],
   lists: ProjectPullRequests[],
   hostingByKey: Map<string, HostingByKey>,
+  listReadAt: (projectId: string) => number,
 ): ProjectCandidates[] {
   const byProject = new Map<string, ProjectCandidates>();
   const bucket = (projectId: string): ProjectCandidates => {
@@ -500,6 +583,7 @@ function groupCandidates(
       ...(mainPath ? { mainPath } : {}),
       open: [],
       terminal: [],
+      stale: [],
     };
     byProject.set(projectId, created);
     return created;
@@ -511,32 +595,43 @@ function groupCandidates(
     // are in. Everything else open on the repository is the Project page's
     // business, not this view's.
     for (const pull of list.pullRequests) {
-      if (
-        !pull.mine &&
-        !pull.reviewRequested &&
-        !pull.assignedToMe &&
-        !pull.teamReviewRequests?.length
-      )
-        continue;
       const identity = pullRequestIdentity(
         list.provider,
         list.repoWebUrl,
         pull.number,
       );
       if (!identity) continue;
+      // ...and when you FOLLOW it: you reviewed it or were asked to, and it is
+      // neither merged nor closed yet (`pullRequestFollows.ts`).
+      if (
+        !selectedWithoutFollow(pull) &&
+        !followsPullRequest(
+          {
+            projectId: list.projectId,
+            provider: list.provider,
+            repositoryKey: identity.repositoryKey,
+            number: pull.number,
+          },
+          pull,
+          followViewer(list.provider, identity.repositoryKey),
+          listReadAt(list.projectId),
+        )
+      )
+        continue;
       bucket(list.projectId).open.push({
         key: identity.key,
         repositoryKey: identity.repositoryKey,
         provider: list.provider,
         repoWebUrl: list.repoWebUrl,
         pull,
+        readAt: listReadAt(list.projectId),
       });
     }
   }
 
   for (const [
     key,
-    { row, repositoryKey, provider, repoWebUrl, status },
+    { row, repositoryKey, provider, repoWebUrl, status, readAt },
   ] of hostingByKey) {
     if (!status.pr || status.pr.state === "open") continue;
     bucket(row.projectId).terminal.push({
@@ -549,10 +644,292 @@ function groupCandidates(
       url: status.pr.url,
       title: status.pr.title,
       state: status.pr.state,
+      readAt,
     });
   }
 
   return [...byProject.values()];
+}
+
+let viewerLoginFor: (owner: string, repo: string) => string | null =
+  currentGithubViewerLogin;
+
+/** Test seam: who "you" are on GitHub; `undefined` restores the real source. */
+export function setFollowViewerLoginForTests(
+  loginFor: ((owner: string, repo: string) => string | null) | undefined,
+): void {
+  viewerLoginFor = loginFor ?? currentGithubViewerLogin;
+}
+
+/**
+ * Who "you" are NOW for a follow on this repository ({@link FollowViewer}):
+ * for GitHub the login the inventory binds your review evidence to on every
+ * answer (`currentGithubViewerLogin`), `null` while none is proven; Forgejo
+ * states no viewer, so `undefined`.
+ */
+export function followViewer(
+  provider: GitHostingProviderKind,
+  repositoryKey: string,
+): FollowViewer {
+  return viewerFor(provider, repositoryKey, viewerLoginFor);
+}
+
+/**
+ * Followed pull requests the open lists do not name, re-read directly and
+ * added to their project's bucket: an open answer as an ordinary open
+ * candidate, an unread one as a STALE candidate from its last-known record.
+ * Returns the follows the provider confirmed merged or closed — by a re-read
+ * or by a worktree projection's terminal pull request — each with the time it
+ * was READ: a follow that has seen a newer read since (reopened and observed
+ * open) is not retired by it (`readIsCurrentFor`).
+ *
+ * A project whose list read FAILED is left alone: the snapshot keeps its
+ * previous items, followed ones included, and missing from a list that did not
+ * answer proves nothing. A follow that does not apply to who "you" are now
+ * (`followAppliesTo`: another account, or none proven) is dormant — neither
+ * shown nor rechecked. A confirmed merged or closed state still retires it: a
+ * merged pull request is merged for every account.
+ */
+async function addFollowedCandidates(
+  rows: WorktreeRow[],
+  projects: ProjectCandidates[],
+  lists: ProjectPullRequests[],
+  failedProjectIds: Set<string>,
+): Promise<PullRequestFollowRetirement[]> {
+  const follows = listPullRequestFollows();
+  if (!follows.length) return [];
+  const listByProject = new Map(lists.map((list) => [list.projectId, list]));
+  const projectIds = new Set(rows.map((row) => row.projectId));
+  const bucketOf = (projectId: string): ProjectCandidates => {
+    const existing = projects.find(
+      (project) => project.projectId === projectId,
+    );
+    if (existing) return existing;
+    const mainPath = rows.find(
+      (row) => row.projectId === projectId && isMainWorktreeId(row.id),
+    )?.path;
+    const created: ProjectCandidates = {
+      projectId,
+      ...(mainPath ? { mainPath } : {}),
+      open: [],
+      terminal: [],
+      stale: [],
+    };
+    projects.push(created);
+    return created;
+  };
+
+  const retired: PullRequestFollowRetirement[] = [];
+  const missing: PullRequestFollowRecord[] = [];
+  for (const follow of follows) {
+    if (!projectIds.has(follow.projectId)) continue;
+    if (failedProjectIds.has(follow.projectId)) continue;
+    const identity = pullRequestIdentity(
+      follow.provider,
+      follow.repoWebUrl,
+      follow.number,
+    );
+    if (!identity) continue;
+    const project = projects.find((p) => p.projectId === follow.projectId);
+    const terminal = project?.terminal.find(
+      (candidate) => candidate.key === identity.key,
+    );
+    // A branch projection older than what the follow has seen since (its 15 s
+    // cache, a reopen in between) retires nothing; the store judges again
+    // against the record as it is when the build records.
+    if (terminal) {
+      if (readIsCurrentFor(follow, terminal.readAt))
+        retired.push({ identity: follow, readAt: terminal.readAt });
+      continue;
+    }
+    if (
+      !followAppliesTo(
+        follow,
+        followViewer(follow.provider, follow.repositoryKey),
+      )
+    )
+      continue;
+    const list = listByProject.get(follow.projectId);
+    const listed = list?.pullRequests.some(
+      (pull) =>
+        pullRequestIdentity(list.provider, list.repoWebUrl, pull.number)
+          ?.key === identity.key,
+    );
+    if (!listed) missing.push(follow);
+  }
+  if (!missing.length) return retired;
+
+  const providers = new Map<string, Promise<GitHostingProvider | null>>();
+  const requests: FollowRecheckRequest[] = [];
+  for (const follow of missing) {
+    const bucket = bucketOf(follow.projectId);
+    let provider = providers.get(follow.projectId);
+    if (!provider) {
+      provider = resolveProvider(bucket);
+      providers.set(follow.projectId, provider);
+    }
+    requests.push({
+      key: pullRequestIdentity(
+        follow.provider,
+        follow.repoWebUrl,
+        follow.number,
+      )!.key,
+      projectId: follow.projectId,
+      record: follow,
+      provider: await provider,
+    });
+  }
+  const outcomes = await recheckFollows(requests);
+  for (const request of requests) {
+    const { record, key } = request;
+    const outcome = outcomes.get(key) ?? {
+      kind: "unread" as const,
+      reason: "failed" as const,
+    };
+    const bucket = bucketOf(record.projectId);
+    if (outcome.kind === "unread") {
+      bucket.stale.push({ key, record, reason: outcome.reason });
+      continue;
+    }
+    const { recheck, readAt } = outcome;
+    // Only an explicit merged or closed answer retires; the providers leave a
+    // pull request without a known state unanswered (`readPullRequests`). The
+    // recheck cache never answers with a read older than the record, so an
+    // older one here raced a newer observation: shown from the record.
+    if (recheck.state === "merged" || recheck.state === "closed") {
+      if (readIsCurrentFor(record, readAt))
+        retired.push({ identity: record, readAt });
+      else bucket.stale.push({ key, record, reason: "skipped" });
+      continue;
+    }
+    // Read as someone else (the identity changed mid-build): nothing in it is
+    // about you now, so it is shown from the record, as not re-read.
+    if (
+      !boundToViewer(
+        recheck.pull,
+        followViewer(record.provider, record.repositoryKey),
+      )
+    ) {
+      bucket.stale.push({ key, record, reason: "skipped" });
+      continue;
+    }
+    bucket.open.push({
+      key,
+      repositoryKey: record.repositoryKey,
+      provider: record.provider,
+      repoWebUrl: record.repoWebUrl,
+      pull: recheck.pull,
+      unlisted: true,
+      readAt,
+    });
+  }
+  return retired;
+}
+
+/**
+ * Persist what this build learned about follows, then mark the items: every
+ * listed pull request and every re-read open one is observed at the time its
+ * provider was READ (starting, updating, or tracking an unfollow), confirmed
+ * terminal ones are retired, and each open item followed afterwards carries
+ * `followed`.
+ */
+function recordFollows(
+  items: PullRequestInventoryItem[],
+  lists: ProjectPullRequests[],
+  projects: ProjectCandidates[],
+  retired: PullRequestFollowRetirement[],
+  listReadAt: (projectId: string) => number,
+): void {
+  const staleKeys = new Set(
+    items.filter((item) => item.stale).map((item) => followKey(item)),
+  );
+  const headByKey = new Map(
+    items.flatMap((item) =>
+      item.state === "open" && item.headSha
+        ? [[followKey(item), item.headSha] as const]
+        : [],
+    ),
+  );
+  const observations: PullRequestFollowObservation[] = [];
+  const observe = (
+    projectId: string,
+    provider: GitHostingProviderKind,
+    repoWebUrl: string,
+    pull: HostedPullRequest,
+    at: number,
+  ): void => {
+    const identity = followIdentityOf(
+      projectId,
+      provider,
+      repoWebUrl,
+      pull.number,
+    );
+    if (!identity || staleKeys.has(followKey(identity))) return;
+    const headSha = headByKey.get(followKey(identity));
+    observations.push({
+      identity,
+      repoWebUrl,
+      pull,
+      ...(headSha ? { headSha } : {}),
+      at,
+      viewer: followViewer(provider, identity.repositoryKey),
+    });
+  };
+  for (const list of lists)
+    for (const pull of list.pullRequests)
+      observe(
+        list.projectId,
+        list.provider,
+        list.repoWebUrl,
+        pull,
+        listReadAt(list.projectId),
+      );
+  for (const project of projects)
+    for (const candidate of project.open)
+      if (candidate.unlisted)
+        observe(
+          project.projectId,
+          candidate.provider,
+          candidate.repoWebUrl,
+          candidate.pull,
+          candidate.readAt,
+        );
+  observePullRequestFollows(observations);
+  retirePullRequestFollows(retired);
+  markFollowed(items, projects);
+}
+
+/** Mark each open item `followed` when "you" now follow it. */
+function markFollowed(
+  items: PullRequestInventoryItem[],
+  projects: ProjectCandidates[],
+): void {
+  const unlisted = new Set(
+    projects.flatMap((project) =>
+      project.open.flatMap((candidate) =>
+        candidate.unlisted
+          ? [
+              followKey({
+                projectId: project.projectId,
+                provider: candidate.provider,
+                repositoryKey: candidate.repositoryKey,
+                number: candidate.pull.number,
+              }),
+            ]
+          : [],
+      ),
+    ),
+  );
+  const followOf = followLookup();
+  for (const item of items) {
+    if (item.state !== "open" || item.stale) continue;
+    const follow = followOf(
+      item,
+      followViewer(item.provider, item.repositoryKey),
+    );
+    if (!follow) continue;
+    item.followed = followMarker(follow, unlisted.has(followKey(item)));
+  }
 }
 
 /**
@@ -595,6 +972,8 @@ async function inventoryUnits(
         ...(listed ? { listed } : {}),
       });
     }
+    for (const stale of project.stale)
+      units.push({ kind: "stale", projectId: project.projectId, stale });
   }
   return units;
 }
@@ -621,6 +1000,19 @@ async function inventoryItem(
   worktreeByBranch: Map<string, WorktreeRow>,
   cardLinks: Map<string, PullRequestCardLinks>,
 ): Promise<PullRequestInventoryItem> {
+  if (unit.kind === "stale") {
+    // Last-known facts only: no CI, mergeability or capabilities, so nothing
+    // offers to merge on them, and the age travels with them.
+    const { key, record, reason } = unit.stale;
+    const worktree =
+      hostingByKey.get(key)?.row ??
+      worktreeByBranch.get(`${unit.projectId}#${record.headBranch}`);
+    return {
+      projectId: unit.projectId,
+      ...lastKnownFields(record, reason),
+      ...localJoins(key, worktree, cardLinks),
+    };
+  }
   if (unit.kind === "terminal") {
     // A terminal pull request is inventoried for its LOCAL consequence, so it
     // carries no CI, review, mergeability or capabilities: there is nothing
