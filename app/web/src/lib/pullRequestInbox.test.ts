@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type {
   PullRequestInventoryItem,
   PullRequestReviewVerdict,
+  PullRequestViewerReview,
 } from "@assistant/shared";
 import {
   buildPullRequestInbox,
@@ -12,7 +13,12 @@ import {
   matchesPullRequestView,
   pullRequestFilterCount,
   normalizePullRequestShownReasons,
-  PULL_REQUEST_GROUP_IDS,
+  PULL_REQUEST_REASON_IDS,
+  normalizePullRequestGroupBy,
+  pullRequestReasonFilters,
+  pullRequestTurn,
+  type PullRequestGroupId,
+  type PullRequestTurnKind,
   pullRequestReasons,
   pullRequestStaleState,
   pullRequestSessionIds,
@@ -56,36 +62,15 @@ function pr(
 }
 
 describe("grouping", () => {
-  it("renders the groups in a fixed order", () => {
+  it("renders the turn groups in a fixed order", () => {
     expect(PULL_REQUEST_GROUPS.map((group) => group.id)).toEqual([
-      "needs-review",
-      "following",
-      "yours",
-      "assigned",
-      "team-review",
+      "your-turn",
+      "their-turn",
+      "waiting-on-ci",
+      "done",
+      "other",
       "cleanup",
     ]);
-  });
-
-  it("puts a followed pull request nothing else claims in Following", () => {
-    const followed = { since: 1, reasons: ["reviewed" as const] };
-    expect(
-      classifyPullRequest(
-        pr({ mine: false, reviewRequested: false, followed }),
-      ),
-    ).toBe("following");
-    // Still asked of you, or yours: those reasons lead, as before.
-    expect(
-      classifyPullRequest(pr({ mine: false, reviewRequested: true, followed })),
-    ).toBe("needs-review");
-    expect(
-      pullRequestReasons(
-        pr({ mine: false, reviewRequested: true, followed }),
-      ).map((reason) => reason.kind),
-    ).toEqual(["review-requested"]);
-    expect(
-      pullRequestReasons(pr({ mine: false, followed })).map((r) => r.label),
-    ).toEqual(["You reviewed it — followed until it is merged or closed"]);
   });
 
   it("says how old last-known facts are and why", () => {
@@ -97,50 +82,9 @@ describe("grouping", () => {
         now,
       ),
     ).toEqual({
-      short: "Last known 3h",
       label:
         "Last known 3h ago — the provider could not be re-read. Shown from what was last seen; it is not known to be closed.",
     });
-  });
-
-  it("keeps an unnarrowed legacy reason filter unnarrowed after Following is added", () => {
-    const older = [
-      "needs-review",
-      "yours",
-      "assigned",
-      "team-review",
-      "cleanup",
-    ];
-    expect(normalizePullRequestShownReasons(undefined, older)).toEqual(
-      PULL_REQUEST_GROUP_IDS,
-    );
-    expect(
-      normalizePullRequestShownReasons(undefined, ["yours", "bogus"]),
-    ).toEqual(["yours"]);
-    expect(normalizePullRequestShownReasons(undefined)).toEqual(
-      PULL_REQUEST_GROUP_IDS,
-    );
-    // Saved under the current key, the same five mean Following is hidden.
-    expect(normalizePullRequestShownReasons(older)).toEqual(older);
-  });
-
-  it("puts a review request above your own authorship", () => {
-    // Someone is blocked on it, which outranks the fact that you opened it.
-    expect(classifyPullRequest(pr({ mine: true, reviewRequested: true }))).toBe(
-      "needs-review",
-    );
-    expect(classifyPullRequest(pr({ mine: true }))).toBe("yours");
-  });
-
-  it("ranks a personal assignment above a team review request", () => {
-    expect(
-      classifyPullRequest(
-        pr({ mine: false, assignedToMe: true, teamReviewRequests: ["core"] }),
-      ),
-    ).toBe("assigned");
-    expect(
-      classifyPullRequest(pr({ mine: false, teamReviewRequests: ["core"] })),
-    ).toBe("team-review");
   });
 
   it("files every terminal pull request under cleanup", () => {
@@ -156,8 +100,10 @@ describe("grouping", () => {
   });
 
   it("omits a group with no rows rather than drawing an empty heading", () => {
-    const view = buildPullRequestInbox([pr()]);
-    expect(view.groups.map((group) => group.id)).toEqual(["yours"]);
+    const view = buildPullRequestInbox([
+      pr({ review: { changesRequested: false } }),
+    ]);
+    expect(view.groups.map((group) => group.id)).toEqual(["their-turn"]);
     expect(view.total).toBe(1);
     expect(view.empty).toBe(false);
   });
@@ -171,15 +117,28 @@ describe("grouping", () => {
     ).toBe(true);
   });
 
-  it("starts the team group closed: it can be a whole repository", () => {
+  it("leads with your turn and starts what is not counted as yours closed", () => {
     const view = buildPullRequestInbox([
-      pr({ number: 1 }),
+      pr({ number: 1, review: { changesRequested: true } }),
       pr({ number: 2, mine: false, teamReviewRequests: ["core"] }),
+      pr({ number: 3, review: { changesRequested: false } }),
     ]);
-    expect(view.groups.map((group) => [group.id, group.defaultOpen])).toEqual([
-      ["yours", true],
-      ["team-review", false],
+    expect(
+      view.groups.map((group) => [
+        group.id,
+        group.defaultOpen,
+        group.emphasis,
+        group.items.length,
+      ]),
+    ).toEqual([
+      ["your-turn", true, true, 1],
+      ["their-turn", true, false, 1],
+      ["other", false, false, 1],
     ]);
+    // A header's count is its rows; together they are the total.
+    expect(view.groups.reduce((sum, g) => sum + g.items.length, 0)).toBe(
+      view.total,
+    );
   });
 
   it("groups by project, ordered by the label each heading shows", () => {
@@ -203,6 +162,539 @@ describe("grouping", () => {
       "date:today",
       "date:unknown",
     ]);
+  });
+
+  it("reads a stored grouping, the former reason grouping as turns", () => {
+    expect(normalizePullRequestGroupBy("reason")).toBe("turn");
+    expect(normalizePullRequestGroupBy(undefined)).toBe("turn");
+    expect(normalizePullRequestGroupBy("none")).toBe("date");
+    expect(normalizePullRequestGroupBy("project")).toBe("project");
+  });
+});
+
+describe("whose turn", () => {
+  const HEAD = "a".repeat(40);
+  const OLD = "b".repeat(40);
+  const NOW = Date.UTC(2026, 11, 19, 12);
+  const entry = (
+    verdict: PullRequestReviewVerdict,
+    commitSha: string | undefined = HEAD,
+  ) => ({
+    id: `r-${verdict}`,
+    verdict,
+    submittedAt: NOW - 3_600_000,
+    ...(commitSha ? { commitSha } : {}),
+  });
+  const decided = (
+    verdict: "approved" | "changes-requested" | "dismissed",
+    sha?: string,
+  ): PullRequestViewerReview => ({
+    login: "me",
+    latest: entry(verdict, sha),
+    standing: { ...entry(verdict, sha), verdict },
+  });
+  /** Someone else's open GitHub pull request, green and mergeable. */
+  /** A patch may name a field `undefined` to leave it out (unread evidence). */
+  type Patch = {
+    [K in keyof PullRequestInventoryItem]?:
+      PullRequestInventoryItem[K] | undefined;
+  };
+  const withPatch = (
+    base: Partial<PullRequestInventoryItem>,
+    patch: Patch,
+  ): PullRequestInventoryItem => {
+    const item: Record<string, unknown> = { ...pr(base), ...patch };
+    for (const key of Object.keys(item)) {
+      if (item[key] === undefined) delete item[key];
+    }
+    return item as unknown as PullRequestInventoryItem;
+  };
+  const theirs = (patch: Patch = {}) =>
+    withPatch(
+      {
+        provider: "github",
+        mine: false,
+        author: "alex",
+        headSha: HEAD,
+        ci: { state: "success", total: 3 },
+        review: { changesRequested: false },
+        mergeable: true,
+      },
+      patch,
+    );
+  const yours = (patch: Patch = {}) =>
+    withPatch(
+      {
+        provider: "github",
+        mine: true,
+        headSha: HEAD,
+        ci: { state: "success", total: 3 },
+        review: { changesRequested: false },
+        mergeable: true,
+      },
+      patch,
+    );
+  const followed = { since: 1, reasons: ["reviewed" as const] };
+
+  const cases: Array<
+    [
+      string,
+      PullRequestInventoryItem,
+      PullRequestGroupId,
+      PullRequestTurnKind,
+      string,
+      { blocker?: string; action?: "review" }?,
+    ]
+  > = [
+    // ---- your turn: requests
+    [
+      "a first direct request, no review of yours",
+      theirs({
+        reviewRequested: true,
+        viewerReview: { login: "me", latest: null, standing: null },
+      }),
+      "your-turn",
+      "first-request",
+      "Review requested",
+      { action: "review" },
+    ],
+    [
+      "a GitHub request beside a proven review is a re-request",
+      theirs({ reviewRequested: true, viewerReview: decided("approved") }),
+      "your-turn",
+      "re-requested",
+      "Review requested again",
+      { action: "review" },
+    ],
+    [
+      "a request with no evidence (Forgejo) is still asked of you",
+      theirs({ provider: "forgejo", reviewRequested: true }),
+      "your-turn",
+      "requested",
+      "Review requested",
+      { action: "review" },
+    ],
+    [
+      "a request with incomplete evidence is asked of you, never 'again'",
+      theirs({
+        reviewRequested: true,
+        viewerReview: { login: "me", incomplete: "truncated" },
+      }),
+      "your-turn",
+      "requested",
+      "Review requested",
+      { action: "review" },
+    ],
+    [
+      "a persistent Forgejo request after your approval of this head is not a re-request",
+      theirs({
+        provider: "forgejo",
+        reviewRequested: true,
+        viewerReview: decided("approved"),
+      }),
+      "done",
+      "approved",
+      "You approved",
+    ],
+    // ---- your turn: head changed
+    [
+      "head changed since you requested changes",
+      theirs({ followed, viewerReview: decided("changes-requested", OLD) }),
+      "your-turn",
+      "head-changed",
+      "Head changed since you requested changes",
+      { action: "review" },
+    ],
+    [
+      "head changed since you approved",
+      theirs({ followed, viewerReview: decided("approved", OLD) }),
+      "your-turn",
+      "head-changed",
+      "Head changed since you approved",
+      { action: "review" },
+    ],
+    [
+      "an approval of an earlier head, commented on this one, is not done",
+      theirs({
+        followed,
+        viewerReview: {
+          login: "me",
+          latest: entry("commented", HEAD),
+          standing: { ...entry("approved", OLD), verdict: "approved" },
+        },
+      }),
+      "your-turn",
+      "head-changed",
+      "Head changed since you approved",
+      { action: "review" },
+    ],
+    [
+      "head changed since your comment, decision unknown",
+      theirs({
+        followed,
+        viewerReview: {
+          login: "me",
+          latest: entry("commented", OLD),
+          incomplete: "truncated",
+        },
+      }),
+      "your-turn",
+      "head-changed",
+      "Head changed since you commented",
+      { action: "review" },
+    ],
+    [
+      "a dismissed review",
+      theirs({ followed, viewerReview: decided("dismissed") }),
+      "your-turn",
+      "dismissed",
+      "Your review was dismissed",
+      { action: "review" },
+    ],
+    [
+      "assigned to you, proven not reviewed",
+      theirs({
+        assignedToMe: true,
+        viewerReview: { login: "me", latest: null, standing: null },
+      }),
+      "your-turn",
+      "assigned",
+      "Assigned to you · not reviewed yet",
+      { action: "review" },
+    ],
+    // ---- your turn: your own pull request
+    [
+      "yours with changes requested",
+      yours({ review: { changesRequested: true } }),
+      "your-turn",
+      "address-feedback",
+      "Address feedback",
+    ],
+    [
+      "yours with counted unresolved threads and CI running is not waiting on CI",
+      yours({
+        review: { changesRequested: false, unresolvedThreads: 2 },
+        ci: { state: "pending", total: 3 },
+      }),
+      "your-turn",
+      "address-feedback",
+      "Address feedback · 2 unresolved threads",
+    ],
+    [
+      "yours with one counted unresolved thread and green CI is not waiting for review",
+      yours({ review: { changesRequested: false, unresolvedThreads: 1 } }),
+      "your-turn",
+      "address-feedback",
+      "Address feedback · 1 unresolved thread",
+    ],
+    [
+      "yours with zero counted threads still waits for review",
+      yours({ review: { changesRequested: false, unresolvedThreads: 0 } }),
+      "their-turn",
+      "awaiting-review",
+      "Waiting for review",
+    ],
+    [
+      "yours with an uncounted thread total and CI running waits on CI",
+      yours({
+        review: { changesRequested: false },
+        ci: { state: "pending", total: 3 },
+      }),
+      "waiting-on-ci",
+      "ci-running",
+      "CI running",
+    ],
+    [
+      "yours with red CI and conflicts: CI first, conflicts as the chip",
+      yours({ ci: { state: "failure", total: 3 }, mergeable: false }),
+      "your-turn",
+      "fix-ci",
+      "Fix CI",
+      { blocker: "Conflicts" },
+    ],
+    [
+      "yours with conflicts",
+      yours({ mergeable: false }),
+      "your-turn",
+      "resolve-conflicts",
+      "Resolve conflicts",
+    ],
+    [
+      "yours with feedback and errored CI keeps CI visible",
+      yours({
+        review: { changesRequested: true },
+        ci: { state: "error", total: 3 },
+      }),
+      "your-turn",
+      "address-feedback",
+      "Address feedback",
+      { blocker: "CI failed" },
+    ],
+    // ---- their turn
+    [
+      "you requested changes on this head",
+      theirs({ followed, viewerReview: decided("changes-requested") }),
+      "their-turn",
+      "you-requested-changes",
+      "You requested changes · waiting for alex",
+    ],
+    [
+      "a standing change request under a later comment on this head",
+      theirs({
+        followed,
+        viewerReview: {
+          login: "me",
+          latest: entry("commented", HEAD),
+          standing: {
+            ...entry("changes-requested", OLD),
+            verdict: "changes-requested",
+          },
+        },
+      }),
+      "their-turn",
+      "you-requested-changes",
+      "You requested changes · waiting for alex",
+    ],
+    [
+      "you only commented, on this head",
+      theirs({
+        followed,
+        viewerReview: {
+          login: "me",
+          latest: entry("commented"),
+          standing: null,
+        },
+      }),
+      "their-turn",
+      "you-commented",
+      "You commented · waiting for alex",
+    ],
+    [
+      "yours, green, awaiting review",
+      yours(),
+      "their-turn",
+      "awaiting-review",
+      "Waiting for review",
+    ],
+    // ---- waiting on CI
+    [
+      "yours with only CI running",
+      yours({ ci: { state: "pending", total: 3 } }),
+      "waiting-on-ci",
+      "ci-running",
+      "CI running",
+    ],
+    // ---- done for now
+    [
+      "you approved this head",
+      theirs({ followed, viewerReview: decided("approved") }),
+      "done",
+      "approved",
+      "You approved",
+    ],
+    [
+      "you approved this head, CI still running",
+      theirs({
+        followed,
+        ci: { state: "pending", total: 3 },
+        viewerReview: decided("approved"),
+      }),
+      "done",
+      "approved",
+      "You approved · CI running",
+    ],
+    [
+      "you approved this head, CI failed: done, with the blocker shown",
+      theirs({
+        followed,
+        ci: { state: "failure", total: 3 },
+        viewerReview: decided("approved"),
+      }),
+      "done",
+      "approved",
+      "You approved",
+      { blocker: "CI failed" },
+    ],
+    // ---- other: never counted, never done
+    [
+      "an approval whose commit is unknown is not done",
+      theirs({ followed, viewerReview: decided("approved", "") }),
+      "other",
+      "unknown-head",
+      "You approved · head unknown",
+    ],
+    [
+      "an approval with the head unknown is not done",
+      theirs({
+        followed,
+        headSha: undefined,
+        viewerReview: decided("approved"),
+      }),
+      "other",
+      "unknown-head",
+      "You approved · head unknown",
+    ],
+    [
+      "a change request with the head unknown",
+      theirs({
+        followed,
+        headSha: undefined,
+        viewerReview: decided("changes-requested"),
+      }),
+      "other",
+      "unknown-head",
+      "You requested changes · head unknown",
+    ],
+    [
+      "a comment on this head with an unknown decision",
+      theirs({
+        followed,
+        viewerReview: {
+          login: "me",
+          latest: entry("commented"),
+          incomplete: "truncated",
+        },
+      }),
+      "other",
+      "unknown-review",
+      "You commented · your decision unknown",
+    ],
+    [
+      "a follow with incomplete evidence",
+      theirs({
+        followed,
+        viewerReview: {
+          login: "me",
+          standing: null,
+          incomplete: "pending-draft",
+        },
+      }),
+      "other",
+      "unknown-review",
+      "Your review unknown",
+    ],
+    [
+      "a follow from a provider without evidence",
+      theirs({ provider: "forgejo", followed }),
+      "other",
+      "unknown-review",
+      "Your review unknown",
+    ],
+    [
+      "a request withdrawn before you reviewed",
+      theirs({
+        followed: { since: 1, reasons: ["review-requested"] },
+        viewerReview: { login: "me", latest: null, standing: null },
+      }),
+      "other",
+      "no-longer-requested",
+      "Your review is no longer requested",
+    ],
+    [
+      "a team-only request",
+      theirs({
+        teamReviewRequests: ["core", "web"],
+        viewerReview: { login: "me", latest: null, standing: null },
+      }),
+      "other",
+      "team",
+      "Team review · @core, @web",
+    ],
+    [
+      "a team-only request with unknown evidence",
+      theirs({ provider: "forgejo", teamReviewRequests: ["core"] }),
+      "other",
+      "team",
+      "Team review · @core",
+    ],
+    [
+      "a team request you reviewed follows your review",
+      theirs({
+        teamReviewRequests: ["core"],
+        viewerReview: decided("changes-requested"),
+      }),
+      "their-turn",
+      "you-requested-changes",
+      "You requested changes · waiting for alex",
+    ],
+    [
+      "a draft, even one asked of you",
+      theirs({ draft: true, reviewRequested: true }),
+      "other",
+      "draft",
+      "Draft",
+    ],
+    [
+      "your own draft with red CI",
+      yours({ draft: true, ci: { state: "failure", total: 3 } }),
+      "other",
+      "draft",
+      "Draft",
+      { blocker: "CI failed" },
+    ],
+    [
+      "yours with the review state unread",
+      yours({ review: undefined }),
+      "other",
+      "unknown-review",
+      "Review state unknown",
+    ],
+    [
+      "a stale follow, even one that read as done",
+      theirs({
+        followed,
+        viewerReview: decided("approved"),
+        ci: undefined,
+        mergeable: undefined,
+        stale: { observedAt: NOW - 3 * 3_600_000, reason: "failed" },
+      }),
+      "other",
+      "stale",
+      "Last known 3h · You approved",
+    ],
+    [
+      "a stale request that was asked of you",
+      theirs({
+        reviewRequested: true,
+        viewerReview: { login: "me", latest: null, standing: null },
+        stale: { observedAt: NOW - 3 * 3_600_000, reason: "skipped" },
+      }),
+      "other",
+      "stale",
+      "Last known 3h · Review requested",
+    ],
+    // ---- cleanup
+    [
+      "merged with a checkout left",
+      pr({ state: "merged", worktreeId: "wt" }),
+      "cleanup",
+      "terminal",
+      "Merged · a local worktree still holds it",
+    ],
+  ];
+
+  it.each(cases)("%s", (_name, item, group, kind, line, extra = {}) => {
+    const turn = pullRequestTurn(item, NOW);
+    expect(turn).toEqual({ group, kind, line, ...extra });
+    // The group the list files it under is the same answer.
+    expect(classifyPullRequest(item)).toBe(group);
+  });
+
+  it("offers Review only where the turn is a review of yours", () => {
+    for (const [, item] of cases) {
+      const turn = pullRequestTurn(item, NOW);
+      if (turn.action)
+        expect(turn.group === "your-turn" && !item.mine).toBe(true);
+    }
+  });
+
+  it("never files unknown evidence in a personal group", () => {
+    for (const [, item] of cases) {
+      const turn = pullRequestTurn(item, NOW);
+      if (turn.group === "done")
+        expect(item.viewerReview?.standing?.verdict).toBe("approved");
+      if (item.stale) expect(turn.group).toBe("other");
+    }
   });
 });
 
@@ -272,17 +764,55 @@ describe("filters", () => {
     expect(pullRequestFilterCount(DEFAULT_PULL_REQUEST_VIEW)).toBe(0);
   });
 
-  it("filters by project, by strongest reason and by draft", () => {
+  it("lists every reason a row matches, legacy rows as yours", () => {
+    const followed = { since: 1, reasons: ["reviewed" as const] };
+    expect(
+      pullRequestReasonFilters(
+        pr({
+          mine: false,
+          reviewRequested: true,
+          followed,
+          assignedToMe: true,
+          teamReviewRequests: ["core"],
+        }),
+      ),
+    ).toEqual(["needs-review", "following", "assigned", "team-review"]);
+    expect(pullRequestReasonFilters(pr({ mine: false }))).toEqual(["yours"]);
+    expect(
+      pullRequestReasonFilters(pr({ state: "merged", reviewRequested: true })),
+    ).toEqual(["cleanup"]);
+  });
+
+  it("keeps a row when ANY of its reasons is shown, whatever its turn", () => {
+    const view = DEFAULT_PULL_REQUEST_VIEW;
+    const followedRequest = pr({
+      mine: false,
+      reviewRequested: true,
+      followed: { since: 1, reasons: ["review-requested"] },
+    });
+    expect(
+      matchesPullRequestView(followedRequest, {
+        ...view,
+        reasons: ["following"],
+      }),
+    ).toBe(true);
+    expect(
+      matchesPullRequestView(followedRequest, { ...view, reasons: ["yours"] }),
+    ).toBe(false);
+    // Filters narrow; they never move a row to another turn.
+    const shown = buildPullRequestInbox(
+      [followedRequest, pr({ number: 9, review: { changesRequested: false } })],
+      { view: { ...view, reasons: ["needs-review"] } },
+    );
+    expect(shown.groups.map((group) => group.id)).toEqual(["your-turn"]);
+    expect(shown.total).toBe(1);
+  });
+
+  it("filters by project and by draft, and counts each filter once", () => {
     const view = DEFAULT_PULL_REQUEST_VIEW;
     expect(matchesPullRequestView(pr(), { ...view, projectId: "other" })).toBe(
       false,
     );
-    expect(
-      matchesPullRequestView(pr({ reviewRequested: true }), {
-        ...view,
-        reasons: ["yours"],
-      }),
-    ).toBe(false);
     expect(
       matchesPullRequestView(pr({ draft: true }), {
         ...view,
@@ -297,6 +827,44 @@ describe("filters", () => {
         hideDrafts: true,
       }),
     ).toBe(3);
+  });
+
+  it("keeps an unnarrowed legacy reason filter unnarrowed after Following is added", () => {
+    const older = [
+      "needs-review",
+      "yours",
+      "assigned",
+      "team-review",
+      "cleanup",
+    ];
+    expect(normalizePullRequestShownReasons(undefined, older)).toEqual(
+      PULL_REQUEST_REASON_IDS,
+    );
+    expect(
+      normalizePullRequestShownReasons(undefined, ["yours", "bogus"]),
+    ).toEqual(["yours"]);
+    expect(normalizePullRequestShownReasons(undefined)).toEqual(
+      PULL_REQUEST_REASON_IDS,
+    );
+    // Saved under the current key, the same five mean Following is hidden.
+    expect(normalizePullRequestShownReasons(older)).toEqual(older);
+    // A migrated "every reason" shows a followed row nothing else lists.
+    const followedOnly = pr({
+      mine: false,
+      followed: { since: 1, reasons: ["reviewed"] },
+    });
+    expect(
+      matchesPullRequestView(followedOnly, {
+        ...DEFAULT_PULL_REQUEST_VIEW,
+        reasons: normalizePullRequestShownReasons(undefined, older),
+      }),
+    ).toBe(true);
+    expect(
+      matchesPullRequestView(followedOnly, {
+        ...DEFAULT_PULL_REQUEST_VIEW,
+        reasons: normalizePullRequestShownReasons(older),
+      }),
+    ).toBe(false);
   });
 });
 

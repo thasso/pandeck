@@ -2011,13 +2011,14 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
 
 Every open item that is followed carries
 `followed: { since, reasons, unlisted? }` (`reasons`: `review-requested`,
-`reviewed`). The view groups a followed pull request nothing else selects under
-**Following**, below Needs your review, with a `following` reason badge and,
-when stale, a "Last known 2h" signal; the detail page states "Following" with an
-Unfollow action and the stale sentence. The reason filter is stored as
-`pullRequestShownReasons`; a filter saved before Following existed (the retired
-`pullRequestReasonFilter` key) that showed every reason is read once as every
-reason and never written back, so hiding Following later stays hidden.
+`reviewed`). The view files a followed pull request by whose turn it is like any
+other (below), lists it under the **Following** filter, and files a STALE one
+under Other with a "Last known 2h · …" line, since its state is not current; the
+detail page states "Following" with an Unfollow action and the stale sentence.
+The reason filter is stored as `pullRequestShownReasons`; a filter saved before
+Following existed (the retired `pullRequestReasonFilter` key) that showed every
+reason is read once as every reason and never written back, so hiding Following
+later stays hidden.
 
 #### Storage
 
@@ -2349,18 +2350,66 @@ error toast and the shown inventory stays. The action's hint is the shown
 answer's age (`fetchedAt`), which is what decides whether to press it.
 
 **Grouping, ordering and the row vocabulary are pure**
-(`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By
-reason, a row is filed under its STRONGEST reason — **Needs your review**,
-**Yours**, **Assigned to you**, **Team review requests**, **Needs cleanup** —
-with a review request outranking your own authorship (someone is blocked on it),
-a team request the weakest claim, and a terminal pull request always filed under
-cleanup (the checkout is its whole reason for being listed). The row's badges
-state every other reason. The team group starts folded: a CODEOWNERS rule can
-request a team on every pull request of a repository. The list can also be
-grouped by project or by date of the last update, and filtered by project, by
-reason and by hiding drafts; those choices are browser-local preferences. Within
-a group: most recently updated first, an absent `updatedAt` LAST rather than
-first, and a tie broken by the row's identity, which makes the order total.
+(`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By turn
+(the default), ONE classifier, `pullRequestTurn`, answers "whose move is it" for
+the group, the row's line and the detail page's whose-turn line, so the three
+cannot disagree. It returns a group, a one-line explanation, an actionable
+blocker ("CI failed", "Conflicts") the line does not already say, and whether
+the row offers Review. The groups, in order:
+
+1. **Your turn** — a first direct request with nothing of yours on it ("Review
+   requested"); the head moved past your review ("Head changed since you
+   requested changes" / "… since you approved" / "… since you commented"); a
+   CONFIRMED re-request ("Review requested again"); your review was dismissed;
+   assigned to you and proven unreviewed; your own pull request needing you
+   ("Address feedback", "Fix CI", "Resolve conflicts", in that order). Feedback
+   is a change request or a COUNTED unresolved thread ("Address feedback · 2
+   unresolved threads"); an uncounted total decides nothing.
+2. **Their turn** — you requested changes on this head ("You requested changes ·
+   waiting for <author>"), you commented on this head with no decision, or your
+   own pull request waits for review.
+3. **Waiting on CI** — your own pull request whose only KNOWN blocker is a
+   running CI. A reviewer's row never waits on CI: running checks do not stop a
+   review.
+4. **Done for now** — your standing approval is on this exact head. Nothing else
+   is done; a running CI is said in the line.
+5. **Other** — team-only requests, drafts (yours or requested), a stale follow,
+   and every row whose evidence cannot decide: `viewerReview` unknown or
+   `incomplete`, or a reviewed commit or head that was not read. It starts
+   folded and is never counted as yours. Unknown is never drawn as done.
+6. **Needs cleanup** — merged or closed with a local worktree still holding the
+   head branch, unchanged.
+
+A request is only a RE-request when the provider proves it: GitHub clears a
+direct request when you submit a review, and the request and `viewerReview` come
+from one list read, so a request beside a proven review was made after it.
+Elsewhere a request may persist through a review, so the review rules decide. A
+request whose review evidence is absent (Forgejo today) is your turn as plain
+"Review requested", never "again". Approval compares the STANDING approval's
+commit with the head; a change request and a comment compare the LATEST review's
+commit, since a later comment on a new head means you have seen it. Both commits
+must be known, compared ignoring case.
+
+The old reasons — **Review requested**, **Following**, **Yours**, **Assigned to
+you**, **Team requests**, **Cleanup** — are FILTERS, not groups
+(`pullRequestReasonFilters`): a row is shown when ANY of its reasons is, and a
+terminal row only under Cleanup. The stored ids are the old group ids, so a
+saved filter keeps its meaning; a stored `reason` group-by reads as `turn`. The
+list can also be grouped by project or by date of the last update, and filtered
+by project and by hiding drafts; those choices are browser-local preferences.
+Group headers count exactly the rows they hold. Within a group: most recently
+updated first, an absent `updatedAt` LAST rather than first, and a tie broken by
+the row's identity, which makes the order total.
+
+**The row says one thing.** Project, author ("you" for your own) and age;
+`#number` and the title; then ONE line, the classifier's, with the blocker as
+one compact chip and exactly ONE action: **Review**, or **Open review** once
+that pull request's draft is staged (B1's preparation key), on a reviewer's
+your-turn row with a review host, and **Open** (the detail page) on every other
+row. The branch, the local-checkout mark, the other reasons, green CI and the
+aggregate review moved to the detail page, so the line never compacts into
+unlabeled icons at a 320 px rail or a 390 px phone; it truncates with its full
+text as a tooltip and in the row's accessible name.
 
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`
@@ -2378,21 +2427,19 @@ two numbers. Addressing on a subset gives two pull requests one URL, highlights
 both rows, and opens whichever came first.
 
 **Your review is stated apart from the aggregate**
-(`pullRequestViewerReviewState`). A row adds one signal after the aggregate
-review chip — "You: changes", "You: approved", "You: commented", "You:
-dismissed", or a muted "You: unknown" when the provider sent evidence that could
-not prove it — and a "Head changed" signal when the head moved since your latest
-review. The standing decision leads, so a later comment still reads as your
-change request. The aggregate chip's tooltip says whether your own request
-counts toward it (`pullRequestChangesRequestedBy`): "by another reviewer" only
-when your standing decision is KNOWN not to be a change request (approved,
-dismissed, or proven none). A known later comment does not settle it: when the
-standing decision is unknown (a truncated or unreadable read), "You commented"
-carries the qualifier "whether you still request changes or approve is unknown",
-and the aggregate stays unattributed. The detail page's **Your review** fact
-names the verdict, its date, the reviewed commit and a later comment; once the
-conversation is read, the next fact is **Others**: the verdicts of everyone but
-your login. Grouping and the other chips are unchanged.
+(`pullRequestViewerReviewState`) on the detail page. Its first line under the
+title is the row's: the turn's group ("Your turn", "Their turn", …), the same
+explanation and blocker. Its details list every reason it is listed for
+(**Listed for**), then **Your review** — the verdict, its date, the reviewed
+commit and a later comment, with "Head changed since your review" when the head
+moved — and, once the conversation is read, **Others**: the verdicts of everyone
+but your login. The aggregate review chip's tooltip says whether your own
+request counts toward it (`pullRequestChangesRequestedBy`): "by another
+reviewer" only when your standing decision is KNOWN not to be a change request
+(approved, dismissed, or proven none). When the standing decision is unknown (a
+truncated or unreadable read), "You commented" carries the qualifier "whether
+you still request changes or approve is unknown", and the aggregate stays
+unattributed.
 
 **Absent means unknown, in the UI too.** The wire's rule is only worth anything
 if the surface honours it, so the vocabulary keeps apart answers that a naive
@@ -2406,12 +2453,13 @@ renderer collapses into two:
   literally right after a push, and the Forgejo seam maps every draft's `false`
   onto it. It is never drawn as a conflict. `undefined` is "not read at all",
   and a terminal pull request has nothing to merge.
-- Your own review absent is "unknown", never "not reviewed": the row then says
-  nothing about you and the detail page says "Unknown". `none` is drawn only
-  from a provider-proven `latest: null`. "Head changed since your review" needs
-  BOTH the provider-proven reviewed commit and the provider head (`headSha`);
-  whether commits were added or the branch rewritten is not known, so it never
-  says "new commits".
+- Your own review absent is "unknown", never "not reviewed": a row only your
+  review could decide files under Other ("Your review unknown"), never Done, and
+  the detail page says "Unknown". `none` is drawn only from a provider-proven
+  `latest: null`. "Head changed since your review" needs BOTH the
+  provider-proven reviewed commit and the provider head (`headSha`); whether
+  commits were added or the branch rewritten is not known, so it never says "new
+  commits".
 
 **The local joins are resolved by the client**, against state it already holds:
 `worktreeId` against `state.worktrees` plus one live git watch for the detail

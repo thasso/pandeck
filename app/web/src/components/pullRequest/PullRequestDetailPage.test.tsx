@@ -11,6 +11,7 @@ import type {
 } from "@assistant/shared";
 import { PullRequestDetailPage } from "./PullRequestDetailPage.tsx";
 import { loading, ready, type LoadState } from "../../lib/loadState.ts";
+import { pullRequestTurn } from "../../lib/pullRequestInbox.ts";
 import type {
   JoinSource,
   PullRequestJoinSources,
@@ -377,5 +378,47 @@ describe("the status block", () => {
       "#7 conflicts with main. Merging is not offered until the branch is updated.",
     );
     expect(render(pr()).textContent).not.toContain("Merging is not offered");
+  });
+});
+
+describe("whose turn", () => {
+  it("leads with the same turn and line the row states", () => {
+    const changes = {
+      id: "r1",
+      verdict: "changes-requested" as const,
+      submittedAt: Date.parse("2026-10-01T00:00:00Z"),
+      commitSha: "a".repeat(40),
+    };
+    const item = pr({
+      mine: false,
+      author: "alex",
+      headSha: "b".repeat(40),
+      review: { changesRequested: true },
+      ci: { state: "failure", total: 3 },
+      viewerReview: { login: "me", latest: changes, standing: changes },
+      followed: { since: 1, reasons: ["reviewed"] },
+    });
+    const line = render(item).querySelector("[data-pull-request-whose-turn]")!;
+    const turn = pullRequestTurn(item);
+    expect(line.getAttribute("data-pull-request-whose-turn")).toBe(turn.group);
+    expect(line.textContent).toBe(
+      "Your turn·Head changed since you requested changesCI failed",
+    );
+  });
+
+  it("states unknown as unknown, under Other", () => {
+    const line = render(
+      pr({ mine: false, followed: { since: 1, reasons: ["reviewed"] } }),
+    ).querySelector("[data-pull-request-whose-turn]")!;
+    expect(line.textContent).toBe("Other·Your review unknown");
+  });
+
+  it("lists every reason it is in your list, which the row no longer badges", () => {
+    const text = render(
+      pr({ mine: true, assignedToMe: true, teamReviewRequests: ["core"] }),
+    ).textContent;
+    expect(text).toContain(
+      "Listed forYou opened itYou are assignedReview requested from your team @core",
+    );
   });
 });

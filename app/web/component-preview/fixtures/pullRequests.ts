@@ -10,9 +10,11 @@
  */
 import type {
   PullRequestConversationResponse,
+  PullRequestFollow,
   PullRequestInventoryItem,
+  PullRequestViewerReview,
 } from "@assistant/shared";
-import { NOW, pullRequest } from "./worktree.ts";
+import { featureWorktree, NOW, pullRequest } from "./worktree.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -628,5 +630,244 @@ export const followingInventory: PullRequestInventoryItem[] = [
       unlisted: true,
     },
     stale: { observedAt: staleAgo(9 * HOUR), reason: "unavailable" },
+  }),
+];
+
+/* ------------------------------ whose turn -------------------------------- */
+
+/**
+ * The browser's "turns" case: a realistic inbox with pull requests in every
+ * turn, as the inventory sends them. Times are relative to the REAL clock
+ * (`staleAgo`), so rows read "20m" rather than a fixed date.
+ */
+const HEAD_NOW = "b7e4c2a19d3f5e6a8c0b1d2e3f4a5b6c7d8e9f01";
+const HEAD_BEFORE = "1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3921";
+
+function turnRow(
+  overrides: Parameters<typeof pullRequest>[0],
+): PullRequestInventoryItem {
+  const number = overrides?.number ?? 0;
+  return pullRequest({
+    url: `https://github.com/pandeck/pandeck/pull/${number}`,
+    headSha: HEAD_NOW,
+    mine: false,
+    worktreeId: undefined,
+    sessionIds: [],
+    taskIds: [],
+    review: { changesRequested: false },
+    ci: { state: "success", total: 9 },
+    ...overrides,
+  });
+}
+
+/** Your one review on a pull request, as the open list reports it. */
+function reviewed(
+  verdict: "approved" | "changes-requested" | "commented",
+  commitSha: string,
+  agoMs: number,
+): PullRequestViewerReview {
+  const entry = {
+    id: `PRR_${verdict}_${commitSha.slice(0, 4)}`,
+    submittedAt: staleAgo(agoMs),
+    commitSha,
+  };
+  return verdict === "commented"
+    ? { login: VIEWER, latest: { ...entry, verdict }, standing: null }
+    : {
+        login: VIEWER,
+        latest: { ...entry, verdict },
+        standing: { ...entry, verdict },
+      };
+}
+
+const followedReview: PullRequestFollow = {
+  since: staleAgo(30 * HOUR),
+  reasons: ["review-requested", "reviewed"],
+  unlisted: true,
+};
+
+export const turnInventory: PullRequestInventoryItem[] = [
+  // Your turn: a first request, nothing of yours on it yet.
+  turnRow({
+    number: 452,
+    title: "Show the merge method the repository allows",
+    headBranch: "merge-methods",
+    author: "sam-ortiz",
+    reviewRequested: true,
+    updatedAt: staleAgo(20 * MIN),
+    ci: { state: "pending", total: 9 },
+    viewerReview: { login: VIEWER, latest: null, standing: null },
+  }),
+  // Your turn: you asked for changes, the author pushed since.
+  turnRow({
+    number: 433,
+    title: "Retry the gateway token refresh once",
+    headBranch: "token-refresh-retry",
+    author: "lee-novak",
+    updatedAt: staleAgo(45 * MIN),
+    review: { changesRequested: true, unresolvedThreads: 2 },
+    viewerReview: reviewed("changes-requested", HEAD_BEFORE, 22 * HOUR),
+    followed: followedReview,
+  }),
+  // Your turn: asked again after your comment-only review; CI is red.
+  turnRow({
+    number: 446,
+    title: "Name the merge method in the success toast",
+    headBranch: "merge-toast",
+    author: "mia-schulz",
+    reviewRequested: true,
+    updatedAt: staleAgo(70 * MIN),
+    ci: { state: "failure", total: 9 },
+    viewerReview: reviewed("commented", HEAD_BEFORE, 26 * HOUR),
+    followed: followedReview,
+  }),
+  // Your turn on Forgejo: requested; the provider reports no reviews.
+  turnRow({
+    provider: "forgejo",
+    repositoryKey: "pandeck/infra",
+    repoWebUrl: "https://forge.example/pandeck/infra",
+    number: 61,
+    url: "https://forge.example/pandeck/infra/pulls/61",
+    title: "Rotate the runner registration token",
+    headBranch: "rotate-runner-token",
+    author: "ari-kim",
+    reviewRequested: true,
+    updatedAt: staleAgo(3 * HOUR),
+  }),
+  // Yours: a reviewer requested changes.
+  turnRow({
+    number: 418,
+    title: "Back off between provider retries",
+    headBranch: "retry-backoff",
+    author: VIEWER,
+    mine: true,
+    updatedAt: staleAgo(35 * MIN),
+    review: { changesRequested: true, unresolvedThreads: 3 },
+    worktreeId: featureWorktree.id,
+  }),
+  // Yours: CI failed and the base moved under it.
+  turnRow({
+    number: 425,
+    title: "Keep the composer draft when a session is archived",
+    headBranch: "keep-archived-drafts",
+    author: VIEWER,
+    mine: true,
+    updatedAt: staleAgo(2 * HOUR),
+    ci: { state: "failure", total: 9 },
+    mergeable: false,
+  }),
+  // Their turn: your change request stands on this head.
+  turnRow({
+    number: 440,
+    title: "Stream tool output into the transcript while it runs",
+    headBranch: "stream-tool-output",
+    author: "alex-chen",
+    updatedAt: staleAgo(5 * HOUR),
+    review: { changesRequested: true, unresolvedThreads: 4 },
+    viewerReview: reviewed("changes-requested", HEAD_NOW, 5 * HOUR),
+    followed: followedReview,
+  }),
+  // Their turn: yours, green, waiting for a reviewer.
+  turnRow({
+    number: 420,
+    title: "Record interrupted peer turns without replaying admitted work",
+    headBranch: "peer-turn-interruptions",
+    author: VIEWER,
+    mine: true,
+    updatedAt: staleAgo(4 * HOUR),
+    worktreeId: featureWorktree.id,
+  }),
+  // Waiting on CI: yours, nothing else in the way.
+  turnRow({
+    number: 450,
+    title: "Cache repository capabilities per project",
+    headBranch: "capability-cache",
+    author: VIEWER,
+    mine: true,
+    updatedAt: staleAgo(8 * MIN),
+    ci: { state: "pending", total: 9 },
+  }),
+  // Done for now: you approved this exact head.
+  turnRow({
+    number: 415,
+    title: "Settle sessions when their worktree is retired",
+    headBranch: "settle-on-retire",
+    author: "ari-kim",
+    updatedAt: staleAgo(90 * MIN),
+    ci: { state: "pending", total: 9 },
+    viewerReview: reviewed("approved", HEAD_NOW, 80 * MIN),
+    followed: followedReview,
+  }),
+  // Other: team requests, nobody asked you directly.
+  ...(
+    [
+      [430, "Bump vite from 7.3.1 to 7.3.2", "dependabot"],
+      [427, "Translate the settings page into German", "mia-schulz"],
+    ] as const
+  ).map(([number, title, author]) =>
+    turnRow({
+      number,
+      title,
+      headBranch: `branch-${number}`,
+      author,
+      teamReviewRequests: ["web-devs"],
+      updatedAt: staleAgo(number * MIN),
+      viewerReview: { login: VIEWER, latest: null, standing: null },
+    }),
+  ),
+  // Other: your own draft.
+  turnRow({
+    number: 409,
+    title: "Show review threads inline in the diff",
+    headBranch: "inline-threads",
+    author: VIEWER,
+    mine: true,
+    draft: true,
+    updatedAt: staleAgo(26 * HOUR),
+    ci: { state: "failure", total: 9 },
+  }),
+  // Other: your review is unknown (a pending draft of yours hides it).
+  turnRow({
+    number: 438,
+    title: "Drop the legacy worktree route",
+    headBranch: "drop-legacy-route",
+    author: "ari-kim",
+    updatedAt: staleAgo(6 * HOUR),
+    viewerReview: {
+      login: VIEWER,
+      standing: null,
+      incomplete: "pending-draft",
+    },
+    followed: followedReview,
+  }),
+  // Other: a follow whose re-read failed, shown from its last-known record.
+  lastKnown(
+    turnRow({
+      number: 401,
+      title: "Tell revoked gateway clients to re-enroll",
+      headBranch: "gateway-reenroll",
+      author: "lee-novak",
+      updatedAt: staleAgo(9 * HOUR),
+      viewerReview: reviewed("approved", HEAD_BEFORE, 10 * HOUR),
+      followed: followedReview,
+      stale: { observedAt: staleAgo(3 * HOUR), reason: "failed" },
+    }),
+  ),
+  // Cleanup: merged upstream, the checkout is still here.
+  turnRow({
+    number: 397,
+    title: "Settle sessions when their worktree is retired",
+    headBranch: "settle-on-retire",
+    author: VIEWER,
+    // A terminal pull request can no longer say whose it was.
+    mine: false,
+    state: "merged",
+    updatedAt: staleAgo(2 * 24 * HOUR),
+    worktreeId: featureWorktree.id,
+    review: undefined,
+    mergeable: undefined,
+    capabilities: undefined,
+    headSha: undefined,
+    ci: { state: "success", total: 8 },
   }),
 ];

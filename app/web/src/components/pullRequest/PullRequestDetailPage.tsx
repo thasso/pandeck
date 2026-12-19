@@ -23,6 +23,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   BookmarkMinus,
   CircleDot,
+  CircleX,
   ClipboardList,
   ExternalLink,
   FolderKanban,
@@ -63,6 +64,10 @@ import {
   pullRequestSessionTree,
   pullRequestStaleState,
   pullRequestStateLabel,
+  pullRequestReasons,
+  pullRequestTurn,
+  PULL_REQUEST_GROUPS,
+  type PullRequestGroupId,
   pullRequestChangesRequestedBy,
   pullRequestViewerReviewState,
   type PullRequestTarget,
@@ -579,6 +584,20 @@ function worktreeDetail(status: WorktreeGitStatus | undefined): string {
   return parts.length > 0 ? parts.join(" · ") : "clean and in sync";
 }
 
+const TURN_TITLE = Object.fromEntries(
+  PULL_REQUEST_GROUPS.map((group) => [group.id, group.title]),
+) as Record<PullRequestGroupId, string>;
+
+/** The whose-turn title's tone, matching the row's line. */
+const TURN_TITLE_CLASS: Record<PullRequestGroupId, string> = {
+  "your-turn": "text-primary",
+  "their-turn": "text-muted-foreground",
+  "waiting-on-ci": "text-muted-foreground",
+  done: "text-success",
+  other: "text-muted-foreground",
+  cleanup: "text-muted-foreground",
+};
+
 export function PullRequestDetailPage({
   back,
   target,
@@ -639,6 +658,9 @@ export function PullRequestDetailPage({
   const mergeBlocked = pullRequestMergeBlockedReason(item);
   const open = item.state === "open";
   const stale = pullRequestStaleState(item);
+  // The SAME classifier as the row and its group, so the two cannot disagree.
+  const turn = pullRequestTurn(item);
+  const reasons = pullRequestReasons(item);
   const providerLabel = hostingProviderLabel(item.provider);
   // The worktree join runs through the SAME three answers as the groups below,
   // so a stale list cannot report a checkout gone.
@@ -738,6 +760,31 @@ export function PullRequestDetailPage({
           and the way to the provider. The rest is the Details list below. */}
       <div className="flex flex-col gap-1.5">
         <h1 className="text-lg font-semibold text-foreground">{item.title}</h1>
+        {/* Whose turn, first: what the row in the list said, in full. */}
+        <p
+          data-pull-request-whose-turn={turn.group}
+          className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-sm"
+        >
+          <span className={`font-medium ${TURN_TITLE_CLASS[turn.group]}`}>
+            {TURN_TITLE[turn.group]}
+          </span>
+          <span className="text-muted-foreground" aria-hidden>
+            ·
+          </span>
+          <span
+            className={
+              turn.kind === "stale" ? "text-warning" : "text-foreground"
+            }
+          >
+            {turn.line}
+          </span>
+          {turn.blocker ? (
+            <span className="inline-flex items-center gap-1 text-destructive">
+              <CircleX size={14} aria-hidden />
+              {turn.blocker}
+            </span>
+          ) : null}
+        </p>
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">
             <GitPullRequest size={14} aria-hidden />
@@ -867,6 +914,18 @@ export function PullRequestDetailPage({
           <PropertyText className="font-mono text-xs">
             {item.baseBranch} ← {item.headBranch}
           </PropertyText>
+          {reasons.length > 0 ? (
+            <>
+              <PropertyLabel>Listed for</PropertyLabel>
+              <PropertyText>
+                {reasons.map((reason) => (
+                  <span key={reason.kind} className="block">
+                    {reason.label}
+                  </span>
+                ))}
+              </PropertyText>
+            </>
+          ) : null}
           {item.author ? (
             <>
               <PropertyLabel>Author</PropertyLabel>

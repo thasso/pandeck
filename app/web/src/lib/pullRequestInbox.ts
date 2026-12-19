@@ -34,22 +34,17 @@ import {
 } from "./loadState.ts";
 
 /**
- * The groups, in the order they are rendered.
+ * The turn groups, in the order they are rendered: whose move it is.
  *
- * `needs-review` leads because somebody else is blocked on it; `cleanup` trails
- * because the work is over and only a checkout is left. A TEAM request sits
- * below your own work: it asks a group, often for every pull request in the
- * repository (a CODEOWNERS rule), so it is the one group that can run to dozens
- * of rows and the browser collapses it. The ids are stable — they key the
- * sections' headings and the tests below.
+ * `your-turn` leads because somebody is blocked on you; `cleanup` trails
+ * because the work is over and only a checkout is left. `other` holds what is
+ * NOT counted as yours — team-only requests, drafts, and pull requests whose
+ * state is not known (an incomplete read, a last-known follow) — so it is
+ * collapsed and quieter, and unknown never reads as done. The ids are stable:
+ * they key the sections' headings and the tests.
  */
 export type PullRequestGroupId =
-  | "needs-review"
-  | "following"
-  | "yours"
-  | "assigned"
-  | "team-review"
-  | "cleanup";
+  "your-turn" | "their-turn" | "waiting-on-ci" | "done" | "other" | "cleanup";
 
 export interface PullRequestGroupMeta {
   id: PullRequestGroupId;
@@ -58,8 +53,21 @@ export interface PullRequestGroupMeta {
   description: string;
 }
 
-/** Every reason group, in render order. */
-export const PULL_REQUEST_GROUP_IDS: readonly PullRequestGroupId[] = [
+/**
+ * Why a pull request is listed — the FILTER vocabulary, no longer the grouping.
+ * The ids are the ones stored in browser prefs (`pullRequestShownReasons`)
+ * since the list was grouped by them, so a saved filter keeps its meaning.
+ */
+export type PullRequestReasonFilterId =
+  | "needs-review"
+  | "following"
+  | "yours"
+  | "assigned"
+  | "team-review"
+  | "cleanup";
+
+/** Every reason filter, in panel order. */
+export const PULL_REQUEST_REASON_IDS: readonly PullRequestReasonFilterId[] = [
   "needs-review",
   "following",
   "yours",
@@ -68,15 +76,29 @@ export const PULL_REQUEST_GROUP_IDS: readonly PullRequestGroupId[] = [
   "cleanup",
 ];
 
-/** How the list is grouped: by the strongest reason, by project, by when. */
-export type PullRequestGroupBy = "reason" | "project" | "date";
+/** The reason filters' labels, in panel order. */
+export const PULL_REQUEST_REASON_FILTERS: readonly {
+  id: PullRequestReasonFilterId;
+  title: string;
+}[] = [
+  { id: "needs-review", title: "Review requested" },
+  { id: "following", title: "Following" },
+  { id: "yours", title: "Yours" },
+  { id: "assigned", title: "Assigned to you" },
+  { id: "team-review", title: "Team requests" },
+  { id: "cleanup", title: "Cleanup" },
+];
+
+/** How the list is grouped: by whose turn it is, by project, by when. */
+export type PullRequestGroupBy = "turn" | "project" | "date";
 
 export function normalizePullRequestGroupBy(
   value: unknown,
 ): PullRequestGroupBy {
   if (value === "project" || value === "date") return value;
-  // The former "Flat" view was already ordered by date.
-  return value === "none" ? "date" : "reason";
+  // The former "Flat" view was already ordered by date; the former "reason"
+  // grouping is the turn grouping now.
+  return value === "none" ? "date" : "turn";
 }
 
 /** Date bands, newest first; `unknown` (no `updatedAt`) sorts last. */
@@ -110,15 +132,18 @@ export interface PullRequestListView {
   groupBy: PullRequestGroupBy;
   /** The one project shown; null = all. */
   projectId: string | null;
-  /** Reasons shown, by each row's strongest one. All of them = no filter. */
-  reasons: readonly PullRequestGroupId[];
+  /**
+   * Reasons shown: a row stays when ANY of its reasons is shown. All of them
+   * = no filter.
+   */
+  reasons: readonly PullRequestReasonFilterId[];
   hideDrafts: boolean;
 }
 
 export const DEFAULT_PULL_REQUEST_VIEW: PullRequestListView = {
-  groupBy: "reason",
+  groupBy: "turn",
   projectId: null,
-  reasons: PULL_REQUEST_GROUP_IDS,
+  reasons: PULL_REQUEST_REASON_IDS,
   hideDrafts: false,
 };
 
@@ -133,23 +158,23 @@ export const DEFAULT_PULL_REQUEST_VIEW: PullRequestListView = {
 export function normalizePullRequestShownReasons(
   shown: unknown,
   legacy?: unknown,
-): PullRequestGroupId[] {
+): PullRequestReasonFilterId[] {
   const known = (value: unknown[]) =>
-    PULL_REQUEST_GROUP_IDS.filter((id) => value.includes(id));
+    PULL_REQUEST_REASON_IDS.filter((id) => value.includes(id));
   if (Array.isArray(shown)) return known(shown);
-  if (!Array.isArray(legacy)) return [...PULL_REQUEST_GROUP_IDS];
+  if (!Array.isArray(legacy)) return [...PULL_REQUEST_REASON_IDS];
   const kept = known(legacy);
-  const before = PULL_REQUEST_GROUP_IDS.filter((id) => id !== "following");
+  const before = PULL_REQUEST_REASON_IDS.filter((id) => id !== "following");
   return before.every((id) => kept.includes(id))
-    ? [...PULL_REQUEST_GROUP_IDS]
+    ? [...PULL_REQUEST_REASON_IDS]
     : kept;
 }
 
 /** Whether the reason filter leaves anything out. */
 export function reasonFilterActive(
-  reasons: readonly PullRequestGroupId[],
+  reasons: readonly PullRequestReasonFilterId[],
 ): boolean {
-  return PULL_REQUEST_GROUP_IDS.some((id) => !reasons.includes(id));
+  return PULL_REQUEST_REASON_IDS.some((id) => !reasons.includes(id));
 }
 
 /** How many filters narrow the list — the filter button's badge. */
@@ -163,26 +188,32 @@ export function pullRequestFilterCount(view: PullRequestListView): number {
 
 export const PULL_REQUEST_GROUPS: readonly PullRequestGroupMeta[] = [
   {
-    id: "needs-review",
-    title: "Needs your review",
-    description: "Your review was requested",
-  },
-  {
-    id: "following",
-    title: "Following",
+    id: "your-turn",
+    title: "Your turn",
     description:
-      "You reviewed it or were asked to — kept until it is merged or closed",
-  },
-  { id: "yours", title: "Yours", description: "Pull requests you opened" },
-  {
-    id: "assigned",
-    title: "Assigned to you",
-    description: "Pull requests you are an assignee of",
+      "Waiting on you: a review asked of you, a head changed since your review, or your own pull request needs action",
   },
   {
-    id: "team-review",
-    title: "Team review requests",
-    description: "A team you are in was asked to review",
+    id: "their-turn",
+    title: "Their turn",
+    description:
+      "Waiting on someone else: the author after your review, or reviewers on yours",
+  },
+  {
+    id: "waiting-on-ci",
+    title: "Waiting on CI",
+    description: "Yours, with only running checks in the way",
+  },
+  {
+    id: "done",
+    title: "Done for now",
+    description: "You approved this head and nothing changed since",
+  },
+  {
+    id: "other",
+    title: "Other",
+    description:
+      "Team requests, drafts and pull requests whose state is not known — not counted as yours",
   },
   {
     id: "cleanup",
@@ -192,34 +223,348 @@ export const PULL_REQUEST_GROUPS: readonly PullRequestGroupMeta[] = [
 ];
 
 /**
- * Which group a pull request belongs to: its STRONGEST reason, in the order
- * the groups are rendered.
- *
- * A terminal pull request is ALWAYS cleanup: the server inventories one only
- * while a local worktree still holds its head branch, so its whole reason for
- * being listed is the checkout. Among open ones a review request outranks
- * authorship — your own pull request that someone also asked you to review is
- * still work somebody is waiting on, and it must not hide in "Yours" — and a
- * team request is the weakest claim on you. The other reasons stay visible on
- * the row and the page (`pullRequestReasons`).
+ * Every reason filter this pull request matches. A terminal pull request is
+ * listed for its checkout alone. An open one with none of the reasons the
+ * server selects on comes from an older snapshot, which listed it as yours.
  */
+export function pullRequestReasonFilters(
+  item: PullRequestInventoryItem,
+): PullRequestReasonFilterId[] {
+  if (item.state !== "open") return ["cleanup"];
+  const reasons: PullRequestReasonFilterId[] = [];
+  if (item.reviewRequested) reasons.push("needs-review");
+  if (item.followed) reasons.push("following");
+  if (item.mine) reasons.push("yours");
+  if (item.assignedToMe) reasons.push("assigned");
+  if (item.teamReviewRequests?.length) reasons.push("team-review");
+  return reasons.length > 0 ? reasons : ["yours"];
+}
+
+/* -------------------------------- whose turn ------------------------------- */
+
+export type PullRequestTurnKind =
+  // your turn
+  | "first-request"
+  | "re-requested"
+  | "requested"
+  | "head-changed"
+  | "dismissed"
+  | "assigned"
+  | "address-feedback"
+  | "fix-ci"
+  | "resolve-conflicts"
+  // their turn
+  | "you-requested-changes"
+  | "you-commented"
+  | "awaiting-review"
+  // waiting on CI
+  | "ci-running"
+  // done for now
+  | "approved"
+  // other
+  | "team"
+  | "draft"
+  | "stale"
+  | "unknown-review"
+  | "unknown-head"
+  | "no-longer-requested"
+  // cleanup
+  | "terminal";
+
+/**
+ * Whose move a pull request is, and the ONE line that says why. The row, the
+ * group it lands in and the detail page all read this, so they cannot
+ * disagree.
+ */
+export interface PullRequestTurn {
+  group: PullRequestGroupId;
+  kind: PullRequestTurnKind;
+  /** The explanatory line: "Head changed since you requested changes". */
+  line: string;
+  /**
+   * An actionable blocker the line does not already say ("CI failed",
+   * "Conflicts", or both) — kept visible on the row as one compact chip.
+   */
+  blocker?: string;
+  /** The row's one real action: start (or reopen) your review. */
+  action?: "review";
+}
+
+/** The verdict phrase after "since you …". */
+const VERDICT_PHRASE: Record<PullRequestViewerReviewEntry["verdict"], string> =
+  {
+    "changes-requested": "requested changes",
+    approved: "approved",
+    commented: "commented",
+    dismissed: "reviewed",
+  };
+
+/**
+ * Same head as a review's commit: `true`/`false` only when the PROVIDER proved
+ * both SHAs, else `undefined` — never guessed, and never "new commits": a
+ * changed head may be a rewrite.
+ */
+function onHead(
+  item: PullRequestInventoryItem,
+  sha: string | undefined,
+): boolean | undefined {
+  if (!sha || !item.headSha) return undefined;
+  return sha.toLowerCase() === item.headSha.toLowerCase();
+}
+
+function blockerOf(
+  item: PullRequestInventoryItem,
+  said: { ci?: boolean; conflicts?: boolean } = {},
+): string | undefined {
+  const parts: string[] = [];
+  if (!said.ci && (item.ci?.state === "failure" || item.ci?.state === "error"))
+    parts.push("CI failed");
+  if (!said.conflicts && item.mergeable === false) parts.push("Conflicts");
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function turn(
+  group: PullRequestGroupId,
+  kind: PullRequestTurnKind,
+  line: string,
+  item: PullRequestInventoryItem,
+  extra: {
+    action?: "review";
+    said?: { ci?: boolean; conflicts?: boolean };
+  } = {},
+): PullRequestTurn {
+  const blocker = blockerOf(item, extra.said);
+  return {
+    group,
+    kind,
+    line,
+    ...(blocker ? { blocker } : {}),
+    ...(extra.action ? { action: extra.action } : {}),
+  };
+}
+
+/**
+ * Whose turn it is on ONE pull request — the classifier for the groups, the
+ * row's line and the detail page.
+ *
+ * Only what the wire proves counts:
+ *  - A direct request with no review of yours is a first request. On GitHub a
+ *    submitted review CLEARS your request, so a request beside a proven review
+ *    from the same read is a re-request. Elsewhere a request may outlive your
+ *    review, so it alone proves nothing and your review decides.
+ *  - "Head changed" needs the provider's SHA for both your review and the head.
+ *    Your approval counts as done only on THIS head.
+ *  - Unknown evidence (a provider without it, an incomplete read, a last-known
+ *    follow) lands in `other`, never in a personal group — and never in done.
+ */
+export function pullRequestTurn(
+  item: PullRequestInventoryItem,
+  now = Date.now(),
+): PullRequestTurn {
+  if (item.state !== "open")
+    return {
+      group: "cleanup",
+      kind: "terminal",
+      line: `${item.state === "merged" ? "Merged" : "Closed"} · a local worktree still holds it`,
+    };
+  if (item.stale) {
+    const { stale: _stale, ...lastKnown } = item;
+    const fresh = pullRequestTurn(lastKnown, now);
+    const age = formatAge(Math.max(0, now - item.stale.observedAt));
+    return {
+      group: "other",
+      kind: "stale",
+      line: `Last known ${age} · ${fresh.line}`,
+    };
+  }
+  if (item.draft) return turn("other", "draft", "Draft", item);
+  if (item.mine) return ownTurn(item);
+  return reviewerTurn(item);
+}
+
+function ownTurn(item: PullRequestInventoryItem): PullRequestTurn {
+  // Only a COUNTED thread is feedback; an absent count stays unknown and
+  // decides nothing.
+  const threads = item.review?.unresolvedThreads ?? 0;
+  if (item.review?.changesRequested || threads > 0)
+    return turn(
+      "your-turn",
+      "address-feedback",
+      threads > 0
+        ? `Address feedback · ${threads} unresolved thread${threads === 1 ? "" : "s"}`
+        : "Address feedback",
+      item,
+    );
+  if (item.ci?.state === "failure" || item.ci?.state === "error")
+    return turn("your-turn", "fix-ci", "Fix CI", item, { said: { ci: true } });
+  if (item.mergeable === false)
+    return turn("your-turn", "resolve-conflicts", "Resolve conflicts", item, {
+      said: { conflicts: true },
+    });
+  if (!item.review)
+    return turn("other", "unknown-review", "Review state unknown", item);
+  if (item.ci?.state === "pending")
+    return turn("waiting-on-ci", "ci-running", "CI running", item);
+  return turn("their-turn", "awaiting-review", "Waiting for review", item);
+}
+
+function reviewerTurn(item: PullRequestInventoryItem): PullRequestTurn {
+  const evidence = item.viewerReview;
+  const latest = evidence?.latest;
+  const review = { action: "review" as const };
+  if (item.reviewRequested) {
+    if (latest === null)
+      return turn(
+        "your-turn",
+        "first-request",
+        "Review requested",
+        item,
+        review,
+      );
+    if (latest === undefined)
+      return turn("your-turn", "requested", "Review requested", item, review);
+    if (item.provider === "github")
+      return turn(
+        "your-turn",
+        "re-requested",
+        "Review requested again",
+        item,
+        review,
+      );
+    // A request that may simply have outlived your review: it decides.
+  }
+  if (latest) return reviewedTurn(item, latest, evidence?.standing);
+  const team = Boolean(item.teamReviewRequests?.length);
+  if (latest === null) {
+    if (item.assignedToMe)
+      return turn(
+        "your-turn",
+        "assigned",
+        "Assigned to you · not reviewed yet",
+        item,
+        review,
+      );
+    if (team) return teamTurn(item);
+    return turn(
+      "other",
+      "no-longer-requested",
+      "Your review is no longer requested",
+      item,
+    );
+  }
+  if (team && !item.assignedToMe) return teamTurn(item);
+  return turn(
+    "other",
+    "unknown-review",
+    item.assignedToMe
+      ? "Assigned to you · your review unknown"
+      : "Your review unknown",
+    item,
+  );
+}
+
+function teamTurn(item: PullRequestInventoryItem): PullRequestTurn {
+  const teams = (item.teamReviewRequests ?? []).map((team) => `@${team}`);
+  return turn("other", "team", `Team review · ${teams.join(", ")}`, item);
+}
+
+function reviewedTurn(
+  item: PullRequestInventoryItem,
+  latest: PullRequestViewerReviewEntry,
+  standing: PullRequestViewerReview["standing"],
+): PullRequestTurn {
+  const review = { action: "review" as const };
+  const author = item.author ?? "the author";
+  // A known opinionated latest review IS the standing one (A1 fills it so).
+  const decision =
+    standing ?? (latest.verdict !== "commented" ? latest : standing);
+  if (decision?.verdict === "dismissed")
+    return turn(
+      "your-turn",
+      "dismissed",
+      "Your review was dismissed",
+      item,
+      review,
+    );
+  const seen = onHead(item, latest.commitSha);
+  if (decision?.verdict === "changes-requested") {
+    if (seen === false)
+      return turn(
+        "your-turn",
+        "head-changed",
+        "Head changed since you requested changes",
+        item,
+        review,
+      );
+    if (seen === true)
+      return turn(
+        "their-turn",
+        "you-requested-changes",
+        `You requested changes · waiting for ${author}`,
+        item,
+      );
+    return turn(
+      "other",
+      "unknown-head",
+      "You requested changes · head unknown",
+      item,
+    );
+  }
+  if (decision?.verdict === "approved") {
+    const approvedHere = onHead(item, decision.commitSha);
+    if (approvedHere === false)
+      return turn(
+        "your-turn",
+        "head-changed",
+        "Head changed since you approved",
+        item,
+        review,
+      );
+    if (approvedHere === true)
+      return turn(
+        "done",
+        "approved",
+        item.ci?.state === "pending"
+          ? "You approved · CI running"
+          : "You approved",
+        item,
+      );
+    return turn("other", "unknown-head", "You approved · head unknown", item);
+  }
+  // Only a comment of yours is known.
+  if (seen === false)
+    return turn(
+      "your-turn",
+      "head-changed",
+      `Head changed since you ${VERDICT_PHRASE[latest.verdict]}`,
+      item,
+      review,
+    );
+  if (decision === null && seen === true)
+    return turn(
+      "their-turn",
+      "you-commented",
+      `You commented · waiting for ${author}`,
+      item,
+    );
+  return turn(
+    "other",
+    decision === null ? "unknown-head" : "unknown-review",
+    decision === null
+      ? "You commented · head unknown"
+      : "You commented · your decision unknown",
+    item,
+  );
+}
+
+/** Which turn group a pull request belongs to (`pullRequestTurn`). */
 export function classifyPullRequest(
   item: PullRequestInventoryItem,
 ): PullRequestGroupId {
-  if (item.state !== "open") return "cleanup";
-  if (item.reviewRequested) return "needs-review";
-  if (item.mine) return "yours";
-  if (item.assignedToMe) return "assigned";
-  if (item.teamReviewRequests?.length) return "team-review";
-  // Only the follow keeps it here: you reviewed it, or were asked to, and the
-  // provider no longer lists it for you (`docs/pull-requests.md#follows`).
-  if (item.followed) return "following";
-  // Nothing the server selects on is set — an older snapshot. Listed by the
-  // server as yours, so it stays where it always was.
-  return "yours";
+  return pullRequestTurn(item).group;
 }
 
-export type PullRequestReasonKind =
+type PullRequestReasonKind =
   | "review-requested"
   | "author"
   | "assignee"
@@ -231,14 +576,13 @@ export interface PullRequestReason {
   kind: PullRequestReasonKind;
   /** The sentence, for the page. */
   label: string;
-  /** A word or two, for a row badge. */
-  short: string;
 }
 
 /**
  * EVERY reason this pull request is in your list, strongest first — the
- * answer to "why am I seeing this?". The group states only the first; the row
- * badges the others and the page states them all.
+ * answer to "why am I seeing this?", which the detail page states. The list
+ * groups by whose turn it is instead (`pullRequestTurn`) and filters by
+ * reason (`pullRequestReasonFilters`).
  *
  * Only what the wire states is claimed. A merged or closed pull request has
  * left the open list, so it can no longer say whose it was (`mine` is false
@@ -253,7 +597,6 @@ export function pullRequestReasons(
           {
             kind: "local-worktree",
             label: `A local worktree still holds ${item.headBranch}`,
-            short: "local checkout",
           },
         ]
       : [];
@@ -262,29 +605,22 @@ export function pullRequestReasons(
     reasons.push({
       kind: "review-requested",
       label: "Your review was requested",
-      // What it asks of you, in one word; the solid badge says it is asked.
-      short: "review",
     });
   if (item.mine)
     reasons.push({
       kind: "author",
       label: "You opened it",
-      short: "mine",
     });
   if (item.assignedToMe)
     reasons.push({
       kind: "assignee",
       label: "You are assigned",
-      short: "assigned",
     });
   const teams = item.teamReviewRequests ?? [];
   if (teams.length > 0)
     reasons.push({
       kind: "team-review",
       label: `Review requested from ${teams.length === 1 ? "your team" : "your teams"} ${teams.map((team) => `@${team}`).join(", ")}`,
-      // One word on a row, however many teams: the label (its tooltip, and
-      // the detail page) names them.
-      short: "team",
     });
   // The follow is a reason only where nothing else is: a pull request still
   // asked of you does not need a second badge saying you follow it.
@@ -294,19 +630,19 @@ export function pullRequestReasons(
       label: item.followed.reasons.includes("reviewed")
         ? "You reviewed it — followed until it is merged or closed"
         : "You were asked to review it — followed until it is merged or closed",
-      short: "following",
     });
   return reasons;
 }
 
 /**
  * The item shows LAST-KNOWN facts (`item.stale`): how old they are and why,
- * for the row's short signal and the page's sentence. `undefined` = fresh.
+ * for the page's sentence (the row says it through `pullRequestTurn`).
+ * `undefined` = fresh.
  */
 export function pullRequestStaleState(
   item: PullRequestInventoryItem,
   now = Date.now(),
-): { short: string; label: string } | undefined {
+): { label: string } | undefined {
   const stale = item.stale;
   if (!stale) return undefined;
   const age = formatAge(Math.max(0, now - stale.observedAt));
@@ -317,7 +653,6 @@ export function pullRequestStaleState(
         ? "its repository's provider is not available"
         : "the provider could not be re-read";
   return {
-    short: `Last known ${age}`,
     label: `Last known ${age} ago — ${why}. Shown from what was last seen; it is not known to be closed.`,
   };
 }
@@ -419,20 +754,17 @@ export function matchesPullRequestView(
   if (view.projectId !== null && item.projectId !== view.projectId)
     return false;
   if (view.hideDrafts && item.draft) return false;
-  return view.reasons.includes(classifyPullRequest(item));
+  return pullRequestReasonFilters(item).some((id) => view.reasons.includes(id));
 }
 
 interface PullRequestGroup {
-  /** Stable: a reason id, `project:<id>`, or `all`. */
+  /** Stable: a turn id, `project:<id>`, or `date:<band>`. */
   id: string;
   title: string;
   description: string;
   /** Has a disclosure heading. */
   collapsible: boolean;
-  /**
-   * Where a collapsible group starts. The team group starts closed: it is
-   * often every pull request of a repository (a CODEOWNERS rule).
-   */
+  /** Where a collapsible group starts; `other` starts closed. */
   defaultOpen: boolean;
   /** Draws its heading in the attention tone. */
   emphasis: boolean;
@@ -457,17 +789,24 @@ export function buildPullRequestInbox(
   const view = options.view ?? DEFAULT_PULL_REQUEST_VIEW;
   const shown = items.filter((item) => matchesPullRequestView(item, view));
   const groups: PullRequestGroup[] = [];
-  if (view.groupBy === "reason") {
+  if (view.groupBy === "turn") {
+    const byTurn = new Map<PullRequestGroupId, PullRequestInventoryItem[]>();
+    for (const item of shown) {
+      const id = classifyPullRequest(item);
+      const rows = byTurn.get(id) ?? [];
+      rows.push(item);
+      byTurn.set(id, rows);
+    }
     for (const meta of PULL_REQUEST_GROUPS) {
-      const rows = shown.filter(
-        (item) => classifyPullRequest(item) === meta.id,
-      );
-      if (rows.length === 0) continue;
+      const rows = byTurn.get(meta.id);
+      if (!rows?.length) continue;
       groups.push({
         ...meta,
         collapsible: true,
-        defaultOpen: meta.id !== "team-review",
-        emphasis: meta.id === "needs-review",
+        // What is not counted as yours starts closed: team requests can be
+        // every pull request of a repository (a CODEOWNERS rule).
+        defaultOpen: meta.id !== "other",
+        emphasis: meta.id === "your-turn",
         items: rows.sort(comparePullRequests),
       });
     }

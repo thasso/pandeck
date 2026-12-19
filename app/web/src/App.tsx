@@ -7273,6 +7273,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           idleWorktrees={idleWorktreesProps}
           selectedPullRequest={pullRequestTarget}
           onOpenPullRequest={openPullRequest}
+          onReviewPullRequest={pullRequestReview.review}
+          reviewingPullRequest={pullRequestReview.preparation?.key ?? null}
           selectedWorktreeId={selectedWorktreeId}
           selectedWorktreeFile={selectedWorktreeFile}
           knowledgeView={

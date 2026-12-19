@@ -76,6 +76,10 @@ import {
   BrowserYourReview as PullRequestsBrowserYourReview,
   BrowserFollowing as PullRequestsBrowserFollowing,
   BrowserFollowingPhone as PullRequestsBrowserFollowingPhone,
+  BrowserTurns as PullRequestsBrowserTurns,
+  BrowserTurnsOther as PullRequestsBrowserTurnsOther,
+  BrowserTurnsOtherPhone as PullRequestsBrowserTurnsOtherPhone,
+  BrowserTurnsPhone as PullRequestsBrowserTurnsPhone,
   DetailFollowing as PullRequestsDetailFollowing,
   DetailFollowingPhone as PullRequestsDetailFollowingPhone,
   DetailFollowingStale as PullRequestsDetailFollowingStale,
@@ -224,6 +228,20 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   "pull-requests--browser-following-phone": () => (
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsBrowserFollowingPhone)}
+    />
+  ),
+  "pull-requests--browser-turns": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserTurns)} />
+  ),
+  "pull-requests--browser-turns-phone": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserTurnsPhone)} />
+  ),
+  "pull-requests--browser-turns-other": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserTurnsOther)} />
+  ),
+  "pull-requests--browser-turns-other-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsBrowserTurnsOtherPhone)}
     />
   ),
   "pull-requests--detail-following": () => (
