@@ -30,7 +30,6 @@ import {
   statSync,
 } from "node:fs";
 import http from "node:http";
-import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -103,11 +102,12 @@ import {
   FAKE_GOOGLE_SUB,
   startGoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
 
 const realFetch = globalThis.fetch;
-const relayRoot = mkdtempSync(join(tmpdir(), "mcp-edge-"));
+const relayRoot = makeShortSocketDir();
 const open: { close(): unknown }[] = [];
 
 const A_TOKEN = "FAKE-ATL-TOKEN-A-SENTINEL";

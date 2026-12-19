@@ -8,9 +8,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, rmSync } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
@@ -39,6 +38,7 @@ import {
 } from "../workerProtocol/connection.ts";
 import { socketEndpoint } from "../workerProtocol/unixSocketTransport.ts";
 import { endChildInput } from "../test/childInput.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   GIT_CREDENTIAL_CLIENT_VERSION,
   GIT_CREDENTIAL_LINES,
@@ -55,7 +55,7 @@ let dir: string;
 let sockets = 0;
 const closers: (() => Promise<void>)[] = [];
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "relay-gitcred-"));
+  dir = makeShortSocketDir();
 });
 afterEach(async () => {
   for (const close of closers.splice(0)) await close();
@@ -782,7 +782,7 @@ test("spawned, F009: git closed the helper's stdout before the answer; the helpe
       resolve("src", "relay/main.ts"),
       "git-credential",
       "--socket",
-      join(tmpdir(), "no-such-relay.sock"),
+      join(dir, "no-such-relay.sock"),
       "get",
     ],
     { stdio: ["pipe", "pipe", "pipe"] },

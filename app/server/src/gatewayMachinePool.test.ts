@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 import type { GatewayOptions, RunningGateway } from "./gateway/gateway.ts";
 
 const home = mkdtempSync(join(tmpdir(), "gateway-machine-home-"));
@@ -599,7 +600,8 @@ class Rig {
     label = "devbox",
     host = "127.0.0.1",
   ): Promise<Machine> {
-    const dir = mkdtempSync(join(tmpdir(), "machine-relay-"));
+    const dir = makeShortSocketDir();
+    open.push({ close: () => rmSync(dir, { recursive: true, force: true }) });
     const before = new Set(this.edge.registry.clients().map((c) => c.id));
     await enrollRelay({
       stateDir: dir,
@@ -609,7 +611,6 @@ class Rig {
       code: this.edge.registry.createCode(userId, label),
     });
     const relay = await startMachineRelay(dir, await stablePort());
-    open.push({ close: () => rmSync(dir, { recursive: true, force: true }) });
     const clientId = this.edge.registry
       .clients()
       .find((c) => !before.has(c.id))!.id;

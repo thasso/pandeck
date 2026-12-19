@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { describe, test } from "vitest";
+import { afterAll, describe, test } from "vitest";
 import type { ShowFilesCard } from "@assistant/shared";
 import { showFilesTool } from "./showFilesTool.ts";
 import { DATA_DIR } from "../../config.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
+import { makeShortSocketDir } from "../../test/shortSocketDir.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "pa-show-files-"));
+const dir = makeShortSocketDir();
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 writeFileSync(join(dir, "plot.png"), Buffer.alloc(2048, 1));
 writeFileSync(join(dir, "report.md"), "# Report\n");
 writeFileSync(join(dir, "My Notes.md"), "notes\n");

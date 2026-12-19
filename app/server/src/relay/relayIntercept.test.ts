@@ -14,10 +14,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   GATEWAY_REFUSAL_MARKER,
   isGatewayRefusal,
@@ -45,7 +45,7 @@ const clientCertPem = issueClientCertificate(
   CLIENT_ID,
   clientKey.publicKey,
 ).certificatePem;
-const root = mkdtempSync(join(tmpdir(), "relay-intercept-"));
+const root = makeShortSocketDir();
 let interceptCa: InterceptCa;
 /** PR4: signs the fake observed upstream's leaves; never the relay's CA. */
 let upstreamCa: InterceptCa;
