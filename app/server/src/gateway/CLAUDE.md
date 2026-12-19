@@ -1,8 +1,8 @@
 <!-- instruction-budget: bytes=4096 reason="Twelve binding rules" task=1448 date=2026-11-30 -->
 
-# Credential gateway
+# Gateway
 
-Contracts: ADR-0005; `docs/workers.md` "Credentials", "Client mode".
+ADR-0005; `docs/workers.md`: "Credentials", "Client mode".
 
 - `gateway/` imports only `node:`, itself and closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test` lists import it.
@@ -22,14 +22,13 @@ Contracts: ADR-0005; `docs/workers.md` "Credentials", "Client mode".
   `vaultIntegrations.ts`, serial per record, sealed at once. Stop drains the
   running writer, refuses the rest. Caller aborts end the wait, never a rotating
   grant.
-- No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
-  no gateway-built tool errors. Model-port `/mcp` and `/github-git/` need the
-  client certificate, no `Origin`, and the MCP token or ticket (hashed); they,
-  `tools.*` and `*.api` read the registry user's credential per call. Enrollment
-  collect never writes a token. Vault calls: bounded, typed. Installation tokens
-  only read one proven repo. GitHub writes use the user's App token or R0-proven
-  `github-pat` (git: C′-uncovered or PAT-only edge). Parse git framing, never
-  packs.
+- No tool code/packages or gateway-built tool errors. `EdgeTools` takes typed
+  credential outcomes. Model `/mcp` and `/github-git/` need mTLS, no `Origin`,
+  and the MCP token or ticket (hashed). They, `tools.*` and `*.api` read the
+  registry user's credential per call. Enrollment collect never writes a token.
+  Vault calls: bounded, typed. Installation tokens read one proven repo only.
+  GitHub writes use the user's App token or R0-proven `github-pat` (git:
+  C′-uncovered or PAT-only edge). Parse git framing, never packs.
 - Outside the page, only `approveAutomatically` decides enrollment, after a
   devbox proof: a Google token for Coder's client the allow rule admits, still
   before the `notAfter` fixed at token info under the registry lock, once per
@@ -43,9 +42,9 @@ Contracts: ADR-0005; `docs/workers.md` "Credentials", "Client mode".
 - Login holds end only on owning boot release, observed owner and registered
   writer exits (`processState`; uncertain is alive), or operator force release;
   never on elapsed time, disconnect, restart or sync.
-- Logs/refusals hold no credential, PIN, lease token, secret, query value or
-  body; refusals hold no request or upstream string; profile names only from the
-  registry.
+- Logs/refusals omit credentials, PINs, lease tokens, secrets, query values and
+  bodies; profile names from registry only. Refusals omit request/upstream text.
+  Revoked handshake refusals require mTLS and exact registry match.
 - `pipe` both ways, never unchecked `on("data")`: paused peers backpressure
   upstream. Collectors scrub credential forms (`credentialEcho.ts`):
   `github.api`/`forgejo.api`, allowlist, pinned host first, no redirect, ≤1 MiB

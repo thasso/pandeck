@@ -1888,6 +1888,15 @@ path above.
   the connection. The source table holds at most 4,096 addresses and refuses new
   sources until entries expire if full. A lease names its client and is spent
   only on that client's connection; the loopback listener refuses client leases.
+  - **Revoked certificates.** On a new connection, mutual TLS must first prove
+    possession of a valid certificate under the gateway's CA. If its exact
+    registry entry is revoked, the model port sends HTTP 403 with
+    `{"error":"client_revoked"}`. The client port answers the protocol `hello`
+    with `refused` and reason `client_revoked`. Both close without admitting the
+    connection to any route or method. The answer reveals only that the
+    credential the peer already holds has been revoked. A missing, invalid,
+    unrecognized or not-yet-enrolled credential gets no application reply. A
+    client ID alone cannot be used to look up revocation.
 - **Enrollment.** `gateway/adminMain.ts` adds users, prints a one-time code (15
   minutes, kept hashed) and lists, revokes clients and prints the CA. The client
   sends the code and its EC P-256 public key to `POST /enroll` and gets a

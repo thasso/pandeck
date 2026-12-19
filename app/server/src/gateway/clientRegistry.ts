@@ -1076,18 +1076,19 @@ export class ClientRegistry {
     return this.load().clients.map((client) => ({ ...client }));
   }
 
-  /** The client when it is enrolled with this certificate and not revoked. */
-  active(
-    clientId: string | undefined,
-    fingerprint: string | undefined,
+  /** Exact registry match, including revoked records. TLS verifies the peer. */
+  matchCertificate(
+    clientId: string,
+    fingerprint: string,
   ): GatewayClient | undefined {
-    if (!clientId || !fingerprint) return undefined;
     const client = this.load().clients.find((c) => c.id === clientId);
-    return client &&
-      client.revokedAt === undefined &&
-      client.fingerprint === fingerprint
-      ? client
-      : undefined;
+    return client?.fingerprint === fingerprint ? client : undefined;
+  }
+
+  /** The client when it is enrolled with this certificate and not revoked. */
+  active(clientId: string, fingerprint: string): GatewayClient | undefined {
+    const client = this.matchCertificate(clientId, fingerprint);
+    return client?.revokedAt === undefined ? client : undefined;
   }
 
   /** Answers whether it revoked the client now. */
