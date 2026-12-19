@@ -195,18 +195,18 @@ test("(d) a caller's abort during a held refresh answers at once and loses no ro
   controller.abort();
   assert.deepEqual(await read, { ok: false, unavailable: true });
   fake.expiresInS = 3600;
+  const joined = h.get();
+  assert.equal(
+    h.get(),
+    joined,
+    "the running flight outlives its initiating caller",
+  );
   held.release();
   // The vault finishes: the rotation lands on disk and is cached.
-  for (
-    let i = 0;
-    i < 200 && h.stored().refreshToken !== fake.issuedRefresh.at(-1);
-    i++
-  )
-    await delay(10);
+  view(await joined);
   assert.equal(h.stored().refreshToken, fake.issuedRefresh.at(-1));
-  const before = refreshes().length;
   view(await h.get());
-  assert.equal(refreshes().length, before);
+  assert.equal(refreshes().length, 1);
   await h.port.close();
 });
 

@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import {
   FAKE_ACCESS,
   FAKE_CLIENT,
@@ -97,6 +97,62 @@ test("a refresh posts the refresh_token grant", async () => {
     refresh_token: FAKE_STORED_REFRESH,
   });
 });
+
+test.each(["exchange", "refresh"] as const)(
+  "a slow Atlassian %s can answer after 25 seconds without retrying",
+  async (kind) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const held = fake.hold("token");
+    try {
+      const grant =
+        kind === "exchange"
+          ? exchangeAtlassianCode(
+              FAKE_CLIENT,
+              { code: FAKE_CODE, redirectUri: FAKE_REDIRECT },
+              fake.endpoint,
+            )
+          : refreshAtlassian(FAKE_CLIENT, FAKE_STORED_REFRESH, fake.endpoint);
+      await held.arrived;
+      await vi.advanceTimersByTimeAsync(25_000);
+      held.release();
+      assert.equal((await grant).kind, "ok");
+      assert.equal(fake.on("token").length, 1);
+    } finally {
+      held.release();
+      vi.useRealTimers();
+    }
+  },
+);
+
+test.each([
+  ["timeout", () => {}, { kind: "unreachable", code: "timeout" }],
+  [
+    "invalid_grant",
+    jsonResponder(403, { error: "invalid_grant" }),
+    { kind: "rejected" },
+  ],
+  [
+    "no new token",
+    jsonResponder(200, { access_token: FAKE_ACCESS, expires_in: 3600 }),
+    { kind: "unreachable", code: "bad_response" },
+  ],
+] as const)(
+  "after a timeout, retry only once and handle %s",
+  async (_name, second, expected) => {
+    let attempts = 0;
+    fake.token = (request, res) => {
+      if (++attempts === 2) second(request, res);
+    };
+    assert.deepEqual(
+      await refreshAtlassian(FAKE_CLIENT, FAKE_STORED_REFRESH, {
+        ...fake.endpoint,
+        timeoutMs: 200,
+      }),
+      expected,
+    );
+    assert.equal(attempts, 2);
+  },
+);
 
 test("the site list goes to api.atlassian.com with the Bearer token", async () => {
   const result = await atlassianResources(FAKE_ACCESS, fake.endpoint);

@@ -18,9 +18,10 @@ Contract: ADR-0005; `docs/workers.md` "Credentials", "Client mode" (registry).
   the CLI's locks, CAS, same-dir rename, no new dir; Codex's only via the pi
   port's lock-fenced atomic store. Exception: a login's ingest
   (`vaultLogins.ts`) renames a checked credential in, in that lane; its driver
-  writes only its fresh dir. Integration records: only vault
-  put/clear/connect/refresh (`vaultIntegrations.ts`), serialized per record,
-  sealed at once; a stop finishes the running one, refuses the rest.
+  writes only its fresh dir. Integration writes run only in
+  `vaultIntegrations.ts`, serial per record, sealed at once. Stop drains the
+  running writer, refuses the rest. Caller aborts end the wait, never a rotating
+  grant.
 - No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
   no gateway-built tool errors. Model-port `/mcp` and `/github-git/` need the
   client certificate, no `Origin`, and the MCP token or ticket (hashed); they,

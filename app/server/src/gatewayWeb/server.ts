@@ -204,6 +204,9 @@ const INTEGRATION_IDLE_MS = 30_000;
  * (`gateway/remoteVault.ts`), so the edge answers before the socket is cut.
  */
 const CONNECT_IDLE_MS = 40_000;
+/** Past the remote vault's Atlassian get (35 s) and connect (45 s) waits. */
+const ATLASSIAN_STATUS_IDLE_MS = 40_000;
+const ATLASSIAN_CONNECT_IDLE_MS = 50_000;
 
 const INTEGRATION_STATUS: Record<IntegrationsRefusalCode, number> = {
   integration_invalid: 400,
@@ -665,7 +668,11 @@ export async function startGatewayWeb(
         const code = url.searchParams.get("code");
         if (code === null || !AUTHORIZATION_CODE.test(code))
           return failed("failed");
-        req.socket.setTimeout(connectIdleMs);
+        const callbackIdleMs =
+          provider.name === "atlassian"
+            ? (options.testIdleMs?.connect ?? ATLASSIAN_CONNECT_IDLE_MS)
+            : connectIdleMs;
+        req.socket.setTimeout(callbackIdleMs);
         try {
           await provider.connect(session.userId, code, redirectUri);
         } catch (err) {
@@ -1286,8 +1293,11 @@ export async function startGatewayWeb(
         // Atlassian and the vault may take longer than the idle bound: the
         // socket has the longer one while the adapter runs, and the baseline
         // back before the response, so keep-alive handling is as for any route.
-        const held = async <T>(run: () => Promise<T>): Promise<T> => {
-          req.socket.setTimeout(integrationIdleMs);
+        const held = async <T>(
+          run: () => Promise<T>,
+          waitMs = integrationIdleMs,
+        ): Promise<T> => {
+          req.socket.setTimeout(waitMs);
           try {
             return await run();
           } finally {
@@ -1431,7 +1441,12 @@ export async function startGatewayWeb(
           return json(
             res,
             200,
-            withPreset(await held(() => integrations.status(userId))),
+            withPreset(
+              await held(
+                () => integrations.status(userId),
+                options.testIdleMs?.integration ?? ATLASSIAN_STATUS_IDLE_MS,
+              ),
+            ),
           );
         if (method !== "POST") return text(res, 404, "not found");
         if (path === ATLASSIAN_SET_PATH) {
