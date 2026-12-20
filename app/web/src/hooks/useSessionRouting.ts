@@ -86,8 +86,8 @@ export type Route =
   | { name: "tasks"; id?: string }
   | { name: "projects"; id?: string }
   /**
-   * Initiatives browse in a group at the top of the Projects section, since
-   * they sit above Projects (`docs/initiatives.md`). The index is a real page.
+   * Initiative detail and index are pages of their own (`docs/initiatives.md`).
+   * Both select Projects in the sidebar.
    */
   | { name: "initiatives"; id?: string }
   /**

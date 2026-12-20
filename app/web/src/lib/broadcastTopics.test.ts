@@ -616,7 +616,15 @@ describe("topicsForSurface", () => {
         routeName: "session",
       }),
     ).toEqual(["workflow", "initiatives", "projects", "worktrees"]);
-    // A hidden Sessions browser holds neither.
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "sessions",
+        routeName: "projects",
+      }),
+    ).toEqual(["workflow", "initiatives", "projects", "worktrees"]);
+    // An Initiative-free route with the Sessions browser hidden needs neither
+    // Initiatives nor Tasks.
     const hidden = domainTopics({
       sidebarVisible: false,
       sidebarSection: "sessions",
@@ -626,14 +634,46 @@ describe("topicsForSurface", () => {
     expect(hidden).not.toContain("tasks");
   });
 
-  it("holds Initiatives for the Projects browser and the Initiative pages", () => {
+  it("does not hold Initiatives for the Projects browser or Projects routes", () => {
+    expect(
+      domainTopics({
+        sidebarVisible: false,
+        sidebarSection: "projects",
+        routeName: "session",
+      }),
+    ).toEqual(["projects"]);
     expect(
       domainTopics({
         sidebarVisible: true,
         sidebarSection: "projects",
         routeName: "session",
       }).sort(),
-    ).toEqual(["initiatives", "projects", "worktrees"]);
+    ).toEqual(["projects", "worktrees"]);
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "projects",
+        routeName: "projects",
+      }).sort(),
+    ).toEqual(["projects", "worktrees"]);
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "projects",
+        routeName: "projects",
+        projectSelected: true,
+      }).sort(),
+    ).toEqual(["projects", "tasks", "workflow", "worktrees"]);
+  });
+
+  it("holds Initiatives for their routes with or without the Projects browser", () => {
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "projects",
+        routeName: "initiatives",
+      }).sort(),
+    ).toEqual(["initiatives", "projects", "tasks", "worktrees"]);
     // One Initiative's map recolours from the Tasks topic and names lanes from
     // Projects; it reads no Worktree projection.
     expect(
@@ -652,14 +692,6 @@ describe("topicsForSurface", () => {
         initiativeTaskSelected: true,
       }).sort(),
     ).toEqual(["initiatives", "projects", "tasks", "workflow"]);
-    // A hidden Projects browser holds nothing on a conversation.
-    expect(
-      domainTopics({
-        sidebarVisible: false,
-        sidebarSection: "projects",
-        routeName: "session",
-      }),
-    ).not.toContain("initiatives");
   });
 
   it("holds only Projects for a conversation with the browser hidden", () => {

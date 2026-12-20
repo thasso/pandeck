@@ -125,7 +125,7 @@ export function canonicalSidebarSection(route: Route): SidebarSection {
       return "tasks";
     case "projects":
       return "projects";
-    // Initiatives are the group at the top of the Projects browser.
+    // Initiative pages still use Projects as their sidebar section.
     case "initiatives":
       return "projects";
     case "pullRequests":

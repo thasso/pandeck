@@ -176,10 +176,9 @@ category-header styling. Use `ListGroupSection` for actual category boundaries,
 not for every nested expansion. A parent containing an expanded item owns the
 separator beneath the whole item and passes `divider={false}` to its row.
 
-Embedded peer, Workflow Run role and Initiative sessions share `ListRow` and
-`SessionTitleRow` through `ClusterChildRow`. Initiative Show more reveals known
-sessions inline. Sessions not loaded are counted informationally, not offered as
-a misleading navigation or expansion.
+Embedded peers and Workflow Run role sessions share `ListRow` and
+`SessionTitleRow` through `ClusterChildRow`. Sessions not loaded are counted
+informationally, not offered as a misleading navigation or expansion.
 
 #### Interaction and list state
 
@@ -244,63 +243,25 @@ session-row and card memo keys so takeover updates every list immediately.
   yellow `IntegratedBadge` when their linked worktree's Git status confirms
   containment, not merely because the PR is merged. Missing status shows no
   integration claim.
-- **Initiative browser items:** `InitiativeBrowserRow` uses title plus compact
-  Task progress and a Contents disclosure, with an optional Paused badge line.
-  It has no action column. Contents lazily reads membership and lists member
-  Projects with Initiative-scoped progress bars and quiet
-  ready/in-progress/blocked/done/total counters from
-  `InitiativeBrowserProgress`. `lib/initiativeBrowserCounts.ts` partitions the
-  member graph exactly once per Task: completed or archived, blocked, unblocked
-  doing, then ready. Done includes all archived Tasks in both the counters and
-  progress bars, without changing stored status. The first four sum to total. In
-  progress is blue; nonzero blocked is mild yellow, not a warning badge. Counter
-  meanings are in the tooltip and accessible name. Visible headers read
-  membership for this split; tiny derived counts survive shared graph-cache
-  eviction without a re-fetch loop. Pending splits use shared loading chrome
-  rather than invented counts. Nonempty bars turn success-green when all their
-  Tasks are done, without changing the Initiative's explicit state. Initiative
-  and Project progress counts share a reserved column sized to the widest
-  Initiative count, keeping bars aligned. It never copies an entire Project's
-  unrelated contents. Project Contents expands the shared `WorktreeList`, scoped
-  by explicit member-Task or positively Task-scoped session links and excluding
-  removed Worktrees, with no creation action. The host unions its visible rows
-  with the ordinary Project tree's status-watch demand. Initiative and Project
-  expansions are remembered separately per Initiative. A remembered Known
-  coordinators fold precedes Projects, reusing `SessionRowContent`; missing
-  ancestry/details remain informational, never guessed roots or false empty
-  claims. Worktrees accept member-scoped in-progress Task context: one canonical
-  link inline, several behind a disclosure, with blocked state independent of
-  doing. Sessions disclose separately beneath Worktrees; direct Project sessions
-  reuse `InitiativeSessionRows`, initially five with inline Show more. Task
-  context, Task-start ids, Workflow roles and eligible owned descendants
-  determine scope, never a shared checkout alone. Unavailable placement stays in
-  Other related sessions, with incomplete coverage stated. Session expansion is
-  remembered per Initiative/Worktree and row ids are namespaced by
-  Initiative/Project. First reads, refreshing data, failures and empty
-  membership use shared load chrome.
+- **Initiative index:** `InitiativesIndexPage` groups live Initiatives by state.
+  Each linked `Item` shows its title and `InitiativeProgressLine`. The index
+  uses shared load chrome and keeps its rows during a refresh or a failed read.
 - **Pull requests:** Context, title and signals use `ListRow`. Local-checkout
   and CI indicators use `trailing`; these rows currently need no action.
 - **Worktrees:** `WorktreeRow` shares `ListRowContent` and `ListRowActions`
   across the Project browser, Project page and embedded lists. An optional
   context line groups PR/Integrated badges and line-change counts together on
   the left. Omit that line when neither exists. Branch identity sits above the
-  final signal line, which starts with a Sessions disclosure when linked
-  sessions exist, followed by git metadata. The session-start action spans every
-  available line with `actionSpan="all"`. Optional host-scoped Task context
-  occupies details: a single Task link or an In progress Tasks disclosure.
-  Blocked Tasks use a muted glyph, not a warning chip. `WorktreeList` renders
-  Task and Session children in its shared Tree, with independent disclosures and
-  five-session paging. Tasks never become parents of sessions. Optional session
-  expansion is host-controlled so Project unmounts preserve it, and keyboard
-  collapse retains other Projects' state. Task arrays, expansion state and
-  stable id-addressed callbacks participate in the row memo. There is no
-  separate worktree-chevron gutter or extra tree padding. Local branch
-  containment uses a yellow Integrated badge with a merge icon, distinct from
-  the PR's state; it does not claim that the checkout is clean or safe to
-  delete. Worktree PR badges use `SessionDeliveryMark`'s `reference` variant:
-  fixed PR icon and `PR #number`, with state conveyed by colour, tooltip and
-  accessible name, not a visible state word. Provider links remain intact.
-  Without a known provider URL, summaries stay informational rather than
+  git signals. The session-start action spans every available line with
+  `actionSpan="all"`. The Projects browser owns the Worktree sections and their
+  session paging. Inspector worktree lists reuse the row without nested
+  sections. There is no separate worktree-chevron gutter or extra tree padding.
+  Local branch containment uses a yellow Integrated badge with a merge icon,
+  distinct from the PR's state; it does not claim that the checkout is clean or
+  safe to delete. Worktree PR badges use `SessionDeliveryMark`'s `reference`
+  variant: fixed PR icon and `PR #number`, with state conveyed by colour,
+  tooltip and accessible name, not a visible state word. Provider links remain
+  intact. Without a known provider URL, summaries stay informational rather than
   guessing links.
 
 Use these compositions as examples, not as permission to copy their geometry.

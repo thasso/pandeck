@@ -117,8 +117,8 @@ export interface TopicSurface {
  * subscribe to the skills library while they render its loaded/unloaded list,
  * as does a session route whose composer offers frozen skills as `/<name>`,
  * and to Worktrees while they list the worktrees the session's spawn tree owns.
- * Initiatives are held by the Projects browser, whose top group lists them, and
- * by their own pages, which add Tasks and Projects for the live map.
+ * The Sessions browser holds Initiatives for its session markers. Initiative
+ * pages hold them too and add Tasks and Projects for the live map.
  */
 export function topicsForSurface({
   sidebarVisible,
@@ -183,13 +183,10 @@ export function topicsForSurface({
     topics.add("worktrees");
   }
   if (projectBrowser || projectIndexSurface) topics.add("projects");
-  // Initiatives are the group at the top of the Projects browser, and their
-  // pages read them. One Initiative's page also reads the Tasks topic, which
-  // recolours a node the moment a member's status moves, and Projects, which
-  // names each lane's Project. It reads no Worktree projection.
-  const initiativeSurface = routeName === "initiatives";
-  if (projectBrowser || initiativeSurface) topics.add("initiatives");
-  if (initiativeSurface) {
+  // The Initiative routes hold their own list. The map recolours a node from
+  // Tasks and names each lane's Project. Neither route needs Worktrees.
+  if (routeName === "initiatives") {
+    topics.add("initiatives");
     topics.add("tasks");
     topics.add("projects");
     // The selected Task's detail lists its Workflow Runs, as on its own page.

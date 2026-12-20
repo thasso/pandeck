@@ -253,58 +253,18 @@ section that reads a domain list subscribes only while the main pane RENDERS it
 — the browser listing its entry reads nothing — because for the skills library a
 subscribe is what makes the server rescan the user's working tree.
 
-The Projects browser has two top-level `ListGroupSection` separator rows:
-Initiatives, then Projects. Each independently folds its own list and remembers
-its open state for the tab. Initiatives (`docs/initiatives.md`) have their
-canonical location in the first group, above the Project tree. That group is
-bounded: it lists the active and paused Initiatives. Its heading only folds the
-list; there is no link to the Initiatives index. Individual rows still open
-their Initiative. It holds the `initiatives` topic while the Projects or
-Sessions browser is on screen (the Sessions cards mark their Initiative, below);
-an Initiative's page holds it too, with Tasks and Projects for the live map.
-There is no Initiatives section of its own and no view of an Initiative inside a
-Project page.
+The Projects browser shows the Project tree with grouping and filters. It does
+not list Initiatives or subscribe to `initiatives`. The Initiative index and
+page (`docs/initiatives.md`) still select Projects as their sidebar section.
+They hold `initiatives` independently of sidebar visibility, with Tasks and
+Projects for the live map. The visible Sessions browser also holds `initiatives`
+for the session cards' markers. There is no Initiatives section of its own or
+Initiative view inside a Project page.
 
-`InitiativeBrowserRow` is the quieter, structure-oriented counterpart to its
-Attention card: title and compact Task progress, then a leading Contents
-control, with a Paused badge in an optional context line. Initiative and Project
-progress share quiet ready/in-progress/blocked/done/total counters with aligned
-bars. Done includes completed and archived Tasks for display, without changing
-stored Task status. In progress is blue; blocked is mild yellow state rather
-than warning chrome. Buckets are disjoint and sum to total, with meanings in the
-tooltip and accessible name. Visible headers reuse the keyed membership read for
-the exact split, retaining only derived counts across graph-cache eviction. The
-shared cache keeps six idle graph reads plus the open map page's. An open
-Contents draws the graph, so its row pins that read (`retainInitiativeDetail`,
-counted per Initiative) while it stays open and mounted; closing or unmounting
-releases the pin, and the read rejoins the idle bound without being read again.
-Seven open rows thus read once each instead of evicting each other. Contents
-remembers its expansion per Initiative. Its first level lists only Projects of
-member Tasks, with progress scoped to those Tasks, not the Project as a whole.
-Unassigned members have a No Project row, and unresolved registry ids remain
-visible. These rows navigate to their Projects. Their own Contents disclosure
-remembers a separate per-Initiative Project expansion and shows only non-removed
-Worktrees explicitly linked to those member Tasks or holding positively
-Task-scoped sessions, never all Worktrees in the Project. This layer reuses
-`WorktreeList`/`WorktreeRow`, with their PR/Integrated badges, Git signals and
-route highlight, but no creation actions. Only visible Worktrees join the
-browser's shared status-watch demand. Each host reports its own visible ids: an
-Initiative row and the Project tree each withdraw only their own report when
-folded away or unmounted, as when the top-level Projects group folds, leaving
-the other hosts' demand in place. A remembered Known coordinators fold precedes
-Projects, using recorded spawn/Workflow relationships and the server's Worktree
-ancestry projection; only verified roots appear, with missing session details
-stated rather than guessed. A session recorded as the Initiative's coordinator
-appears as itself. In-progress member Tasks appear within Worktrees, one as an
-inline link or several behind a disclosure. This context is not a required Task
-tier above sessions. Worktree Sessions expand separately from Tasks in the
-shared Tree, with five known rows initially and inline paging. Sessions without
-a Worktree appear directly under their member Project; ambiguous or unavailable
-placement stays in Other related sessions. Session scope comes from recorded
-Task context, bounded Task-start ids, Workflow roles and eligible owned
-descendants, never merely sharing a checkout or Project. Missing relationship
-coverage stays explicit. Session folds are remembered per Initiative/Worktree,
-preserve sibling Project folds, and add no lifecycle actions.
+When an Initiative detail read answers, the cache keeps the open page's graph
+read plus the six most recent idle reads. Closing or switching pages changes
+which read is protected without evicting any entry. Eviction on the next answer
+drops the cached data, revision and recency entry together.
 
 Tasks use one server-authoritative Backlog projection across the sidebar and
 full-page browser. A `tasks` topic subscription replaces browser-local cached
@@ -719,20 +679,19 @@ The button states what the click will do, and closing it returns to the
 cluster's single row. Listed that way, folded peers are ordinary rows of the
 browser: focusable, swipeable, and openable. When the coordinator's tree also
 holds settled peers, the open fold ends in a plain `ListExpansionRow` named
-"Settled", with its count and leading chevron. It shares the session rows'
-height and typography with Initiative Show more, rather than using a category
-band. Expanding it reveals only settled peers beneath that header, leaving the
-live peer rows unchanged. Peer and Task sub-task disclosures also put their
-chevrons before their labels. Settled peers stay on the Settled shelf (listed
-here under a prefixed row id, so the two rows never share one), offer no Settle,
-and count for nothing on the card. No other settled session listed in the tree
-offers a Settle either — a bridge kept by live work below it, a settled peer
-running again, or a settled role of a Workflow Run: it is already down, and the
-coordinator's (or the run's) own Settle is the one that reaches it. Those live
-rows still count on the card, though: in its total, and under running or jobs
-while they are busy. A session whose peers are ALL settled has no fold at all:
-the card is about live work, and that history is on the Settled shelf and in the
-session's own composer ledge.
+"Settled", with its count and leading chevron. It uses the session rows' height
+and typography rather than a category band. Expanding it reveals only settled
+peers beneath that header, leaving the live peer rows unchanged. Peer and Task
+sub-task disclosures also put their chevrons before their labels. Settled peers
+stay on the Settled shelf (listed here under a prefixed row id, so the two rows
+never share one), offer no Settle, and count for nothing on the card. No other
+settled session listed in the tree offers a Settle either — a bridge kept by
+live work below it, a settled peer running again, or a settled role of a
+Workflow Run: it is already down, and the coordinator's (or the run's) own
+Settle is the one that reaches it. Those live rows still count on the card,
+though: in its total, and under running or jobs while they are busy. A session
+whose peers are ALL settled has no fold at all: the card is about live work, and
+that history is on the Settled shelf and in the session's own composer ledge.
 
 A formal **Workflow Run** is one Sessions inbox item too
 ([Task-676](pa://task/676)). Every live run — active or paused — is a card of
@@ -749,8 +708,8 @@ right edge. The pause reason and next action are the card's spoken label. The
 item is named by the TASK the run works on, since a run has no title of its own;
 the Task's title is a best-effort join on the Backlog rows this tab already
 holds, so a browser that has none shows the id and the run is still complete. A
-visible Sessions browser therefore holds the `workflow` topic, and the
-`initiatives` topic for the Initiative items below — and no Tasks.
+visible Sessions browser therefore holds `workflow` for the run cards and
+`initiatives` for the session cards' markers. The browser does not hold `tasks`.
 
 Membership is STRUCTURAL: the ids on the run's recipe card projection, and
 nothing else. No rule here parses a session's title or looks for a role-like
@@ -841,12 +800,12 @@ resolves once against a page that does not have the element yet. The jump
 scrolls the card into view and focuses it, once per address, honouring reduced
 motion.
 
-Initiatives are not Sessions inbox items (`docs/initiatives.md`): the Projects
-section lists them, and their pages hold the map. A session card instead MARKS
-the Initiative it belongs to, leading its first row: the Initiative glyph, and
-for a session recorded as coordinating it (`coordinatorSessionIds`) a small bar
-of the Initiative's done/total progress beside it. A session started from one of
-its Tasks (`sessionIds`) gets the glyph alone. The role, name, progress and any
+Initiatives have their own index and detail pages (`docs/initiatives.md`) rather
+than items in the Sessions inbox. A session card instead MARKS the Initiative it
+belongs to, leading its first row: the Initiative glyph, and for a session
+recorded as coordinating it (`coordinatorSessionIds`) a small bar of the
+Initiative's done/total progress beside it. A session started from one of its
+Tasks (`sessionIds`) gets the glyph alone. The role, name, progress and any
 further Initiatives are the marker's tooltip and part of the card's spoken
 label; clicking the marker opens the Initiative's page. A session in several
 Initiatives is marked once, by the first recording it as coordinator, else the
@@ -1063,20 +1022,19 @@ icon alone; at every width its accessible label and tooltip name the instant
 with its zone and the Schedule. Both read the shell's Schedules state; neither
 adds to the session list items.
 
-Watches (`docs/watches.md` owns the contract) belong to this section the way
-Initiatives belong to Projects. The browser's first row, **All Watches**, opens
-`/watches` and carries the current count and a warning marker when one needs
-attention; the Schedules page header has a **Watches** link, which is how a
-phone reaches it. `/watches` is the Watches page and `/watches/:id` one Watch's
-detail. Neither is a section index route: on a phone each is an object screen
-whose Back returns to `/schedules`, and the index, which inspects nothing,
-suppresses the dock and carries Back in its header. The session inspector's
-**Watches** section keeps compact rows and creation, its names linking to the
-detail. The session header's Watch chip links to the session's one active Watch,
-or to the page when there are several; it shows the count from `md` up and the
-icon alone on a phone. All three read the shell's `watches` topic state. Writes
-are tracked per control key, and each surface claims only keys it sent while on
-screen, as above.
+Watches (`docs/watches.md` owns the contract) belong to Schedules. The browser's
+first row, **All Watches**, opens `/watches` and carries the current count and a
+warning marker when one needs attention; the Schedules page header has a
+**Watches** link, which is how a phone reaches it. `/watches` is the Watches
+page and `/watches/:id` one Watch's detail. Neither is a section index route: on
+a phone each is an object screen whose Back returns to `/schedules`, and the
+index, which inspects nothing, suppresses the dock and carries Back in its
+header. The session inspector's **Watches** section keeps compact rows and
+creation, its names linking to the detail. The session header's Watch chip links
+to the session's one active Watch, or to the page when there are several; it
+shows the count from `md` up and the icon alone on a phone. All three read the
+shell's `watches` topic state. Writes are tracked per control key, and each
+surface claims only keys it sent while on screen, as above.
 
 ## Navigation Rules
 
@@ -1276,8 +1234,7 @@ the panel (on a phone, the dock's row and sheet), in an action scope of their
 own, so the Initiative's page header never offers to start, archive or delete a
 Task. Selecting is the user asking to see it, so it opens the panel; navigation
 still never closes it. With nothing selected, the panel summarizes the
-Initiative and offers no Initiative action: agents manage Initiatives, and the
-user's one write, Settle, belongs to its inbox card.
+Initiative and offers no Initiative action. Agents manage Initiatives.
 
 On wide layouts, object-aware secondary actions (archive, delete, rename, and
 similar) live in the `…` menu on every main-page header; the primary action
