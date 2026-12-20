@@ -18,6 +18,7 @@ import {
   githubWatchStartAllowed,
   isGithubThreadPullNumber,
   isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   jiraSiteOf,
   mergedBuildWatchTarget,
@@ -30,6 +31,10 @@ import {
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
   type GithubCiWatchTarget,
+  type GithubPullRequestCommentAuthors,
+  type GithubPullRequestCommentEventRef,
+  type GithubPullRequestCommentWatchCreate,
+  type GithubPullRequestCommentWatchSource,
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchEvent,
   type GithubPullRequestWatchSource,
@@ -217,6 +222,12 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
     return locator
       ? `Resolution of ${locator}`
       : "Discussion resolution with an unreadable saved locator";
+  }
+  if (source.kind === "githubPullRequestComment") {
+    const locator = githubPullRequestCommentLocator(source);
+    return locator
+      ? `Comments on ${locator}`
+      : "Pull request comments with an unreadable saved locator";
   }
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
@@ -718,6 +729,7 @@ export function githubThreadReplyMatchRefs(
     reviews,
     threadReplies,
     threadResolution,
+    prComments,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -727,6 +739,7 @@ export function githubThreadReplyMatchRefs(
     ci !== undefined ||
     reviews !== undefined ||
     threadResolution !== undefined ||
+    prComments !== undefined ||
     !Array.isArray(threadReplies) ||
     typeof count !== "number" ||
     !Number.isSafeInteger(count) ||
@@ -855,6 +868,7 @@ export function githubThreadResolutionMatchRef(
     reviews,
     threadReplies,
     threadResolution,
+    prComments,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -864,6 +878,7 @@ export function githubThreadResolutionMatchRef(
     ci !== undefined ||
     reviews !== undefined ||
     threadReplies !== undefined ||
+    prComments !== undefined ||
     count !== 1 ||
     !threadResolution ||
     typeof threadResolution !== "object" ||
@@ -884,4 +899,204 @@ export function githubThreadResolutionMatchRef(
   const { repo, number, rootCommentId } =
     ref as unknown as GithubReviewThreadResolutionEventRef;
   return { kind: "githubReviewThreadResolved", repo, number, rootCommentId };
+}
+
+/**
+ * The rules every pull request comment Watch surface states
+ * (`docs/watches.md`): general comments only, new ones only, the filter's
+ * meaning, the username fixed at setup, final check.
+ */
+export const GITHUB_PULL_REQUEST_COMMENT_RULES =
+  "Only general comments on the pull request’s conversation count, never inline review comments or review summaries, each the first time a check sees it; comments already there and edits don’t. GitHub is checked about every five minutes. After a merge or close, one final check still counts a comment it finds, then the Watch ends.";
+
+/** What each author filter counts, as every surface explains it. */
+export const GITHUB_COMMENT_AUTHORS_HELP: Record<
+  GithubPullRequestCommentAuthors,
+  string
+> = {
+  all: "Everyone’s comments, your own included: a reply posted for this Watch, by you or an agent, makes a Continuous Watch match again.",
+  bots: "Only authors GitHub itself classifies as bots (GitHub Apps and similar), never accounts that merely have “bot” in their name.",
+  user: "Only the account this username names when the Watch is created. It is looked up once: a later rename still matches that account, and a new owner of the name doesn’t.",
+};
+
+export const GITHUB_COMMENT_AUTHORS_LABEL: Record<
+  GithubPullRequestCommentAuthors,
+  string
+> = {
+  all: "Everyone",
+  bots: "Bots",
+  user: "One user",
+};
+
+/**
+ * The filter a detail or approval card shows: `@username` for one user as
+ * entered, or the filter's label. A damaged filter arrives as a user with an
+ * empty username, which names nobody.
+ */
+export function githubCommentAuthorsLabel(
+  source: Pick<GithubPullRequestCommentWatchSource, "authors" | "authorLogin">,
+): string {
+  if (source.authors !== "user")
+    return GITHUB_COMMENT_AUTHORS_LABEL[source.authors] ?? "Unreadable filter";
+  return isGithubWatchLogin(source.authorLogin)
+    ? `@${source.authorLogin}`
+    : "A user whose saved username is unreadable";
+}
+
+/** The pull request comment fields of the create form, as typed. */
+export interface GithubPullRequestCommentWatchDraft {
+  repo: string;
+  number: string;
+  /** Empty until the user picks one: no filter is assumed. */
+  authors: GithubPullRequestCommentAuthors | "";
+  authorLogin: string;
+}
+
+/**
+ * The pull request comment create fields a draft gives, or the first field
+ * that can't be sent and why. Exactly `owner/repo`, a number GitHub's
+ * GraphQL reads as an `Int`, and an explicit author filter. The username is
+ * trimmed and one leading `@` dropped, its case kept, and sent only with
+ * the one-user filter, so a name typed before switching never travels
+ * hidden.
+ */
+export function githubPullRequestCommentWatchFields(
+  draft: GithubPullRequestCommentWatchDraft,
+):
+  | (GithubPullRequestCommentWatchCreate extends infer C
+      ? C extends GithubPullRequestCommentWatchCreate
+        ? Pick<
+            C,
+            "source" | "repo" | "number" | "authors" | "authorLogin" | "start"
+          >
+        : never
+      : never)
+  | { error: string; field: "repo" | "number" | "authors" | "authorLogin" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,9}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubThreadResolutionPullNumber(number))
+    return { field: "number", error: "Enter the pull request number." };
+  const settings = {
+    source: "githubPullRequestComment" as const,
+    repo,
+    number,
+    start: "now" as const,
+  };
+  if (draft.authors === "all" || draft.authors === "bots")
+    return { ...settings, authors: draft.authors };
+  if (draft.authors !== "user")
+    return { field: "authors", error: "Choose whose comments count." };
+  const login = draft.authorLogin.trim().replace(/^@/, "");
+  if (!isGithubWatchLogin(login))
+    return {
+      field: "authorLogin",
+      error:
+        "Enter a GitHub username, like octocat: letters, digits, hyphens or underscores.",
+    };
+  return { ...settings, authors: "user", authorLogin: login };
+}
+
+/**
+ * A pull request comment Watch's `owner/repo#N`, or undefined when a field
+ * isn't valid: a damaged saved locator arrives as empty scalars (`""`, `0`),
+ * which must name nothing.
+ */
+export function githubPullRequestCommentLocator(
+  source: Pick<GithubPullRequestCommentWatchSource, "repo" | "number">,
+): string | undefined {
+  const { repo, number } = source;
+  if (!githubWatchRepo(repo) || !isGithubThreadResolutionPullNumber(number))
+    return;
+  return `${repo}#${number}`;
+}
+
+const COMMENT_REF_KEYS = ["kind", "repo", "number", "commentId", "createdAtMs"];
+
+/**
+ * A pull request comment match's refs exactly as a check writes them, or
+ * undefined: only `prComments` among the ref kinds, one to three refs with
+ * exactly their own keys for one pull request, valid comment IDs, whole
+ * creation times a `Date` can show, unique and oldest first by creation
+ * time then ID, and a count of 1 to 1,000 that they cover (the newest three
+ * of a larger count). Imported chat origins may be anything, so nothing
+ * else links.
+ */
+export function githubPullRequestCommentMatchRefs(
+  match: unknown,
+): GithubPullRequestCommentEventRef[] | undefined {
+  if (!match || typeof match !== "object") return;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    prComments,
+    count,
+  } = match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    threadReplies !== undefined ||
+    threadResolution !== undefined ||
+    !Array.isArray(prComments) ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > 1000 ||
+    prComments.length !== Math.min(count, 3)
+  )
+    return;
+  const refs: GithubPullRequestCommentEventRef[] = [];
+  for (const value of prComments as unknown[]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const ref = value as Record<string, unknown>;
+    const keys = Object.keys(ref);
+    const first = refs[0];
+    const before = refs.at(-1);
+    if (
+      keys.length !== COMMENT_REF_KEYS.length ||
+      !COMMENT_REF_KEYS.every((key) => keys.includes(key)) ||
+      ref.kind !== "githubPullRequestComment" ||
+      !githubWatchRepo(ref.repo) ||
+      !isGithubThreadResolutionPullNumber(ref.number) ||
+      !isGithubWatchNumber(ref.commentId) ||
+      typeof ref.createdAtMs !== "number" ||
+      !Number.isSafeInteger(ref.createdAtMs) ||
+      ref.createdAtMs < 0 ||
+      ref.createdAtMs > MAX_DATE_MS
+    )
+      return;
+    const checked = ref as unknown as GithubPullRequestCommentEventRef;
+    if (
+      (first &&
+        (checked.repo !== first.repo || checked.number !== first.number)) ||
+      refs.some((kept) => kept.commentId === checked.commentId) ||
+      (before &&
+        (before.createdAtMs > checked.createdAtMs ||
+          (before.createdAtMs === checked.createdAtMs &&
+            before.commentId >= checked.commentId)))
+    )
+      return;
+    refs.push({
+      kind: "githubPullRequestComment",
+      repo: checked.repo,
+      number: checked.number,
+      commentId: checked.commentId,
+      createdAtMs: checked.createdAtMs,
+    });
+  }
+  return refs;
 }

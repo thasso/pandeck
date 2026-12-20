@@ -862,6 +862,92 @@ it("sends a discussion resolution Watch's parsed link fields from now only, with
   );
 });
 
+it("sends a pull request comment Watch only with an explicit filter, asks for a username only for one user and never sends a hidden one", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "comments");
+  const authors = bySuffix<HTMLSelectElement>("pc-authors")!;
+  expect(authors.value).toBe("");
+  expect(
+    [...authors.options].map((option) => [option.textContent, option.disabled]),
+  ).toEqual([
+    ["Choose…", true],
+    ["Everyone", false],
+    ["Bots", false],
+    ["One user", false],
+  ]);
+  expect(bySuffix("pc-login")).toBeNull();
+  expect(form.textContent).toContain("Whose comments count");
+  expect(form.textContent).toContain("never inline review comments");
+  expect(form.textContent).toContain("final check");
+  named("name")!.value = "Comments";
+  named("prompt")!.value = "Answer.";
+  typeInto(bySuffix<HTMLInputElement>("pc-repo")!, " acme/web ");
+  typeInto(bySuffix<HTMLInputElement>("pc-number")!, "7");
+  // No filter is assumed.
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(authors.getAttribute("aria-invalid")).toBe("true");
+
+  select("pc-authors", "user");
+  expect(form.textContent).toContain("a later rename still matches");
+  const login = bySuffix<HTMLInputElement>("pc-login")!;
+  typeInto(login, "@ada lovelace");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(login.getAttribute("aria-invalid")).toBe("true");
+  typeInto(login, "  @Ada-Lovelace ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubPullRequestComment",
+    name: "Comments",
+    repo: "acme/web",
+    number: 7,
+    authors: "user",
+    authorLogin: "Ada-Lovelace",
+    start: "now",
+    frequency: "once",
+    prompt: "Answer.",
+  });
+
+  // A username typed before switching to bots never travels hidden.
+  select("pc-authors", "bots");
+  expect(bySuffix("pc-login")).toBeNull();
+  expect(form.textContent).toContain("GitHub itself classifies as bots");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.not.objectContaining({ authorLogin: expect.anything() }),
+  );
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubPullRequestComment",
+      authors: "bots",
+    }),
+  );
+  select("pc-authors", "all");
+  expect(form.textContent).toContain("your own included");
+});
+
 it("sends a discussion Watch's parsed link fields from now only, refuses another link in place, and states the reply rules", () => {
   render([]);
   act(() => button("Add Watch").click());

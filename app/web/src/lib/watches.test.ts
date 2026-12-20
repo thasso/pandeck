@@ -16,6 +16,13 @@ import {
   githubCiLocator,
   githubCiOutcomeLabel,
   githubCiWatchFields,
+  githubCommentAuthorsLabel,
+  GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_COMMENT_AUTHORS_LABEL,
+  GITHUB_PULL_REQUEST_COMMENT_RULES,
+  githubPullRequestCommentLocator,
+  githubPullRequestCommentMatchRefs,
+  githubPullRequestCommentWatchFields,
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
   GITHUB_THREAD_REPLY_RULES,
@@ -636,6 +643,185 @@ describe("githubThreadResolutionWatchFields", () => {
         count: 1,
         threadReplies: [],
         threadResolution: ref,
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe("githubPullRequestCommentWatchFields", () => {
+  const draft = {
+    repo: " acme/web ",
+    number: " 2147483647 ",
+    authors: "user" as const,
+    authorLogin: "  @Ada-Lovelace ",
+  };
+
+  it("sends the trimmed repository and number, the explicit filter and, for one user, the bare username with its case, always starting now", () => {
+    expect(githubPullRequestCommentWatchFields(draft)).toEqual({
+      source: "githubPullRequestComment",
+      repo: "acme/web",
+      number: 2_147_483_647,
+      authors: "user",
+      authorLogin: "Ada-Lovelace",
+      start: "now",
+    });
+    for (const authors of ["all", "bots"] as const)
+      expect(
+        githubPullRequestCommentWatchFields({ ...draft, authors }),
+      ).toEqual({
+        source: "githubPullRequestComment",
+        repo: "acme/web",
+        number: 2_147_483_647,
+        authors,
+        start: "now",
+      });
+  });
+
+  it("assumes no filter, strips only one @, and refuses each bad field in place", () => {
+    expect(
+      githubPullRequestCommentWatchFields({ ...draft, authors: "" }),
+    ).toEqual({ field: "authors", error: expect.any(String) });
+    for (const authorLogin of [
+      "",
+      "  ",
+      "@@ada",
+      "@",
+      "ada lovelace",
+      "https://github.com/ada",
+      "a".repeat(40),
+      "-ada",
+    ])
+      expect([
+        authorLogin,
+        githubPullRequestCommentWatchFields({ ...draft, authorLogin }),
+      ]).toEqual([
+        authorLogin,
+        { field: "authorLogin", error: expect.any(String) },
+      ]);
+    for (const repo of [
+      "",
+      "acme",
+      "https://github.com/acme/web",
+      "acme/web/pull/7",
+    ])
+      expect(
+        githubPullRequestCommentWatchFields({ ...draft, repo }),
+      ).toMatchObject({ field: "repo" });
+    for (const number of ["", "0", "07", "2147483648", "1.5", "-7", "#7"])
+      expect([
+        number,
+        githubPullRequestCommentWatchFields({ ...draft, number }),
+      ]).toEqual([number, { field: "number", error: expect.any(String) }]);
+  });
+
+  it("labels the source and the filter, and explains every filter and the rules", () => {
+    const source = {
+      kind: "githubPullRequestComment",
+      repo: "acme/web",
+      number: 7,
+    } as const;
+    expect(watchSourceLabel(source)).toBe("Comments on acme/web#7");
+    expect(githubPullRequestCommentLocator(source)).toBe("acme/web#7");
+    for (const damaged of [
+      { repo: "", number: 7 },
+      { repo: "acme/web", number: 2_147_483_648 },
+      { repo: "acme/web", number: 0 },
+    ]) {
+      expect(watchSourceLabel({ ...source, ...damaged })).toBe(
+        "Pull request comments with an unreadable saved locator",
+      );
+      expect(
+        githubPullRequestCommentLocator({ ...source, ...damaged }),
+      ).toBeUndefined();
+    }
+    expect(GITHUB_COMMENT_AUTHORS_LABEL).toEqual({
+      all: "Everyone",
+      bots: "Bots",
+      user: "One user",
+    });
+    expect(githubCommentAuthorsLabel({ authors: "all" })).toBe("Everyone");
+    expect(githubCommentAuthorsLabel({ authors: "bots" })).toBe("Bots");
+    expect(
+      githubCommentAuthorsLabel({ authors: "user", authorLogin: "Ada" }),
+    ).toBe("@Ada");
+    expect(
+      githubCommentAuthorsLabel({ authors: "user", authorLogin: "" }),
+    ).toBe("A user whose saved username is unreadable");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.all).toContain("your own included");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.all).toContain("Continuous");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.bots).toContain("GitHub itself");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.user).toContain("rename");
+    for (const rule of [
+      "general comments",
+      "never inline review comments",
+      "already there",
+      "edits",
+      "final check",
+    ])
+      expect(GITHUB_PULL_REQUEST_COMMENT_RULES).toContain(rule);
+  });
+
+  it("links only exact comment refs a check writes, never a mixed, foreign or miscounted match", () => {
+    const ref = (commentId: number, createdAtMs = 1_000) =>
+      ({
+        kind: "githubPullRequestComment",
+        repo: "acme/web",
+        number: 7,
+        commentId,
+        createdAtMs,
+      }) as const;
+    const three = [ref(3, 1_000), ref(1, 2_000), ref(2, 2_000)];
+    expect(
+      githubPullRequestCommentMatchRefs({ count: 5, prComments: three }),
+    ).toEqual(three);
+    expect(
+      githubPullRequestCommentMatchRefs({ count: 1, prComments: [ref(9)] }),
+    ).toEqual([ref(9)]);
+    for (const match of [
+      undefined,
+      null,
+      "x",
+      { count: 2, prComments: [ref(9)] },
+      { count: 0, prComments: [] },
+      { count: 1001, prComments: three },
+      { count: 1, prComments: ref(9) },
+      { prComments: [ref(9)] },
+      { count: 2, prComments: [ref(2, 2_000), ref(1, 1_000)] },
+      { count: 2, prComments: [ref(1), ref(1)] },
+      { count: 1, prComments: [{ ...ref(9), body: "x" }] },
+      { count: 1, prComments: [{ ...ref(9), repo: "acme/../web" }] },
+      { count: 1, prComments: [{ ...ref(9), commentId: 0 }] },
+      { count: 1, prComments: [{ ...ref(9), createdAtMs: 1.5 }] },
+      { count: 2, prComments: [ref(1), { ...ref(2), number: 8 }] },
+      {
+        count: 1,
+        prComments: [{ ...ref(9), kind: "githubReviewThreadReply" }],
+      },
+      { count: 1, prComments: [ref(9)], threadReplies: [] },
+      { count: 1, prComments: [ref(9)], comments: [] },
+    ])
+      expect([match, githubPullRequestCommentMatchRefs(match)]).toEqual([
+        match,
+        undefined,
+      ]);
+    const thread = {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+    } as const;
+    expect(
+      githubThreadResolutionMatchRef({
+        count: 1,
+        threadResolution: thread,
+        prComments: [ref(9)],
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({
+        count: 1,
+        threadReplies: [],
+        prComments: [ref(9)],
       }),
     ).toBeUndefined();
   });

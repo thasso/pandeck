@@ -204,6 +204,29 @@ const resolutionMatch = {
   threadResolution: resolutionSource,
 };
 
+const commentSource = {
+  kind: "githubPullRequestComment",
+  repo: "acme/web",
+  number: 7,
+} as const;
+const commentRef = (commentId: number, createdAtMs: number) => ({
+  ...commentSource,
+  commentId,
+  createdAtMs,
+});
+const commentMatch = {
+  id: "comment-batch",
+  count: 5,
+  matchedAtMs: 42,
+  prComments: [
+    commentRef(103, 1_000),
+    commentRef(104, 2_000),
+    commentRef(3_520_011_234, 3_000),
+  ],
+};
+const commentHref = (id: number) =>
+  `https://github.com/acme/web/pull/7#issuecomment-${id}`;
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -540,6 +563,71 @@ describe("the Watches page", () => {
     expect(text()).toContain(
       "didn’t see the discussion become resolved, so this Watch ended.",
     );
+  });
+
+  it("identifies a pull request comment Watch, links each kept comment and says the final check ended it", () => {
+    renderPage([
+      summary({ id: "w1", source: commentSource, lastMatch: commentMatch }),
+      summary({
+        id: "w2",
+        source: commentSource,
+        state: "completed",
+        endedBy: "pullRequestClosed",
+      }),
+    ]);
+    expect(text()).toContain("Comments on acme/web#7");
+    for (const id of [103, 104, 3_520_011_234])
+      expect(
+        container
+          .querySelector(`a[href="${commentHref(id)}"]`)
+          ?.textContent?.startsWith("Comment, "),
+      ).toBe(true);
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "The pull request closed without merging and its final check found no new comment that counts, so this Watch ended.",
+    );
+  });
+
+  it("drops a malformed, miscounted, mixed or self-contradicting comment batch instead of linking it", () => {
+    for (const lastMatch of [
+      { ...commentMatch, count: 2 },
+      { ...commentMatch, count: 1001 },
+      {
+        ...commentMatch,
+        prComments: [{ ...commentRef(103, 1_000), commentId: 0 }],
+        count: 1,
+      },
+      {
+        ...commentMatch,
+        prComments: [
+          { ...commentRef(103, 1_000), url: "https://untrusted.test" },
+        ],
+        count: 1,
+      },
+      {
+        ...commentMatch,
+        prComments: [
+          commentRef(103, 1_000),
+          { ...commentRef(104, 2_000), repo: "acme/api" },
+        ],
+        count: 2,
+      },
+      { ...commentMatch, threadReplies: [threadRef(9)] },
+      { ...commentMatch, prComments: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: commentSource,
+          lastMatch: lastMatch as unknown as typeof commentMatch,
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.includes("#issuecomment-"),
+        ),
+      ).toEqual([]);
+    }
   });
 
   it("drops a malformed, foreign or mixed resolution ref instead of linking it", () => {
@@ -1009,6 +1097,48 @@ describe("a Watch's detail", () => {
       ),
     ).toEqual(["acme/web#7, comment 51", "Discussion resolved"]);
   });
+
+  it.each([
+    [
+      { authors: "user", authorLogin: "Ada-Lovelace" },
+      "@Ada-Lovelace",
+      "a later rename still matches that account",
+    ],
+    [{ authors: "bots" }, "Bots", "GitHub itself classifies as bots"],
+    [{ authors: "all" }, "Everyone", "your own included"],
+    [
+      { authors: "user", authorLogin: "" },
+      "A user whose saved username is unreadable",
+      "",
+    ],
+  ] as const)(
+    "shows a pull request comment Watch's filter %j only from its detail, with start, rules and history",
+    (filter, label, help) => {
+      renderDetail({
+        watch: summary({ id: "w1", source: commentSource }),
+        detail: ready(
+          detailOf("w1", {
+            source: { ...commentSource, ...filter, start: { kind: "now" } },
+            history: [commentMatch],
+          }),
+        ),
+      });
+      expect(text()).toContain("Comment authors");
+      expect(text()).toContain(label);
+      if (help) expect(text()).toContain(help);
+      expect(text()).toContain("With comments first seen after it was created");
+      expect(text()).toContain("never inline review comments");
+      expect(text()).toContain("one final check");
+      expect(text()).not.toContain("Jira issue");
+      expect(
+        container.querySelector('a[href="https://github.com/acme/web/pull/7"]')
+          ?.textContent,
+      ).toBe("acme/web#7");
+      expect(
+        container.querySelector(`a[href="${commentHref(104)}"]`),
+      ).not.toBeNull();
+    },
+  );
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {
     const watch = summary({

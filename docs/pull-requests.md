@@ -752,6 +752,12 @@ is read anew on every call, never cached. An older edge refuses it as
 `unsupported`, with no local fallback; its comment list still works. Neither
 read keeps, logs or shows comment text, a login, a principal or GitHub's text.
 
+A pull request comment Watch
+([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
+the username only when it is proposed and created, and the list at creation, on
+each check, shared by every comment Watch of the pull request group, and on its
+final check; it never comments, replies or looks the username up again.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the

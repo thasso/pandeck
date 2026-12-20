@@ -407,6 +407,107 @@ it("shows a discussion resolution create's requested original comment, approval-
   expect(host.textContent).not.toContain("Approving reads");
 });
 
+it.each([
+  ["all", "Everyone", "your own included"],
+  ["bots", "Bots", "GitHub itself classifies as bots"],
+] as const)(
+  "shows a pull request comment create for %s with its filter, baseline and rules, and never an account or node ID",
+  (authors, label, help) => {
+    const { before: _before, watchId: _id, ...rest } = body;
+    render(
+      {
+        ...rest,
+        operation: "create",
+        settings: {
+          ...settings,
+          pendingMatch: false,
+          source: {
+            kind: "githubPullRequestComment",
+            repo: "acme/web",
+            number: 7,
+            authors,
+            start: { kind: "now" },
+          },
+        },
+      },
+      { title: "Create a Watch" },
+    );
+    const text = host.textContent ?? "";
+    // The pull request is pinned at proposal, so it isn't only requested.
+    expect(text).toContain("Pull requestacme/web#7");
+    expect(text).not.toContain("(requested)");
+    expect(text).toContain("Comment authors");
+    expect(text).toContain(label);
+    expect(text).toContain(help);
+    expect(text).toContain("Comments first seen after approval");
+    expect(text).toContain("Approving reads the pull request's comments");
+    expect(text).toContain("never inline review comments");
+    expect(text).toContain("one final check");
+    expect(text).toContain("grants no authority to reply, review or merge");
+    expect(text).not.toContain("looks up the username");
+    expect(text).not.toContain("PR_kwDO");
+    expect(
+      host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+        ?.href,
+    ).toBe("https://github.com/acme/web/pull/7");
+  },
+);
+
+it("shows a one-user comment create's username as entered and the lookup it repeats, and its resume never looks it up", () => {
+  const comments: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubPullRequestComment",
+      repo: "acme/web",
+      number: 7,
+      authors: "user",
+      authorLogin: "Ada-Lovelace",
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: comments },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("@Ada-Lovelace");
+  expect(text).toContain(
+    "Approving looks up the username, which must name the same account",
+  );
+  expect(text).toContain("a later rename still matches that account");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...comments, state: "paused" },
+  });
+  expect(host.textContent).not.toContain("(requested)");
+  expect(host.textContent).toContain("@Ada-Lovelace");
+  expect(host.textContent).toContain("The username isn't looked up again.");
+  expect(host.textContent).not.toContain("Approving reads");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: {
+      ...comments,
+      state: "paused",
+      source: { ...comments.source, authorLogin: "" } as typeof comments.source,
+    },
+  });
+  expect(host.textContent).toContain(
+    "A user whose saved username is unreadable",
+  );
+});
+
 it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
   const { before: _before, watchId: _id, ...rest } = body;
   const create = (event: "headChanged" | "conflict") =>

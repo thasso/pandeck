@@ -263,7 +263,10 @@ use the same lane: the comment list as a `graphql.query` repository read, and
 the username lookup as the exact `graphql.watchUser` document, the edge's one
 entry added for them. An edge without that entry refuses the lookup, which fails
 as unsupported with no fallback to the local token; the comment list still works
-there.
+there. A pull request comment Watch
+([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
+only these, `GET /user` and the pull request, looks a username up only while it
+is proposed and created, and never writes to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
