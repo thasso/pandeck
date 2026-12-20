@@ -79,6 +79,21 @@ a changed WebSocket protocol. `index.ts` also swallows EPIPE/ECONNRESET write
 faults from dead agent subprocesses so one turn's failure can't take the whole
 server down.
 
+The main Vite build writes Brotli (`.br`) and gzip (`.gz`) sidecars for
+fingerprinted JavaScript and CSS in `web/assets/`, after writing the final files
+with their notice banners. It keeps the originals and omits any sidecar that
+would not save bytes. The built-in server selects an available variant at the
+original URL using `Accept-Encoding` quality weights and exclusions. Equal
+weights prefer Brotli, then gzip, then identity. With no encoding preference,
+the server uses the original, also the fallback unless the client disallows
+identity. If the file exists but none of its representations are acceptable, the
+server responds with 406. These asset responses vary on `Accept-Encoding`; 200
+responses keep the original MIME type and immutable cache policy. The sidecars
+are not public URLs. This does not compress the HTML shell, service workers,
+gateway UI or API responses. The Bun install check compares encoded response
+bytes to their packaged sidecars and verifies they decode to the final
+notice-bearing JS and a packaged stylesheet.
+
 The Bun package contains the pinned Bun executable, one deterministic bundled
 server module, and explicit runtime assets: the built web UI, app configuration
 and prompts, the speech model catalogs and Kokoro Python sidecar source, SQLite

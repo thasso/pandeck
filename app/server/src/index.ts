@@ -1682,6 +1682,7 @@ async function handleRequest(
   await serveWebStatic(requestUrl.pathname, res, {
     webDist: WEB_DIST,
     authToken: AUTH_TOKEN,
+    acceptEncoding: req.headers["accept-encoding"],
   });
 }
 
