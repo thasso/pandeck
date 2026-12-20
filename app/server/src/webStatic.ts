@@ -1,6 +1,7 @@
 import type { ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
+import { isCompressibleWebAsset } from "../../shared/webAssetPath.ts";
 
 const STATIC_CACHE = {
   /** Hashed Vite chunks are content-addressed, so repeat PWA launches should never re-download them. */
@@ -47,6 +48,71 @@ export function contentTypeFor(path: string): string {
   return MIME[extname(path)] ?? "application/octet-stream";
 }
 
+const WEB_ENCODINGS = ["br", "gzip", "identity"] as const;
+
+function preferredWebEncodings(header: string | undefined) {
+  const weights = new Map<string, number>();
+  for (const entry of header?.toLowerCase().split(",") ?? []) {
+    const [coding, ...parameters] = entry.split(";").map((part) => part.trim());
+    if (!coding) continue;
+    const q = /^q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(
+      parameters[0] ?? "",
+    );
+    const weight =
+      parameters.length === 0
+        ? 1
+        : parameters.length === 1 && q
+          ? Number(q[1])
+          : 0;
+    weights.set(coding, Math.min(weights.get(coding) ?? 1, weight));
+  }
+  const wildcard = weights.get("*");
+  // Without an explicit identity preference, try it as a fallback unless
+  // the wildcard forbids it. Equal weights use server order (br, gzip, raw).
+  const weightOf = (coding: (typeof WEB_ENCODINGS)[number]) =>
+    weights.get(coding) ??
+    (coding === "identity"
+      ? wildcard === 0
+        ? 0
+        : Number.MIN_VALUE
+      : (wildcard ?? 0));
+  return WEB_ENCODINGS.filter((coding) => weightOf(coding) > 0).sort(
+    (a, b) => weightOf(b) - weightOf(a),
+  );
+}
+
+async function serveCompressibleWebAsset(
+  filePath: string,
+  res: ServerResponse,
+  acceptEncoding: string | undefined,
+): Promise<void> {
+  const choices = preferredWebEncodings(acceptEncoding);
+  // A stray sidecar must not make a missing original succeed (or return 406).
+  if (choices[0] !== "identity" && !(await stat(filePath)).isFile())
+    throw new Error("Not a file");
+
+  for (const coding of choices) {
+    const body =
+      coding === "identity"
+        ? await readFile(filePath)
+        : await readFile(
+            `${filePath}.${coding === "gzip" ? "gz" : "br"}`,
+          ).catch(() => undefined);
+    if (!body) continue;
+    res.writeHead(200, {
+      "content-type": contentTypeFor(filePath),
+      "content-length": body.length,
+      "cache-control": STATIC_CACHE.immutable,
+      vary: "Accept-Encoding",
+      ...(coding === "identity" ? {} : { "content-encoding": coding }),
+    });
+    res.end(body);
+    return;
+  }
+  res.writeHead(406, { "cache-control": "no-store", vary: "Accept-Encoding" });
+  res.end("Not acceptable");
+}
+
 /**
  * Serve the built SPA from `webDist` with history fallback. Vite fingerprints
  * files under /assets, so those get a long immutable cache. The HTML shell is
@@ -55,13 +121,31 @@ export function contentTypeFor(path: string): string {
 export async function serveWebStatic(
   urlPath: string,
   res: ServerResponse,
-  { webDist, authToken }: { webDist: string; authToken: string },
+  {
+    webDist,
+    authToken,
+    acceptEncoding,
+  }: {
+    webDist: string;
+    authToken: string;
+    acceptEncoding: string | undefined;
+  },
 ): Promise<void> {
   const rel = normalize(urlPath).replace(/^(\.\.[/\\])+/, "");
   let filePath = join(webDist, rel === "/" ? "index.html" : rel);
   let servedPath = rel === "/" ? "/index.html" : rel;
   let usedHistoryFallback = false;
   try {
+    if (isCompressibleWebAsset(servedPath)) {
+      await serveCompressibleWebAsset(filePath, res, acceptEncoding);
+      return;
+    }
+    if (
+      (servedPath.endsWith(".br") || servedPath.endsWith(".gz")) &&
+      isCompressibleWebAsset(servedPath.slice(0, -3))
+    )
+      throw new Error("Sidecars are not public URLs");
+
     let body: Buffer;
     try {
       body = await readFile(filePath);
