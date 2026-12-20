@@ -1605,18 +1605,8 @@ export function MessageList({
     previousCommentProjection.current = next;
     return next;
   }, [timeline]);
-  const messageMeta = useMemo(
-    () =>
-      new Map(
-        messages.map((message) => [
-          message.id,
-          { createdAt: message.createdAt },
-        ]),
-      ),
-    [messages],
-  );
-  const messageMetaRef = useRef(messageMeta);
-  messageMetaRef.current = messageMeta;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   const openCommentComposer = useCallback(
     (target: HTMLElement, captured?: CapturedSelection) => {
@@ -1657,8 +1647,11 @@ export function MessageList({
       const renderedBlockIndex = Number(
         renderedBlock?.dataset.chatRenderBlockIndex,
       );
+      // Only a comment action needs this lookup. If ids repeat, the last
+      // match wins, even if it has no timestamp.
       const rowCreatedAt = rowId
-        ? messageMetaRef.current.get(rowId)?.createdAt
+        ? messagesRef.current.findLast((message) => message.id === rowId)
+            ?.createdAt
         : undefined;
       // Real comment targets are durable rendered rows. Without the row's
       // persistence time there is no stable coordinate that survives preview

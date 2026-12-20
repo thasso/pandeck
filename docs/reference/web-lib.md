@@ -112,24 +112,22 @@ capability logic.
   objects: `App.tsx` keeps only the `pa://` references the rendered text
   mentions (`objectLinkUrisToResolve`, matched on `paObjectKey` so normalization
   cannot drop one) and `MessageList.tsx` only the sessions the transcript names
-  (`mentionedSessionIdsIn`). Without that, naming ONE session was a content
-  change — and the server names every session from its first prompt, so starting
-  a session anywhere re-rendered every message of every open transcript. Both
+  (`mentionedSessionIds`). Without that, naming ONE session was a content change
+  — and the server names every session from its first prompt, so starting a
+  session anywhere re-rendered every message of every open transcript. Both
   scans use the same extractor the renderer resolves with, so a link that will
   be looked up is a link that survives the filter; the second half of
   `transcriptRedrawScenario.test.tsx`'s "link references" pair is what keeps a
   too-eager filter from passing as a win.
-- `transcriptMentions.ts` owns that scan for both of them: `markdownTextsOf`
-  (every string a transcript row hands to `Markdown` WITH reference props — a
-  text block and a compaction card's summary today; a peer-prompt card gets no
-  references and so needs no mention), and the two projections over it,
-  `mentionedSessionIds` and `mentionedPaUris`. It is one module because the two
-  callers must agree, and because the scan became load-bearing when the
-  references were narrowed against it: while it only chose which links to ASK
-  the server about, a field it forgot cost nothing (the local inventory still
-  had the title); now a forgotten field is a link that renders without one.
-  `transcriptMentions.test.ts` asserts each Markdown-bearing field by name, so
-  adding a rendered field without adding it here fails.
+- `transcriptMentions.ts` extracts both `mentionedSessionIds` and
+  `mentionedPaUris` from each string a transcript row hands to `Markdown` with
+  reference props. Today that's text blocks and compaction summaries, not peer
+  prompts. A `WeakMap` keyed by `DisplayMessage` shares extraction between the
+  callers. The display projection reuses unchanged rows and replaces changed
+  rows, including the live tail. Both helpers merge cached mentions in current
+  transcript order, with fresh results for the caller.
+  `transcriptMentions.test.ts` covers the rendered fields and counts text reads
+  across retained history and replaced tails.
 - `initiativeView.ts` is the Initiative page's view model: the keyed read with
   the live Tasks topic laid over it (status, title, blocked, running), the
   member tree with per-epic progress, and the `#task-<id>` selection fragment.
