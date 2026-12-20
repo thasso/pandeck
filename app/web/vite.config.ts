@@ -8,7 +8,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { resolveAuthToken } from "../server/src/authToken.ts";
 import { resolveBuildInfo } from "../server/src/buildInfo.ts";
-import { isCompressibleWebAsset } from "../shared/webAssetPath.ts";
+import { isCompressibleWebAsset } from "../server/src/webStatic.ts";
 import {
   collectWebNotices,
   renderWebNotices,

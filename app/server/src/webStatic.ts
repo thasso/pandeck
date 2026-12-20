@@ -1,7 +1,8 @@
 import type { ServerResponse } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
-import { isCompressibleWebAsset } from "../../shared/webAssetPath.ts";
+
+// The packaged gateway edge imports contentTypeFor. Keep this a node-only leaf.
 
 const STATIC_CACHE = {
   /** Hashed Vite chunks are content-addressed, so repeat PWA launches should never re-download them. */
@@ -46,6 +47,11 @@ const MIME: Record<string, string> = {
 /** Content type for a served file, by extension. */
 export function contentTypeFor(path: string): string {
   return MIME[extname(path)] ?? "application/octet-stream";
+}
+
+/** Main Vite build's flat `assets/[name]-[hash]` JS and CSS filenames. */
+export function isCompressibleWebAsset(pathname: string): boolean {
+  return /^\/assets\/[^/]+-[\w-]{8}\.(?:js|css)$/.test(pathname);
 }
 
 const WEB_ENCODINGS = ["br", "gzip", "identity"] as const;
