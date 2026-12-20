@@ -37,7 +37,10 @@
  * resolution (`reviewThreadResolved`) are GraphQL reads under the same
  * rules, for a pull request this batch proved the same way: guarded at each
  * send with the route's GraphQL budget, never its REST one, and throttled
- * by GitHub's GraphQL rate answers, HTTP 200 ones included.
+ * by GitHub's GraphQL rate answers, HTTP 200 ones included. So are a pull
+ * request's general comments (`pullRequestComments`) and the account a
+ * username names (`userAccountId`); a gateway too old to forward the
+ * username read fails it as `unsupported`, never through a broader read.
  */
 import {
   GITHUB_API_BASE,
@@ -52,11 +55,13 @@ import {
 } from "../githubClient.ts";
 import {
   githubCommitCiEvidence,
+  githubPullRequestComments,
   githubPullRequestLifecycle,
   githubPullRequestReviewComments,
   githubPullRequestReviews,
   githubReviewThreadOfOriginal,
   githubReviewThreadResolved,
+  githubUserAccountId,
 } from "../gitHosting.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
 import {
@@ -72,6 +77,11 @@ import {
   isGithubGraphqlNumber,
   isGithubThreadId,
 } from "../githubThreadResolutionEvidence.ts";
+import {
+  GithubCommentRefusal,
+  type GithubPullRequestComment,
+} from "../githubPullRequestCommentEvidence.ts";
+import { WATCH_USER_LOGIN } from "../githubGraphqlDocuments.ts";
 import {
   GithubLifecycleRefusal,
   type GithubPullRequestLifecycle,
@@ -167,6 +177,18 @@ const MESSAGES = {
     "GitHub returned an incomplete or inconsistent answer for this review discussion.",
   threadUnavailable:
     "GitHub doesn't show this review discussion. It may have been deleted, or the connected account can't see it.",
+  prCommentEvidence:
+    "GitHub returned an incomplete or inconsistent list of this pull request's comments.",
+  prCommentLimit:
+    "This pull request has more comments than a Watch can check (at most 1,000).",
+  invalidUser:
+    "The GitHub username isn't valid: use 1 to 39 letters, digits, hyphens or underscores.",
+  userEvidence:
+    "GitHub returned an incomplete or inconsistent answer for this username.",
+  userNotFound:
+    "GitHub has no user with this username, or the connected account can't see it.",
+  userSelf:
+    "This username is the GitHub account the Watch checks with. Name another user, or watch all comments.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -298,6 +320,36 @@ interface WatchGithub {
     threadId: string,
     options?: WatchGithubThreadOptions,
   ): Promise<boolean>;
+  /**
+   * Every general comment of `pull` (proven as for {@link reviewThreadOf}),
+   * at most 1,000 in ten pages, by the proven number and node ID
+   * (`githubPullRequestComments`), each page guarded at its send: its ID,
+   * creation time and author kind, a User's account ID included. Read anew
+   * on every call, nothing shared or kept. A longer list fails as
+   * `prCommentLimit`, contradictory or partial pages as
+   * `prCommentEvidence`. Never shown; current when it resolves, assert
+   * again synchronously before any effect.
+   */
+  pullRequestComments(
+    pull: GithubPullRequestLifecycle,
+    options?: WatchGithubThreadOptions,
+  ): Promise<GithubPullRequestComment[]>;
+  /**
+   * The numeric account ID of the GitHub user `login` (`WATCH_USER_LOGIN`,
+   * `invalidUser` otherwise, before any send), for a Watch on `pull`
+   * (proven as for {@link reviewThreadOf}): one exact username read
+   * (`githubUserAccountId`) guarded at its send, never cached. No such user
+   * fails as `userNotFound`, this binding's own account as `userSelf`, any
+   * other answer that is not that login (ignoring ASCII case) with a
+   * positive ID as `userEvidence`; an edge too old for the read as
+   * `unsupported`. Never shown; current when it resolves, assert again
+   * synchronously before any effect.
+   */
+  userAccountId(
+    pull: GithubPullRequestLifecycle,
+    login: string,
+    options?: WatchGithubThreadOptions,
+  ): Promise<number>;
 }
 
 /** How an automatic pull request read or account proof is guarded. */
@@ -420,11 +472,16 @@ type WatchGithubRead =
   | "reviews"
   | "comments"
   | "threads"
-  | "thread";
+  | "thread"
+  | "prComments"
+  | "user";
 
 /** The GraphQL reads; every other read is REST core. */
 const isGraphqlRead = (what: WatchGithubRead): boolean =>
-  what === "threads" || what === "thread";
+  what === "threads" ||
+  what === "thread" ||
+  what === "prComments" ||
+  what === "user";
 
 function classify(
   err: unknown,
@@ -481,6 +538,23 @@ function classify(
           what === "threads" ? "threadListEvidence" : "threadStateEvidence",
         );
     }
+  if (err instanceof GithubCommentRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "size":
+        return new WatchGithubError("prCommentLimit");
+      case "noUser":
+        return new WatchGithubError("userNotFound");
+      case "self":
+        return new WatchGithubError("userSelf");
+      default:
+        return new WatchGithubError(
+          what === "user" ? "userEvidence" : "prCommentEvidence",
+        );
+    }
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
@@ -499,7 +573,11 @@ function classify(
             ? "threadListEvidence"
             : what === "thread"
               ? "threadStateEvidence"
-              : "identity",
+              : what === "prComments"
+                ? "prCommentEvidence"
+                : what === "user"
+                  ? "userEvidence"
+                  : "identity",
     );
   if (err instanceof GithubHttpError) {
     if (
@@ -790,7 +868,7 @@ export function watchGithubBatch(
        */
       const provenThreadRead = async <T>(
         pull: GithubPullRequestLifecycle,
-        what: "threads" | "thread",
+        what: "threads" | "thread" | "prComments" | "user",
         valid: boolean,
         read: (
           proven: { number: number; nodeId: string },
@@ -954,6 +1032,42 @@ export function watchGithubBatch(
               ),
             threadOptions,
           ),
+        pullRequestComments: (pull, commentOptions) =>
+          provenThreadRead(
+            pull,
+            "prComments",
+            true,
+            (proven, guard) =>
+              githubPullRequestComments(
+                pinned,
+                { owner, repo, number: proven.number, nodeId: proven.nodeId },
+                threadReadOptions(guard),
+              ),
+            commentOptions,
+          ),
+        userAccountId: async (pull, login, userOptions) => {
+          // A malformed name is the caller's, refused before any send; a
+          // pull request this batch did not prove stays `invalid`.
+          const proven = proof.pulls.get(pull);
+          if (
+            proven?.repo === repoKey &&
+            (typeof login !== "string" || !WATCH_USER_LOGIN.test(login))
+          )
+            throw new WatchGithubError("invalidUser");
+          return provenThreadRead(
+            pull,
+            "user",
+            true,
+            (_proven, guard) =>
+              githubUserAccountId(
+                pinned,
+                login,
+                binding.accountId,
+                threadReadOptions(guard),
+              ),
+            userOptions,
+          );
+        },
       };
     },
   };
