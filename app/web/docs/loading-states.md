@@ -118,6 +118,12 @@ These named rules are the default for every per-surface migration:
   load on navigation; a chunk mounted by the surface's main action is fetched
   while that surface is idle. New session preloads the transcript renderer, so
   first send cannot pass through a whole-pane lazy fallback.
+- **Optional renderers load within their own region.** Fenced code and tool
+  output share `CodeBlock`: plaintext, line numbers and the reveal and copy
+  controls render without Shiki. Highlighting loads on demand and leaves the
+  plaintext usable if it fails. The Task date controls request their shared
+  month grid on focus, hover or open. Only the grid can show a placeholder; the
+  popover and its date shortcuts stay interactive while it loads.
 
 ## R6 in practice (Task-390)
 

@@ -4,9 +4,8 @@
  * `CodeBlock` and Markdown fences highlight through this, and the diff view uses
  * Shiki too, so the app has one consistent highlighter.
  *
- * Keep the initial bundle small: only common chat languages are loaded eagerly;
- * less common grammars are dynamically imported on demand. Components render a
- * plain code fallback until the requested grammar is available, then re-render.
+ * CodeBlock loads this module only when there is code to highlight. Common
+ * chat grammars come with it; other grammars load on demand.
  *
  * Themes are emitted as dual light/dark CSS variables (`defaultColor: false`);
  * the `.shiki` rules in `index.css` pick `--shiki-light` / `--shiki-dark`
@@ -22,112 +21,12 @@ import bash from "@shikijs/langs/bash";
 import diff from "@shikijs/langs/diff";
 import json from "@shikijs/langs/json";
 import markdown from "@shikijs/langs/markdown";
+import { resolveHighlighterLanguage } from "./codeLanguage.ts";
 
 /** Shiki theme id used for the light (Catppuccin Latte) palette. */
 const LIGHT_THEME = "catppuccin-latte";
 /** Shiki theme id used for the dark (Catppuccin Mocha) palette. */
 const DARK_THEME = "catppuccin-mocha";
-
-/**
- * File extension → Shiki language id. Shared by every surface that infers a
- * language from a path (`CodeBlock`, the diff view), so they agree on the
- * mapping.
- */
-const LANGUAGE_ALIASES: Record<string, string> = {
-  ts: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  js: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  sh: "bash",
-  shell: "bash",
-  shellscript: "bash",
-  zsh: "bash",
-  py: "python",
-  rb: "ruby",
-  rs: "rust",
-  kt: "kotlin",
-  cs: "csharp",
-  "c#": "csharp",
-  h: "c",
-  cc: "cpp",
-  cxx: "cpp",
-  "c++": "cpp",
-  md: "markdown",
-  yml: "yaml",
-  txt: "plaintext",
-  text: "plaintext",
-  plain: "plaintext",
-};
-
-const EXTENSION_LANGUAGE: Record<string, string> = {
-  ts: "typescript",
-  tsx: "tsx",
-  mts: "typescript",
-  cts: "typescript",
-  js: "javascript",
-  jsx: "jsx",
-  mjs: "javascript",
-  cjs: "javascript",
-  json: "json",
-  sh: "bash",
-  bash: "bash",
-  zsh: "bash",
-  py: "python",
-  rb: "ruby",
-  go: "go",
-  rs: "rust",
-  java: "java",
-  kt: "kotlin",
-  c: "c",
-  h: "c",
-  cpp: "cpp",
-  cc: "cpp",
-  cxx: "cpp",
-  cs: "csharp",
-  css: "css",
-  scss: "scss",
-  less: "less",
-  html: "html",
-  xml: "xml",
-  md: "markdown",
-  markdown: "markdown",
-  yml: "yaml",
-  yaml: "yaml",
-  toml: "toml",
-  ini: "ini",
-  sql: "sql",
-  php: "php",
-  diff: "diff",
-  txt: "plaintext",
-};
-
-function normalizeLanguageId(language?: string): string | undefined {
-  const normalized = language
-    ?.trim()
-    .replace(/^language-/, "")
-    .replace(/^\./, "")
-    .toLowerCase();
-  if (!normalized) return undefined;
-  return LANGUAGE_ALIASES[normalized] ?? normalized;
-}
-
-/** The Shiki language id for a filename's extension, or `undefined`. */
-export function languageFromFilename(filename?: string): string | undefined {
-  if (!filename) return undefined;
-  const ext = filename.split(".").pop();
-  return normalizeLanguageId(
-    ext ? (EXTENSION_LANGUAGE[ext.toLowerCase()] ?? ext) : undefined,
-  );
-}
-
-/** Normalize a user/file-provided language id to the Shiki id this module uses. */
-export function resolveHighlighterLanguage(
-  language?: string,
-): string | undefined {
-  return normalizeLanguageId(language);
-}
 
 const highlighter = createHighlighterCoreSync({
   themes: [catppuccinLatte, catppuccinMocha],
@@ -189,7 +88,7 @@ function refreshLoadedLanguages(): void {
 }
 
 /** Whether a language id (or alias, e.g. `ts`) is already loaded and can be highlighted. */
-export function isLanguageSupported(language?: string): language is string {
+export function isLanguageSupported(language?: string): boolean {
   const resolved = resolveHighlighterLanguage(language);
   return resolved != null && resolved !== "plaintext" && loaded.has(resolved);
 }
