@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 import { gzipSync } from "node:zlib";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, relative } from "node:path";
+import { extname, join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isCompressibleWebAsset } from "../app/server/src/webStatic.ts";
 
-const distDir = new URL("../app/web/dist/", import.meta.url);
-const distPath = distDir.pathname;
+const distArg = process.argv[2];
+const distPath =
+  distArg ?? fileURLToPath(new URL("../app/web/dist/", import.meta.url));
 const assetDir = join(distPath, "assets");
 
-if (!existsSync(distPath) || !existsSync(assetDir)) {
-  console.error("app/web/dist is missing. Run `pnpm run build` first.");
+if (!existsSync(assetDir)) {
+  console.error(
+    distArg
+      ? `No assets directory in ${distArg}.`
+      : "app/web/dist is missing. Run `pnpm run build` first.",
+  );
   process.exit(1);
 }
 
@@ -22,11 +29,11 @@ function walk(dir) {
   return out;
 }
 
-function sizeInfo(path) {
+function sizeInfo(path, relativePath) {
   const raw = readFileSync(path);
   return {
     path,
-    relativePath: relative(distPath, path),
+    relativePath,
     bytes: statSync(path).size,
     gzipBytes: gzipSync(raw).length,
   };
@@ -50,9 +57,23 @@ function cachePolicyFor(relativePath) {
   return "5m + stale-while-revalidate";
 }
 
-const files = walk(distPath)
-  .map(sizeInfo)
-  .sort((a, b) => b.bytes - a.bytes);
+const files = [];
+let sidecarCount = 0;
+let sidecarBytes = 0;
+for (const path of walk(distPath)) {
+  const relativePath = relative(distPath, path).split(sep).join("/");
+  // Match the server's reserved sidecar URLs, not all compressed downloads.
+  if (
+    (relativePath.endsWith(".br") || relativePath.endsWith(".gz")) &&
+    isCompressibleWebAsset(`/${relativePath.slice(0, -3)}`)
+  ) {
+    sidecarCount++;
+    sidecarBytes += statSync(path).size;
+  } else {
+    files.push(sizeInfo(path, relativePath));
+  }
+}
+files.sort((a, b) => b.bytes - a.bytes);
 const js = files.filter((file) => extname(file.path) === ".js");
 const css = files.filter((file) => extname(file.path) === ".css");
 const html = files.filter((file) => extname(file.path) === ".html");
@@ -64,6 +85,7 @@ const publicAssets = files.filter(
 
 console.log("Web production build measurement");
 console.log("================================");
+console.log("Logical assets (gzip sizes are estimates)");
 console.log(`Total files:      ${files.length}`);
 console.log(`Total raw:        ${formatBytes(sum(files, "bytes"))}`);
 console.log(`Total gzip:       ${formatBytes(sum(files, "gzipBytes"))}`);
@@ -75,6 +97,11 @@ console.log(
 );
 console.log(
   `HTML raw / gzip:  ${formatBytes(sum(html, "bytes"))} / ${formatBytes(sum(html, "gzipBytes"))}`,
+);
+console.log("");
+
+console.log(
+  `Precompressed sidecars on disk: ${sidecarCount} files, ${formatBytes(sidecarBytes)} additional`,
 );
 console.log("");
 
