@@ -513,6 +513,32 @@ test("V-W1 (f): each refusal shows its fixed text, never the gateway's; an unkno
   act(() => view.root.unmount());
 });
 
+test.each(["constructor", "toString", "__proto__", "something_new"])(
+  "V-W1 (f): inherited or unknown refusal code %s shows generic text without rendering gateway data",
+  async (error) => {
+    const view = await render();
+    await openAdd("Refused");
+    await fill("url", "https://llm.example.test/v1");
+    await fill("key", KEY);
+    saveAnswer = () =>
+      Promise.resolve(
+        json(500, {
+          error,
+          message: "GATEWAY-TEXT-T1617",
+        }),
+      );
+    await click(dialogButton("Add account"));
+    expect(dialog()).not.toBeNull();
+    expect(input("key")?.value).toBe("");
+    expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain(
+      COMPAT_SAVE_FAILED_TEXT,
+    );
+    expect(document.body.textContent).not.toContain("GATEWAY-TEXT-T1617");
+    expect(document.body.textContent).not.toContain(KEY);
+    act(() => view.root.unmount());
+  },
+);
+
 test("V-W1 (g): an unconfirmed create closes the form, says it may still complete, reloads once and never resends", async () => {
   saveAnswer = () => Promise.resolve(json(503, { error: "vault_unavailable" }));
   const view = await render();

@@ -95,7 +95,9 @@ export const COMPAT_SAVE_FAILED_TEXT =
 
 function refusalText(err: unknown): string {
   const code = err instanceof GatewayApiError ? err.code : undefined;
-  return (code && REFUSAL_TEXT[code]) || COMPAT_SAVE_FAILED_TEXT;
+  const text =
+    code && Object.hasOwn(REFUSAL_TEXT, code) ? REFUSAL_TEXT[code] : undefined;
+  return typeof text === "string" ? text : COMPAT_SAVE_FAILED_TEXT;
 }
 
 export function GatewayCompatDialog({
