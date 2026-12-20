@@ -404,10 +404,12 @@ snapshot is.
   descriptor it sent, up to eight outstanding offers, including the URL. Those
   offers can retain up to eight extra ranges after eviction, replacement or
   invalidation. At capacity, new requests still go out without optional
-  descriptors. A matching splice consumes one offer, `ready` ends the URL offer,
-  and a lost socket retires the rest. A window or an error cannot reliably
-  identify its request, so it does not release a promise. Queued commands offer
-  a base only when sent.
+  descriptors. An accepted or declined base echoed in a snapshot consumes one
+  exact matching offer. `ready` ends the URL offer, and a lost socket retires
+  the rest. A window without a declined-base echo, or an uncorrelated error,
+  does not release any command offer. Queued commands offer a base only when
+  sent. See the
+  [snapshot wire contract](../../../docs/session-loading.md#timeline-cache-replies).
 
 A direct session link starts the optional timeline read during the first render.
 A session row tap can start it before navigation. Boot, warm and load share an

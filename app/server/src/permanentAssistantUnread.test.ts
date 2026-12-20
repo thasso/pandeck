@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, expect, test, vi } from "vitest";
-import { SESSION_READ_DWELL_MS, type ServerMessage } from "@assistant/shared";
+import {
+  SESSION_READ_DWELL_MS,
+  type ClientMessage,
+  type ServerMessage,
+} from "@assistant/shared";
+import { describeTimelineCache } from "@assistant/shared/runtime";
+import { parseServerFrame } from "./test/serverFrames.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "pa-unread-"));
 process.env.ASSISTANT_CWD = tmp;
@@ -19,6 +25,7 @@ const { mergedSessionList } = await import("./harnesses/sessionList.ts");
 const { hub } = await import("./hub.ts");
 const { harnessRegistry } = await import("./harnesses/registry.ts");
 const { Connection } = await import("./connection.ts");
+const { SessionLogStore } = await import("./session/log/store.ts");
 let counter = 0;
 const ids: string[] = [];
 function seed(updatedAt = 100) {
@@ -192,6 +199,81 @@ test("opening PA uses read dwell and publishes only its scalar unread state", as
       sessionId: id,
     });
     expect(connection.viewingSessionId()).toBeUndefined();
+  } finally {
+    connection.dispose();
+  }
+});
+
+test("URL, load and Personal Assistant replies echo only the offer each snapshot answers", async () => {
+  const id = seed();
+  const log = new SessionLogStore().open(id);
+  log.append({
+    type: "message",
+    role: "user",
+    origin: { kind: "human" },
+    content: [{ type: "text", text: "A stored Assistant session" }],
+  });
+  const rows = log.clientTimeline({ lazyBodies: true });
+  const current = describeTimelineCache(rows);
+  const stale = { ...current, fingerprint: "stale" };
+  const sent: ServerMessage[] = [];
+  const connection = new Connection(
+    {
+      OPEN: 1,
+      readyState: 1,
+      send: (frame: string | Buffer) => sent.push(parseServerFrame(frame)),
+    } as unknown as ConstructorParameters<typeof Connection>[0],
+    {
+      sessionId: id,
+      timelineCache: stale,
+    },
+  );
+  const snapshot = () => {
+    const message = sent.find((frame) => frame.type === "snapshot");
+    expect(message?.snapshot.sessionId).toBe(id);
+    return message!.snapshot;
+  };
+  try {
+    await connection.init();
+    expect(sent.findIndex((frame) => frame.type === "snapshot")).toBeLessThan(
+      sent.findIndex((frame) => frame.type === "ready"),
+    );
+    expect(snapshot()).toMatchObject({
+      timelineRejectedBase: stale,
+      timeline: rows,
+    });
+    expect(snapshot()).not.toHaveProperty("timelineBase");
+    for (const command of [
+      { type: "loadSession", id },
+      { type: "openPermanentAssistant" },
+    ] satisfies ClientMessage[]) {
+      for (const offer of [stale, current]) {
+        sent.length = 0;
+        await connection.handle({ ...command, timelineCache: offer });
+        if (offer === stale) {
+          expect(snapshot()).toMatchObject({
+            timelineRejectedBase: stale,
+            timeline: rows,
+          });
+          expect(snapshot()).not.toHaveProperty("timelineBase");
+        } else {
+          expect(snapshot()).toMatchObject({
+            timelineBase: current,
+            timeline: [],
+          });
+          expect(snapshot()).not.toHaveProperty("timelineRejectedBase");
+        }
+        if (command.type === "openPermanentAssistant") {
+          expect(
+            sent.findIndex((frame) => frame.type === "snapshot"),
+          ).toBeLessThan(
+            sent.findIndex(
+              (frame) => frame.type === "permanentAssistantOpened",
+            ),
+          );
+        }
+      }
+    }
   } finally {
     connection.dispose();
   }

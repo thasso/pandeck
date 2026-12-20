@@ -9224,10 +9224,16 @@ export function useAssistant({
         const id = msg.snapshot.sessionId;
         const startupView = startupSessionIdRef.current === id;
         startupSessionIdRef.current = null;
-        const { timelineBase } = msg.snapshot;
+        const { timelineBase, timelineRejectedBase } = msg.snapshot;
         const base = timelineBase
           ? timelineCache.takeBase(id, timelineBase)
           : undefined;
+        // A decline settles one offer, not the contents of the window. An
+        // unmarked window may be unrelated to any offer, even for this id.
+        const invalidatedOffer =
+          !timelineBase && timelineRejectedBase
+            ? timelineCache.finishOffer(id, timelineRejectedBase)?.invalidated
+            : base?.invalidated;
         const expanded = expandTimelineSnapshot(msg.snapshot, base?.record);
         if (!expanded) {
           // The matching local range is unavailable or corrupt, or the splice
@@ -9248,7 +9254,7 @@ export function useAssistant({
         if (startupView) cancelPendingSessionLoad(id);
         // Pin on arrival; warm reads can land before React commits the view.
         timelineCache.setView(id);
-        const record = base?.invalidated
+        const record = invalidatedOffer
           ? null
           : cacheRecordForSnapshot(expanded);
         if (record) {

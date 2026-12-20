@@ -33,8 +33,9 @@ type MemorySlot = {
 
 // A hook keeps eight reusable ranges (including its viewed/retained session).
 // Up to eight unanswered offers may keep otherwise retired ranges alive. The
-// wire echoes an accepted base, but a window or error need not identify which
-// request it answered. Never trade a promise for another optional descriptor.
+// wire echoes an accepted or rejected base. An unmarked window or error does
+// not identify which request it answered. Never trade a promise for another
+// optional descriptor.
 const OFFER_LIMIT = 8;
 
 export class SessionTimelineMemoryCache {
@@ -112,6 +113,17 @@ export class SessionTimelineMemoryCache {
     sessionId: string,
     descriptor: TimelineCacheDescriptor,
   ): MemorySlot | undefined {
+    const offered = this.finishOffer(sessionId, descriptor);
+    if (offered) return offered;
+    const key = this.touch(sessionId);
+    return key === undefined ? undefined : this.slots.get(key);
+  }
+
+  /** One exact echo ends one offer. The URL reply precedes command replies. */
+  finishOffer(
+    sessionId: string,
+    descriptor: TimelineCacheDescriptor,
+  ): MemorySlot | undefined {
     const matches = (key: number) => {
       const { record } = this.slots.get(key)!;
       return (
@@ -131,8 +143,7 @@ export class SessionTimelineMemoryCache {
       this.prune();
       return slot;
     }
-    const key = this.touch(sessionId);
-    return key === undefined ? undefined : this.slots.get(key);
+    return undefined;
   }
 
   endStartup(): void {

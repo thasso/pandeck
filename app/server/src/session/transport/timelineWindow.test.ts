@@ -335,7 +335,9 @@ test("reaching the session start ends with a zero-seed range", () => {
 test("a cached RANGE earns the tail-only answer", () => {
   const log = longLog();
   const full = log.clientTimeline({ lazyBodies: true });
-  const windowStart = attach(log).timelineStart;
+  const unsolicited = attach(log);
+  assert.ok(!Object.hasOwn(unsolicited, "timelineRejectedBase"));
+  const windowStart = unsolicited.timelineStart;
   const cachedRange = full.slice(windowStart);
 
   const tailOnly = attach(log, describeTimelineCache(cachedRange, windowStart));
@@ -350,17 +352,24 @@ test("a cached RANGE earns the tail-only answer", () => {
     describeTimelineCache(cachedRange, windowStart),
     "the accepted anchor is echoed for the client's splice check",
   );
+  assert.ok(!Object.hasOwn(tailOnly, "timelineRejectedBase"));
   assert.ok(
     tailOnly.turnStatsSeed,
     "the seed follows the RENDERED start, not the sent tail",
   );
 
   // A corrupt anchor is never spliced: it falls back to a fresh window.
-  const corrupt = attach(log, {
+  const stale = {
     ...describeTimelineCache(cachedRange, windowStart),
     fingerprint: "bogus",
-  });
-  assert.equal(corrupt.timelineBase, undefined, "no anchor was accepted");
+  };
+  const corrupt = attach(log, stale);
+  assert.ok(!Object.hasOwn(corrupt, "timelineBase"), "no anchor was accepted");
+  assert.deepEqual(
+    corrupt.timelineRejectedBase,
+    stale,
+    "the rejected offer is echoed exactly",
+  );
   assert.equal(
     corrupt.timelineStart,
     windowStart,
@@ -368,14 +377,15 @@ test("a cached RANGE earns the tail-only answer", () => {
   );
 
   // An anchor claiming a range the projection does not have, likewise.
-  const outOfRange = attach(log, {
-    ...describeTimelineCache(cachedRange, windowStart + 5),
-  });
+  const misplaced = describeTimelineCache(cachedRange, windowStart + 5);
+  const outOfRange = attach(log, misplaced);
   assert.equal(outOfRange.timelineStart, windowStart);
+  assert.deepEqual(outOfRange.timelineRejectedBase, misplaced);
 
   // The client's "my local copy is gone" empty descriptor is a MISS, so it is
   // answered with a window rather than the full timeline it used to get.
   const empty = attach(log, describeTimelineCache([]));
+  assert.ok(!Object.hasOwn(empty, "timelineRejectedBase"));
   assert.equal(empty.timelineStart, windowStart);
   assert.ok(empty.turnStatsSeed, "and it is seeded like any other window");
 });
@@ -487,7 +497,9 @@ test("an UNRENDERABLE cached range is dropped, not honoured", () => {
     "and on its own it renders nothing",
   );
 
-  const poisoned = attach(log, describeTimelineCache(orphanRange, 2));
+  const orphanBase = describeTimelineCache(orphanRange, 2);
+  const poisoned = attach(log, orphanBase);
+  assert.deepEqual(poisoned.timelineRejectedBase, orphanBase);
   assert.equal(
     poisoned.timelineBase,
     undefined,

@@ -438,6 +438,12 @@ export interface ClientSessionSnapshot {
   totalEntryCount: number;
   /** Cached range the server accepted; the browser prepends its own rows to it. */
   timelineBase?: TimelineCacheDescriptor;
+  /**
+   * Exact non-empty offer declined by the server, for releasing its pin only.
+   * The timeline is a standalone window. Never sent together with
+   * `timelineBase`, or in reply to a missing or empty descriptor.
+   */
+  timelineRejectedBase?: TimelineCacheDescriptor;
   /** Anchor the browser persists for the range it renders after reconstruction. */
   timelineCache?: TimelineCacheDescriptor;
   /**

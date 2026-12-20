@@ -151,6 +151,20 @@ Together those take a cold open of the heaviest session in this data set from
 is reading and parsing the log file itself (~5ms/MB; the median session's log is
 0.29 MB and the p99 is 5.35 MB); a session already resident answers in ~40ms.
 
+## Timeline cache replies
+
+A view requested by the socket URL, `loadSession` or `openPermanentAssistant`
+may offer a cached timeline range. A `snapshot` that accepts the offer echoes it
+as `timelineBase` and sends the entries after that range. A snapshot that
+rejects a non-empty offer echoes its exact descriptor as `timelineRejectedBase`
+and sends a standalone window. The two fields are mutually exclusive. A snapshot
+without an offer, or answering the empty recovery descriptor, has neither. The
+startup snapshot on the URL path still precedes `ready`.
+
+The rejected descriptor only releases the matching offer for that session. It is
+never part of the window's splice or validation. The separate `timelineCache`
+descriptor still describes the range that the browser renders.
+
 ## Tool card bodies
 
 `ToolResult.cardPayload` is serialized JSON for the browser, never model
