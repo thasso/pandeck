@@ -248,7 +248,15 @@ local token. A GitHub review discussion Watch
 ([GitHub review discussion replies](watches.md#github-review-discussion-replies))
 reads only that list, `GET /user` and the pull request on the same lane: one
 list per pull request group, shared across the discussions it follows. Its
-create and delivery need no other route, and it never writes to GitHub.
+create and delivery need no other route, and it never writes to GitHub. The
+review discussion resolution reads
+([Review discussion resolution reads](pull-requests.md#review-discussion-resolution-reads))
+use the same lane and routes the edge already allows: the original-comment
+lookup as a `graphql.query` repository read and the state as the exact
+`graphql.reviewThread` document. They add no route, gateway policy or forwarded
+header. A discussion resolution Watch
+([GitHub review discussion resolution](watches.md#github-review-discussion-resolution))
+reads only these, `GET /user` and the pull request, and never writes to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
