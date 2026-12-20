@@ -105,7 +105,7 @@ export const githubCommentRefuse: GithubGraphqlRefuse = (kind, retryAt) =>
  * Who wrote a comment: a User with a numeric account ID, GitHub's `Bot`
  * type, or anything else (no author, a User without an ID, another actor).
  */
-export type GithubCommentAuthor =
+type GithubCommentAuthor =
   { kind: "user"; accountId: number } | { kind: "bot" } | { kind: "other" };
 
 /** One general comment as a check keeps it, transiently. */

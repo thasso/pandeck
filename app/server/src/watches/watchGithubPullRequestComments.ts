@@ -81,7 +81,7 @@ function savedLocator(source: unknown): boolean {
  * match would count another account, so a damaged Watch fails alone and
  * never adopts the account, pull request or author of today.
  */
-export function savedPullRequestCommentDefinition(
+function savedPullRequestCommentDefinition(
   definition: GithubPullRequestCommentWatchDefinition,
 ): boolean {
   const saved = record(definition);
