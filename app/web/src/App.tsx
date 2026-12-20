@@ -2005,6 +2005,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const historyBack = canGoBack();
   const historyForward = canGoForward();
   const backHref = backEntryHref();
+  const backIsObjectScreen =
+    backHref !== undefined && !isSectionIndexRoute(parseRoute(backHref));
   const sectionPath = sectionIndexPath(sidebarSection);
   const documentClose = documentNavigation?.close;
   const edgeSwipe = useMemo(
@@ -2014,18 +2016,20 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         canBack: historyBack,
         canForward: historyForward,
         backHref,
+        backIsObjectScreen,
         sectionPath,
         browserScreen,
         documentRoute,
         documentClose,
         back: goBack,
         forward: goForward,
-        replaceWithSection: () => navigate(sectionPath, { replace: true }),
+        toSection: () => navigate(sectionPath),
       }),
     [
       historyBack,
       historyForward,
       backHref,
+      backIsObjectScreen,
       sectionPath,
       browserScreen,
       documentRoute,

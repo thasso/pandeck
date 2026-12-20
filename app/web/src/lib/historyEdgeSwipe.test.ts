@@ -3,7 +3,7 @@ import { historyEdgeSwipe } from "./historyEdgeSwipe.ts";
 
 const back = () => {};
 const forward = () => {};
-const replaceWithSection = () => {};
+const toSection = () => {};
 const documentClose = () => {};
 
 /** An object screen in the native shell with no history either way. */
@@ -13,13 +13,14 @@ function plan(overrides: Partial<Parameters<typeof historyEdgeSwipe>[0]>) {
     canBack: false,
     canForward: false,
     backHref: undefined,
+    backIsObjectScreen: false,
     sectionPath: "/tasks",
     browserScreen: false,
     documentRoute: false,
     documentClose: undefined,
     back,
     forward,
-    replaceWithSection,
+    toSection,
     ...overrides,
   });
 }
@@ -57,9 +58,49 @@ describe("historyEdgeSwipe", () => {
     expect(swipe?.back?.revealsLeft).toBe(false);
   });
 
+  it("hands the list's object back from the trailing edge", () => {
+    // The list's Back button (or the no-history fallback) pushed the list over
+    // the object, so the object is BEHIND it: the trailing edge returns there,
+    // and the leading edge, which would reach the same entry, stays unarmed.
+    expect(
+      plan({
+        browserScreen: true,
+        canBack: true,
+        backHref: "/tasks/7",
+        backIsObjectScreen: true,
+      }),
+    ).toEqual({ back: undefined, forward: { onNavigate: back } });
+  });
+
+  it("keeps real Forward on the list when something is ahead", () => {
+    // Arrived by history Back: the object is ahead, and whatever is behind is
+    // still the leading edge's.
+    expect(
+      plan({
+        browserScreen: true,
+        canBack: true,
+        canForward: true,
+        backHref: "/tasks/3",
+        backIsObjectScreen: true,
+      }),
+    ).toEqual({
+      back: { onNavigate: back, revealsLeft: false },
+      forward: { onNavigate: forward },
+    });
+  });
+
+  it("does not return to another list from the trailing edge", () => {
+    expect(
+      plan({ browserScreen: true, canBack: true, backHref: "/schedules" }),
+    ).toEqual({
+      back: { onNavigate: back, revealsLeft: false },
+      forward: undefined,
+    });
+  });
+
   it("leaves an object screen with no history for its section list", () => {
     expect(plan({})?.back).toEqual({
-      onNavigate: replaceWithSection,
+      onNavigate: toSection,
       revealsLeft: true,
     });
   });

@@ -853,8 +853,13 @@ function SidebarImpl({
     actions,
   });
 
+  // Desktop only, like every producer of the token. This effect also runs on
+  // MOUNT, and a phone mounts the browser afresh each time its screen opens:
+  // focusing the first row there scrolls it into view (WebKit honours that
+  // even for an off-screen row) and wipes out the position `useListScroll`
+  // has just restored.
   useEffect(() => {
-    if (focusToken === undefined || section !== "sessions") return;
+    if (mobile || focusToken === undefined || section !== "sessions") return;
     const container = containerRef.current;
     if (!container) return;
     // Prefer the active row so keyboard users land on what they were viewing.
@@ -864,7 +869,7 @@ function SidebarImpl({
     const target =
       active ?? container.querySelector<HTMLElement>("[data-session-row]");
     if (target) target.focus({ preventScroll: false });
-  }, [focusToken, section]);
+  }, [focusToken, section, mobile]);
 
   // Sections and actions are one flat, user-ordered row: same slot width, same
   // treatment. Only the handler differs, and only the assistant's label is dynamic.

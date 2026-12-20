@@ -1503,10 +1503,17 @@ still be moved.
   somewhere to go, only where the app owns the edges (`lib/nativeShell.ts`), and
   only in mobile layout. Back with no app history behind it (a deep link, a
   notification tap, a cold launch) still leaves an object screen: a document by
-  its own Close, anything else for the selected section's list, REPLACING the
-  entry so the next pull does not bring the screen straight back. A list screen
-  with nothing behind it arms no Back, and Forward with nothing ahead leaves its
-  edge alone. The rules are `lib/historyEdgeSwipe.ts`, and the leaving screen
+  its own Close, anything else for the selected section's list, PUSHED so the
+  list can hand the screen back. A list screen with nothing behind it arms no
+  Back, and Forward with nothing ahead leaves its edge alone — with one
+  exception. The list is the leftmost screen, and its Back button (like that
+  fallback) pushes the list over the object rather than stepping back to it, so
+  the object you left lies BEHIND the list, not ahead of it. With nothing ahead
+  and an object screen behind, the list's trailing edge returns to that object
+  (one step back, the transcript or page where you left it), and its leading
+  edge, which would only reach the same entry, stays unarmed. The browser screen
+  is a screen like any other here, not a panel stacked over one, so the gesture
+  drags it. The rules are `lib/historyEdgeSwipe.ts`, and the leaving screen
   stays off-canvas until a traversal's `popstate` lands.
 - Nothing stacked over the screen may be dragged out from under: a modal sheet,
   dialog or popover owns the finger that touches it, and its own dismissal is

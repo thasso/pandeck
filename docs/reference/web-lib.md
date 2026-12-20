@@ -1134,7 +1134,8 @@ capability logic.
   lands, which is what keeps the pulled screen off-canvas until then.
 - `historyEdgeSwipe.ts` owns the rules for the phone's screen-edge history pulls
   (`ui-shell.md`, Small Screens): which edge is armed, where a no-history Back
-  goes instead, and when the section list may be revealed. Pure and unit-tested;
+  goes instead, when the list's trailing edge hands back the object it was
+  opened over, and when the section list may be revealed. Pure and unit-tested;
   `App.tsx` feeds it and hands the result to `AppShell`.
 - `toolOutput.ts` owns the pure parsers behind the native tool bodies:
   `parseNumberedFileOutput` (lift a `cat -n` gutter out of `read` output,
