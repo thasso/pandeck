@@ -98,6 +98,7 @@ jobs:
           pnpm run test:release
           pnpm run test:package-config-secrets
           node --test scripts/run-engine-contract.test.mjs
+          node --test scripts/measure-web-build.test.mjs
           pnpm --filter @assistant/shared test
 
       - name: Build
