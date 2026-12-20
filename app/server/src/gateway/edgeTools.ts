@@ -56,6 +56,8 @@ interface McpCaller {
 }
 
 type ToolCaller = McpCaller & {
+  /** A client that supports card payloads explicitly asked for one. */
+  cardPayload?: true;
   /** Aborts when the client cancels the call or its connection ends. */
   signal?: AbortSignal;
   /**
@@ -138,6 +140,7 @@ export type ToolAnswer =
   | {
       ok: true;
       text: string;
+      cardPayload?: string;
       file?: {
         name: string;
         mimeType: string;

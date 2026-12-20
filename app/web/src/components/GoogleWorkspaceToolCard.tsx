@@ -93,6 +93,7 @@ type CalendarEvent = {
   conferenceLinks?: ConferenceLink[];
   attachments?: CalendarAttachment[];
   meetRecords?: MeetRecord[];
+  meetDetailsNotLoaded?: boolean;
 };
 
 type CalendarAttachment = {
@@ -491,6 +492,11 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
               title={event.title || "(untitled)"}
               href={event.htmlLink}
             />
+            {event.meetDetailsNotLoaded === true && (
+              <div className="mt-0.5 text-muted-foreground">
+                Meet details didn't load
+              </div>
+            )}
             {event.location && <LocationLine location={event.location} />}
           </TableCell>
           <TableCell className="text-center align-top">
@@ -500,14 +506,14 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
             <MeetingLinkIcon event={event} />
           </TableCell>
           <TableCell className="text-center align-top">
-            {withheld ? (
+            {event.meetDetailsNotLoaded === true ? null : withheld ? (
               <span className="text-muted-foreground">not shown</span>
             ) : (
               <MinutesIcon links={minutesLinks} />
             )}
           </TableCell>
           <TableCell className="text-center align-top">
-            {withheld ? (
+            {event.meetDetailsNotLoaded === true ? null : withheld ? (
               <span className="text-muted-foreground">not shown</span>
             ) : (
               <AttendanceIcon records={meetRecords} />

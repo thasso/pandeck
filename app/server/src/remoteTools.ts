@@ -258,7 +258,7 @@ export type RemoteToolDescriptor =
 
 /** The edge's answer to one call, as the link decodes it. */
 export type RemoteToolAnswer =
-  | { ok: true; text: string }
+  | { ok: true; text: string; cardPayload?: string }
   | {
       ok: false;
       code:
@@ -403,6 +403,7 @@ export interface RemoteToolPort {
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    options?: { cardPayload?: true },
   ): Promise<RemoteToolAnswer>;
   /**
    * A write's proposal; nothing is written. `uploads` declares the frozen

@@ -1,7 +1,7 @@
 /**
  * Calendar literals: small answers retain their original payload after compact
- * serialization. The Task-1618 render fixture deliberately needs reduction
- * and a continuation, and the request traces now follow the raw scan.
+ * serialization. The full render fixture fits in one card, separate from
+ * the model's compact digest.
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -35,6 +35,11 @@ vi.mock("../../userProfile.ts", async (importOriginal) => ({
 }));
 
 import * as L from "../../test/googleReadLiterals.ts";
+import {
+  CALENDAR_CARD_GUIDANCE,
+  CALENDAR_CARD_ROW_FIELDS,
+  CALENDAR_FIRST_EVENT_CONTINUATION,
+} from "../../test/googleCalendarCardFixture.ts";
 import {
   GOOGLE_500_BODY,
   GOOGLE_TEST_DATE,
@@ -84,96 +89,44 @@ describe("google_calendar_list_events literals", () => {
 
   test("render: true with Meet records and artifacts", async () => {
     const stub = stubGoogleFetch();
-    expect(
-      Buffer.byteLength(JSON.stringify(JSON.parse(L.CALENDAR_RENDER))),
-    ).toBe(8591);
-    const text = await resultText({ date: GOOGLE_TEST_DATE, render: true });
-    const answer = JSON.parse(text);
-    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4244);
-    expect(answer).toMatchObject({
-      detailLevel: "full",
-      renderRequested: true,
-      eventCount: 2,
-      truncated: true,
-      offset: 0,
-      firstEventNumber: 1,
-      nextOffset: 2,
-      omittedEventCount: 1,
-      moreBeyondFetched: false,
-      continuation:
-        "Showing events 1–2 to stay within the tool output limit. For the next events, call again with exactly the same arguments plus offset=2; if this was a rendered card, keep render:true so the next card follows. Events can repeat or be skipped if the calendar changes between calls.",
-      reducedFields: [
-        "artifactSummary",
-        "attendeeSummary",
-        "attendees",
-        "created",
-        "creator",
-        "destination",
-        "documentId",
-        "durationSeconds",
-        "end",
-        "endTime",
-        "endTimeZone",
-        "eventType",
-        "exportUri",
-        "iCalUID",
-        "iconLink",
-        "markdownLink",
-        "matchReason",
-        "meet",
-        "name",
-        "organizer",
-        "originalStartTime",
-        "overlap",
-        "overlapSeconds",
-        "participantCount",
-        "participantSessions",
-        "participants",
-        "recurrence",
-        "recurringEventId",
-        "start",
-        "startTime",
-        "startTimeZone",
-        "transparency",
-        "updated",
-        "visibility",
-      ],
-      events: [
-        { id: "ev-offsite" },
-        {
-          id: "ev-planning",
-          description: "Agenda: roadmap\nSecond line",
-          meetRecords: [
-            {
-              participants: [
-                { displayName: "Ada Example" },
-                { displayName: "Guest Caller" },
-              ],
-              artifacts: [
-                { kind: "transcript", state: "FILE_GENERATED" },
-                { kind: "recording", state: "FILE_GENERATED" },
-              ],
-            },
-          ],
-        },
-      ],
-    });
-    expect(answer.events[1]).not.toHaveProperty("descriptionShortened");
-    expect(answer.events[1].meetRecords[0]).not.toHaveProperty(
-      "participantsOmitted",
+    const result = await tool.execute(
+      { date: GOOGLE_TEST_DATE, render: true },
+      context,
     );
+    expect(result.cardPayload).toBe(
+      JSON.stringify(JSON.parse(L.CALENDAR_RENDER)),
+    );
+    const first = result.content[0];
+    if (first?.type !== "text") throw new Error("Missing Calendar digest");
+    expect(Buffer.byteLength(first.text)).toBeLessThanOrEqual(4_244);
+    const digest = JSON.parse(first.text);
+    expect(digest).toMatchObject({
+      cardShown: true,
+      eventCount: 3,
+      presentationGuidance: CALENDAR_CARD_GUIDANCE,
+      rowFields: CALENDAR_CARD_ROW_FIELDS,
+      days: {
+        "2026-07-06": [
+          ["all-day", "all-day", "Offsite", null, "", 0],
+          ["10:00", "11:00", "Team planning", "accepted", "MNR", 3],
+          ["15:00", "15:30", "Vendor call", "declined", "M", 1],
+        ],
+      },
+    });
+    expect(digest).not.toHaveProperty("truncated");
+    expect(result.details).toEqual(digest);
     expect(stub.requestLines()).toBe(L.CALENDAR_RENDER_REQUESTS);
     expectRouted(stub);
 
-    const tail = JSON.parse(
-      await resultText({ date: GOOGLE_TEST_DATE, render: true, offset: 2 }),
+    const page = JSON.parse(
+      await resultText({ date: GOOGLE_TEST_DATE, render: true, maxResults: 1 }),
     );
-    expect(tail).toMatchObject({
-      offset: 2,
-      firstEventNumber: 3,
-      events: [{ id: "ev-vendor" }],
+    expect(page).toMatchObject({
+      nextOffset: 1,
+      continuation: CALENDAR_FIRST_EVENT_CONTINUATION,
+      presentationGuidance: CALENDAR_CARD_GUIDANCE,
+      rowFields: CALENDAR_CARD_ROW_FIELDS,
     });
-    expect(tail).not.toHaveProperty("truncated");
   });
 
   test("includeMeetRecords with a transcripts listing failure", async () => {

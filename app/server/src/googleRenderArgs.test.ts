@@ -6,6 +6,7 @@ import { prepareMeetRecordsRead } from "./googleMeetRead.ts";
 import {
   expandRenderArgs,
   GOOGLE_CARD_RENDER_TOOLS,
+  renderedGoogleAnswer,
 } from "./googleRenderArgs.ts";
 
 const withoutParams = ({ params: _params, ...read }: { params: unknown }) =>
@@ -19,20 +20,32 @@ test("render expansion agrees with the independent local prepare cores", () => {
     "standard",
     "full",
   ] as const) {
-    for (const overrides of [{}, { includeMeetRecords: false }]) {
+    for (const overrides of [
+      {},
+      { includeMeetRecords: false },
+      { maxResults: 7 },
+    ]) {
       const params = {
         date: "2026-07-06",
         ...(detailLevel === undefined ? {} : { detailLevel }),
         ...overrides,
         render: true,
       };
-      expect(withoutParams(prepareCalendarEventsRead(params, "UTC"))).toEqual(
+      const expanded = expandRenderArgs("google_calendar_list_events", params);
+      expect(
         withoutParams(
-          prepareCalendarEventsRead(
-            expandRenderArgs("google_calendar_list_events", params),
-            "UTC",
-          ),
+          prepareCalendarEventsRead(params, "UTC", { cardMode: true }),
         ),
+      ).toEqual(
+        withoutParams(
+          prepareCalendarEventsRead(expanded, "UTC", { cardMode: true }),
+        ),
+      );
+      expect(withoutParams(prepareCalendarEventsRead(expanded, "UTC"))).toEqual(
+        {
+          ...withoutParams(prepareCalendarEventsRead(params, "UTC")),
+          maxResults: overrides.maxResults ?? 100,
+        },
       );
     }
     for (const participantFilter of [undefined, "Ada"]) {
@@ -52,6 +65,12 @@ test("render expansion agrees with the independent local prepare cores", () => {
       );
     }
   }
+});
+
+test("the remote presentation adapter leaves a card digest byte-identical", () => {
+  const text =
+    ' {"cardShown":true,"renderRequested":false,"presentationGuidance":"Keep this"}\n';
+  expect(renderedGoogleAnswer(text)).toBe(text);
 });
 
 test("every expanded flag is accepted by the edge schema", () => {

@@ -13,6 +13,7 @@ import {
   reduceAssistantState,
 } from "../../hooks/useAssistant.ts";
 import { renderToolBlock, type ToolBlock } from "./registry.tsx";
+import busyWeek from "./calendarBusyWeek.fixture.json";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -238,6 +239,29 @@ function hydrateDurable(
 }
 
 describe("card payloads through the production tool registry", () => {
+  it("renders the 39-event busy-week payload as one complete Calendar card", async () => {
+    const state = apply(
+      snapshot([
+        assistant,
+        {
+          ...result,
+          content: [{ type: "text", text: JSON.stringify(busyWeek.digest) }],
+          cardPayload: JSON.stringify(busyWeek.card),
+        },
+      ]),
+    );
+    await render(tool(state));
+    expect(container.querySelectorAll("table")).toHaveLength(1);
+    expect(container.querySelectorAll("tbody > tr")).toHaveLength(39);
+    expect(container.textContent).toContain("39 events");
+    expect(container.textContent).not.toMatch(
+      /Events 1–|More events|continues from event/,
+    );
+    expect(
+      container.querySelectorAll('tbody a[href*="calendar/event?eid="]'),
+    ).toHaveLength(39);
+    expect(container.textContent).not.toContain("cardShown");
+  });
   it("renders an inline payload in the live or durable result, with tools hidden", async () => {
     const live = liveCompletion(calendar);
     expect(tool(live)).toMatchObject({

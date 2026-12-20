@@ -58,7 +58,10 @@ import {
   isIntegrationFailure,
   decodePrepareAnswer,
   decodeToolApply,
+  decodeToolCall,
+  decodeToolAnswer,
   decodeToolPrepare,
+  TOOL_CARD_PAYLOAD_MINOR,
   decodeGithubPatStatusAnswer,
   decodeGoogleStatusAnswer,
   decodeIntegration,
@@ -98,9 +101,45 @@ function invalidParams(run: () => unknown): void {
   expect((thrown as WorkerMethodError).code).toBe("invalid_params");
 }
 
+describe("tool card payloads (1.21)", () => {
+  test("opts in only on JSON true, and not via tool arguments or prepare", () => {
+    expect(TOOL_CARD_PAYLOAD_MINOR).toBe(21);
+    const name = "google_calendar_list_events";
+    for (const cardPayload of [false, null, "true", 1, {}])
+      expect(decodeToolCall({ json: { name, cardPayload } })).toEqual({
+        name,
+        args: {},
+      });
+    expect(decodeToolCall({ json: { name, cardPayload: true } })).toEqual({
+      name,
+      args: {},
+      cardPayload: true,
+    });
+    expect(
+      decodeToolCall({ json: { name, args: { cardPayload: true } } }),
+    ).toEqual({ name, args: { cardPayload: true } });
+    expect(decodeToolPrepare({ json: { name, cardPayload: true } })).toEqual({
+      name,
+      args: {},
+    });
+  });
+
+  test("takes a string if requested and drops unsolicited data regardless of shape", () => {
+    const base = { ok: true, text: "{}" };
+    const payload = { json: { ...base, cardPayload: '{"events":[]}' } };
+    expect(decodeToolAnswer(payload)).toEqual(base);
+    expect(decodeToolAnswer(payload, { cardPayload: true })).toEqual(
+      payload.json,
+    );
+    const malformed = { json: { ...base, cardPayload: {} } };
+    expect(decodeToolAnswer(malformed, { cardPayload: false })).toEqual(base);
+    expect(() => decodeToolAnswer(malformed, { cardPayload: true })).toThrow();
+  });
+});
+
 describe("the version", () => {
-  test("is 1.20; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.20");
+  test("is 1.21; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.21");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -123,6 +162,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.18")).toBe(true);
     expect(compatible("gateway-client/1.19")).toBe(true);
     expect(compatible("gateway-client/1.20")).toBe(true);
+    expect(compatible("gateway-client/1.21")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
