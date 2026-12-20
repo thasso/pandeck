@@ -121,6 +121,7 @@ import { hub } from "./hub.ts";
 import { sessionListHiddenProbe } from "./permanentAssistantVisibility.ts";
 import { sendAccountLoginAlertsTo } from "./accountHealth.ts";
 import { sendGatewayStatusTo } from "./gatewayStatus.ts";
+import { sendCoderActivityTo } from "./coder/coderActivityReporter.ts";
 import { onboardingState, SetupFinishedError } from "./onboarding.ts";
 import {
   isLiveSession,
@@ -734,6 +735,7 @@ export class Connection implements Viewer {
     hub.sendReloadStateTo(this);
     sendAccountLoginAlertsTo(this);
     sendGatewayStatusTo(this);
+    sendCoderActivityTo(this);
     await hub.sendPermanentAssistantUnreadTo(this);
     await this.deliverInitialPendingAgentRelays();
     await this.maybeStartPostReloadContinuation();

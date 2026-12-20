@@ -285,6 +285,8 @@ only binding rules; everything else lives here.
   heap snapshots), the NixOS service's lifecycle and PATH/environment, the
   one-server-per-DATA_DIR lock, its host dependencies, and the PR-preview
   instances.
+- `coder-activity.md` — opt-in workspace activity reporting over Coder's local
+  agent socket, what counts as work, and how to read the About card.
 - `desktop-local-mode.md` — the macOS app running Pandeck itself: the bundled
   Darwin Bun package, how the shell starts, readies and stops its server child,
   the loopback-only Host rule, choosing local or remote, building it, and what

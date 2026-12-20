@@ -1169,6 +1169,21 @@ owner of periodic remote Git and pull-request provider reads. Preview units get
 neither flag, so N previews cannot multiply those reads against repositories or
 hosting APIs they share with production.
 
+### Coder workspace activity
+
+Enable [Coder activity reporting](coder-activity.md) only on the Pandeck service
+that owns the workspace app. Use its actual app slug, for example:
+
+```nix
+services.personal-assistant.extraEnvironment.ASSISTANT_CODER_APP_SLUG = "pandeck";
+```
+
+`ASSISTANT_CODER_AGENT_SOCKET` can override `/tmp/coder-agent.sock` with an
+absolute Unix socket path. The service must run as the agent socket's owner and
+see the same socket as the agent. Leave `PrivateTmp` off when using the default
+path. No user token or Coder CLI is needed. Leave the slug unset on any other
+instance, including previews and checkout servers.
+
 ### Default Claude transcript import
 
 Every boot runs the one-time import of Default Claude's transcripts from

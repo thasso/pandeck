@@ -209,6 +209,22 @@ describe("useAssistant message arrivals on their object", () => {
     contextInfo: null,
   };
 
+  it("clears Coder activity on ready and accepts the replay if enabled", () => {
+    const message = {
+      type: "coderActivity",
+      status: {
+        busy: true,
+        reasons: { turns: 1, backgroundJobs: 0, monitors: 0, watches: 0 },
+        report: { state: "pending" },
+      },
+    } as const satisfies ServerMessage;
+    const configured = apply(message);
+    expect(configured.coderActivity).toEqual(message.status);
+    const ready = apply(readyMessage, configured);
+    expect(ready.coderActivity).toBeNull();
+    expect(apply(message, ready).coderActivity).toEqual(message.status);
+  });
+
   // Recovery WITHOUT a dismissal first: a stale "cannot be opened" note must
   // not stand over the chat that did open.
   it("retires the unavailable note when that session opens after all", () => {

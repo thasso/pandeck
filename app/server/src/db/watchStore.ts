@@ -448,6 +448,13 @@ function all(): WatchRecord[] {
   ).map(record);
 }
 
+function activeUnexpiredCount(now: number): number {
+  const rows = getDb()
+    .prepare(`SELECT * FROM session_watches WHERE state = 'active' AND ${LIVE}`)
+    .all() as unknown as Row[];
+  return rows.filter((row) => !watchExpired(record(row), now)).length;
+}
+
 function due(now: number): WatchRecord[] {
   return (
     getDb()
@@ -1105,6 +1112,7 @@ function digest(): StateDigestEntry[] {
 export const watchStore = {
   get,
   all,
+  activeUnexpiredCount,
   due,
   forSession,
   create,

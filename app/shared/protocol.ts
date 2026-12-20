@@ -444,6 +444,33 @@ export type OnboardingState = "pending" | "setup" | "complete";
 export type GatewayStatusState =
   "ok" | "unreachable" | "incompatible" | "revoked";
 
+export interface InstanceActivityReasons {
+  turns: number;
+  backgroundJobs: number;
+  monitors: number;
+  watches: number;
+}
+
+export type CoderAppStatus = "working" | "idle";
+export type CoderReportFailure =
+  "unavailable" | "timeout" | "rejected" | "invalid response";
+
+export interface CoderActivityStatus {
+  busy: boolean;
+  reasons: InstanceActivityReasons;
+  /** The counts are from the last successful local sample, not the current state. */
+  stale?: true;
+  report:
+    | { state: "pending" }
+    | { state: "reported"; as: CoderAppStatus; at: number }
+    | {
+        state: "failed";
+        error: CoderReportFailure;
+        at: number;
+        lastReportedAt?: number;
+      };
+}
+
 export interface CredentialProfileSummary {
   id: string;
   name: string;
@@ -10233,6 +10260,7 @@ export type ServerMessage =
    * `incompatible` when it speaks another control major; else `ok`.
    */
   | { type: "gatewayStatus"; state: GatewayStatusState }
+  | { type: "coderActivity"; status: CoderActivityStatus }
   /** The install's first-run state changed (`pending` → `complete`, once). */
   | { type: "onboarding"; state: OnboardingState }
   /** Invalidate account cards/previews without raising a login alert. */
