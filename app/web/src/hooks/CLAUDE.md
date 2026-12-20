@@ -6,8 +6,8 @@
 - Derive viewed run state from runtime snapshots/events, never session-list
   rows. The transcript is a gapless suffix anchored to the live tail. Extend it
   only with a joining `loadTimelineRange` and seed stats with `turnStatsSeed`.
-  Cap optional timeline cache waits at 300 ms. A corrupt splice reattaches for a
-  fresh window.
+  Cap optional timeline cache waits at 300 ms. Corrupt splices reattach for a
+  fresh window. Matching a session id alone cannot settle a new view request.
 - Domain lists arrive by SUBSCRIPTION, never `ready`: `App.tsx` topic derivation
   covers every surface reading `sessions`, `tasks`, `projects` or `worktrees`.
   Answers override cached lists. Replica-held sessions are LIVE rows only.

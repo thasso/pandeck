@@ -399,8 +399,15 @@ describe("session switch request counts", () => {
       await tick(delay);
       await act(async () => socket.receive(windowedSnapshot("s-b")));
       await act(async () => deferredReads[0]!.resolve());
-      // The disk result neither sends a load nor replaces the authoritative base.
-      expect(loads(socket)).toHaveLength(delay ? 1 : 0);
+      // A matching snapshot does not necessarily attach the pending view.
+      // Before the deadline it supplies the base for that one deferred load;
+      // after the deadline the load is already sent. Disk cannot replace it.
+      expect(loads(socket)).toHaveLength(1);
+      if (!delay)
+        expect(loads(socket)[0]?.timelineCache).toMatchObject({
+          startIndex: 400,
+          lastEntryId: "e401",
+        });
       expect(uiState!.timelineStart).toBe(400);
       await go("s-b");
       expect(loads(socket).at(-1)?.timelineCache).toMatchObject({
@@ -488,6 +495,63 @@ describe("session switch request counts", () => {
     expect(loads(socket)).toEqual([{ type: "loadSession", id: "s-c" }]);
   });
 
+  it("sends the final X load even when the first X reply arrives during its read", async () => {
+    const socket = await connect();
+    await go("s-x");
+    await act(async () => deferredReads[0]!.reject());
+    await go("s-y");
+    await act(async () => deferredReads[1]!.reject());
+    expect(loads(socket)).toEqual([
+      { type: "loadSession", id: "s-x" },
+      { type: "loadSession", id: "s-y" },
+    ]);
+
+    await go("s-x");
+    expect(reads).toEqual(["s-x", "s-y", "s-x"]);
+    // These are replies to the first two requests, not the new X navigation.
+    await act(async () => {
+      socket.receive(windowedSnapshot("s-x"));
+      socket.receive(windowedSnapshot("s-y"));
+    });
+    await act(async () => deferredReads[2]!.resolve());
+    await tick(300);
+    expect(loads(socket).map(({ id }) => id)).toEqual(["s-x", "s-y", "s-x"]);
+    expect(loads(socket)[2]?.timelineCache).toMatchObject({
+      startIndex: 400,
+      lastEntryId: "e401",
+    });
+  });
+
+  it("reattaches a reopened panel even when the released view's reply arrives first", async () => {
+    const socket = await connect(true);
+    await act(async () => actions!.loadSession("s-x"));
+    await act(async () => deferredReads[0]!.reject());
+    expect(loads(socket)).toEqual([{ type: "loadSession", id: "s-x" }]);
+    await act(async () => actions!.releaseSessionView("s-x"));
+    await act(async () => actions!.loadSession("s-x"));
+    expect(reads).toEqual(["s-x", "s-x"]);
+
+    await act(async () => socket.receive(windowedSnapshot("s-x")));
+    await act(async () => deferredReads[1]!.resolve());
+    await tick(300);
+    const viewCommands = socket.sent.filter(
+      (message) =>
+        message.type === "loadSession" || message.type === "releaseSessionView",
+    );
+    expect(viewCommands).toEqual([
+      { type: "loadSession", id: "s-x" },
+      { type: "releaseSessionView", sessionId: "s-x" },
+      {
+        type: "loadSession",
+        id: "s-x",
+        timelineCache: expect.objectContaining({
+          startIndex: 400,
+          lastEntryId: "e401",
+        }),
+      },
+    ]);
+  });
+
   it("does not load a main route that was left without selecting another session", async () => {
     const socket = await connect();
     await go("s-b");
@@ -500,6 +564,7 @@ describe("session switch request counts", () => {
     const socket = await connect(true);
     await act(async () => actions!.loadSession("s-panel"));
     await act(async () => actions!.releaseSessionView("s-panel"));
+    await act(async () => socket.receive(windowedSnapshot("s-panel")));
     await tick(300);
     await act(async () => deferredReads[0]!.resolve());
     expect(loads(socket)).toEqual([]);
@@ -525,6 +590,28 @@ describe("session switch request counts", () => {
       expect(loads(reconnected)).toEqual([]);
     },
   );
+
+  it("does not repeat the reconnect URL's own attachment", async () => {
+    const socket = await connect();
+    await act(async () => socket.receive(readyMessage()));
+    await act(async () => socket.close());
+    window.history.replaceState(null, "", "/sessions/s-b");
+    await tick(1_000);
+    const reconnected = ScenarioSocket.instances[1]!;
+    expect(reconnected.url).toMatch(/\?sessionId=s-b$/);
+    await act(async () => reconnected.open());
+    await go("s-b");
+    expect(reads).toEqual(["s-b"]);
+
+    await act(async () => {
+      reconnected.receive(windowedSnapshot("s-b"));
+      reconnected.receive(readyMessage());
+    });
+    await act(async () => deferredReads[0]!.resolve());
+    await tick(300);
+    expect(loads(reconnected)).toEqual([]);
+    expect(uiState!.timelineStart).toBe(400);
+  });
 
   it("unmounts during boot without a timer or a later connection", async () => {
     window.history.replaceState(null, "", "/sessions/s-boot");

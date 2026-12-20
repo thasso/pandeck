@@ -645,9 +645,12 @@ backlog/task interaction and drag/reorder behavior.
   up to 300 ms from the first caller, including a row tap that warmed it. The
   request omits the descriptor on a miss, failure or timeout. Once a read ends
   or is retired by a snapshot, retained range, archive or deletion, its result
-  cannot change memory. Only the current navigation can use the answer to send a
-  deferred load. A connection loss or isolated-view release retires that load.
-  See
+  cannot change memory. Receiving a snapshot does not normally cancel a deferred
+  view request for that id. It can supply the descriptor for the current
+  navigation even if it answered an older one. The connection URL's own startup
+  snapshot already attaches the view, and an explicit corrupt recovery load
+  replaces a deferred load for the same id. Connection loss and isolated-view
+  release still cancel deferred loads. See
   [the chat stage](../../app/web/docs/loading-states.md#the-chat-stage-task-435).
 - A delta snapshot is dispatched only after reconstructing and validating the
   range it will render. For a long session this is a gapless suffix anchored to

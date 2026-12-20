@@ -402,7 +402,11 @@ A direct session link starts the optional timeline read during the first render.
 A session row tap can start it before navigation. Boot, warm and load share an
 in-flight read for the same session, with one 300 ms deadline from its start. On
 a miss, failure or timeout, the connection or load proceeds without a
-descriptor. A late read cannot update the cache or trigger another request.
+descriptor. A late read cannot update the cache or trigger another request. A
+snapshot can replace the disk read without answering the pending navigation: a
+reply for the same id may predate a switch away or a panel release. In that case
+the current navigation still sends one load, using the accepted range if
+present.
 
 ## Browser storage
 
