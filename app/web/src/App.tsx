@@ -3094,7 +3094,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // sessions exist, stream, are archived, where they run, and what they are
   // called. The list itself is rebroadcast up to ~4x/second and almost never
   // changes any of them.
-  const backlogSessionKey = backlogSessionsKey(state.sessions);
+  const backlogSessionKey = useMemo(
+    () => backlogSessionsKey(state.sessions),
+    [state.sessions],
+  );
   // oxlint-disable-next-line react/exhaustive-deps -- `backlogSessionKey` IS the Backlog-visible content of `state.sessions` (`lib/sessionRows.ts` enumerates it); depending on the array would re-render the memoized Sidebar (~220 rows) on every rebroadcast, which is the whole point of the gate
   const backlogSessions = useMemo(() => state.sessions, [backlogSessionKey]);
   // Archiving from the inspector answers to the same rules (and produces the
@@ -3109,10 +3112,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     }),
     [backlogTasks, backlogSessions],
   );
-  const backlogWorktreeNamesKey = JSON.stringify(
-    (state.worktrees ?? [])
-      .map((worktree) => [worktree.id, worktree.branch] as const)
-      .sort(([a], [b]) => a.localeCompare(b)),
+  const backlogWorktreeNamesKey = useMemo(
+    () =>
+      JSON.stringify(
+        (state.worktrees ?? [])
+          .map((worktree) => [worktree.id, worktree.branch] as const)
+          .sort(([a], [b]) => a.localeCompare(b)),
+      ),
+    [state.worktrees],
   );
   const backlogWorktreeNames = useMemo<Readonly<Record<string, string>>>(
     () => Object.fromEntries(JSON.parse(backlogWorktreeNamesKey)),

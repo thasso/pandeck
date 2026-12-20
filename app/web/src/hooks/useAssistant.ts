@@ -8986,7 +8986,10 @@ export function useAssistant({
   // says: the deciding slice for a record the watcher rewrites several times a
   // second, and the one that has to move for a remembered row silhouette to be
   // rewritten at all (`lib/worktreeRowStatuses.ts`).
-  const worktreeSilhouettes = worktreeSilhouetteKey(state.worktreeStatuses);
+  const worktreeSilhouettes = useMemo(
+    () => worktreeSilhouetteKey(state.worktreeStatuses),
+    [state.worktreeStatuses],
+  );
 
   useEffect(() => {
     if (isolated || state.hydrationSource !== "live") return;
