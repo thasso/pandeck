@@ -1127,7 +1127,15 @@ capability logic.
   `sessionStorage`, because a reload is one keystroke away in the shell) records
   how far forward the user has been, and the header's arrows read the two. A
   bare history call elsewhere is an entry with no index: the counter freezes and
-  the arrows point at the wrong places, with nothing failing.
+  the arrows point at the wrong places, with nothing failing. It also records
+  the href each counted entry last showed (`backEntryHref`, same storage), so
+  the phone's edge pull can tell whether Back lands on the section list it may
+  draw underneath; `goBack`/`goForward` resolve once the traversal's `popstate`
+  lands, which is what keeps the pulled screen off-canvas until then.
+- `historyEdgeSwipe.ts` owns the rules for the phone's screen-edge history pulls
+  (`ui-shell.md`, Small Screens): which edge is armed, where a no-history Back
+  goes instead, and when the section list may be revealed. Pure and unit-tested;
+  `App.tsx` feeds it and hands the result to `AppShell`.
 - `toolOutput.ts` owns the pure parsers behind the native tool bodies:
   `parseNumberedFileOutput` (lift a `cat -n` gutter out of `read` output,
   returning the real first line — it declines unless every row matches AND the

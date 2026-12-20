@@ -13,10 +13,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
 import {
-  ArrowLeft,
   Check,
   ClipboardList,
   FolderKanban,
@@ -25,6 +25,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   MessageSquareQuote,
+  PanelLeft,
   SendHorizontal,
 } from "lucide-react";
 import {
@@ -86,6 +87,15 @@ import {
   onNativeOpenUrl,
   ownsScreenEdgeGestures,
 } from "./lib/nativeShell.ts";
+import {
+  backEntryHref,
+  canGoBack,
+  canGoForward,
+  goBack,
+  goForward,
+  historyNavVersion,
+  subscribeHistoryNav,
+} from "./lib/historyNav.ts";
 import { pathFromOpenTarget } from "./lib/openTarget.ts";
 import { onPushOpenTarget } from "./lib/webPush.ts";
 import { PerfHud } from "./components/PerfHud.tsx";
@@ -315,6 +325,7 @@ import {
 } from "./lib/initiativeView.ts";
 import { InitiativeInspectorSummary } from "./components/initiative/InitiativeInspectorSummary.tsx";
 import { AppShell } from "./components/shell/AppShell.tsx";
+import { historyEdgeSwipe } from "./lib/historyEdgeSwipe.ts";
 import {
   DocumentNavigationMarker,
   useDocumentNavigationRegistration,
@@ -1983,24 +1994,44 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
   const screenBack: PageHeaderBack | undefined =
     mobileLayout && !dockCarriesBack ? backToSection : undefined;
-  // The third place that same one back action is offered: a pull from the
-  // leading screen edge, which the shell turns into the screen sliding aside.
-  // Only in the native shell — a browser's edges are the platform's, and only
-  // where there is something to go back FROM, which the browser screen is not.
-  const edgeBack = useMemo(
-    () => ({
-      enabled:
-        !browserScreen &&
-        ownsScreenEdgeGestures() &&
-        (!documentRoute || documentNavigation !== null),
-      onBack:
-        documentRoute && documentNavigation
-          ? documentNavigation.canBack
-            ? documentNavigation.back
-            : documentNavigation.close
-          : backToSection.onClick,
-    }),
-    [browserScreen, documentNavigation, documentRoute, backToSection],
+  // History Back and Forward as pulls from the screen edges, native shell only
+  // (a browser's edges are the platform's, and it already does this with them).
+  // Unlike the Back above these retrace steps; `historyEdgeSwipe` owns the rules.
+  useSyncExternalStore(
+    subscribeHistoryNav,
+    historyNavVersion,
+    historyNavVersion,
+  );
+  const historyBack = canGoBack();
+  const historyForward = canGoForward();
+  const backHref = backEntryHref();
+  const sectionPath = sectionIndexPath(sidebarSection);
+  const documentClose = documentNavigation?.close;
+  const edgeSwipe = useMemo(
+    () =>
+      historyEdgeSwipe({
+        ownsEdges: ownsScreenEdgeGestures(),
+        canBack: historyBack,
+        canForward: historyForward,
+        backHref,
+        sectionPath,
+        browserScreen,
+        documentRoute,
+        documentClose,
+        back: goBack,
+        forward: goForward,
+        replaceWithSection: () => navigate(sectionPath, { replace: true }),
+      }),
+    [
+      historyBack,
+      historyForward,
+      backHref,
+      sectionPath,
+      browserScreen,
+      documentRoute,
+      documentClose,
+      navigate,
+    ],
   );
 
   // Worktree and Project routes receive the authoritative worktree list from
@@ -6578,7 +6609,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     if (!dockCarriesBack) return undefined;
     const back = (
       <DockAction
-        icon={<ArrowLeft size={18} />}
+        icon={<PanelLeft size={18} />}
         label={`Back to ${backToSection.label}`}
         onRun={backToSection.onClick}
       />
@@ -8181,7 +8212,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           ),
                         }
                   }
-                  edgeBack={focusedShell ? undefined : edgeBack}
+                  edgeSwipe={focusedShell ? undefined : edgeSwipe}
                 >
                   {routeDocumentTarget ? (
                     <DocumentNavigationMarker

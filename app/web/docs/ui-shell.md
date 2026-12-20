@@ -163,14 +163,14 @@ fixed width in the same bar language: the load of the machine Pandeck runs on.
 Their card names that machine, because the desktop app may be attached to a
 remote box. They have their own Appearance toggle and disk-meter choice.
 
-The history arrows are the one navigation control in the app that retraces steps
+The history arrows are the one navigation CONTROL in the app that retraces steps
 rather than addressing a place, which is why they are here and not among the nav
-bar's slots — and why they are the only thing that may call `history.back()`,
-unlike the surfaces' own Back, which targets the selected section's index route.
-They disable at the ends of the app's own history: the app counts the entries it
-created (`lib/historyNav.ts`), because the platform answers no question about
-history's shape, and back must stop at the app's first entry rather than walking
-out of it.
+bar's slots, unlike the surfaces' own Back, which targets the selected section's
+index route. A phone has no header, so there the same two moves are the native
+shell's screen-edge pulls (Small Screens). They disable at the ends of the app's
+own history: the app counts the entries it created (`lib/historyNav.ts`),
+because the platform answers no question about history's shape, and back must
+stop at the app's first entry rather than walking out of it.
 
 In the native shell this bar IS the window's title bar rather than a row under
 one, which is why the shell costs no extra chrome height. That makes it drag the
@@ -1384,27 +1384,29 @@ still be moved.
   its folded slots one drag up. Nothing competes with it there, since the
   composer only exists on session routes.
 - An **object screen** is any other route: the main pane fills the viewport and
-  carries a **back** control. Its own header is not automatic: on a phone a
-  surface earns one only if it says something the content does not. Identity
-  that the screen already makes obvious, and metadata about an object that does
-  not exist yet, cost a row that a phone would rather spend on content — the
-  new-session screen therefore has no header at all, since it is visibly a new
-  session and back sits in the dock's row. It earns one the moment the first
-  prompt is sent: the screen is then a session being created, and the row states
-  the identity that prompt is going to (see `loading-states.md`, the optimistic
-  session shell) rather than metadata about nothing. Where a header earns its
-  place it is ONE compact row of identity: a session keeps its title, because a
-  transcript never states it, and drops the subtitle (those counts are in the
-  dock sheet's own sections, with the lists). A control that belongs to the
-  identity itself rather than beside it can ride ON the glyph — copying the
-  IDENTIFIER, which is what names the object to a human: the session id, a
-  Task's `Task-123`, a Project's key. That row states the identifier rather than
-  restating the body, and which one that is decides where editing lives: a
-  Task's long title moved out of the row into the page (with the rename pencil
-  beside it), while a Project's short name stays in the row behind its key
-  (`PD - Pandeck`), appears nowhere else, and is renamed from the row itself.
-  Wide layouts keep their taller headers; there is room, and that row also
-  carries the controls the dock takes over on a phone.
+  carries a **back** control: up to the selected section's list, drawn as a
+  panel glyph (`PanelLeft`) rather than an arrow, because on a phone that list
+  IS the left panel and an arrow would promise the history step the edge pull
+  takes. Its own header is not automatic: on a phone a surface earns one only if
+  it says something the content does not. Identity that the screen already makes
+  obvious, and metadata about an object that does not exist yet, cost a row that
+  a phone would rather spend on content — the new-session screen therefore has
+  no header at all, since it is visibly a new session and back sits in the
+  dock's row. It earns one the moment the first prompt is sent: the screen is
+  then a session being created, and the row states the identity that prompt is
+  going to (see `loading-states.md`, the optimistic session shell) rather than
+  metadata about nothing. Where a header earns its place it is ONE compact row
+  of identity: a session keeps its title, because a transcript never states it,
+  and drops the subtitle (those counts are in the dock sheet's own sections,
+  with the lists). A control that belongs to the identity itself rather than
+  beside it can ride ON the glyph — copying the IDENTIFIER, which is what names
+  the object to a human: the session id, a Task's `Task-123`, a Project's key.
+  That row states the identifier rather than restating the body, and which one
+  that is decides where editing lives: a Task's long title moved out of the row
+  into the page (with the rename pencil beside it), while a Project's short name
+  stays in the row behind its key (`PD - Pandeck`), appears nowhere else, and is
+  renamed from the row itself. Wide layouts keep their taller headers; there is
+  room, and that row also carries the controls the dock takes over on a phone.
 - The session page header uses that same compact identity row on every viewport:
   its glyph copies the session id, its title names the transcript, and
   Tasks/Tools metadata stays in the right panel where it has room. Wide layouts
@@ -1487,21 +1489,25 @@ still be moved.
   The session row's Send/Stop is the single exception, and it earns the filled
   treatment by not being an object action at all: it is the composer's primary
   action, wearing the composer's own tone in the composer's own place.
-- Screen edges belong to whoever owns the back gesture there, and in a browser
-  that is never us: iOS drives back/forward from both edges even in a Home
-  Screen app. In the native shell it is us — WKWebView's own back/forward
-  gestures are off, and unsupported on iOS anyway — so exactly one app gesture
-  lives on the leading edge there, and it is BACK (below). The trailing edge
-  stays untouched, and away from the edges the main pane keeps no global pan of
-  its own (horizontally scrolling regions, diff gutters and the touch
-  text-selection flow already own touch there).
-- **Edge-swipe back** is another rendering of the screen's Back action, not a
-  separate navigation rule. Object screens go to the selected section index.
-  Document screens traverse one app-owned history entry and keep the leaving
-  screen off-canvas until `popstate` lands; a deep-linked document invokes its
-  Close fallback. It arms only where the app owns the edge
-  (`lib/nativeShell.ts`), only in mobile layout, and only where Back or a
-  document Close fallback is available.
+- Screen edges belong to whoever owns the history gestures there, and in a
+  browser that is never us: iOS drives back/forward from both edges even in a
+  Home Screen app. In the native shell it is us — WKWebView's own back/forward
+  gestures are off, and unsupported on iOS anyway — so the shell gives the edges
+  the same meaning the browser would: the leading edge is history BACK, the
+  trailing edge history FORWARD (below). Away from the edges the main pane keeps
+  no global pan of its own (horizontally scrolling regions, diff gutters and the
+  touch text-selection flow already own touch there).
+- **Edge-swipe history** retraces steps; the back control addresses a place. The
+  two agree when you came from the list and differ once you follow links between
+  objects, which is when you want both. Each edge arms only when it has
+  somewhere to go, only where the app owns the edges (`lib/nativeShell.ts`), and
+  only in mobile layout. Back with no app history behind it (a deep link, a
+  notification tap, a cold launch) still leaves an object screen: a document by
+  its own Close, anything else for the selected section's list, REPLACING the
+  entry so the next pull does not bring the screen straight back. A list screen
+  with nothing behind it arms no Back, and Forward with nothing ahead leaves its
+  edge alone. The rules are `lib/historyEdgeSwipe.ts`, and the leaving screen
+  stays off-canvas until a traversal's `popstate` lands.
 - Nothing stacked over the screen may be dragged out from under: a modal sheet,
   dialog or popover owns the finger that touches it, and its own dismissal is
   what a gesture there would have to mean. That is settled STRUCTURALLY, not by
@@ -1512,37 +1518,41 @@ still be moved.
   event tree — portals travel up THAT one), or it is `position: fixed`, which is
   what makes it a layer rather than page content; a touch under either never
   starts the gesture.
-- The gesture drags the whole shell aside and reveals the destination beneath
-  it, parallaxed in from the left: the browser is the left panel's own content,
+- The gesture drags the whole shell aside. When Back provably lands on the
+  selected section's list — the href `lib/historyNav.ts` recorded for the entry
+  behind matches its path, or the no-history fallback goes there — that list is
+  revealed beneath, parallaxed in from the left: the left panel's own content,
   mounted for the gesture and drawn under the leaving screen, so the pull is a
-  stack being popped rather than a screen sliding over a blank background. It
-  follows the finger 1:1, resists near the far edge, and a release either
-  commits (a third of the width crossed, or a flick that says the direction) or
-  springs home — TOUCH only, and the navigation fires when the screen has
-  FINISHED leaving, in the same batch that drops the transform, so the
-  destination is never seen sliding out. The pull is aimed ONCE: a touch in the
-  strip that leans rightward is taken from the scroller under it — the page
-  stops scrolling for that finger — and from then on the gesture is judged on
-  the horizontal alone, however far the thumb arcs. Asking a thumb to hold a
-  direction for the length of a screen is what makes an edge gesture feel
-  unhittable, and the yield cone is there for the touch that has not been taken
-  yet, not for the one already following. The math is
-  `components/shell/edgeSwipe.ts`, on the same rule as the row swipe below:
-  thresholds belong in a tested module, not in a component tuned by feel.
+  stack being popped. Every other destination, and every Forward, slides over a
+  plain backdrop carrying the direction's chevron: the shell never draws a page
+  it is not going to, and it cannot draw an arbitrary history entry. It follows
+  the finger 1:1, resists near the far edge, and a release either commits (a
+  third of the width crossed, or a flick that says the direction) or springs
+  home — TOUCH only, and the navigation fires when the screen has FINISHED
+  leaving, in the same batch that drops the transform, so the destination is
+  never seen sliding out. The pull is aimed ONCE: a touch in the strip that
+  leans inward is taken from the scroller under it — the page stops scrolling
+  for that finger — and from then on the gesture is judged on the horizontal
+  alone, however far the thumb arcs. Asking a thumb to hold a direction for the
+  length of a screen is what makes an edge gesture feel unhittable, and the
+  yield cone is there for the touch that has not been taken yet, not for the one
+  already following. The math is `components/shell/edgeSwipe.ts`, on the same
+  rule as the row swipe below: thresholds belong in a tested module, not in a
+  component tuned by feel.
 - A LIST ROW may carry one swipe action PER SIDE (`components/common/SwipeRow`),
   and it obeys the edge rule above rather than being an exception to it: a touch
   starting within `SWIPE_EDGE_GUARD_PX` of either edge belongs to the edge's
-  owner — the browser's gesture, or the shell's back — and never becomes a row
-  swipe. That guard is load-bearing now rather than courteous: a row's rightward
-  swipe is the edge gesture's own direction, so it is the only thing keeping one
-  finger from arming both, and it is therefore WIDER than `EDGE_SWIPE_ZONE_PX`
-  (asserted in `swipeGesture.test.ts`, since the two are separate modules and
-  neither would notice the other moving). The rest of the shape is fixed so rows
-  cannot each invent one — TOUCH only (a mouse keeps the row's click and its
-  drag-to-reorder), only a MOSTLY vertical drag that the row has not claimed
-  goes back to the scroller, and the row springs back below the commit
-  threshold. The math is `lib/swipeGesture.ts` — thresholds belong in a tested
-  module, not in a component tuned by feel.
+  owner — the browser's gestures, or the shell's — and never becomes a row
+  swipe. That guard is load-bearing rather than courteous: a row swipe in either
+  direction is one of the edge gestures' own directions, so it is the only thing
+  keeping one finger from arming both, and it is therefore WIDER than
+  `EDGE_SWIPE_ZONE_PX` (asserted in `swipeGesture.test.ts`, since the two are
+  separate modules and neither would notice the other moving). The rest of the
+  shape is fixed so rows cannot each invent one — TOUCH only (a mouse keeps the
+  row's click and its drag-to-reorder), only a MOSTLY vertical drag that the row
+  has not claimed goes back to the scroller, and the row springs back below the
+  commit threshold. The math is `lib/swipeGesture.ts` — thresholds belong in a
+  tested module, not in a component tuned by feel.
 - A row with two actions settles its DIRECTION once, at the engage, and the
   travel is clamped to it: dragging back through the start point springs the row
   home rather than opening the other side. One gesture means one thing, and the

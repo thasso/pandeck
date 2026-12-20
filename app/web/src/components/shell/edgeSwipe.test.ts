@@ -4,19 +4,46 @@ import {
   edgeSwipeClaimsTouch,
   edgeSwipeCommits,
   edgeSwipeParallax,
-  edgeSwipeStartAllowed,
+  edgeSwipeStartDirection,
   edgeSwipeTravel,
   EDGE_SWIPE_ZONE_PX,
 } from "./edgeSwipe.ts";
 
-describe("edgeSwipeStartAllowed", () => {
-  it("takes touches in the leading strip and nothing further in", () => {
-    expect(edgeSwipeStartAllowed(0)).toBe(true);
-    expect(edgeSwipeStartAllowed(EDGE_SWIPE_ZONE_PX)).toBe(true);
-    expect(edgeSwipeStartAllowed(EDGE_SWIPE_ZONE_PX + 1)).toBe(false);
-    // The middle of the screen belongs to the content, and the trailing edge
-    // has no gesture at all: back is one direction.
-    expect(edgeSwipeStartAllowed(200)).toBe(false);
+describe("edgeSwipeStartDirection", () => {
+  const both = { back: true, forward: true };
+  const width = 390;
+
+  it("takes Back from the leading strip and nothing further in", () => {
+    expect(edgeSwipeStartDirection(0, width, both)).toBe("back");
+    expect(edgeSwipeStartDirection(EDGE_SWIPE_ZONE_PX, width, both)).toBe(
+      "back",
+    );
+    expect(
+      edgeSwipeStartDirection(EDGE_SWIPE_ZONE_PX + 1, width, both),
+    ).toBeNull();
+    // The middle of the screen belongs to the content.
+    expect(edgeSwipeStartDirection(200, width, both)).toBeNull();
+  });
+
+  it("takes Forward from the trailing strip", () => {
+    expect(edgeSwipeStartDirection(width, width, both)).toBe("forward");
+    expect(
+      edgeSwipeStartDirection(width - EDGE_SWIPE_ZONE_PX, width, both),
+    ).toBe("forward");
+    expect(
+      edgeSwipeStartDirection(width - EDGE_SWIPE_ZONE_PX - 1, width, both),
+    ).toBeNull();
+  });
+
+  it("leaves an unarmed edge to whatever is drawn there", () => {
+    const backOnly = { back: true, forward: false };
+    // With nowhere forward to go the trailing strip is a row swipe's again.
+    expect(edgeSwipeStartDirection(width - 4, width, backOnly)).toBeNull();
+    const forwardOnly = { back: false, forward: true };
+    expect(edgeSwipeStartDirection(4, width, forwardOnly)).toBeNull();
+    expect(edgeSwipeStartDirection(width - 4, width, forwardOnly)).toBe(
+      "forward",
+    );
   });
 });
 

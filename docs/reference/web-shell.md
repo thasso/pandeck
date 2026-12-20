@@ -203,15 +203,17 @@ Generic app shell frame per `app/web/docs/ui-shell.md`: the three-pane layout
   and a screen with no main-pane object gets no dock at all.
 - `panelSizing.ts` owns pure panel width clamp math (unit-tested in
   `panelSizing.test.ts`).
-- `edgeSwipe.ts` owns the pure math of the edge-swipe back gesture (unit-tested
-  in `edgeSwipe.test.ts`): the leading strip a touch may start in, the CLAIM
-  that takes the touch from the scroller, the engage/yield cone, the travel it
-  draws (1:1, then rubber-banded near the far edge), whether a release commits
-  (a third of the viewport, or a flick fast enough to have said the direction on
+- `edgeSwipe.ts` owns the pure math of the edge-swipe history gestures
+  (unit-tested in `edgeSwipe.test.ts`): which edge strip a touch may start in
+  and so which direction it is (leading = Back, trailing = Forward, each only
+  while armed), then — on travel measured inward from that edge — the CLAIM that
+  takes the touch from the scroller, the engage/yield cone, the travel it draws
+  (1:1, then rubber-banded near the far edge), whether a release commits (a
+  third of the viewport, or a flick fast enough to have said the direction on
   its own), and the parallax that brings the destination home exactly as the
   leaving screen goes.
   - The claim (`edgeSwipeClaimsTouch`) is answered several px before the gesture
-    engages, on the raw rightward lean rather than the cone, because a browser
+    engages, on the raw inward lean rather than the cone, because a browser
     decides whether a touch scrolls within its first moves and a started scroll
     takes the pointer with it. Once claimed, `classifyEdgeSwipeMove` stops
     consulting the vertical entirely: there is no scroll left for it to become,
@@ -221,20 +223,24 @@ Generic app shell frame per `app/web/docs/ui-shell.md`: the three-pane layout
   - Deliberately NOT shared with `lib/swipeGesture.ts`: the row swipe is the
     mirror gesture — the one that keeps off the edges because this one owns them
     — and one set of thresholds cannot be right for both.
-- `useEdgeSwipeBack.ts` owns the DOM half: the element the gesture listens on,
-  which pointer it holds (touch only, captured on engage), the non-passive
-  `touchmove` veto that makes the claim real (pointer events are not cancelable,
-  and only the FIRST cancelable `touchmove` can keep a sequence from ever
-  scrolling), the release velocity, the click the finished gesture has to
+- `useEdgeSwipe.ts` owns the DOM half, mirroring the pointer stream for a
+  Forward pull so the math above sees one gesture: the element the gesture
+  listens on, which pointer it holds (touch only, captured on engage), the
+  non-passive `touchmove` veto that makes the claim real (pointer events are not
+  cancelable, and only the FIRST cancelable `touchmove` can keep a sequence from
+  ever scrolling), the release velocity, the click the finished gesture has to
   swallow, and the ordering that hides the navigation — the leaving screen
-  finishes its run first, and `onBack` fires in the same React batch that drops
-  the transform, so the destination is never painted at an offset. Its endings
-  are timed rather than driven by `transitionend`: an interrupted transition
-  never fires one, and a screen stranded off-frame is the one failure this
-  gesture must not have. `AppShell` arms it only in the mobile layout, only when
-  the host says this screen has a back action and owns the edge
-  (`lib/nativeShell.ts`'s `ownsScreenEdgeGestures`), and never under a shell
-  surface stacked over the screen (a mobile overlay, an expanded dock).
+  finishes its run first, and `onNavigate` fires in the same React batch that
+  drops the transform, so the destination is never painted at an offset. Its
+  endings are timed rather than driven by `transitionend`: an interrupted
+  transition never fires one, and a screen stranded off-frame is the one failure
+  this gesture must not have. `AppShell` arms a direction only in the mobile
+  layout, only when the host's `edgeSwipe` prop offers it (the app decides that
+  in `lib/historyEdgeSwipe.ts`, gated on `lib/nativeShell.ts`'s
+  `ownsScreenEdgeGestures`), and never under a shell surface stacked over the
+  screen (a mobile overlay, an expanded dock). It draws the left panel's content
+  under the leaving screen only when the host says Back lands there
+  (`revealsLeft`); otherwise a plain backdrop with the direction's chevron.
   - Everything ELSE stacked over the screen — every modal sheet, dialog and
     popover in `components/` — is refused by `startsOnTheScreen`, which asks
     what the touch landed on instead of asking those surfaces to declare
@@ -258,7 +264,7 @@ Generic app shell frame per `app/web/docs/ui-shell.md`: the three-pane layout
 - All layout/gesture math that can be pure belongs in `panelSizing.ts` (panel
   widths), `navOverflow.ts` (nav slots), `dockState.ts` (mobile dock
   presentation), `dockDrag.ts` (drag travel and release), or `edgeSwipe.ts`
-  (edge-swipe back), with tests.
+  (edge-swipe history), with tests.
 - The shell root carries a transform ONLY while an edge-swipe is in flight. A
   standing one would make it the containing block of every fixed descendant —
   the dock's backdrop among them — so the resting style has no `transform` key

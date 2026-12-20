@@ -3,8 +3,9 @@ import {
   classifyEdgeSwipeMove,
   edgeSwipeClaimsTouch,
   edgeSwipeCommits,
-  edgeSwipeStartAllowed,
+  edgeSwipeStartDirection,
   edgeSwipeTravel,
+  type EdgeSwipeDirection,
 } from "./edgeSwipe.ts";
 import { viewportWidth } from "./panelSizing.ts";
 import { usePrefersReducedMotion } from "./usePrefersReducedMotion.ts";
@@ -34,7 +35,12 @@ export type EdgeSwipePhase = "idle" | "dragging" | "committing" | "settling";
 
 export interface EdgeSwipeState {
   phase: EdgeSwipePhase;
-  /** px the leaving screen is drawn to the right of its resting place. */
+  /** Which edge the gesture in flight started at; meaningless while idle. */
+  direction: EdgeSwipeDirection;
+  /**
+   * px the leaving screen is drawn away from its resting place, toward the
+   * edge OPPOSITE the one the pull started at (never negative).
+   */
   travel: number;
   /** The viewport width the current gesture is measured against. */
   width: number;
@@ -79,8 +85,10 @@ function startsOnTheScreen(
 }
 
 /**
- * The screen-edge back gesture: a rightward pull from the leading edge that
- * runs the screen's ONE back action (`app/web/docs/ui-shell.md`, Small Screens).
+ * The screen-edge history gestures: a pull from the leading edge is Back, from
+ * the trailing edge Forward (`app/web/docs/ui-shell.md`, Small Screens). The
+ * caller arms each direction and says what it does; an unarmed edge is never
+ * claimed.
  *
  * TOUCH only, and only where the host says the edge is ours — in an ordinary
  * browser it belongs to the platform's own back/forward gesture and this hook
@@ -89,22 +97,29 @@ function startsOnTheScreen(
  * for why that is the DOM and not React's event tree), which pointer it owns,
  * the velocity a release is judged by, and the ordering that makes the
  * navigation invisible — the leaving screen finishes its run FIRST, and
- * `onBack` fires in the same batch that drops the transform, so the destination
- * is never seen sliding out.
+ * `onNavigate` fires in the same batch that drops the transform, so the
+ * destination is never seen sliding out.
  */
-export function useEdgeSwipeBack({
-  enabled,
-  onBack,
+export function useEdgeSwipe({
+  back,
+  forward,
+  onNavigate,
 }: {
-  enabled: boolean;
-  onBack: () => void | Promise<void>;
+  back: boolean;
+  forward: boolean;
+  onNavigate: (direction: EdgeSwipeDirection) => void | Promise<void>;
 }): EdgeSwipeState {
   const startRef = useRef<{
     id: number;
     x: number;
     y: number;
     width: number;
+    /** +1 for Back (inward is rightward), -1 for Forward. */
+    sign: 1 | -1;
   } | null>(null);
+  // The direction of the gesture in flight, from its first touch until it has
+  // finished running out — longer than `startRef`, which a release clears.
+  const directionRef = useRef<EdgeSwipeDirection | null>(null);
   const engagedRef = useRef(false);
   // Whether the scroller has been cut out of this touch (`preventDefault` on
   // its moves). Set before the gesture engages, and the reason the rest of the
@@ -122,15 +137,16 @@ export function useEdgeSwipeBack({
   // finger, so the fact that it happened has to outlive it by one event.
   const swipedRef = useRef(false);
   const hostRef = useRef<HTMLElement | null>(null);
-  const onBackRef = useRef(onBack);
+  const onNavigateRef = useRef(onNavigate);
   const [phase, setPhase] = useState<EdgeSwipePhase>("idle");
+  const [direction, setDirection] = useState<EdgeSwipeDirection>("back");
   const [travel, setTravel] = useState(0);
   const [width, setWidth] = useState(0);
   const reducedMotion = usePrefersReducedMotion();
 
   useEffect(() => {
-    onBackRef.current = onBack;
-  }, [onBack]);
+    onNavigateRef.current = onNavigate;
+  }, [onNavigate]);
 
   const reset = useCallback(() => {
     startRef.current = null;
@@ -141,15 +157,18 @@ export function useEdgeSwipeBack({
     travelRef.current = 0;
   }, []);
 
-  // A gesture in flight when the screen stops having a back action — a route
-  // change from anywhere else, a rotation into the wide layout — is abandoned
-  // outright rather than left holding the shell off its resting transform.
+  // A gesture in flight when its direction stops being armed — a route change
+  // from anywhere else, a rotation into the wide layout, the history it was
+  // heading into landing — is abandoned outright rather than left holding the
+  // shell off its resting transform.
   useEffect(() => {
-    if (enabled) return;
+    const inFlight = directionRef.current;
+    if (inFlight === null || (inFlight === "back" ? back : forward)) return;
     reset();
+    directionRef.current = null;
     setPhase("idle");
     setTravel(0);
-  }, [enabled, reset]);
+  }, [back, forward, reset]);
 
   // The two endings are timed rather than driven by `transitionend`: an
   // interrupted transition never fires one, and a screen stuck off-frame is the
@@ -160,6 +179,7 @@ export function useEdgeSwipeBack({
     let live = true;
     const finish = () => {
       if (!live) return;
+      directionRef.current = null;
       setPhase("idle");
       setTravel(0);
     };
@@ -169,7 +189,9 @@ export function useEdgeSwipeBack({
           finish();
           return;
         }
-        const navigation = onBackRef.current();
+        const navigation = onNavigateRef.current(
+          directionRef.current ?? "back",
+        );
         if (
           navigation &&
           typeof (navigation as Promise<void>).then === "function"
@@ -199,16 +221,26 @@ export function useEdgeSwipeBack({
 
     const onPointerDown = (event: PointerEvent) => {
       swipedRef.current = false;
-      if (!enabled || event.pointerType !== "touch") return;
-      if (!edgeSwipeStartAllowed(event.clientX)) return;
-      if (!startsOnTheScreen(event.target, host)) return;
+      if (event.pointerType !== "touch") return;
+      // A touch during a run-out or spring-back is not a new gesture: the
+      // screen is not where the finger thinks it is. (A touch still pending
+      // from a pointer that never reported its release is simply replaced.)
+      if (!startRef.current && directionRef.current) return;
       const measured = viewportWidth();
+      const startDirection = edgeSwipeStartDirection(event.clientX, measured, {
+        back,
+        forward,
+      });
+      if (!startDirection) return;
+      if (!startsOnTheScreen(event.target, host)) return;
       startRef.current = {
         id: event.pointerId,
         x: event.clientX,
         y: event.clientY,
         width: measured,
+        sign: startDirection === "back" ? 1 : -1,
       };
+      directionRef.current = startDirection;
       engagedRef.current = false;
       claimedRef.current = false;
       sampleRef.current = { x: event.clientX, t: event.timeStamp };
@@ -218,7 +250,7 @@ export function useEdgeSwipeBack({
     const onPointerMove = (event: PointerEvent) => {
       const start = startRef.current;
       if (!start || event.pointerId !== start.id) return;
-      const dx = event.clientX - start.x;
+      const dx = start.sign * (event.clientX - start.x);
       const dy = event.clientY - start.y;
       // Claimed before engaged, and never given back: the browser starts a pan
       // within the first few px of movement, so the touch has to be taken while
@@ -230,10 +262,12 @@ export function useEdgeSwipeBack({
         if (decision === "pending") return;
         if (decision === "abandoned") {
           reset();
+          directionRef.current = null;
           return;
         }
         engagedRef.current = true;
         swipedRef.current = true;
+        setDirection(directionRef.current ?? "back");
         setWidth(start.width);
         setPhase("dragging");
         // Own the pointer from here: the screen keeps receiving moves once the
@@ -245,7 +279,8 @@ export function useEdgeSwipeBack({
       if (previous) {
         const elapsed = event.timeStamp - previous.t;
         if (elapsed > 0)
-          velocityRef.current = (event.clientX - previous.x) / elapsed;
+          velocityRef.current =
+            (start.sign * (event.clientX - previous.x)) / elapsed;
       }
       sampleRef.current = { x: event.clientX, t: event.timeStamp };
       const next = edgeSwipeTravel(dx, start.width);
@@ -273,7 +308,7 @@ export function useEdgeSwipeBack({
         if (!touch) return;
         if (
           !edgeSwipeClaimsTouch(
-            touch.clientX - start.x,
+            start.sign * (touch.clientX - start.x),
             touch.clientY - start.y,
           )
         )
@@ -300,12 +335,15 @@ export function useEdgeSwipeBack({
         });
       reset();
       if (!engaged) {
+        directionRef.current = null;
         setPhase("idle");
         return;
       }
       if (reducedMotion) {
         // No run-out to watch: the navigation IS the answer.
-        if (committed) void onBackRef.current();
+        const inFlight = directionRef.current ?? "back";
+        directionRef.current = null;
+        if (committed) void onNavigateRef.current(inFlight);
         setPhase("idle");
         setTravel(0);
         return;
@@ -319,6 +357,7 @@ export function useEdgeSwipeBack({
       if (!start || event.pointerId !== start.id) return;
       const engaged = engagedRef.current;
       reset();
+      if (!engaged || reducedMotion) directionRef.current = null;
       if (!engaged) {
         setPhase("idle");
         return;
@@ -355,10 +394,11 @@ export function useEdgeSwipeBack({
       host.removeEventListener("pointercancel", onPointerCancel, true);
       host.removeEventListener("click", onClick, true);
     };
-  }, [host, enabled, reducedMotion, reset]);
+  }, [host, back, forward, reducedMotion, reset]);
 
   return {
     phase,
+    direction,
     travel,
     width,
     active: phase !== "idle",
