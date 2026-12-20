@@ -355,6 +355,58 @@ it("shows a discussion create's requested original comment, approval-time baseli
   expect(host.textContent).not.toContain("Approving reads");
 });
 
+it("shows a discussion resolution create's requested original comment, approval-time baseline and rules, and never an account or thread", () => {
+  const resolution: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: resolution },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Original comment (requested)");
+  expect(text).toContain("acme/web#7, comment 51");
+  expect(text).toContain("Resolved, by anyone");
+  expect(text).toContain("Resolutions first seen after approval");
+  expect(text).toContain(
+    "Approving reads the pull request's review discussions",
+  );
+  expect(text).toContain("already resolved");
+  expect(text).toContain("can be missed");
+  expect(text).toContain("one final check");
+  expect(text).toContain("grants no authority to reply, resolve, reopen");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("PRRT_");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7#discussion_r51");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...resolution, state: "paused" },
+  });
+  expect(host.textContent).not.toContain("(requested)");
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the next check with the resolution state the Watch last saw",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
 it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
   const { before: _before, watchId: _id, ...rest } = body;
   const create = (event: "headChanged" | "conflict") =>

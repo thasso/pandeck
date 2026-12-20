@@ -90,8 +90,9 @@ function savedLocator(source: unknown): boolean {
  * The settings a create or edit writes: a cleaned name, a prompt reaction
  * with a cleaned, usable prompt, a frequency and an optional whole expiry.
  * The expiry's bounds belong to the create or edit that set it, never here.
+ * Shared with the discussion resolution Watch, which saves the same ones.
  */
-function savedSettings(definition: Record<string, unknown>): boolean {
+export function savedSettings(definition: Record<string, unknown>): boolean {
   const { name, reaction, frequency, expiresAtMs } = definition;
   const saved = record(reaction);
   return (
@@ -209,9 +210,13 @@ export function publicThreadReplyLocator(
  * from scalars: a damaged name or prompt is empty, a damaged frequency reads
  * as Once and a damaged expiry is left out. Such a Watch never checks or
  * delivers ({@link savedThreadReplyDefinition}), and no card edits it.
+ * A discussion resolution Watch's settings are shown the same way.
  */
 export function publicThreadReplySettings(
-  definition: GithubThreadReplyWatchDefinition,
+  definition: Pick<
+    GithubThreadReplyWatchDefinition,
+    "name" | "reaction" | "frequency" | "expiresAtMs"
+  >,
 ): {
   name: string;
   prompt: string;

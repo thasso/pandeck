@@ -45,9 +45,9 @@ CI Watch: the repository ID, and the node when following). Existing Watches are
 bound by ID and definition/state fences. The executor rechecks the grant or
 approval, the reviewed target and the expiry after its asynchronous reads and
 again before writing. Every Slack and GitHub create also requires the card to be
-still executing. GitHub review and review discussion creates check synchronously
-right before each request leaves, including after a gateway queue wait and
-before a retry, so a revoked grant stops them unsent
+still executing. GitHub review, review discussion and discussion resolution
+creates check synchronously right before each request leaves, including after a
+gateway queue wait and before a retry, so a revoked grant stops them unsent
 ([Agent tools](watches.md#agent-tools)). `watch:delete` may be granted on a
 card, not from the inspector's picker.
 

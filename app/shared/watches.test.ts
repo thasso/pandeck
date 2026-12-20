@@ -19,7 +19,9 @@ import {
   githubWatchSha,
   githubWatchStartAllowed,
   isGithubPullRequestChangeEvent,
+  GITHUB_GRAPHQL_INT_MAX,
   isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
   isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
@@ -304,6 +306,14 @@ describe("GitHub review discussion helpers", () => {
     expect(isGithubThreadPullNumber(999_999_999_999)).toBe(true);
     for (const bad of [0, 1_000_000_000_000, 1.5, "7", -7])
       expect(isGithubThreadPullNumber(bad)).toBe(false);
+  });
+
+  it("bounds a resolution Watch's pull request number to a GraphQL Int", () => {
+    expect(GITHUB_GRAPHQL_INT_MAX).toBe(2_147_483_647);
+    expect(isGithubThreadResolutionPullNumber(1)).toBe(true);
+    expect(isGithubThreadResolutionPullNumber(2_147_483_647)).toBe(true);
+    for (const bad of [0, 2_147_483_648, 999_999_999_999, 1.5, "7", -7, null])
+      expect(isGithubThreadResolutionPullNumber(bad)).toBe(false);
   });
 
   it("links a comment as its pull request's discussion anchor, and nothing unsafe", () => {

@@ -14,6 +14,7 @@ import {
   githubCiOutcomeLabel,
   githubReviewVerdictLabel,
   githubThreadReplyMatchRefs,
+  githubThreadResolutionMatchRef,
   githubWatchEventLabel,
   githubWatchLocator,
   shortCommit,
@@ -29,6 +30,25 @@ export function WatchMatchLinks({
   refs: WatchEventRefs;
   includeIssue?: boolean;
 }) {
+  if (refs.threadResolution !== undefined) {
+    // Only a batch exactly as a check writes it links: the original
+    // comment's anchor, never a supplied URL.
+    const ref = githubThreadResolutionMatchRef(refs);
+    const href =
+      ref && githubReviewCommentHref(ref.repo, ref.number, ref.rootCommentId);
+    if (!ref || !href) return null;
+    return (
+      <a
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+        Discussion resolved
+      </a>
+    );
+  }
   if (refs.threadReplies !== undefined) {
     // Only a batch exactly as a check writes it links: each reply's anchor
     // on the pull request page, labeled with when it was created.
@@ -259,6 +279,16 @@ export function WatchStatus({ watch }: { watch: WatchSummary }) {
             ? "merged"
             : "closed without merging"}{" "}
           and its final check found no new reply, so this Watch ended.
+        </p>
+      ) : watch.endedBy &&
+        watch.source.kind === "githubReviewThreadResolved" ? (
+        <p>
+          The pull request{" "}
+          {watch.endedBy === "pullRequestMerged"
+            ? "merged"
+            : "closed without merging"}{" "}
+          and its final check didn’t see the discussion become resolved, so this
+          Watch ended.
         </p>
       ) : watch.endedBy === "pullRequestMerged" ? (
         <p>The pull request merged, so this Watch ended without a match.</p>

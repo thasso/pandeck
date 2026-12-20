@@ -639,6 +639,75 @@ bodies for people to read; the Watch keeps only reply IDs and creation times and
 never reads, shows or sends a comment's text or author. Neither one ever falls
 back to the other.
 
+### Review discussion resolution reads
+
+Which review thread an original inline comment opens, and whether that thread is
+resolved (`githubThreadResolutionEvidence.ts`, the reads
+`githubReviewThreadOfOriginal` and `githubReviewThreadResolved` in
+`gitHosting.ts`, `reviewThreadOf` and `reviewThreadResolved` in
+`watches/watchGithub.ts`), are GraphQL reads for a lifecycle the same batch
+proved on the same route and account for the same repository. They use that
+lifecycle's proven number and node ID, never the caller's object fields, and
+refuse a copied or foreign lifecycle, a number above GraphQL's `Int`, a comment
+ID that is not a positive safe integer or a thread ID outside the gateway's node
+ID grammar before any send. Each is `POST /graphql`, bounded to 15 seconds
+including any gateway queue wait, guarded at each actual send (currency,
+`demand`, then the dispatch guard with the route's GraphQL budget), never
+following a redirect, never cached and never tagged as a tool. An answer counts
+only as a whole `200` under the proven login.
+
+The lookup, for a Watch's creation only, sends the fixed repository read
+`REVIEW_THREAD_ORIGINALS` with exactly `owner`, `name`, `number` and `after`
+(null first), which the edge forwards as `graphql.query`. It selects 100 threads
+per page with each thread's node ID and its first comment's `fullDatabaseId` and
+`replyTo`, plus the repository's `nameWithOwner` and the pull request's `id` and
+`number`: no text, author, path, diff or URL. Pages are read one after another,
+at most ten. Every page must name the same repository (ignoring case), pull
+request number and node ID and the same `totalCount`, hold exactly the threads
+that count predicts (100, or the remainder), and continue exactly while threads
+remain, with a fresh non-empty cursor of at most 512 characters. Each thread's
+first comment must be its only listed comment, a canonical decimal string within
+the safe integer range, with an explicit null `replyTo`. Thread IDs and
+originals must be unique across the list. The whole list is read before the
+mapping counts, even when the original was on the first page. 0, 1, 100, 101 and
+1,000 threads take 1, 1, 1, 2 and 10 reads. A `totalCount` above 1,000 refuses
+on the first page (`threadLimit`). A comment no thread starts with, such as a
+reply or a comment GitHub doesn't list, is `threadOriginal`; a reply's parent is
+never adopted. Anything else missing, malformed or contradictory refuses the
+list (`threadListEvidence`) without a retry. The pages are not one atomic
+snapshot.
+
+The state read sends the exact `REVIEW_THREAD_OF` document with exactly `{id}`
+(`graphql.reviewThread` at the edge). Only a `PullRequestReviewThread` with that
+exact, case-sensitive ID, of that pull request number in that repository, with a
+literal boolean `isResolved` counts. A null node (deleted, or not visible to the
+account) is `threadUnavailable`; any other answer is `threadStateEvidence`,
+never `false`, `true` or an ended discussion.
+
+An answer with `errors` counts for nothing, even with partial data. It is
+`throttled` when an error has GitHub's `RATE_LIMITED` type or names a rate
+limit, or when the answer reported an exhausted budget; an HTTP 429, or a 403
+with a rate-limit text, a `Retry-After`, an exhausted budget or an exhausted
+GraphQL window, is throttled too, as is a 403 whose JSON `errors` list has an
+error of the `RATE_LIMITED` type or naming a rate limit, by the same rule as
+a 200. Only an error's own `type` and `message` count, never words elsewhere in
+GitHub's text, and they are judged on the whole answer while it is in hand, so a
+long one counts too, whichever error comes first; only that decision is kept,
+never more than the usual bounded diagnostic text. Any other 403 is `denied`. An
+exhausted budget means an `x-ratelimit-remaining` of whole-number `0`; a blank,
+signed, decimal or other value is no evidence. The deadline is the later of the
+exhausted GraphQL window's reset and a valid local `Retry-After` (which the
+gateway does not forward), never the REST reset; without either the caller's
+fallback applies. Another status, a malformed body, a 304 or a redirect fails
+with a fixed text. An edge refusing the request is `unsupported`. Only the
+thread ID or the boolean is returned; no cursor, GitHub text, error or principal
+is kept, logged or shown.
+
+A discussion resolution Watch
+([GitHub review discussion resolution](watches.md#github-review-discussion-resolution))
+uses the lookup only when it is created and the state read on each check and on
+its final check; it never resolves, reopens or replies.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the
@@ -2285,7 +2354,14 @@ no overlap. The client also records each token's CORE REST budget from
 `x-ratelimit-remaining`/`-reset` (`githubRateLimit`) — GraphQL and search
 answers carry budgets of their own and are skipped — keeping the lowest
 remainder per window, since parallel reads answer out of order. The GitHub
-provider exposes it as `rateLimit()`.
+provider exposes it as `rateLimit()`. The GraphQL budget is recorded apart
+(`githubGraphqlRateLimit`), under the same window rules and the answering
+principal, only from `/graphql` answers whose resource is `graphql` or unnamed
+and whose headers are whole numbers; never for a stateless config, in memory
+only, for at most 32 principals. Its reset must be epoch seconds that, in safe
+milliseconds, lie ahead by at most 2^31−1 ms (the longest timer delay); an
+answer with any other reset, such as milliseconds sent as seconds, records
+nothing, keeps the prior window, evicts no principal and names no deadline.
 
 Observers of one exact commit's CI share the check-runs and commit-status pair
 (`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of

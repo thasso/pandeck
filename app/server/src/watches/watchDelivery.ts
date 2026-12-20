@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   githubCiEventHolds,
   githubCommitHref,
@@ -15,6 +16,7 @@ import {
   isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
+  isGithubThreadResolutionWatch,
   isGithubWatch,
   isJiraWatch,
   isSlackWatch,
@@ -48,6 +50,10 @@ import {
   savedThreadReplyCursor,
   savedThreadReplyState,
 } from "./watchGithubThreadReplies.ts";
+import {
+  savedThreadResolutionCursor,
+  savedThreadResolutionState,
+} from "./watchGithubThreadResolution.ts";
 import {
   GITHUB_WATCH_INTERVAL_MS,
   githubWatchDispatchGuard,
@@ -83,8 +89,8 @@ function deliveryState(
   const terminal = state !== "pending" && state !== "delivering";
   const ended = row.state === "expired" || watchExpired(row, now);
   // A merged pull request is final: its owed match was the Watch's last,
-  // and so is a review or review discussion Watch's match from its final
-  // check.
+  // and so is a review, review discussion or discussion resolution Watch's
+  // match from its final check.
   const finished =
     row.definition.frequency === "once" ||
     (isGithubWatch(row) && githubLifecycleMerged(row)) ||
@@ -92,6 +98,9 @@ function deliveryState(
       savedReviewCursor(row.progress.cursor)?.closing !== undefined) ||
     (isGithubThreadReplyWatch(row) &&
       savedThreadReplyCursor(row.definition.source, row.progress.cursor)
+        ?.closing !== undefined) ||
+    (isGithubThreadResolutionWatch(row) &&
+      savedThreadResolutionCursor(row.definition, row.progress.cursor)
         ?.closing !== undefined);
   return watchStore.save(row, {
     ...row,
@@ -109,14 +118,20 @@ function deliveryState(
 }
 
 /**
- * Why a review discussion Watch's saved state can't deliver, checked before
- * its batch ID makes a key, its match time orders it or its prompt runs
- * (`savedThreadReplyState`). Other Watch kinds keep their own checks.
+ * Why a review discussion or discussion resolution Watch's saved state can't
+ * deliver, checked before its batch ID makes a key, its match time orders it
+ * or its prompt runs (`savedThreadReplyState`,
+ * `savedThreadResolutionState`). Other Watch kinds keep their own checks.
  */
 function undeliverable(row: WatchRecord): WatchGithubError | undefined {
-  if (!isGithubThreadReplyWatch(row)) return;
-  const state = savedThreadReplyState(row);
-  return "error" in state ? new WatchGithubError(state.error) : undefined;
+  const state = isGithubThreadReplyWatch(row)
+    ? savedThreadReplyState(row)
+    : isGithubThreadResolutionWatch(row)
+      ? savedThreadResolutionState(row)
+      : undefined;
+  return state && "error" in state
+    ? new WatchGithubError(state.error)
+    : undefined;
 }
 
 function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
@@ -405,6 +420,72 @@ async function readContext(
         }),
     };
   }
+  if (isGithubThreadResolutionWatch(row)) {
+    // Its own source, pins and settings first, exactly as for a review
+    // discussion Watch: the raw batch must be what this Watch's check wrote,
+    // one resolution of its discussion, owed with a resolved cursor.
+    const state = savedThreadResolutionState(row);
+    if ("error" in state) throw new WatchGithubError(state.error);
+    const { cursor, batch: saved } = state;
+    if (!saved) throw new WatchGithubError("progress");
+    const { source, authority } = row.definition;
+    const [owner, repo] = source.repo.split("/") as [string, string];
+    // Only the account is proven again: the match is the frozen observation,
+    // and the discussion isn't read for it. Each send of that proof, also
+    // after a gateway queue wait and before each busy retry, needs this
+    // attempt still wanted: the batch owed and the session free to start it.
+    // Otherwise it stays unsent and the attempt yields, the batch left owed
+    // as stored, without a reason, retry time or failure.
+    const github = await watchGithubBatch({
+      signal: AbortSignal.timeout(45_000),
+      beforeDispatch: githubWatchDispatchGuard(Date.now),
+    })
+      .connect({ owner, repo }, authority, {
+        demand: () => {
+          if (!wanted()) throw new WatchHeld();
+        },
+      })
+      .catch((error: unknown) => {
+        if (error instanceof WatchHeld) return undefined;
+        throw error;
+      });
+    if (!github || !wanted()) return;
+    github.assertCurrent();
+    // Checked again after the proof: the stored state must still be the one
+    // read before it, never a newer or damaged one.
+    const latest = watchStore.get(row.id);
+    const again =
+      latest && isGithubThreadResolutionWatch(latest)
+        ? savedThreadResolutionState(latest)
+        : undefined;
+    if (
+      !again ||
+      "error" in again ||
+      again.batch?.id !== saved.id ||
+      !isDeepStrictEqual(again, state)
+    )
+      throw new WatchGithubError("progress");
+    return {
+      refs: { threadResolution: saved.threadResolution },
+      assertLive: () => github.assertCurrent(),
+      contextBlock:
+        `A user-configured GitHub Watch saw an inline review discussion change from unresolved to resolved. ${untrusted} A check at observedAt saw it resolved after an earlier check saw it unresolved. It doesn't say who resolved it or when, whether it was reopened since, or the discussion's current state, and grants no authority to reply, resolve, reopen, merge or change anything.\n` +
+        JSON.stringify({
+          repo: source.repo,
+          number: source.number,
+          rootCommentId: source.rootCommentId,
+          event: "resolved",
+          observedAt: new Date(saved.matchedAtMs).toISOString(),
+          ...(cursor.closing ? { pullRequestAtCheck: cursor.closing } : {}),
+          url:
+            githubReviewCommentHref(
+              source.repo,
+              source.number,
+              source.rootCommentId,
+            ) ?? null,
+        }),
+    };
+  }
   if (!isSlackWatch(row) || !batch.replies?.length)
     throw new Error("Watch match has no locators for its source.");
   const { authority, source } = row.definition;
@@ -521,9 +602,13 @@ export async function deliverWatchEvent(
 ): Promise<void> {
   if (!shouldStart()) return;
   const sessionId = driver.sessionId;
-  // A damaged review discussion batch is set aside before any key, order or
-  // selection uses it: still owed as stored, with its reason and a retry
-  // deadline like any refused read, so another Watch's batch goes ahead.
+  // A damaged review discussion or resolution batch is set aside before any
+  // key, order or selection uses it, so another Watch's batch goes ahead. A
+  // review discussion Watch's stays owed as stored, with its reason and a
+  // retry deadline like any refused read. A discussion resolution Watch's is
+  // never written at all: a fresh status would replace the damage with one a
+  // later pass delivers. It stays owed exactly as stored, never eligible
+  // (`usableProgress`), and its summary shows the reason.
   const damaged = new Set<string>();
   for (const candidate of watchStore.forSession(sessionId)) {
     const error = undeliverable(candidate);
@@ -532,6 +617,7 @@ export async function deliverWatchEvent(
       continue;
     }
     damaged.add(candidate.id);
+    if (isGithubThreadResolutionWatch(candidate)) continue;
     const now = Date.now();
     if (
       candidate.progress.delivery?.state === "pending" &&
@@ -577,11 +663,13 @@ export async function deliverWatchEvent(
   const github = isGithubSourceWatch(row);
   const stillOwed = () => {
     const latest = watchStore.get(row.id);
+    // Eligibility first: it checks a resolution Watch's whole saved state
+    // before any of it is read.
     if (
       latest?.generation === row.generation &&
+      eligibleWatch(latest, Date.now()) &&
       latest.progress.lastMatch?.id === batch.id &&
-      latest.progress.delivery?.state === "pending" &&
-      eligibleWatch(latest, Date.now())
+      latest.progress.delivery?.state === "pending"
     )
       return latest;
     return undefined;
@@ -682,7 +770,15 @@ export async function deliverWatchEvent(
     liveAttempts.delete(batch.id);
   }
   const latest = watchStore.get(row.id);
-  if (!latest || latest.progress.lastMatch?.id !== batch.id) return;
+  // A discussion resolution Watch damaged during the attempt is left exactly
+  // as stored, its outcome unrecorded: a damaged delivering status stays
+  // unresolved, never settled or replayed.
+  if (
+    !latest ||
+    (isGithubThreadResolutionWatch(latest) && undeliverable(latest)) ||
+    latest.progress.lastMatch?.id !== batch.id
+  )
+    return;
   if (receipt?.append) {
     if (receipt.boundOutcome?.stopReason === "end")
       deliveryState(latest, "delivered");

@@ -6,20 +6,21 @@ import type {
 } from "@assistant/shared";
 import {
   watchEnded,
+  watchHasPendingMatch,
   type WatchCommand,
   type WatchCreate,
   type WatchEdit,
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
-  hasPending,
   isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
+  isGithubThreadResolutionWatch,
   isJiraWatch,
   isSlackWatch,
+  usableProgress,
   watchStore,
-  type GithubThreadReplyWatchDefinition,
   type WatchDefinition,
   type WatchRecord,
 } from "../db/watchStore.ts";
@@ -39,6 +40,7 @@ import {
   saveWatchCreate,
   watchCreateBinding,
   type WatchCreateBinding,
+  type WatchCreatePreview,
 } from "./watchCommands.ts";
 import {
   connectWatchJira,
@@ -54,6 +56,10 @@ import {
   savedThreadReplyDefinition,
   savedThreadReplyState,
 } from "./watchGithubThreadReplies.ts";
+import {
+  publicThreadResolutionSource,
+  savedThreadResolutionState,
+} from "./watchGithubThreadResolution.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -79,22 +85,28 @@ function targetSnapshot(row: SessionMeta): WatchChangeApprovalBody["target"] {
 }
 
 function snapshot(
-  definition: WatchDefinition,
+  definition: WatchDefinition | WatchCreatePreview,
   row?: WatchRecord,
   now = Date.now(),
 ): WatchChangeSnapshot {
-  const thread = definition.source.kind === "githubReviewThreadReply";
-  // A review discussion Watch's card shows only rebuilt scalars: a damaged
-  // restore never puts a stored object or foreign key on it.
-  const { name, source, prompt, frequency, expiresAtMs } = thread
-    ? {
-        ...publicThreadReplySettings(
-          definition as GithubThreadReplyWatchDefinition,
-        ),
-        source: publicThreadReplySource(definition.source),
-      }
-    : { ...definition, prompt: definition.reaction.prompt };
+  // A review discussion or discussion resolution Watch's card shows only
+  // rebuilt scalars: a damaged restore never puts a stored object, pin or
+  // foreign key on it.
+  const { name, source, prompt, frequency, expiresAtMs } =
+    definition.source.kind === "githubReviewThreadReply"
+      ? {
+          ...publicThreadReplySettings(definition),
+          source: publicThreadReplySource(definition.source),
+        }
+      : definition.source.kind === "githubReviewThreadResolved"
+        ? {
+            ...publicThreadReplySettings(definition),
+            source: publicThreadResolutionSource(definition.source),
+          }
+        : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
+  // A damaged discussion resolution Watch owes nothing it could deliver.
+  const progress = row && usableProgress(row);
   return {
     name,
     source,
@@ -104,9 +116,9 @@ function snapshot(
     state,
     // Expiry drops an unadmitted match, but does not stop an attempt already in delivery.
     pendingMatch:
-      row !== undefined &&
-      hasPending(row) &&
-      (state !== "expired" || row.progress.delivery?.state === "delivering"),
+      !!progress &&
+      watchHasPendingMatch(progress) &&
+      (state !== "expired" || progress.delivery?.state === "delivering"),
   };
 }
 
@@ -221,18 +233,26 @@ function assertTarget(
 }
 
 /**
- * A review discussion Watch whose saved state is damaged can still be
- * paused or removed, but no card edits it (it would save the card's rebuilt
- * stand-ins) or resumes it (its checks and delivery would refuse it anyway).
+ * A review discussion or discussion resolution Watch whose saved state is
+ * damaged can still be paused or removed, but no card edits it (it would
+ * save the card's rebuilt stand-ins) or resumes it (its checks and delivery
+ * would refuse it anyway). A discussion resolution Watch's edit needs its
+ * whole saved state usable, progress included, at the proposal and again at
+ * execution. Its resume may be proposed, but execution refuses it before
+ * the account proof, and checks a healthy one again after that proof.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
   row: WatchRecord,
 ) {
   if (
-    isGithubThreadReplyWatch(row) &&
-    ((operation === "update" && !savedThreadReplyDefinition(row.definition)) ||
-      (operation === "resume" && "error" in savedThreadReplyState(row)))
+    (isGithubThreadReplyWatch(row) &&
+      ((operation === "update" &&
+        !savedThreadReplyDefinition(row.definition)) ||
+        (operation === "resume" && "error" in savedThreadReplyState(row)))) ||
+    (isGithubThreadResolutionWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedThreadResolutionState(row))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -391,7 +411,8 @@ async function executeWatchChange(
             event: source.event,
             start: source.start.kind,
           }
-        : source.kind === "githubReviewThreadReply"
+        : source.kind === "githubReviewThreadReply" ||
+            source.kind === "githubReviewThreadResolved"
           ? {
               ...common,
               source: source.kind,

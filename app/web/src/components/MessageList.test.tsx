@@ -1527,6 +1527,59 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("labels a GitHub discussion resolution Watch turn and links only an exact resolution ref", () => {
+    const ref = {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+    } as const;
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Parser resolved",
+      count: 1,
+      threadResolution: ref,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Continue." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("Resolution observed"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub discussion resolution Watch: Parser resolved:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    show({});
+    expect(container.textContent).toContain("Resolution observed");
+    expect(container.textContent).toContain("acme/web#7 Discussion resolved");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#discussion_r51",
+    ]);
+    for (const fields of [
+      { count: 2 },
+      { threadResolution: { ...ref, rootCommentId: 0 } },
+      { threadResolution: { ...ref, repo: "https://untrusted.test/x" } },
+      { threadResolution: { ...ref, threadId: "PRRT_x" } },
+      { threadReplies: [] },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
   it("labels a GitHub review discussion Watch turn with its count and links only valid reply anchors", () => {
     const ref: GithubReviewThreadReplyEventRef = {
       kind: "githubReviewThreadReply",

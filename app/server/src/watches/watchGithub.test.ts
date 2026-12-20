@@ -14,7 +14,14 @@ import {
 } from "../gateway/clientMethods.ts";
 import { matchGithubApi } from "../gateway/githubApi.ts";
 import { matchGithubApiPrePr7 } from "../gateway/githubApiPrePr7.test.ts";
-import { githubRequest, type GithubGatewayRequest } from "../githubClient.ts";
+import {
+  githubGraphqlRateLimit,
+  githubRateLimit,
+  githubRequest,
+  type GithubGatewayRequest,
+} from "../githubClient.ts";
+import { REVIEW_THREAD_OF } from "../githubGraphqlDocuments.ts";
+import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
 import {
   githubConfigForRepo,
   updateGithubSettings,
@@ -31,6 +38,12 @@ import {
   type WatchGithubBinding,
   type WatchGithubErrorKind,
 } from "./watchGithub.ts";
+import {
+  GithubWatchHold,
+  githubWatchDispatchGuard,
+  noteGithubWatchThrottle,
+  resetGithubWatchCooldown,
+} from "./watchGithubPolling.ts";
 
 const TOKEN = "fake-watch-token-0001";
 const OTHER_TOKEN = "fake-watch-token-0002";
@@ -42,12 +55,23 @@ interface Reply {
   headers?: Record<string, string>;
 }
 
-/** Every local request: path, its bearer token, its conditional header. */
-let calls: { path: string; auth: string | null; ifNoneMatch: string | null }[];
+/**
+ * Every local request: path, its bearer token, its conditional header, and
+ * its method, JSON body and redirect mode.
+ */
+let calls: {
+  path: string;
+  auth: string | null;
+  ifNoneMatch: string | null;
+  method: string;
+  body: unknown;
+  redirect: RequestRedirect | undefined;
+}[];
 let reply: (
   path: string,
   signal: AbortSignal | undefined,
   url: URL,
+  body: unknown,
 ) => Promise<Reply>;
 /** The fake GitHub answers even once the request's signal fired. */
 let deliverDespiteAbort = false;
@@ -97,14 +121,19 @@ beforeEach(() => {
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const headers = new Headers(init?.headers);
+      const body =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       calls.push({
         path: url.pathname + url.search,
         auth: headers.get("authorization"),
         ifNoneMatch: headers.get("if-none-match"),
+        method: init?.method ?? "GET",
+        body,
+        redirect: init?.redirect,
       });
       const signal = init?.signal ?? undefined;
       signal?.throwIfAborted();
-      const answer = await reply(url.pathname, signal, url);
+      const answer = await reply(url.pathname, signal, url, body);
       if (!deliverDespiteAbort) signal?.throwIfAborted();
       const status = answer.status ?? 200;
       return new Response(
@@ -123,6 +152,7 @@ afterEach(() => {
   handle?.uninstall();
   handle = undefined;
   vi.unstubAllGlobals();
+  resetGithubWatchCooldown();
 });
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -2414,3 +2444,1205 @@ test("gateway: a busy review comment page is retried, guarded again, only while 
   expect(await github.reviewComments(pullRequest, { demand })).toHaveLength(3);
   expect([pages, demands]).toEqual([2, 3]);
 });
+
+/* ----------------------- review discussion resolution ---------------------- */
+
+const ROOT = 51;
+const THREAD_ID = "PRRT_kwDOThread51";
+
+/**
+ * One lookup page of `total` threads, 100 per page: thread `n` has first
+ * comment `n`, and the thread of {@link ROOT} is {@link THREAD_ID}.
+ */
+function threadsData(
+  total: number,
+  after: unknown,
+  over: { repo?: string; number?: number; id?: string } = {},
+): Record<string, unknown> {
+  const index = after === null ? 0 : Number(String(after).slice(1));
+  const from = index * 100;
+  const count = Math.max(0, Math.min(100, total - from));
+  const more = from + count < total;
+  return {
+    data: {
+      repository: {
+        nameWithOwner: over.repo ?? "acme/web",
+        pullRequest: {
+          id: over.id ?? "PR_kwDOAbc123",
+          number: over.number ?? 7,
+          reviewThreads: {
+            totalCount: total,
+            pageInfo: {
+              hasNextPage: more,
+              endCursor: more ? `c${index + 1}` : null,
+            },
+            nodes: Array.from({ length: count }, (_, i) => {
+              const n = from + i + 1;
+              return {
+                id: n === ROOT ? THREAD_ID : `PRRT_${n}`,
+                comments: {
+                  nodes: [{ fullDatabaseId: String(n), replyTo: null }],
+                },
+              };
+            }),
+          },
+        },
+      },
+    },
+  };
+}
+
+const threadState = (
+  isResolved: unknown,
+  over: Record<string, unknown> = {},
+  repo = "acme/web",
+) => ({
+  data: {
+    node: {
+      __typename: "PullRequestReviewThread",
+      id: THREAD_ID,
+      isResolved,
+      pullRequest: { number: 7, repository: { nameWithOwner: repo } },
+      ...over,
+    },
+  },
+});
+
+type GraphqlBody = { query: string; variables: Record<string, unknown> };
+
+/**
+ * Local GitHub whose pull request 7 has `total` review threads, answering
+ * the lookup with {@link threadsData} (or `lookupReply`) and the state read
+ * with `stateReply`.
+ */
+function localThreads(
+  total = 60,
+  stateReply: () => Reply = () => ({ body: threadState(false) }),
+  lookupReply?: (variables: Record<string, unknown>) => Reply,
+): void {
+  reply = async (path, _signal, _url, body) => {
+    if (path !== "/graphql") return defaultReply(path);
+    const { query, variables } = body as GraphqlBody;
+    if (query === REVIEW_THREAD_ORIGINALS)
+      return lookupReply
+        ? lookupReply(variables)
+        : { body: threadsData(total, variables.after) };
+    if (query === REVIEW_THREAD_OF) return stateReply();
+    return { status: 400, body: { message: SENTINEL } };
+  };
+}
+
+const graphqlCalls = () => calls.filter((call) => call.path === "/graphql");
+
+/** The id the edge's allowlist gives a GraphQL body a client sends. */
+const edgeId = (body: unknown) =>
+  matchGithubApi(
+    decodeGithubApiRequest(
+      encodeClientMessage({
+        method: "POST",
+        path: "/graphql",
+        query: {},
+        body,
+      }),
+    ),
+  )?.id;
+
+test("local: an original maps to its thread only after every page is read, then only that thread's state is read; exact documents and variables, POST, no redirect followed, nothing else sent", async () => {
+  localThreads(101);
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const pull = await github.pullRequest(7);
+  expect(await github.reviewThreadOf(pull, ROOT)).toBe(THREAD_ID);
+  expect(await github.reviewThreadResolved(pull, THREAD_ID)).toBe(false);
+  expect(paths()).toEqual([
+    "/user",
+    "/repos/acme/web/pulls/7",
+    "/graphql",
+    "/graphql",
+    "/graphql",
+  ]);
+  const sent = graphqlCalls();
+  const lookup = (after: string | null) => ({
+    query: REVIEW_THREAD_ORIGINALS,
+    variables: { owner: "acme", name: "web", number: 7, after },
+  });
+  expect(sent.map((call) => call.body)).toEqual([
+    lookup(null),
+    lookup("c1"),
+    { query: REVIEW_THREAD_OF, variables: { id: THREAD_ID } },
+  ]);
+  expect(sent.map((call) => edgeId(call.body))).toEqual([
+    "graphql.query",
+    "graphql.query",
+    "graphql.reviewThread",
+  ]);
+  for (const call of sent)
+    expect([call.method, call.redirect, call.auth]).toEqual([
+      "POST",
+      "manual",
+      `Bearer ${TOKEN}`,
+    ]);
+  // Resolved and unresolved, read anew each time; nothing kept.
+  localThreads(101, () => ({ body: threadState(true) }));
+  expect(await github.reviewThreadResolved(pull, THREAD_ID)).toBe(true);
+  expect(graphqlCalls()).toHaveLength(4);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("discussion reads take only a lifecycle this batch proved for this repository with a GraphQL Int number, by its proven number and node ID, and valid arguments; everything else is invalid before any send", async () => {
+  localThreads();
+  const batch = watchGithubBatch();
+  const github = await batch.connect({ owner: "acme", repo: "web" });
+  const sibling = await batch.connect({ owner: "acme", repo: "api" });
+  const pull = await github.pullRequest(7);
+  const foreign = await (
+    await watchGithubBatch().connect({ owner: "acme", repo: "web" })
+  ).pullRequest(7);
+  const huge = await github.pullRequest(2_147_483_648);
+  const before = calls.length;
+  const refused = [
+    github.reviewThreadOf({ ...pull }, ROOT),
+    github.reviewThreadResolved({ ...pull }, THREAD_ID),
+    github.reviewThreadOf(foreign, ROOT),
+    github.reviewThreadResolved(foreign, THREAD_ID),
+    sibling.reviewThreadOf(pull, ROOT),
+    sibling.reviewThreadResolved(pull, THREAD_ID),
+    github.reviewThreadOf(huge, ROOT),
+    github.reviewThreadResolved(huge, THREAD_ID),
+    ...[0, -1, 1.5, Number.NaN, 2 ** 53, "51"].map((root) =>
+      github.reviewThreadOf(pull, root as number),
+    ),
+    ...["", "PRRT 1", "x".repeat(257), `${THREAD_ID}\n`, 51].map((id) =>
+      github.reviewThreadResolved(pull, id as string),
+    ),
+  ];
+  for (const promise of refused)
+    expect((await failure(promise)).kind).toBe("invalid");
+  expect(calls).toHaveLength(before);
+
+  // A caller's later edit of the proven object changes nothing it sends.
+  Object.assign(pull, { number: 8, nodeId: "PR_other" });
+  expect(await github.reviewThreadOf(pull, ROOT)).toBe(THREAD_ID);
+  expect(await github.reviewThreadResolved(pull, THREAD_ID)).toBe(false);
+  expect(
+    graphqlCalls().map((call) => (call.body as GraphqlBody).variables),
+  ).toEqual([
+    { owner: "acme", name: "web", number: 7, after: null },
+    { id: THREAD_ID },
+  ]);
+});
+
+test("lookup answers: over 1,000 threads, a missing original, contradictory pages and malformed answers each refuse with a fixed kind, sending no later page", async () => {
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const pull = await github.pullRequest(7);
+  const cases: [
+    string,
+    number,
+    (v: Record<string, unknown>) => Reply,
+    number,
+  ][] = [
+    ["threadLimit", ROOT, (v) => ({ body: threadsData(1_001, v.after) }), 1],
+    ["threadOriginal", ROOT, (v) => ({ body: threadsData(50, v.after) }), 1],
+    ["threadOriginal", 9_999, (v) => ({ body: threadsData(250, v.after) }), 3],
+    [
+      "threadListEvidence",
+      ROOT,
+      (v) => ({
+        body: threadsData(
+          101,
+          v.after,
+          v.after === null ? {} : { id: "PR_other" },
+        ),
+      }),
+      2,
+    ],
+    [
+      "threadListEvidence",
+      ROOT,
+      () => ({ body: { errors: [{ message: SENTINEL }] } }),
+      1,
+    ],
+    ["threadListEvidence", ROOT, () => ({ body: `{${SENTINEL}` }), 1],
+  ];
+  for (const [kind, root, lookupReply, reads] of cases) {
+    localThreads(0, undefined, lookupReply);
+    const before = graphqlCalls().length;
+    expect([
+      kind,
+      (await failure(github.reviewThreadOf(pull, root))).kind,
+    ]).toEqual([kind, kind]);
+    expect([kind, graphqlCalls().length - before]).toEqual([kind, reads]);
+  }
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("state answers: only a literal boolean of exactly that thread counts; a missing thread is unavailable, anything else is never false; statuses and GitHub's text stay out", async () => {
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const pull = await github.pullRequest(7);
+  const cases: [Reply, WatchGithubErrorKind][] = [
+    [{ body: threadState(null) }, "threadStateEvidence"],
+    [{ body: threadState("false") }, "threadStateEvidence"],
+    [
+      { body: threadState(true, { id: "prrt_kwdothread51" }) },
+      "threadStateEvidence",
+    ],
+    [
+      { body: threadState(true, { __typename: "PullRequest" }) },
+      "threadStateEvidence",
+    ],
+    [{ body: threadState(true, {}, "acme/api") }, "threadStateEvidence"],
+    [{ body: { data: { node: null } } }, "threadUnavailable"],
+    [{ body: `{${SENTINEL}` }, "threadStateEvidence"],
+    [
+      { body: { ...threadState(true), errors: [{ message: SENTINEL }] } },
+      "threadStateEvidence",
+    ],
+    [{ body: { errors: SENTINEL } }, "threadStateEvidence"],
+    [{ status: 202, body: threadState(true) }, "threadStateEvidence"],
+    [{ status: 304 }, "failed"],
+    [
+      { status: 301, headers: { location: "https://api.github.com/graphql2" } },
+      "failed",
+    ],
+    [{ status: 502, body: { message: SENTINEL } }, "failed"],
+    [{ status: 401, body: { message: SENTINEL } }, "denied"],
+  ];
+  for (const [answer, kind] of cases) {
+    localThreads(60, () => answer);
+    const before = graphqlCalls().length;
+    const error = await failure(github.reviewThreadResolved(pull, THREAD_ID));
+    expect([answer.status, error.kind]).toEqual([answer.status, kind]);
+    // One send each: no retry, no redirect followed, no other read.
+    expect(graphqlCalls().length - before).toBe(1);
+  }
+  expect(paths().filter((path) => path !== "/graphql")).toEqual([
+    "/user",
+    "/repos/acme/web/pulls/7",
+  ]);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("GraphQL throttles, HTTP 200 ones included, take the answer's own Retry-After or the exhausted GraphQL reset, never the REST one; a later read after the shared cooldown counts", async () => {
+  updateGithubSettings({ enabled: true, token: "fake-watch-token-throttle" });
+  const now = Date.now();
+  const restReset = Math.floor(now / 1_000) + 7_200;
+  const graphqlReset = Math.floor(now / 1_000) + 600;
+  const exhausted = (resource: string, reset: number) => ({
+    "x-ratelimit-remaining": "0",
+    "x-ratelimit-reset": String(reset),
+    "x-ratelimit-resource": resource,
+  });
+  // The REST budget is exhausted with a later reset than GraphQL's.
+  reply = async (path, signal, url, body) =>
+    path === "/repos/acme/web/pulls/7"
+      ? { body: pull(), headers: exhausted("core", restReset) }
+      : stateReply(path, signal, url, body);
+  let stateReply: typeof reply = async (path) => defaultReply(path);
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const proven = await github.pullRequest(7);
+  expect(githubRateLimit(githubConfigForRepo("acme", "web")!)?.resetAt).toBe(
+    restReset * 1_000,
+  );
+  const read = async (answer: Reply) => {
+    stateReply = async () => answer;
+    return failure(github.reviewThreadResolved(proven, THREAD_ID));
+  };
+
+  const limited = { errors: [{ type: "RATE_LIMITED", message: SENTINEL }] };
+  const hinted = await read({
+    body: limited,
+    headers: { "retry-after": "120" },
+  });
+  expect(hinted.kind).toBe("throttled");
+  expect(hinted.retryAt! - now).toBeGreaterThanOrEqual(120_000);
+  expect(hinted.retryAt! - Date.now()).toBeLessThanOrEqual(120_000);
+
+  const generic = { errors: [{ message: SENTINEL }] };
+  for (const answer of [
+    { body: limited, headers: exhausted("graphql", graphqlReset) },
+    { body: generic, headers: exhausted("graphql", graphqlReset) },
+    {
+      status: 403,
+      body: { message: SENTINEL },
+      headers: exhausted("graphql", graphqlReset),
+    },
+  ]) {
+    const error = await read(answer);
+    expect([error.kind, error.retryAt]).toEqual([
+      "throttled",
+      graphqlReset * 1_000,
+    ]);
+  }
+  expect(githubGraphqlRateLimit(githubConfigForRepo("acme", "web")!)).toEqual({
+    remaining: 0,
+    resetAt: graphqlReset * 1_000,
+  });
+
+  // While the GraphQL window stays exhausted, a 429 still waits for it.
+  const during = await read({ status: 429, body: { message: SENTINEL } });
+  expect([during.kind, during.retryAt]).toEqual([
+    "throttled",
+    graphqlReset * 1_000,
+  ]);
+
+  // A 429 on a principal with no exhausted window names no deadline: the
+  // shared cooldown falls back to 15 minutes, holds every automatic read
+  // unsent, and a read after it counts.
+  updateGithubSettings({ enabled: true, token: "fake-watch-token-bare" });
+  reply = async (path) =>
+    path === "/graphql"
+      ? { status: 429, body: { message: SENTINEL } }
+      : defaultReply(path);
+  const fresh = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const bare = await failure(
+    fresh.reviewThreadResolved(await fresh.pullRequest(7), THREAD_ID),
+  );
+  expect([bare.kind, bare.retryAt]).toEqual(["throttled", undefined]);
+  const t0 = Date.now();
+  expect(noteGithubWatchThrottle(bare, t0)).toBe(t0 + 15 * 60_000);
+  let clock = t0;
+  const guarded = await watchGithubBatch({
+    beforeDispatch: githubWatchDispatchGuard(() => clock),
+  })
+    .connect({ owner: "acme", repo: "web" })
+    .catch((err: unknown) => err);
+  expect(guarded).toBeInstanceOf(GithubWatchHold);
+  clock = t0 + 15 * 60_000;
+  updateGithubSettings({ enabled: true, token: "fake-watch-token-later" });
+  stateReply = async () => ({ body: threadState(true) });
+  const later = await watchGithubBatch({
+    beforeDispatch: githubWatchDispatchGuard(() => clock),
+  }).connect({ owner: "acme", repo: "web" });
+  reply = async (path, signal, url, body) =>
+    path === "/graphql"
+      ? stateReply(path, signal, url, body)
+      : defaultReply(path);
+  expect(
+    await later.reviewThreadResolved(await later.pullRequest(7), THREAD_ID),
+  ).toBe(true);
+});
+
+test.each([
+  ["graphql", 499, true],
+  ["graphql", 500, false],
+  ["core", 499, true],
+  ["core", 500, false],
+] as const)(
+  "reserves: a %s budget of %i holds only that budget's reads until its reset (%s); the other budget's reads still leave",
+  async (resource, remaining, held) => {
+    updateGithubSettings({
+      enabled: true,
+      token: `fake-watch-token-${resource}-${remaining}`,
+    });
+    const reset = Math.floor(Date.now() / 1_000) + 600;
+    const headers = {
+      "x-ratelimit-remaining": String(remaining),
+      "x-ratelimit-reset": String(reset),
+      "x-ratelimit-resource": resource,
+    };
+    // Only the read of the budget under test reports it.
+    const reports =
+      resource === "graphql" ? "/graphql" : "/repos/acme/web/pulls/7";
+    reply = async (path) => {
+      const answer =
+        path === "/graphql" ? { body: threadState(false) } : defaultReply(path);
+      return path === reports ? { ...answer, headers } : answer;
+    };
+    const budgets: [unknown, string][] = [];
+    const guard = githubWatchDispatchGuard(Date.now);
+    const github = await watchGithubBatch({
+      beforeDispatch: (budget, kind) => {
+        budgets.push([budget, kind]);
+        guard(budget, kind);
+      },
+    }).connect({ owner: "acme", repo: "web" });
+    // Unknown budgets hold nothing: the first read of each leaves.
+    const proven = await github.pullRequest(7);
+    expect(await github.reviewThreadResolved(proven, THREAD_ID)).toBe(false);
+    const sent = calls.length;
+    const heldRead =
+      resource === "graphql"
+        ? github.reviewThreadResolved(proven, THREAD_ID)
+        : github.pullRequest(7);
+    if (held) {
+      const error = await heldRead.catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(GithubWatchHold);
+      expect((error as GithubWatchHold).until).toBe(reset * 1_000);
+      expect(calls).toHaveLength(sent);
+    } else {
+      await heldRead;
+      expect(calls).toHaveLength(sent + 1);
+    }
+    // The other budget's read is never held by this one.
+    await (resource === "graphql"
+      ? github.pullRequest(7)
+      : github.reviewThreadResolved(proven, THREAD_ID));
+    expect(budgets.at(-1)![1]).toBe(
+      resource === "graphql" ? "core" : "graphql",
+    );
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test("demand and beforeDispatch guard every lookup page: withdrawn before the lookup or between pages, the page and every later one stay unsent and the caller's error arrives unchanged", async () => {
+  localThreads(250);
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const proven = await github.pullRequest(7);
+  const gone = new Error("gone");
+  for (const allowedPages of [0, 1, 2]) {
+    const before = graphqlCalls().length;
+    // demand runs once before the lookup and once per actual send.
+    const result = await github
+      .reviewThreadOf(proven, ROOT, {
+        demand: () => {
+          if (graphqlCalls().length - before >= allowedPages) throw gone;
+        },
+      })
+      .catch((err: unknown) => err);
+    expect([allowedPages, result]).toEqual([allowedPages, gone]);
+    expect(graphqlCalls().length - before).toBe(allowedPages);
+  }
+  expect(graphqlCalls()).toHaveLength(0 + 1 + 2);
+});
+
+test("cancellation and the read's own deadline: an abort as a page's answer arrives refuses it and sends no later page; each read is bounded to 15 seconds", async () => {
+  deliverDespiteAbort = true;
+  const controller = new AbortController();
+  localThreads(250);
+  const inner = reply;
+  reply = async (path, signal, url, body) => {
+    if (path === "/graphql") controller.abort();
+    return inner(path, signal, url, body);
+  };
+  const github = await watchGithubBatch({ signal: controller.signal }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const proven = await github.pullRequest(7);
+  expect((await failure(github.reviewThreadOf(proven, ROOT))).kind).toBe(
+    "aborted",
+  );
+  expect(graphqlCalls()).toHaveLength(1);
+  expect(github.isCurrent()).toBe(false);
+
+  // The deadline: a timer of 15 s per read, which fails it when it fires.
+  deliverDespiteAbort = false;
+  const timers: { ms: number; controller: AbortController }[] = [];
+  const timeout = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms: number) => {
+      const timer = new AbortController();
+      timers.push({ ms, controller: timer });
+      return timer.signal;
+    });
+  try {
+    reply = async (path, signal) => {
+      if (path !== "/graphql") return defaultReply(path);
+      return new Promise<Reply>((_resolve, reject) => {
+        // As fetch does once its signal fires.
+        signal?.addEventListener(
+          "abort",
+          () => reject(new Error("The operation timed out.")),
+          { once: true },
+        );
+        timers
+          .at(-1)!
+          .controller.abort(new DOMException("timed out", "TimeoutError"));
+      });
+    };
+    const fresh = await watchGithubBatch().connect({
+      owner: "acme",
+      repo: "web",
+    });
+    const pull7 = await fresh.pullRequest(7);
+    expect(
+      (await failure(fresh.reviewThreadResolved(pull7, THREAD_ID))).kind,
+    ).toBe("failed");
+    expect((await failure(fresh.reviewThreadOf(pull7, ROOT))).kind).toBe(
+      "failed",
+    );
+    expect(timers.map((timer) => timer.ms)).toEqual([
+      15_000, 15_000, 15_000, 15_000,
+    ]);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+/** The fake edge answering both discussion reads for `repo` on `login`. */
+function edgeThreads(
+  request: GithubGatewayRequest,
+  repo: string,
+  headers: Record<string, string> = {},
+): RemoteGithubResult {
+  if (request.path !== "/graphql") return edgeDefault(request);
+  const login = request.credential === "pat" ? "octo-pat" : "octo";
+  const { query, variables } = request.body as GraphqlBody;
+  const body =
+    query === REVIEW_THREAD_ORIGINALS
+      ? threadsData(101, variables.after, { repo })
+      : threadState(true, {}, repo);
+  return ok(body, login, headers);
+}
+
+test.each(["app", "pat"] as const)(
+  "gateway (%s lane): the lookup and the state read go through the edge's allowlist as the exact documents, never tagged and never falling back; the lane's GraphQL budget is its own",
+  async (lane) => {
+    await clientMode();
+    const owner = lane === "pat" ? "beta" : "acme";
+    const reset = String(Math.floor(Date.now() / 1_000) + 600);
+    answer = async (request) =>
+      edgeThreads(request, `${owner}/web`, {
+        "x-ratelimit-remaining": lane === "pat" ? "4321" : "4999",
+        "x-ratelimit-reset": reset,
+        "x-ratelimit-resource": "graphql",
+      });
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const proven = await github.pullRequest(7);
+    expect(await github.reviewThreadOf(proven, ROOT)).toBe(THREAD_ID);
+    expect(await github.reviewThreadResolved(proven, THREAD_ID)).toBe(true);
+    const sent = edge.filter((request) => request.path === "/graphql");
+    expect(sent).toHaveLength(3);
+    for (const request of sent) {
+      expect(request.method).toBe("POST");
+      expect(request.query).toEqual({});
+      expect(request).not.toHaveProperty("tool");
+      expect(request).not.toHaveProperty("ifNoneMatch");
+      expect(request.credential).toBe(lane === "pat" ? "pat" : undefined);
+    }
+    expect(sent.map((request) => edgeId(request.body))).toEqual([
+      "graphql.query",
+      "graphql.query",
+      "graphql.reviewThread",
+    ]);
+    expect(
+      githubGraphqlRateLimit(githubConfigForRepo(owner, "web")!)?.remaining,
+    ).toBe(lane === "pat" ? 4321 : 4999);
+    expect(calls).toEqual([]);
+  },
+);
+
+test("gateway: a discussion answer under another login refuses the read even when it failed, ending the batch's currency; an edge refusing the read is unsupported, never a local read", async () => {
+  await clientMode();
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? {
+          ok: true,
+          answer: {
+            status: 502,
+            headers: {},
+            body: SENTINEL,
+            login: "mallory",
+          },
+        }
+      : edgeDefault(request);
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const proven = await github.pullRequest(7);
+  expect(
+    (await failure(github.reviewThreadResolved(proven, THREAD_ID))).kind,
+  ).toBe("account");
+  expect(github.isCurrent()).toBe(false);
+  const sent = edge.length;
+  expect((await failure(github.reviewThreadOf(proven, ROOT))).kind).toBe(
+    "account",
+  );
+  expect(edge).toHaveLength(sent);
+
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? { ok: false, code: "github_not_allowed" }
+      : edgeDefault(request);
+  const fresh = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const pull7 = await fresh.pullRequest(7);
+  expect((await failure(fresh.reviewThreadOf(pull7, ROOT))).kind).toBe(
+    "unsupported",
+  );
+  expect(
+    (await failure(fresh.reviewThreadResolved(pull7, THREAD_ID))).kind,
+  ).toBe("unsupported");
+  expect(calls).toEqual([]);
+});
+
+test("gateway: a busy discussion read is retried, guarded again, only while the route is current", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let reads = 0;
+  let disable = true;
+  answer = async (request) => {
+    if (request.path !== "/graphql") return edgeDefault(request);
+    reads += 1;
+    if (reads === 1) {
+      if (disable) updateGithubSettings({ enabled: false });
+      return { ok: false, code: "github_busy" };
+    }
+    return edgeThreads(request, "acme/web");
+  };
+  let guards = 0;
+  const options = {
+    beforeDispatch: (_budget: unknown, resource: string) => {
+      if (resource === "graphql") guards += 1;
+    },
+  };
+  const github = await watchGithubBatch(options).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const proven = await github.pullRequest(7);
+  expect(
+    (await failure(github.reviewThreadResolved(proven, THREAD_ID))).kind,
+  ).toBe("changed");
+  expect([reads, guards]).toEqual([1, 1]);
+
+  updateGithubSettings({ enabled: true });
+  reads = 0;
+  guards = 0;
+  disable = false;
+  const again = await watchGithubBatch(options).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect(
+    await again.reviewThreadResolved(await again.pullRequest(7), THREAD_ID),
+  ).toBe(true);
+  expect([reads, guards]).toEqual([2, 2]);
+});
+
+/** A route for {@link discussionRoute}: local PAT, or a gateway lane. */
+type DiscussionRoute = "local" | "app" | "pat";
+
+/**
+ * Sets `route` up under a principal of its own (`tag`): every GraphQL
+ * answer is `graphql()`, its body, when absent, the success body of the
+ * read it answers (60 threads; the state `false`), and every other answer
+ * the default one, or `rest()` when it gives one. Returns the repository
+ * owner and a count of the GraphQL requests sent.
+ */
+async function discussionRoute(
+  route: DiscussionRoute,
+  tag: string,
+  graphql: () => Reply,
+  rest: (path: string) => Reply | undefined = () => undefined,
+): Promise<{ owner: string; sends: () => number }> {
+  const owner = route === "pat" ? "beta" : "acme";
+  const answerOf = (body: unknown): Reply => {
+    const next = graphql();
+    if (next.body !== undefined) return next;
+    const { query, variables } = body as GraphqlBody;
+    return {
+      ...next,
+      body:
+        query === REVIEW_THREAD_ORIGINALS
+          ? threadsData(60, variables.after, { repo: `${owner}/web` })
+          : threadState(false, {}, `${owner}/web`),
+    };
+  };
+  if (route === "local") {
+    updateGithubSettings({ enabled: true, token: `fake-watch-token-${tag}` });
+    reply = async (path, _signal, _url, body) =>
+      path === "/graphql" ? answerOf(body) : (rest(path) ?? defaultReply(path));
+    return { owner, sends: () => graphqlCalls().length };
+  }
+  await clientMode();
+  const login = `${route === "pat" ? "octo-pat" : "octo"}-${tag}`;
+  const wrap = (next: Reply): RemoteGithubResult => ({
+    ok: true,
+    answer: {
+      status: next.status ?? 200,
+      headers: next.headers ?? {},
+      body:
+        typeof next.body === "string" ? next.body : JSON.stringify(next.body),
+      login,
+    },
+  });
+  answer = async (request) =>
+    request.path === "/user"
+      ? ok(user({ id: route === "pat" ? 77 : 42, login }), login)
+      : request.path === "/graphql"
+        ? wrap(answerOf(request.body))
+        : wrap(rest(request.path) ?? defaultReply(request.path));
+  return {
+    owner,
+    sends: () => edge.filter((request) => request.path === "/graphql").length,
+  };
+}
+
+const discussionCases = (["local", "app", "pat"] as const).flatMap((route) =>
+  (["lookup", "state"] as const).map((read) => [route, read] as const),
+);
+
+test.each(discussionCases)(
+  "%s %s read: an unusable GraphQL reset is never a window or a deadline; low budgets still read, throttles fall back to 15 minutes, a valid hint still counts, and a later good window replaces the prior one",
+  async (route, read) => {
+    const tag = `f001-${route}-${read}`;
+    let next: Reply = {};
+    const { owner } = await discussionRoute(route, tag, () => next);
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const proven = await github.pullRequest(7);
+    const run = () =>
+      read === "lookup"
+        ? github.reviewThreadOf(proven, ROOT)
+        : github.reviewThreadResolved(proven, THREAD_ID);
+    const success = read === "lookup" ? THREAD_ID : false;
+    const config = githubConfigForRepo(owner, "web")!;
+    const nowSeconds = Math.floor(Date.now() / 1_000);
+    const good = nowSeconds + 600;
+    const later = good + 3_600;
+    const rate = (remaining: string, reset: string) => ({
+      "x-ratelimit-remaining": remaining,
+      "x-ratelimit-reset": reset,
+      "x-ratelimit-resource": "graphql",
+    });
+    const unusable = [
+      String(later * 1_000), // milliseconds supplied as seconds
+      "99999999999999", // unsafe once in milliseconds
+      String(nowSeconds + 25 * 86_400), // beyond the longest timer delay
+    ];
+
+    next = { headers: rate("4000", String(good)) };
+    expect(await run()).toBe(success);
+    const window = { remaining: 4_000, resetAt: good * 1_000 };
+    expect(githubGraphqlRateLimit(config)).toEqual(window);
+    const guard = githubWatchDispatchGuard(Date.now);
+
+    for (const reset of unusable) {
+      // A successful read with a low budget still reads and holds nothing.
+      next = { headers: rate("10", reset) };
+      expect(await run()).toBe(success);
+      expect(githubGraphqlRateLimit(config)).toEqual(window);
+      expect(() =>
+        guard(githubGraphqlRateLimit(config), "graphql"),
+      ).not.toThrow();
+
+      // A throttle without a usable deadline takes the shared fallback.
+      for (const answer of [
+        {
+          body: { errors: [{ type: "RATE_LIMITED", message: SENTINEL }] },
+          headers: rate("0", reset),
+        },
+        {
+          body: { errors: [{ message: SENTINEL }] },
+          headers: rate("0", reset),
+        },
+        { status: 403, body: { message: SENTINEL }, headers: rate("0", reset) },
+      ]) {
+        next = answer;
+        const error = await failure(run());
+        expect([error.kind, error.retryAt]).toEqual(["throttled", undefined]);
+        expect(githubGraphqlRateLimit(config)).toEqual(window);
+        const t0 = Date.now();
+        expect(noteGithubWatchThrottle(error, t0)).toBe(t0 + 15 * 60_000);
+        resetGithubWatchCooldown();
+      }
+    }
+
+    // A valid local Retry-After still names the deadline (the gateway does
+    // not forward it).
+    if (route === "local") {
+      const t0 = Date.now();
+      next = {
+        body: { errors: [{ type: "RATE_LIMITED", message: SENTINEL }] },
+        headers: { ...rate("0", unusable[0]!), "retry-after": "120" },
+      };
+      const hinted = await failure(run());
+      expect(hinted.kind).toBe("throttled");
+      expect(hinted.retryAt! - t0).toBeGreaterThanOrEqual(120_000);
+      expect(hinted.retryAt! - Date.now()).toBeLessThanOrEqual(120_000);
+    }
+
+    // A later good window replaces the prior one, and a genuine exhausted
+    // window is still the deadline.
+    next = { headers: rate("4321", String(later)) };
+    expect(await run()).toBe(success);
+    expect(githubGraphqlRateLimit(config)).toEqual({
+      remaining: 4_321,
+      resetAt: later * 1_000,
+    });
+    next = {
+      body: { errors: [{ type: "RATE_LIMITED", message: SENTINEL }] },
+      headers: rate("0", String(later)),
+    };
+    const exhausted = await failure(run());
+    expect([exhausted.kind, exhausted.retryAt]).toEqual([
+      "throttled",
+      later * 1_000,
+    ]);
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test.each(discussionCases)(
+  "%s %s read: an HTTP 403 whose GraphQL errors carry the RATE_LIMITED type is throttled with the shared fallback; any other 403 is denied, never by a token found in GitHub's text, and REST is unchanged",
+  async (route, read) => {
+    const tag = `f002-${route}-${read}`;
+    let next: Reply = {};
+    const limited = { type: "RATE_LIMITED", message: "Slow down" };
+    const { owner, sends } = await discussionRoute(
+      route,
+      tag,
+      () => next,
+      (path) =>
+        path === "/repos/acme/web/pulls/8" || path === "/repos/beta/web/pulls/8"
+          ? { status: 403, body: { errors: [limited] } }
+          : undefined,
+    );
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const proven = await github.pullRequest(7);
+    const run = () =>
+      read === "lookup"
+        ? github.reviewThreadOf(proven, ROOT)
+        : github.reviewThreadResolved(proven, THREAD_ID);
+    const partial =
+      read === "lookup"
+        ? threadsData(60, null, { repo: `${owner}/web` })
+        : threadState(true, {}, `${owner}/web`);
+
+    const cases: [Reply, "throttled" | "denied"][] = [
+      [{ status: 403, body: { errors: [limited] } }, "throttled"],
+      [{ status: 403, body: { ...partial, errors: [limited] } }, "throttled"],
+      [
+        { status: 403, body: { errors: [{ message: SENTINEL }, limited] } },
+        "throttled",
+      ],
+      [{ status: 200, body: { errors: [limited] } }, "throttled"],
+      [{ status: 429, body: { message: SENTINEL } }, "throttled"],
+      [
+        { status: 403, body: { message: "API rate limit exceeded" } },
+        "throttled",
+      ],
+      [{ status: 403, body: { message: SENTINEL } }, "denied"],
+      [
+        {
+          status: 403,
+          body: { errors: [{ type: "FORBIDDEN", message: SENTINEL }] },
+        },
+        "denied",
+      ],
+      // The type only counts as a GraphQL error's own `type`.
+      [{ status: 403, body: `${SENTINEL} RATE_LIMITED` }, "denied"],
+      [
+        {
+          status: 403,
+          body: { message: "RATE_LIMITED", type: "RATE_LIMITED" },
+        },
+        "denied",
+      ],
+      [{ status: 403, body: { errors: limited } }, "denied"],
+      [
+        {
+          status: 403,
+          body: {
+            errors: [
+              null,
+              "RATE_LIMITED",
+              { type: ["RATE_LIMITED"] },
+              { extensions: { type: "RATE_LIMITED" } },
+            ],
+          },
+        },
+        "denied",
+      ],
+      [{ status: 401, body: { errors: [limited] } }, "denied"],
+    ];
+    for (const [answer, kind] of cases) {
+      next = answer;
+      const before = sends();
+      const error = await failure(run());
+      expect([error.kind, error.retryAt]).toEqual([kind, undefined]);
+      expect(sends()).toBe(before + 1);
+      const t0 = Date.now();
+      expect(noteGithubWatchThrottle(error, t0)).toBe(
+        kind === "throttled" ? t0 + 15 * 60_000 : undefined,
+      );
+      resetGithubWatchCooldown();
+    }
+    expect(githubGraphqlRateLimit(githubConfigForRepo(owner, "web")!)).toBe(
+      null,
+    );
+    // REST: the same body on a 403 lifecycle read stays a denial.
+    expect((await failure(github.pullRequest(8))).kind).toBe("denied");
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test.each(discussionCases)(
+  "%s %s read: a GraphQL 403 past the 16 KiB diagnostic bound is classified from the whole answer: a RATE_LIMITED error anywhere in its errors throttles, rate-limit prose still does, and anything else stays denied",
+  async (route, read) => {
+    const tag = `f002-large-${route}-${read}`;
+    let next: Reply = {};
+    const { owner, sends } = await discussionRoute(route, tag, () => next);
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const proven = await github.pullRequest(7);
+    const run = () =>
+      read === "lookup"
+        ? github.reviewThreadOf(proven, ROOT)
+        : github.reviewThreadResolved(proven, THREAD_ID);
+    const long = SENTINEL.repeat(1_500); // about 33 KiB
+    const limited = { type: "RATE_LIMITED", message: "Slow down" };
+    const other = { type: "FORBIDDEN", message: SENTINEL };
+    const partial =
+      read === "lookup"
+        ? threadsData(60, null, { repo: `${owner}/web` })
+        : threadState(true, {}, `${owner}/web`);
+    const many = Array.from({ length: 100 }, () => ({
+      type: "SERVICE_UNAVAILABLE",
+      message: SENTINEL.repeat(10),
+    }));
+
+    const cases: [Reply, "throttled" | "denied"][] = [
+      // The marker first, a long field after it.
+      [
+        {
+          status: 403,
+          body: { errors: [{ ...limited, extensions: { long } }] },
+        },
+        "throttled",
+      ],
+      // The marker last, after a long error.
+      [
+        {
+          status: 403,
+          body: { errors: [{ ...other, extensions: { long } }, limited] },
+        },
+        "throttled",
+      ],
+      // A long field before the errors.
+      [{ status: 403, body: { long, errors: [limited] } }, "throttled"],
+      // Many mixed errors, the first rate limited.
+      [{ status: 403, body: { errors: [limited, ...many] } }, "throttled"],
+      [
+        {
+          status: 403,
+          body: { ...partial, long, errors: [other, limited] },
+        },
+        "throttled",
+      ],
+      // Rate-limit prose at the start of a long answer is still a throttle.
+      [
+        {
+          status: 403,
+          body: { message: "API rate limit exceeded", long },
+        },
+        "throttled",
+      ],
+      [{ status: 429, body: { long } }, "throttled"],
+      [
+        { status: 403, body: { errors: [{ ...other, extensions: { long } }] } },
+        "denied",
+      ],
+      [{ status: 403, body: { message: SENTINEL, long } }, "denied"],
+      // The type only counts as an error's own `type`, in whole JSON.
+      [
+        { status: 403, body: { long, note: "RATE_LIMITED", errors: [other] } },
+        "denied",
+      ],
+      [
+        {
+          status: 403,
+          body: `{"errors":[{"type":"RATE_LIMITED","x":"${long}"}`,
+        },
+        "denied",
+      ],
+      [{ status: 401, body: { long, errors: [limited] } }, "denied"],
+    ];
+    for (const [answer, kind] of cases) {
+      next = answer;
+      const before = sends();
+      const error = await failure(run());
+      expect([error.kind, error.retryAt]).toEqual([kind, undefined]);
+      expect(sends()).toBe(before + 1);
+      const t0 = Date.now();
+      expect(noteGithubWatchThrottle(error, t0)).toBe(
+        kind === "throttled" ? t0 + 15 * 60_000 : undefined,
+      );
+      resetGithubWatchCooldown();
+    }
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test.each(discussionCases)(
+  "%s %s read: only a whole-number zero remaining is exhaustion; a blank or other non-decimal remaining never throttles a 403 denial or an HTTP 200 error answer",
+  async (route, read) => {
+    const tag = `f003-${route}-${read}`;
+    let next: Reply = {};
+    const { owner, sends } = await discussionRoute(route, tag, () => next);
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const proven = await github.pullRequest(7);
+    const run = () =>
+      read === "lookup"
+        ? github.reviewThreadOf(proven, ROOT)
+        : github.reviewThreadResolved(proven, THREAD_ID);
+    const evidence =
+      read === "lookup" ? "threadListEvidence" : "threadStateEvidence";
+    const forbidden = { errors: [{ type: "FORBIDDEN", message: SENTINEL }] };
+    const generic = { errors: [{ message: SENTINEL }] };
+    const limited = { errors: [{ type: "RATE_LIMITED", message: SENTINEL }] };
+    const remaining = (value: string) => ({ "x-ratelimit-remaining": value });
+
+    const cases: [Reply, WatchGithubErrorKind][] = [];
+    for (const value of ["", "   ", "0x0", "0e3", "-0", "0.0", "+0", "none"])
+      cases.push(
+        [{ status: 403, body: forbidden, headers: remaining(value) }, "denied"],
+        [
+          {
+            status: 403,
+            body: { message: SENTINEL },
+            headers: remaining(value),
+          },
+          "denied",
+        ],
+        [{ status: 200, body: generic, headers: remaining(value) }, evidence],
+        // A genuine typed error still wins.
+        [
+          { status: 200, body: limited, headers: remaining(value) },
+          "throttled",
+        ],
+        [
+          { status: 403, body: limited, headers: remaining(value) },
+          "throttled",
+        ],
+      );
+    // A whole-number zero without a usable reset stays a throttle.
+    cases.push(
+      [{ status: 403, body: forbidden, headers: remaining("0") }, "throttled"],
+      [{ status: 200, body: generic, headers: remaining("0") }, "throttled"],
+      [{ status: 403, body: forbidden }, "denied"],
+      [{ status: 200, body: generic }, evidence],
+    );
+    // Every outcome first, then one comparison naming each case.
+    const outcome = (
+      answer: Reply,
+      kind: WatchGithubErrorKind,
+      cooldown: boolean,
+    ) => [answer.status, JSON.stringify(answer.headers), kind, cooldown];
+    const expected = cases.map(([answer, kind]) =>
+      outcome(answer, kind, kind === "throttled"),
+    );
+    const actual = [];
+    for (const [answer] of cases) {
+      next = answer;
+      const before = sends();
+      const error = await failure(run());
+      expect(error.retryAt).toBe(undefined);
+      expect(sends()).toBe(before + 1);
+      const t0 = Date.now();
+      const until = noteGithubWatchThrottle(error, t0);
+      expect([undefined, t0 + 15 * 60_000]).toContain(until);
+      actual.push(outcome(answer, error.kind, until !== undefined));
+      resetGithubWatchCooldown();
+    }
+    expect(actual).toEqual(expected);
+    expect(githubGraphqlRateLimit(githubConfigForRepo(owner, "web")!)).toBe(
+      null,
+    );
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test.each(discussionCases)(
+  "%s %s read: an error message naming a rate limit anywhere in a GraphQL errors list throttles a 403 as it does a 200, past the 16 KiB diagnostic bound too; the words outside an error's own message never do",
+  async (route, read) => {
+    const tag = `f004-${route}-${read}`;
+    let next: Reply = {};
+    const { owner, sends } = await discussionRoute(route, tag, () => next);
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const proven = await github.pullRequest(7);
+    const run = () =>
+      read === "lookup"
+        ? github.reviewThreadOf(proven, ROOT)
+        : github.reviewThreadResolved(proven, THREAD_ID);
+    const evidence =
+      read === "lookup" ? "threadListEvidence" : "threadStateEvidence";
+    const long = SENTINEL.repeat(1_000); // about 22 KiB
+    const prose = { message: "API rate limit exceeded." };
+    const other = {
+      type: "FORBIDDEN",
+      message: SENTINEL,
+      extensions: { long },
+    };
+
+    const cases: [Reply, WatchGithubErrorKind][] = [
+      // The message after a long error, past the diagnostic prefix.
+      [{ status: 403, body: { errors: [other, prose] } }, "throttled"],
+      [{ status: 403, body: { errors: [prose, other] } }, "throttled"],
+      [{ status: 200, body: { errors: [other, prose] } }, "throttled"],
+      [{ status: 200, body: { errors: [prose, other] } }, "throttled"],
+      [
+        {
+          status: 403,
+          body: { errors: [other, { type: "RATE_LIMITED", message: "x" }] },
+        },
+        "throttled",
+      ],
+      // Rate-limit words outside an error's own message, past the prefix.
+      [
+        {
+          status: 403,
+          body: {
+            errors: [
+              other,
+              { type: "FORBIDDEN", extensions: { note: prose.message } },
+            ],
+          },
+        },
+        "denied",
+      ],
+      [
+        { status: 403, body: { errors: [other], message: prose.message } },
+        "denied",
+      ],
+      [{ status: 403, body: { errors: [other, { message: 42 }] } }, "denied"],
+      [{ status: 403, body: { errors: [other] } }, "denied"],
+      [{ status: 200, body: { errors: [other] } }, evidence],
+      [{ status: 401, body: { errors: [other, prose] } }, "denied"],
+    ];
+    const outcome = (
+      answer: Reply,
+      kind: WatchGithubErrorKind,
+      cooldown: boolean,
+    ) => [answer.status, kind, cooldown];
+    const expected = cases.map(([answer, kind]) =>
+      outcome(answer, kind, kind === "throttled"),
+    );
+    const actual = [];
+    for (const [answer] of cases) {
+      next = answer;
+      const before = sends();
+      const error = await failure(run());
+      expect(error.retryAt).toBe(undefined);
+      expect(sends()).toBe(before + 1);
+      const t0 = Date.now();
+      const until = noteGithubWatchThrottle(error, t0);
+      expect([undefined, t0 + 15 * 60_000]).toContain(until);
+      actual.push(outcome(answer, error.kind, until !== undefined));
+      resetGithubWatchCooldown();
+    }
+    expect(actual).toEqual(expected);
+    expect(githubGraphqlRateLimit(githubConfigForRepo(owner, "web")!)).toBe(
+      null,
+    );
+    expect(github.isCurrent()).toBe(true);
+  },
+);

@@ -22,7 +22,9 @@ import {
   githubCiWatchFields,
   githubReviewWatchFields,
   GITHUB_THREAD_REPLY_RULES,
+  GITHUB_THREAD_RESOLUTION_RULES,
   githubThreadReplyWatchFields,
+  githubThreadResolutionWatchFields,
   githubWatchFields,
   localDateTimeValue,
   MERGED_BUILD_EXPIRY_MS,
@@ -32,6 +34,7 @@ import {
   type GithubCiWatchDraft,
   type GithubReviewWatchDraft,
   type GithubThreadReplyWatchDraft,
+  type GithubThreadResolutionWatchDraft,
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
@@ -72,7 +75,8 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack" | "github" | "ci" | "review" | "thread";
+type SourceKind =
+  "jira" | "slack" | "github" | "ci" | "review" | "thread" | "resolution";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
@@ -90,6 +94,7 @@ const SOURCE_FIELDS = {
   ci: [],
   review: [],
   thread: [],
+  resolution: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -220,6 +225,9 @@ export function WatchCreateDialog({
     link: "",
   });
   const [threadError, setThreadError] = useState<string>();
+  const [resolution, setResolution] =
+    useState<GithubThreadResolutionWatchDraft>({ link: "" });
+  const [resolutionError, setResolutionError] = useState<string>();
   const editReview = (change: Partial<GithubReviewWatchDraft>) => {
     setReview((draft) => ({ ...draft, ...change }));
     setReviewError(undefined);
@@ -247,6 +255,17 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "resolution") {
+      const fieldsResolution = githubThreadResolutionWatchFields(resolution);
+      if ("error" in fieldsResolution) {
+        setResolutionError(fieldsResolution.error);
+        return;
+      }
+      setResolutionError(undefined);
+      setSentFor("resolution");
+      onCreate({ ...settings, ...fieldsResolution });
+      return;
+    }
     if (source === "thread") {
       const fieldsThread = githubThreadReplyWatchFields(thread);
       if ("error" in fieldsThread) {
@@ -438,7 +457,8 @@ export function WatchCreateDialog({
                         next === "github" ||
                         next === "ci" ||
                         next === "review" ||
-                        next === "thread"
+                        next === "thread" ||
+                        next === "resolution"
                         ? next
                         : "jira",
                     );
@@ -448,6 +468,7 @@ export function WatchCreateDialog({
                     setCiError(undefined);
                     setReviewError(undefined);
                     setThreadError(undefined);
+                    setResolutionError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -468,6 +489,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="thread">
                     GitHub review discussion replies
+                  </NativeSelectOption>
+                  <NativeSelectOption value="resolution">
+                    GitHub review discussion resolution
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -522,6 +546,49 @@ export function WatchCreateDialog({
                 </Field>
                 <p className="text-xs text-muted-foreground">
                   {GITHUB_THREAD_REPLY_RULES}
+                </p>
+              </Fragment>
+            ) : source === "resolution" ? (
+              <Fragment key="resolution">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rs-link`}>
+                    Original comment link
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-rs-link`}
+                    value={resolution.link}
+                    onChange={(event) => {
+                      setResolution({ link: event.target.value });
+                      setResolutionError(undefined);
+                    }}
+                    placeholder="https://github.com/octo-org/web/pull/7#discussion_r51"
+                    required
+                    maxLength={300}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={
+                      resolutionError
+                        ? `${id}-rs-link-help ${id}-rs-link-error`
+                        : `${id}-rs-link-help`
+                    }
+                    {...(resolutionError
+                      ? { "aria-invalid": true as const }
+                      : {})}
+                  />
+                  <FieldDescription id={`${id}-rs-link-help`}>
+                    The link of the discussion’s first inline comment on an open
+                    GitHub.com pull request, not a reply’s. Creating the Watch
+                    checks that it is and reads whether it is resolved now.
+                  </FieldDescription>
+                  {resolutionError ? (
+                    <FieldError id={`${id}-rs-link-error`}>
+                      {resolutionError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_THREAD_RESOLUTION_RULES}
                 </p>
               </Fragment>
             ) : source === "review" ? (
@@ -998,6 +1065,13 @@ export function WatchCreateDialog({
                   On the first match prompts once, for the earliest new reply.
                   On new matches prompts once per check with every new reply it
                   found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "resolution" ? (
+                <FieldDescription>
+                  On the first match prompts once, then ends. On new matches
+                  prompts each time a check sees the discussion resolved again
+                  after seeing it reopened, until the final check after a merge
+                  or close.
                 </FieldDescription>
               ) : null}
             </Field>

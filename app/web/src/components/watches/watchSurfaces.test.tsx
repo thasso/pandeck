@@ -191,6 +191,19 @@ const threadMatch = {
 const threadHref = (id: number) =>
   `https://github.com/acme/web/pull/7#discussion_r${id}`;
 
+const resolutionSource = {
+  kind: "githubReviewThreadResolved",
+  repo: "acme/web",
+  number: 7,
+  rootCommentId: 51,
+} as const;
+const resolutionMatch = {
+  id: "resolution-batch",
+  count: 1,
+  matchedAtMs: 42,
+  threadResolution: resolutionSource,
+};
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -503,6 +516,62 @@ describe("the Watches page", () => {
     expect(text()).toContain(
       "The pull request closed without merging and its final check found no new reply, so this Watch ended.",
     );
+  });
+
+  it("identifies a discussion resolution Watch, links its original comment and says the final check ended it", () => {
+    renderPage([
+      summary({
+        id: "w1",
+        source: resolutionSource,
+        lastMatch: resolutionMatch,
+      }),
+      summary({
+        id: "w2",
+        source: resolutionSource,
+        state: "completed",
+        endedBy: "pullRequestMerged",
+      }),
+    ]);
+    expect(text()).toContain("Resolution of acme/web#7, comment 51");
+    expect(
+      container.querySelector(`a[href="${threadHref(51)}"]`)?.textContent,
+    ).toBe("Discussion resolved");
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "didn’t see the discussion become resolved, so this Watch ended.",
+    );
+  });
+
+  it("drops a malformed, foreign or mixed resolution ref instead of linking it", () => {
+    for (const lastMatch of [
+      { ...resolutionMatch, count: 2 },
+      {
+        ...resolutionMatch,
+        threadResolution: { ...resolutionSource, rootCommentId: 0 },
+      },
+      {
+        ...resolutionMatch,
+        threadResolution: {
+          ...resolutionSource,
+          url: "https://untrusted.test",
+        },
+      },
+      { ...resolutionMatch, threadReplies: [threadRef(9)] },
+      { ...resolutionMatch, threadResolution: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: resolutionSource,
+          lastMatch: lastMatch as unknown as typeof resolutionMatch,
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.includes("#discussion_r"),
+        ),
+      ).toEqual([]);
+    }
   });
 
   it("drops a malformed or foreign discussion ref instead of linking it", () => {
@@ -914,6 +983,31 @@ describe("a Watch's detail", () => {
         .querySelector(`a[href="${threadHref(9)}"]`)
         ?.textContent?.startsWith("Reply"),
     ).toBe(true);
+  });
+
+  it("shows a discussion resolution Watch's original comment, start, rules and its history", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: resolutionSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: { ...resolutionSource, start: { kind: "now" } },
+          history: [resolutionMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Original comment");
+    expect(text()).toContain("Resolved, by anyone");
+    expect(text()).toContain(
+      "With a resolution first seen after it was created",
+    );
+    expect(text()).toContain("whoever resolved it");
+    expect(text()).toContain("one final check");
+    expect(text()).not.toContain("Jira issue");
+    expect(
+      [...container.querySelectorAll(`a[href="${threadHref(51)}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toEqual(["acme/web#7, comment 51", "Discussion resolved"]);
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {

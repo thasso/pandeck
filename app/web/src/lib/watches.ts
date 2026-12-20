@@ -17,6 +17,7 @@ import {
   githubWatchSha,
   githubWatchStartAllowed,
   isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
   isGithubWatchNumber,
   jiraSiteOf,
   mergedBuildWatchTarget,
@@ -35,6 +36,8 @@ import {
   type GithubReviewThreadReplyEventRef,
   type GithubReviewThreadReplyWatchCreate,
   type GithubReviewThreadReplyWatchSource,
+  type GithubReviewThreadResolutionEventRef,
+  type GithubReviewThreadResolvedWatchCreate,
   type GithubReviewVerdict,
   type GithubReviewWatchCreate,
   type GithubReviewWatchEvent,
@@ -208,6 +211,12 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
     return locator
       ? `Discussion ${locator}`
       : "Discussion with an unreadable saved locator";
+  }
+  if (source.kind === "githubReviewThreadResolved") {
+    const locator = githubThreadResolutionLocator(source);
+    return locator
+      ? `Resolution of ${locator}`
+      : "Discussion resolution with an unreadable saved locator";
   }
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
@@ -701,14 +710,23 @@ export function githubThreadReplyMatchRefs(
   match: unknown,
 ): GithubReviewThreadReplyEventRef[] | undefined {
   if (!match || typeof match !== "object") return;
-  const { comments, replies, pullRequest, ci, reviews, threadReplies, count } =
-    match as Record<string, unknown>;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    count,
+  } = match as Record<string, unknown>;
   if (
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
     ci !== undefined ||
     reviews !== undefined ||
+    threadResolution !== undefined ||
     !Array.isArray(threadReplies) ||
     typeof count !== "number" ||
     !Number.isSafeInteger(count) ||
@@ -755,4 +773,115 @@ export function githubThreadReplyMatchRefs(
     refs.push(checked);
   }
   return refs;
+}
+
+/**
+ * The rules every discussion resolution Watch surface states
+ * (`docs/watches.md`): an observed change to resolved, by anyone, sampled,
+ * rearmed by a reopen, final check.
+ */
+export const GITHUB_THREAD_RESOLUTION_RULES =
+  "Matches when a check sees the discussion resolved after a check saw it unresolved, whoever resolved it. A discussion already resolved when the Watch starts doesn’t count. GitHub is checked about every five minutes, so a discussion resolved and reopened in between can be missed, and nothing says who resolved it or when. Continuous matches again after a check sees it reopened. After a merge or close, one final check still counts a resolution, then the Watch ends.";
+
+/** The discussion resolution field of the create form, as typed. */
+export interface GithubThreadResolutionWatchDraft {
+  link: string;
+}
+
+/**
+ * The discussion resolution create fields a draft gives, or why the link
+ * can't be sent: the original inline comment's canonical link on GitHub.com,
+ * as for a review discussion Watch, on a pull request whose number GitHub's
+ * GraphQL reads as an `Int`. Parsed here, never fetched; the server proves
+ * the comment opens a discussion on that pull request.
+ */
+export function githubThreadResolutionWatchFields(
+  draft: GithubThreadResolutionWatchDraft,
+):
+  | Pick<
+      GithubReviewThreadResolvedWatchCreate,
+      "source" | "repo" | "number" | "rootCommentId" | "start"
+    >
+  | { error: string; field: "link" } {
+  const parsed = parseGithubReviewCommentLink(draft.link);
+  if (!parsed || !isGithubThreadResolutionPullNumber(parsed.number))
+    return {
+      field: "link",
+      error:
+        "Paste the original comment’s link, like https://github.com/octo-org/web/pull/7#discussion_r51.",
+    };
+  return { source: "githubReviewThreadResolved", ...parsed, start: "now" };
+}
+
+/**
+ * A discussion resolution Watch's `owner/repo#N, comment ID`, or undefined
+ * when a field isn't valid: a damaged saved locator arrives as empty
+ * scalars (`""`, `0`), which must name nothing.
+ */
+export function githubThreadResolutionLocator(
+  source: Pick<
+    GithubReviewThreadResolutionEventRef,
+    "repo" | "number" | "rootCommentId"
+  >,
+): string | undefined {
+  const { repo, number, rootCommentId } = source;
+  if (
+    !githubWatchRepo(repo) ||
+    !isGithubThreadResolutionPullNumber(number) ||
+    !isGithubWatchNumber(rootCommentId)
+  )
+    return;
+  return `${repo}#${number}, comment ${rootCommentId}`;
+}
+
+const RESOLUTION_REF_KEYS = ["kind", "repo", "number", "rootCommentId"];
+
+/**
+ * A discussion resolution match's ref exactly as a check writes it, or
+ * undefined: only `threadResolution` among the ref kinds, a count of exactly
+ * 1, and one ref with exactly its own keys and a valid repository, pull
+ * request and original comment. Imported chat origins may be anything, so
+ * nothing else links.
+ */
+export function githubThreadResolutionMatchRef(
+  match: unknown,
+): GithubReviewThreadResolutionEventRef | undefined {
+  if (!match || typeof match !== "object") return;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    count,
+  } = match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    threadReplies !== undefined ||
+    count !== 1 ||
+    !threadResolution ||
+    typeof threadResolution !== "object" ||
+    Array.isArray(threadResolution)
+  )
+    return;
+  const ref = threadResolution as Record<string, unknown>;
+  const keys = Object.keys(ref);
+  if (
+    keys.length !== RESOLUTION_REF_KEYS.length ||
+    !RESOLUTION_REF_KEYS.every((key) => keys.includes(key)) ||
+    ref.kind !== "githubReviewThreadResolved" ||
+    !githubThreadResolutionLocator(
+      ref as unknown as GithubReviewThreadResolutionEventRef,
+    )
+  )
+    return;
+  const { repo, number, rootCommentId } =
+    ref as unknown as GithubReviewThreadResolutionEventRef;
+  return { kind: "githubReviewThreadResolved", repo, number, rootCommentId };
 }

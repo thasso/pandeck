@@ -16,6 +16,7 @@ import {
   REVIEW_THREAD_OF,
   UNRESOLVE_REVIEW_THREAD,
 } from "../githubGraphqlDocuments.ts";
+import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
 import {
   githubJson,
   startGithubFake,
@@ -528,6 +529,26 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
     { method: "POST", path: `${repo}/actions/jobs/9003/rerun`, body: {} },
   ],
   ["graphql.reviewThread", gql(REVIEW_THREAD_OF, { id: THREAD })],
+  // Resolution Watches: the original-comment lookup is an ordinary
+  // repository read, as `githubReviewThreadOfOriginal` sends it.
+  [
+    "graphql.query",
+    gql(REVIEW_THREAD_ORIGINALS, {
+      owner: OWNER,
+      name: REPO,
+      number: 12,
+      after: null,
+    }),
+  ],
+  [
+    "graphql.query",
+    gql(REVIEW_THREAD_ORIGINALS, {
+      owner: OWNER,
+      name: REPO,
+      number: 12,
+      after: "Y3Vyc29yOnYyOpK5",
+    }),
+  ],
   ["graphql.resolveThread", gql(RESOLVE_REVIEW_THREAD, { threadId: THREAD })],
   [
     "graphql.unresolveThread",

@@ -1,10 +1,12 @@
 /**
- * GitHub pull request, CI, review and review discussion Watches
- * (`docs/watches.md`): the lifecycle state rules, the commit of one proven
- * observation (the head change and conflict rules are
+ * GitHub pull request, CI, review, review discussion and discussion
+ * resolution Watches (`docs/watches.md`): the lifecycle state rules, the
+ * commit of one proven observation (the head change and conflict rules are
  * `watchGithubChanges.ts`, the review rules `watchGithubReviews.ts`, the
- * reply rules `watchGithubThreadReplies.ts`), the shared dispatch budget and the poll arm. A check reads only through `watchGithub.ts`, which
- * proves the Watch's own route and account first.
+ * reply rules `watchGithubThreadReplies.ts`, the resolution rules
+ * `watchGithubThreadResolution.ts`), the shared dispatch budget and the poll
+ * arm. A check reads only through `watchGithub.ts`, which proves the Watch's
+ * own route and account first.
  */
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -20,6 +22,7 @@ import {
   isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
+  isGithubThreadResolutionWatch,
   isGithubWatch,
   watchExpired,
   watchStore,
@@ -27,6 +30,7 @@ import {
   type GithubCiWatchRecord,
   type GithubReviewWatchRecord,
   type GithubThreadReplyWatchRecord,
+  type GithubThreadResolutionWatchRecord,
   type GithubWatchCursor,
   type GithubWatchRecord,
 } from "../db/watchStore.ts";
@@ -52,19 +56,29 @@ import {
   githubThreadReplyStep,
   savedThreadReplyState,
 } from "./watchGithubThreadReplies.ts";
+import {
+  githubThreadResolutionStep,
+  savedThreadResolutionState,
+} from "./watchGithubThreadResolution.ts";
 
-/** Any kind of GitHub Watch: lifecycle, CI, review or review discussion. */
+/**
+ * Any kind of GitHub Watch: lifecycle, CI, review, review discussion or
+ * discussion resolution.
+ */
 type GithubSourceRecord =
   | GithubWatchRecord
   | GithubCiWatchRecord
   | GithubReviewWatchRecord
-  | GithubThreadReplyWatchRecord;
+  | GithubThreadReplyWatchRecord
+  | GithubThreadResolutionWatchRecord;
 type WatchGithubCheck = Awaited<
   ReturnType<ReturnType<typeof watchGithubBatch>["connect"]>
 >;
 
 export const GITHUB_WATCH_INTERVAL_MS = 5 * 60_000;
 const GROUPS_PER_TICK = 6;
+/** The most distinct review threads a pull request group reads per tick. */
+const THREADS_PER_GROUP = 6;
 const CONCURRENCY = 2;
 const TICK_MS = 120_000;
 /** A throttle without a deadline GitHub named. */
@@ -518,6 +532,173 @@ async function checkGithubThreadReplyRows(
       saveGithubThreadReplyCheck(row, pull.state, comments, at);
 }
 
+/**
+ * Commit one observed state of a discussion resolution Watch's review thread
+ * (`githubThreadResolutionStep`): the observed state as the new cursor, a
+ * match pending in the same revision. On a merged or closed pull request this
+ * is the final check, exactly like a review Watch's
+ * ({@link saveGithubReviewCheck}): without a match the Watch ends, with one
+ * it stays owed and closing. A corrupt cursor fails only this Watch and keeps
+ * it.
+ */
+function saveGithubThreadResolutionCheck(
+  row: GithubThreadResolutionWatchRecord,
+  state: PrState,
+  resolved: boolean,
+  now: number,
+): void {
+  const closing = state === "open" ? undefined : state;
+  const step = githubThreadResolutionStep(
+    row.definition,
+    row.progress.cursor,
+    resolved,
+    closing,
+  );
+  if ("error" in step) {
+    failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
+    return;
+  }
+  if (
+    watchExpired(row, now) ||
+    targetState(row.sessionId) === "missing" ||
+    !stillUsable(row)
+  )
+    return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const ends = closing !== undefined && !step.match;
+  const next: GithubThreadResolutionWatchRecord = {
+    ...row,
+    state: ends ? "completed" : row.state,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: {
+      ...progress,
+      cursor: step.cursor,
+      lastCheckedAtMs: now,
+      ...(ends
+        ? {
+            endedBy:
+              closing === "merged"
+                ? ("pullRequestMerged" as const)
+                : ("pullRequestClosed" as const),
+          }
+        : {}),
+    },
+  };
+  if (step.match) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      ...step.match,
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+  }
+  if (
+    watchStore.save(row, next) &&
+    step.match &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
+}
+
+/** No resolution Watch of one thread still needs its read. */
+class GithubThreadResolutionDemandGone extends Error {}
+
+/**
+ * No Watch of a group still needs its account proof or first pull request
+ * read: an unsent stop that records nothing.
+ */
+class GithubGroupDemandGone extends Error {}
+
+/**
+ * Refusals about one review thread alone: they fail only that thread's
+ * Watches. Anything else (the route, account, cancellation, a throttle or
+ * an unsupported edge) is common to the group.
+ */
+const THREAD_OWN_ERRORS: ReadonlySet<string> = new Set([
+  "invalid",
+  "threadStateEvidence",
+  "threadUnavailable",
+]);
+
+/**
+ * Read and commit each selected review thread's state for a group's
+ * still-current discussion resolution Watches, serially, one exact node read
+ * per thread shared by every Watch of it, judged by the group's first pull
+ * request read: on a merged or closed pull request the read is the final
+ * check. A thread whose Watches all stopped needing it is skipped unsent. A
+ * refusal about one thread fails only its Watches; a common one fails the
+ * thread being read and leaves later threads untouched and due, unless it
+ * is an unsent hold, which they keep as their next check. Cancellation, the
+ * tick's deadline or the shared cooldown stop before any further send.
+ */
+async function checkGithubThreadResolutionRows(
+  github: WatchGithubCheck,
+  rows: readonly GithubThreadResolutionWatchRecord[],
+  pull: GithubPullRequestLifecycle,
+  now: () => number,
+  guard: {
+    /** The poller's own cancellation: nothing more is recorded. */
+    cancelled: () => boolean;
+    /** Cancellation, the tick's deadline or the shared cooldown. */
+    stopped: () => boolean;
+    fail: (rows: readonly GithubSourceRecord[], error: unknown) => void;
+  },
+): Promise<void> {
+  const { cancelled, stopped, fail } = guard;
+  // Each saved state was checked before grouping; the step checks it again.
+  const threads = new Map<string, GithubThreadResolutionWatchRecord[]>();
+  for (const row of rows) {
+    const subscribers = threads.get(row.definition.threadId);
+    if (subscribers) subscribers.push(row);
+    else threads.set(row.definition.threadId, [row]);
+  }
+  const order = [...threads];
+  for (const [index, [threadId, subscribers]] of order.entries()) {
+    if (stopped()) return;
+    let at = now();
+    const live = subscribers.filter((row) => stillCurrent(row, at));
+    if (!live.length) continue;
+    let resolved: boolean;
+    try {
+      resolved = await github.reviewThreadResolved(pull, threadId, {
+        demand: () => {
+          if (!live.some((row) => stillCurrent(row, now())))
+            throw new GithubThreadResolutionDemandGone();
+        },
+      });
+    } catch (error) {
+      if (error instanceof GithubThreadResolutionDemandGone) continue;
+      if (error instanceof WatchGithubError && error.kind === "aborted") {
+        // Sent and cut off by the deadline: only this thread's read is lost.
+        if (!cancelled()) fail(live, error);
+        return;
+      }
+      if (
+        error instanceof WatchGithubError &&
+        THREAD_OWN_ERRORS.has(error.kind)
+      ) {
+        fail(live, error);
+        continue;
+      }
+      // Unsent holds bind every later thread too; a sent common failure
+      // binds only this one, and the cooldown it may set stops the rest.
+      fail(
+        error instanceof GithubWatchHold
+          ? order.slice(index).flatMap(([, later]) => later)
+          : live,
+        error,
+      );
+      return;
+    }
+    // Synchronous from here to every save of this thread's Watches.
+    github.assertCurrent();
+    at = now();
+    for (const row of live)
+      if (stillCurrent(row, at))
+        saveGithubThreadResolutionCheck(row, pull.state, resolved, at);
+  }
+}
+
 /** No new GitHub Watch read may leave before `until`; nothing was sent. */
 export class GithubWatchHold extends Error {
   constructor(readonly until: number) {
@@ -563,7 +744,10 @@ function liveSuccessor(
     !latest ||
     !isGithubSourceWatch(latest) ||
     watchEnded(latest) ||
-    watchExpired(latest, now)
+    watchExpired(latest, now) ||
+    // A damaged resolution Watch keeps its saved state as stored.
+    (isGithubThreadResolutionWatch(latest) &&
+      "error" in savedThreadResolutionState(latest))
   )
     return undefined;
   const pin = ({ definition }: GithubSourceRecord) => [
@@ -571,6 +755,7 @@ function liveSuccessor(
     definition.authority,
     definition.pullRequestNodeId,
     "repositoryId" in definition ? definition.repositoryId : undefined,
+    "threadId" in definition ? definition.threadId : undefined,
   ];
   return isDeepStrictEqual(pin(latest), pin(row)) ? latest : undefined;
 }
@@ -608,22 +793,25 @@ export function holdLatestDelivery(
     });
 }
 
+/** GraphQL points an automatic read leaves for everything else. */
+const MIN_GRAPHQL_REMAINING = 500;
+
 /**
  * The automatic-read guard every poll and delivery passes as
- * `beforeDispatch`: the shared cooldown, then the route's REST core reserve
- * until its window resets.
+ * `beforeDispatch`: the shared cooldown, then the reserve of the budget the
+ * request draws from until its window resets: the route's REST core one,
+ * or its separate GraphQL one, so a low GraphQL budget holds only GraphQL
+ * reads. An unknown budget holds nothing.
  */
 export function githubWatchDispatchGuard(
   now: () => number,
 ): NonNullable<WatchGithubOptions["beforeDispatch"]> {
-  return (budget) => {
+  return (budget, resource) => {
     const at = now();
     if (cooldownUntil > at) throw new GithubWatchHold(cooldownUntil);
-    if (
-      budget &&
-      budget.remaining < MIN_RATE_LIMIT_REMAINING &&
-      budget.resetAt > at
-    )
+    const reserve =
+      resource === "graphql" ? MIN_GRAPHQL_REMAINING : MIN_RATE_LIMIT_REMAINING;
+    if (budget && budget.remaining < reserve && budget.resetAt > at)
       throw new GithubWatchHold(budget.resetAt);
   };
 }
@@ -638,6 +826,35 @@ export function resetGithubWatchCooldown(): void {
   cooldownUntil = 0;
 }
 
+/**
+ * A discussion resolution Watch whose saved state isn't exactly what its
+ * kind writes (`savedThreadResolutionState`) is checked again only after the
+ * longest backoff, and nothing else of it is written: no failure count,
+ * check time or reason that could rewrite the damage into a state a check
+ * or delivery would accept. Its summary shows the fixed reason instead.
+ */
+function deferDamagedCheck(
+  row: GithubThreadResolutionWatchRecord,
+  now: number,
+): void {
+  watchStore.save(row, { ...row, nextCheckAtMs: now + MAX_BACKOFF_MS });
+}
+
+/**
+ * Whether a discussion resolution Watch's stored state, read again after a
+ * read's await, is still one its kind writes: a save from the checked
+ * snapshot would otherwise overwrite damage that appeared meanwhile.
+ */
+function stillUsable(row: GithubSourceRecord): boolean {
+  if (!isGithubThreadResolutionWatch(row)) return true;
+  const latest = watchStore.get(row.id);
+  return (
+    !!latest &&
+    isGithubThreadResolutionWatch(latest) &&
+    !("error" in savedThreadResolutionState(latest))
+  );
+}
+
 /** Record a failed or held check without moving the cursor. */
 function failGithubCheck(
   row: GithubSourceRecord,
@@ -645,7 +862,7 @@ function failGithubCheck(
   now: number,
   throttledUntil: number | undefined,
 ): void {
-  if (watchExpired(row, now)) return;
+  if (watchExpired(row, now) || !stillUsable(row)) return;
   if (error instanceof GithubWatchHold) {
     // Unsent: a deadline, not a failure of this Watch.
     watchStore.save(row, {
@@ -796,12 +1013,32 @@ async function checkGithubCiRows(
 }
 
 /**
+ * A group's discussion resolution Watches of at most six distinct review
+ * threads, the oldest due first, with every due Watch of each: the rest of
+ * them leave the group untouched and stay due for a later tick, so they
+ * never cost an identity or pull request read alone. `due` is oldest first.
+ */
+function selectThreads(rows: GithubSourceRecord[]): GithubSourceRecord[] {
+  const threads = new Set<string>();
+  return rows.filter((row) => {
+    if (!isGithubThreadResolutionWatch(row)) return true;
+    const { threadId } = row.definition;
+    if (threads.has(threadId)) return true;
+    if (threads.size >= THREADS_PER_GROUP) return false;
+    threads.add(threadId);
+    return true;
+  });
+}
+
+/**
  * The GitHub arm of one poll tick: up to six groups of due Watches, two at a
  * time ({@link githubGroupKey}), across sessions and events: one identity
  * proof per route, one pull request read per pull request group, one CI
  * pair per commit, one review list per pull request group with a due
- * review Watch and one review comment list per pull request group with a
- * due review discussion Watch, shared by every discussion followed there.
+ * review Watch, one review comment list per pull request group with a
+ * due review discussion Watch, shared by every discussion followed there,
+ * and one node read per review thread with a due resolution Watch, at most
+ * six threads per group.
  */
 export async function checkGithubWatches(
   due: readonly GithubSourceRecord[],
@@ -818,14 +1055,23 @@ export async function checkGithubWatches(
     )
       continue;
     // A review Watch restored without its exact source and pins, or a
-    // review discussion Watch without them, its settings or a cursor a
-    // check could have written, fails alone, before its key is read, so it
-    // takes no group slot, and with nothing sent for it.
+    // review discussion Watch without them, its settings or a cursor a check
+    // could have written, fails alone, before its key is read, so it takes
+    // no group slot, and with nothing sent for it. So does a discussion
+    // resolution Watch whose saved state is anything but what its kind
+    // writes, without even a failure written into it.
     if (
       (isGithubReviewWatch(row) && !savedReviewDefinition(row.definition)) ||
       (isGithubThreadReplyWatch(row) && "error" in savedThreadReplyState(row))
     ) {
       failGithubCheck(row, new WatchGithubError("progress"), tickAt, undefined);
+      continue;
+    }
+    if (
+      isGithubThreadResolutionWatch(row) &&
+      "error" in savedThreadResolutionState(row)
+    ) {
+      deferDamagedCheck(row, tickAt);
       continue;
     }
     const key = githubGroupKey(row);
@@ -834,6 +1080,7 @@ export async function checkGithubWatches(
     else if (groups.size < GROUPS_PER_TICK) groups.set(key, [row]);
   }
   if (!groups.size) return;
+  for (const [key, rows] of groups) groups.set(key, selectThreads(rows));
   const deadline = AbortSignal.timeout(TICK_MS);
   const bounded = AbortSignal.any([signal, deadline]);
   const batch = watchGithubBatch({
@@ -849,12 +1096,20 @@ export async function checkGithubWatches(
         const head = rows[0]!;
         const wanted = () => rows.some((row) => stillCurrent(row, now()));
         if (!wanted()) continue;
+        // Checked at every send of the group's proof and first pull request
+        // read too, after a gateway queue wait and before each busy retry.
+        // The proof is shared: it still leaves while another group waiting
+        // for it needs it.
+        const demand = () => {
+          if (!wanted()) throw new GithubGroupDemandGone();
+        };
         const { source, authority, pullRequestNodeId } = head.definition;
         const [owner, repo] = source.repo.split("/") as [string, string];
         const lifecycle = rows.filter(isGithubWatch);
         const ci = rows.filter(isGithubCiWatch);
         const reviews = rows.filter(isGithubReviewWatch);
         const threads = rows.filter(isGithubThreadReplyWatch);
+        const resolutions = rows.filter(isGithubThreadResolutionWatch);
         const fail = (
           failed: readonly GithubSourceRecord[],
           error: unknown,
@@ -869,7 +1124,9 @@ export async function checkGithubWatches(
               holdLatestCheck(row, throttledUntil, at);
         };
         try {
-          const github = await batch.connect({ owner, repo }, authority);
+          const github = await batch.connect({ owner, repo }, authority, {
+            demand,
+          });
           if (!wanted()) continue;
           if (source.number === undefined) {
             await checkGithubCiRows(github, ci, undefined, now);
@@ -878,6 +1135,7 @@ export async function checkGithubWatches(
           const pull = await github.pullRequest(
             source.number,
             pullRequestNodeId,
+            { demand },
           );
           // Synchronous from here to every pull request Watch save of the
           // group: lifecycle, head change and conflict alike use this one
@@ -897,6 +1155,22 @@ export async function checkGithubWatches(
               threads,
               () => checkGithubThreadReplyRows(github, threads, pull, now),
             ],
+            [
+              resolutions,
+              () =>
+                checkGithubThreadResolutionRows(
+                  github,
+                  resolutions,
+                  pull,
+                  now,
+                  {
+                    cancelled: () => signal.aborted,
+                    stopped: () =>
+                      bounded.aborted || githubWatchCoolingDown(now()),
+                    fail,
+                  },
+                ),
+            ],
           ];
           for (const [served, read] of reads) {
             try {
@@ -908,6 +1182,7 @@ export async function checkGithubWatches(
           }
         } catch (error) {
           if (signal.aborted) return;
+          if (error instanceof GithubGroupDemandGone) continue;
           fail(rows, error);
         }
       }

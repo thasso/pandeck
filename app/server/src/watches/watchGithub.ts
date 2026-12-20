@@ -32,6 +32,12 @@
  * Nothing is shared or kept: each call reads the list again. A gateway too
  * old to forward the review comment route fails as `unsupported`, never as an
  * empty list or through another route.
+ *
+ * A review discussion's thread (`reviewThreadOf`, creation only) and its
+ * resolution (`reviewThreadResolved`) are GraphQL reads under the same
+ * rules, for a pull request this batch proved the same way: guarded at each
+ * send with the route's GraphQL budget, never its REST one, and throttled
+ * by GitHub's GraphQL rate answers, HTTP 200 ones included.
  */
 import {
   GITHUB_API_BASE,
@@ -39,6 +45,7 @@ import {
   GithubHttpError,
   GithubPrincipalChanged,
   githubAnswerIsFrom,
+  githubGraphqlRateLimit,
   githubRateLimit,
   readAuthenticatedAccount,
   type GithubApiConfig,
@@ -48,6 +55,8 @@ import {
   githubPullRequestLifecycle,
   githubPullRequestReviewComments,
   githubPullRequestReviews,
+  githubReviewThreadOfOriginal,
+  githubReviewThreadResolved,
 } from "../gitHosting.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
 import {
@@ -58,6 +67,11 @@ import {
   GithubReviewCommentRefusal,
   type GithubReviewComment,
 } from "../githubReviewCommentEvidence.ts";
+import {
+  GithubThreadRefusal,
+  isGithubGraphqlNumber,
+  isGithubThreadId,
+} from "../githubThreadResolutionEvidence.ts";
 import {
   GithubLifecycleRefusal,
   type GithubPullRequestLifecycle,
@@ -143,6 +157,16 @@ const MESSAGES = {
     "This discussion has more replies than a Watch can track (at most 999).",
   threadEvidence:
     "GitHub no longer shows this discussion the way the Watch saw it: its original comment or a reply moved. Create a new Watch.",
+  threadListEvidence:
+    "GitHub returned an incomplete or inconsistent list of this pull request's review discussions.",
+  threadLimit:
+    "This pull request has more review discussions than a Watch can search (at most 1,000).",
+  threadOriginal:
+    "This comment doesn't open a review discussion on this pull request. Copy the link of the discussion's first comment, not of a reply.",
+  threadStateEvidence:
+    "GitHub returned an incomplete or inconsistent answer for this review discussion.",
+  threadUnavailable:
+    "GitHub doesn't show this review discussion. It may have been deleted, or the connected account can't see it.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -169,8 +193,14 @@ export class WatchGithubError extends Error {
   }
 }
 
-/** The route's REST core budget as of its latest answer (`githubRateLimit`). */
+/**
+ * A route's budget as of its latest answer: REST core (`githubRateLimit`) or
+ * GraphQL (`githubGraphqlRateLimit`), never one for the other.
+ */
 type WatchGithubBudget = { remaining: number; resetAt: number } | null;
+
+/** Which of a route's budgets a request draws from. */
+type WatchGithubResource = "core" | "graphql";
 
 export interface WatchGithubOptions {
   /** Cancels every read of the batch; an abort fails as `aborted`. */
@@ -178,11 +208,15 @@ export interface WatchGithubOptions {
   /**
    * Runs synchronously right before each request actually leaves (after a
    * gateway queue wait, before every busy retry), identity reads included,
-   * with the route's known budget. A throw leaves that request unsent and
-   * reaches the caller unchanged: the place for cooldown and reserve checks.
-   * It is not rerun on an answer already in flight.
+   * with the route's known budget for the request's `resource`. A throw
+   * leaves that request unsent and reaches the caller unchanged: the place
+   * for cooldown and reserve checks. It is not rerun on an answer already in
+   * flight.
    */
-  beforeDispatch?: (budget: WatchGithubBudget) => void;
+  beforeDispatch?: (
+    budget: WatchGithubBudget,
+    resource: WatchGithubResource,
+  ) => void;
 }
 
 /** One repository's proven route, for one batch of checks. */
@@ -200,6 +234,7 @@ interface WatchGithub {
   pullRequest(
     number: number,
     nodeId?: string,
+    options?: WatchGithubReadOptions,
   ): Promise<GithubPullRequestLifecycle>;
   /**
    * The proven CI outcome at `sha` (40 hex, any case) in this repository,
@@ -232,6 +267,55 @@ interface WatchGithub {
     pull: GithubPullRequestLifecycle,
     options?: WatchGithubReviewOptions,
   ): Promise<GithubReviewComment[]>;
+  /**
+   * For a Watch's creation only: the private node ID of the review thread
+   * whose first comment is `rootCommentId` (a positive safe integer) on
+   * `pull`, a lifecycle this batch's {@link pullRequest} returned on the same
+   * route and account for this repository, its number a GraphQL `Int`
+   * (`invalid` otherwise, before any send). Reads every review thread of the
+   * pull request, at most 1,000 in ten pages, by the proven number and node
+   * ID (`githubReviewThreadOfOriginal`), each page guarded at its send. A
+   * reply or an unlisted comment fails as `threadOriginal`, a longer list as
+   * `threadLimit`, contradictory pages as `threadListEvidence`. Never shown;
+   * current when it resolves, assert again synchronously before any effect.
+   */
+  reviewThreadOf(
+    pull: GithubPullRequestLifecycle,
+    rootCommentId: number,
+    options?: WatchGithubThreadOptions,
+  ): Promise<string>;
+  /**
+   * Whether the review thread `threadId` of `pull` (proven as for
+   * {@link reviewThreadOf}) is resolved, from one exact node read
+   * (`githubReviewThreadResolved`) guarded at its send. A thread GitHub does
+   * not show fails as `threadUnavailable`, any other answer that is not that
+   * thread of that pull request with a literal boolean as
+   * `threadStateEvidence`: never `false`. Current when it resolves; assert
+   * again synchronously before any effect.
+   */
+  reviewThreadResolved(
+    pull: GithubPullRequestLifecycle,
+    threadId: string,
+    options?: WatchGithubThreadOptions,
+  ): Promise<boolean>;
+}
+
+/** How an automatic pull request read or account proof is guarded. */
+interface WatchGithubReadOptions {
+  /**
+   * Runs synchronously before the read and right before it actually leaves
+   * (after a gateway queue wait, before every busy retry), after the currency
+   * check and before `beforeDispatch`. A throw leaves it unsent and reaches
+   * the caller unchanged: the place to stop once no Watch still needs it.
+   * Without it, the read is always needed.
+   */
+  demand?: () => void;
+}
+
+/** How one review discussion read is guarded. */
+interface WatchGithubThreadOptions {
+  /** As for {@link WatchGithubReviewOptions.demand}, before every page. */
+  demand?: () => void;
 }
 
 /** How one review or review comment list is read. */
@@ -258,17 +342,29 @@ export interface WatchGithubBatch {
    * Prove the route serving `owner/repo` and its account. With `expected`,
    * refuses (`account`) unless the proof is that route and account ID; no
    * pull request is read then. Compatible connects of one batch share one
-   * identity read, its failure included.
+   * identity read, its answer and failure included. Its `demand` is that of
+   * every connect still waiting for it: at each send it leaves while any of
+   * them needs it. Once none does, it stays unsent, each waiting connect
+   * fails with its own demand's throw (or the first one seen), and it leaves
+   * the batch at once, so a later connect proves the route anew.
    */
   connect(
     locator: { owner: string; repo: string },
     expected?: WatchGithubBinding,
+    options?: WatchGithubReadOptions,
   ): Promise<WatchGithub>;
 }
 
 interface Proof {
   config: GithubApiConfig;
   promise: Promise<WatchGithubBinding>;
+  /**
+   * Each connect still waiting for the identity answer, with its demand;
+   * one without demand always needs it.
+   */
+  waiting: Set<{ demand: (() => void) | undefined }>;
+  /** Refused unsent because no waiting connect still needed it. */
+  abandoned: boolean;
   /** An answer came from another account: nothing of this route is current. */
   accountChanged: boolean;
   /**
@@ -281,10 +377,13 @@ interface Proof {
   ci: Map<string, Promise<GithubCiEvidence>>;
   /**
    * Each lifecycle this route's checks returned, with its repository
-   * (`owner/repo`, lowercase) and number as proven, so a caller's later edit
-   * of the object proves nothing.
+   * (`owner/repo`, lowercase), number and node ID as proven, so a caller's
+   * later edit of the object proves nothing.
    */
-  pulls: WeakMap<GithubPullRequestLifecycle, { repo: string; number: number }>;
+  pulls: WeakMap<
+    GithubPullRequestLifecycle,
+    { repo: string; number: number; nodeId: string }
+  >;
 }
 
 function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
@@ -314,7 +413,18 @@ function currentConfig(owner: string, repo: string): GithubApiConfig | null {
 }
 
 /** What a read was, for its failure's kind. */
-type WatchGithubRead = "identity" | "pull" | "checks" | "reviews" | "comments";
+type WatchGithubRead =
+  | "identity"
+  | "pull"
+  | "checks"
+  | "reviews"
+  | "comments"
+  | "threads"
+  | "thread";
+
+/** The GraphQL reads; every other read is REST core. */
+const isGraphqlRead = (what: WatchGithubRead): boolean =>
+  what === "threads" || what === "thread";
 
 function classify(
   err: unknown,
@@ -336,12 +446,48 @@ function classify(
     return new WatchGithubError(
       err.kind === "size" ? "commentLimit" : err.kind,
     );
+  const graphql = isGraphqlRead(what);
+  // The budget of the read's own resource: a GraphQL throttle never takes
+  // the REST reset, nor a REST one the GraphQL reset.
+  const budget = graphql
+    ? githubGraphqlRateLimit(config)
+    : githubRateLimit(config);
+  const reset =
+    budget !== null && budget.remaining === 0 ? budget.resetAt : undefined;
+  /** Throttled, never earlier than any deadline GitHub named. */
+  const throttled = (retryAt: number | undefined) => {
+    const deadlines = [reset, retryAt].filter(
+      (at): at is number => at !== undefined,
+    );
+    return new WatchGithubError(
+      "throttled",
+      deadlines.length > 0 ? Math.max(...deadlines) : undefined,
+    );
+  };
+  if (err instanceof GithubThreadRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "size":
+        return new WatchGithubError("threadLimit");
+      case "original":
+        return new WatchGithubError("threadOriginal");
+      case "unavailable":
+        return new WatchGithubError("threadUnavailable");
+      default:
+        return new WatchGithubError(
+          what === "threads" ? "threadListEvidence" : "threadStateEvidence",
+        );
+    }
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
     return new WatchGithubError("account");
-  // Only the review comment route is newer than some edges.
-  if (what === "comments" && isGithubGatewayNotAllowed(err))
+  // The review comment route is newer than some edges; an edge refusing a
+  // discussion read is answered the same way, never by another route.
+  if ((what === "comments" || graphql) && isGithubGatewayNotAllowed(err))
     return new WatchGithubError("unsupported");
   if (err instanceof SyntaxError)
     return new WatchGithubError(
@@ -349,28 +495,21 @@ function classify(
         ? "evidence"
         : what === "checks"
           ? "ciEvidence"
-          : "identity",
+          : what === "threads"
+            ? "threadListEvidence"
+            : what === "thread"
+              ? "threadStateEvidence"
+              : "identity",
     );
   if (err instanceof GithubHttpError) {
-    const budget = githubRateLimit(config);
-    const reset =
-      budget !== null && budget.remaining === 0 ? budget.resetAt : undefined;
     if (
       err.status === 429 ||
       (err.status === 403 &&
         (reset !== undefined ||
           err.retryAt !== undefined ||
           /rate limit/i.test(err.responseText ?? "")))
-    ) {
-      // Never earlier than any deadline GitHub named.
-      const deadlines = [reset, err.retryAt].filter(
-        (at): at is number => at !== undefined,
-      );
-      return new WatchGithubError(
-        "throttled",
-        deadlines.length > 0 ? Math.max(...deadlines) : undefined,
-      );
-    }
+    )
+      return throttled(err.retryAt);
     if (
       err.status === 404 &&
       (what === "pull" || what === "reviews" || what === "comments")
@@ -412,7 +551,9 @@ export function watchGithubBatch(
       assertCurrent();
       try {
         demand?.();
-        beforeDispatch?.(githubRateLimit(config));
+        if (isGraphqlRead(what))
+          beforeDispatch?.(githubGraphqlRateLimit(config), "graphql");
+        else beforeDispatch?.(githubRateLimit(config), "core");
       } catch (error) {
         refused = { error };
         throw error;
@@ -454,24 +595,54 @@ export function watchGithubBatch(
     };
   };
 
-  /** The batch's proof for `config`'s route, started by `owner/repo`. */
+  /**
+   * The batch's proof for `config`'s route, started by `owner/repo`, with
+   * `waiter` among those waiting for it.
+   */
   const proofFor = (
     owner: string,
     repo: string,
     config: GithubApiConfig,
     route: WatchGithubRoute,
+    waiter: { demand: (() => void) | undefined },
   ): Proof => {
     const shared = proofs.find((proof) => sameRoute(proof.config, config));
-    if (shared) return shared;
+    if (shared) {
+      shared.waiting.add(waiter);
+      return shared;
+    }
     const proof: Proof = {
       config,
       promise: undefined as unknown as Promise<WatchGithubBinding>,
+      waiting: new Set([waiter]),
+      abandoned: false,
       accountChanged: false,
       loginChanged: false,
       ci: new Map(),
       pulls: new WeakMap(),
     };
     const routeCurrent = routeFence(owner, repo, config);
+    // Needed while any waiting connect needs it. Once none does, it leaves
+    // the batch before its refusal settles: a connect from then on starts a
+    // new proof instead of sharing the abandoned one.
+    const needed = () => {
+      let gone: unknown;
+      for (const { demand } of proof.waiting) {
+        if (!demand) return;
+        try {
+          demand();
+          return;
+        } catch (error) {
+          gone ??= error;
+        }
+      }
+      proof.abandoned = true;
+      const at = proofs.indexOf(proof);
+      if (at >= 0) proofs.splice(at, 1);
+      throw gone;
+    };
+    // Listed before its first guard can run, so an abandonment unlists it.
+    proofs.push(proof);
     proof.promise = dispatch(
       config,
       () => {
@@ -485,17 +656,17 @@ export function watchGithubBatch(
           requestSignal(signal, IDENTITY_READ_MS),
           guard,
         ),
+      needed,
     ).then((account) => ({
       route,
       accountId: account.id,
       login: account.login.toLowerCase(),
     }));
-    proofs.push(proof);
     return proof;
   };
 
   return {
-    async connect(locator, expected) {
+    async connect(locator, expected, connectOptions = {}) {
       const { owner, repo } = locator;
       if (
         !OWNER.test(owner) ||
@@ -517,9 +688,19 @@ export function watchGithubBatch(
       const route = config ? routeOf(config) : null;
       if (!config || !route) throw new WatchGithubError("unavailable");
       const pinned = config;
-      const proof = proofFor(owner, repo, pinned, route);
+      const waiter = { demand: connectOptions.demand };
+      const proof = proofFor(owner, repo, pinned, route, waiter);
       const routeCurrent = routeFence(owner, repo, pinned);
-      const binding = await proof.promise;
+      let binding: WatchGithubBinding;
+      try {
+        binding = await proof.promise;
+      } catch (err) {
+        // Abandoned unsent: this connect's own reason when it has one.
+        if (proof.abandoned) waiter.demand?.();
+        throw err;
+      } finally {
+        proof.waiting.delete(waiter);
+      }
       /**
        * Not cancelled, the same route with GitHub enabled, and no other
        * login seen: neither on an answer of this batch nor as the gateway
@@ -602,6 +783,52 @@ export function watchGithubBatch(
           throw err;
         }
       };
+      /**
+       * One discussion read of a pull request this route's checks proved for
+       * this repository, by its proven number and node ID; refused before
+       * any send for anything else, an ended proof included.
+       */
+      const provenThreadRead = async <T>(
+        pull: GithubPullRequestLifecycle,
+        what: "threads" | "thread",
+        valid: boolean,
+        read: (
+          proven: { number: number; nodeId: string },
+          guard: () => void,
+        ) => Promise<T>,
+        threadOptions: WatchGithubThreadOptions = {},
+      ): Promise<T> => {
+        const proven = proof.pulls.get(pull);
+        if (
+          !valid ||
+          proven?.repo !== repoKey ||
+          !isGithubGraphqlNumber(proven.number)
+        )
+          throw new WatchGithubError("invalid");
+        const { demand } = threadOptions;
+        assertCurrent();
+        demand?.();
+        try {
+          const result = await dispatch(
+            pinned,
+            assertCurrent,
+            what,
+            (guard) => read(proven, guard),
+            demand,
+          );
+          assertCurrent();
+          return result;
+        } catch (err) {
+          if (err instanceof WatchGithubError && err.kind === "account")
+            proof.accountChanged = true;
+          throw err;
+        }
+      };
+      const threadReadOptions = (guard: () => void) => ({
+        ...(signal !== undefined ? { signal } : {}),
+        answeredBy,
+        dispatchGuard: guard,
+      });
       assertCurrent();
       if (
         expected &&
@@ -614,20 +841,27 @@ export function watchGithubBatch(
         isCurrent,
         assertCurrent,
         budget: () => githubRateLimit(pinned),
-        async pullRequest(number, nodeId) {
+        async pullRequest(number, nodeId, readOptions = {}) {
           if (!Number.isSafeInteger(number) || number <= 0)
             throw new WatchGithubError("invalid");
+          const { demand } = readOptions;
           // Refuse before any send: a transport's own guard call is not
           // relied on to stop a check of an ended proof.
           assertCurrent();
+          demand?.();
           let pull: GithubPullRequestLifecycle;
           try {
-            pull = await dispatch(pinned, assertCurrent, "pull", (guard) =>
-              githubPullRequestLifecycle(pinned, { owner, repo }, number, {
-                ...(signal !== undefined ? { signal } : {}),
-                answeredBy,
-                dispatchGuard: guard,
-              }),
+            pull = await dispatch(
+              pinned,
+              assertCurrent,
+              "pull",
+              (guard) =>
+                githubPullRequestLifecycle(pinned, { owner, repo }, number, {
+                  ...(signal !== undefined ? { signal } : {}),
+                  answeredBy,
+                  dispatchGuard: guard,
+                }),
+              demand,
             );
           } catch (err) {
             if (err instanceof WatchGithubError && err.kind === "account")
@@ -637,7 +871,11 @@ export function watchGithubBatch(
           assertCurrent();
           if (nodeId !== undefined && pull.nodeId !== nodeId)
             throw new WatchGithubError("evidence");
-          proof.pulls.set(pull, { repo: repoKey, number: pull.number });
+          proof.pulls.set(pull, {
+            repo: repoKey,
+            number: pull.number,
+            nodeId: pull.nodeId,
+          });
           return pull;
         },
         async commitChecks(sha, repositoryId) {
@@ -685,6 +923,36 @@ export function watchGithubBatch(
             "comments",
             githubPullRequestReviewComments,
             listOptions,
+          ),
+        reviewThreadOf: (pull, rootCommentId, threadOptions) =>
+          provenThreadRead(
+            pull,
+            "threads",
+            typeof rootCommentId === "number" &&
+              Number.isSafeInteger(rootCommentId) &&
+              rootCommentId > 0,
+            (proven, guard) =>
+              githubReviewThreadOfOriginal(
+                pinned,
+                { owner, repo, number: proven.number, nodeId: proven.nodeId },
+                rootCommentId,
+                threadReadOptions(guard),
+              ),
+            threadOptions,
+          ),
+        reviewThreadResolved: (pull, threadId, threadOptions) =>
+          provenThreadRead(
+            pull,
+            "thread",
+            isGithubThreadId(threadId),
+            (proven, guard) =>
+              githubReviewThreadResolved(
+                pinned,
+                { owner, repo, number: proven.number },
+                threadId,
+                threadReadOptions(guard),
+              ),
+            threadOptions,
           ),
       };
     },

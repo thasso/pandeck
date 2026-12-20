@@ -22,7 +22,8 @@ export type WatchSource =
   | GithubPullRequestWatchSource
   | GithubCiWatchSource
   | GithubReviewWatchSource
-  | GithubReviewThreadReplyWatchSource;
+  | GithubReviewThreadReplyWatchSource
+  | GithubReviewThreadResolvedWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -405,6 +406,50 @@ export function parseGithubReviewCommentLink(
   return { repo, number, rootCommentId };
 }
 
+/**
+ * The largest pull request number a review discussion resolution Watch
+ * takes: GitHub's GraphQL reads it as an `Int`.
+ */
+export const GITHUB_GRAPHQL_INT_MAX = 2_147_483_647;
+
+/** A pull request number a resolution Watch can read: also a GraphQL `Int`. */
+export function isGithubThreadResolutionPullNumber(
+  value: unknown,
+): value is number {
+  return isGithubThreadPullNumber(value) && value <= GITHUB_GRAPHQL_INT_MAX;
+}
+
+/**
+ * The resolution of one inline review discussion on one open GitHub.com
+ * pull request, named by its original (top-level) comment's numeric ID. Only
+ * a check seeing it resolved after a check saw it unresolved counts, by
+ * anyone; a discussion already resolved at creation stays quiet, so the only
+ * start is `now`.
+ */
+export interface GithubReviewThreadResolvedWatchSource {
+  kind: "githubReviewThreadResolved";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  /** The original inline comment's ID, never a reply's. */
+  rootCommentId: number;
+  start: { kind: "now" };
+}
+
+/**
+ * The one resolution a review discussion resolution Watch observed: the
+ * discussion by its original comment. The batch's `matchedAtMs` is when a
+ * check saw it resolved; nothing says who resolved it or when. The link is
+ * built locally ({@link githubReviewCommentHref}).
+ */
+export interface GithubReviewThreadResolutionEventRef {
+  kind: "githubReviewThreadResolved";
+  repo: string;
+  number: number;
+  rootCommentId: number;
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -524,6 +569,7 @@ export type WatchEventRefs =
       ci?: never;
       reviews?: never;
       threadReplies?: never;
+      threadResolution?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -532,6 +578,7 @@ export type WatchEventRefs =
       ci?: never;
       reviews?: never;
       threadReplies?: never;
+      threadResolution?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -540,6 +587,7 @@ export type WatchEventRefs =
       ci?: never;
       reviews?: never;
       threadReplies?: never;
+      threadResolution?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -548,6 +596,7 @@ export type WatchEventRefs =
       pullRequest?: never;
       reviews?: never;
       threadReplies?: never;
+      threadResolution?: never;
     }
   | {
       /**
@@ -560,6 +609,7 @@ export type WatchEventRefs =
       pullRequest?: never;
       ci?: never;
       threadReplies?: never;
+      threadResolution?: never;
     }
   | {
       /**
@@ -572,6 +622,17 @@ export type WatchEventRefs =
       pullRequest?: never;
       ci?: never;
       reviews?: never;
+      threadResolution?: never;
+    }
+  | {
+      /** One observed resolution; its batch's `count` is always 1. */
+      threadResolution: GithubReviewThreadResolutionEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -612,6 +673,10 @@ export interface WatchSummary {
     | Pick<
         GithubReviewThreadReplyWatchSource,
         "kind" | "repo" | "number" | "rootCommentId"
+      >
+    | Pick<
+        GithubReviewThreadResolvedWatchSource,
+        "kind" | "repo" | "number" | "rootCommentId"
       >;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
@@ -625,8 +690,8 @@ export interface WatchSummary {
    * completed without prompting, since nothing can change after a merge.
    * A CI Watch following a pull request, and a head change or conflict
    * Watch, also ends without its event at the check that saw it merged or
-   * closed. A review or review discussion Watch ends this way when its
-   * final check after the merge or close found no match.
+   * closed. A review, review discussion or discussion resolution Watch ends
+   * this way when its final check after the merge or close found no match.
    */
   endedBy?: "pullRequestMerged" | "pullRequestClosed";
 }
@@ -768,13 +833,31 @@ export interface GithubReviewThreadReplyWatchCreate extends WatchCreateSettings 
   start: GithubReviewThreadReplyWatchSource["start"]["kind"];
 }
 
+/**
+ * The resolution of one GitHub.com inline review discussion, named by its
+ * original comment, on the GitHub integration's own route for the
+ * repository. The pull request must be open and the comment must open a
+ * discussion on it. The server proves the account, the pull request and the
+ * discussion, and reads its state as the baseline.
+ */
+export interface GithubReviewThreadResolvedWatchCreate extends WatchCreateSettings {
+  source: "githubReviewThreadResolved";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  rootCommentId: number;
+  start: GithubReviewThreadResolvedWatchSource["start"]["kind"];
+}
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
   | GithubPullRequestWatchCreate
   | GithubCiWatchCreate
   | GithubReviewWatchCreate
-  | GithubReviewThreadReplyWatchCreate;
+  | GithubReviewThreadReplyWatchCreate
+  | GithubReviewThreadResolvedWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge
