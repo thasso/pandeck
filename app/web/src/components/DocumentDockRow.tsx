@@ -31,7 +31,7 @@ export function documentDockPeek(
         <DockAction
           icon={<ArrowRight size={18} />}
           label="Forward"
-          onRun={navigation.forward}
+          onRun={() => void navigation.forward()}
           disabled={!navigation.canForward}
         />
       </>

@@ -1,21 +1,27 @@
 /**
- * Math for the screen-edge back gesture: which touches start one, when a drag
- * becomes the gesture rather than a scroll, how far the screen follows the
- * finger, and whether a release commits.
+ * Math for the screen-edge history gestures: which touches start one and in
+ * which direction, when a drag becomes the gesture rather than a scroll, how
+ * far the screen follows the finger, and whether a release commits.
+ *
+ * A pull from the leading edge is history Back, from the trailing edge history
+ * Forward. Everything after the start is the same gesture mirrored, so the
+ * functions below take `dx` and velocity measured AWAY from the starting edge
+ * (positive into the screen) and the hook does the mirroring.
  *
  * Separate from `lib/swipeGesture.ts` (the LIST ROW swipe) on purpose: the two
- * gestures are mirror images that must not share thresholds. A row swipe is
- * leftward, lives inside a scroller and keeps OFF the edges precisely because
- * this one owns them; this one is rightward, starts in the edge strip a row
- * swipe refuses, and is judged against the viewport rather than a row's width.
+ * must not share thresholds. A row swipe lives inside a scroller and keeps OFF
+ * the edges precisely because this one owns them; this one starts in the edge
+ * strip a row swipe refuses, and is judged against the viewport rather than a
+ * row's width. The trailing strip is only claimed while Forward has somewhere
+ * to go, which is rarely, so a row swipe almost never meets it.
  *
  * Pure, so the thresholds are unit-tested rather than tuned by feel in a
  * component — the shell's rule that gesture math lives in a tested module.
  */
 
 /**
- * Width of the strip at the leading edge in which a touch may become the back
- * gesture, in px. Roughly Apple's own screen-edge recognizer: wide enough for a
+ * Width of the strip at each edge in which a touch may become the gesture, in
+ * px. Roughly Apple's own screen-edge recognizer: wide enough for a
  * thumb that lands short of the glass edge, narrow enough that a control at the
  * screen's left margin is still tappable, since a touch here only DEFERS to the
  * gesture — it commits nothing until the finger has travelled.
@@ -26,7 +32,7 @@ export const EDGE_SWIPE_ZONE_PX = 28;
 const EDGE_SWIPE_ENGAGE_PX = 12;
 
 /**
- * Rightward travel at which the touch is CLAIMED from the browser's scroller —
+ * Inward travel at which the touch is CLAIMED from the browser's scroller —
  * deliberately shorter than the engage threshold, because the browser decides
  * whether a touch scrolls within its first few px of movement and a scroll that
  * has started can no longer be taken back.
@@ -63,13 +69,32 @@ const EDGE_SWIPE_FLICK_VELOCITY = 1;
 const EDGE_SWIPE_RUBBER_BAND_RATIO = 0.9;
 const EDGE_SWIPE_RUBBER_BAND_FACTOR = 0.25;
 
-/** May a touch starting at `clientX` become the back gesture? */
-export function edgeSwipeStartAllowed(clientX: number): boolean {
-  return clientX >= 0 && clientX <= EDGE_SWIPE_ZONE_PX;
+/** `back` pulls from the leading edge, `forward` from the trailing one. */
+export type EdgeSwipeDirection = "back" | "forward";
+
+/**
+ * Which gesture, if any, a touch starting at `clientX` may become. An edge is
+ * only live while its direction is armed: an unarmed trailing strip is left to
+ * whatever is drawn there, rather than claimed for a gesture with nowhere to go.
+ */
+export function edgeSwipeStartDirection(
+  clientX: number,
+  viewportWidth: number,
+  armed: { back: boolean; forward: boolean },
+): EdgeSwipeDirection | null {
+  if (armed.back && clientX >= 0 && clientX <= EDGE_SWIPE_ZONE_PX)
+    return "back";
+  if (
+    armed.forward &&
+    clientX <= viewportWidth &&
+    clientX >= viewportWidth - EDGE_SWIPE_ZONE_PX
+  )
+    return "forward";
+  return null;
 }
 
 /**
- * Has this drag leaned rightward far enough to take the touch away from the
+ * Has this drag leaned inward far enough to take the touch away from the
  * scroller under it — the moment the hook starts calling `preventDefault`?
  *
  * The claim is what makes the gesture forgiving. Judged on the raw lean rather
@@ -81,8 +106,8 @@ export function edgeSwipeStartAllowed(clientX: number): boolean {
  *
  * A tie goes to the gesture, as it does for the row swipe. The cost of claiming
  * a touch that turns out to be a scroll is that the touch does nothing at all,
- * since scrolling cannot be handed back; a touch this far into the leading
- * strip that is already leaning rightward has all but said which one it is.
+ * since scrolling cannot be handed back; a touch this far into an edge strip
+ * that is already leaning inward has all but said which one it is.
  */
 export function edgeSwipeClaimsTouch(dx: number, dy: number): boolean {
   return dx >= EDGE_SWIPE_CLAIM_PX && dx >= Math.abs(dy);
@@ -90,8 +115,8 @@ export function edgeSwipeClaimsTouch(dx: number, dy: number): boolean {
 
 /**
  * `pending` — too small to mean anything yet, keep watching;
- * `engaged` — a rightward pull, the screen should follow;
- * `abandoned` — a scroll, or a leftward drag, and this pointer is not ours.
+ * `engaged` — an inward pull, the screen should follow;
+ * `abandoned` — a scroll, or a drag back toward the edge, and this pointer is not ours.
  */
 export type EdgeSwipeDecision = "pending" | "engaged" | "abandoned";
 
@@ -114,13 +139,13 @@ export function classifyEdgeSwipeMove(
   )
     return "abandoned";
   if (horizontal < EDGE_SWIPE_ENGAGE_PX) return "pending";
-  // Rightward only. A leftward drag from the leading edge is a pull back into
-  // the screen the finger is already on, which is nothing.
+  // Inward only. A drag back toward the edge it started at is a pull into the
+  // screen the finger is already on, which is nothing.
   return dx > 0 ? "engaged" : "abandoned";
 }
 
 /**
- * How far the screen is drawn, in px of rightward travel (never negative).
+ * How far the screen is drawn, in px of inward travel (never negative).
  * Near the far edge it keeps moving but visibly resists: the destination is
  * fully revealed by then, and a screen that slides clean off leaves the finger
  * dragging nothing.
@@ -137,7 +162,7 @@ export function edgeSwipeTravel(dx: number, viewportWidth: number): number {
  *
  * Distance alone is not enough: a fast flick leaves the glass early, and
  * refusing to act on the most decisive gesture there is feels broken.
- * `velocity` is px/ms, positive rightward.
+ * `velocity` is px/ms, positive inward.
  */
 export function edgeSwipeCommits(input: {
   travel: number;
@@ -151,7 +176,8 @@ export function edgeSwipeCommits(input: {
 
 /**
  * How far the destination underneath is drawn back from its resting place, in
- * px: it starts a third of the viewport to the left and arrives as the screen
+ * px: it starts a third of the viewport off toward the edge the pull started
+ * at, and arrives as the screen
  * above it leaves. The parallax is what makes the two layers read as one stack
  * being popped rather than a card sliding over a static background.
  */

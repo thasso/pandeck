@@ -57,7 +57,7 @@ export interface DocumentNavigationRegistration {
   canBack: boolean;
   canForward: boolean;
   back: () => void | Promise<void>;
-  forward: () => void;
+  forward: () => void | Promise<void>;
   close: () => void;
   sourceActions: readonly DocumentSourceAction[];
   zoom?: DocumentZoomRegistration;
@@ -148,7 +148,7 @@ export function DocumentNavigationActions({
           </IconButton>
           <IconButton
             label="Forward"
-            onClick={navigation.forward}
+            onClick={() => void navigation.forward()}
             disabled={!navigation.canForward}
           >
             <ArrowRight />
@@ -476,7 +476,7 @@ export function DocumentNavigationShell({
                     </IconButton>
                     <IconButton
                       label="Forward"
-                      onClick={goForward}
+                      onClick={() => void goForward()}
                       disabled={!registration.canForward}
                     >
                       <ArrowRight />
