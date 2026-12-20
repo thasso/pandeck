@@ -382,11 +382,14 @@ describe("the keyed Initiative read", () => {
     expectCache(["open", "d", "e", "f", "g", "h", "c"]);
     expect(state.initiativeDetailRevisions.c).toBe(2);
 
-    // On close, the oldest read rejoins the idle cache and is evicted at once.
+    // Closing preserves the cache for the next page. The next answer prunes
+    // to six reads when no page is open.
     state = reduceAssistantState(state, {
       kind: "setOpenInitiative",
       id: null,
     });
-    expectCache(["d", "e", "f", "g", "h", "c"]);
+    expectCache(["open", "d", "e", "f", "g", "h", "c"]);
+    answerRead("i", 1);
+    expectCache(["e", "f", "g", "h", "c", "i"]);
   });
 });

@@ -261,9 +261,10 @@ Projects for the live map. The visible Sessions browser also holds `initiatives`
 for the session cards' markers. There is no Initiatives section of its own or
 Initiative view inside a Project page.
 
-The Initiative detail cache keeps the open page's graph read plus the six most
-recently read idle entries. On close, the page's read rejoins the idle cache.
-Eviction drops the cached data, revision and recency entry together.
+When an Initiative detail read answers, the cache keeps the open page's graph
+read plus the six most recent idle reads. Closing or switching pages changes
+which read is protected without evicting any entry. Eviction on the next answer
+drops the cached data, revision and recency entry together.
 
 Tasks use one server-authoritative Backlog projection across the sidebar and
 full-page browser. A `tasks` topic subscription replaces browser-local cached

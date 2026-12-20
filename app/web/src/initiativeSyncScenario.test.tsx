@@ -111,6 +111,31 @@ function IndexHarness({ shown = true }: { shown?: boolean }) {
   );
 }
 
+function DetailHarness({ initiativeId }: { initiativeId: string | null }) {
+  const { actions, state } = useAssistant();
+  latestState = state;
+  useEffect(() => actions.setTopics(["initiatives"]), [actions]);
+  if (initiativeId === null) return null;
+  return (
+    <InitiativeDetailPage
+      key={initiativeId}
+      initiativeId={initiativeId}
+      mobile
+      connected={state.connected}
+      summary={state.initiatives.find((item) => item.id === initiativeId)}
+      detailState={state.initiativeDetails[initiativeId]}
+      onLoadDetail={actions.requestInitiativeDetail}
+      onOpenInitiative={actions.setOpenInitiative}
+      liveTasks={null}
+      sessions={[]}
+      projectLabel={() => "Project"}
+      selectedTaskId={null}
+      onSelectTask={() => {}}
+      onOpenIndex={() => {}}
+    />
+  );
+}
+
 let root: Root;
 let container: HTMLDivElement;
 
@@ -362,30 +387,7 @@ describe("Initiative socket/reducer scenario", () => {
     // The real page on the real socket effect and reducer: a refresh whose
     // answer predates an event that arrived while it ran must be followed by
     // another read, not left `refreshing` forever.
-    function PageHarness({ shown = true }: { shown?: boolean }) {
-      const { actions, state } = useAssistant();
-      latestState = state;
-      useEffect(() => actions.setTopics(["initiatives"]), [actions]);
-      if (!shown) return null;
-      return (
-        <InitiativeDetailPage
-          initiativeId="7"
-          mobile
-          connected={state.connected}
-          summary={state.initiatives.find((item) => item.id === "7")}
-          detailState={state.initiativeDetails["7"]}
-          onLoadDetail={actions.requestInitiativeDetail}
-          onOpenInitiative={actions.setOpenInitiative}
-          liveTasks={null}
-          sessions={[]}
-          projectLabel={() => "Project"}
-          selectedTaskId={null}
-          onSelectTask={() => {}}
-          onOpenIndex={() => {}}
-        />
-      );
-    }
-    await act(async () => root.render(<PageHarness />));
+    await act(async () => root.render(<DetailHarness initiativeId="7" />));
     const socket = ScenarioSocket.instances[0]!;
     await act(async () => {
       socket.open();
@@ -438,9 +440,72 @@ describe("Initiative socket/reducer scenario", () => {
     // Settled: no further reads. The page protects the read until it unmounts.
     expect(reads()).toHaveLength(3);
     expect(latestState.openInitiativeId).toBe("7");
-    await act(async () => root.render(<PageHarness shown={false} />));
+    await act(async () => root.render(<DetailHarness initiativeId={null} />));
     expect(latestState.openInitiativeId).toBeNull();
     expect(latestState.initiativeDetails["7"]).toBe(settled);
+  });
+
+  it("reuses the oldest cached read when switching directly between Initiative pages (F001)", async () => {
+    const visit = (initiativeId: string) =>
+      act(async () =>
+        root.render(<DetailHarness initiativeId={initiativeId} />),
+      );
+    await visit("1");
+    const socket = ScenarioSocket.instances[0]!;
+    await act(async () => {
+      socket.open();
+      socket.receive(readyMessage());
+    });
+    const reads = () =>
+      socket.sent.filter((message) => message.type === "getInitiative");
+    async function answerRead(id: string) {
+      const request = reads().at(-1)!;
+      expect(request.id).toBe(id);
+      await act(async () =>
+        socket.receive({
+          type: "initiativeDetail",
+          id,
+          requestId: request.requestId,
+          item: { ...HOSTED_LABS_DETAIL, id, title: `Read ${id}` },
+          revision: Number(id),
+        }),
+      );
+    }
+    const visited = ["1", "2", "3", "4", "5", "6", "7"];
+    for (const id of visited) {
+      if (id !== "1") await visit(id);
+      await answerRead(id);
+    }
+    expect(latestState.openInitiativeId).toBe("7");
+    expect(latestState.initiativeDetailsLru).toEqual(visited);
+    expect(reads().map((read) => read.id)).toEqual(visited);
+    const held = latestState.initiativeDetails["1"];
+    const revisions = latestState.initiativeDetailRevisions;
+    expect(held?.status).toBe("ready");
+    expect(revisions["1"]).toBe(1);
+
+    // As in App, the keyed detail page runs the old page's cleanup before
+    // mounting the next one. That handoff must not evict the destination.
+    await visit("1");
+    expect(latestState.openInitiativeId).toBe("1");
+    expect(latestState.initiativeDetails["1"]?.status).toBe("ready");
+    expect(latestState.initiativeDetails["1"]).toBe(held);
+    expect(latestState.initiativeDetailRevisions).toEqual(revisions);
+    expect(latestState.initiativeDetailsLru).toEqual(visited);
+    expect(reads().map((read) => read.id)).toEqual(visited);
+    expect(text()).toContain("Read 1");
+
+    // A subsequent answer does prune. With 8 open, the former oldest page
+    // is idle again and makes way for the new read.
+    await visit("8");
+    await answerRead("8");
+    const kept = [...visited.slice(1), "8"];
+    expect(latestState.openInitiativeId).toBe("8");
+    expect(latestState.initiativeDetailsLru).toEqual(kept);
+    expect(Object.keys(latestState.initiativeDetails)).toEqual(kept);
+    expect(latestState.initiativeDetailRevisions).toEqual(
+      Object.fromEntries(kept.map((id) => [id, Number(id)])),
+    );
   });
 
   it("states a failed list read and recovers it on retry (F030)", async () => {

@@ -6081,17 +6081,11 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       : { ...state, initiativeListError: null };
   }
   if (action.kind === "setOpenInitiative") {
-    if (state.openInitiativeId === action.id) return state;
-    return {
-      ...state,
-      openInitiativeId: action.id,
-      ...pruneInitiativeDetails(
-        action.id,
-        state.initiativeDetails,
-        state.initiativeDetailRevisions,
-        state.initiativeDetailsLru,
-      ),
-    };
+    // Closing a page can precede mounting another with a cached read. Prune
+    // only on answers so that the next page can reuse that read.
+    return state.openInitiativeId === action.id
+      ? state
+      : { ...state, openInitiativeId: action.id };
   }
   if (action.kind === "setOpenProjectProjection") {
     return state.openProjectProjectionId === action.id
