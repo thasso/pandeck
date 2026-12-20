@@ -767,6 +767,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleAttachmentRead.ts",
   "googleCalendarRead.ts",
   "googleCalendarBudget.ts",
+  "googleCalendarCardLog.ts",
   "googleCalendarDigest.ts",
   "googleCalendarMeetChains.ts",
   "googleDriveDownload.ts",
