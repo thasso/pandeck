@@ -72,10 +72,15 @@ Card mode keeps a four-event window from the next eligible event and runs at
 most four Meet chains together. It does not fetch another page just to fill the
 window. At most four enrichments can belong to events outside the returned page;
 all chains settle before the page returns. The edge allows 600 requests for
-Calendar card calls only, with an allotment of 100 per Meet chain and a reserve
-of 50 for Calendar pages. Local chains have no request allotment. Chains stop
-starting at 60 seconds and stop running at 90 seconds, or 15 seconds before an
-earlier call deadline. The call deadline is 120 seconds on both routes.
+Calendar card calls only. Meet chains draw from that pool one request at a time,
+with nothing reserved up front. A chain may send a request only if 50 requests
+remain after it for Calendar pages, plus 30 for each older chain still running.
+The 30 of headroom covers the heaviest chain of the live busy week (28
+requests), so younger chains cannot drain what the head chain still needs. Each
+chain has a ceiling of 100 requests. An event without a Meet code starts no
+chain. Local chains have no request ceiling or floor. Chains stop starting at 60
+seconds and stop running at 90 seconds, or 15 seconds before an earlier call
+deadline. The call deadline is 120 seconds on both routes.
 
 A terminal enrichment error on the edge fails the call even on a discarded row.
 A call abort never returns a page. An event whose enrichment stops on a local
@@ -116,8 +121,9 @@ calendar card end=<end> first_meet=<none|meet cause> events=<n> offset=<n> next_
 - `meet_start_budget`, `meet_cutoff`, `request_reservation` and
   `meet_chain_allotment`: an event after the first has no Meet details, and the
   value names the cause. These are the 60-second start budget, the cutoff (a
-  refused start or a stopped chain), the edge reservation that refused a start,
-  and the chain's 100-request allotment. Local reads never report the last two.
+  refused start or a stopped chain), the edge request pool reaching its floor (a
+  refused start or a running chain stopped before its next request), and the
+  chain's 100-request ceiling. Local reads never report the last two.
 - `meet_closed`: this should never appear, because a close, fatal error or abort
   never publishes a page. If it is logged, treat it as a bug.
 
@@ -133,13 +139,15 @@ Locally, it is `unlimited`, and counting does not change the local chains'
 unbounded budget. `meet_requests` is the total sent by Meet chains.
 `max_chain_requests` is the most that any one chain sent.
 
-Every started chain counts once, as `chains_completed` (enriched),
-`chains_stopped` (allotment, cutoff or close) or `chains_failed` (a non-terminal
-error on a row the page did not use). `chains_discarded` overlaps those three.
-It counts started chains whose event is not on the page, including the chain
-that ended the page. An event without a Meet code still starts a chain that
-sends no requests. `peak_chains` is the largest number of chains running at the
-same time.
+The `chains_*` fields count only events with a Meet lookup. An event without a
+Meet code starts no chain and is not counted. Every started chain counts once,
+as `chains_completed` (enriched), `chains_stopped` (ceiling, pool floor, cutoff
+or close) or `chains_failed` (a non-terminal error on a row the page did not
+use). `chains_stopped` is an aggregate, including discarded chains closed after
+the page ended, so it does not tell which branch ended the page.
+`chains_discarded` overlaps those three. It counts started chains whose event is
+not on the page, including the chain that ended the page. `peak_chains` is the
+largest number of chains running at the same time.
 
 `elapsed_ms` is the card core's time from its start through the close of the
 last chain, on the same clock as the Meet budgets. The whole call's time is on

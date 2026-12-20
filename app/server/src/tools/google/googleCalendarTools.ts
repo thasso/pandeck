@@ -24,7 +24,7 @@ const LOCAL_CALENDAR_CARD_DEADLINE_MS = 120_000;
 /**
  * Counts the Google requests the local policy admits, for the card log line.
  * `requestsRemaining()` stays the parent's (Infinity), so chain scheduling
- * and allotments do not change.
+ * stays unbounded: no request ceiling or pool floor.
  */
 function countingContext(ctx: GoogleReadContext) {
   const { policy } = ctx;

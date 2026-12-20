@@ -125,6 +125,15 @@ export async function findCalendarMatchesForMeet({
     .slice(0, 5);
 }
 
+/**
+ * The Meet code `findMeetRecordsForCalendarEvent` looks up for a Calendar
+ * event, or null when it sends no request: no Meet code, or no start.
+ */
+export function meetLookupCode(event: AnyEvent): string | null {
+  const eventStart = event.start?.dateTime ?? event.start?.date;
+  return eventStart ? normalizeMeetCode(calendarMeetingCode(event)) : null;
+}
+
 export async function findMeetRecordsForCalendarEvent({
   ctx,
   event,
@@ -138,7 +147,7 @@ export async function findMeetRecordsForCalendarEvent({
   includeParticipantSessions?: boolean;
   includeArtifacts?: boolean;
 }): Promise<MeetRecordForCalendarEvent[]> {
-  const code = normalizeMeetCode(calendarMeetingCode(event));
+  const code = meetLookupCode(event);
   const eventStart = event.start?.dateTime ?? event.start?.date;
   const eventEnd = event.end?.dateTime ?? event.end?.date;
   if (!code || !eventStart) return [];
