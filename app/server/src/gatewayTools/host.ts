@@ -166,6 +166,8 @@ type TwoPhaseDescriptor =
 interface Ran {
   answer: ToolAnswer;
   uri?: string;
+  /** A published card's `journal`, logged after the outcome line. */
+  note?: string;
 }
 
 interface ListedTool {
@@ -670,7 +672,10 @@ export function createToolHost(
         TOOL_CARD_PAYLOAD_MAX_BYTES
       )
         return tooLarge;
-      return { answer: { ok: true, text, cardPayload: result.cardPayload } };
+      return {
+        answer: { ok: true, text, cardPayload: result.cardPayload },
+        ...(result.journal === undefined ? {} : { note: result.journal }),
+      };
     }
     if (!(result instanceof FileResult)) {
       const text = JSON.stringify(result ?? null);
@@ -1078,6 +1083,7 @@ export function createToolHost(
       : { answer: { ok: false, code: "unknown_tool", message: NO_SUCH_TOOL } };
     // The tool name only from the registry: a request's string is not logged.
     logged(tool?.name, "", caller, started, ran.answer);
+    if (ran.note !== undefined) log(ran.note);
     return ran;
   };
 

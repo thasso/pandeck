@@ -27,6 +27,12 @@ import {
   fitCalendarDigest,
 } from "./googleCalendarDigest.ts";
 import {
+  type CalendarCardEnd,
+  type CalendarCardReport,
+  type CalendarMeetEnd,
+  calendarMeetEnd,
+} from "./googleCalendarCardLog.ts";
+import {
   CALENDAR_MEET_CHAIN_REQUESTS,
   CALENDAR_MEET_CONCURRENCY,
   CALENDAR_MEET_CUTOFF_MS,
@@ -442,7 +448,10 @@ export async function runCalendarEventsRead(
   );
 }
 
-/** Reads a card page and a bounded model digest of exactly the same events. */
+/**
+ * Reads a card page and a bounded model digest of exactly the same events.
+ * `report` is for the caller's log line only, never part of an answer.
+ */
 export async function runCalendarCardRead(
   read: CalendarEventsRead,
   ctx: GoogleReadContext,
@@ -486,7 +495,18 @@ export async function runCalendarCardRead(
     ctx.signal?.throwIfAborted();
   }
   if (fatal) throw fatal.error;
-  return result;
+  const { digest, card, end, firstMeet } = result;
+  const events = card.eventCount;
+  const report: CalendarCardReport = {
+    end,
+    firstMeet,
+    events,
+    offset: read.offset,
+    nextOffset: "nextOffset" in card ? card.nextOffset : undefined,
+    chains: chains.stats(events),
+    elapsedMs: now() - start,
+  };
+  return { digest, card, report };
 
   async function scan() {
     const { offset, maxResults, detailLevel, includeDescriptions } = read;
@@ -507,6 +527,7 @@ export async function runCalendarCardRead(
     let rawIndex = 0;
     let next = 0;
     let offered = 0;
+    let firstMeet: CalendarMeetEnd | "none" = "none";
 
     function completeFields(retried: boolean) {
       return {
@@ -515,7 +536,11 @@ export async function runCalendarCardRead(
       };
     }
 
-    function finishPage(omittedEventCount: number, moreBeyondFetched: boolean) {
+    function finishPage(
+      end: CalendarCardEnd,
+      omittedEventCount: number,
+      moreBeyondFetched: boolean,
+    ) {
       const fields = calendarPageFields({
         offset,
         firstEventNumber,
@@ -526,10 +551,11 @@ export async function runCalendarCardRead(
       });
       if (fields.nextOffset !== undefined && fields.nextOffset <= offset)
         throw calendarFitRefusal();
-      return pack(admittedCard, admittedDigest, fields);
+      return pack(end, admittedCard, admittedDigest, fields);
     }
 
     function pack(
+      end: CalendarCardEnd,
       card: typeof admittedCard,
       digest: typeof admittedDigest,
       fields:
@@ -543,6 +569,8 @@ export async function runCalendarCardRead(
           CALENDAR_CORE_TARGET_BYTES,
         ),
         card: requireCalendarFit({ ...card.payload, ...fields }, targetBytes),
+        end,
+        firstMeet,
       };
     }
 
@@ -554,6 +582,7 @@ export async function runCalendarCardRead(
         ctx.signal?.throwIfAborted();
         if (rawIndex >= scanEnd)
           return finishPage(
+            "scan_limit",
             items.slice(index).filter(eligible).length,
             Boolean(page.nextPageToken),
           );
@@ -562,6 +591,7 @@ export async function runCalendarCardRead(
         } else if (eligible(event)) {
           if (candidates.length >= maxResults || admittedCard?.level === 4)
             return finishPage(
+              candidates.length >= maxResults ? "max_results" : "card_floor",
               items.slice(index).filter(eligible).length,
               Boolean(page.nextPageToken),
             );
@@ -581,9 +611,13 @@ export async function runCalendarCardRead(
           next++;
           if (outcome.kind === "notLoaded" && candidates.length)
             return finishPage(
+              calendarMeetEnd(outcome.cause),
               items.slice(index).filter(eligible).length,
               Boolean(page.nextPageToken),
             );
+          // D16: the first event stays on the page; scanning continues.
+          if (outcome.kind === "notLoaded")
+            firstMeet = calendarMeetEnd(outcome.cause);
 
           const normalized = {
             ...normalizeEvent(event, { includeDescriptions }, ctx.timeZone),
@@ -623,9 +657,19 @@ export async function runCalendarCardRead(
               } as const;
               const card = fitCalendarAnswer(envelope, extended, retry);
               const digest = fitCalendarDigest(envelope, extendedRows, retry);
-              if (card && digest) return pack(card, digest, fields);
+              if (card && digest)
+                return pack("end_of_range", card, digest, fields);
             }
-            if (candidates.length) return finishPage(omitted, more);
+            if (candidates.length)
+              return finishPage(
+                cardFit
+                  ? "digest_fit"
+                  : digestFit
+                    ? "card_fit"
+                    : "card_and_digest_fit",
+                omitted,
+                more,
+              );
             admittedCard =
               cardFit ??
               fitCalendarAnswer(envelope, extended, { ...worst, floor: true });
@@ -640,6 +684,7 @@ export async function runCalendarCardRead(
       if (!page.nextPageToken) break;
       if (rawIndex >= scanEnd)
         return finishPage(
+          "scan_limit",
           prefetchedPage?.items?.filter(eligible).length ?? 0,
           prefetchedPage ? Boolean(prefetchedPage.nextPageToken) : true,
         );
@@ -656,6 +701,7 @@ export async function runCalendarCardRead(
       floor: true,
     } as const;
     return pack(
+      "end_of_range",
       fitCalendarAnswer(envelope, candidates, complete),
       fitCalendarDigest(envelope, rows, complete),
       fields,

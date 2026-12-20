@@ -225,6 +225,22 @@ describe("Calendar card mode through the tool host", () => {
     assert.ok(!answer.text.includes("calendar/event?eid="));
     for (const result of [digest, card])
       assert.equal(result.timeZone, "Europe/Berlin");
+    // One card line, right after the call's outcome line, sized as published.
+    assert.equal(lines.length, 3);
+    assert.match(
+      lines[1]!,
+      /^tool google_calendar_list_events client client-google-1 ok \d+ms$/,
+    );
+    assert.match(
+      lines[2]!,
+      new RegExp(
+        `^calendar card end=end_of_range first_meet=none events=39 offset=0 next_offset=none requests=\\d+ cap=600 .* digest_bytes=${Buffer.byteLength(answer.text)} card_bytes=${Buffer.byteLength(answer.cardPayload)}$`,
+      ),
+    );
+    for (const row of card.events as { id: string; summary?: string }[])
+      for (const text of [row.id, row.summary])
+        if (text) assert.ok(!lines[2]!.includes(text), text);
+    lines = [];
     const paged = await tools.callForClient(
       name,
       { ...args, maxResults: 1 },
@@ -240,8 +256,14 @@ describe("Calendar card mode through the tool host", () => {
       JSON.parse(paged.cardPayload).continuation,
       CALENDAR_FIRST_EVENT_CONTINUATION,
     );
+    assert.match(
+      lines.at(-1)!,
+      /^calendar card end=max_results first_meet=none events=1 offset=0 next_offset=1 /,
+    );
+    lines = [];
     const old = await tools.callForClient(name, args, callerOf());
     assert.ok(old.ok);
+    assert.ok(!lines.some((line) => line.startsWith("calendar card")));
     assert.equal(old.cardPayload, undefined);
     assert.equal(JSON.parse(old.text).cardShown, undefined);
     assert.ok(Buffer.byteLength(old.text) <= 4_500);
@@ -271,6 +293,12 @@ describe("Calendar card mode through the tool host", () => {
     assert.ok(answer.ok && answer.cardPayload);
     assert.equal(JSON.parse(answer.cardPayload).eventCount, 3);
     assert.equal(count(fake), 283);
+    const cardLines = lines.filter((line) => line.startsWith("calendar card"));
+    assert.equal(cardLines.length, 1);
+    assert.match(
+      cardLines[0]!,
+      / requests=283 cap=600 meet_requests=282 max_chain_requests=94 /,
+    );
     const plain = make();
     plain.install();
     assert.deepEqual(await tools.callForClient(name, args, callerOf()), {
@@ -296,6 +324,7 @@ describe("Calendar card mode through the tool host", () => {
         { ok: false, code: "tool_error", message: notGranted("Meet") },
       );
       assert.equal(fake.requestsByPath.size, 0);
+      assert.ok(!lines.some((line) => line.startsWith("calendar card")));
       const plain = await tools.callForClient(
         name,
         args,
@@ -308,8 +337,53 @@ describe("Calendar card mode through the tool host", () => {
       assert.ok(mcp.ok);
       assert.equal(mcp.cardPayload, undefined);
       assert.equal(JSON.parse(mcp.text).cardShown, undefined);
+      assert.ok(!lines.some((line) => line.startsWith("calendar card")));
     },
   );
+
+  test("counts the Calendar timezone read in the card line's requests", async () => {
+    const fake = calendarRangeFake({ rows: meetRows(2) });
+    fake.install();
+    const answer = await host().callForClient(
+      name,
+      { date: GOOGLE_TEST_DATE },
+      requestCard(),
+    );
+    assert.ok(answer.ok && answer.cardPayload);
+    assert.equal(
+      fake.requestsByPath.get("/calendar/v3/users/me/settings/timezone"),
+      1,
+    );
+    const total = [...fake.requestsByPath.values()].reduce((a, b) => a + b, 0);
+    assert.equal(total, 4);
+    const cardLines = lines.filter((line) => line.startsWith("calendar card"));
+    assert.deepEqual(cardLines.length, 1);
+    assert.match(
+      cardLines[0]!,
+      /^calendar card end=end_of_range first_meet=none events=2 offset=0 next_offset=none requests=4 cap=600 meet_requests=2 max_chain_requests=1 chains_started=2 chains_completed=2 chains_stopped=0 chains_failed=0 chains_discarded=0 peak_chains=2 elapsed_ms=\d+ digest_bytes=\d+ card_bytes=\d+$/,
+    );
+  });
+
+  test("a failed card call logs no card line", async () => {
+    calendarRangeFake({
+      rows: meetRows(1),
+      gate: async (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? json({ error: { code: 401 } }, 401)
+          : undefined,
+    }).install();
+    const answer = await host().callForClient(
+      name,
+      { date: GOOGLE_TEST_DATE, ...BERLIN },
+      requestCard(),
+    );
+    assert.ok(!answer.ok);
+    assert.equal(lines.length, 2);
+    assert.match(
+      lines[1]!,
+      /^tool google_calendar_list_events client client-google-1 tool_error \d+ms$/,
+    );
+  });
 });
 
 describe("Calendar byte-bounded edge contract", () => {

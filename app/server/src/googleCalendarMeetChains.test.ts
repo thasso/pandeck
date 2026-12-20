@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EDGE_MAX_LIST_PAGES,
+  edgeReadPolicy,
   GoogleAnswerError,
   GoogleFileTooLargeError,
   GoogleHttpError,
@@ -129,13 +130,68 @@ describe("Meet chain scheduling", () => {
       chains.offer(1, rows[1]!);
       expect(fake.inFlight).toBe(1);
       clock.advanceTo(90_000);
-      expect(await result).toEqual({ kind: "notLoaded" });
-      expect(await chains.outcome(1)).toEqual({ kind: "notLoaded" });
+      expect(await result).toEqual({ kind: "notLoaded", cause: "cutoff" });
+      expect(await chains.outcome(1)).toEqual({
+        kind: "notLoaded",
+        cause: "start_budget",
+      });
       expect(fake.started).toEqual(["e-0"]);
     } finally {
       expect(await chains.close()).toBeUndefined();
     }
     expect(fake.inFlight).toBe(0);
+    expect(chains.stats(1)).toEqual({
+      started: 1,
+      completed: 0,
+      stopped: 1,
+      failed: 0,
+      discarded: 0,
+      peak: 1,
+      meetRequests: 1,
+      maxChainRequests: 1,
+    });
+    expect(chains.stats(0)).toMatchObject({ discarded: 1 });
+  });
+
+  it("names a reservation refusal without changing the edge reservation", async () => {
+    const rows = meetRows(2);
+    const gate = hold();
+    const fake = calendarRangeFake({ rows, gate: () => gate.promise });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    // 249 leaves one 100-request allotment plus the 50 reserve, not two.
+    ctx.policy = edgeReadPolicy({
+      signal: ctx.signal!,
+      maxRequests: 249,
+      describeFailure: () => "fixed error",
+    });
+    const chains = createMeetChains(ctx, {
+      ...options,
+      ...controlledClock(),
+    });
+    try {
+      chains.offer(0, rows[0]!);
+      chains.offer(1, rows[1]!);
+      await vi.waitFor(() => expect(fake.started).toEqual(["e-0"]));
+      gate.resolve();
+      expect(await chains.outcome(0)).toMatchObject({ kind: "enriched" });
+      expect(await chains.outcome(1)).toEqual({
+        kind: "notLoaded",
+        cause: "reservation",
+      });
+    } finally {
+      expect(await chains.close()).toBeUndefined();
+    }
+    expect(chains.stats(2)).toEqual({
+      started: 1,
+      completed: 1,
+      stopped: 0,
+      failed: 0,
+      discarded: 0,
+      peak: 1,
+      meetRequests: 1,
+      maxChainRequests: 1,
+    });
   });
 });
 

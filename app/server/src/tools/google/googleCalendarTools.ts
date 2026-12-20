@@ -3,6 +3,8 @@ import {
   ensureGoogleAccessToken,
   getGoogleToolConfig,
 } from "../../googleSettings.ts";
+import type { GoogleReadContext } from "../../googleApi.ts";
+import { calendarCardLogLine } from "../../googleCalendarCardLog.ts";
 import {
   type ListCalendarEventsParams,
   prepareCalendarEventsRead,
@@ -18,6 +20,29 @@ import { userTimeZone } from "../../userProfile.ts";
 import { localGoogleContext } from "./googleLocalContext.ts";
 
 const LOCAL_CALENDAR_CARD_DEADLINE_MS = 120_000;
+
+/**
+ * Counts the Google requests the local policy admits, for the card log line.
+ * `requestsRemaining()` stays the parent's (Infinity), so chain scheduling
+ * and allotments do not change.
+ */
+function countingContext(ctx: GoogleReadContext) {
+  const { policy } = ctx;
+  let requests = 0;
+  return {
+    ctx: {
+      ...ctx,
+      policy: {
+        ...policy,
+        beforeRequest(signal: AbortSignal | undefined) {
+          policy.beforeRequest(signal);
+          requests++;
+        },
+      },
+    },
+    requests: () => requests,
+  };
+}
 
 async function readCalendarCard(
   params: ListCalendarEventsParams,
@@ -43,16 +68,29 @@ async function readCalendarCard(
       signal,
     );
     signal.throwIfAborted();
-    const { digest, card } = await runCalendarCardRead(
-      read,
+    const counted = countingContext(
       localGoogleContext(token, timeZone, signal),
+    );
+    const { digest, card, report } = await runCalendarCardRead(
+      read,
+      counted.ctx,
       { deadlineAt },
     );
     signal.throwIfAborted();
+    const text = JSON.stringify(digest);
+    const cardPayload = JSON.stringify(card);
+    console.log(
+      `[tools] ${calendarCardLogLine(report, {
+        requests: counted.requests(),
+        cap: "unlimited",
+        digest: text,
+        card: cardPayload,
+      })}`,
+    );
     return {
-      content: [{ type: "text", text: JSON.stringify(digest) }],
+      content: [{ type: "text", text }],
       details: digest,
-      cardPayload: JSON.stringify(card),
+      cardPayload,
     };
   } catch (err) {
     caller?.throwIfAborted();

@@ -79,12 +79,46 @@ export function chainContext(
   return { context, isLocalStop, used: () => used };
 }
 
+/**
+ * Why an event's Meet details did not load: a start refusal (`start_budget`,
+ * `cutoff`, `reservation`) or a running chain's local stop (`allotment`,
+ * `cutoff`). `closed` covers a close, a fatal error or the call's abort, none
+ * of which leaves a page to publish.
+ */
+export type MeetNotLoadedCause =
+  "start_budget" | "cutoff" | "reservation" | "allotment" | "closed";
+
 type MeetOutcome =
   | { kind: "enriched"; meetRecords: MeetRecordForCalendarEvent[] }
-  | { kind: "notLoaded" };
+  | { kind: "notLoaded"; cause: MeetNotLoadedCause };
 
 type Settlement = MeetOutcome | { kind: "error"; error: unknown };
-const notLoaded: MeetOutcome = { kind: "notLoaded" };
+const notLoaded = (cause: MeetNotLoadedCause): MeetOutcome => ({
+  kind: "notLoaded",
+  cause,
+});
+const STOP_CAUSE: Record<CalendarChainStop["reason"], MeetNotLoadedCause> = {
+  allotment: "allotment",
+  cutoff: "cutoff",
+  close: "closed",
+};
+
+/**
+ * The chains of one card read, for its log line (Task-1693). Every started
+ * chain settles as exactly one of completed, stopped or failed; `discarded`
+ * overlaps them: started chains whose event is not on the page.
+ */
+export interface CalendarMeetChainStats {
+  started: number;
+  completed: number;
+  stopped: number;
+  failed: number;
+  discarded: number;
+  peak: number;
+  /** Requests the chains sent; `maxChainRequests` is the most one chain sent. */
+  meetRequests: number;
+  maxChainRequests: number;
+}
 
 type ChainEvent = Parameters<
   typeof findMeetRecordsForCalendarEvent
@@ -144,6 +178,9 @@ export function createMeetChains(
   let closed = false;
   let fatal: { error: unknown } | undefined;
   let closing: Promise<{ error: unknown } | undefined> | undefined;
+  // Counts only: never read by scheduling.
+  const counts = { started: 0, completed: 0, stopped: 0, failed: 0, peak: 0 };
+  const chainUse = new Map<number, () => number>();
 
   function stopRunning(reason: "cutoff" | "close") {
     for (const { controller } of running.values()) {
@@ -164,21 +201,23 @@ export function createMeetChains(
     return free >= allotment + reserve;
   }
 
+  /** The first refusal in check order; `canReserve` only after the rest. */
+  function refusal(time: number): MeetNotLoadedCause | undefined {
+    if (closed || fatal || ctx.signal?.aborted) return "closed";
+    if (time - start >= startBudgetMs) return "start_budget";
+    if (time >= cutoffAt) return "cutoff";
+    if (!canReserve()) return "reservation";
+    return undefined;
+  }
+
   function pump() {
     while (nextStart < next + lookahead && running.size < concurrency) {
       const offer = offers.get(nextStart);
       if (!offer) break;
       const i = nextStart++;
-      const time = now();
-      if (
-        closed ||
-        fatal ||
-        ctx.signal?.aborted ||
-        time - start >= startBudgetMs ||
-        time >= cutoffAt ||
-        !canReserve()
-      ) {
-        offer.settle(notLoaded);
+      const refused = refusal(now());
+      if (refused) {
+        offer.settle(notLoaded(refused));
         continue;
       }
       const controller = new AbortController();
@@ -194,10 +233,21 @@ export function createMeetChains(
             includeArtifacts: options.includeArtifacts,
           });
           if (ctx.signal?.aborted) fatal ??= { error: ctx.signal.reason };
+          counts.completed++;
           offer.settle({ kind: "enriched", meetRecords });
         } catch (error) {
-          if (wrapped.isLocalStop(error)) offer.settle(notLoaded);
-          else {
+          if (wrapped.isLocalStop(error)) {
+            const stop: unknown = controller.signal.reason;
+            counts.stopped++;
+            offer.settle(
+              notLoaded(
+                stop instanceof CalendarChainStop
+                  ? STOP_CAUSE[stop.reason]
+                  : "closed",
+              ),
+            );
+          } else {
+            counts.failed++;
             if (ctx.signal?.aborted) fatal ??= { error: ctx.signal.reason };
             else if (ctx.policy.isTerminal(error)) fatal ??= { error };
             offer.settle({ kind: "error", error });
@@ -208,6 +258,9 @@ export function createMeetChains(
         }
       });
       running.set(i, { ...wrapped, controller, done });
+      counts.started++;
+      counts.peak = Math.max(counts.peak, running.size);
+      chainUse.set(i, wrapped.used);
     }
   }
 
@@ -237,11 +290,23 @@ export function createMeetChains(
       timers.clearTimeout(cutoff);
       stopRunning("close");
       for (const [i, offer] of offers)
-        if (i >= nextStart) offer.settle(notLoaded);
+        if (i >= nextStart) offer.settle(notLoaded("closed"));
       closing = Promise.all([...running.values()].map(({ done }) => done)).then(
         () => fatal,
       );
       return closing;
+    },
+    /** Read after `close()` settles; `admitted` is the page's event count. */
+    stats(admitted: number): CalendarMeetChainStats {
+      let discarded = 0;
+      let meetRequests = 0;
+      let maxChainRequests = 0;
+      for (const [i, used] of chainUse) {
+        if (i >= admitted) discarded++;
+        meetRequests += used();
+        maxChainRequests = Math.max(maxChainRequests, used());
+      }
+      return { ...counts, discarded, meetRequests, maxChainRequests };
     },
   };
 }

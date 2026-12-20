@@ -22,6 +22,7 @@ import {
   CALENDAR_CARD_MAX_BYTES,
   calendarAnswerBytes,
 } from "../googleCalendarBudget.ts";
+import { calendarCardLogLine } from "../googleCalendarCardLog.ts";
 import {
   prepareCalendarEventsRead,
   runCalendarCardRead,
@@ -188,7 +189,7 @@ const googleCalendarListEventsEdge: GoogleToolDescriptor = {
         },
         run: async (google) => {
           const { timeZone } = google;
-          const { digest, card } = await runCalendarCardRead(
+          const { digest, card, report } = await runCalendarCardRead(
             prepareCalendarEventsRead(input, timeZone, cardMode),
             google,
             {
@@ -199,9 +200,21 @@ const googleCalendarListEventsEdge: GoogleToolDescriptor = {
                 (calendarAnswerBytes({ timeZone }) - 1),
             },
           );
+          const json = { ...digest, timeZone };
+          const cardPayload = JSON.stringify({ ...card, timeZone });
+          // One policy served the zone read too, so this is the whole call.
+          const requests =
+            EDGE_CALENDAR_CARD_MAX_CALL_REQUESTS -
+            google.policy.requestsRemaining();
           return new CardResult(
-            { ...digest, timeZone },
-            JSON.stringify({ ...card, timeZone }),
+            json,
+            cardPayload,
+            calendarCardLogLine(report, {
+              requests,
+              cap: EDGE_CALENDAR_CARD_MAX_CALL_REQUESTS,
+              digest: JSON.stringify(json),
+              card: cardPayload,
+            }),
           );
         },
       });

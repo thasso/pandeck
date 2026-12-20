@@ -256,6 +256,11 @@ export class CardResult {
   constructor(
     readonly json: unknown,
     readonly cardPayload: string,
+    /**
+     * A privacy-safe line the host logs right after the call's outcome line,
+     * only when it answers with this card (Task-1693).
+     */
+    readonly journal?: string,
   ) {}
 }
 

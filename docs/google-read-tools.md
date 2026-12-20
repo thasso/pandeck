@@ -89,3 +89,60 @@ request omits or disables the Meet flags. Client mode uses card mode only when
 the edge supports gateway-client 1.21; older edges keep their text-backed card
 paging. Deploy both sides to use card mode in client mode. The edge's `/mcp`
 route never uses card mode.
+
+### Card page log line
+
+Each published card page logs exactly one line with the `[tools]` prefix. On the
+edge, the tool host writes it to the gateway journal directly after the call's
+`tool google_calendar_list_events … ok <ms>` line. Locally, it goes to the
+server log. A call that fails, is cancelled, times out or is over the card cap
+logs no line. The line carries only enums and integers. It never contains event
+text, ids, emails, names, links, calendar names or input strings.
+
+```
+calendar card end=<end> first_meet=<none|meet cause> events=<n> offset=<n> next_offset=<n|none> requests=<n> cap=<n|unlimited> meet_requests=<n> max_chain_requests=<n> chains_started=<n> chains_completed=<n> chains_stopped=<n> chains_failed=<n> chains_discarded=<n> peak_chains=<n> elapsed_ms=<n> digest_bytes=<n> card_bytes=<n>
+```
+
+`end` names the branch that published the page:
+
+- `end_of_range`: every event in the range is on the page, including after the
+  one-page lookahead.
+- `scan_limit`: the 500-row scan bound.
+- `max_results`: `maxResults` events are admitted.
+- `card_floor`: the first event fits only as a floor row, so the page ends
+  before the next event's Meet outcome.
+- `digest_fit`, `card_fit` and `card_and_digest_fit`: the next event fails the
+  digest fit, the card fit, or both.
+- `meet_start_budget`, `meet_cutoff`, `request_reservation` and
+  `meet_chain_allotment`: an event after the first has no Meet details, and the
+  value names the cause. These are the 60-second start budget, the cutoff (a
+  refused start or a stopped chain), the edge reservation that refused a start,
+  and the chain's 100-request allotment. Local reads never report the last two.
+- `meet_closed`: this should never appear, because a close, fatal error or abort
+  never publishes a page. If it is logged, treat it as a bug.
+
+`first_meet` reports D16, where the first event stays on the page without Meet
+details. It uses the same Meet cause values, or `none` when the first event has
+Meet details. `events`, `offset` and `next_offset` describe the published page.
+`next_offset` is `none` when the page is complete or at `scanLimitReached`.
+
+`requests` counts the Google API requests of the whole call: Calendar pages,
+Meet chains and, on the edge, the Calendar timezone read when one is made. It
+excludes the token refresh and the vault read. On the edge, `cap` is 600.
+Locally, it is `unlimited`, and counting does not change the local chains'
+unbounded budget. `meet_requests` is the total sent by Meet chains.
+`max_chain_requests` is the most that any one chain sent.
+
+Every started chain counts once, as `chains_completed` (enriched),
+`chains_stopped` (allotment, cutoff or close) or `chains_failed` (a non-terminal
+error on a row the page did not use). `chains_discarded` overlaps those three.
+It counts started chains whose event is not on the page, including the chain
+that ended the page. An event without a Meet code still starts a chain that
+sends no requests. `peak_chains` is the largest number of chains running at the
+same time.
+
+`elapsed_ms` is the card core's time from its start through the close of the
+last chain, on the same clock as the Meet budgets. The whole call's time is on
+the adjacent `tool … ok` line. `digest_bytes` and `card_bytes` are the UTF-8
+sizes of the published digest text and card payload, including the edge's
+`timeZone`.

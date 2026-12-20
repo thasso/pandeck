@@ -195,6 +195,55 @@ test("the opt-in card result obeys a separate UTF-8 byte limit and never reaches
   assert.deepEqual(flags, [true, true, undefined, undefined]);
 });
 
+test("a card's journal follows its outcome line only when the card is published", async () => {
+  const lines: string[] = [];
+  let payload = "card";
+  let gate: Promise<void> = Promise.resolve();
+  const host = createToolHost(
+    [
+      tool(async () => {
+        await gate;
+        return new CardResult({ cardShown: true }, payload, "journal 1");
+      }),
+    ],
+    { log: (line) => lines.push(line) },
+  );
+  const args = { issue: "OPS-1" };
+  const withCard = { ...caller(), cardPayload: true as const };
+  const ok = /^tool probe client client-1 ok \d+ms$/;
+  assert.deepEqual(await host.callForClient("probe", args, withCard), {
+    ok: true,
+    text: '{"cardShown":true}',
+    cardPayload: "card",
+  });
+  assert.equal(lines.length, 2);
+  assert.match(lines[0]!, ok);
+  assert.equal(lines[1], "journal 1");
+  // No card answered: a plain route, /mcp, an oversized card, a cancel.
+  lines.length = 0;
+  assert.ok((await host.callForClient("probe", args, caller())).ok);
+  assert.ok((await host.mcpCall("probe", args, withCard)).ok);
+  payload = "x".repeat(TOOL_CARD_PAYLOAD_MAX_BYTES + 1);
+  const big = await host.callForClient("probe", args, withCard);
+  assert.ok(!big.ok && big.code === "result_too_large");
+  payload = "card";
+  let release!: () => void;
+  gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const controller = new AbortController();
+  const pending = host.callForClient("probe", args, {
+    ...caller(undefined, controller.signal),
+    cardPayload: true as const,
+  });
+  controller.abort();
+  const cancelled = await pending;
+  release();
+  assert.ok(!cancelled.ok && cancelled.code === "cancelled");
+  assert.equal(lines.length, 4);
+  assert.ok(!lines.includes("journal 1"));
+});
+
 test("a foreign error is a fixed failure; its text reaches neither the answer nor the log", async () => {
   const lines: string[] = [];
   const host = createToolHost(
