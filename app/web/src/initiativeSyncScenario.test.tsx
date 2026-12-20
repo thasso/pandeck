@@ -15,7 +15,6 @@ import type {
   ServerMessage,
 } from "@assistant/shared";
 import { useAssistant, type UIState } from "./hooks/useAssistant.ts";
-import { InitiativeBrowserGroup } from "./components/initiative/InitiativeBrowserGroup.tsx";
 import { InitiativeDetailPage } from "./components/initiative/InitiativeDetailPage.tsx";
 import { InitiativesIndexPage } from "./components/initiative/InitiativesIndexPage.tsx";
 import { HOSTED_LABS_DETAIL } from "../component-preview/fixtures/initiatives.ts";
@@ -90,22 +89,8 @@ function summary(id: string, title = `Initiative ${id}`): InitiativeSummary {
 let latestState: UIState;
 let latestActions: ReturnType<typeof useAssistant>["actions"];
 
-function InitiativeHarness({ held = true }: { held?: boolean }) {
-  const { actions, state } = useAssistant();
-  latestState = state;
-  latestActions = actions;
-  useEffect(
-    () => actions.setTopics(held ? ["initiatives"] : []),
-    [actions, held],
-  );
-  return null;
-}
-
-/**
- * The index and the Projects browser's group, mounted only while `shown`, as
- * App holds the topic only while a surface reading it is on screen.
- */
-function SurfacesHarness({ shown }: { shown: boolean }) {
+/** Hold the topic while the Initiatives index is on screen, as App does. */
+function IndexHarness({ shown = true }: { shown?: boolean }) {
   const { actions, state } = useAssistant();
   latestState = state;
   latestActions = actions;
@@ -115,25 +100,14 @@ function SurfacesHarness({ shown }: { shown: boolean }) {
   );
   if (!shown) return null;
   return (
-    <>
-      <InitiativesIndexPage
-        initiatives={state.initiatives}
-        fresh={state.initiativesFresh}
-        refreshing={state.initiativesRefreshing}
-        error={state.initiativeListError}
-        onRetry={actions.retryInitiatives}
-        onOpen={() => {}}
-      />
-      <InitiativeBrowserGroup
-        initiatives={state.initiatives}
-        fresh={state.initiativesFresh}
-        refreshing={state.initiativesRefreshing}
-        error={state.initiativeListError}
-        onRetry={actions.retryInitiatives}
-        selectedId={null}
-        onNavigate={() => {}}
-      />
-    </>
+    <InitiativesIndexPage
+      initiatives={state.initiatives}
+      fresh={state.initiativesFresh}
+      refreshing={state.initiativesRefreshing}
+      error={state.initiativeListError}
+      onRetry={actions.retryInitiatives}
+      onOpen={() => {}}
+    />
   );
 }
 
@@ -182,14 +156,33 @@ const unsubscribes = (socket: ScenarioSocket) =>
       message.type === "unsubscribe" && message.topics.includes("initiatives"),
   );
 
+const refreshIndicators = () =>
+  [...container.querySelectorAll('[role="status"]')].filter(
+    (el) => el.textContent === "Refreshing Initiatives",
+  );
+const indexRows = () =>
+  [...container.querySelectorAll("li[data-list-row-id]")].map((el) =>
+    el.getAttribute("data-list-row-id"),
+  );
+const text = () => container.textContent ?? "";
+const listFailure = "Failed to list Initiatives: database is locked";
+function clickRetry() {
+  const retries = [...container.querySelectorAll("button")].filter(
+    (button) => button.textContent === "Retry",
+  );
+  expect(retries).toHaveLength(1);
+  return act(async () => retries[0]!.click());
+}
+
 describe("Initiative socket/reducer scenario", () => {
   it("baselines on the snapshot and resubscribes on a sequence gap", async () => {
-    await act(async () => root.render(<InitiativeHarness />));
+    await act(async () => root.render(<IndexHarness />));
     const socket = ScenarioSocket.instances[0]!;
     await act(async () => {
       socket.open();
       socket.receive(readyMessage());
     });
+    expect(text()).toContain("Loading Initiatives");
     const [subscribe] = subscribes(socket);
     expect(subscribe).toBeDefined();
     expect(
@@ -216,6 +209,9 @@ describe("Initiative socket/reducer scenario", () => {
     expect(latestState.initiatives.map((item) => item.title)).toEqual([
       "Moved",
     ]);
+    expect(indexRows()).toEqual(["1"]);
+    expect(text()).toContain("Moved");
+    expect(refreshIndicators()).toHaveLength(0);
     expect(unsubscribes(socket)).toHaveLength(0);
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -232,15 +228,29 @@ describe("Initiative socket/reducer scenario", () => {
     expect(subscribes(socket)).toHaveLength(2);
     // A gap never trusts the held list: the resubscribe asks for no digest.
     expect(socket.sent.slice(-2)).toEqual(snapshotPair);
-    // The resubscribe is a read in progress over the list held (F055).
+    // The delete applies, but the list is not confirmed empty until the
+    // resubscribe answers (F055).
     expect([
       latestState.initiativesFresh,
       latestState.initiativesRefreshing,
     ]).toEqual([false, true]);
+    expect(indexRows()).toEqual([]);
+    expect(refreshIndicators()).toHaveLength(1);
+    expect(text()).not.toContain("No Initiatives yet");
+    await act(async () =>
+      socket.receive({
+        type: "initiativeList",
+        items: [],
+        seq: 9,
+        revisions: [],
+      }),
+    );
+    expect(refreshIndicators()).toHaveLength(0);
+    expect(text()).toContain("No Initiatives yet");
   });
 
   it("never revives the topic for a gap after the client dropped it", async () => {
-    await act(async () => root.render(<InitiativeHarness />));
+    await act(async () => root.render(<IndexHarness />));
     const socket = ScenarioSocket.instances[0]!;
     await act(async () => {
       socket.open();
@@ -252,7 +262,7 @@ describe("Initiative socket/reducer scenario", () => {
         revisions: [{ id: "1", revision: 1 }],
       });
     });
-    await act(async () => root.render(<InitiativeHarness held={false} />));
+    await act(async () => root.render(<IndexHarness shown={false} />));
     expect(socket.sent.at(-1)).toEqual(snapshotPair[0]);
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -271,7 +281,7 @@ describe("Initiative socket/reducer scenario", () => {
   });
 
   it("asks for a digest when it reconnects over an answered list", async () => {
-    await act(async () => root.render(<InitiativeHarness />));
+    await act(async () => root.render(<IndexHarness />));
     const first = ScenarioSocket.instances[0]!;
     await act(async () => {
       first.open();
@@ -304,13 +314,15 @@ describe("Initiative socket/reducer scenario", () => {
       }),
     );
     expect(latestState.initiativesFresh).toBe(true);
+    expect(indexRows()).toEqual(["1"]);
+    expect(refreshIndicators()).toHaveLength(0);
     expect(
       second.sent.filter((message) => message.type === "getStateItems"),
     ).toEqual([]);
   });
 
   it("reads one Initiative by id, drops a superseded answer, and answers a lost read", async () => {
-    await act(async () => root.render(<InitiativeHarness />));
+    await act(async () => root.render(<IndexHarness />));
     const socket = ScenarioSocket.instances[0]!;
     await act(async () => {
       socket.open();
@@ -350,10 +362,11 @@ describe("Initiative socket/reducer scenario", () => {
     // The real page on the real socket effect and reducer: a refresh whose
     // answer predates an event that arrived while it ran must be followed by
     // another read, not left `refreshing` forever.
-    function PageHarness() {
+    function PageHarness({ shown = true }: { shown?: boolean }) {
       const { actions, state } = useAssistant();
       latestState = state;
       useEffect(() => actions.setTopics(["initiatives"]), [actions]);
+      if (!shown) return null;
       return (
         <InitiativeDetailPage
           initiativeId="7"
@@ -422,12 +435,16 @@ describe("Initiative socket/reducer scenario", () => {
     expect(settled && "data" in settled ? settled.data?.item.title : null).toBe(
       "Revision 3",
     );
-    // Settled: no further reads.
+    // Settled: no further reads. The page protects the read until it unmounts.
     expect(reads()).toHaveLength(3);
+    expect(latestState.openInitiativeId).toBe("7");
+    await act(async () => root.render(<PageHarness shown={false} />));
+    expect(latestState.openInitiativeId).toBeNull();
+    expect(latestState.initiativeDetails["7"]).toBe(settled);
   });
 
   it("states a failed list read and recovers it on retry (F030)", async () => {
-    await act(async () => root.render(<InitiativeHarness />));
+    await act(async () => root.render(<IndexHarness />));
     const socket = ScenarioSocket.instances[0]!;
     await act(async () => {
       socket.open();
@@ -438,17 +455,18 @@ describe("Initiative socket/reducer scenario", () => {
     await act(async () =>
       socket.receive({
         type: "error",
-        message: "Failed to list Initiatives: database is locked",
+        message: listFailure,
         target: { type: "initiative" },
       }),
     );
-    expect(latestState.initiativeListError).toBe(
-      "Failed to list Initiatives: database is locked",
-    );
+    expect(latestState.initiativeListError).toBe(listFailure);
     expect(latestState.initiativesFresh).toBe(false);
+    expect(text()).toContain(listFailure);
+    expect(text()).not.toContain("Loading Initiatives");
+    expect(text()).not.toContain("No Initiatives yet");
 
     // Retry drops the held subscription and takes it again for a snapshot.
-    await act(async () => latestActions.retryInitiatives());
+    await clickRetry();
     expect(unsubscribes(socket)).toHaveLength(1);
     expect(subscribes(socket)).toHaveLength(2);
     expect(latestState.initiativeListError).toBeNull();
@@ -462,23 +480,12 @@ describe("Initiative socket/reducer scenario", () => {
     );
     expect(latestState.initiativesFresh).toBe(true);
     expect(latestState.initiatives.map((item) => item.id)).toEqual(["1"]);
+    expect(indexRows()).toEqual(["1"]);
+    expect(container.querySelector('a[href="/initiatives/1"]')).not.toBeNull();
+    expect(text()).not.toContain(listFailure);
   });
 
   describe("a topic dropped and taken again (F055)", () => {
-    const refreshIndicators = () =>
-      [...container.querySelectorAll('[role="status"]')].filter(
-        (el) => el.textContent === "Refreshing Initiatives",
-      );
-    const indexRows = () =>
-      [...container.querySelectorAll("li[data-list-row-id]")]
-        .map((el) => el.getAttribute("data-list-row-id")!)
-        .filter((id) => !id.startsWith("initiative:"));
-    // The group's Initiative rows themselves, not their nested contents.
-    const groupRows = () =>
-      [...container.querySelectorAll("li > [data-list-row-id]")]
-        .map((el) => el.getAttribute("data-list-row-id")!)
-        .filter((id) => /^initiative:[^:]+$/.test(id));
-    const text = () => container.textContent ?? "";
     const snapshot = (socket: ScenarioSocket, items: InitiativeSummary[]) =>
       act(async () =>
         socket.receive({
@@ -490,7 +497,7 @@ describe("Initiative socket/reducer scenario", () => {
       );
 
     async function answeredThenTakenAgain(items: InitiativeSummary[]) {
-      await act(async () => root.render(<SurfacesHarness shown />));
+      await act(async () => root.render(<IndexHarness />));
       const socket = ScenarioSocket.instances[0]!;
       await act(async () => {
         socket.open();
@@ -499,11 +506,10 @@ describe("Initiative socket/reducer scenario", () => {
       await snapshot(socket, items);
       expect(latestState.initiativesFresh).toBe(true);
       expect(refreshIndicators()).toHaveLength(0);
-      // Every surface reading the list leaves, so the topic is let go...
-      await act(async () => root.render(<SurfacesHarness shown={false} />));
+      // Leaving the index drops the topic; returning starts a new read.
+      await act(async () => root.render(<IndexHarness shown={false} />));
       expect(unsubscribes(socket)).toHaveLength(1);
-      // ...and one comes back: that subscription is a new read, still out.
-      await act(async () => root.render(<SurfacesHarness shown />));
+      await act(async () => root.render(<IndexHarness />));
       expect(subscribes(socket)).toHaveLength(2);
       expect(
         socket.sent.filter((message) =>
@@ -517,8 +523,7 @@ describe("Initiative socket/reducer scenario", () => {
     it("keeps the held rows, marked refreshing, until the new snapshot answers", async () => {
       const socket = await answeredThenTakenAgain([summary("1")]);
       expect(indexRows()).toEqual(["1"]);
-      expect(groupRows()).toEqual(["initiative:1"]);
-      expect(refreshIndicators()).toHaveLength(2);
+      expect(refreshIndicators()).toHaveLength(1);
       expect(latestState.initiativesFresh).toBe(false);
       expect(text()).not.toContain("Loading Initiatives");
       expect(text()).not.toContain("No Initiatives yet");
@@ -532,12 +537,9 @@ describe("Initiative socket/reducer scenario", () => {
 
     it("keeps a held empty answer refreshing too: neither empty nor a first load until it answers", async () => {
       const socket = await answeredThenTakenAgain([]);
-      expect(refreshIndicators()).toHaveLength(2);
+      expect(refreshIndicators()).toHaveLength(1);
       expect(text()).not.toContain("No Initiatives yet");
       expect(text()).not.toContain("Loading Initiatives");
-      expect(
-        container.querySelector('[aria-label="Loading Initiatives"]'),
-      ).toBeNull();
 
       await snapshot(socket, []);
       expect(refreshIndicators()).toHaveLength(0);
@@ -549,7 +551,6 @@ describe("Initiative socket/reducer scenario", () => {
       expect(text()).not.toContain("No Initiatives yet");
       await snapshot(socket, [summary("3")]);
       expect(indexRows()).toEqual(["3"]);
-      expect(groupRows()).toEqual(["initiative:3"]);
       expect(refreshIndicators()).toHaveLength(0);
       expect(text()).not.toContain("No Initiatives yet");
     });
@@ -577,7 +578,7 @@ describe("Initiative socket/reducer scenario", () => {
       if (fetch.type !== "getStateItems") throw new Error("unreachable");
       expect([fetch.topic, fetch.ids]).toEqual(["initiatives", ["1"]]);
       expect(indexRows()).toEqual(["1"]);
-      expect(refreshIndicators()).toHaveLength(2);
+      expect(refreshIndicators()).toHaveLength(1);
 
       await act(async () =>
         socket.receive({
@@ -625,7 +626,7 @@ describe("Initiative socket/reducer scenario", () => {
       expect(warn).toHaveBeenCalledWith(
         "[state-sync] initiatives digest fallback: targeted item response was incomplete",
       );
-      expect(refreshIndicators()).toHaveLength(2);
+      expect(refreshIndicators()).toHaveLength(1);
       await snapshot(socket, [summary("1", "Renamed")]);
       expect(refreshIndicators()).toHaveLength(0);
       expect(text()).toContain("Renamed");
@@ -637,20 +638,21 @@ describe("Initiative socket/reducer scenario", () => {
       await act(async () =>
         socket.receive({
           type: "error",
-          message: "Failed to list Initiatives: database is locked",
+          message: listFailure,
           target: { type: "initiative" },
         }),
       );
-      expect(latestState.initiativeListError).toBe(
-        "Failed to list Initiatives: database is locked",
-      );
+      expect(latestState.initiativeListError).toBe(listFailure);
       expect(indexRows()).toEqual(["1"]);
+      expect(text()).toContain(listFailure);
       expect(text()).not.toContain("No Initiatives yet");
-      await act(async () => latestActions.retryInitiatives());
+      await clickRetry();
+      expect(unsubscribes(socket)).toHaveLength(2);
       expect(subscribes(socket)).toHaveLength(3);
       await snapshot(socket, [summary("1")]);
       expect(latestState.initiativeListError).toBeNull();
       expect(latestState.initiativesFresh).toBe(true);
+      expect(text()).not.toContain(listFailure);
       expect(refreshIndicators()).toHaveLength(0);
     });
   });

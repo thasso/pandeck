@@ -1,19 +1,11 @@
 /**
  * Shared pieces of every worktree ROW: the Worktrees inbox card, the Project
  * page and the Projects browser all use the same three-axis summary, while the
- * relation surfaces also share line deltas, the Integrated badge, linked-session
- * paging and expansion memory. The hosts still own their density and hierarchy.
+ * relation surfaces also share line deltas and the Integrated badge. The hosts
+ * still own their density and hierarchy.
  */
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  memo,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ReactNode,
-} from "react";
-import {
-  Ban,
   ChevronRight,
   CloudOff,
   GitBranch,
@@ -23,8 +15,6 @@ import {
 } from "lucide-react";
 import type {
   SessionPullRequestSummary,
-  SessionListItem,
-  TaskBackRef,
   WorktreeGitStatus,
   WorktreeHostingStatusResponse,
   WorktreeRecord,
@@ -34,19 +24,13 @@ import { followRowLink } from "../lib/rowLink.ts";
 import { worktreeAxes, type WorktreeAxes } from "../lib/worktreeAxes.ts";
 import { usePerfRenderCount } from "../lib/perfStats.ts";
 import { Badge } from "./ui/badge.tsx";
-import { Item } from "./ui/item.tsx";
 import { ListRowContent } from "./common/ListRow.tsx";
 import {
   ListRowActions,
   type ListRowAction,
 } from "./common/ListRowActions.tsx";
 import type { RowDensity } from "../lib/rowDensity.ts";
-import { Tree, type TreeNode } from "./common/Tree.tsx";
-import { taskPath } from "../hooks/useSessionRouting.ts";
-import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
-import { TaskIdBadge } from "./TaskIdBadge.tsx";
-import { SessionRowContent } from "./SessionRow.tsx";
-import { sessionPath } from "../lib/sessionRoutes.ts";
+import { Tree } from "./common/Tree.tsx";
 import { SessionDeliveryMark } from "./SessionDeliveryMark.tsx";
 import { IntegratedBadge } from "./IntegratedBadge.tsx";
 import { persistentStore } from "../lib/persistentStore.ts";
@@ -81,10 +65,6 @@ function WorktreeRowSummary({
   onOpen,
   onMenuIntent,
   onStartSession,
-  tasks,
-  tasksExpanded = false,
-  onToggleTasks,
-  onNavigate,
 }: WorktreeRowProps) {
   const branch = status?.branch ?? worktree.branch;
   const axes = worktreeAxes(worktree, status, now);
@@ -156,32 +136,6 @@ function WorktreeRowSummary({
           </span>
           {marks}
         </>
-      }
-      details={
-        tasks?.length === 1 ? (
-          <WorktreeTaskLink task={tasks[0]!} onNavigate={onNavigate} />
-        ) : tasks && tasks.length > 1 && onToggleTasks ? (
-          <Badge
-            variant="ghost"
-            render={<button type="button" />}
-            aria-expanded={tasksExpanded}
-            aria-label={`${tasksExpanded ? "Hide" : "Show"} ${tasks.length} in-progress Tasks in ${branch}`}
-            onPointerDown={(event) => event.stopPropagation()}
-            onKeyDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleTasks(worktree.id);
-            }}
-            className="h-auto cursor-pointer border-0 px-0 py-0 font-normal text-muted-foreground hover:bg-transparent hover:text-foreground"
-          >
-            <ChevronRight
-              size={12}
-              className={tasksExpanded ? "rotate-90" : ""}
-              aria-hidden
-            />
-            In progress <span>{tasks.length} Tasks</span>
-          </Badge>
-        ) : undefined
       }
       signals={
         <>
@@ -466,40 +420,6 @@ export function scopedKey(key: string, scope: string | undefined): string {
   return scope ? `${key}:${scope}` : key;
 }
 
-type WorktreeContextTask = TaskBackRef & { blocked?: boolean };
-
-function WorktreeTaskLink({
-  task,
-  onNavigate,
-}: {
-  task: WorktreeContextTask;
-  onNavigate: ((path: string) => void) | undefined;
-}) {
-  const href = taskPath(task.id);
-  return (
-    <a
-      href={href}
-      className="flex min-w-0 flex-1 items-center gap-1.5 hover:underline"
-      title={`In progress: Task-${task.id} ${task.title}${task.blocked ? " · Blocked" : ""}`}
-      onClick={(event) => followRowLink(event, href, onNavigate)}
-    >
-      <span className="shrink-0" aria-label="In progress" role="img">
-        <TaskStatusIcon status={task.status} size={12} />
-      </span>
-      <TaskIdBadge id={task.id} />
-      <span className="min-w-0 flex-1 truncate">{task.title}</span>
-      {task.blocked ? (
-        <Ban
-          size={12}
-          role="img"
-          aria-label="Blocked"
-          className="shrink-0 text-muted-foreground"
-        />
-      ) : null}
-    </a>
-  );
-}
-
 interface WorktreeRowProps {
   worktree: WorktreeRecord;
   status?: WorktreeGitStatus | undefined;
@@ -519,11 +439,6 @@ interface WorktreeRowProps {
   /** The row's menu is about to open: its host can build the items. */
   onMenuIntent?: (() => void) | undefined;
   onStartSession?: ((id: string) => void) | undefined;
-  /** In-progress, unarchived Tasks, scoped by the host. */
-  tasks?: readonly WorktreeContextTask[] | undefined;
-  tasksExpanded?: boolean;
-  onToggleTasks?: ((id: string) => void) | undefined;
-  onNavigate?: ((path: string) => void) | undefined;
 }
 
 function WorktreeRowImpl(props: WorktreeRowProps) {
@@ -565,26 +480,14 @@ export const WorktreeRow = memo(
     previous.menuActions === next.menuActions &&
     previous.onMenuIntent === next.onMenuIntent &&
     previous.onStartSession === next.onStartSession &&
-    previous.tasks === next.tasks &&
-    previous.tasksExpanded === next.tasksExpanded &&
-    previous.onToggleTasks === next.onToggleTasks &&
-    previous.onNavigate === next.onNavigate &&
     worktreeAxes(previous.worktree, previous.status, previous.now).stale ===
       worktreeAxes(next.worktree, next.status, next.now).stale,
 );
 
-type WorktreeListNode =
-  | { kind: "worktree"; worktree: WorktreeRecord }
-  | { kind: "task"; task: WorktreeContextTask }
-  | { kind: "session"; session: SessionListItem }
-  | { kind: "moreSessions"; worktreeId: string; remaining: number };
-
 /**
  * @component WorktreeList
- * @purpose A list of worktrees on the same `Tree` and with the same
- *   `WorktreeRow` as the sidebar's Projects browser — compact, flush, in its
- *   order — wherever worktrees are listed outside it (the Project page, the
- *   inspectors), so they are one component, not several that look alike.
+ * @purpose The inspectors' flat worktree list. It shares the compact `Tree`,
+ *   `WorktreeRow` and sort order of the Projects browser.
  * @intent Optional route highlighting, click to open the worktree, no drag.
  */
 export function WorktreeList({
@@ -595,123 +498,24 @@ export function WorktreeList({
   onOpen,
   onStartSession,
   density = "tight",
-  tasksByWorktree,
-  onNavigate,
-  sessionsByWorktree,
-  selectedSessionId,
-  sessionExpansion,
-  scopeId,
 }: {
   worktrees: WorktreeRecord[];
   statuses: Record<string, WorktreeGitStatus>;
   hosting?: WorktreeHostingMap | undefined;
   selectedWorktreeId?: string | null | undefined;
   density?: RowDensity;
-  tasksByWorktree?:
-    ReadonlyMap<string, readonly WorktreeContextTask[]> | undefined;
-  sessionsByWorktree?:
-    ReadonlyMap<string, readonly SessionListItem[]> | undefined;
-  selectedSessionId?: string | null | undefined;
-  scopeId?: string;
-  sessionExpansion?: {
-    ids: readonly string[];
-    toggle: (id: string) => void;
-    change: (ids: string[]) => void;
-  };
-  onNavigate?: ((path: string) => void) | undefined;
   onOpen?: ((id: string) => void) | undefined;
   onStartSession?: ((id: string) => void) | undefined;
 }) {
   // One coarse wall clock; row memos fold it down to their stale/fresh bit.
   const now = useCoarseNow(60_000);
-  const [expandedTaskIds, setExpandedTaskIds] = useState<string[]>([]);
-  const [localSessionIds, setLocalSessionIds] = useState<string[]>([]);
-  const [sessionLimits, setSessionLimits] = useState<Record<string, number>>(
-    {},
-  );
-  const expandedSessionIds = sessionExpansion?.ids ?? localSessionIds;
-  // Stable id-addressed handlers preserve sibling WorktreeRow memos.
-  const onToggleTasks = useCallback((id: string) => {
-    setExpandedTaskIds((ids) =>
-      ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id],
-    );
-  }, []);
-  const onToggleLocalSessions = useCallback((id: string) => {
-    setLocalSessionIds((ids) =>
-      ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id],
-    );
-  }, []);
-  const showMoreSessions = useCallback((id: string) => {
-    setSessionLimits((limits) => ({
-      ...limits,
-      [id]: (limits[id] ?? INITIAL_SESSION_LIMIT) + SESSION_LIMIT_STEP,
-    }));
-  }, []);
-  const worktreeNodeId = useCallback(
-    (id: string) => (scopeId ? `${scopeId}:worktree:${id}` : id),
-    [scopeId],
-  );
-  const items = useMemo<TreeNode<WorktreeListNode>[]>(
+  const items = useMemo(
     () =>
-      [...worktrees].sort(compareWorktrees).map((worktree) => {
-        const id = worktreeNodeId(worktree.id);
-        const tasks = tasksByWorktree?.get(worktree.id);
-        const sessions = sessionsByWorktree?.get(worktree.id) ?? [];
-        const taskOpen = expandedTaskIds.includes(worktree.id);
-        const sessionOpen = expandedSessionIds.includes(worktree.id);
-        const closed = !taskOpen && !sessionOpen;
-        const children: TreeNode<WorktreeListNode>[] = [];
-        // Keep both disclosures independent. Closed roots retain children so the
-        // shared Tree can still expand them from the keyboard.
-        if (tasks && tasks.length > 1 && (taskOpen || closed))
-          children.push(
-            ...tasks.map((task) => ({
-              id: `${id}:task:${task.id}`,
-              data: { kind: "task" as const, task },
-            })),
-          );
-        if (sessionOpen || closed) {
-          const limit = sessionLimits[worktree.id] ?? INITIAL_SESSION_LIMIT;
-          children.push(
-            ...sessions.slice(0, limit).map((session) => ({
-              id: `${id}:session:${session.id}`,
-              data: { kind: "session" as const, session },
-            })),
-          );
-          if (sessions.length > limit)
-            children.push({
-              id: `${id}:more-sessions`,
-              data: {
-                kind: "moreSessions",
-                worktreeId: worktree.id,
-                remaining: sessions.length - limit,
-              },
-            });
-        }
-        return { id, data: { kind: "worktree" as const, worktree }, children };
-      }),
-    [
-      worktrees,
-      worktreeNodeId,
-      tasksByWorktree,
-      sessionsByWorktree,
-      expandedTaskIds,
-      expandedSessionIds,
-      sessionLimits,
-    ],
+      [...worktrees]
+        .sort(compareWorktrees)
+        .map((worktree) => ({ id: worktree.id, data: worktree })),
+    [worktrees],
   );
-  const ownIds = new Set(worktrees.map((worktree) => worktree.id));
-  const expandedIds = [
-    ...new Set([...expandedTaskIds, ...expandedSessionIds]),
-  ].filter((id) => ownIds.has(id));
-  const selectedSessionNodes = items
-    .flatMap((node) => node.children ?? [])
-    .filter(
-      (node) =>
-        node.data.kind === "session" &&
-        node.data.session.id === selectedSessionId,
-    )
-    .map((node) => node.id);
   return (
     <Tree
       items={items}
@@ -720,144 +524,24 @@ export function WorktreeList({
       getRowDisclosure={() => false}
       flush
       showGuides={false}
-      aria-label={
-        sessionsByWorktree ? "Worktrees and related sessions" : "Worktrees"
-      }
+      aria-label="Worktrees"
       indentWidth={12}
-      expandedIds={expandedIds.map(worktreeNodeId)}
-      onExpandedChange={(ids) => {
-        const open = new Set(
-          items
-            .filter(
-              (node) => ids.includes(node.id) && node.data.kind === "worktree",
-            )
-            .map((node) =>
-              node.data.kind === "worktree" ? node.data.worktree.id : "",
-            ),
-        );
-        const added = [...open].filter((id) => !expandedIds.includes(id));
-        setExpandedTaskIds((current) => [
-          ...current.filter((id) => open.has(id)),
-          ...added.filter((id) => !sessionsByWorktree?.get(id)?.length),
-        ]);
-        // Another Project's persisted session folds are outside this Tree.
-        const nextSessions = [
-          ...expandedSessionIds.filter((id) => !ownIds.has(id) || open.has(id)),
-          ...added.filter((id) => Boolean(sessionsByWorktree?.get(id)?.length)),
-        ];
-        if (sessionExpansion) sessionExpansion.change(nextSessions);
-        else setLocalSessionIds(nextSessions);
-      }}
       className="[&>li:last-child_.border-b]:border-b-0"
-      selectedIds={
-        selectedSessionNodes.length
-          ? selectedSessionNodes
-          : selectedWorktreeId
-            ? [worktreeNodeId(selectedWorktreeId)]
-            : NO_SELECTION
-      }
+      selectedIds={selectedWorktreeId ? [selectedWorktreeId] : NO_SELECTION}
       onSelectionChange={(ids) => {
-        if (ids.length !== 1) return;
-        const node = items
-          .flatMap((item) => [item, ...(item.children ?? [])])
-          .find((item) => item.id === ids[0]);
-        if (!node) return;
-        const data = node.data;
-        if (data.kind === "task") onNavigate?.(taskPath(data.task.id));
-        else if (data.kind === "session")
-          onNavigate?.(sessionPath(data.session.id));
-        else if (data.kind === "moreSessions")
-          showMoreSessions(data.worktreeId);
-        else onOpen?.(data.worktree.id);
+        if (ids.length === 1) onOpen?.(ids[0]!);
       }}
-      renderNode={(node) => {
-        const data = node.data;
-        if (data.kind === "task")
-          return (
-            <ListRowContent
-              density={density}
-              identity={
-                <WorktreeTaskLink task={data.task} onNavigate={onNavigate} />
-              }
-            />
-          );
-        if (data.kind === "session") {
-          const href = sessionPath(data.session.id);
-          return (
-            <a
-              href={href}
-              className="flex min-w-0 flex-1"
-              onClick={(event) => followRowLink(event, href, onNavigate)}
-            >
-              <SessionRowContent
-                session={data.session}
-                density={density}
-                unread={
-                  data.session.id === selectedSessionId ? false : undefined
-                }
-              />
-            </a>
-          );
-        }
-        if (data.kind === "moreSessions")
-          return (
-            <Item
-              variant="list"
-              size="list"
-              render={<button type="button" />}
-              className="min-w-0"
-              onPointerDown={(event) => event.stopPropagation()}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ")
-                  event.stopPropagation();
-              }}
-              onClick={(event) => {
-                event.stopPropagation();
-                showMoreSessions(data.worktreeId);
-              }}
-            >
-              <ListRowContent
-                density={density}
-                identity={
-                  <>
-                    <ChevronRight
-                      size={16}
-                      className="shrink-0 text-muted-foreground"
-                      aria-hidden
-                    />
-                    <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
-                      Show more sessions
-                    </span>
-                  </>
-                }
-                trailing={
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {data.remaining}
-                  </span>
-                }
-              />
-            </Item>
-          );
-        const id = data.worktree.id;
-        return (
-          <WorktreeRow
-            worktree={data.worktree}
-            status={statuses[id]}
-            hosting={hosting?.[id]}
-            now={now}
-            selected={id === selectedWorktreeId}
-            density={density}
-            tasks={tasksByWorktree?.get(id)}
-            tasksExpanded={expandedTaskIds.includes(id)}
-            onToggleTasks={onToggleTasks}
-            sessionCount={sessionsByWorktree?.get(id)?.length ?? 0}
-            expanded={expandedSessionIds.includes(id)}
-            onToggleSessions={sessionExpansion?.toggle ?? onToggleLocalSessions}
-            onNavigate={onNavigate}
-            onStartSession={onStartSession}
-          />
-        );
-      }}
+      renderNode={({ data: worktree }) => (
+        <WorktreeRow
+          worktree={worktree}
+          status={statuses[worktree.id]}
+          hosting={hosting?.[worktree.id]}
+          now={now}
+          selected={worktree.id === selectedWorktreeId}
+          density={density}
+          onStartSession={onStartSession}
+        />
+      )}
     />
   );
 }

@@ -20,8 +20,7 @@ import { InitiativeProgressLine } from "./InitiativeProgressLine.tsx";
  * @component InitiativesIndexPage
  * @purpose The Initiatives index (`/initiatives`): every live Initiative,
  *   grouped active, paused, done.
- * @useWhen The Initiative route without an id; the Projects browser's
- *   Initiatives group links here.
+ * @useWhen The Initiative route without an id.
  * @intent The list is the `initiatives` topic itself. It is empty only once a
  *   snapshot answered for the current subscription says so; coming back to
  *   it after an earlier answer refreshes the list held. An archived Initiative

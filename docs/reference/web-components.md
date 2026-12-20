@@ -460,8 +460,7 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   `InitiativesIndexPage` (by state), `InitiativeDetailPage` (header from the
   live summary, members from the keyed read, the five load states, Map/List
   switch), `InitiativeListView`, `InitiativeStateMarks` (Ready/Doing/Blocked/
-  Archived/Running/Outside, shared by node and row), the sidebar's
-  `InitiativeBrowserGroup` (with its own failure and retry),
+  Archived/Running/Outside, shared by node and row),
   `InitiativeInspectorSummary`, and `InitiativeMap`, the only importer of
   `@xyflow/react`, loaded lazily. The map draws the server's boxes and routes as
   they are, adds the built-in overview map, and judges each arrow by its
