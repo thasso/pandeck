@@ -33,6 +33,7 @@ import {
   projectLogTimelineForClient,
   projectTimelineDeltaForClient,
   rowEntryIdFor,
+  TimelineDeltaIndex,
   type ClientTimelineEntry,
   type ClientTimelineProjectionOptions,
   type ServerSessionEntry,
@@ -133,6 +134,7 @@ const CONTENT_TAIL_ROWS = 1_200;
 export class SessionLog {
   readonly sessionId: SessionId;
   private readonly entries: SessionLogEntry[] = [];
+  private timelineDeltaIndex: TimelineDeltaIndex | undefined;
   private nextSeq = 0;
   private binding: ProviderBinding | undefined;
   /** clientRequestId → the user entry id it produced, for idempotent re-submits. */
@@ -398,7 +400,11 @@ export class SessionLog {
 
   /** The lazily-projected rows one appended entry touches (see `projectTimelineDeltaForClient`). */
   clientTimelineDelta(entryId: string): ClientTimelineEntry[] {
-    return projectTimelineDeltaForClient(this.entries, entryId);
+    return projectTimelineDeltaForClient(
+      this.entries,
+      entryId,
+      (this.timelineDeltaIndex ??= new TimelineDeltaIndex()),
+    );
   }
 
   /**
