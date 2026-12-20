@@ -23,8 +23,10 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   pair there.
 - `Composer.tsx` owns both the prompt draft and the separate, transient
   chat-comment draft. `MessageList.tsx` captures transcript anchors and hands
-  them to that one composer; it never renders a floating comment editor. On
-  phones the dock's Send slot becomes Comment while a selection is live, with
+  them to that one composer; it never renders a floating comment editor. It
+  looks up the row's persistence time in current messages when a comment opens.
+  The last matching row wins, and a missing timestamp prevents opening a draft.
+  On phones the dock's Send slot becomes Comment while a selection is live, with
   recording taking precedence over the selection field. Comment mode covers an
   EXISTING pending comment too — selecting one (`chatComments.activeCommentId`,
   set by the chip's edit action or by tapping its highlight in the transcript)

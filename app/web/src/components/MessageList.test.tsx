@@ -256,6 +256,74 @@ describe("MessageList chat comments", () => {
       );
     });
 
+    it.each([
+      { lastCreatedAt: "2026-08-20T14:02:00.000Z" },
+      { lastCreatedAt: undefined },
+    ])(
+      "reads the current last matching row's timestamp on action: $lastCreatedAt",
+      async ({ lastCreatedAt }) => {
+        const message: DisplayMessage = {
+          id: "entry-a",
+          role: "assistant",
+          createdAt: "2026-08-20T14:00:00.000Z",
+          blocks: [{ kind: "text", text: "Selected passage" }],
+        };
+        act(() =>
+          root.render(<CommentBridge sessionId="s1" messages={[message]} />),
+        );
+        const range = document.createRange();
+        range.selectNodeContents(textNodeContaining("Selected passage"));
+        await capture(range);
+
+        // A newer matching row may not be visible. The old timestamp map still
+        // took its value, including when it was missing.
+        const hiddenDuplicate: DisplayMessage = {
+          id: message.id,
+          role: "assistant",
+          blocks: [{ kind: "thinking", text: "Hidden" }],
+        };
+        const readTimestamp = vi.fn(() => lastCreatedAt);
+        Object.defineProperty(hiddenDuplicate, "createdAt", {
+          get: readTimestamp,
+        });
+        act(() =>
+          root.render(
+            <CommentBridge
+              sessionId="s1"
+              messages={[message, hiddenDuplicate]}
+            />,
+          ),
+        );
+        expect(readTimestamp).not.toHaveBeenCalled();
+        act(() =>
+          container
+            .querySelector<HTMLButtonElement>("[data-comment-bar] button")!
+            .click(),
+        );
+        expect(readTimestamp).toHaveBeenCalledTimes(1);
+
+        const attach = [...container.querySelectorAll("button")].find(
+          (button) => button.textContent === "Attach comment",
+        );
+        if (lastCreatedAt === undefined) {
+          expect(attach).toBeUndefined();
+          expect(comments.add).not.toHaveBeenCalled();
+        } else {
+          act(() => attach!.click());
+          expect(comments.add).toHaveBeenCalledWith(
+            expect.objectContaining({
+              entryCreatedAt: lastCreatedAt,
+              transcriptPosition: {
+                rowCreatedAt: lastCreatedAt,
+                rowId: message.id,
+                blockIndex: 0,
+              },
+            }),
+          );
+        }
+      },
+    );
+
     it("captures again after comment mode closes", async () => {
       render([
         {
