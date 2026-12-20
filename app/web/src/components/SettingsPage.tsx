@@ -28,6 +28,7 @@ import {
 import {
   type AccountModelOption,
   type AppSettings,
+  type CoderActivityStatus,
   type SettingsWrite,
   type BraveConnectionStatus,
   type BraveSettingsPatch,
@@ -249,6 +250,7 @@ interface Props {
   speechToText: SpeechToTextStatus | null;
   /** The server's build, for the About section; null before this client connected. */
   serverBuild: BuildInfo | null;
+  coderActivity?: CoderActivityStatus | null | undefined;
   /**
    * Save only what an action changes (Task-1657, Task-1661): every section
    * writes its leaves, one map entry or one peer runtime row through it.
@@ -365,6 +367,7 @@ export function SettingsPage({
   back,
   speechToText,
   serverBuild,
+  coderActivity,
   onWrite,
   onToggleSkill,
   onUpdatePrefs,
@@ -467,6 +470,7 @@ export function SettingsPage({
               {section === "about" && (
                 <AboutSettingsSection
                   serverBuild={serverBuild}
+                  coderActivity={coderActivity}
                   sharedSettings={settingSources.sharedSettings}
                   onReplace={onReplaceGatewaySettings}
                   claim={claim}

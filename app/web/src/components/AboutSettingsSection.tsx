@@ -12,14 +12,19 @@
  * gateway's settings profile from this box: Replace, behind a confirmation.
  */
 import { useEffect, useState } from "react";
-import type { SharedSettingsStatus } from "@assistant/shared";
+import type {
+  CoderActivityStatus,
+  SharedSettingsStatus,
+} from "@assistant/shared";
 import type { BuildInfo } from "@assistant/shared/buildInfo";
 import { formatBuildInfo } from "@assistant/shared/buildInfo";
 import { useFetchState } from "../hooks/useFetchState.ts";
 import { dataOf } from "../lib/loadState.ts";
 import { appBuildInfo } from "../lib/appBuild.ts";
+import { coderActivityCopy } from "../lib/coderActivity.ts";
 import { nativeShellBuild, nativeShellPlatform } from "../lib/nativeShell.ts";
 import { CopyButton } from "./common/CopyButton.tsx";
+import { ErrorNote } from "./common/load.tsx";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Item, ItemContent, ItemTitle } from "@/components/ui/item";
 import { Badge } from "@/components/ui/badge";
@@ -147,14 +152,33 @@ function GatewaySettingsCard({
   );
 }
 
+function CoderWorkspaceCard({ status }: { status: CoderActivityStatus }) {
+  const { badge, activity, outcome, failure } = coderActivityCopy(status);
+  return (
+    <Card className="mt-6">
+      <CardHeader className="flex items-center justify-between gap-2">
+        <CardTitle>Coder workspace</CardTitle>
+        <Badge variant="secondary">{badge}</Badge>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <p className="text-sm">{activity}</p>
+        {failure && <ErrorNote message={failure} />}
+        <p className="text-sm text-muted-foreground">{outcome}</p>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function AboutSettingsSection({
   serverBuild,
+  coderActivity,
   sharedSettings,
   onReplace,
   claim,
 }: {
   /** The server's build from `ready`, or null before this client has connected. */
   serverBuild: BuildInfo | null;
+  coderActivity?: CoderActivityStatus | null | undefined;
   /** Gateway client mode only; without it there is no gateway card. */
   sharedSettings?: SharedSettingsStatus | undefined;
   onReplace?: (onOutcome: (outcome: GatewayReplaceOutcome) => void) => void;
@@ -230,6 +254,7 @@ export function AboutSettingsSection({
           </p>
         </CardContent>
       </Card>
+      {coderActivity && <CoderWorkspaceCard status={coderActivity} />}
       {sharedSettings && onReplace && (
         <GatewaySettingsCard
           sharedSettings={sharedSettings}

@@ -56,6 +56,8 @@ test("removes the instance-owned variables an agent must not inherit", () => {
   set("ASSISTANT_TOKEN", "secret");
   set("ASSISTANT_PORT", "8787");
   set("ASSISTANT_CLAUDE_CLI_BIN", "/nix/store/example-claude");
+  set("ASSISTANT_CODER_APP_SLUG", "pandeck");
+  set("ASSISTANT_CODER_AGENT_SOCKET", "/run/example-coder.sock");
   set("ASSISTANT_RUNTIME_DIR", "/nix/store/example-runtime");
   set("ASSISTANT_CONFIG", "/nix/store/example-personal-assistant-config.json");
   set("APNS_CREDENTIAL_FILE", "/run/secrets/example-apns");
@@ -80,6 +82,8 @@ test("removes the instance-owned variables an agent must not inherit", () => {
           "ASSISTANT_RUNTIME_DIR",
           "ASSISTANT_CLAUDE_CLI_BIN",
           "ASSISTANT_CONFIG",
+          "ASSISTANT_CODER_APP_SLUG",
+          "ASSISTANT_CODER_AGENT_SOCKET",
           "APNS_CREDENTIAL_FILE",
           ...SCRUBBED_INTEGRATION_SECRET_ENV_VARS,
         ])}.map(name => process.env[name] ?? '').join(''))`,
@@ -95,6 +99,8 @@ test("removes the instance-owned variables an agent must not inherit", () => {
     "ASSISTANT_CLAUDE_CLI_BIN",
     "ASSISTANT_RUNTIME_DIR",
     "ASSISTANT_CONFIG",
+    "ASSISTANT_CODER_APP_SLUG",
+    "ASSISTANT_CODER_AGENT_SOCKET",
     "APNS_CREDENTIAL_FILE",
     ...SCRUBBED_INTEGRATION_SECRET_ENV_VARS,
   ])

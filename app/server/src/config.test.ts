@@ -13,6 +13,52 @@ describe("DATA_DIR child paths", () => {
   });
 });
 
+describe("Coder workspace activity", () => {
+  async function loadCoderConfig(slug?: string, socketPath?: string) {
+    vi.stubEnv("ASSISTANT_CODER_APP_SLUG", slug);
+    vi.stubEnv("ASSISTANT_CODER_AGENT_SOCKET", socketPath);
+    vi.resetModules();
+    return (await import("./config.ts")).CODER_APP_STATUS;
+  }
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it("ignores a socket override unless a slug opts in", async () => {
+    assert.equal(await loadCoderConfig(undefined, "ignored"), undefined);
+  });
+
+  it("uses the default Unix socket or an absolute override", async () => {
+    assert.deepEqual(await loadCoderConfig("pandeck"), {
+      slug: "pandeck",
+      socketPath: "/tmp/coder-agent.sock",
+    });
+    assert.deepEqual(await loadCoderConfig("pandeck-dev", "/run/coder.sock"), {
+      slug: "pandeck-dev",
+      socketPath: "/run/coder.sock",
+    });
+  });
+
+  it("rejects invalid opt-in values without echoing them", async () => {
+    for (const slug of ["", "Pandeck", "pandeck/other", "pandeck\n"]) {
+      await assert.rejects(loadCoderConfig(slug), {
+        message: "ASSISTANT_CODER_APP_SLUG must be a Coder app slug.",
+      });
+    }
+    for (const socketPath of [
+      "",
+      "not-absolute.sock",
+      "tcp://127.0.0.1:8888",
+    ]) {
+      await assert.rejects(loadCoderConfig("pandeck", socketPath), {
+        message: "ASSISTANT_CODER_AGENT_SOCKET must be an absolute path.",
+      });
+    }
+  });
+});
+
 describe("deployment integration credentials", () => {
   const dirs: string[] = [];
 

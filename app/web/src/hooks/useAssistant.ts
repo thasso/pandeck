@@ -114,6 +114,7 @@ import type {
   ProjectRecord,
   InitiativeDetail,
   InitiativeLayout,
+  CoderActivityStatus,
   InitiativeLayoutTooLarge,
   InitiativeSummary,
   ProjectSummary,
@@ -635,6 +636,7 @@ export interface UIState {
    * claim about a server nobody has spoken to yet).
    */
   serverBuild: BuildInfo | null;
+  coderActivity: CoderActivityStatus | null;
   slashCommands: SlashCommandInfo[];
   /** Boot-critical account/model projection, cached and silently revalidated by App. */
   credentialProfileProjection: CredentialProfileProjection | null;
@@ -1205,6 +1207,7 @@ const emptyInitial: UIState = {
   settingOverrideActions: {},
   speechToText: null,
   serverBuild: null,
+  coderActivity: null,
   slashCommands: [],
   credentialProfileProjection: null,
   messages: [],
@@ -6974,6 +6977,8 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           settings: { ...defaultSettings, ...msg.settings },
           speechToText: msg.speechToText,
           serverBuild: msg.serverBuild,
+          // Configured servers replay activity after ready; ordinary installs send nothing.
+          coderActivity: null,
           slashCommands: msg.slashCommands,
           // The Task list is NOT part of `ready` any more: it is a subscribed
           // topic, so a browser that shows a Backlog surface receives the
@@ -7780,6 +7785,8 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       return { ...state, accountLoginAlerts: msg.accounts };
     case "gatewayStatus":
       return { ...state, gatewayStatus: msg.state };
+    case "coderActivity":
+      return { ...state, coderActivity: msg.status };
     case "onboarding":
       return { ...state, onboarding: msg.state };
     case "devReload":

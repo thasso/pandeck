@@ -51,6 +51,19 @@ export const BACKGROUND_PR_SYNC_ENABLED =
   (process.env.NODE_ENV === "development" &&
     process.env.ASSISTANT_BACKGROUND_PR_SYNC !== "0");
 
+/** Explicit opt-in; a socket on disk does not make this a Coder deployment. */
+export const CODER_APP_STATUS = (() => {
+  const slug = process.env.ASSISTANT_CODER_APP_SLUG;
+  if (slug === undefined) return undefined;
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug))
+    throw new Error("ASSISTANT_CODER_APP_SLUG must be a Coder app slug.");
+  const socketPath =
+    process.env.ASSISTANT_CODER_AGENT_SOCKET ?? "/tmp/coder-agent.sock";
+  if (!isAbsolute(socketPath) || socketPath.includes("\0"))
+    throw new Error("ASSISTANT_CODER_AGENT_SOCKET must be an absolute path.");
+  return { slug, socketPath };
+})();
+
 /**
  * Use the credential gateway (`gatewayLink.ts`), in process unless a control
  * socket is configured. Off by default; the NixOS module turns it on with its

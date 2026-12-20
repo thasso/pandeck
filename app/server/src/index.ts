@@ -32,6 +32,7 @@ import type {
 } from "@assistant/shared/portForwarding";
 import { formatBuildInfo } from "@assistant/shared/buildInfo";
 import {
+  CODER_APP_STATUS,
   DATA_DIR,
   GATEWAY_ENABLED,
   GATEWAY_RELAY,
@@ -68,6 +69,7 @@ import {
 } from "./remoteLogins.ts";
 import { startGatewayLink } from "./gatewayLink.ts";
 import { followGatewayStatus } from "./gatewayStatus.ts";
+import { followCoderActivity } from "./coder/coderActivityReporter.ts";
 import {
   clearUnfinishedProfileLogin,
   followLoginHoldStatuses,
@@ -2469,6 +2471,14 @@ server.listen(PORT, HOST, () => {
       drain: async () => {},
     });
   });
+  // Background work has been reconciled. Sample before offering more work;
+  // the reporter stays active during drain, until the process exits.
+  if (CODER_APP_STATUS)
+    bootStep("Coder activity", () =>
+      followCoderActivity(CODER_APP_STATUS, () =>
+        hub.runningCount({ includeRuntime: true }),
+      ),
+    );
   bootStep("prompt-queue recovery", () => drainPromptQueuesOnBoot(offerOnBoot));
   bootStep("peer-prompt recovery offers", () =>
     drainAllQueuedOnBoot(offerOnBoot),
