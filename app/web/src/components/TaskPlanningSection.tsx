@@ -1,4 +1,11 @@
-import { useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { CalendarCheck, CalendarClock, Flag } from "lucide-react";
 import type { TaskPriority, TaskSummary } from "@assistant/shared";
 import { InspectorSection } from "./shell/Inspector.tsx";
@@ -10,7 +17,7 @@ import {
   SelectItem,
   SelectTrigger,
 } from "./ui/select.tsx";
-import { Calendar } from "./ui/calendar.tsx";
+import { ErrorNote, Skeleton } from "./common/load.tsx";
 import { Button } from "./ui/button.tsx";
 import {
   PROPERTY_TRIGGER,
@@ -20,6 +27,11 @@ import {
 import { focusDateLabel } from "../lib/backlogFocus.ts";
 import { addDays, todayIso } from "../lib/taskDates.ts";
 import { useUserTimeZone } from "../hooks/useUserTimeZone.ts";
+import {
+  useFetchState,
+  type FetchStateResult,
+} from "../hooks/useFetchState.ts";
+import { dataOf } from "../lib/loadState.ts";
 
 /** The planning fields a Task carries, as one patch. */
 export interface TaskPlanningPatch {
@@ -29,6 +41,18 @@ export interface TaskPlanningPatch {
 }
 
 const PRIORITIES: TaskPriority[] = ["low", "normal", "high", "urgent"];
+
+type CalendarProps = ComponentProps<
+  typeof import("./ui/calendar.tsx").Calendar
+>;
+type RenderCalendar = (props: CalendarProps) => ReactNode;
+let loadedCalendar: RenderCalendar | undefined;
+
+async function loadCalendar(): Promise<RenderCalendar> {
+  if (loadedCalendar) return loadedCalendar;
+  const { Calendar } = await import("./ui/calendar.tsx");
+  return (loadedCalendar ??= (props) => <Calendar {...props} />);
+}
 
 /**
  * @component TaskPlanningSection
@@ -56,6 +80,12 @@ export function TaskPlanningSection({
 }) {
   const today = todayIso(useUserTimeZone());
   const priority = task.priority ?? "normal";
+  const [calendarRequested, setCalendarRequested] = useState(false);
+  const calendar = useFetchState(
+    calendarRequested ? "task-calendar" : null,
+    loadCalendar,
+  );
+  const prepareCalendar = () => setCalendarRequested(true);
 
   return (
     <InspectorSection
@@ -100,6 +130,8 @@ export function TaskPlanningSection({
           value={task.scheduledFor ?? ""}
           today={today}
           quickPicks
+          calendar={calendar}
+          prepareCalendar={prepareCalendar}
           onChange={(value) => onPatch({ scheduledFor: value || null })}
         />
 
@@ -111,6 +143,8 @@ export function TaskPlanningSection({
           value={task.dueDate ?? ""}
           today={today}
           overdueTone
+          calendar={calendar}
+          prepareCalendar={prepareCalendar}
           onChange={(value) => onPatch({ dueDate: value || null })}
         />
       </PropertyList>
@@ -132,6 +166,8 @@ function DateProperty({
   today,
   quickPicks = false,
   overdueTone = false,
+  calendar,
+  prepareCalendar,
   onChange,
 }: {
   label: string;
@@ -142,17 +178,49 @@ function DateProperty({
   quickPicks?: boolean;
   /** Tone a past date as overdue (the deadline, not the plan). */
   overdueTone?: boolean;
+  calendar: FetchStateResult<RenderCalendar>;
+  prepareCalendar: () => void;
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const renderCalendar = loadedCalendar ?? dataOf(calendar.state);
+  const popup = useRef<HTMLDivElement>(null);
+  const focusCalendarOnLoad = useRef(false);
+  // Base UI may focus the popup itself while the grid is absent. Hand off
+  // only if focus is still there, whether the grid or initial focus lands first.
+  const focusLoadedCalendar = useCallback(() => {
+    if (
+      !open ||
+      !renderCalendar ||
+      !focusCalendarOnLoad.current ||
+      popup.current !== document.activeElement
+    )
+      return;
+    focusCalendarOnLoad.current = false;
+    popup.current
+      ?.querySelector<HTMLButtonElement>("[data-slot=calendar] button")
+      ?.focus();
+  }, [open, renderCalendar]);
+  useLayoutEffect(focusLoadedCalendar, [focusLoadedCalendar]);
+  const calendarLoading = !renderCalendar && calendar.state.status !== "error";
+
   const pick = (next: string) => {
     onChange(next);
     setOpen(false);
   };
   const overdue = overdueTone && value !== "" && value < today;
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (next) prepareCalendar();
+        else focusCalendarOnLoad.current = false;
+        setOpen(next);
+      }}
+    >
       <PopoverTrigger
+        onFocus={prepareCalendar}
+        onPointerEnter={prepareCalendar}
         render={
           <Button
             variant="ghost"
@@ -171,7 +239,17 @@ function DateProperty({
           <span className="text-muted-foreground">Not set</span>
         )}
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-auto">
+      <PopoverContent
+        align="start"
+        className="w-auto"
+        ref={popup}
+        onFocus={focusLoadedCalendar}
+        initialFocus={(type) => {
+          focusCalendarOnLoad.current =
+            type !== "touch" && !renderCalendar && !quickPicks && !value;
+          return type === "touch" ? popup.current : true;
+        }}
+      >
         <div className="flex flex-wrap items-center gap-1">
           {quickPicks ? (
             <>
@@ -206,14 +284,33 @@ function DateProperty({
         </div>
         {/* The theme's own month grid (shadcn Calendar), not the browser's
             date control: its font, icon and popup could not be themed. */}
-        <Calendar
-          mode="single"
-          aria-label={label}
-          selected={value ? fromIso(value) : undefined}
-          defaultMonth={fromIso(value || today)}
-          today={fromIso(today)}
-          onSelect={(date) => pick(date ? toIso(date) : "")}
-        />
+        {calendarLoading ? (
+          <span className="sr-only" role="status">
+            Loading calendar
+          </span>
+        ) : null}
+        <div aria-busy={calendarLoading || undefined}>
+          {renderCalendar ? (
+            renderCalendar({
+              mode: "single",
+              "aria-label": label,
+              selected: value ? fromIso(value) : undefined,
+              defaultMonth: fromIso(value || today),
+              today: fromIso(today),
+              onSelect: (date) => pick(date ? toIso(date) : ""),
+            })
+          ) : calendar.state.status === "error" ? (
+            <ErrorNote
+              message="Could not load the calendar."
+              onRetry={() => {
+                popup.current?.focus();
+                calendar.reload();
+              }}
+            />
+          ) : (
+            <Skeleton className="h-60 w-56" />
+          )}
+        </div>
         <p className="max-w-56 text-xs text-muted-foreground">{hint}</p>
       </PopoverContent>
     </Popover>

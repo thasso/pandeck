@@ -141,8 +141,8 @@ it("stays one band when a document anchor region wraps the block", async () => {
         />
       </DocumentAnchorRegion>,
     );
-    await Promise.resolve();
   });
+  await act(async () => vi.dynamicImportSettled());
   // The deferred highlight is what gives every addressed line a row of its own —
   // the shape a second marking pass would ring one by one.
   await act(async () => {
