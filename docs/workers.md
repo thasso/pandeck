@@ -2152,7 +2152,13 @@ path above.
   `vault_unavailable`). `leases.grant` and `leases.client` bind the user's own
   compatible account, with no token file; `accounts.remove` removes it and its
   key. Rename and the gateway-owned enable toggle are supported for compatible
-  accounts and logins through `accounts.update` from gateway-client 1.16.
+  accounts and logins through `accounts.update` from gateway-client 1.16. The
+  gateway page (Task-1617, "The gateway's sign-in and UI") runs the same save
+  and removal operations for its signed-in user, so its changes reach clients as
+  the same `accounts.changed` pushes and a client cannot tell where a change was
+  made. Only the edge calls a compatible endpoint, for model requests and a
+  client's Test (a save calls none). It reaches what its host reaches, and
+  Pandeck adds no address restriction.
 - **Settings profile** (1.19, Task-1652; `gateway/settingsProfiles.ts`). The
   edge keeps one non-secret settings profile (`"default"`) per gateway user in
   `<stateDir>/settingsProfiles.json` (0600,
@@ -6228,10 +6234,12 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   as for every route. The wire shapes are `app/shared/gatewayUi.ts`.
 - **Accounts and logins** (Task-1402 B2). Behind the session (else
   `401 {"error": "signed_out"}`), the user and the actor only from it:
-  `GET /api/accounts` → `{accounts: [{id, provider, name, needsLogin}]}`;
+  `GET /api/accounts` → `{accounts: [{id, provider, name, needsLogin}]}`, plus
+  the user's compatible accounts (below);
   `POST /api/accounts/remove {accountId}` → 204, which does what
-  `accounts.remove` does; `POST /api/logins/start {kind, accountId?, name?}` →
-  `{loginId, accountId}`; `POST /api/logins/input {loginId, text}` and
+  `accounts.remove` does, for either kind;
+  `POST /api/logins/start {kind, accountId?, name?}` → `{loginId, accountId}`;
+  `POST /api/logins/input {loginId, text}` and
   `POST /api/logins/cancel {loginId}` → 204;
   `GET /api/logins/read?login=<id>&cursor=<n>` →
   `{state, reason?, output, cursor, device?}`, the output from `cursor` on and a
@@ -6250,6 +6258,55 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   renders it in B1's `AccountLoginDialogView` and asks before Remove. Its Cancel
   shows "Cancelling…", and the dialog closes once that login ended cancelled; a
   login ended elsewhere keeps its notice.
+- **OpenAI-compatible accounts** (Task-1617). The Accounts card on every gateway
+  page also lists, adds, edits and removes the session user's edge-owned
+  compatible accounts (Client mode, "OpenAI-compatible accounts"); per user
+  only, no admin view.
+  - `GET /api/accounts` lists each as
+    `{id, provider: "openai-compatible", name, endpoint: {baseUrl, apiKeyConfigured, thinkingFormat, models: [{id, name, contextWindow}], revision}}`,
+    never a key. The answer is rebuilt by the shared decoder: an entry with any
+    other member fails the whole list `503 unavailable`.
+  - `POST /api/accounts/compat/save {accountId?, name?, baseUrl?, apiKey?, clearApiKey?, thinkingFormat?}`
+    → `{accountId}`; the key is never answered. Its body cap is 24 KiB, sized
+    for the page's own `JSON.stringify` of the longest fields fully escaped. The
+    page decoder checks exact members and types only (text at most 8192
+    characters, id at most 128), so a `userId`, `models` or unknown member is
+    `400 bad_request` before the edge is asked. The adapter then runs the same
+    `decodeCompatSave` as `compat.save` and the same operation: a create needs
+    `name` and an edit cannot rename; the URL and key rules, the 16-account
+    limit, "a new URL clears the models" and "a new origin drops the key unless
+    one is set" are the client protocol's. Refusals: `400` `bad_request`,
+    `compat_invalid_url`, `compat_invalid_key`; `404 unknown_account`; `409`
+    `compat_stale`, `integration_busy`, `limit_reached`; `503` `vault_locked`,
+    `vault_unavailable`, `unavailable`. No rename, enable switch, model list or
+    discovery here: a page-made account has no models until a client's Settings
+    Test discovers them.
+  - The save runs under the integration routes' 27 s page wait. A keyed save
+    waits for the user's save lane, then the vault's read (up to 20 s) and write
+    (up to 10 s), so it can outlive that wait; `503 vault_unavailable` then
+    means not confirmed, and the save may still land, once. The page shows the
+    fixed "may still complete" text, closes the add form and adds "Reload the
+    page before adding it again.", reloads the list once, and never sends the
+    save again or reads an unchanged list as a failure.
+  - One log line per save,
+    `ui accounts: compat <create|edit> <ok|refused (<code>)|unanswered|failed>[ account=<id>] user=<id>`,
+    the account id only when it has the profile-id shape; never the URL, name,
+    key or body. Removal logs nothing, as before.
+  - The page sends the key only in this body. Its password field is emptied when
+    the save is pressed, before the answer, and never filled again. It checks a
+    URL and a key with `openAiCompatibleValidation.ts` first and shows fixed
+    text per refusal, never the gateway's.
+  - The gateway calls the endpoint, so it must be reachable from the gateway's
+    host; the page says so on every add and edit. The gateway reaches what its
+    host reaches and Pandeck adds no address restriction: a loopback URL means
+    the edge's own host, LAN or VPN addresses work where that host routes to
+    them, and an `http` URL carries the key unencrypted between edge and
+    endpoint, as in local mode. Example: a company LLM gateway reachable only
+    from the company's devbox network works from an edge on that network. A
+    cloud edge outside it needs DNS for the LLM gateway's name or a route to its
+    address (for example a VPN such as NetBird) first; that is an operator
+    prerequisite outside Pandeck, and until it is met the account is saved but
+    its requests fail.
 - **Atlassian credential, clients and MCP tokens** (Task-1405). Behind the
   session, the user only from it (a body `userId` is ignored), over the same
   seam as `gateway-client/1.0`, through the `GatewayWebIntegrations` and

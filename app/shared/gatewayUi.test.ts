@@ -11,6 +11,7 @@ import {
   decodeGatewayUiAccounts,
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
+  decodeGatewayUiCompatSave,
   decodeGatewayUiCompatSaveRequest,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
@@ -1098,6 +1099,26 @@ describe("gateway UI compatible accounts (Task-1617)", () => {
     ])
       expect(
         decodeGatewayUiCompatSaveRequest(value),
+        JSON.stringify(value),
+      ).toBeUndefined();
+  });
+
+  test("a save answer is exactly the account's id", () => {
+    expect(decodeGatewayUiCompatSave({ accountId: COMPAT.id })).toEqual({
+      accountId: COMPAT.id,
+    });
+    for (const value of [
+      undefined,
+      null,
+      [],
+      {},
+      { accountId: "" },
+      { accountId: 1 },
+      { accountId: "a".repeat(129) },
+      { accountId: COMPAT.id, apiKey: "sk-fake" },
+    ])
+      expect(
+        decodeGatewayUiCompatSave(value),
         JSON.stringify(value),
       ).toBeUndefined();
   });

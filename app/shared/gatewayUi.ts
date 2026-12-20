@@ -1014,6 +1014,16 @@ export function decodeGatewayUiCompatSaveRequest(
   };
 }
 
+/** A compatible save's answer: exactly the account's id, or undefined. */
+export function decodeGatewayUiCompatSave(
+  value: unknown,
+): GatewayUiCompatSave | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["accountId"])) return undefined;
+  return isCompatId(value.accountId)
+    ? { accountId: value.accountId }
+    : undefined;
+}
+
 /** A well-formed `GatewayUiLoginStart`, or undefined. */
 export function decodeGatewayUiLoginStart(
   value: unknown,
