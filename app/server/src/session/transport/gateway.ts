@@ -204,16 +204,27 @@ export class RuntimeTransport {
     // transcript forever, re-saving the same poisoned record on every open. The
     // range cannot be extended here (the client holds only those entries), so
     // the anchor is DROPPED and the window answers instead.
+    // Echo only descriptor fields, not arbitrary fields from the request.
+    const offer =
+      requestedCache && requestedCache.entryCount > 0
+        ? {
+            projectionVersion: requestedCache.projectionVersion,
+            startIndex: requestedCache.startIndex,
+            entryCount: requestedCache.entryCount,
+            lastEntryId: requestedCache.lastEntryId,
+            lastEntrySeq: requestedCache.lastEntrySeq,
+            fingerprint: requestedCache.fingerprint,
+          }
+        : undefined;
     const base =
-      requestedCache &&
-      requestedCache.entryCount > 0 &&
-      timelineMatchesCacheDescriptor(fullTimeline, requestedCache) &&
+      offer &&
+      timelineMatchesCacheDescriptor(fullTimeline, offer) &&
       timelineRangeIsRenderable(
         fullTimeline,
-        requestedCache.startIndex,
+        offer.startIndex,
         fullTimeline.length,
       )
-        ? requestedCache
+        ? offer
         : undefined;
     // Where the browser will RENDER from once it prepends its cached range.
     let renderStart = base
@@ -247,7 +258,11 @@ export class RuntimeTransport {
         timeline: fullTimeline.slice(sendStart),
         timelineStart: sendStart,
         totalEntryCount: fullTimeline.length,
-        ...(base ? { timelineBase: base } : {}),
+        ...(base
+          ? { timelineBase: base }
+          : offer
+            ? { timelineRejectedBase: offer }
+            : {}),
         timelineCache:
           base && sendStart === fullTimeline.length
             ? base

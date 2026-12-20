@@ -16,6 +16,12 @@ import {
 
 type Listener = (msg: ServerMessage) => void;
 type StatusListener = (connected: boolean) => void;
+type PendingSend =
+  | ClientMessage
+  | (() => Extract<
+      ClientMessage,
+      { type: "loadSession" | "openPermanentAssistant" }
+    >);
 
 /**
  * How long a page coming back waits for any frame on its open socket before it
@@ -45,7 +51,7 @@ export class AssistantSocket {
   private ws: WebSocket | undefined;
   private listeners = new Set<Listener>();
   private statusListeners = new Set<StatusListener>();
-  private queue: ClientMessage[] = [];
+  private queue: PendingSend[] = [];
   private reconnectTimer: number | undefined;
   private closed = false;
   /** Set while a liveness probe waits for proof the open socket still works. */
@@ -242,7 +248,11 @@ export class AssistantSocket {
   unsentRequestIds(): ReadonlySet<string> {
     const ids = new Set<string>();
     for (const msg of this.queue)
-      if ("requestId" in msg && typeof msg.requestId === "string")
+      if (
+        typeof msg !== "function" &&
+        "requestId" in msg &&
+        typeof msg.requestId === "string"
+      )
         ids.add(msg.requestId);
     return ids;
   }
@@ -254,7 +264,10 @@ export class AssistantSocket {
    */
   withdraw(requestId: string): boolean {
     const index = this.queue.findIndex(
-      (msg) => "requestId" in msg && msg.requestId === requestId,
+      (msg) =>
+        typeof msg !== "function" &&
+        "requestId" in msg &&
+        msg.requestId === requestId,
     );
     if (index < 0) return false;
     this.queue.splice(index, 1);
@@ -310,11 +323,13 @@ export class AssistantSocket {
     );
   }
 
-  send(msg: ClientMessage): void {
+  send(msg: PendingSend): void {
     // While a probe is out the socket may be dead: hold sends until it answers
     // or is replaced, so nothing is written into a connection nobody reads.
     if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.probe) {
-      this.ws.send(JSON.stringify(msg));
+      // A view chooses and pins its optional cache base on the socket that
+      // actually sends it, not while its command is waiting in the queue.
+      this.ws.send(JSON.stringify(typeof msg === "function" ? msg() : msg));
     } else {
       this.queue.push(msg);
     }

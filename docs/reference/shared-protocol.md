@@ -379,18 +379,21 @@ vocabulary, display projection, and normalized session model types.
   `TimelineCacheDescriptor` describes a RANGE (`startIndex` + `entryCount` +
   fingerprint), not a prefix, so a browser holding a windowed tail still earns a
   tail-only snapshot (`timelineBase`) and gets back the anchor to persist
-  (`timelineCache`); an empty descriptor is the client's "my copy is gone" and
-  is answered with a window, never the whole timeline. A MATCHING anchor is not
-  automatically honoured either: `timelineRangeIsRenderable` is the exported
-  half of the renderability floor, and the range a client would render has to
-  pass it (Task 450 — browsers that cached a pre-floor window held a legitimate,
-  fingerprint-matching range of nothing but orphan results, so the server kept
-  answering with the empty tail after it and the transcript stayed blank through
-  every reopen). A cached range cannot be extended, so it is DROPPED for the
-  window; the same predicate keeps the web client from persisting such a range
-  or splicing one. It is structural (O(slice), no allocation, so an attach can
-  ask it about a multi-thousand-entry range) and diverges from the projection in
-  one case only: a host-command card of a kind the build no longer knows. Bump
+  (`timelineCache`). A declined non-empty offer is echoed as
+  `timelineRejectedBase` alongside a standalone window. No offer or an empty
+  descriptor also gets a window but without either base field. See
+  [timeline cache replies](../session-loading.md#timeline-cache-replies). A
+  MATCHING anchor is not automatically honoured either:
+  `timelineRangeIsRenderable` is the exported half of the renderability floor,
+  and the range a client would render has to pass it (Task 450 — browsers that
+  cached a pre-floor window held a legitimate, fingerprint-matching range of
+  nothing but orphan results, so the server kept answering with the empty tail
+  after it and the transcript stayed blank through every reopen). A cached range
+  cannot be extended, so it is DROPPED for the window; the same predicate keeps
+  the web client from persisting such a range or splicing one. It is structural
+  (O(slice), no allocation, so an attach can ask it about a multi-thousand-entry
+  range) and diverges from the projection in one case only: a host-command card
+  of a kind the build no longer knows. Bump
   `SESSION_TIMELINE_PROJECTION_VERSION` whenever an existing entry's lazy client
   projection can change (2 since [Task-697](pa://task/697) kept card-from-input
   tool inputs whole).

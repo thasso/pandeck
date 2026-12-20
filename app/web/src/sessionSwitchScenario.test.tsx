@@ -3,6 +3,7 @@ import { act, StrictMode, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "@assistant/shared";
+import { describeTimelineCache } from "@assistant/shared/runtime";
 import type { SessionTimelineCacheRecord } from "./lib/sessionTimelineCache.ts";
 
 /**
@@ -42,21 +43,26 @@ function record(sessionId: string): SessionTimelineCacheRecord {
 }
 
 const deletes: string[] = [];
+const persisted = new Map<string, SessionTimelineCacheRecord>();
 
 vi.mock(import("./lib/sessionTimelineCache.ts"), async (importOriginal) => ({
   ...(await importOriginal()),
   loadSessionTimelineCache: (sessionId: string) => {
     reads.push(sessionId);
+    const cached = persisted.get(sessionId) ?? record(sessionId);
     return new Promise<SessionTimelineCacheRecord>((resolve, reject) => {
       deferredReads.push({
-        resolve: () => resolve(record(sessionId)),
+        resolve: () => resolve(cached),
         reject: () => reject(new Error("IndexedDB read failed")),
       });
     });
   },
-  saveSessionTimelineCache: async () => {},
+  saveSessionTimelineCache: async (record: SessionTimelineCacheRecord) => {
+    persisted.set(record.sessionId, record);
+  },
   deleteSessionTimelineCache: async (sessionId: string) => {
     deletes.push(sessionId);
+    persisted.delete(sessionId);
   },
 }));
 
@@ -98,7 +104,7 @@ class ScenarioSocket {
   }
 }
 
-function readyMessage(): ServerMessage {
+function readyMessage(): Extract<ServerMessage, { type: "ready" }> {
   return {
     type: "ready",
     onboarding: "complete",
@@ -180,6 +186,27 @@ function windowedSnapshot(
   };
 }
 
+/** An accepted base plus one new entry, with the server's whole-range check. */
+function appendTo(base: SessionTimelineCacheRecord) {
+  const start = base.descriptor.startIndex + base.descriptor.entryCount;
+  const answer = windowedSnapshot(base.sessionId, start);
+  answer.snapshot.timelineBase = base.descriptor;
+  answer.snapshot.timelineCache = describeTimelineCache(
+    [...base.timeline, ...answer.snapshot.timeline],
+    base.descriptor.startIndex,
+  );
+  return answer;
+}
+
+async function warm(count: number, prefix = "warm") {
+  const first = deferredReads.length;
+  await act(async () => {
+    for (let i = 0; i < count; i++)
+      actions!.warmSessionTimeline(`${prefix}-${i}`);
+    for (const read of deferredReads.slice(first)) read.resolve();
+  });
+}
+
 /** The route→server half of the app: the one caller of `loadSession`. */
 function RoutingHarness({
   path,
@@ -215,6 +242,7 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/sessions/create");
   reads.length = 0;
   deletes.length = 0;
+  persisted.clear();
   deferredReads.length = 0;
   vi.useFakeTimers();
   actions = null;
@@ -708,6 +736,417 @@ describe("session switch request counts", () => {
     // Nothing was rendered from the poisoned splice while the retry is in flight.
     expect(uiState!.timeline).toEqual([]);
   });
+
+  it("keeps eight recent timelines through 24 switches and rereads an evicted one", async () => {
+    const socket = await connect();
+    const show = async (id: string) => {
+      await go(id);
+      await act(async () => deferredReads.at(-1)!.reject());
+      await act(async () => socket.receive(windowedSnapshot(id)));
+    };
+    for (let i = 0; i < 16; i++) await show(`s-${i}`);
+
+    // The eighth newest hits. Moving it to the front makes it survive a
+    // further switch; its next-oldest neighbour leaves the in-memory cache.
+    const recent = persisted.get("s-8")!;
+    await go("s-8");
+    expect(reads).toHaveLength(16);
+    expect(loads(socket).at(-1)?.timelineCache).toEqual(recent.descriptor);
+    await act(async () => socket.receive(appendTo(recent)));
+    await show("s-16");
+    expect(reads).toHaveLength(17);
+    await go("s-9");
+    expect(reads.at(-1)).toBe("s-9");
+    await act(async () => deferredReads.at(-1)!.reject());
+    await act(async () => socket.receive(windowedSnapshot("s-9")));
+    for (let i = 17; i < 24; i++) await show(`s-${i}`);
+
+    const original = persisted.get("s-0")!;
+    await go("s-0");
+    expect(reads).toEqual([
+      ...Array.from({ length: 17 }, (_, i) => `s-${i}`),
+      "s-9",
+      ...Array.from({ length: 7 }, (_, i) => `s-${17 + i}`),
+      "s-0",
+    ]);
+    expect(loads(socket)).toHaveLength(26);
+    await act(async () => deferredReads.at(-1)!.resolve());
+    expect(loads(socket).at(-1)?.timelineCache).toEqual(original.descriptor);
+    await act(async () => socket.receive(appendTo(original)));
+    expect(uiState!.timelineStart).toBe(400);
+    expect(uiState!.timeline.map(({ id }) => id)).toEqual(["e401", "e402"]);
+    expect(loads(socket)).toHaveLength(27);
+    expect(deletes).toEqual([]);
+  });
+
+  it("holds the viewed record and both promises of the same base under pressure", async () => {
+    const socket = await connect();
+    await act(async () => socket.receive(windowedSnapshot("view")));
+    const base = persisted.get("view")!;
+    await warm(12);
+    await go("view");
+    await go("view");
+    expect(loads(socket).map((load) => load.timelineCache)).toEqual([
+      base.descriptor,
+      base.descriptor,
+    ]);
+
+    // A window for the same id does not answer either promise. A third load
+    // now advertises a different record for that id.
+    await act(async () => socket.receive(windowedSnapshot("view", 500)));
+    const newer = persisted.get("view")!;
+    await go("view");
+    expect(loads(socket).at(-1)?.timelineCache).toEqual(newer.descriptor);
+    await act(async () => socket.receive(windowedSnapshot("other")));
+    await warm(12, "another");
+
+    for (const promised of [base, base, newer]) {
+      await act(async () => socket.receive(appendTo(promised)));
+      expect(uiState!.timelineStart).toBe(promised.descriptor.startIndex);
+      expect(uiState!.timeline).toEqual([
+        ...promised.timeline,
+        entry(promised.descriptor.lastEntrySeq! + 1),
+      ]);
+    }
+    expect(loads(socket)).toHaveLength(3);
+    expect(deletes).toEqual([]);
+  });
+
+  it("omits new promises at capacity and admits them again after matched replies", async () => {
+    const socket = await connect();
+    const bases: SessionTimelineCacheRecord[] = [];
+    for (let i = 0; i < 9; i++) {
+      const id = `offered-${i}`;
+      await act(async () => socket.receive(windowedSnapshot(id, 400 + i)));
+      bases.push(persisted.get(id)!);
+      await go(id);
+    }
+    expect(loads(socket).map((load) => load.timelineCache)).toEqual([
+      ...bases.slice(0, 8).map((base) => base.descriptor),
+      undefined,
+    ]);
+    // A decline must match both the session and every descriptor field.
+    for (const [id, rejected] of [
+      ["offered-0", { ...bases[0]!.descriptor, fingerprint: "different" }],
+      ["offered-8", bases[0]!.descriptor],
+    ] as const) {
+      const standalone = windowedSnapshot(id);
+      await act(async () =>
+        socket.receive({
+          ...standalone,
+          snapshot: { ...standalone.snapshot, timelineRejectedBase: rejected },
+        }),
+      );
+    }
+    await go("offered-8");
+    expect(loads(socket).at(-1)?.timelineCache).toBeUndefined();
+    await warm(12);
+    await act(async () => socket.receive(appendTo(bases[0]!)));
+    expect(uiState!.timelineStart).toBe(400);
+    await go("offered-0");
+    expect(loads(socket).at(-1)?.timelineCache?.entryCount).toBe(2);
+    for (const base of bases.slice(1, 8)) {
+      await act(async () => socket.receive(appendTo(base)));
+      expect(uiState!.timelineStart).toBe(base.descriptor.startIndex);
+    }
+    expect(loads(socket)).toHaveLength(11);
+    expect(deletes).toEqual([]);
+  });
+
+  it.each(["loadSession", "openPermanentAssistant"] as const)(
+    "preserves loaded older pages on %s after eight completed declines",
+    async (reopen) => {
+      const socket = await connect(true);
+      const history = Array.from({ length: 800 }, (_, i) => entry(i + 1));
+      const tail = history.slice(400);
+      const id = "stale-7";
+      const answer = (sessionId: string) => {
+        const window = windowedSnapshot(sessionId);
+        if (sessionId === id && reopen === "openPermanentAssistant")
+          window.state.agentType = "personal-assistant";
+        return {
+          ...window,
+          snapshot: {
+            ...window.snapshot,
+            timeline: tail,
+            totalEntryCount: history.length,
+            timelineCache: describeTimelineCache(tail, 400),
+          },
+        };
+      };
+      for (let i = 0; i < 8; i++) {
+        const sessionId = `stale-${i}`;
+        await act(async () => actions!.loadSession(sessionId));
+        await act(async () => deferredReads.at(-1)!.resolve());
+        const offered = record(sessionId).descriptor;
+        expect(loads(socket).at(-1)?.timelineCache).toEqual(offered);
+        const window = answer(sessionId);
+        await act(async () =>
+          socket.receive({
+            ...window,
+            snapshot: { ...window.snapshot, timelineRejectedBase: offered },
+          }),
+        );
+        expect(uiState!.timelineStart).toBe(400);
+      }
+      await act(async () => actions!.loadOlderTimeline());
+      await act(async () =>
+        socket.receive({
+          type: "timelineRange",
+          sessionId: id,
+          beforeSeq: 401,
+          timelineStart: 200,
+          entries: history.slice(200, 400),
+          totalEntryCount: history.length,
+        }),
+      );
+      expect(uiState!.timeline).toHaveLength(600);
+      await act(async () => actions!.releaseSessionView(id));
+      const before = socket.sent.length;
+      await act(async () => actions![reopen](id));
+      const command = socket.sent
+        .slice(before)
+        .find((message) => message.type === reopen);
+      const offered =
+        command && "timelineCache" in command
+          ? command.timelineCache
+          : undefined;
+      const fullRange = describeTimelineCache(history.slice(200), 200);
+      const response = answer(id);
+      // A server can splice only if the reopened panel actually offered its
+      // retained range. Otherwise the standalone response drops older pages.
+      if (offered?.fingerprint === fullRange.fingerprint) {
+        response.snapshot.timelineBase = offered;
+        response.snapshot.timelineCache = fullRange;
+        response.snapshot.timelineStart = history.length;
+        response.snapshot.timeline = [];
+      }
+      await act(async () => socket.receive(response));
+      expect(uiState!.timelineStart).toBe(200);
+      expect(uiState!.timeline).toEqual(history.slice(200));
+      expect(offered).toEqual(fullRange);
+      expect(deletes).toEqual([]);
+    },
+  );
+
+  it("retires only the echoed URL offer and one of two identical command offers", async () => {
+    const id = "same-base";
+    const { timeline, timelineStart } = windowedSnapshot(id).snapshot;
+    const base = {
+      ...record(id),
+      timeline,
+      descriptor: describeTimelineCache(timeline, timelineStart),
+    };
+    persisted.set(id, base);
+    window.history.replaceState(null, "", `/sessions/${id}`);
+    await act(async () => root!.render(<AssistantHarness />));
+    await act(async () => deferredReads[0]!.resolve());
+    const socket = ScenarioSocket.instances[0]!;
+    expect(new URL(socket.url).searchParams.get("tlf")).toBe(
+      base.descriptor.fingerprint,
+    );
+    await act(async () => socket.open());
+    await go(id);
+    await go(id);
+    expect(loads(socket).map((load) => load.timelineCache)).toEqual([
+      base.descriptor,
+      base.descriptor,
+    ]);
+    const standalone = windowedSnapshot(id, 500);
+    const decline = {
+      ...standalone,
+      snapshot: {
+        ...standalone.snapshot,
+        timelineRejectedBase: base.descriptor,
+      },
+    };
+    await act(async () => {
+      socket.receive(decline); // URL reply
+      socket.receive({ ...readyMessage(), state: standalone.state });
+      socket.receive(decline); // first command reply
+    });
+    // Replace the recent range and fill exactly the seven available slots.
+    await act(async () => socket.receive(windowedSnapshot("other")));
+    await warm(12);
+    for (let i = 5; i < 12; i++) await go(`warm-${i}`);
+    await go("warm-11");
+    expect(
+      loads(socket)
+        .slice(2)
+        .map((load) => !!load.timelineCache),
+    ).toEqual([true, true, true, true, true, true, true, false]);
+    await act(async () => socket.receive(appendTo(base)));
+    expect(uiState!.timeline).toEqual([...base.timeline, entry(402)]);
+    expect(loads(socket)).toHaveLength(10);
+    expect(deletes).toEqual([]);
+  });
+
+  it("releases a declined invalidated offer without retaining or retrying its window", async () => {
+    const socket = await connect();
+    const id = "archived";
+    await act(async () => socket.receive(windowedSnapshot(id)));
+    const base = persisted.get(id)!;
+    await go(id);
+    await act(async () => actions!.archiveSession(id));
+    await warm(7);
+    for (let i = 0; i < 7; i++) await go(`warm-${i}`);
+    await go("warm-6");
+    expect(loads(socket).at(-1)?.timelineCache).toBeUndefined();
+
+    const standalone = windowedSnapshot(id, 500);
+    await act(async () =>
+      socket.receive({
+        ...standalone,
+        snapshot: {
+          ...standalone.snapshot,
+          timelineCache: describeTimelineCache(
+            standalone.snapshot.timeline,
+            500,
+          ),
+          timelineRejectedBase: base.descriptor,
+        },
+      }),
+    );
+    expect(uiState!.timeline).toEqual(standalone.snapshot.timeline);
+    expect(persisted.has(id)).toBe(false);
+    expect(deletes).toEqual([id]);
+    expect(loads(socket)).toHaveLength(9);
+    await go("warm-6");
+    expect(loads(socket).at(-1)?.timelineCache).toEqual(
+      record("warm-6").descriptor,
+    );
+  });
+
+  it("keeps the URL base after a newer view intent and cache pressure before ready", async () => {
+    const { timeline, timelineStart } = windowedSnapshot("boot").snapshot;
+    const base = {
+      ...record("boot"),
+      timeline,
+      descriptor: describeTimelineCache(timeline, timelineStart),
+    };
+    persisted.set("boot", base);
+    window.history.replaceState(null, "", "/sessions/boot");
+    await act(async () => root!.render(<AssistantHarness />));
+    await act(async () => deferredReads[0]!.resolve());
+    const socket = ScenarioSocket.instances[0]!;
+    expect(new URL(socket.url).searchParams.get("tlf")).toBe(
+      base.descriptor.fingerprint,
+    );
+    await act(async () => socket.open());
+
+    await go("new-view");
+    await act(async () => deferredReads.at(-1)!.reject());
+    await warm(12);
+    await act(async () => socket.receive(appendTo(base)));
+    expect(uiState!.timeline).toEqual([...base.timeline, entry(402)]);
+    expect(loads(socket)).toEqual([{ type: "loadSession", id: "new-view" }]);
+    expect(deletes).toEqual([]);
+  });
+
+  it.each(["loadSession", "openPermanentAssistant"] as const)(
+    "splices the older retained panel range offered by %s after the record is replaced",
+    async (reopen) => {
+      const socket = await connect(true);
+      const id = "retained";
+      const initial = windowedSnapshot(id);
+      if (reopen === "openPermanentAssistant")
+        initial.state.agentType = "personal-assistant";
+      await act(async () => socket.receive(initial));
+      await act(async () => actions!.loadOlderTimeline());
+      await act(async () =>
+        socket.receive({
+          type: "timelineRange",
+          sessionId: id,
+          beforeSeq: 401,
+          timelineStart: 399,
+          entries: [entry(400)],
+          totalEntryCount: 401,
+        }),
+      );
+      await act(async () => actions!.releaseSessionView(id));
+      await warm(12);
+      const retained = uiState!.timeline;
+      await act(async () => actions![reopen](id));
+      const request = socket.sent.findLast(
+        (message) => message.type === reopen,
+      );
+      const descriptor =
+        request && "timelineCache" in request
+          ? request.timelineCache
+          : undefined;
+      expect(descriptor).toEqual(describeTimelineCache(retained, 399));
+      expect(retained.map(({ id }) => id)).toEqual(["e400", "e401"]);
+
+      await act(async () => socket.receive(windowedSnapshot(id, 500)));
+      await act(async () => socket.receive(windowedSnapshot("other")));
+      await warm(12, "another");
+      const answer = appendTo({
+        ...persisted.get(id)!,
+        timeline: retained,
+        descriptor: descriptor!,
+      });
+      await act(async () => socket.receive(answer));
+      expect(uiState!.timelineStart).toBe(399);
+      expect(uiState!.timeline).toEqual([...retained, entry(402)]);
+      expect(deletes).toEqual([]);
+      expect(loads(socket)).toHaveLength(reopen === "loadSession" ? 1 : 0);
+    },
+  );
+
+  it("admits a held load on the new socket after retiring the old episode's unanswered offers", async () => {
+    const socket = await connect(true);
+    for (let i = 0; i < 8; i++) {
+      const id = `unanswered-${i}`;
+      await act(async () => socket.receive(windowedSnapshot(id)));
+      await act(async () => actions!.loadSession(id));
+    }
+    expect(loads(socket).filter((load) => load.timelineCache)).toHaveLength(8);
+    const held = "held";
+    await act(async () => socket.receive(windowedSnapshot(held)));
+    const base = persisted.get(held)!;
+    window.dispatchEvent(new Event("online"));
+    await act(async () => actions!.loadSession(held));
+    expect(loads(socket)).toHaveLength(8);
+
+    await warm(12);
+    await tick(1_500);
+    const fresh = ScenarioSocket.instances[1]!;
+    expect(fresh).toBeDefined();
+    await act(async () => fresh.open());
+    expect(loads(fresh)).toEqual([
+      { type: "loadSession", id: held, timelineCache: base.descriptor },
+    ]);
+    await act(async () => fresh.receive(windowedSnapshot("other")));
+    await warm(12, "another");
+    await act(async () => fresh.receive(appendTo(base)));
+    expect(uiState!.timeline).toEqual([...base.timeline, entry(402)]);
+    expect(loads(fresh)).toHaveLength(1);
+    expect(deletes).toEqual([]);
+  });
+
+  it.each(["archiveSession", "deleteSession"] as const)(
+    "can splice a sent answer after %s without caching it again",
+    async (invalidate) => {
+      const socket = await connect();
+      const id = "invalidated";
+      await act(async () => socket.receive(windowedSnapshot(id)));
+      const base = persisted.get(id)!;
+      await go(id);
+      await act(async () => actions![invalidate](id));
+      await warm(12);
+      await act(async () => socket.receive(appendTo(base)));
+      expect(uiState!.timeline).toEqual([...base.timeline, entry(402)]);
+      expect(persisted.has(id)).toBe(false);
+      expect(deletes).toEqual([id]);
+      expect(loads(socket)).toHaveLength(1);
+      await go(id);
+      expect(reads.at(-1)).toBe(id);
+      await tick(299);
+      expect(loads(socket)).toHaveLength(1);
+      await tick(1);
+      expect(loads(socket).at(-1)).toEqual({ type: "loadSession", id });
+    },
+  );
 
   it("issues exactly one loadSession per navigation", async () => {
     const loadSession = vi.fn();
