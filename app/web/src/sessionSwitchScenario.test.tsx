@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, useEffect } from "react";
+import { act, StrictMode, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "@assistant/shared";
@@ -11,10 +11,8 @@ import type { SessionTimelineCacheRecord } from "./lib/sessionTimelineCache.ts";
  * `loadSession`, both of which are invisible until a phone on a slow disk shows
  * the pending panel for a beat too long.
  *
- * The cached timeline prefix is read once per session and kept in memory: a
- * row's tap WARMS that read so `loadSession` finds the descriptor already
- * there, and the descriptor is what earns the server's tail-only answer — a
- * load that leaves without it re-sends the whole transcript.
+ * A row tap warms the optional timeline read that `loadSession` joins. A
+ * timely hit offers its range descriptor; a stall must not stop navigation.
  */
 
 (
@@ -22,7 +20,7 @@ import type { SessionTimelineCacheRecord } from "./lib/sessionTimelineCache.ts";
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 const reads: string[] = [];
-let resolveRead: (() => void) | null = null;
+const deferredReads: { resolve: () => void; reject: () => void }[] = [];
 
 function record(sessionId: string): SessionTimelineCacheRecord {
   return {
@@ -49,8 +47,11 @@ vi.mock(import("./lib/sessionTimelineCache.ts"), async (importOriginal) => ({
   ...(await importOriginal()),
   loadSessionTimelineCache: (sessionId: string) => {
     reads.push(sessionId);
-    return new Promise<SessionTimelineCacheRecord>((resolve) => {
-      resolveRead = () => resolve(record(sessionId));
+    return new Promise<SessionTimelineCacheRecord>((resolve, reject) => {
+      deferredReads.push({
+        resolve: () => resolve(record(sessionId)),
+        reject: () => reject(new Error("IndexedDB read failed")),
+      });
     });
   },
   saveSessionTimelineCache: async () => {},
@@ -119,11 +120,64 @@ function readyMessage(): ServerMessage {
 let actions: ReturnType<typeof useAssistant>["actions"] | null = null;
 let uiState: ReturnType<typeof useAssistant>["state"] | null = null;
 
-function AssistantHarness() {
-  const assistant = useAssistant();
+function AssistantHarness({ isolated = false }: { isolated?: boolean }) {
+  const assistant = useAssistant({ isolated });
   actions = assistant.actions;
   uiState = assistant.state;
   return null;
+}
+
+async function connect(isolated = false) {
+  await act(async () => root!.render(<AssistantHarness isolated={isolated} />));
+  const socket = ScenarioSocket.instances[0]!;
+  await act(async () => socket.open());
+  return socket;
+}
+
+const loads = (socket: ScenarioSocket) =>
+  socket.sent.filter((message) => message.type === "loadSession");
+
+const tick = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+const go = (id: string) => {
+  window.history.replaceState(null, "", `/sessions/${id}`);
+  return act(async () => actions!.loadSession(id));
+};
+
+function entry(seq: number): SessionTimelineCacheRecord["timeline"][number] {
+  return {
+    id: `e${seq}`,
+    seq,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    type: "message",
+    role: "user",
+    origin: { kind: "human" },
+    content: [{ type: "text", text: "hi" }],
+  };
+}
+
+function windowedSnapshot(
+  sessionId: string,
+  timelineStart = 400,
+): Extract<ServerMessage, { type: "snapshot" }> {
+  return {
+    type: "snapshot",
+    state: {
+      sessionId,
+      harness: "pi",
+      agentType: "assistant",
+      thinkingLevel: "off",
+    },
+    contextInfo: null as never,
+    snapshot: {
+      sessionId,
+      runState: "idle",
+      timeline: [entry(timelineStart + 1)],
+      timelineStart,
+      totalEntryCount: timelineStart + 1,
+      streaming: [],
+    },
+  };
 }
 
 /** The route→server half of the app: the one caller of `loadSession`. */
@@ -161,7 +215,8 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/sessions/create");
   reads.length = 0;
   deletes.length = 0;
-  resolveRead = null;
+  deferredReads.length = 0;
+  vi.useFakeTimers();
   actions = null;
   uiState = null;
   ScenarioSocket.instances = [];
@@ -181,11 +236,12 @@ beforeEach(() => {
   root = createRoot(container);
 });
 
-afterEach(() => {
-  act(() => root?.unmount());
+afterEach(async () => {
+  await act(async () => root?.unmount());
   root = null;
   container?.remove();
   container = null;
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -193,7 +249,13 @@ afterEach(() => {
 describe("session switch request counts", () => {
   it("boots with one cache read, and connects with the descriptor it answers", async () => {
     window.history.replaceState(null, "", "/sessions/s-boot");
-    await act(async () => root!.render(<AssistantHarness />));
+    await act(async () =>
+      root!.render(
+        <StrictMode>
+          <AssistantHarness />
+        </StrictMode>,
+      ),
+    );
 
     // The read is started by the first render, and the socket waits for it:
     // the descriptor rides on the connection URL, which is what makes the
@@ -201,7 +263,7 @@ describe("session switch request counts", () => {
     expect(reads).toEqual(["s-boot"]);
     expect(ScenarioSocket.instances).toHaveLength(0);
 
-    await act(async () => resolveRead!());
+    await act(async () => deferredReads[0]!.resolve());
     const socket = ScenarioSocket.instances[0]!;
     expect(socket.url).toContain("sessionId=s-boot");
     expect(socket.url).toContain("tlf=fp-s-boot");
@@ -220,14 +282,10 @@ describe("session switch request counts", () => {
     // R2 across a dropped socket: the prefix is in memory, so the reconnect
     // re-attaches against it — no second read, and the answer is still a tail,
     // which is what lets the rows on screen stay there.
-    vi.useFakeTimers();
-    await act(async () => {
-      socket.close();
-      await vi.advanceTimersByTimeAsync(1_000);
-    });
+    await act(async () => socket.close());
+    await tick(1_000);
     expect(reads).toEqual(["s-boot"]);
     expect(ScenarioSocket.instances[1]!.url).toContain("tlf=fp-s-boot");
-    vi.useRealTimers();
   });
 
   it("reads a switched-to session's cache once across warm and load", async () => {
@@ -245,13 +303,16 @@ describe("session switch request counts", () => {
     await act(async () => actions!.loadSession("s-b"));
     expect(reads).toEqual(["s-b"]);
 
-    await act(async () => resolveRead!());
-    const loads = socket.sent.filter(
-      (message): message is Extract<ClientMessage, { type: "loadSession" }> =>
-        message.type === "loadSession",
-    );
-    expect(loads).toHaveLength(1);
-    expect(loads[0]!.timelineCache?.fingerprint).toBe("fp-s-b");
+    await tick(299);
+    expect(loads(socket)).toEqual([]);
+    await act(async () => deferredReads[0]!.resolve());
+    expect(loads(socket)).toEqual([
+      {
+        type: "loadSession",
+        id: "s-b",
+        timelineCache: record("s-b").descriptor,
+      },
+    ]);
 
     // Re-viewing it later answers from memory: no second read, no second load
     // without one.
@@ -262,6 +323,222 @@ describe("session switch request counts", () => {
     ).toHaveLength(2);
   });
 
+  it("connects a deep link once at the deadline, ignoring a late hit on reconnect", async () => {
+    window.history.replaceState(null, "", "/sessions/s-boot");
+    await act(async () =>
+      root!.render(
+        <StrictMode>
+          <AssistantHarness />
+        </StrictMode>,
+      ),
+    );
+    expect(reads).toEqual(["s-boot"]);
+    await tick(299);
+    expect(ScenarioSocket.instances).toHaveLength(0);
+    await tick(1);
+    expect(ScenarioSocket.instances).toHaveLength(1);
+    const socket = ScenarioSocket.instances[0]!;
+    expect(socket.url).toMatch(/\?sessionId=s-boot$/);
+
+    await act(async () => deferredReads[0]!.resolve());
+    expect(ScenarioSocket.instances).toHaveLength(1);
+    await act(async () => socket.close());
+    await tick(1_000);
+    expect(ScenarioSocket.instances).toHaveLength(2);
+    expect(ScenarioSocket.instances[1]!.url).toMatch(/\?sessionId=s-boot$/);
+    expect(reads).toEqual(["s-boot"]);
+  });
+
+  it.each(["resolve", "reject"] as const)(
+    "keeps a fresh read independent of a late %s after a joined deadline",
+    async (settle) => {
+      const socket = await connect();
+      await act(async () => actions!.warmSessionTimeline("s-b"));
+      await tick(250);
+      await go("s-b");
+      await tick(49);
+      expect(reads).toEqual(["s-b"]);
+      expect(loads(socket)).toEqual([]);
+      await tick(1);
+      expect(loads(socket)).toEqual([{ type: "loadSession", id: "s-b" }]);
+
+      // Revisit while the original IndexedDB request is still stuck.
+      await go("s-b");
+      expect(reads).toEqual(["s-b", "s-b"]);
+      await act(async () => deferredReads[0]![settle]());
+      await act(async () => actions!.warmSessionTimeline("s-b"));
+      expect(reads).toEqual(["s-b", "s-b"]);
+      expect(loads(socket)).toHaveLength(1);
+      await act(async () => deferredReads[1]!.resolve());
+      expect(loads(socket).slice(1)).toEqual([
+        {
+          type: "loadSession",
+          id: "s-b",
+          timelineCache: record("s-b").descriptor,
+        },
+      ]);
+    },
+  );
+
+  it("loads once without a descriptor on an early read rejection", async () => {
+    const socket = await connect();
+    const before = vi.getTimerCount();
+    await go("s-b");
+    await act(async () => deferredReads[0]!.reject());
+    expect(loads(socket)).toEqual([{ type: "loadSession", id: "s-b" }]);
+    expect(vi.getTimerCount()).toBe(before);
+    await tick(300);
+    expect(loads(socket)).toHaveLength(1);
+  });
+
+  it.each([0, 300])(
+    "keeps an accepted window when disk answers after it (after %d ms)",
+    async (delay) => {
+      const socket = await connect();
+      await go("s-b");
+      await tick(delay);
+      await act(async () => socket.receive(windowedSnapshot("s-b")));
+      await act(async () => deferredReads[0]!.resolve());
+      // The disk result neither sends a load nor replaces the authoritative base.
+      expect(loads(socket)).toHaveLength(delay ? 1 : 0);
+      expect(uiState!.timelineStart).toBe(400);
+      await go("s-b");
+      expect(loads(socket).at(-1)?.timelineCache).toMatchObject({
+        startIndex: 400,
+        entryCount: 1,
+        lastEntryId: "e401",
+      });
+    },
+  );
+
+  it("does not replace a retained older range when disk answers late", async () => {
+    const socket = await connect(true);
+    await act(async () => actions!.loadSession("s-panel"));
+    await tick(300);
+    await act(async () => socket.receive(windowedSnapshot("s-panel")));
+    await act(async () => actions!.loadOlderTimeline());
+    await act(async () =>
+      socket.receive({
+        type: "timelineRange",
+        sessionId: "s-panel",
+        beforeSeq: 401,
+        timelineStart: 399,
+        entries: [entry(400)],
+        totalEntryCount: 401,
+      }),
+    );
+    await act(async () => actions!.loadSession("s-panel"));
+    const base = loads(socket).at(-1)?.timelineCache;
+    expect(base).toMatchObject({
+      startIndex: 399,
+      entryCount: 2,
+      lastEntryId: "e401",
+    });
+    await act(async () => deferredReads[0]!.resolve());
+    const next = windowedSnapshot("s-panel", 401);
+    if (base) next.snapshot.timelineBase = base;
+    await act(async () => socket.receive(next));
+    expect(uiState!.timeline.map(({ id }) => id)).toEqual([
+      "e400",
+      "e401",
+      "e402",
+    ]);
+    expect(loads(socket)).toHaveLength(2);
+    expect(deletes).toEqual([]);
+  });
+
+  it.each(["archiveSession", "deleteSession"] as const)(
+    "does not resurrect a read invalidated by %s",
+    async (invalidate) => {
+      const socket = await connect();
+      await go("s-b");
+      await act(async () => actions![invalidate]("s-b"));
+      await act(async () => deferredReads[0]!.resolve());
+      expect(loads(socket)).toEqual([]);
+      expect(deletes).toEqual(["s-b"]);
+      await go("s-b");
+      expect(reads).toEqual(["s-b", "s-b"]);
+      await tick(300);
+      expect(loads(socket)).toEqual([{ type: "loadSession", id: "s-b" }]);
+    },
+  );
+
+  it("does not resurrect a pending read when corrupt recovery sends its own load", async () => {
+    const socket = await connect();
+    await go("s-b");
+    const corrupt = windowedSnapshot("s-b", 1);
+    corrupt.snapshot.timelineBase = record("s-b").descriptor;
+    await act(async () => socket.receive(corrupt));
+    await act(async () => deferredReads[0]!.resolve());
+    expect(loads(socket)).toHaveLength(1);
+    expect(loads(socket)[0]?.timelineCache?.entryCount).toBe(0);
+    expect(deletes).toEqual(["s-b"]);
+    await go("s-b");
+    expect(reads).toEqual(["s-b", "s-b"]);
+  });
+
+  it("drops superseded A and B waits and loads only C", async () => {
+    const socket = await connect();
+    await go("s-a");
+    await go("s-b");
+    await go("s-c");
+    await act(async () => deferredReads[0]!.resolve());
+    await tick(300);
+    await act(async () => deferredReads[1]!.resolve());
+    expect(loads(socket)).toEqual([{ type: "loadSession", id: "s-c" }]);
+  });
+
+  it("does not load a main route that was left without selecting another session", async () => {
+    const socket = await connect();
+    await go("s-b");
+    window.history.replaceState(null, "", "/sessions/create");
+    await tick(300);
+    expect(loads(socket)).toEqual([]);
+  });
+
+  it("drops a pending load when an isolated panel releases the view", async () => {
+    const socket = await connect(true);
+    await act(async () => actions!.loadSession("s-panel"));
+    await act(async () => actions!.releaseSessionView("s-panel"));
+    await tick(300);
+    await act(async () => deferredReads[0]!.resolve());
+    expect(loads(socket)).toEqual([]);
+    expect(socket.sent).toContainEqual({
+      type: "releaseSessionView",
+      sessionId: "s-panel",
+    });
+  });
+
+  it.each([true, false])(
+    "lets the reconnect URL restore the route without a queued load (cache hit: %s)",
+    async (hit) => {
+      const socket = await connect();
+      await go("s-b");
+      await act(async () => socket.close());
+      if (hit) await act(async () => deferredReads[0]!.resolve());
+      await tick(1_000);
+      const reconnected = ScenarioSocket.instances[1]!;
+      const params = new URL(reconnected.url).searchParams;
+      expect(params.get("sessionId")).toBe("s-b");
+      expect(params.get("tlf")).toBe(hit ? "fp-s-b" : null);
+      await act(async () => reconnected.open());
+      expect(loads(reconnected)).toEqual([]);
+    },
+  );
+
+  it("unmounts during boot without a timer or a later connection", async () => {
+    window.history.replaceState(null, "", "/sessions/s-boot");
+    await act(async () => root!.render(<AssistantHarness />));
+    await act(async () => {
+      root!.unmount();
+      root = null;
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(300);
+    await act(async () => deferredReads[0]!.resolve());
+    expect(ScenarioSocket.instances).toEqual([]);
+  });
+
   it("asks for older entries only when the reader does, and once", async () => {
     await act(async () => root!.render(<AssistantHarness />));
     const socket = ScenarioSocket.instances[0]!;
@@ -270,37 +547,7 @@ describe("session switch request counts", () => {
       socket.receive(readyMessage());
     });
 
-    // A windowed snapshot: the transcript starts at entry 400 of 600.
-    await act(async () =>
-      socket.receive({
-        type: "snapshot",
-        state: {
-          sessionId: "s-w",
-          harness: "pi",
-          agentType: "assistant",
-          thinkingLevel: "off",
-        },
-        contextInfo: null as never,
-        snapshot: {
-          sessionId: "s-w",
-          runState: "idle",
-          timeline: [
-            {
-              id: "e400",
-              seq: 400,
-              createdAt: "2026-01-01T00:00:00.000Z",
-              type: "message",
-              role: "user",
-              origin: { kind: "human" },
-              content: [{ type: "text", text: "hi" }],
-            },
-          ],
-          timelineStart: 400,
-          totalEntryCount: 401,
-          streaming: [],
-        },
-      }),
-    );
+    await act(async () => socket.receive(windowedSnapshot("s-w")));
     const ranges = () =>
       socket.sent.filter((message) => message.type === "loadTimelineRange");
     // Opening it is ONE snapshot and nothing else: older entries are not
@@ -323,7 +570,7 @@ describe("session switch request counts", () => {
     // the load is retried with an empty descriptor: an authoritative window.
     window.history.replaceState(null, "", "/sessions/s-boot");
     await act(async () => root!.render(<AssistantHarness />));
-    await act(async () => resolveRead!());
+    await act(async () => deferredReads[0]!.resolve());
     const socket = ScenarioSocket.instances[0]!;
     await act(async () => {
       socket.open();

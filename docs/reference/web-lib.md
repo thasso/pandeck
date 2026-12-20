@@ -832,18 +832,13 @@ capability logic.
   session holds its windowed tail — a descriptor read as a prefix from zero
   would splice the next snapshot into the wrong place. It is acceleration only:
   cache or quota failures degrade to a fresh windowed snapshot, and a v1
-  (prefix) record no longer validates and is simply replaced. Its descriptor
-  rides on the socket URL and on `loadSession`, so the read is on the critical
-  path of both; `useAssistant` owns the in-flight map that lets a row tap warm
-  it (one read per session, not one per caller). What it stores is the range the
-  SNAPSHOT produced: entries pulled in afterwards by `loadTimelineRange` are
-  deliberately NOT folded back into the record, so a reconnect or a revisit
-  collapses the transcript to the cached range again (and the reading position
-  with it). Persisting them would mean re-fingerprinting a multi-megabyte range
-  on the main thread for rows the reader may never come back to; if that trade
-  is ever revisited, the descriptor must be rebuilt for the whole grown range —
-  a record whose descriptor does not describe its own entries is exactly what
-  the range validation rejects. Both halves also refuse an UNRENDERABLE range
+  (prefix) record no longer validates and is simply replaced. `useAssistant`
+  owns the [optional wait](./web-hooks.md#contract-notes-and-rationale) before
+  opening the socket or sending `loadSession`. IndexedDB stores the range the
+  snapshot produced. `loadTimelineRange` extends the rendered transcript, not
+  the disk record. A retained panel can build a descriptor in memory for the
+  range it still holds; otherwise a reconnect or revisit offers the cached
+  snapshot range. Both halves also refuse an UNRENDERABLE range
   (`timelineRangeIsRenderable`, Task 450): a reconstructed range that projects
   to zero display messages is treated as corruption — `expandTimelineSnapshot`
   returns null so `useAssistant` deletes the record and re-requests with an
