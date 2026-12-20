@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import type { LazyBlockRef, LiveBodyRef } from "@assistant/shared/session";
+import { isMinutesLike } from "@assistant/shared/toolCards";
 import {
   CalendarDays,
   CheckCircle2,
@@ -92,6 +93,7 @@ type CalendarEvent = {
   conferenceLinks?: ConferenceLink[];
   attachments?: CalendarAttachment[];
   meetRecords?: MeetRecord[];
+  meetDetailsNotLoaded?: boolean;
 };
 
 type CalendarAttachment = {
@@ -490,6 +492,11 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
               title={event.title || "(untitled)"}
               href={event.htmlLink}
             />
+            {event.meetDetailsNotLoaded === true && (
+              <div className="mt-0.5 text-muted-foreground">
+                Meet details didn't load
+              </div>
+            )}
             {event.location && <LocationLine location={event.location} />}
           </TableCell>
           <TableCell className="text-center align-top">
@@ -499,14 +506,14 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
             <MeetingLinkIcon event={event} />
           </TableCell>
           <TableCell className="text-center align-top">
-            {withheld ? (
+            {event.meetDetailsNotLoaded === true ? null : withheld ? (
               <span className="text-muted-foreground">not shown</span>
             ) : (
               <MinutesIcon links={minutesLinks} />
             )}
           </TableCell>
           <TableCell className="text-center align-top">
-            {withheld ? (
+            {event.meetDetailsNotLoaded === true ? null : withheld ? (
               <span className="text-muted-foreground">not shown</span>
             ) : (
               <AttendanceIcon records={meetRecords} />
@@ -1723,11 +1730,6 @@ function minutesLinksForEvent(event: CalendarEvent): MinutesLink[] {
   }
 
   return links;
-}
-
-function isMinutesLike(title: string, mimeType?: string | null): boolean {
-  const haystack = `${title}\n${mimeType ?? ""}`.toLowerCase();
-  return /minute|notes?|transcript|gemini|meeting/.test(haystack);
 }
 
 function LocationLine({ location }: { location: string }) {

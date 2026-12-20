@@ -55,6 +55,7 @@
  */
 import { createHash } from "node:crypto";
 import {
+  CardResult,
   FileResult,
   ToolError,
   abortError,
@@ -101,6 +102,8 @@ import { createTempoApi } from "./tempoApi.ts";
 
 const DEFAULT_DEADLINE_MS = 30_000;
 const DEFAULT_MAX_RESULT_CHARS = 60_000;
+// Match the app-tool capture cap without importing app MCP runtime into the edge.
+const TOOL_CARD_PAYLOAD_MAX_BYTES = 262_144;
 
 export interface ToolCaller extends CredentialSource {
   /** The calling client, from the registry; only logged. */
@@ -113,6 +116,8 @@ export interface ToolCaller extends CredentialSource {
   exposed(name: string): boolean;
   /** Aborts when the caller goes away. */
   signal?: AbortSignal;
+  /** Passed by the client listener only after version gating. */
+  cardPayload?: true;
   /**
    * Registers `fn` to run once this call's answer has left the edge or can
    * no longer be written (Task-1441 P7a, H1): the connection's
@@ -146,7 +151,7 @@ interface McpAnswerFile extends AnswerFile {
 }
 
 type ToolAnswer<F extends AnswerFile = AnswerFile> =
-  | { ok: true; text: string; file?: F }
+  | { ok: true; text: string; file?: F; cardPayload?: string }
   | { ok: false; code: ToolFailureCode; message: string };
 
 /** Which entry runs a call: `/mcp`'s, or a client connection's (v09 U1). */
@@ -572,7 +577,8 @@ export function createToolHost(
         };
       file = filePermit(tool, caller, spec, route, limit, release);
     }
-    const ran = await runCall(tool, checked.params, caller, file);
+    const cardPayload = route === "client" && caller.cardPayload === true;
+    const ran = await runCall(tool, checked.params, caller, file, cardPayload);
     file?.answered(ran.answer);
     return ran;
   };
@@ -637,7 +643,7 @@ export function createToolHost(
   };
 
   /**
-   * A result's answer: plain JSON, or a file tool's `FileResult`. On `/mcp`
+   * A result's answer: plain JSON, opt-in card data or a file. On `/mcp`
    * a file answer's JSON is the descriptor's projection, and its URI is
    * returned beside it (P7b, v02 Z4).
    */
@@ -645,6 +651,7 @@ export function createToolHost(
     tool: ToolDescriptor,
     result: unknown,
     file: FilePermit | undefined,
+    withCard: boolean,
   ): Ran => {
     const maxChars = tool.maxResultChars ?? DEFAULT_MAX_RESULT_CHARS;
     const tooLarge: Ran = {
@@ -654,6 +661,17 @@ export function createToolHost(
         message: failureText(tool, "result_too_large"),
       },
     };
+    if (result instanceof CardResult) {
+      const text = JSON.stringify(result.json ?? null);
+      if (text.length > maxChars) return tooLarge;
+      if (!withCard) return { answer: { ok: true, text } };
+      if (
+        Buffer.byteLength(result.cardPayload, "utf8") >
+        TOOL_CARD_PAYLOAD_MAX_BYTES
+      )
+        return tooLarge;
+      return { answer: { ok: true, text, cardPayload: result.cardPayload } };
+    }
     if (!(result instanceof FileResult)) {
       const text = JSON.stringify(result ?? null);
       return text.length > maxChars ? tooLarge : { answer: { ok: true, text } };
@@ -720,6 +738,7 @@ export function createToolHost(
     params: Record<string, unknown>,
     caller: ToolCaller,
     file: FilePermit | undefined,
+    cardPayload: boolean,
   ): Promise<Ran> => {
     const deadline = new AbortController();
     const deadlineMs = effectiveDeadlineMs(tool, options.deadlineMs);
@@ -735,6 +754,12 @@ export function createToolHost(
     > = file
       ? { maxFileBytes: file.limit, maxFileCap: file.spec.maxBytes }
       : {};
+    const context = {
+      signal,
+      deadlineAt,
+      ...fileLimit,
+      ...(cardPayload ? { cardPayload: true as const } : {}),
+    };
     try {
       const executing = Promise.resolve().then(() => {
         if (signal.aborted) throw abortError();
@@ -742,23 +767,17 @@ export function createToolHost(
         switch (tool.integration) {
           case "atlassian":
             return tool.execute(params, {
-              signal,
-              deadlineAt,
-              ...fileLimit,
+              ...context,
               credential: () => atlassianCredentialFor(caller, signal),
             });
           case "slack":
             return tool.execute(params, {
-              signal,
-              deadlineAt,
-              ...fileLimit,
+              ...context,
               credential: () => slackCredentialFor(caller, signal),
             });
           case "github":
             return tool.execute(params, {
-              signal,
-              deadlineAt,
-              ...fileLimit,
+              ...context,
               github: githubAccessOf(caller, signal, (word) =>
                 log(
                   `github route ${tool.name} client ${caller.clientId} ${word}`,
@@ -767,9 +786,7 @@ export function createToolHost(
             });
           case "google":
             return tool.execute(params, {
-              signal,
-              deadlineAt,
-              ...fileLimit,
+              ...context,
               credential: googleViewFor(tool, caller, signal),
             });
           default: {
@@ -780,7 +797,12 @@ export function createToolHost(
       });
       // H1: the execution hold is the tool's own promise, not the race.
       file?.executing(executing);
-      return answerOf(tool, await raceAbort(executing, signal), file);
+      return answerOf(
+        tool,
+        await raceAbort(executing, signal),
+        file,
+        cardPayload,
+      );
     } catch (err) {
       // By which signal aborted, never by error text.
       if (deadline.signal.aborted)

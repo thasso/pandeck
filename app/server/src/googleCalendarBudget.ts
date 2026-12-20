@@ -5,6 +5,7 @@ export const CALENDAR_CORE_TARGET_BYTES =
   CALENDAR_ANSWER_MAX_BYTES - CALENDAR_ROUTE_RESERVE_BYTES;
 export const CALENDAR_MAX_OFFSET = 2_000;
 export const CALENDAR_MAX_SCAN_ROWS = 500;
+export const CALENDAR_CARD_MAX_BYTES = 200_000;
 
 // The read core's existing Calendar/Meet projections, before serialization.
 type Row = Record<string, any>;
@@ -14,7 +15,7 @@ export function calendarAnswerBytes(value: unknown): number {
 }
 
 /** Caps a string's JSON encoding, including quotes and escapes. */
-function capJsonString(value: string, cap: number): string {
+export function capJsonString(value: string, cap: number): string {
   if (calendarAnswerBytes(value) <= cap) return value;
   let bytes = calendarAnswerBytes("…");
   let end = 0;
@@ -225,6 +226,10 @@ function floorEvent(event: Row): Row {
   } else if (fits(event.meet?.meetingUri, 256)) {
     row.meet = { meetingUri: event.meet.meetingUri };
   }
+  if (event.meetDetailsNotLoaded === true) {
+    row.meetRecords = [];
+    row.meetDetailsNotLoaded = true;
+  }
   for (const [key, value] of Object.entries(event)) {
     if (
       value == null ||
@@ -296,7 +301,7 @@ export function calendarPageFields(info: {
 const MAX_ORDINAL = CALENDAR_MAX_OFFSET + CALENDAR_MAX_SCAN_ROWS;
 // Deliberately reserve for both continuation variants together. The false
 // boolean is wider, and the longer (nonterminal) continuation dominates.
-const widestPage = {
+export const widestCalendarPage = {
   truncated: true,
   offset: CALENDAR_MAX_OFFSET,
   firstEventNumber: MAX_ORDINAL,
@@ -334,7 +339,7 @@ export function fitCalendarAnswer<T extends object>(
     targetBytes = CALENDAR_CORE_TARGET_BYTES,
     floor,
   } = options;
-  const fields = paging === "worst" ? widestPage : completeFields;
+  const fields = paging === "worst" ? widestCalendarPage : completeFields;
   function fit(events: Row[], level: 0 | 1 | 2 | 4, reducedFields?: string[]) {
     const payload = {
       ...envelope,

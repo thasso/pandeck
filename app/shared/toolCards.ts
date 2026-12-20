@@ -103,6 +103,15 @@ export const GOOGLE_WORKSPACE_CARD_TOOLS = [
   "google_gmail_read",
 ] as const;
 
+/** Calendar attachments shown as minutes by the card and flagged by its digest. */
+export function isMinutesLike(
+  title: string,
+  mimeType?: string | null,
+): boolean {
+  const haystack = `${title}\n${mimeType ?? ""}`.toLowerCase();
+  return /minute|notes?|transcript|gemini|meeting/.test(haystack);
+}
+
 /**
  * The marker of a card-mode model answer: a compact digest of what the card
  * payload shows, never something the card can draw from on its own.

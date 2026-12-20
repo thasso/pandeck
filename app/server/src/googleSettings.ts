@@ -401,10 +401,13 @@ export async function testGoogleSettings(): Promise<GoogleConnectionStatus> {
 
 export async function ensureGoogleAccessToken(
   config: GoogleToolConfig = getGoogleToolConfig(),
+  signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted();
   if (config.accessToken && config.accessTokenExpiresAt > Date.now() + 60_000)
     return config.accessToken;
-  const token = await refreshAccessToken(config);
+  const token = await refreshAccessToken(config, signal);
+  signal?.throwIfAborted();
   const settings = readPrivateRaw();
   // Disconnected or reconnected while the refresh was out: writing back would
   // restore a grant the user removed.
@@ -437,16 +440,20 @@ async function exchangeCode(
 
 async function refreshAccessToken(
   settings: GoogleToolConfig,
+  signal?: AbortSignal,
 ): Promise<
   GoogleTokenResponse &
     Required<Pick<GoogleTokenResponse, "access_token" | "expires_in">>
 > {
-  const token = await tokenRequest({
-    refresh_token: settings.refreshToken,
-    client_id: settings.clientId,
-    client_secret: settings.clientSecret,
-    grant_type: "refresh_token",
-  });
+  const token = await tokenRequest(
+    {
+      refresh_token: settings.refreshToken,
+      client_id: settings.clientId,
+      client_secret: settings.clientSecret,
+      grant_type: "refresh_token",
+    },
+    signal,
+  );
   if (!token.access_token || !token.expires_in)
     throw new Error(
       "Google token refresh response was missing access_token or expires_in.",
@@ -474,7 +481,9 @@ interface GoogleTokenResponse {
 
 async function tokenRequest(
   params: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<GoogleTokenResponse> {
+  const timeout = AbortSignal.timeout(15_000);
   const res = await fetch(GOOGLE_TOKEN_URL, {
     method: "POST",
     headers: {
@@ -482,7 +491,7 @@ async function tokenRequest(
       Accept: "application/json",
     },
     body: new URLSearchParams(params),
-    signal: AbortSignal.timeout(15_000),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const json = (await res.json().catch(() => ({}))) as GoogleTokenResponse;
   if (!res.ok)

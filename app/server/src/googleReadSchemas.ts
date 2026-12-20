@@ -69,12 +69,12 @@ export const googleCalendarListEventsParamsSchema = {
     render: {
       type: "boolean",
       description:
-        "Set true only when the user explicitly asks for a visual/card/table/agenda-style display. The UI will render a rich Calendar card in addition to the assistant's text; do not repeat the rendered events in prose, add only what the card does not show (conflicts, missing attendance evidence, caveats).",
+        "Set true only when the user explicitly asks for a visual/card/table/agenda-style display. The UI will render a rich Calendar card in addition to the assistant's text; do not repeat the rendered events in prose, add only what the card does not show (conflicts, missing attendance evidence, caveats). With render=true the text answer lists the card's events as compact rows; the card shows the details.",
     },
     maxResults: {
       type: "number",
       description:
-        "Maximum events to return from offset on. Defaults to 25, maximum 500.",
+        "Maximum events to return from offset on. Defaults to 25 (100 with render=true), maximum 500.",
     },
     offset: {
       type: "number",

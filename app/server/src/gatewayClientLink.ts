@@ -104,6 +104,7 @@ import {
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
   SLACK_WATCH_MINOR,
+  TOOL_CARD_PAYLOAD_MINOR,
   TOOLS_CHANGED_MINOR,
   decodeJiraApiAnswer,
   decodeSlackWatchAnswer,
@@ -1657,16 +1658,23 @@ export function startGatewayClientLink(
   let fileCall: object | undefined;
 
   const uninstallTools = installRemoteToolPort({
-    async call(name, args, signal) {
+    async call(name, args, signal, options) {
       const opened = connection;
       if (!opened) throw new RemoteToolRefusal("gateway_unavailable");
+      const cardPayload =
+        options?.cardPayload === true &&
+        gatewayClientSpeaks(opened.peerVersion, TOOL_CARD_PAYLOAD_MINOR);
       try {
         return await boundedToolRequest<RemoteToolAnswer>(
           opened,
           CLIENT_METHODS.toolsCall,
-          encodeClientMessage({ name, args }),
+          encodeClientMessage({
+            name,
+            args,
+            ...(cardPayload ? { cardPayload } : {}),
+          }),
           signal,
-          decodeToolAnswer,
+          (payload) => decodeToolAnswer(payload, { cardPayload }),
           (code) => ({ ok: false, code, message: "" }),
           GOOGLE_LONG_READS.has(name) ? GOOGLE_READ_CALL_MS : TOOL_CALL_MS,
         );

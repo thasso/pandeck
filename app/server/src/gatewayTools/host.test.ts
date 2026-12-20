@@ -5,8 +5,10 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
+import { TOOL_CARD_PAYLOAD_MAX_BYTES } from "../mcp/tool.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import {
+  CardResult,
   ToolError,
   type AtlassianToolDescriptor,
   type SlackToolDescriptor,
@@ -155,6 +157,42 @@ test("defaults fill in and the result comes back as JSON", async () => {
     ok: true,
     text: JSON.stringify({ got: { issue: "OPS-1", count: 2 } }),
   });
+});
+
+test("the opt-in card result obeys a separate UTF-8 byte limit and never reaches /mcp", async () => {
+  let payload = "界".repeat(87_381) + "x";
+  const flags: (true | undefined)[] = [];
+  const host = createToolHost(
+    [
+      tool(
+        async (_params, ctx) => {
+          flags.push(ctx.cardPayload);
+          return new CardResult({ cardShown: true }, payload);
+        },
+        { maxResultChars: 20 },
+      ),
+    ],
+    { log: () => {} },
+  );
+  const args = { issue: "OPS-1" };
+  const plain = { ok: true, text: '{"cardShown":true}' };
+  const withCard = { ...caller(), cardPayload: true as const };
+  assert.equal(Buffer.byteLength(payload), 262_144);
+  assert.equal(Buffer.byteLength(payload), TOOL_CARD_PAYLOAD_MAX_BYTES);
+  assert.deepEqual(await host.callForClient("probe", args, withCard), {
+    ...plain,
+    cardPayload: payload,
+  });
+  payload += "y";
+  assert.equal(Buffer.byteLength(payload), 262_145);
+  assert.deepEqual(await host.callForClient("probe", args, withCard), {
+    ok: false,
+    code: "result_too_large",
+    message: "The tool's result is too large.",
+  });
+  assert.deepEqual(await host.callForClient("probe", args, caller()), plain);
+  assert.deepEqual(await host.mcpCall("probe", args, withCard), plain);
+  assert.deepEqual(flags, [true, true, undefined, undefined]);
 });
 
 test("a foreign error is a fixed failure; its text reaches neither the answer nor the log", async () => {

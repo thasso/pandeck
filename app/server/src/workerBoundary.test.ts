@@ -767,6 +767,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleAttachmentRead.ts",
   "googleCalendarRead.ts",
   "googleCalendarBudget.ts",
+  "googleCalendarDigest.ts",
+  "googleCalendarMeetChains.ts",
   "googleDriveDownload.ts",
   "googleDriveRead.ts",
   "googleGmailRead.ts",
@@ -829,6 +831,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "@assistant/shared/gatewayUi",
   "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
+  "@assistant/shared/toolCards",
   "@assistant/shared/zonedTime",
   "mdast-util-from-markdown",
   "mdast-util-gfm",
@@ -841,6 +844,7 @@ const GATEWAY_TOOLS_SHARED = new Set([
   "@assistant/shared/gatewayUi",
   "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
+  "@assistant/shared/toolCards",
   "@assistant/shared/zonedTime",
 ]);
 /**
@@ -892,9 +896,15 @@ test("only the edge's entry loads its tools, and they reach no server state", ()
     const leaf = specifier.slice("@assistant/shared/".length);
     const scan = scanModule(resolve(SRC_ROOT, `../../shared/${leaf}.ts`));
     assert.deepEqual(
-      [...scan.imports],
+      [...scan.valueImports],
       [],
-      `the shared leaf ${leaf} imports nothing`,
+      `the shared leaf ${leaf} loads nothing at runtime`,
+    );
+    // Calendar shares the notes predicate with this module. Its protocol
+    // types are erased; don't admit any other dependency, even type-only.
+    assert.deepEqual(
+      [...scan.imports],
+      leaf === "toolCards" ? ["../../shared/protocol.ts"] : [],
     );
   }
 });

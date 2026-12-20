@@ -2095,7 +2095,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.20`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.21`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2108,13 +2108,14 @@ path above.
   Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
-  profile methods and `settings.events`, Task-1652, and 1.20 `slack.watch`, the
-  internal Slack Watch thread read. A peer of any 1.x connects). The edge and
-  Pandeck's link speak 1.20. The relay's git credential helper
-  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
-  `github.credential` request and answers no gateway request, so announcing 1.13
-  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
-  needs. On the worker protocol's framing, `client.hello {}` answers
+  profile methods and `settings.events`, Task-1652, 1.20 `slack.watch`, the
+  internal Slack Watch thread read, and 1.21 opt-in tool card payloads,
+  Task-1687. A peer of any 1.x connects). The edge and Pandeck's link speak
+  1.21. The relay's git credential helper (`relay/gitCredential.ts`)
+  deliberately announces 1.12: it makes one `github.credential` request and
+  answers no gateway request, so announcing 1.13 would invite `tools.changed`
+  pushes it never serves. 1.12 has the PAT minor it needs. On the worker
+  protocol's framing, `client.hello {}` answers
   `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
   Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
   trailing slash or API suffix), or `null` when the edge has no instance. Older
@@ -3920,6 +3921,14 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   through answer settlement. No `/mcp` method, tool listing or model port offers
   this route, and older peers never receive it. See
   [Slack Watch reads](slack.md#internal-slack-watch-reads).
+- **Tool card payloads** (`tools.call`, 1.21). The client link sends
+  `cardPayload: true` beside `name` and `args` only when the caller asks and the
+  edge handshake is at least 1.21. The listener honors it only from a client at
+  least 1.21. The answer's optional string `cardPayload` is separate from
+  `text`; the host bounds it at 262,144 UTF-8 bytes, and the link drops it if it
+  did not send the opt-in. The model and `/mcp` never receive the card payload.
+  [Calendar card mode](google-read-tools.md#calendar-card-mode) is the first
+  producer.
 - **Slack reads** (Task-1454). The four tools run the same read path as the
   local ones (`slackRead.ts` with `slackMetadataCache.ts` beside `tools/slack/`,
   which wraps them) with the same schema and description objects, action key

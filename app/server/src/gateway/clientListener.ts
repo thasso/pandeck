@@ -103,6 +103,7 @@ import {
   LOGIN_CLEAR_MINOR,
   SETTINGS_MINOR,
   SLACK_WATCH_MINOR,
+  TOOL_CARD_PAYLOAD_MINOR,
   TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
@@ -1559,8 +1560,15 @@ export async function startClientListener(
     // answer (a file, a failure, a cancel or timeout reply, plain text), a
     // file call's response holds the permit until it drains, so a client that
     // stops reading is ended after the drain bound rather than holding it.
-    [CLIENT_METHODS.toolsCall]: async (payload, client, signal, context) => {
-      const { name, args } = decodeToolCall(payload);
+    [CLIENT_METHODS.toolsCall]: async (
+      payload,
+      client,
+      signal,
+      context,
+      _uploads,
+      peerVersion,
+    ) => {
+      const { name, args, cardPayload } = decodeToolCall(payload);
       const drain = {
         ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
         reason: "a file call's answer did not drain",
@@ -1571,6 +1579,10 @@ export async function startClientListener(
         ...toolCredentials(client.userId),
         signal,
         ...(context ? { onSettled: (fn) => context.onSettled(fn, drain) } : {}),
+        ...(cardPayload &&
+        gatewayClientSpeaks(peerVersion, TOOL_CARD_PAYLOAD_MINOR)
+          ? { cardPayload: true }
+          : {}),
       });
       if (!answer.ok || !answer.file) return encodeClientMessage(answer);
       const { bytes, ...file } = answer.file;

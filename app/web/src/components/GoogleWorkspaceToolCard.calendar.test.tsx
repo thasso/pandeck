@@ -50,6 +50,29 @@ const sixEvents = Array.from({ length: 6 }, (_, index) => ({
   title: `Event ${index + 7}`,
 }));
 
+test("a D16 row shows the Meet note with empty Minutes and Attendance cells", () => {
+  const href = "https://docs.google.com/document/d/notes-only/edit";
+  render({
+    events: [
+      {
+        title: "Planning",
+        meetDetailsNotLoaded: true,
+        meetRecords: [],
+        attachments: [{ title: "Meeting notes", fileUrl: href }],
+      },
+    ],
+  });
+  const cells = container.querySelectorAll("tbody tr:first-child td");
+  expect(cells).toHaveLength(7);
+  expect(cells[2]?.textContent).toBe("PlanningMeet details didn't load");
+  expect(cells[5]?.innerHTML).toBe("");
+  expect(cells[6]?.innerHTML).toBe("");
+  expect(expandRows()).toBe(1);
+  expect(container.querySelector(`a[href="${href}"]`)?.textContent).toContain(
+    "Meeting notes",
+  );
+});
+
 test("L1 preserves collapsed and expanded markup, including links, provider labels and artifact state", () => {
   render(fixture.original);
   const before = container.innerHTML;

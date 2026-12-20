@@ -1,5 +1,12 @@
 // An already-normalized Calendar payload with card fields that L1 must preserve.
 // The web markup test uses the literal L0/L1 projections of this fixture.
+export const CALENDAR_CARD_GUIDANCE =
+  "The UI shows these events in a Calendar card. Do not repeat them; add only conflicts, caveats or context the card does not show. Links and Meet details are in the card; for an event's link or details, call again with render=false and a narrow range.";
+export const CALENDAR_CARD_ROW_FIELDS =
+  "start,end,title,response,flags (M Meet, N notes or transcript, R recording),attendees";
+export const CALENDAR_FIRST_EVENT_CONTINUATION =
+  "Showing events 1–1 to stay within the tool output limit. For the next events, call again with exactly the same arguments plus offset=1; if this was a rendered card, keep render:true so the next card follows. Events can repeat or be skipped if the calendar changes between calls.";
+
 export const CALENDAR_CARD_ENVELOPE = {
   calendarSummary: "Synthetic team calendar",
   date: "2026-07-06",

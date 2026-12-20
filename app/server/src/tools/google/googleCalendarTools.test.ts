@@ -103,7 +103,7 @@ describe("retained Google Calendar agent tool", () => {
     expect(findMeetRecordsForCalendarEvent).not.toHaveBeenCalled();
   });
 
-  test("keeps rich tool-card output and optional Meet attendance lookup", async () => {
+  test("returns rich Calendar card data separately from the compact digest", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json({ items: [event("rich")] }),
     );
@@ -115,11 +115,21 @@ describe("retained Google Calendar agent tool", () => {
       result.content[0]!.type === "text" ? result.content[0]!.text : "{}",
     );
     expect(payload).toMatchObject({
+      cardShown: true,
+      eventCount: 1,
+      days: {
+        "2026-07-06": [["10:00", "11:00", "Planning", "accepted", "M", 1]],
+      },
+    });
+    expect(result.details).toEqual(payload);
+    expect(payload).not.toHaveProperty("events");
+    const card = JSON.parse(result.cardPayload!);
+    expect(card).toMatchObject({
       renderRequested: true,
       detailLevel: "full",
       eventCount: 1,
     });
-    expect(payload.events[0]).toMatchObject({
+    expect(card.events[0]).toMatchObject({
       description: "Agenda",
       attendees: [{ self: true, responseStatus: "accepted" }],
     });

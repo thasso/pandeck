@@ -3248,6 +3248,51 @@ test("tools.list answers the host's listing; tools.call runs it with the registr
   assert.deepEqual(calls[1]!.args, { a: 1 });
 });
 
+test("tools.call passes card opt-in only from a 1.21 client that asked", async () => {
+  const calls: HostCall[] = [];
+  const requested: (true | undefined)[] = [];
+  const gateway = await gatewayWithHost(async (caller) => {
+    requested.push(caller.cardPayload);
+    return {
+      ok: true,
+      text: "{}",
+      ...(caller.cardPayload ? { cardPayload: '{"events":[]}' } : {}),
+    };
+  }, calls);
+  const identity = await enroll(gateway);
+  for (const version of ["gateway-client/1.20", "gateway-client/1.21"]) {
+    const connection = await dialClient(
+      gateway,
+      identity,
+      undefined,
+      undefined,
+      { ...GATEWAY_CLIENT_PROTOCOL, version },
+    );
+    for (const flag of [undefined, true]) {
+      const answer = await connection.request(
+        CLIENT_METHODS.toolsCall,
+        encodeClientMessage({
+          name: "stub_read",
+          ...(flag ? { cardPayload: flag } : {}),
+        }),
+      );
+      if (flag && version.endsWith(".21"))
+        assert.deepEqual(answer.json, {
+          ok: true,
+          text: "{}",
+          cardPayload: '{"events":[]}',
+        });
+      else assert.deepEqual(answer.json, { ok: true, text: "{}" });
+    }
+    connection.end("test done");
+  }
+  assert.deepEqual(requested, [undefined, undefined, undefined, true]);
+  assert.deepEqual(
+    calls.map(({ args }) => args),
+    [{}, {}, {}, {}],
+  );
+});
+
 test("tools.call refuses a malformed name or arguments before the host", async () => {
   const calls: HostCall[] = [];
   const gateway = await gatewayWithHost(
@@ -6260,7 +6305,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.20");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.21");
   assert.equal(fake.seen.length, 0);
 });
 

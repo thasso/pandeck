@@ -49,6 +49,8 @@ export function calendarRangeFake(options: {
   returnCancelled?: boolean;
   records?: readonly string[];
   meetFailure?: boolean;
+  participants?: number | ((recordId: string) => number);
+  gate?: (url: URL, signal?: AbortSignal | null) => Promise<Response | void>;
 }) {
   const { rows, records = [] } = options;
   const sorted = rows.slice().sort((a, b) => stamp(a.start) - stamp(b.start));
@@ -60,6 +62,19 @@ export function calendarRangeFake(options: {
   );
   const calendarRequests: URL[] = [];
   const meetLookups: string[] = [];
+  const started: string[] = [];
+  const requestsByPath = new Map<string, number>();
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  function lookupEvent(url: URL) {
+    const code = url.searchParams
+      .get("filter")
+      ?.match(/space\.meeting_code = "([^"]*)"/)?.[1];
+    const event = code ? meetByCode.get(code) : undefined;
+    if (!event) throw new Error(`Unknown fake Meet code ${code}`);
+    return event;
+  }
   const recordedRows = new Map(
     rows.filter(({ id }) => records.includes(id)).map((row) => [row.id, row]),
   );
@@ -104,11 +119,7 @@ export function calendarRangeFake(options: {
       });
     }
     if (url.pathname === "/v2/conferenceRecords") {
-      const code = url.searchParams
-        .get("filter")
-        ?.match(/space\.meeting_code = "([^"]*)"/)?.[1];
-      const event = code ? meetByCode.get(code) : undefined;
-      if (!event) throw new Error(`Unknown fake Meet code ${code}`);
+      const event = lookupEvent(url);
       meetLookups.push(event.id);
       if (options.meetFailure)
         return json({ error: "synthetic Meet outage" }, 500);
@@ -132,9 +143,13 @@ export function calendarRangeFake(options: {
     const event = recordedRows.get(id);
     if (!event) return undefined;
     const path = record[2]!;
-    if (path === "participants")
+    if (path === "participants") {
+      const count =
+        typeof options.participants === "function"
+          ? options.participants(id)
+          : (options.participants ?? 6);
       return json({
-        participants: Array.from({ length: 6 }, (_, index) => ({
+        participants: Array.from({ length: count }, (_, index) => ({
           name: `conferenceRecords/${id}/participants/p-${index}`,
           signedinUser: {
             user: `users/${index}`,
@@ -142,6 +157,7 @@ export function calendarRangeFake(options: {
           },
         })),
       });
+    }
     if (path.endsWith("/participantSessions"))
       return json({
         participantSessions: [
@@ -175,17 +191,66 @@ export function calendarRangeFake(options: {
   function install() {
     vi.stubGlobal(
       "fetch",
-      (input: string | URL | Request, init?: RequestInit) => {
-        init?.signal?.throwIfAborted();
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const signal = init?.signal;
+        signal?.throwIfAborted();
         const url = new URL(input instanceof Request ? input.url : input);
-        const response = respond(url);
-        if (!response)
-          throw new Error(`Unrouted synthetic Google request: ${url}`);
-        return Promise.resolve(response);
+        if (url.pathname === "/v2/conferenceRecords")
+          started.push(lookupEvent(url).id);
+        requestsByPath.set(
+          url.pathname,
+          (requestsByPath.get(url.pathname) ?? 0) + 1,
+        );
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          const override =
+            options.gate &&
+            (await waitAtGate(options.gate(url, signal), signal));
+          const response = override ?? respond(url);
+          if (!response)
+            throw new Error(`Unrouted synthetic Google request: ${url}`);
+          return response;
+        } finally {
+          inFlight--;
+        }
       },
     );
   }
-  return { respond, install, calendarRequests, meetLookups };
+  return {
+    respond,
+    install,
+    calendarRequests,
+    meetLookups,
+    started,
+    requestsByPath,
+    get inFlight() {
+      return inFlight;
+    },
+    get maxInFlight() {
+      return maxInFlight;
+    },
+  };
+}
+
+async function waitAtGate(
+  gate: Promise<Response | void>,
+  signal?: AbortSignal | null,
+) {
+  if (!signal) return gate;
+  let abort!: () => void;
+  const aborted = new Promise<void>((resolve) => {
+    abort = resolve;
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try {
+    const response = await Promise.race([gate, aborted]);
+    signal.throwIfAborted();
+    return response;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 // A narrow range: the first row fits with disclosed shortened detail; the
