@@ -31,7 +31,6 @@ import {
   pullRequestDetailState,
   pullRequestMergeability,
   pullRequestMergeBlockedReason,
-  pullRequestReviewState,
   pullRequestChangesRequestedBy,
   pullRequestViewerReviewState,
   pullRequestRowId,
@@ -1499,29 +1498,6 @@ describe("status vocabulary", () => {
     expect(
       pullRequestCiState(pr({ ci: { state: "pending", total: 1 } })).label,
     ).toBe("CI running (1 check)");
-  });
-
-  it("never reports zero unresolved threads the provider could not count", () => {
-    // `unresolvedThreads` is optional precisely because REST cannot always
-    // tell, and a 0 there would read as "all resolved".
-    expect(
-      pullRequestReviewState(pr({ review: { changesRequested: false } })).tone,
-    ).toBe("clear");
-    expect(
-      pullRequestReviewState(
-        pr({ review: { changesRequested: false, unresolvedThreads: 2 } }),
-      ),
-    ).toEqual({ tone: "unresolved", label: "2 unresolved threads" });
-    expect(
-      pullRequestReviewState(pr({ review: { changesRequested: true } })).tone,
-    ).toBe("changes-requested");
-  });
-
-  it("states an unread review as unknown, not as agreement", () => {
-    expect(pullRequestReviewState(pr()).tone).toBe("unknown");
-    expect(pullRequestReviewState(pr({ reviewRequested: true })).tone).toBe(
-      "requested",
-    );
   });
 
   describe("your own review", () => {

@@ -307,28 +307,6 @@ export function hashContent(...parts: string[]): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
-/* --------------------------------- grouping -------------------------------- */
-
-export interface WorktreeProjectGroup {
-  projectId: string;
-  worktrees: WorktreeRecord[];
-}
-
-/** Worktrees grouped by project (creation order inside a group). */
-export function groupWorktreesByProject(
-  worktrees: WorktreeRecord[],
-): WorktreeProjectGroup[] {
-  const groups = new Map<string, WorktreeRecord[]>();
-  for (const worktree of worktrees) {
-    const list = groups.get(worktree.projectId) ?? [];
-    list.push(worktree);
-    groups.set(worktree.projectId, list);
-  }
-  return [...groups.entries()]
-    .map(([projectId, list]) => ({ projectId, worktrees: list }))
-    .sort((a, b) => a.projectId.localeCompare(b.projectId));
-}
-
 /**
  * The worktree a Task is being implemented in, or `undefined` when none can be
  * identified. Two rules, strongest first:

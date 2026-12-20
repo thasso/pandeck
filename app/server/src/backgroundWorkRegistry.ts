@@ -2,7 +2,6 @@ import type {
   BackgroundWorkItemSummary,
   ServerMessage,
   StateDigestEntry,
-  StateEvent,
 } from "@assistant/shared";
 import {
   backgroundWorkStore,
@@ -126,33 +125,6 @@ export function backgroundWorkSnapshot(
     })),
     truncated: window.truncated,
   };
-}
-
-export function backgroundWorkStateItems(
-  ids: readonly string[],
-  index: Map<
-    string,
-    { revision: number; live: boolean }
-  > = backgroundWorkRevisionIndex(ids),
-): StateEvent<BackgroundWorkItemSummary>[] {
-  const events: StateEvent<BackgroundWorkItemSummary>[] = [];
-  for (const id of new Set(ids)) {
-    const entry = index.get(id);
-    if (!entry) continue;
-    if (!entry.live) {
-      events.push({ kind: "delete", id, revision: entry.revision });
-      continue;
-    }
-    const item = backgroundWorkStore.getItem(id);
-    if (item)
-      events.push({
-        kind: "upsert",
-        id,
-        revision: entry.revision,
-        item: backgroundWorkItemSummaryOf(item),
-      });
-  }
-  return events;
 }
 
 function backgroundWorkSummary(
