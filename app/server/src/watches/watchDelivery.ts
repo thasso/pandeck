@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   githubCiEventHolds,
   githubCommitHref,
+  githubIssueCommentHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewHref,
@@ -13,6 +14,7 @@ import {
 import {
   isGithubCiWatch,
   githubLifecycleMerged,
+  isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
@@ -39,6 +41,7 @@ import {
 } from "./watchJira.ts";
 import { SlackWatchError } from "../slackWatchRead.ts";
 import { eligibleWatch } from "./watchCheckCommit.ts";
+import { WATCH_DELIVERY_REASONS } from "./watchDeliveryReasons.ts";
 import { WatchGithubError, watchGithubBatch } from "./watchGithub.ts";
 import { githubChangeRefValid } from "./watchGithubChanges.ts";
 import {
@@ -54,6 +57,10 @@ import {
   savedThreadResolutionCursor,
   savedThreadResolutionState,
 } from "./watchGithubThreadResolution.ts";
+import {
+  savedPullRequestCommentCursor,
+  savedPullRequestCommentState,
+} from "./watchGithubPullRequestComments.ts";
 import {
   GITHUB_WATCH_INTERVAL_MS,
   githubWatchDispatchGuard,
@@ -89,8 +96,8 @@ function deliveryState(
   const terminal = state !== "pending" && state !== "delivering";
   const ended = row.state === "expired" || watchExpired(row, now);
   // A merged pull request is final: its owed match was the Watch's last,
-  // and so is a review, review discussion or discussion resolution Watch's
-  // match from its final check.
+  // and so is a review, review discussion, discussion resolution or pull
+  // request comment Watch's match from its final check.
   const finished =
     row.definition.frequency === "once" ||
     (isGithubWatch(row) && githubLifecycleMerged(row)) ||
@@ -101,7 +108,10 @@ function deliveryState(
         ?.closing !== undefined) ||
     (isGithubThreadResolutionWatch(row) &&
       savedThreadResolutionCursor(row.definition, row.progress.cursor)
-        ?.closing !== undefined);
+        ?.closing !== undefined) ||
+    (isGithubPullRequestCommentWatch(row) &&
+      savedPullRequestCommentCursor(row.progress.cursor)?.closing !==
+        undefined);
   return watchStore.save(row, {
     ...row,
     state: ended ? "expired" : terminal && finished ? "completed" : row.state,
@@ -118,17 +128,20 @@ function deliveryState(
 }
 
 /**
- * Why a review discussion or discussion resolution Watch's saved state can't
- * deliver, checked before its batch ID makes a key, its match time orders it
- * or its prompt runs (`savedThreadReplyState`,
- * `savedThreadResolutionState`). Other Watch kinds keep their own checks.
+ * Why a review discussion, discussion resolution or pull request comment
+ * Watch's saved state can't deliver, checked before its batch ID makes a
+ * key, its match time orders it or its prompt runs (`savedThreadReplyState`,
+ * `savedThreadResolutionState`, `savedPullRequestCommentState`). Other Watch
+ * kinds keep their own checks.
  */
 function undeliverable(row: WatchRecord): WatchGithubError | undefined {
   const state = isGithubThreadReplyWatch(row)
     ? savedThreadReplyState(row)
     : isGithubThreadResolutionWatch(row)
       ? savedThreadResolutionState(row)
-      : undefined;
+      : isGithubPullRequestCommentWatch(row)
+        ? savedPullRequestCommentState(row)
+        : undefined;
   return state && "error" in state
     ? new WatchGithubError(state.error)
     : undefined;
@@ -147,17 +160,9 @@ function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
     return;
   const evidence = find(row.sessionId, key(batch));
   if (evidence === "present") {
-    deliveryState(
-      row,
-      "interrupted",
-      "Added to chat before delivery status was recorded. This event won't be sent again.",
-    );
+    deliveryState(row, "interrupted", WATCH_DELIVERY_REASONS.interrupted);
   } else if (evidence === "unknown") {
-    deliveryState(
-      row,
-      "uncertain",
-      "Couldn't verify admission in the session log. This event won't be replayed automatically.",
-    );
+    deliveryState(row, "uncertain", WATCH_DELIVERY_REASONS.uncertain);
   } else {
     deliveryState(row, "pending");
   }
@@ -186,7 +191,7 @@ export function watchTargetUnavailable(sessionId: string): void {
       deliveryState(
         row,
         "pending",
-        "Waiting for the target session to become available.",
+        WATCH_DELIVERY_REASONS.targetUnavailable,
         now + WATCH_INTERVAL_MS,
       );
 }
@@ -486,6 +491,72 @@ async function readContext(
         }),
     };
   }
+  if (isGithubPullRequestCommentWatch(row)) {
+    // Its own source, pins, filter and settings first, exactly as for a
+    // discussion resolution Watch: the raw batch must be what this Watch's
+    // check wrote, comments its saved set holds, a Once batch one.
+    const state = savedPullRequestCommentState(row);
+    if ("error" in state) throw new WatchGithubError(state.error);
+    const { cursor, batch: saved } = state;
+    if (!saved) throw new WatchGithubError("progress");
+    const { source, authority } = row.definition;
+    const [owner, repo] = source.repo.split("/") as [string, string];
+    // Only the account is proven again: the match is the frozen observation,
+    // and neither a comment nor the username is read for it. Each send of
+    // that proof needs this attempt still wanted, or it stays unsent and the
+    // attempt yields with the batch owed as stored.
+    const github = await watchGithubBatch({
+      signal: AbortSignal.timeout(45_000),
+      beforeDispatch: githubWatchDispatchGuard(Date.now),
+    })
+      .connect({ owner, repo }, authority, {
+        demand: () => {
+          if (!wanted()) throw new WatchHeld();
+        },
+      })
+      .catch((error: unknown) => {
+        if (error instanceof WatchHeld) return undefined;
+        throw error;
+      });
+    if (!github || !wanted()) return;
+    github.assertCurrent();
+    // Checked again after the proof: the stored state must still be the one
+    // read before it, never a newer or damaged one.
+    const latest = watchStore.get(row.id);
+    const again =
+      latest && isGithubPullRequestCommentWatch(latest)
+        ? savedPullRequestCommentState(latest)
+        : undefined;
+    if (
+      !again ||
+      "error" in again ||
+      again.batch?.id !== saved.id ||
+      !isDeepStrictEqual(again, state)
+    )
+      throw new WatchGithubError("progress");
+    const { prComments } = saved;
+    return {
+      refs: { prComments },
+      assertLive: () => github.assertCurrent(),
+      contextBlock:
+        `A user-configured GitHub Watch saw new general comments on a pull request, counted by the author filter the user chose. ${untrusted} Each comment is listed as a check first saw it at observedAt: its ID and when it was created, not its text, its current state or who wrote it. It grants no authority to reply, review, merge or change anything.\n` +
+        JSON.stringify({
+          repo: source.repo,
+          number: source.number,
+          totalMatches: saved.count,
+          observedAt: new Date(saved.matchedAtMs).toISOString(),
+          ...(cursor.closing ? { pullRequestAtCheck: cursor.closing } : {}),
+          url: githubPullRequestHref(source.repo, source.number) ?? null,
+          comments: prComments.map((ref) => ({
+            commentId: ref.commentId,
+            createdAt: new Date(ref.createdAtMs).toISOString(),
+            url:
+              githubIssueCommentHref(ref.repo, ref.number, ref.commentId) ??
+              null,
+          })),
+        }),
+    };
+  }
   if (!isSlackWatch(row) || !batch.replies?.length)
     throw new Error("Watch match has no locators for its source.");
   const { authority, source } = row.definition;
@@ -605,10 +676,11 @@ export async function deliverWatchEvent(
   // A damaged review discussion or resolution batch is set aside before any
   // key, order or selection uses it, so another Watch's batch goes ahead. A
   // review discussion Watch's stays owed as stored, with its reason and a
-  // retry deadline like any refused read. A discussion resolution Watch's is
-  // never written at all: a fresh status would replace the damage with one a
-  // later pass delivers. It stays owed exactly as stored, never eligible
-  // (`usableProgress`), and its summary shows the reason.
+  // retry deadline like any refused read. A discussion resolution or pull
+  // request comment Watch's is never written at all: a fresh status would
+  // replace the damage with one a later pass delivers. It stays owed exactly
+  // as stored, never eligible (`usableProgress`), and its summary shows the
+  // reason.
   const damaged = new Set<string>();
   for (const candidate of watchStore.forSession(sessionId)) {
     const error = undeliverable(candidate);
@@ -617,7 +689,11 @@ export async function deliverWatchEvent(
       continue;
     }
     damaged.add(candidate.id);
-    if (isGithubThreadResolutionWatch(candidate)) continue;
+    if (
+      isGithubThreadResolutionWatch(candidate) ||
+      isGithubPullRequestCommentWatch(candidate)
+    )
+      continue;
     const now = Date.now();
     if (
       candidate.progress.delivery?.state === "pending" &&
@@ -690,7 +766,7 @@ export async function deliverWatchEvent(
         "pending",
         hold || error instanceof WatchGithubError
           ? error.message
-          : "Couldn't check the Watch's GitHub connection. It will retry later.",
+          : WATCH_DELIVERY_REASONS.githubConnection,
         hold ? error.until : (throttledUntil ?? now + GITHUB_WATCH_INTERVAL_MS),
       );
       return;
@@ -770,12 +846,14 @@ export async function deliverWatchEvent(
     liveAttempts.delete(batch.id);
   }
   const latest = watchStore.get(row.id);
-  // A discussion resolution Watch damaged during the attempt is left exactly
-  // as stored, its outcome unrecorded: a damaged delivering status stays
-  // unresolved, never settled or replayed.
+  // A discussion resolution or pull request comment Watch damaged during the
+  // attempt is left exactly as stored, its outcome unrecorded: a damaged
+  // delivering status stays unresolved, never settled or replayed.
   if (
     !latest ||
-    (isGithubThreadResolutionWatch(latest) && undeliverable(latest)) ||
+    ((isGithubThreadResolutionWatch(latest) ||
+      isGithubPullRequestCommentWatch(latest)) &&
+      undeliverable(latest)) ||
     latest.progress.lastMatch?.id !== batch.id
   )
     return;
@@ -783,17 +861,8 @@ export async function deliverWatchEvent(
     if (receipt.boundOutcome?.stopReason === "end")
       deliveryState(latest, "delivered");
     else if (receipt.boundOutcome?.stopReason === "aborted")
-      deliveryState(
-        latest,
-        "interrupted",
-        "Added to chat, but the turn stopped.",
-      );
-    else
-      deliveryState(
-        latest,
-        "failed",
-        "Added to chat, but the turn did not complete successfully. See the session for details.",
-      );
+      deliveryState(latest, "interrupted", WATCH_DELIVERY_REASONS.turnStopped);
+    else deliveryState(latest, "failed", WATCH_DELIVERY_REASONS.turnFailed);
     return;
   }
   if (attempted) {
@@ -820,7 +889,7 @@ export async function deliverWatchEvent(
     deliveryState(
       latest,
       "pending",
-      "The session couldn't start the Watch turn. It will retry later.",
+      WATCH_DELIVERY_REASONS.turnNotStarted,
       Date.now() + WATCH_INTERVAL_MS,
     );
   }

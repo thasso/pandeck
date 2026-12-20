@@ -7,6 +7,7 @@ import {
   type FormEvent,
 } from "react";
 import {
+  GITHUB_COMMENT_AUTHORS,
   GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchStartAllowed,
@@ -15,11 +16,15 @@ import {
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
   GITHUB_CI_EVENT_LABEL,
+  GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_COMMENT_AUTHORS_LABEL,
+  GITHUB_PULL_REQUEST_COMMENT_RULES,
   GITHUB_REVIEW_EVENT_HELP,
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
+  githubPullRequestCommentWatchFields,
   githubReviewWatchFields,
   GITHUB_THREAD_REPLY_RULES,
   GITHUB_THREAD_RESOLUTION_RULES,
@@ -32,6 +37,7 @@ import {
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
   type GithubCiWatchDraft,
+  type GithubPullRequestCommentWatchDraft,
   type GithubReviewWatchDraft,
   type GithubThreadReplyWatchDraft,
   type GithubThreadResolutionWatchDraft,
@@ -76,11 +82,19 @@ export type WatchCreateFields = CreateCommand extends infer C
   : never;
 
 type SourceKind =
-  "jira" | "slack" | "github" | "ci" | "review" | "thread" | "resolution";
+  | "jira"
+  | "slack"
+  | "github"
+  | "ci"
+  | "review"
+  | "thread"
+  | "resolution"
+  | "comments";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
 type ReviewField = "repo" | "number";
+type CommentField = "repo" | "number" | "authors" | "authorLogin";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
@@ -95,6 +109,7 @@ const SOURCE_FIELDS = {
   review: [],
   thread: [],
   resolution: [],
+  comments: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -228,6 +243,23 @@ export function WatchCreateDialog({
   const [resolution, setResolution] =
     useState<GithubThreadResolutionWatchDraft>({ link: "" });
   const [resolutionError, setResolutionError] = useState<string>();
+  // No author filter is assumed: the user picks one of the three.
+  const [comments, setComments] = useState<GithubPullRequestCommentWatchDraft>({
+    repo: "",
+    number: "",
+    authors: "",
+    authorLogin: "",
+  });
+  const [commentsError, setCommentsError] = useState<{
+    field: CommentField;
+    error: string;
+  }>();
+  const editComments = (
+    change: Partial<GithubPullRequestCommentWatchDraft>,
+  ) => {
+    setComments((draft) => ({ ...draft, ...change }));
+    setCommentsError(undefined);
+  };
   const editReview = (change: Partial<GithubReviewWatchDraft>) => {
     setReview((draft) => ({ ...draft, ...change }));
     setReviewError(undefined);
@@ -255,6 +287,17 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "comments") {
+      const fieldsComments = githubPullRequestCommentWatchFields(comments);
+      if ("error" in fieldsComments) {
+        setCommentsError(fieldsComments);
+        return;
+      }
+      setCommentsError(undefined);
+      setSentFor("comments");
+      onCreate({ ...settings, ...fieldsComments });
+      return;
+    }
     if (source === "resolution") {
       const fieldsResolution = githubThreadResolutionWatchFields(resolution);
       if ("error" in fieldsResolution) {
@@ -394,6 +437,23 @@ export function WatchCreateDialog({
     reviewError?.field === name ? (
       <FieldError id={`${id}-rv-${name}-error`}>{reviewError.error}</FieldError>
     ) : null;
+  const commentsInvalid = (name: CommentField, help?: string) =>
+    commentsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-pc-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const commentsFieldError = (name: CommentField) =>
+    commentsError?.field === name ? (
+      <FieldError id={`${id}-pc-${name}-error`}>
+        {commentsError.error}
+      </FieldError>
+    ) : null;
   const ciFieldError = (name: CiField) =>
     ciError?.field === name ? (
       <FieldError id={`${id}-ci-${name}-error`}>{ciError.error}</FieldError>
@@ -458,7 +518,8 @@ export function WatchCreateDialog({
                         next === "ci" ||
                         next === "review" ||
                         next === "thread" ||
-                        next === "resolution"
+                        next === "resolution" ||
+                        next === "comments"
                         ? next
                         : "jira",
                     );
@@ -469,6 +530,7 @@ export function WatchCreateDialog({
                     setReviewError(undefined);
                     setThreadError(undefined);
                     setResolutionError(undefined);
+                    setCommentsError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -492,6 +554,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="resolution">
                     GitHub review discussion resolution
+                  </NativeSelectOption>
+                  <NativeSelectOption value="comments">
+                    GitHub pull request comments
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -590,6 +655,113 @@ export function WatchCreateDialog({
                 <p className="text-xs text-muted-foreground">
                   {GITHUB_THREAD_RESOLUTION_RULES}
                 </p>
+              </Fragment>
+            ) : source === "comments" ? (
+              <Fragment key="comments">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-pc-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-pc-repo`}
+                    value={comments.repo}
+                    onChange={(event) =>
+                      editComments({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...commentsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {commentsFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-pc-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-pc-number`}
+                    value={comments.number}
+                    onChange={(event) =>
+                      editComments({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={10}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...commentsInvalid("number")}
+                  />
+                  <FieldDescription>
+                    The pull request must be open.
+                  </FieldDescription>
+                  {commentsFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-pc-authors`}>
+                    Whose comments count
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-pc-authors`}
+                    value={comments.authors}
+                    required
+                    onChange={(event) =>
+                      editComments({
+                        authors:
+                          GITHUB_COMMENT_AUTHORS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "",
+                      })
+                    }
+                    {...commentsInvalid("authors", `${id}-pc-authors-help`)}
+                  >
+                    <NativeSelectOption value="" disabled>
+                      Choose…
+                    </NativeSelectOption>
+                    {GITHUB_COMMENT_AUTHORS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_COMMENT_AUTHORS_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-pc-authors-help`}>
+                    {comments.authors
+                      ? `${GITHUB_COMMENT_AUTHORS_HELP[comments.authors]} `
+                      : "Everyone, bots, or one GitHub user. "}
+                    {GITHUB_PULL_REQUEST_COMMENT_RULES}
+                  </FieldDescription>
+                  {commentsFieldError("authors")}
+                </Field>
+                {comments.authors === "user" ? (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-pc-login`}>
+                      GitHub username
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-pc-login`}
+                      value={comments.authorLogin}
+                      onChange={(event) =>
+                        editComments({ authorLogin: event.target.value })
+                      }
+                      placeholder="octocat"
+                      required
+                      maxLength={40}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      {...commentsInvalid("authorLogin")}
+                    />
+                    <FieldDescription>
+                      Not your own account. Looked up once, when the Watch is
+                      created.
+                    </FieldDescription>
+                    {commentsFieldError("authorLogin")}
+                  </Field>
+                ) : null}
               </Fragment>
             ) : source === "review" ? (
               <Fragment key="review">
@@ -1065,6 +1237,12 @@ export function WatchCreateDialog({
                   On the first match prompts once, for the earliest new reply.
                   On new matches prompts once per check with every new reply it
                   found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "comments" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new comment.
+                  On new matches prompts once per check with every new comment
+                  it found, until the final check after a merge or close.
                 </FieldDescription>
               ) : source === "resolution" ? (
                 <FieldDescription>

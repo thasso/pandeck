@@ -708,6 +708,56 @@ A discussion resolution Watch
 uses the lookup only when it is created and the state read on each check and on
 its final check; it never resolves, reopens or replies.
 
+### General comment evidence reads
+
+A pull request's general comments (the conversation comments, not inline review
+comments), and the account ID of a GitHub username, are two GraphQL reads for
+comment Watches (`githubPullRequestCommentEvidence.ts`, the reads
+`githubPullRequestComments` and `githubUserAccountId` in `gitHosting.ts`,
+`pullRequestComments` and `userAccountId` in `watches/watchGithub.ts`). Both
+take only a lifecycle the same batch proved on the same route and account for
+the same repository, by its proven number and node ID, and share the resolution
+reads' transport, guards, 15-second deadline, separate GraphQL budget, whole-200
+rule, throttle and failure classification above. A malformed username is
+`invalidUser` before any send.
+
+The list sends the fixed repository read `PULL_REQUEST_COMMENTS` with exactly
+`owner`, `name`, `number` and `after` (null first), forwarded as
+`graphql.query`. It selects 100 comments per page with only `fullDatabaseId`,
+`createdAt` and the author's `__typename` and, for a `User`, `databaseId`, plus
+the repository's `nameWithOwner` and the pull request's `id` and `number`: no
+text, login, URL or other field. Pages are read one after another, at most ten,
+under the lookup's page rules: the same repository (ignoring case), number, node
+ID and `totalCount` on every page, exactly the predicted count, `hasNextPage`
+exactly while comments remain, and a fresh non-blank cursor of at most 512
+characters. 0, 100, 101 and 1,000 comments take 1, 1, 2 and 10 reads; above
+1,000 refuses on the first page (`prCommentLimit`), never reading an eleventh.
+Each comment needs a canonical decimal `fullDatabaseId` within the safe integer
+range (beyond 32 bits included), unique across the list, and a real UTC instant
+in `createdAt` at or after 1970. The author is the `User`'s positive safe
+integer `databaseId`, a bot only for the literal `Bot` typename, and otherwise
+unknown: a null author, a `User` with a null ID, or another typename. A missing
+author key, an invalid typename, a non-`User` with an ID or any other malformed
+field refuses the whole list (`prCommentEvidence`). Only the ID, the creation
+time and that author kind are returned, in GitHub's order; the pages are not one
+atomic snapshot.
+
+The username read sends the exact `WATCH_USER` document with exactly `{login}`
+(`graphql.watchUser` at the edge, `docs/workers.md`). It counts only when the
+answer's `login` equals the requested one ignoring ASCII case and `databaseId`
+is a positive safe integer. A null `user`, alone or with only `NOT_FOUND` errors
+on the path `user`, is `userNotFound`; the proven account's own ID is
+`userSelf`; any other answer, errors with data included, is `userEvidence`. It
+is read anew on every call, never cached. An older edge refuses it as
+`unsupported`, with no local fallback; its comment list still works. Neither
+read keeps, logs or shows comment text, a login, a principal or GitHub's text.
+
+A pull request comment Watch
+([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
+the username only when it is proposed and created, and the list at creation, on
+each check, shared by every comment Watch of the pull request group, and on its
+final check; it never comments, replies or looks the username up again.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the

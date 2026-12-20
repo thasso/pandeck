@@ -72,16 +72,25 @@ import {
   collectGithubReviewComments,
   type GithubReviewComment,
 } from "./githubReviewCommentEvidence.ts";
-import { REVIEW_THREAD_OF } from "./githubGraphqlDocuments.ts";
+import { REVIEW_THREAD_OF, WATCH_USER } from "./githubGraphqlDocuments.ts";
 import {
   GithubThreadRefusal,
   REVIEW_THREAD_ORIGINALS,
   findGithubReviewThreadOfOriginal,
   githubGraphqlData,
+  githubGraphqlDataOr,
   githubGraphqlRateLimitedText,
   githubReviewThreadResolution,
+  type GithubGraphqlRefuse,
   type GithubThreadTarget,
 } from "./githubThreadResolutionEvidence.ts";
+import {
+  PULL_REQUEST_COMMENTS,
+  collectGithubPullRequestComments,
+  githubCommentRefuse,
+  githubUserAccountOf,
+  type GithubPullRequestComment,
+} from "./githubPullRequestCommentEvidence.ts";
 import {
   applyMarkReady,
   applyReviewThreadResolution,
@@ -2829,21 +2838,31 @@ interface GithubThreadReadOptions {
   dispatchGuard?: () => void;
 }
 
+/** One whole GraphQL evidence answer: its body and rate evidence. */
+interface GithubGraphqlAnswer {
+  body: unknown;
+  /** The answer itself reported an exhausted GraphQL budget. */
+  exhausted: boolean;
+  /** A valid `Retry-After` the answer named, epoch ms. */
+  retryAt: number | undefined;
+}
+
 /**
- * One guarded GraphQL read of a review discussion: `POST /graphql` with
- * exactly `document` and `variables`, bounded to 15 seconds including any
- * gateway queue wait and the caller's own deadline, guarded by
- * `dispatchGuard` at each actual send, never following a redirect and never
- * kept. Its `data` counts only for a whole `200` answer `answeredBy`
- * accepts, without `errors` (`githubGraphqlData`: a rate-limit error is
- * `throttled`, with the answer's own valid `Retry-After`).
+ * One guarded GraphQL evidence read: `POST /graphql` with exactly
+ * `document` and `variables`, bounded to 15 seconds including any gateway
+ * queue wait and the caller's own deadline, guarded by `dispatchGuard` at
+ * each actual send, never following a redirect and never kept. Only a whole
+ * `200` answer `answeredBy` accepts is returned; another account's is
+ * `refuse("account")`, another status `refuse("evidence")`, and a 403
+ * GitHub marked as a GraphQL rate limit `refuse("throttled")`.
  */
-async function githubThreadRead(
+async function githubGraphqlEvidenceRead(
   config: GithubApiConfig,
   document: string,
   variables: Record<string, unknown>,
   options: GithubThreadReadOptions,
-): Promise<Record<string, unknown>> {
+  refuse: GithubGraphqlRefuse,
+): Promise<GithubGraphqlAnswer> {
   const signal = requestSignal(options.signal, THREAD_READ_MS);
   let res: GithubResponse<unknown>;
   try {
@@ -2867,14 +2886,40 @@ async function githubThreadRead(
       err.status === 403 &&
       (err.rateExhausted || err.rateLimitedRefusal)
     )
-      throw new GithubThreadRefusal("throttled", err.retryAt);
+      throw refuse("throttled", err.retryAt);
     throw err;
   }
   signal.throwIfAborted();
-  if (!options.answeredBy(res.principal))
-    throw new GithubThreadRefusal("account");
-  if (res.status !== 200) throw new GithubThreadRefusal("evidence");
-  return githubGraphqlData(res.data, res.rateExhausted === true, res.retryAt);
+  if (!options.answeredBy(res.principal)) throw refuse("account");
+  if (res.status !== 200) throw refuse("evidence");
+  return {
+    body: res.data,
+    exhausted: res.rateExhausted === true,
+    retryAt: res.retryAt,
+  };
+}
+
+/**
+ * One guarded GraphQL read of a review discussion, sent and checked as
+ * {@link githubGraphqlEvidenceRead} sends it. Its `data` counts only for a
+ * whole answer without `errors` (`githubGraphqlData`: a rate-limit error is
+ * `throttled`, with the answer's own valid `Retry-After`); every refusal is
+ * a `GithubThreadRefusal`.
+ */
+async function githubThreadRead(
+  config: GithubApiConfig,
+  document: string,
+  variables: Record<string, unknown>,
+  options: GithubThreadReadOptions,
+): Promise<Record<string, unknown>> {
+  const answer = await githubGraphqlEvidenceRead(
+    config,
+    document,
+    variables,
+    options,
+    (kind, retryAt) => new GithubThreadRefusal(kind, retryAt),
+  );
+  return githubGraphqlData(answer.body, answer.exhausted, answer.retryAt);
 }
 
 /**
@@ -2935,6 +2980,73 @@ export async function githubReviewThreadResolved(
     options,
   );
   return githubReviewThreadResolution(data, target, threadId);
+}
+
+/**
+ * Every general comment of a GitHub pull request
+ * (`githubPullRequestCommentEvidence.ts`), on `config` with no fallback to
+ * another route, no other read and no tool tag: the repository read
+ * `PULL_REQUEST_COMMENTS` with exactly `owner`, `name`, the proven `number`
+ * and `after`, one page after another (at most ten), each as
+ * {@link githubGraphqlEvidenceRead} sends it, so a failure, a refusal or a
+ * guard's throw leaves every later page unsent. `target` is what the
+ * caller's lifecycle read proved: every page must name that pull request
+ * number and node ID. A page with `errors` counts for nothing. A refusal is
+ * a `GithubCommentRefusal`, a provider failure THROWS as from
+ * `githubRequest`.
+ */
+export async function githubPullRequestComments(
+  config: GithubApiConfig,
+  target: GithubThreadTarget,
+  options: GithubThreadReadOptions,
+): Promise<GithubPullRequestComment[]> {
+  return collectGithubPullRequestComments(async (after) => {
+    const answer = await githubGraphqlEvidenceRead(
+      config,
+      PULL_REQUEST_COMMENTS,
+      { owner: target.owner, name: target.repo, number: target.number, after },
+      options,
+      githubCommentRefuse,
+    );
+    return githubGraphqlDataOr(
+      answer.body,
+      answer.exhausted,
+      answer.retryAt,
+      githubCommentRefuse,
+    );
+  }, target);
+}
+
+/**
+ * The numeric account ID of the GitHub user `login` names, never
+ * `selfAccountId`: the exact `WATCH_USER` read with exactly `{login}`, sent
+ * and checked as {@link githubGraphqlEvidenceRead} sends it
+ * (`githubUserAccountOf`). No other route, read, cache or tool tag; a
+ * refusal is a `GithubCommentRefusal`, a provider failure THROWS as from
+ * `githubRequest`. Through the gateway this read needs an edge whose
+ * allowlist holds `graphql.watchUser`; an older edge refuses it, a failure
+ * as from `githubRequest`, never a broader read.
+ */
+export async function githubUserAccountId(
+  config: GithubApiConfig,
+  login: string,
+  selfAccountId: number,
+  options: GithubThreadReadOptions,
+): Promise<number> {
+  const answer = await githubGraphqlEvidenceRead(
+    config,
+    WATCH_USER,
+    { login },
+    options,
+    githubCommentRefuse,
+  );
+  return githubUserAccountOf(
+    answer.body,
+    answer.exhausted,
+    answer.retryAt,
+    login,
+    selfAccountId,
+  );
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */

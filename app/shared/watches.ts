@@ -23,7 +23,8 @@ export type WatchSource =
   | GithubCiWatchSource
   | GithubReviewWatchSource
   | GithubReviewThreadReplyWatchSource
-  | GithubReviewThreadResolvedWatchSource;
+  | GithubReviewThreadResolvedWatchSource
+  | GithubPullRequestCommentWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -450,6 +451,74 @@ export interface GithubReviewThreadResolutionEventRef {
   rootCommentId: number;
 }
 
+/**
+ * Whose new general comments a pull request comment Watch counts: `all`
+ * (every author, the checking account and unknown authors included),
+ * `bots` (only actors GitHub classifies as a Bot) or `user` (one GitHub
+ * user, named at creation and followed by account ID).
+ */
+export type GithubPullRequestCommentAuthors = "all" | "bots" | "user";
+
+export const GITHUB_COMMENT_AUTHORS: readonly GithubPullRequestCommentAuthors[] =
+  ["all", "bots", "user"];
+
+/**
+ * A GitHub username as a Watch takes it: 1 to 39 ASCII letters, digits,
+ * hyphens or underscores, starting and ending with a letter or digit. The
+ * same grammar the gateway admits for the username read
+ * (`githubGraphqlDocuments.ts`, `WATCH_USER_LOGIN`).
+ */
+export const GITHUB_WATCH_LOGIN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/;
+
+export function isGithubWatchLogin(value: unknown): value is string {
+  return typeof value === "string" && GITHUB_WATCH_LOGIN.test(value);
+}
+
+/**
+ * New general comments (the conversation's comments, not inline review
+ * comments) on one open GitHub.com pull request. Only comments a check
+ * sees after the Watch starts count, so the only start is `now`.
+ * `authorLogin` is the username as entered, only for `user`: shown on the
+ * Watch's detail and approval, never in a summary, and never looked up
+ * again after creation; the Watch follows the account it named then.
+ */
+export type GithubPullRequestCommentWatchSource = {
+  kind: "githubPullRequestComment";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: { kind: "now" };
+} & (
+  | { authors: "all" | "bots"; authorLogin?: never }
+  | { authors: "user"; authorLogin: string }
+);
+
+/**
+ * One new general comment a pull request comment Watch matched: its numeric
+ * ID and creation time. No author, text or link; the link is built locally
+ * ({@link githubIssueCommentHref}).
+ */
+export interface GithubPullRequestCommentEventRef {
+  kind: "githubPullRequestComment";
+  repo: string;
+  number: number;
+  commentId: number;
+  createdAtMs: number;
+}
+
+/** A general comment's anchor on the pull request page, only for valid IDs. */
+export function githubIssueCommentHref(
+  repo: unknown,
+  number: unknown,
+  commentId: unknown,
+): string | undefined {
+  const pull = githubPullRequestHref(repo, number);
+  if (!pull || !isGithubWatchNumber(commentId)) return;
+  return `${pull}#issuecomment-${commentId}`;
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -570,6 +639,7 @@ export type WatchEventRefs =
       reviews?: never;
       threadReplies?: never;
       threadResolution?: never;
+      prComments?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -579,6 +649,7 @@ export type WatchEventRefs =
       reviews?: never;
       threadReplies?: never;
       threadResolution?: never;
+      prComments?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -588,6 +659,7 @@ export type WatchEventRefs =
       reviews?: never;
       threadReplies?: never;
       threadResolution?: never;
+      prComments?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -597,6 +669,7 @@ export type WatchEventRefs =
       reviews?: never;
       threadReplies?: never;
       threadResolution?: never;
+      prComments?: never;
     }
   | {
       /**
@@ -610,6 +683,7 @@ export type WatchEventRefs =
       ci?: never;
       threadReplies?: never;
       threadResolution?: never;
+      prComments?: never;
     }
   | {
       /**
@@ -623,6 +697,7 @@ export type WatchEventRefs =
       ci?: never;
       reviews?: never;
       threadResolution?: never;
+      prComments?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -633,6 +708,21 @@ export type WatchEventRefs =
       ci?: never;
       reviews?: never;
       threadReplies?: never;
+      prComments?: never;
+    }
+  | {
+      /**
+       * Oldest first by creation time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      prComments: GithubPullRequestCommentEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -677,7 +767,8 @@ export interface WatchSummary {
     | Pick<
         GithubReviewThreadResolvedWatchSource,
         "kind" | "repo" | "number" | "rootCommentId"
-      >;
+      >
+    | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -850,6 +941,26 @@ export interface GithubReviewThreadResolvedWatchCreate extends WatchCreateSettin
   start: GithubReviewThreadResolvedWatchSource["start"]["kind"];
 }
 
+/**
+ * New general comments on one GitHub.com pull request, on the GitHub
+ * integration's own route for the repository, by an explicit author filter.
+ * The pull request must be open; comments already on it never match. For
+ * `user`, `authorLogin` is a bare username (no `@`, link or space): the
+ * server resolves it once, before approval and again at execution, to an
+ * account ID that must not be the checking account's.
+ */
+export type GithubPullRequestCommentWatchCreate = WatchCreateSettings & {
+  source: "githubPullRequestComment";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: GithubPullRequestCommentWatchSource["start"]["kind"];
+} & (
+    | { authors: "all" | "bots"; authorLogin?: never }
+    | { authors: "user"; authorLogin: string }
+  );
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
@@ -857,7 +968,8 @@ export type WatchCreate =
   | GithubCiWatchCreate
   | GithubReviewWatchCreate
   | GithubReviewThreadReplyWatchCreate
-  | GithubReviewThreadResolvedWatchCreate;
+  | GithubReviewThreadResolvedWatchCreate
+  | GithubPullRequestCommentWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

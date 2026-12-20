@@ -18,7 +18,9 @@ import {
   RESOLVE_REVIEW_THREAD,
   REVIEW_THREAD_OF,
   UNRESOLVE_REVIEW_THREAD,
+  WATCH_USER,
 } from "../githubGraphqlDocuments.ts";
+import { PULL_REQUEST_COMMENTS } from "../githubPullRequestCommentEvidence.ts";
 import { githubSearchType } from "../githubSearchType.ts";
 
 const MARK_READY =
@@ -758,7 +760,8 @@ const NEW_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
 
 /**
  * One real request per id added after Task-1450, as Pandeck sends it: the
- * reply Watch's review comment pages (`githubPullRequestReviewComments`).
+ * reply Watch's review comment pages (`githubPullRequestReviewComments`) and
+ * the comment Watch's username read (`githubUserAccountId`).
  */
 const LATER_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
   [
@@ -768,6 +771,7 @@ const LATER_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
       page: "1",
     }),
   ],
+  ["graphql.watchUser", graphql(WATCH_USER, { login: "ada" })],
 ];
 
 test("the frozen table is the 22 ids before Task-1450, in the live table's order", () => {
@@ -804,6 +808,19 @@ test("every id added after Task-1450 is refused by the frozen matcher and admitt
   });
   expect(matchGithubApiPrePr7(reviews)?.id).toBe("pulls.reviews");
   expect(matchGithubApi(reviews)?.id).toBe("pulls.reviews");
+  // An older edge reads a comment Watch's general comment pages as any
+  // repository read; only its username read is new, so only a Watch naming
+  // a user needs a newer edge.
+  for (const after of [null, "Y3Vyc29yOnYyOpK5"]) {
+    const page = graphql(PULL_REQUEST_COMMENTS, {
+      owner: "acme",
+      name: "web",
+      number: 7,
+      after,
+    });
+    expect(matchGithubApiPrePr7(page)?.id).toBe("graphql.query");
+    expect(matchGithubApi(page)?.id).toBe("graphql.query");
+  }
 });
 
 test("the frozen matcher keeps the old rules: existing ids pass, an extra key and `%2F` in any segment are refused", () => {

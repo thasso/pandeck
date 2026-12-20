@@ -63,6 +63,8 @@ import {
   RESOLVE_REVIEW_THREAD,
   REVIEW_THREAD_OF,
   UNRESOLVE_REVIEW_THREAD,
+  WATCH_USER,
+  WATCH_USER_LOGIN,
 } from "../githubGraphqlDocuments.ts";
 import { githubSearchType } from "../githubSearchType.ts";
 import {
@@ -149,6 +151,8 @@ export const GITHUB_API_IDS = [
   "graphql.unresolveThread",
   // One original inline discussion's replies, for reply Watches.
   "pulls.reviewComments",
+  // One username's login and account ID, for comment Watches naming a user.
+  "graphql.watchUser",
 ] as const;
 type GithubApiId = (typeof GITHUB_API_IDS)[number];
 
@@ -963,8 +967,15 @@ function graphqlId(body: unknown): GithubApiId | undefined {
       : undefined;
   if (query === DELETE_REF)
     return isDeleteRefVariables(variables) ? "graphql.deleteRef" : undefined;
-  // The thread documents, by exact text before the read lexer: the lexer
-  // admits no `node` root, and no other `node` query is forwarded.
+  // The thread and user documents, by exact text before the read lexer: the
+  // lexer admits no `node` or `user` root, and no other such query is
+  // forwarded.
+  if (query === WATCH_USER)
+    return keysExactly(variables, ["login"]) &&
+      typeof variables.login === "string" &&
+      WATCH_USER_LOGIN.test(variables.login)
+      ? "graphql.watchUser"
+      : undefined;
   const thread = THREAD_DOCUMENTS.get(query);
   if (thread)
     return keysExactly(variables, [thread.variable]) &&

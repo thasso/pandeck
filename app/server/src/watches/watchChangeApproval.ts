@@ -13,6 +13,7 @@ import {
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
+  isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
@@ -60,6 +61,10 @@ import {
   publicThreadResolutionSource,
   savedThreadResolutionState,
 } from "./watchGithubThreadResolution.ts";
+import {
+  publicPullRequestCommentSource,
+  savedPullRequestCommentState,
+} from "./watchGithubPullRequestComments.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -89,9 +94,10 @@ function snapshot(
   row?: WatchRecord,
   now = Date.now(),
 ): WatchChangeSnapshot {
-  // A review discussion or discussion resolution Watch's card shows only
-  // rebuilt scalars: a damaged restore never puts a stored object, pin or
-  // foreign key on it.
+  // A review discussion, discussion resolution or pull request comment
+  // Watch's card shows only rebuilt scalars: a damaged restore never puts a
+  // stored object, pin or foreign key on it. A comment Watch's username is
+  // the one entered, never the account ID it was resolved to.
   const { name, source, prompt, frequency, expiresAtMs } =
     definition.source.kind === "githubReviewThreadReply"
       ? {
@@ -103,9 +109,15 @@ function snapshot(
             ...publicThreadReplySettings(definition),
             source: publicThreadResolutionSource(definition.source),
           }
-        : { ...definition, prompt: definition.reaction.prompt };
+        : definition.source.kind === "githubPullRequestComment"
+          ? {
+              ...publicThreadReplySettings(definition),
+              source: publicPullRequestCommentSource(definition.source),
+            }
+          : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
-  // A damaged discussion resolution Watch owes nothing it could deliver.
+  // A damaged discussion resolution or pull request comment Watch owes
+  // nothing it could deliver.
   const progress = row && usableProgress(row);
   return {
     name,
@@ -165,7 +177,12 @@ export async function proposeWatchChange(
   let before: WatchChangeSnapshot | undefined;
   let context: Record<string, unknown>;
   if (input.operation === "create") {
-    const plan = await previewWatchCreate(input.command, signal);
+    // Rechecked at each preview send that supports it and after its last
+    // read: a caller or target lost meanwhile sends nothing more.
+    const plan = await previewWatchCreate(input.command, signal, () => {
+      signal?.throwIfAborted();
+      assertTarget(callerId, operation, target);
+    });
     // Do not propose against a target that changed while the source resolved.
     assertTarget(callerId, operation, target);
     settings = snapshot(plan.definition);
@@ -179,9 +196,15 @@ export async function proposeWatchChange(
     const now = Date.now();
     const current = snapshot(stored.definition, stored, now);
     assertLiveOperation(operation, current.state);
-    // An edit card would show rebuilt stand-ins as the settings to save; a
-    // resume card is refused at execution, before its account proof.
-    if (operation === "update") assertUsableWatch(operation, stored);
+    // An edit card would show rebuilt stand-ins as the settings to save. A
+    // pull request comment Watch's resume card is refused here too, as
+    // nothing could ever approve it; other kinds' resume cards are refused
+    // at execution, before their account proof.
+    if (
+      operation === "update" ||
+      (operation === "resume" && isGithubPullRequestCommentWatch(stored))
+    )
+      assertUsableWatch(operation, stored);
     if (input.operation === "update") {
       before = current;
       settings = snapshot(
@@ -239,7 +262,10 @@ function assertTarget(
  * would refuse it anyway). A discussion resolution Watch's edit needs its
  * whole saved state usable, progress included, at the proposal and again at
  * execution. Its resume may be proposed, but execution refuses it before
- * the account proof, and checks a healthy one again after that proof.
+ * the account proof, and checks a healthy one again after that proof. A
+ * pull request comment Watch is held the same way, except that its resume
+ * is also refused at the proposal, and its resume proves only the account:
+ * its username is never looked up again.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
@@ -252,7 +278,10 @@ function assertUsableWatch(
         (operation === "resume" && "error" in savedThreadReplyState(row)))) ||
     (isGithubThreadResolutionWatch(row) &&
       (operation === "update" || operation === "resume") &&
-      "error" in savedThreadResolutionState(row))
+      "error" in savedThreadResolutionState(row)) ||
+    (isGithubPullRequestCommentWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedPullRequestCommentState(row))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -421,16 +450,18 @@ async function executeWatchChange(
               rootCommentId: source.rootCommentId,
               start: source.start.kind,
             }
-          : source.kind === "githubPullRequestReview"
+          : source.kind === "githubPullRequestComment"
             ? {
                 ...common,
                 source: source.kind,
                 repo: source.repo,
                 number: source.number,
-                event: source.event,
+                ...(source.authors === "user"
+                  ? { authors: source.authors, authorLogin: source.authorLogin }
+                  : { authors: source.authors }),
                 start: source.start.kind,
               }
-            : source.kind === "githubPullRequestState"
+            : source.kind === "githubPullRequestReview"
               ? {
                   ...common,
                   source: source.kind,
@@ -439,27 +470,36 @@ async function executeWatchChange(
                   event: source.event,
                   start: source.start.kind,
                 }
-              : source.kind === "slackThreadReply"
+              : source.kind === "githubPullRequestState"
                 ? {
                     ...common,
                     source: source.kind,
-                    channelId: source.channelId,
-                    threadTs: source.threadTs,
-                    ...(source.actorUserId
-                      ? { actorUserId: source.actorUserId }
-                      : {}),
+                    repo: source.repo,
+                    number: source.number,
+                    event: source.event,
                     start: source.start.kind,
                   }
-                : {
-                    ...common,
-                    issueKey: source.issueKey,
-                    ...(source.authorAccountId
-                      ? { authorAccountId: source.authorAccountId }
-                      : {}),
-                    ...(source.start.kind === "afterComment"
-                      ? { afterCommentId: source.start.commentId }
-                      : {}),
-                  },
+                : source.kind === "slackThreadReply"
+                  ? {
+                      ...common,
+                      source: source.kind,
+                      channelId: source.channelId,
+                      threadTs: source.threadTs,
+                      ...(source.actorUserId
+                        ? { actorUserId: source.actorUserId }
+                        : {}),
+                      start: source.start.kind,
+                    }
+                  : {
+                      ...common,
+                      issueKey: source.issueKey,
+                      ...(source.authorAccountId
+                        ? { authorAccountId: source.authorAccountId }
+                        : {}),
+                      ...(source.start.kind === "afterComment"
+                        ? { afterCommentId: source.start.commentId }
+                        : {}),
+                    },
       assertAllowed,
       binding,
     );

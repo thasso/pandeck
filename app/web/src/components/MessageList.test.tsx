@@ -1580,6 +1580,75 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("labels a GitHub pull request comment Watch turn with its count and links only valid comment anchors", () => {
+    const ref = (commentId: number, createdAtMs: number) =>
+      ({
+        kind: "githubPullRequestComment",
+        repo: "acme/web",
+        number: 7,
+        commentId,
+        createdAtMs,
+      }) as const;
+    // As a check writes a Continuous batch of five: its newest three, oldest
+    // first by creation time, then ID.
+    const prComments = [
+      ref(103, 1_700_000_000_000),
+      ref(101, 1_700_000_060_000),
+      ref(3_520_011_234, 1_700_000_060_000),
+    ];
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Parser comments",
+      count: 5,
+      prComments,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Answer." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("matched"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub pull request comment Watch: Parser comments:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    show({});
+    expect(container.textContent).toContain("5 comments matched");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#issuecomment-103",
+      "https://github.com/acme/web/pull/7#issuecomment-101",
+      "https://github.com/acme/web/pull/7#issuecomment-3520011234",
+    ]);
+    show({ count: 1, prComments: [prComments[0]] });
+    expect(container.textContent).toContain("1 comment matched");
+    for (const fields of [
+      { count: 2 },
+      { prComments: [...prComments].reverse() },
+      { prComments: [{ ...prComments[0], commentId: 0 }], count: 1 },
+      {
+        prComments: [{ ...prComments[0], repo: "https://untrusted.test/x" }],
+        count: 1,
+      },
+      { prComments: [{ ...prComments[0], url: "https://x.test" }], count: 1 },
+      { threadReplies: [] },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
   it("labels a GitHub review discussion Watch turn with its count and links only valid reply anchors", () => {
     const ref: GithubReviewThreadReplyEventRef = {
       kind: "githubReviewThreadReply",
