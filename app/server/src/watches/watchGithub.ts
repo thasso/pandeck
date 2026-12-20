@@ -200,6 +200,17 @@ const MESSAGES = {
 
 export type WatchGithubErrorKind = keyof typeof MESSAGES;
 
+const FIXED_TEXTS: ReadonlySet<string> = new Set(Object.values(MESSAGES));
+
+/**
+ * Whether `text` is exactly the fixed text of a {@link WatchGithubError}:
+ * server-owned, naming no account, pull request or provider answer, so it
+ * may be shown and recorded whatever a Watch's private facts are.
+ */
+export function isWatchGithubText(text: unknown): text is string {
+  return typeof text === "string" && FIXED_TEXTS.has(text);
+}
+
 /**
  * A check that failed, by kind, with a fixed text. `throttled` carries
  * `retryAt` (epoch ms), the latest of the exhausted window's reset and a

@@ -32,8 +32,10 @@ import type {
 } from "../db/watchStore.ts";
 import type { GithubPullRequestComment } from "../githubPullRequestCommentEvidence.ts";
 import { isGithubNodeId } from "../githubPullRequestLifecycle.ts";
+import { isWatchDeliveryReason } from "./watchDeliveryReasons.ts";
 import {
   isWatchGithubBinding,
+  isWatchGithubText,
   WatchGithubError,
   type WatchGithubErrorKind,
 } from "./watchGithub.ts";
@@ -222,9 +224,10 @@ type SavedPullRequestCommentRow = Pick<
  * an update or resume approval, a retry hold and history. Its definition
  * ({@link savedPullRequestCommentDefinition}), its cursor, and every other
  * progress field with exactly the type, range and known value this kind
- * writes. A match and its delivery status are written together. An owed
- * match names only comments its cursor holds, counts one on a Once Watch and
- * no more than the cursor holds, lives only on a Watch in a state
+ * writes. A match and its delivery status are written together. A match,
+ * owed or settled, names only comments its cursor holds and counts no more
+ * than the cursor holds, since the cursor that saw them never drops one. An
+ * owed match counts one on a Once Watch, lives only on a Watch in a state
  * {@link OWED_ON} names and never with a failed check's count or reason. A
  * closing cursor exists only with its match, still owed or settled on the
  * Watch's end; an expired status only on the expired Watch; a retry deadline
@@ -288,14 +291,19 @@ export function savedPullRequestCommentState(row: SavedPullRequestCommentRow):
       ? OWED_ON[delivery.state]
       : undefined;
   const owed = owedOn !== undefined;
-  // An owed match was written with the cursor that saw its comments, and a
-  // Once Watch's match is exactly one comment.
+  // A match, owed or settled, was written with the cursor that saw its
+  // comments, and that cursor never drops one: it holds every kept ref and
+  // at least as many comments as the match counted. Otherwise the next check
+  // would count the same comments again.
   if (
-    owed &&
-    ((definition.frequency === "once" && batch.count !== 1) ||
-      batch.count > cursor.comments.length ||
-      batch.prComments.some((ref) => !cursor.comments.includes(ref.commentId)))
+    batch.count > cursor.comments.length ||
+    batch.prComments.some((ref) => !cursor.comments.includes(ref.commentId))
   )
+    return { error: "evidence" };
+  // An owed Once match is exactly one comment. A settled one may count more:
+  // the Watch was Continuous when it matched, and an edit changes only what
+  // is owed next.
+  if (owed && definition.frequency === "once" && batch.count !== 1)
     return { error: "evidence" };
   if (
     owed &&
@@ -341,52 +349,34 @@ export function pullRequestCommentClaimsOwed(progress: unknown): boolean {
 }
 
 /**
- * Status text as a comment Watch may show or record it: a non-empty string
- * naming none of its private facts (the pull request node ID, the named
- * account's ID or the configured username), whatever else the definition
- * holds. No writer puts one there.
+ * A check error as a comment Watch shows it: exactly a fixed
+ * {@link WatchGithubError} text, the only thing a check of this kind writes,
+ * whatever the Watch's username, account or pull request. Any other saved
+ * text, which no writer of this kind produces (a restore, or a wording from
+ * an older version), shows as the generic read failure, so a failed check
+ * never looks healthy and restored text is never shown.
  */
-function statusText(
-  definition: Pick<
-    GithubPullRequestCommentWatchDefinition,
-    "pullRequestNodeId" | "authorAccountId" | "source"
-  >,
-  value: unknown,
-): string | undefined {
-  const saved = record(definition);
-  const source = record(saved?.source);
-  const pins: unknown[] = [
-    saved?.pullRequestNodeId,
-    typeof saved?.authorAccountId === "number"
-      ? String(saved.authorAccountId)
-      : undefined,
-    source?.authorLogin,
-  ];
-  if (typeof value !== "string" || !value) return;
-  const lower = value.toLowerCase();
-  return pins.some(
-    (pin) =>
-      typeof pin === "string" && pin && lower.includes(pin.toLowerCase()),
-  )
-    ? undefined
-    : value;
+function checkErrorText(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  return isWatchGithubText(value)
+    ? value
+    : new WatchGithubError("failed").message;
 }
 
 /**
- * A delivery status of a comment Watch, its detail kept only as
- * {@link statusText}: the one boundary for the status a summary shows, an
- * outcome history records and a stored history entry projects.
+ * A delivery status of a comment Watch, its detail kept only when it is
+ * exactly a fixed reason a delivery writes (`watchDeliveryReasons.ts`) or a
+ * fixed {@link WatchGithubError} text, otherwise dropped with the status
+ * itself kept: the one boundary for the status a summary shows, an outcome
+ * history records and a stored history entry projects.
  */
 export function pullRequestCommentStatus(
-  definition: Pick<
-    GithubPullRequestCommentWatchDefinition,
-    "pullRequestNodeId" | "authorAccountId" | "source"
-  >,
   delivery: WatchDelivery,
 ): WatchDelivery {
-  const { detail: stored, ...status } = delivery;
-  const detail = statusText(definition, stored);
-  return detail ? { ...status, detail } : status;
+  const { detail, ...status } = delivery;
+  return isWatchGithubText(detail) || isWatchDeliveryReason(detail)
+    ? { ...status, detail }
+    : status;
 }
 
 /**
@@ -404,11 +394,10 @@ export function publicPullRequestCommentProgress(
 > {
   const state = savedPullRequestCommentState(row);
   const saved = record(row.progress);
-  const text = (value: unknown) => statusText(row.definition, value);
   const damaged =
     "error" in state ? new WatchGithubError(state.error).message : undefined;
   const lastCheckedAtMs = saved?.lastCheckedAtMs;
-  const checkError = damaged ?? text(saved?.checkError);
+  const checkError = damaged ?? checkErrorText(saved?.checkError);
   const lastMatch = savedPullRequestCommentBatch(
     row.definition,
     saved?.lastMatch,
@@ -416,7 +405,10 @@ export function publicPullRequestCommentProgress(
   );
   const stored = savedDelivery(saved?.delivery);
   const owed = stored?.state === "pending" || stored?.state === "delivering";
-  const detail = damaged && owed ? damaged : text(stored?.detail);
+  const detail =
+    damaged && owed
+      ? damaged
+      : stored && pullRequestCommentStatus(stored).detail;
   const endedBy = ENDED_BY.find((value) => value === saved?.endedBy);
   return {
     ...(savedMs(lastCheckedAtMs) ? { lastCheckedAtMs } : {}),
@@ -610,10 +602,10 @@ function savedPullRequestCommentRef(
  * 1,000, a time a `Date` can show, and one to three refs of this pull
  * request, unique and in match order, as many as the count's newest three.
  * A `pending` batch is the raw saved match, owed or not; a `history` entry
- * may also carry its delivery outcome, rebuilt without text naming a private
- * fact ({@link pullRequestCommentStatus}), or dropped alone when malformed.
- * Never compared with today's cursor or frequency: delivery adds those
- * checks, and history outlives both.
+ * may also carry its delivery outcome, rebuilt with only a fixed detail
+ * ({@link pullRequestCommentStatus}), or dropped alone when malformed.
+ * Never compared with today's cursor or frequency: the saved state adds
+ * those checks, and history outlives both.
  */
 export function savedPullRequestCommentBatch(
   definition: Pick<
@@ -672,8 +664,6 @@ export function savedPullRequestCommentBatch(
     count,
     matchedAtMs,
     prComments: refs,
-    ...(delivery
-      ? { delivery: pullRequestCommentStatus(definition, delivery) }
-      : {}),
+    ...(delivery ? { delivery: pullRequestCommentStatus(delivery) } : {}),
   };
 }

@@ -1022,3 +1022,349 @@ describe("damaged saved records stay alone and as stored", () => {
     expect(cursorOf(id).comments).toHaveLength(22);
   });
 });
+
+/** The fixed texts a comment Watch's check, delivery and recovery write. */
+const FIXED = {
+  denied:
+    "GitHub denied access. Check the connection and repository permissions.",
+  limit:
+    "This pull request has more comments than a Watch can check (at most 1,000).",
+  tracked:
+    "This pull request has had more comments than a Watch can track (at most 1,000). Create a new Watch.",
+  failed: "Couldn't read GitHub. Check the connection and try again.",
+  evidence:
+    "GitHub returned an incomplete or inconsistent answer for this pull request.",
+  interrupted:
+    "Added to chat before delivery status was recorded. This event won't be sent again.",
+  uncertain:
+    "Couldn't verify admission in the session log. This event won't be replayed automatically.",
+};
+
+/** A one-user Watch whose username is `login`, a valid one GitHub resolved. */
+function namedAs(sessionId: string, login: string, seen: number[] = []) {
+  const id = commentWatch(sessionId, { authors: "user" }, seen);
+  rewrite(id, (d) => {
+    (d.source as Record<string, unknown>).authorLogin = login;
+  });
+  return id;
+}
+
+/** Usernames that occur in fixed texts as words or letters. */
+const LOGINS = ["a", "e", "Watch", "Pull", "Request", "GitHub", "Zyxel9"];
+
+describe("fixed reasons stay visible whatever the username (F001)", () => {
+  it.each(LOGINS)(
+    "a named %s Watch shows GitHub's permission refusal in its summary and list",
+    async (login) => {
+      const s = plainSession();
+      const id = namedAs(s, login);
+      override = (path) =>
+        path === PULL
+          ? Response.json({ message: SENTINEL }, { status: 403 })
+          : undefined;
+      await tick();
+      expect(row(id).progress).toMatchObject({
+        failures: 1,
+        checkError: FIXED.denied,
+      });
+      expect(watchStore.summary(id)?.checkError).toBe(FIXED.denied);
+      expect(
+        watchStore.list().find((watch) => watch.id === id)?.checkError,
+      ).toBe(FIXED.denied);
+    },
+  );
+
+  it.each(LOGINS)(
+    "a named %s Watch shows the over-1,000-comments list refusal",
+    async (login) => {
+      const s = plainSession();
+      const id = namedAs(s, login);
+      comments = Array.from({ length: 1001 }, (_, index) => ({
+        id: index + 1,
+        author: OTHER,
+      }));
+      await tick();
+      expect(row(id).progress.checkError).toBe(FIXED.limit);
+      expect(watchStore.summary(id)?.checkError).toBe(FIXED.limit);
+    },
+  );
+
+  it.each(LOGINS)(
+    "a named %s Watch shows the over-1,000 seen-set failure with its cursor kept",
+    async (login) => {
+      const s = plainSession();
+      const seen = Array.from({ length: 1000 }, (_, index) => index + 1);
+      const id = namedAs(s, login, seen);
+      comments = [
+        ...seen.slice(1).map((n) => ({ id: n, author: null })),
+        { id: 1001, author: OTHER },
+      ];
+      await tick();
+      expect(cursorOf(id).comments).toEqual(seen);
+      expect(row(id).progress.checkError).toBe(FIXED.tracked);
+      expect(watchStore.summary(id)?.checkError).toBe(FIXED.tracked);
+    },
+  );
+
+  it.each(LOGINS)(
+    "a named %s Watch shows its delivery's refusal reason in the summary and history",
+    async (login) => {
+      const f = fixture();
+      sessionStore.setArchived(f.id, true);
+      const id = namedAs(f.id, login);
+      comments = [{ id: 1701, author: NAMED_AUTHOR }];
+      await tick();
+      expect(owed(id)).toBe(true);
+      override = (path) =>
+        path === "/user"
+          ? Response.json({ message: SENTINEL }, { status: 403 })
+          : undefined;
+      sessionStore.setArchived(f.id, false);
+      await f.scheduler.wake(f.id);
+      await until(() => row(id).progress.delivery?.detail !== undefined);
+      const stored = row(id).progress.delivery!.detail!;
+      expect(stored).toBe(FIXED.denied);
+      expect(watchStore.summary(id)?.delivery?.detail).toBe(stored);
+      expect(history(id)[0]?.delivery?.detail).toBe(stored);
+      expect(f.driver.promptTexts).toEqual([]);
+    },
+  );
+
+  it.each(
+    LOGINS.flatMap((login) =>
+      (["present", "unknown"] as const).map(
+        (admission) => [login, admission] as const,
+      ),
+    ),
+  )(
+    "a named %s Watch shows the recovery reason for an admission %s at restart",
+    async (login, admission) => {
+      const f = fixture();
+      const id = namedAs(f.id, login);
+      comments = [{ id: 1801, author: NAMED_AUTHOR }];
+      await tick();
+      await until(() => !owed(id));
+      const done = row(id);
+      watchStore.save(done, {
+        ...done,
+        progress: {
+          ...done.progress,
+          delivery: { state: "delivering", atMs: now },
+        },
+      });
+      closeDb();
+      recoverWatchDeliveries(() => admission);
+      const reason =
+        admission === "present" ? FIXED.interrupted : FIXED.uncertain;
+      expect(row(id).progress.delivery?.detail).toBe(reason);
+      expect(watchStore.summary(id)?.delivery?.detail).toBe(reason);
+      expect(history(id)[0]?.delivery?.detail).toBe(reason);
+      expect(f.driver.promptTexts).toHaveLength(1);
+    },
+  );
+});
+
+/** Restored status texts no writer of this kind produces. */
+const RESTORED = [
+  ["the checking account's ID", "Account 42 lost access to acme/web."],
+  ["the checking account's login", "octo lost access to acme/web."],
+  ["GitHub's own text", `GitHub said: ${SENTINEL}`],
+  ["the pull request node ID", `Pull request ${NODE} moved.`],
+  ["the named account's ID", `User ${NAMED_ID} left.`],
+  ["the configured username", `User ${NAMED} left.`],
+] as const;
+
+describe("restored status text a comment Watch never wrote stays private (F002)", () => {
+  it.each(RESTORED)(
+    "a check error naming %s shows only the fixed failure in the summary and list, kept as stored",
+    async (_name, text) => {
+      const s = plainSession();
+      const id = commentWatch(s, { authors: "user" });
+      rewrite(id, (d, p) => {
+        d.name = "Ask octo about 42";
+        p.checkError = text;
+        p.failures = 1;
+      });
+      const summary = watchStore.summary(id)!;
+      expect(summary.checkError).toBe(FIXED.failed);
+      expect(summary.name).toBe("Ask octo about 42");
+      expect(
+        JSON.stringify([summary, watchStore.detail(id), watchStore.list()]),
+      ).not.toContain(text);
+      expect(row(id).progress.checkError).toBe(text);
+    },
+  );
+
+  it.each(RESTORED)(
+    "an owed delivery detail naming %s is dropped from the summary and list, its status kept",
+    async (_name, text) => {
+      const f = fixture();
+      sessionStore.setArchived(f.id, true);
+      const id = commentWatch(f.id, { authors: "user" });
+      comments = [{ id: 1901, author: NAMED_AUTHOR }];
+      await tick();
+      expect(owed(id)).toBe(true);
+      rewrite(id, (_d, p) => {
+        (p.delivery as Record<string, unknown>).detail = text;
+      });
+      const summary = watchStore.summary(id)!;
+      expect(summary.delivery).toEqual({
+        state: "pending",
+        atMs: expect.any(Number),
+      });
+      expect(summary.checkError).toBeUndefined();
+      expect(
+        JSON.stringify([summary, watchStore.detail(id), watchStore.list()]),
+      ).not.toContain(text);
+    },
+  );
+
+  it.each(RESTORED)(
+    "pausing a Watch whose owed delivery detail names %s records its outcome without that text",
+    async (_name, text) => {
+      const f = fixture();
+      sessionStore.setArchived(f.id, true);
+      const id = commentWatch(f.id, { authors: "user" });
+      comments = [{ id: 2001, author: NAMED_AUTHOR }];
+      await tick();
+      expect(history(id)).toHaveLength(1);
+      rewrite(id, (_d, p) => {
+        (p.delivery as Record<string, unknown>).detail = text;
+      });
+      // A pause as the store saves one: a new state and generation.
+      const current = row(id);
+      watchStore.save(current, {
+        ...current,
+        state: "paused",
+        generation: current.generation + 1,
+      });
+      expect(row(id).state).toBe("paused");
+      const stored = getDb()
+        .prepare(
+          "SELECT entry_json FROM session_watch_history WHERE watch_id = ?",
+        )
+        .all(id) as Array<{ entry_json: string }>;
+      expect(stored).toHaveLength(1);
+      expect(stored[0]!.entry_json).not.toContain(text);
+      expect(JSON.parse(stored[0]!.entry_json)).toMatchObject({
+        count: 1,
+        prComments: [ref(2001)],
+        delivery: { state: "pending" },
+      });
+      expect(row(id).progress.delivery?.detail).toBe(text);
+    },
+  );
+
+  it.each(RESTORED)(
+    "a stored history outcome naming %s is shown without that text, its facts and status kept",
+    async (_name, text) => {
+      const f = fixture();
+      const id = commentWatch(f.id, { authors: "user" });
+      comments = [{ id: 2101, author: NAMED_AUTHOR }];
+      await tick();
+      await until(() => !owed(id));
+      const [entry] = getDb()
+        .prepare(
+          "SELECT batch_id, entry_json FROM session_watch_history WHERE watch_id = ?",
+        )
+        .all(id) as Array<{ batch_id: string; entry_json: string }>;
+      const restored = JSON.parse(entry!.entry_json) as {
+        delivery: Record<string, unknown>;
+      };
+      restored.delivery.detail = text;
+      getDb()
+        .prepare(
+          "UPDATE session_watch_history SET entry_json = ? WHERE watch_id = ? AND batch_id = ?",
+        )
+        .run(JSON.stringify(restored), id, entry!.batch_id);
+      const shown = history(id);
+      expect(shown).toEqual([
+        {
+          id: entry!.batch_id,
+          count: 1,
+          matchedAtMs: expect.any(Number),
+          prComments: [ref(2101)],
+          delivery: { state: "delivered", atMs: expect.any(Number) },
+        },
+      ]);
+      expect(JSON.stringify([shown, watchStore.list()])).not.toContain(text);
+    },
+  );
+});
+
+describe("a settled match is checked against the cursor that saw it (F003)", () => {
+  it.each([
+    ["missing a kept comment", [1, 2, 3, 4, 6]],
+    ["holding fewer comments than the match counted", [3, 4, 5]],
+  ])(
+    "a delivered Continuous match of five whose restored cursor is %s fails only that Watch: no check, no replay; a sibling progresses",
+    async (_name, cursor) => {
+      const f = fixture();
+      const id = commentWatch(f.id);
+      const sibling = commentWatch(f.id, { authors: "bots" });
+      comments = [1, 2, 3, 4, 5].map((n) => ({ id: n, author: OTHER }));
+      await tick();
+      await until(() => !owed(id));
+      expect(matchOf(id)).toMatchObject({
+        count: 5,
+        prComments: [ref(3), ref(4), ref(5)],
+      });
+      expect(f.driver.promptTexts).toHaveLength(1);
+      rewrite(id, (_d, p) => {
+        (p.cursor as Record<string, unknown>).comments = cursor;
+      });
+      const stored = row(id);
+      comments.push({ id: 7, author: BOT });
+      await next([sibling]);
+      expect(lists()).toEqual([COMMENTS]);
+      expect(matchOf(sibling)).toMatchObject({
+        count: 1,
+        prComments: [ref(7)],
+      });
+      // Kept as stored; only its next check moves to the longest backoff.
+      expect(row(id).progress).toEqual(stored.progress);
+      expect(row(id).definition).toEqual(stored.definition);
+      expect(row(id).nextCheckAtMs).toBeGreaterThan(
+        now + GITHUB_WATCH_INTERVAL_MS,
+      );
+      expect(watchStore.summary(id)?.checkError).toBe(FIXED.evidence);
+      expect(promptFor(f.driver.promptTexts, "Answer for all.")).toHaveLength(
+        1,
+      );
+      expect(f.driver.promptTexts).toHaveLength(2);
+      expect(history(id)).toEqual([
+        expect.objectContaining({
+          count: 5,
+          prComments: [ref(3), ref(4), ref(5)],
+          delivery: expect.objectContaining({ state: "delivered" }),
+        }),
+      ]);
+    },
+  );
+
+  it("control: a settled Continuous match of five stays valid after an edit to Once; the next match counts one and completes", async () => {
+    const f = fixture();
+    const id = commentWatch(f.id);
+    comments = [1, 2, 3, 4, 5].map((n) => ({ id: n, author: OTHER }));
+    await tick();
+    await until(() => !owed(id));
+    // An edit of the settings only, as a restore of it reads.
+    rewrite(id, (d) => {
+      d.name = "Once now";
+      d.frequency = "once";
+    });
+    expect(watchStore.summary(id)?.checkError).toBeUndefined();
+    comments.push(
+      { id: 6, at: AT + 2_000, author: OTHER },
+      { id: 8, at: AT + 1_000, author: OTHER },
+    );
+    await next([id]);
+    expect(matchOf(id)).toMatchObject({
+      count: 1,
+      prComments: [ref(8, AT + 1_000)],
+    });
+    expect(row(id).state).toBe("completed");
+    expect(history(id)).toHaveLength(2);
+    expect(f.driver.promptTexts).toHaveLength(2);
+  });
+});

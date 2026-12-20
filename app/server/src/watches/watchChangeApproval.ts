@@ -177,7 +177,12 @@ export async function proposeWatchChange(
   let before: WatchChangeSnapshot | undefined;
   let context: Record<string, unknown>;
   if (input.operation === "create") {
-    const plan = await previewWatchCreate(input.command, signal);
+    // Rechecked at each preview send that supports it and after its last
+    // read: a caller or target lost meanwhile sends nothing more.
+    const plan = await previewWatchCreate(input.command, signal, () => {
+      signal?.throwIfAborted();
+      assertTarget(callerId, operation, target);
+    });
     // Do not propose against a target that changed while the source resolved.
     assertTarget(callerId, operation, target);
     settings = snapshot(plan.definition);
@@ -191,9 +196,15 @@ export async function proposeWatchChange(
     const now = Date.now();
     const current = snapshot(stored.definition, stored, now);
     assertLiveOperation(operation, current.state);
-    // An edit card would show rebuilt stand-ins as the settings to save; a
-    // resume card is refused at execution, before its account proof.
-    if (operation === "update") assertUsableWatch(operation, stored);
+    // An edit card would show rebuilt stand-ins as the settings to save. A
+    // pull request comment Watch's resume card is refused here too, as
+    // nothing could ever approve it; other kinds' resume cards are refused
+    // at execution, before their account proof.
+    if (
+      operation === "update" ||
+      (operation === "resume" && isGithubPullRequestCommentWatch(stored))
+    )
+      assertUsableWatch(operation, stored);
     if (input.operation === "update") {
       before = current;
       settings = snapshot(
@@ -252,8 +263,9 @@ function assertTarget(
  * whole saved state usable, progress included, at the proposal and again at
  * execution. Its resume may be proposed, but execution refuses it before
  * the account proof, and checks a healthy one again after that proof. A
- * pull request comment Watch is held the same way, and its resume proves
- * only the account: its username is never looked up again.
+ * pull request comment Watch is held the same way, except that its resume
+ * is also refused at the proposal, and its resume proves only the account:
+ * its username is never looked up again.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],

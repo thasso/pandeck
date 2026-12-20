@@ -633,7 +633,8 @@ function createGithub(
  * when a pause or expiry changes only the state around it. Its status is
  * recorded without text naming a pin (`threadResolutionStatus`). A pull
  * request comment Watch is recorded the same way, by its own checks
- * (`savedPullRequestCommentState`, `pullRequestCommentStatus`).
+ * (`savedPullRequestCommentState`), its status with only a fixed detail
+ * (`pullRequestCommentStatus`).
  */
 function recordHistory(
   id: string,
@@ -673,10 +674,7 @@ function recordHistory(
           progress.delivery,
         )
       : comments && progress.delivery
-        ? pullRequestCommentStatus(
-            saved.definition as GithubPullRequestCommentWatchDefinition,
-            progress.delivery,
-          )
+        ? pullRequestCommentStatus(progress.delivery)
         : progress.delivery;
   const batch = progress.lastMatch;
   if (!batch) return;

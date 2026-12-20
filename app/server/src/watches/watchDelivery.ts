@@ -41,6 +41,7 @@ import {
 } from "./watchJira.ts";
 import { SlackWatchError } from "../slackWatchRead.ts";
 import { eligibleWatch } from "./watchCheckCommit.ts";
+import { WATCH_DELIVERY_REASONS } from "./watchDeliveryReasons.ts";
 import { WatchGithubError, watchGithubBatch } from "./watchGithub.ts";
 import { githubChangeRefValid } from "./watchGithubChanges.ts";
 import {
@@ -159,17 +160,9 @@ function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
     return;
   const evidence = find(row.sessionId, key(batch));
   if (evidence === "present") {
-    deliveryState(
-      row,
-      "interrupted",
-      "Added to chat before delivery status was recorded. This event won't be sent again.",
-    );
+    deliveryState(row, "interrupted", WATCH_DELIVERY_REASONS.interrupted);
   } else if (evidence === "unknown") {
-    deliveryState(
-      row,
-      "uncertain",
-      "Couldn't verify admission in the session log. This event won't be replayed automatically.",
-    );
+    deliveryState(row, "uncertain", WATCH_DELIVERY_REASONS.uncertain);
   } else {
     deliveryState(row, "pending");
   }
@@ -198,7 +191,7 @@ export function watchTargetUnavailable(sessionId: string): void {
       deliveryState(
         row,
         "pending",
-        "Waiting for the target session to become available.",
+        WATCH_DELIVERY_REASONS.targetUnavailable,
         now + WATCH_INTERVAL_MS,
       );
 }
@@ -773,7 +766,7 @@ export async function deliverWatchEvent(
         "pending",
         hold || error instanceof WatchGithubError
           ? error.message
-          : "Couldn't check the Watch's GitHub connection. It will retry later.",
+          : WATCH_DELIVERY_REASONS.githubConnection,
         hold ? error.until : (throttledUntil ?? now + GITHUB_WATCH_INTERVAL_MS),
       );
       return;
@@ -868,17 +861,8 @@ export async function deliverWatchEvent(
     if (receipt.boundOutcome?.stopReason === "end")
       deliveryState(latest, "delivered");
     else if (receipt.boundOutcome?.stopReason === "aborted")
-      deliveryState(
-        latest,
-        "interrupted",
-        "Added to chat, but the turn stopped.",
-      );
-    else
-      deliveryState(
-        latest,
-        "failed",
-        "Added to chat, but the turn did not complete successfully. See the session for details.",
-      );
+      deliveryState(latest, "interrupted", WATCH_DELIVERY_REASONS.turnStopped);
+    else deliveryState(latest, "failed", WATCH_DELIVERY_REASONS.turnFailed);
     return;
   }
   if (attempted) {
@@ -905,7 +889,7 @@ export async function deliverWatchEvent(
     deliveryState(
       latest,
       "pending",
-      "The session couldn't start the Watch turn. It will retry later.",
+      WATCH_DELIVERY_REASONS.turnNotStarted,
       Date.now() + WATCH_INTERVAL_MS,
     );
   }

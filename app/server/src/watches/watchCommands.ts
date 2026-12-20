@@ -1684,8 +1684,12 @@ function githubPullRequestCommentCreateSource(
  * account now (renamed or reassigned since the review) fails before the
  * comment list. Authority, target and expiry are checked synchronously
  * right before every request leaves (`beforeDispatch`), so the first barred
- * send stops the create unsent. One deadline and one create slot cover
- * every read. The username is never looked up again after creation.
+ * send stops the create unsent. A preview has no execution, but runs its
+ * proposer's `previewAllowed` (caller, target, cancellation) and the expiry
+ * check the same way at each of its sends and after its last read, so a
+ * proposal its caller can no longer make reads nothing more and yields no
+ * card. One deadline and one create slot cover every read. The username is
+ * never looked up again after creation.
  */
 async function resolveGithubPullRequestCommentCreate(
   command: GithubPullRequestCommentWatchCreate,
@@ -1694,6 +1698,7 @@ async function resolveGithubPullRequestCommentCreate(
     binding?: GithubPullRequestCommentCreateBinding;
     assertAllowed: () => void;
   },
+  previewAllowed?: () => void,
 ) {
   const requestedAtMs = Date.now();
   const source = githubPullRequestCommentCreateSource(command);
@@ -1734,12 +1739,13 @@ async function resolveGithubPullRequestCommentCreate(
     throw new WatchCommandError(
       "The reviewed GitHub user is missing. Ask for the Watch again.",
     );
-  // The executing authority's own refusal passes through as is.
+  // The executing or proposing authority's own refusal passes through as is.
   let refusal: unknown;
+  const assertAllowed = execution ? execution.assertAllowed : previewAllowed;
   const allowed = () => {
-    if (!execution) return;
+    if (!assertAllowed) return;
     try {
-      execution.assertAllowed();
+      assertAllowed();
       assertCreateEdge(command, Date.now());
     } catch (error) {
       refusal = error;
@@ -1752,7 +1758,7 @@ async function resolveGithubPullRequestCommentCreate(
     const { owner, repo } = githubWatchRepo(source.repo)!;
     const github = await watchGithubBatch({
       signal: createSignal(signal),
-      ...(execution ? { beforeDispatch: allowed } : {}),
+      ...(assertAllowed ? { beforeDispatch: allowed } : {}),
     }).connect({ owner, repo }, binding?.authority);
     allowed();
     const pull = await github.pullRequest(
@@ -1788,6 +1794,8 @@ async function resolveGithubPullRequestCommentCreate(
       github.assertCurrent();
       if (confirmed.state !== "open") throw closed();
     }
+    // After the last read: nothing is planned for an authority lost in it.
+    allowed();
     const plan: GithubPullRequestCommentCreatePlan = {
       definition: {
         name,
@@ -1974,10 +1982,15 @@ function waitForSlackCooldown(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Resolve what the approval will show without writing a Watch. */
+/**
+ * Resolve what the approval will show without writing a Watch. A pull
+ * request comment preview also runs `previewAllowed` at each send and after
+ * its last read (`resolveGithubPullRequestCommentCreate`).
+ */
 export async function previewWatchCreate(
   command: WatchCreate,
   signal?: AbortSignal,
+  previewAllowed?: () => void,
 ): Promise<WatchCreatePlan> {
   assertWatchTarget(command.sessionId);
   if (command.source === "githubPullRequestState")
@@ -1991,7 +2004,14 @@ export async function previewWatchCreate(
   if (command.source === "githubReviewThreadResolved")
     return (await resolveGithubThreadResolutionCreate(command, signal)).plan;
   if (command.source === "githubPullRequestComment")
-    return (await resolveGithubPullRequestCommentCreate(command, signal)).plan;
+    return (
+      await resolveGithubPullRequestCommentCreate(
+        command,
+        signal,
+        undefined,
+        previewAllowed,
+      )
+    ).plan;
   return command.source === "slackThreadReply"
     ? (await resolveSlackCreate(command, signal)).plan
     : (await resolveJiraCreate(command, signal)).plan;

@@ -50,8 +50,11 @@ GitHub create also requires the card to be still executing. GitHub review,
 review discussion, discussion resolution and pull request comment creates check
 synchronously right before each request leaves, including after a gateway queue
 wait and before a retry, so a revoked grant stops them unsent
-([Agent tools](watches.md#agent-tools)). `watch:delete` may be granted on a
-card, not from the inspector's picker.
+([Agent tools](watches.md#agent-tools)). A pull request comment create's
+proposal checks its caller, target, expiry and cancellation the same way at each
+preview read and after the last, so it makes no card once its caller can't, and
+a damaged comment Watch's resume is refused at proposal. `watch:delete` may be
+granted on a card, not from the inspector's picker.
 
 A `managedPullRequestMerge` card that confirmed a GitHub merge into the default
 branch offers [Watch the resulting build](watches.md#watch-the-resulting-build)

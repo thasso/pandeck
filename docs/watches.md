@@ -691,10 +691,14 @@ request with more than 1,000 comments is refused. A proposal reads only the
 account, the pull request and, for one user, the username, never a comment; its
 card pins the route, account, pull request node ID and that user's account ID on
 the server, and execution accepts only them: a username that names another
-account by then fails the card before the list is read. One create slot and a
-45-second deadline cover every read, with the same send-time rechecks as a reply
-create; no Watch is written when one fails. Source, pull request, filter,
-username and start can't be edited later.
+account by then fails the card before the list is read. The proposal itself
+rechecks its caller (not archived, not in Plan mode), the target session, the
+expiry and cancellation right before each of its reads leaves, including after a
+gateway queue wait and before a busy retry, and again after its last read: a
+proposal its caller can no longer make sends nothing more and makes no card. One
+create slot and a 45-second deadline cover every read, with the same send-time
+rechecks as a reply create; no Watch is written when one fails. Source, pull
+request, filter, username and start can't be edited later.
 
 Each check reads the complete list once more. A match is any comment ID the
 Watch hasn't seen whose author the filter counts; every listed ID joins the seen
@@ -712,7 +716,15 @@ as usual. Damaged saved state follows the
 [resolution Watch rules](#github-review-discussion-resolution): its definition,
 filter, pins, seen set, batch or any progress field other than exactly what
 creation, a check or a delivery writes is skipped before grouping and never
-read, delivered, settled or rewritten; history keeps the newest 20 entries.
+read, delivered, settled or rewritten; history keeps the newest 20 entries. The
+last match, owed or already settled, names only comments the seen set holds and
+counts no more than it holds, since the check that matched them saw them all; a
+seen set that contradicts it is damaged, because the next check would count
+those comments again. Only an owed match must fit the frequency of today: a
+settled Continuous batch stays valid after an edit to Once. Unlike a resolution
+Watch, an agent's resume of a damaged comment Watch is refused at the proposal,
+so no card is made, and again at execution before and after its account proof;
+pause and removal still work.
 
 The match and its marked untrusted context name the repository, pull request,
 total count, check time, each kept comment's ID, creation time and link
@@ -723,6 +735,16 @@ reply, review or merge. Delivery proves the account again, reads no comment or
 username, and admits each batch once (`watch:<batch ID>`). Summaries and
 `watch_read` lists show only the repository and pull request; the filter and
 username appear only in the detail, the create and approval cards, as entered.
+
+A comment Watch's status shows only fixed server text, whatever its username,
+account or pull request. A check error shows exactly as a check writes it, such
+as a permission refusal or either 1,000-comment limit; any other saved text,
+which no check of this kind writes, shows as the generic read failure, so a
+failed check never looks healthy. A delivery detail shows, and is recorded in
+history, only when it is exactly a reason a delivery or its recovery writes; any
+other detail is dropped and its status kept, in the summary, in an outcome
+written to history (a pause included) and when a stored entry is shown. The
+saved progress and stored entry themselves are left as they are.
 
 Comment Watches share the pull request group's polling: after the shared account
 proof and pull request read, one list read serves every due comment Watch on

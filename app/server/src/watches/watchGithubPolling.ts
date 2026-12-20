@@ -823,7 +823,8 @@ async function checkGithubThreadResolutionRows(
 /** No new GitHub Watch read may leave before `until`; nothing was sent. */
 export class GithubWatchHold extends Error {
   constructor(readonly until: number) {
-    super("GitHub rate limited the check. It will retry later.");
+    // The throttle's own fixed text: shown and recorded like any other.
+    super(new WatchGithubError("throttled").message);
     this.name = "GithubWatchHold";
   }
 }

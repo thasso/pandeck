@@ -26,7 +26,11 @@ import {
 } from "../db/watchStore.ts";
 import { WATCH_USER, WATCH_USER_LOGIN } from "../githubGraphqlDocuments.ts";
 import { PULL_REQUEST_COMMENTS } from "../githubPullRequestCommentEvidence.ts";
-import { updateGithubSettings } from "../githubSettings.ts";
+import { githubRequest } from "../githubClient.ts";
+import {
+  githubConfigForRepo,
+  updateGithubSettings,
+} from "../githubSettings.ts";
 import { hub } from "../hub.ts";
 import {
   approvalForId,
@@ -37,6 +41,12 @@ import {
   runAutoApprovals,
   setApprovalBroadcastForTests,
 } from "../pendingApprovals.ts";
+import {
+  installRemoteGithub,
+  type RemoteGithubHandle,
+  type RemoteGithubResult,
+} from "../remoteGithub.ts";
+import { deferred } from "../test/fakeLoginHoldLink.ts";
 import { expectNoPrivateValues } from "../test/privateValues.ts";
 import { watchTools } from "../tools/watchTools.ts";
 import { validateClientMessage } from "../validateClientMessage.ts";
@@ -248,6 +258,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetGateway();
   hub.unregister(connection);
   connection.dispose();
   setApprovalBroadcastForTests(null);
@@ -649,6 +660,277 @@ it("a bots proposal reads only the account and pull request", async () => {
   expect(calls).toEqual(ALL_EXECUTION);
 });
 
+/** The gateway App route; the edge answers as the stubbed GitHub above. */
+let edgeHandle: RemoteGithubHandle | undefined;
+/** Runs before the edge forwards a request; may answer it instead. */
+let onEdge:
+  | ((
+      path: string,
+    ) =>
+      RemoteGithubResult | undefined | Promise<RemoteGithubResult | undefined>)
+  | undefined;
+const HOLD = "/repos/acme/hold";
+/** One edge send GitHub's gateway finds busy, after `effect` runs. */
+let busy: { path: string; effect: () => void; done: boolean } | undefined;
+
+/** Leaves client mode; the one `afterEach` runs it first. */
+function resetGateway() {
+  edgeHandle?.uninstall();
+  edgeHandle = undefined;
+  onEdge = undefined;
+  busy = undefined;
+}
+
+/** Client mode with an edge whose App covers `acme`, forwarding to `fetch`. */
+async function gateway(limits: { busyRetryMs?: number[]; inFlight?: number }) {
+  edgeHandle = installRemoteGithub(
+    {
+      async call(request) {
+        if (request.path === "/user/installations")
+          return {
+            ok: true,
+            answer: {
+              status: 200,
+              headers: {},
+              body: JSON.stringify({
+                installations: [
+                  {
+                    id: 1,
+                    account: { login: "acme" },
+                    repository_selection: "all",
+                  },
+                ],
+              }),
+              login: "octo",
+            },
+          };
+        const custom = await onEdge?.(request.path);
+        if (custom) return custom;
+        const answer = await fetch(`https://api.github.com${request.path}`, {
+          method: request.method,
+          ...(request.body === undefined
+            ? {}
+            : { body: JSON.stringify(request.body) }),
+        });
+        if (busy && !busy.done && calls.at(-1) === busy.path) {
+          busy.done = true;
+          busy.effect();
+          return { ok: false, code: "github_busy" };
+        }
+        return {
+          ok: true,
+          answer: {
+            status: answer.status,
+            headers: {},
+            body: await answer.text(),
+            login: "octo",
+          },
+        };
+      },
+    },
+    { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9, ...limits } },
+  );
+  edgeHandle.connected(true);
+  await vi.waitFor(() => {
+    const config = githubConfigForRepo("acme", "web");
+    expect(config).toHaveProperty("gateway");
+    expect(config).not.toHaveProperty("credential");
+  });
+  calls = [];
+}
+
+/** The first send of `path` (as `calls` names it) runs `effect`, then is busy once. */
+function busyOnce(path: string, effect: () => void) {
+  busy = { path, effect, done: false };
+}
+
+/** What a proposing caller can lose while its preview reads GitHub. */
+const PREVIEW_LOSSES = [
+  [
+    "the proposing session is archived",
+    () => sessionStore.setArchived(caller, true),
+    "can't use Watch tools",
+  ],
+  [
+    "the proposing session switches to Plan mode",
+    () =>
+      sessionStore.upsert({
+        id: caller,
+        harness: "pi",
+        agentType: "developer",
+        title: "GitHub comment session",
+        messageCount: 1,
+        mode: "plan",
+      }),
+    "Plan mode",
+  ],
+  [
+    "the target session is renamed",
+    () =>
+      sessionStore.upsert({
+        id: caller,
+        harness: "pi",
+        agentType: "developer",
+        title: "Renamed session",
+        messageCount: 1,
+      }),
+    "target session changed",
+  ],
+] as const;
+const PREVIEW_CUTS = [
+  ["the account read", 1],
+  ["the pull request read", 2],
+] as const;
+
+it.each(
+  PREVIEW_CUTS.flatMap(([read, cut]) =>
+    PREVIEW_LOSSES.map(
+      ([loss, lose, text]) => [loss, read, cut, lose, text] as const,
+    ),
+  ),
+)(
+  "a one-user proposal where %s during %s sends nothing after it and makes no card",
+  async (_loss, _read, cut, lose, text) => {
+    onPath = () => {
+      if (calls.length === cut) lose();
+    };
+    await expect(
+      manage!.execute({ request: TOOL_NAMED }, ctx()),
+    ).rejects.toThrow(text);
+    expect(calls).toHaveLength(cut);
+    expect(approvalsForSession(caller)).toEqual([]);
+  },
+);
+
+it("a one-user proposal whose expiry passes during the pull request read never looks the username up", async () => {
+  const real = Date.now.bind(Date);
+  const expiresAtMs = real() + 60_000;
+  onPath = (path) => {
+    if (path === PULL)
+      vi.spyOn(Date, "now").mockImplementation(() => real() + 120_000);
+  };
+  await expect(
+    manage!.execute({ request: { ...TOOL_NAMED, expiresAtMs } }, ctx()),
+  ).rejects.toThrow("expiry has passed");
+  expect(calls).toEqual(["/user", PULL]);
+  expect(approvalsForSession(caller)).toEqual([]);
+});
+
+it.each([
+  ["account", "/user", ["/user"]],
+  ["pull request", PULL, ["/user", PULL]],
+  ["username", USER, ["/user", PULL, USER]],
+] as const)(
+  "on the gateway, a one-user proposal whose caller is archived while its %s read is busy sends no retry and makes no card",
+  async (_name, path, expected) => {
+    await gateway({ busyRetryMs: [1] });
+    busyOnce(path, () => sessionStore.setArchived(caller, true));
+    await expect(
+      manage!.execute({ request: TOOL_NAMED }, ctx()),
+    ).rejects.toThrow("can't use Watch tools");
+    expect(calls).toEqual(expected);
+    expect(approvalsForSession(caller)).toEqual([]);
+  },
+);
+
+it.each(["/user", PULL, USER])(
+  "control: on the gateway, a live one-user proposal's busy %s read is retried once and it makes one card, reading no comment",
+  async (path) => {
+    await gateway({ busyRetryMs: [1] });
+    busyOnce(path, () => {});
+    await propose(TOOL_NAMED);
+    expect(calls.filter((sent) => sent === path)).toHaveLength(2);
+    expect(calls.filter((sent) => sent !== path)).toEqual(
+      ["/user", PULL, USER].filter((sent) => sent !== path),
+    );
+    expect(approvalsForSession(caller)).toHaveLength(1);
+  },
+);
+
+it.each(["archived", "live"] as const)(
+  "on the gateway, a proposal's account read waits in the queue and the caller is %s when the slot frees",
+  async (state) => {
+    await gateway({ inFlight: 1 });
+    const held = deferred<void>();
+    const started = deferred<void>();
+    onEdge = async (path): Promise<RemoteGithubResult | undefined> => {
+      if (path !== HOLD) return;
+      started.resolve();
+      await held.promise;
+      return {
+        ok: true,
+        answer: { status: 200, headers: {}, body: "{}", login: "octo" },
+      };
+    };
+    const holding = githubRequest(
+      githubConfigForRepo("acme", "web")!,
+      "GET",
+      HOLD,
+    ).catch(() => undefined);
+    await started.promise;
+    const proposing = manage!.execute({ request: TOOL_NAMED }, ctx()).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // Queued, not sent: the only slot is still taken.
+    expect(calls).toEqual([]);
+    if (state === "archived") sessionStore.setArchived(caller, true);
+    held.resolve();
+    await holding;
+    const error = await proposing;
+    if (state === "archived") {
+      expect(error).toBeInstanceOf(Error);
+      expect(calls).toEqual([]);
+      expect(approvalsForSession(caller)).toEqual([]);
+    } else {
+      expect(error).toBeUndefined();
+      expect(calls).toEqual(["/user", PULL, USER]);
+      expect(approvalsForSession(caller)).toHaveLength(1);
+    }
+  },
+);
+
+it("a proposal cancelled during the account read sends nothing after it and makes no card", async () => {
+  const controller = new AbortController();
+  onPath = () => {
+    if (calls.length === 1) controller.abort();
+  };
+  await expect(
+    manage!.execute(
+      { request: TOOL_NAMED },
+      { ...ctx(), signal: controller.signal },
+    ),
+  ).rejects.toThrow();
+  expect(calls).toEqual(["/user"]);
+  expect(approvalsForSession(caller)).toEqual([]);
+});
+
+it.each(PREVIEW_LOSSES)(
+  "a one-user proposal where %s during the username read, its final await, makes no card",
+  async (_loss, lose, text) => {
+    onPath = (path) => {
+      if (path === USER) lose();
+    };
+    await expect(
+      manage!.execute({ request: TOOL_NAMED }, ctx()),
+    ).rejects.toThrow(text);
+    expect(calls).toEqual(["/user", PULL, USER]);
+    expect(approvalsForSession(caller)).toEqual([]);
+  },
+);
+
+it("a bots proposal whose caller is archived during the pull request read, its final await, makes no card", async () => {
+  onPath = (path) => {
+    if (path === PULL) sessionStore.setArchived(caller, true);
+  };
+  await expect(
+    manage!.execute({ request: TOOL_CREATE }, ctx()),
+  ).rejects.toThrow("can't use Watch tools");
+  expect(calls).toEqual(["/user", PULL]);
+  expect(approvalsForSession(caller)).toEqual([]);
+});
+
 it.each([
   [
     "renamed away, so the name finds no one",
@@ -840,6 +1122,76 @@ it("watch_read lists the pull request, never the filter, username, account, node
   expectNoPrivateValues(detail.details, PRIVATE);
 });
 
+/** Rewrite a saved Watch's progress directly, as a restore would. */
+function restoreProgress(
+  id: string,
+  edit: (progress: Record<string, unknown>) => void,
+) {
+  const progress = structuredClone(
+    watchStore.get(id)!.progress,
+  ) as unknown as Record<string, unknown>;
+  edit(progress);
+  getDb()
+    .prepare("UPDATE session_watches SET progress_json = ? WHERE id = ?")
+    .run(JSON.stringify(progress), id);
+}
+
+/** Fixed check errors a comment Watch writes, each with common letters. */
+const FIXED_CHECK_ERRORS = [
+  "GitHub denied access. Check the connection and repository permissions.",
+  "This pull request has more comments than a Watch can check (at most 1,000).",
+  "This pull request has had more comments than a Watch can track (at most 1,000). Create a new Watch.",
+] as const;
+
+it.each(
+  ["a", "Watch", "Pull", "Request", "GitHub"].flatMap((login) =>
+    FIXED_CHECK_ERRORS.map((text) => [login, text] as const),
+  ),
+)(
+  "watch_read reports the failed check of a named %s Watch whose check failed with %s (F001)",
+  async (login, text) => {
+    named = { login: login.toLowerCase(), databaseId: NAMED_ID };
+    expect(
+      await create({ ...NAMED_FIELDS, authorLogin: login }),
+    ).toBeUndefined();
+    const { id } = only();
+    restoreProgress(id, (progress) => {
+      progress.checkError = text;
+      progress.failures = 1;
+    });
+    const listed = await read!.execute({}, ctx());
+    expect(listed.details).toMatchObject({
+      watches: [{ id, checkFailed: true }],
+    });
+  },
+);
+
+it.each([
+  ["the checking account's ID", "Account 42 lost access to acme/web."],
+  ["the checking account's login", "Octo lost access to acme/web."],
+  ["GitHub's own text", `GitHub said: ${SENTINEL}`],
+  ["the pull request node ID", `Pull request ${NODE} moved.`],
+  ["the named account's ID", `User ${NAMED_ID} left.`],
+  ["the configured username", `User ${NAMED} left.`],
+])(
+  "watch_read never shows a restored check error naming %s, and still reports the failed check (F002)",
+  async (_name, text) => {
+    expect(await create(NAMED_FIELDS)).toBeUndefined();
+    const { id } = only();
+    restoreProgress(id, (progress) => {
+      progress.checkError = text;
+      progress.failures = 1;
+    });
+    const listed = await read!.execute({}, ctx());
+    expect(listed.details).toMatchObject({
+      watches: [{ id, checkFailed: true }],
+    });
+    const detail = await read!.execute({ id }, ctx());
+    expect(JSON.stringify([listed, detail])).not.toContain(text);
+    expect(watchStore.get(id)!.progress.checkError).toBe(text);
+  },
+);
+
 it("an agent resume proves the Watch's own account again and never looks the username up, keeping the seen set", async () => {
   expect(await create(NAMED_FIELDS)).toBeUndefined();
   const { id } = only();
@@ -859,7 +1211,7 @@ it("an agent resume proves the Watch's own account again and never looks the use
   });
 });
 
-it.each([
+const RESUME_DAMAGE = [
   [
     "its author pin missing",
     (d: Record<string, unknown>) => delete d.authorAccountId,
@@ -882,32 +1234,103 @@ it.each([
     (d: Record<string, unknown>) =>
       void ((d.source as Record<string, unknown>).number = 2_147_483_648),
   ],
-])(
-  "an agent resume of a one-user Watch restored with %s is refused before any read and stays paused",
+] as const;
+
+/** Rewrite a saved Watch's definition directly, as a restore would. */
+function damageDefinition(
+  id: string,
+  damage: (definition: Record<string, unknown>) => void,
+) {
+  const definition = structuredClone(
+    watchStore.get(id)!.definition,
+  ) as unknown as Record<string, unknown>;
+  damage(definition);
+  getDb()
+    .prepare("UPDATE session_watches SET definition_json = ? WHERE id = ?")
+    .run(JSON.stringify(definition), id);
+}
+
+/** A paused one-user Watch, created and paused as the user would. */
+async function pausedNamed() {
+  expect(await create(NAMED_FIELDS)).toBeUndefined();
+  const { id } = only();
+  await changeWatch({ kind: "setPaused", id, paused: true }, () => false);
+  return id;
+}
+
+it.each(RESUME_DAMAGE)(
+  "an agent resume of a one-user Watch restored with %s is refused at proposal: no card and no read",
   async (_name, damage) => {
-    expect(await create(NAMED_FIELDS)).toBeUndefined();
-    const saved = only();
-    const definition = structuredClone(saved.definition) as unknown as Record<
-      string,
-      unknown
-    >;
-    damage(definition);
-    getDb()
-      .prepare("UPDATE session_watches SET definition_json = ? WHERE id = ?")
-      .run(JSON.stringify(definition), saved.id);
-    await changeWatch(
-      { kind: "setPaused", id: saved.id, paused: true },
-      () => false,
-    );
+    const id = await pausedNamed();
+    damageDefinition(id, damage);
     closeDb();
-    const { version } = watchStore.get(saved.id)!;
-    const card = await propose({ operation: "resume", id: saved.id, version });
+    const { version } = watchStore.get(id)!;
     calls = [];
-    expect((await approve(card)).card.status).toBe("failed");
+    await expect(
+      manage!.execute({ request: { operation: "resume", id, version } }, ctx()),
+    ).rejects.toThrow("saved progress can't be read");
+    expect(approvalsForSession(caller)).toEqual([]);
     expect(calls).toEqual([]);
-    expect(watchStore.get(saved.id)!.state).toBe("paused");
+    expect(watchStore.get(id)!.state).toBe("paused");
   },
 );
+
+it.each(RESUME_DAMAGE)(
+  "a valid agent resume proposal whose Watch is then restored with %s fails at execution before any read and stays paused",
+  async (_name, damage) => {
+    const id = await pausedNamed();
+    const { version } = watchStore.get(id)!;
+    const card = await propose({ operation: "resume", id, version });
+    damageDefinition(id, damage);
+    closeDb();
+    calls = [];
+    expect((await approve(card)).card.status).toBe("failed");
+    expect(approvalForId(card.id)?.error).toContain(
+      "saved progress can't be read",
+    );
+    expect(calls).toEqual([]);
+    expect(watchStore.get(id)!.state).toBe("paused");
+  },
+);
+
+it("a valid agent resume whose Watch is damaged during its account proof fails after the proof and stays paused", async () => {
+  const id = await pausedNamed();
+  const { version } = watchStore.get(id)!;
+  const card = await propose({ operation: "resume", id, version });
+  calls = [];
+  onPath = (path) => {
+    if (path === "/user")
+      damageDefinition(id, (d) => void delete d.authorAccountId);
+  };
+  expect((await approve(card)).card.status).toBe("failed");
+  expect(approvalForId(card.id)?.error).toContain(
+    "saved progress can't be read",
+  );
+  expect(calls).toEqual(["/user"]);
+  expect(watchStore.get(id)!.state).toBe("paused");
+});
+
+it("pause and removal of a damaged comment Watch are still proposed and run", async () => {
+  expect(await create(NAMED_FIELDS)).toBeUndefined();
+  const { id } = only();
+  damageDefinition(id, (d) => void delete d.authorAccountId);
+  const paused = await propose({
+    operation: "pause",
+    id,
+    version: watchStore.get(id)!.version,
+  });
+  calls = [];
+  expect((await approve(paused)).card.status).toBe("executed");
+  expect(watchStore.get(id)!.state).toBe("paused");
+  const removed = await propose({
+    operation: "delete",
+    id,
+    version: watchStore.get(id)!.version,
+  });
+  expect((await approve(removed)).card.status).toBe("executed");
+  expect(watchStore.get(id)).toBeUndefined();
+  expect(calls).toEqual([]);
+});
 
 it("an edit changes only the settings: the filter, username and seen set stay as created", async () => {
   expect(await create(NAMED_FIELDS)).toBeUndefined();
