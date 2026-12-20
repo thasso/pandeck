@@ -117,6 +117,11 @@ it("returns the busy week as one card and one independently specified digest", a
   expect(JSON.stringify(page.digest)).not.toContain("calendar/event?");
   expect(fake.calendarRequests).toHaveLength(1);
   const events = BUSY_WEEK_ALL_ELIGIBLE.length;
+  // Only events with a Meet lookup start a chain. The fixture puts
+  // conferenceData on rows 1..25 and 27, but not on all-day row 8 or the
+  // Zoom row 25; cancelled row 23 is not eligible; no row has a hangoutLink.
+  const lookups = 25 - 2 + 1 - 1;
+  expect(lookups).toBe(23);
   expect(page.report).toMatchObject({
     end: "end_of_range",
     firstMeet: "none",
@@ -124,8 +129,8 @@ it("returns the busy week as one card and one independently specified digest", a
     offset: 0,
     nextOffset: undefined,
     chains: {
-      started: events,
-      completed: events,
+      started: lookups,
+      completed: lookups,
       stopped: 0,
       failed: 0,
       discarded: 0,
@@ -454,7 +459,7 @@ describe("production Meet scheduling", () => {
     });
   });
 
-  it("reserves edge capacity across four variable-cost chains and returns a shorter page", async () => {
+  it("keeps four variable-cost chains inside the edge pool and returns a shorter page", async () => {
     const rows = meetRows(8);
     const ids = rows.map(({ id }) => id);
     const start = hold();
@@ -480,28 +485,94 @@ describe("production Meet scheduling", () => {
       await pagePromise;
     }
     const page = await pagePromise;
-    expect(checkPage(page)).toBe(5);
-    expect(page.card.events.map(({ id }) => id)).toEqual([
-      "e-0",
-      "e-1",
-      "e-2",
-      "e-3",
-      "e-4",
-    ]);
-    expect(fixture.started).toEqual(["e-0", "e-1", "e-2", "e-3", "e-4"]);
-    expect(ctx.policy.requestsRemaining()).toBe(135);
+    // The 8 chains need 746 requests, more than the pool's 549; how many
+    // complete depends on interleaving, so only invariants are asserted.
+    const remaining = ctx.policy.requestsRemaining();
+    const events = page.report.events;
+    expect(events).toBeGreaterThanOrEqual(1);
+    expect(events).toBeLessThan(rows.length);
+    expect(checkPage(page)).toBe(events);
+    expect(page.card.events.map(({ id }) => id)).toEqual(ids.slice(0, events));
+    for (const event of page.card.events) {
+      expect(event).not.toHaveProperty("meetDetailsNotLoaded");
+      expect(event.meetRecords).toHaveLength(1);
+    }
+    expect(remaining).toBeGreaterThanOrEqual(50);
     expect(fixture.inFlight).toBe(0);
+    const { chains } = page.report;
+    expect(chains.started).toBe(chains.completed + chains.stopped);
     expect(page.report).toMatchObject({
       end: "request_reservation",
       firstMeet: "none",
-      events: 5,
       chains: {
-        started: 5,
-        completed: 5,
-        discarded: 0,
-        meetRequests: 600 - 135 - fixture.calendarRequests.length,
+        failed: 0,
+        meetRequests: 600 - remaining - fixture.calendarRequests.length,
       },
     });
+  });
+
+  it("fits a live-shaped Meet week in one edge page under the 600 cap", async () => {
+    // Task-1693: the live busy week sent about 250 Meet requests, at most 28
+    // in one chain. Every row here has a Meet code, stricter than live.
+    const recorded = {
+      "e-3": 24,
+      "e-7": 24,
+      "e-12": 22,
+      "e-18": 20,
+      "e-22": 18,
+      "e-26": 16,
+      "e-30": 14,
+      "e-33": 10,
+      "e-35": 24,
+      "e-37": 10,
+    } as Record<string, number>;
+    const rows = meetRows(38);
+    const fake = calendarRangeFake({
+      rows,
+      records: Object.keys(recorded),
+      participants: (id) => recorded[id]!,
+    });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    const page = await read({}, ctx);
+    // Fake routes: a recorded chain costs P + 4 (records, participants, P
+    // sessions, transcripts, recordings); an unrecorded one costs 1.
+    const participants = Object.values(recorded);
+    const meetRequests =
+      participants.reduce((sum, p) => sum + p + 4, 0) +
+      (rows.length - participants.length);
+    expect(meetRequests).toBe(250);
+    expect(checkPage(page)).toBeUndefined();
+    expect(page.card.events.map(({ id }) => id)).toEqual(
+      rows.map(({ id }) => id),
+    );
+    expect(page.card.events.some((event) => event.meetDetailsNotLoaded)).toBe(
+      false,
+    );
+    expect(page.report).toMatchObject({
+      end: "end_of_range",
+      firstMeet: "none",
+      events: 38,
+      nextOffset: undefined,
+      chains: {
+        started: 38,
+        completed: 38,
+        stopped: 0,
+        failed: 0,
+        discarded: 0,
+        meetRequests,
+        maxChainRequests: 28,
+      },
+    });
+    expect(fake.calendarRequests).toHaveLength(1);
+    expect(600 - ctx.policy.requestsRemaining()).toBe(251);
+    const line = calendarCardLogLine(page.report, {
+      requests: 600 - ctx.policy.requestsRemaining(),
+      cap: 600,
+      digest: JSON.stringify(page.digest),
+      card: JSON.stringify(page.card),
+    });
+    console.info(`Live-shaped week log line: ${line}`);
   });
 
   it("does not apply the edge allotment to a local Meet chain", async () => {
@@ -1056,36 +1127,189 @@ describe("page-end report", () => {
     });
   });
 
-  it("ends on the edge request reservation under a 260-request cap", async () => {
+  it("ends on the edge request reservation under a 60-request cap", async () => {
     const fake = calendarRangeFake({ rows: meetRows(4) });
     fake.install();
     const ctx = testContext(undefined, true);
+    // 59 remain after the Calendar page: start 0 leaves 58 (floor 50), start
+    // 1 would leave 58 under its floor of 50 + 30.
     ctx.policy = edgeReadPolicy({
       signal: ctx.signal!,
-      maxRequests: 260,
+      maxRequests: 60,
       describeFailure: () => "fixed error",
     });
     const page = await read({}, ctx);
-    expect(checkPage(page)).toBe(2);
-    expect(fake.started).toEqual(["e-0", "e-1"]);
+    expect(checkPage(page)).toBe(1);
+    expect(fake.started).toEqual(["e-0"]);
     expect(page.card.events.every((event) => !event.meetDetailsNotLoaded)).toBe(
       true,
     );
     expect(page.report).toMatchObject({
       end: "request_reservation",
       firstMeet: "none",
-      events: 2,
+      events: 1,
       chains: {
-        started: 2,
-        completed: 2,
+        started: 1,
+        completed: 1,
         discarded: 0,
-        meetRequests: 2,
+        meetRequests: 1,
         maxChainRequests: 1,
       },
     });
-    expect(260 - ctx.policy.requestsRemaining()).toBe(
+    expect(60 - ctx.policy.requestsRemaining()).toBe(
       fake.calendarRequests.length + page.report.chains.meetRequests,
     );
+  });
+
+  it("settles events without a Meet lookup past the start budget, starting no chain", async () => {
+    const meet = meetRows(7);
+    const rows = [
+      ...meet.slice(0, 4),
+      timedCalendarRow("plain-4"),
+      timedCalendarRow("plain-5"),
+      meet[6]!,
+    ];
+    const gate = hold();
+    const fake = calendarRangeFake({
+      rows,
+      gate: (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? gate.promise
+          : Promise.resolve(),
+    });
+    fake.install();
+    const clock = controlledClock();
+    const result = read({}, testContext(), { ...clock, deadlineAt: 120_000 });
+    await vi.waitFor(() =>
+      expect(fake.started).toEqual(["e-0", "e-1", "e-2", "e-3"]),
+    );
+    clock.advanceTo(60_000);
+    gate.resolve();
+    const page = await result;
+    expect(checkPage(page)).toBe(6);
+    expect(page.card.events.map(({ id }) => id)).toEqual(
+      rows.slice(0, 6).map(({ id }) => id),
+    );
+    expect(page.card.events.some((event) => event.meetDetailsNotLoaded)).toBe(
+      false,
+    );
+    expect(fake.started).toEqual(["e-0", "e-1", "e-2", "e-3"]);
+    expect(page.report).toMatchObject({
+      end: "meet_start_budget",
+      firstMeet: "none",
+      events: 6,
+      nextOffset: 6,
+      chains: { started: 4, completed: 4, stopped: 0, discarded: 0 },
+    });
+  });
+
+  it("keeps a first event over the pool on the page without Meet details", async () => {
+    // e-0 costs 10; 59 remain after the Calendar page, so it may draw 9.
+    const fake = calendarRangeFake({ rows: meetRows(4), records: ["e-0"] });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    ctx.policy = edgeReadPolicy({
+      signal: ctx.signal!,
+      maxRequests: 60,
+      describeFailure: () => "fixed error",
+    });
+    const page = await read({}, ctx);
+    expect(checkPage(page)).toBe(1);
+    expect(page.card.events).toMatchObject([
+      { id: "e-0", meetRecords: [], meetDetailsNotLoaded: true },
+    ]);
+    expect(fake.started).toEqual(["e-0"]);
+    expect(page.report).toMatchObject({
+      end: "request_reservation",
+      firstMeet: "request_reservation",
+      events: 1,
+      chains: {
+        started: 1,
+        completed: 0,
+        stopped: 1,
+        failed: 0,
+        meetRequests: 9,
+      },
+    });
+    expect(ctx.policy.requestsRemaining()).toBe(50);
+  });
+
+  it("fetches a Calendar page after Meet chains drained the pool to its floor", async () => {
+    // e-0 costs 44 + 4 = 48 and e-1 costs 1: 99 − 49 leaves exactly 50.
+    let remainingAtFollowUp: number | undefined;
+    const ctx = testContext(undefined, true);
+    ctx.policy = edgeReadPolicy({
+      signal: ctx.signal!,
+      maxRequests: 100,
+      describeFailure: () => "fixed error",
+    });
+    const fake = calendarRangeFake({
+      rows: meetRows(4),
+      pageSize: 2,
+      records: ["e-0"],
+      participants: 44,
+      gate: async (url) => {
+        if (url.searchParams.has("pageToken"))
+          remainingAtFollowUp = ctx.policy.requestsRemaining();
+      },
+    });
+    fake.install();
+    const page = await read({}, ctx);
+    // Observed after the follow-up was counted: 50 remained before it.
+    expect(remainingAtFollowUp).toBe(49);
+    expect(fake.calendarRequests).toHaveLength(2);
+    expect(checkPage(page)).toBe(2);
+    expect(page.card.events.map(({ id }) => id)).toEqual(["e-0", "e-1"]);
+    expect(fake.started).toEqual(["e-0", "e-1"]);
+    expect(page.report).toMatchObject({
+      end: "request_reservation",
+      firstMeet: "none",
+      events: 2,
+      nextOffset: 2,
+      chains: { started: 2, completed: 2, meetRequests: 49 },
+    });
+    expect(ctx.policy.requestsRemaining()).toBe(49);
+  });
+
+  it("pages a pathological week of ceiling-cost chains to its end under the cap", async () => {
+    const rows = meetRows(16);
+    const ids = rows.map(({ id }) => id);
+    const fake = calendarRangeFake({ rows, records: ids, participants: 96 });
+    fake.install();
+    const seen: string[] = [];
+    let offset: number | undefined = 0;
+    for (let pages = 0; offset !== undefined && pages < ids.length; pages++) {
+      const ctx = testContext(undefined, true);
+      const before = fake.calendarRequests.length;
+      const page: Awaited<ReturnType<typeof read>> = await read(
+        { offset },
+        ctx,
+      );
+      expect(fake.calendarRequests.length - before).toBe(1);
+      const next = checkPage(page, offset);
+      const { report } = page;
+      const { chains } = report;
+      expect(ctx.policy.requestsRemaining()).toBeGreaterThanOrEqual(50);
+      expect(chains.meetRequests).toBeLessThanOrEqual(549);
+      expect(chains.maxChainRequests).toBeLessThanOrEqual(100);
+      expect(chains.failed).toBe(0);
+      expect(chains.started).toBe(
+        chains.completed + chains.stopped + chains.failed,
+      );
+      expect(report.events).toBeGreaterThanOrEqual(1);
+      if (next !== undefined)
+        expect(report).toMatchObject({
+          end: "request_reservation",
+          nextOffset: offset + report.events,
+        });
+      else expect(report.end).toBe("end_of_range");
+      for (const event of page.card.events.slice(1))
+        expect(event).not.toHaveProperty("meetDetailsNotLoaded");
+      seen.push(...page.card.events.map(({ id }) => id));
+      offset = next;
+    }
+    expect(offset).toBeUndefined();
+    expect(seen).toEqual(ids);
   });
 
   it("names both fitters when the card and the digest fail on the same event", async () => {

@@ -12,7 +12,9 @@ import {
   googleGetJson,
 } from "./googleApi.ts";
 import {
+  CALENDAR_MEET_CHAIN_REQUESTS,
   CALENDAR_MEET_CONCURRENCY,
+  CALENDAR_MEET_HEADROOM_REQUESTS,
   CALENDAR_MEET_LOOKAHEAD,
   CALENDAR_PAGE_REQUEST_RESERVE,
   CalendarChainStop,
@@ -26,14 +28,18 @@ import {
   meetRows,
   testContext,
 } from "./test/googleCalendarChainFixtures.ts";
-import { calendarRangeFake } from "./test/googleCalendarRangeFake.ts";
+import {
+  calendarRangeFake,
+  fakeMeetCode,
+} from "./test/googleCalendarRangeFake.ts";
 
 const options = {
   includeArtifacts: true,
   concurrency: 4,
   lookahead: 4,
-  allotment: 100,
+  ceiling: 100,
   reserve: 50,
+  headroom: 30,
   startBudgetMs: 60_000,
   cutoffAt: 90_000,
   start: 0,
@@ -48,6 +54,14 @@ describe("Meet chain scheduling", () => {
     expect(CALENDAR_PAGE_REQUEST_RESERVE).toBeGreaterThanOrEqual(
       EDGE_MAX_LIST_PAGES,
     );
+    expect(CALENDAR_MEET_CHAIN_REQUESTS).toBe(100);
+    // The youngest chain can start on a fresh 600-request edge call even
+    // after a timezone read and the first Calendar page.
+    expect(
+      CALENDAR_MEET_HEADROOM_REQUESTS * (CALENDAR_MEET_CONCURRENCY - 1) +
+        CALENDAR_PAGE_REQUEST_RESERVE +
+        2,
+    ).toBeLessThan(600);
   });
 
   it("runs four local chains before any completes; consumes and refills in order", async () => {
@@ -153,16 +167,56 @@ describe("Meet chain scheduling", () => {
     expect(chains.stats(0)).toMatchObject({ discarded: 1 });
   });
 
+  it("admits a fourth edge start with 300 requests left", async () => {
+    const rows = meetRows(4);
+    const gate = hold();
+    const fake = calendarRangeFake({ rows, gate: () => gate.promise });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    ctx.policy = edgeReadPolicy({
+      signal: ctx.signal!,
+      maxRequests: 300,
+      describeFailure: () => "fixed error",
+    });
+    const chains = createMeetChains(ctx, {
+      ...options,
+      ...controlledClock(),
+    });
+    try {
+      rows.forEach((row, i) => chains.offer(i, row));
+      // The youngest start needs 50 + 3 × 30 left after its first request.
+      await vi.waitFor(() =>
+        expect(fake.started).toEqual(["e-0", "e-1", "e-2", "e-3"]),
+      );
+      gate.resolve();
+      for (let i = 0; i < rows.length; i++)
+        expect(await chains.outcome(i)).toEqual({
+          kind: "enriched",
+          meetRecords: [],
+        });
+    } finally {
+      expect(await chains.close()).toBeUndefined();
+    }
+    expect(chains.stats(4)).toMatchObject({
+      started: 4,
+      completed: 4,
+      stopped: 0,
+      peak: 4,
+    });
+    expect(ctx.policy.requestsRemaining()).toBe(296);
+  });
+
   it("names a reservation refusal without changing the edge reservation", async () => {
     const rows = meetRows(2);
     const gate = hold();
     const fake = calendarRangeFake({ rows, gate: () => gate.promise });
     fake.install();
     const ctx = testContext(undefined, true);
-    // 249 leaves one 100-request allotment plus the 50 reserve, not two.
+    // 80 leaves 79 after a second start's first request, under its floor of
+    // 50 + 1 × 30; the first start needs only 50.
     ctx.policy = edgeReadPolicy({
       signal: ctx.signal!,
-      maxRequests: 249,
+      maxRequests: 80,
       describeFailure: () => "fixed error",
     });
     const chains = createMeetChains(ctx, {
@@ -193,6 +247,114 @@ describe("Meet chain scheduling", () => {
       maxChainRequests: 1,
     });
   });
+
+  it("stops a younger running chain at the pool floor, never the call", async () => {
+    const rows = meetRows(2);
+    const head = hold();
+    const fake = calendarRangeFake({
+      rows,
+      records: ["e-1"],
+      participants: 20,
+      gate: (url) =>
+        url.searchParams.get("filter")?.includes(fakeMeetCode(0))
+          ? head.promise
+          : Promise.resolve(),
+    });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    ctx.policy = edgeReadPolicy({
+      signal: ctx.signal!,
+      maxRequests: 100,
+      describeFailure: () => "fixed error",
+    });
+    const afterFailure = vi.fn(ctx.policy.afterFailure);
+    ctx.policy = { ...ctx.policy, afterFailure };
+    const chains = createMeetChains(ctx, {
+      ...options,
+      ...controlledClock(),
+    });
+    try {
+      rows.forEach((row, i) => chains.offer(i, row));
+      // e-1 (rank 1) costs 24 but may draw only while 80 remain after a
+      // request: from 99 down to 80, 19 requests.
+      await vi.waitFor(() => expect(ctx.policy.requestsRemaining()).toBe(80));
+      head.resolve();
+      expect(await chains.outcome(0)).toEqual({
+        kind: "enriched",
+        meetRecords: [],
+      });
+      expect(await chains.outcome(1)).toEqual({
+        kind: "notLoaded",
+        cause: "reservation",
+      });
+    } finally {
+      expect(await chains.close()).toBeUndefined();
+    }
+    expect(chains.stats(2)).toEqual({
+      started: 2,
+      completed: 1,
+      stopped: 1,
+      failed: 0,
+      discarded: 0,
+      peak: 2,
+      meetRequests: 20,
+      maxChainRequests: 19,
+    });
+    expect(ctx.policy.requestsRemaining()).toBe(80);
+    expect(ctx.policy.requestsRemaining()).toBeGreaterThanOrEqual(50);
+    expect(afterFailure).not.toHaveBeenCalled();
+    expect(fake.inFlight).toBe(0);
+  });
+
+  it("computes a chain's rank live, so it regains room when older chains end", async () => {
+    const rows = meetRows(2);
+    const younger = hold();
+    const fake = calendarRangeFake({
+      rows,
+      records: ["e-0", "e-1"],
+      participants: (id) => (id === "e-0" ? 15 : 6),
+      gate: (url) =>
+        url.pathname === "/v2/conferenceRecords" &&
+        url.searchParams.get("filter")?.includes(fakeMeetCode(1))
+          ? younger.promise
+          : Promise.resolve(),
+    });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    ctx.policy = edgeReadPolicy({
+      signal: ctx.signal!,
+      maxRequests: 100,
+      describeFailure: () => "fixed error",
+    });
+    const chains = createMeetChains(ctx, {
+      ...options,
+      ...controlledClock(),
+    });
+    try {
+      rows.forEach((row, i) => chains.offer(i, row));
+      // e-1's first request is admitted at rank 1 and held; e-0 costs 19.
+      expect(await chains.outcome(0)).toMatchObject({ kind: "enriched" });
+      expect(ctx.policy.requestsRemaining()).toBe(80);
+      // Its next request leaves 79: under the rank-1 floor of 80, above the
+      // rank-0 floor of 50 it now has.
+      younger.resolve();
+      const outcome = await chains.outcome(1);
+      expect(outcome).toMatchObject({ kind: "enriched" });
+      expect(outcome.kind === "enriched" && outcome.meetRecords).toHaveLength(
+        1,
+      );
+    } finally {
+      expect(await chains.close()).toBeUndefined();
+    }
+    expect(chains.stats(2)).toMatchObject({
+      started: 2,
+      completed: 2,
+      stopped: 0,
+      meetRequests: 29,
+      maxChainRequests: 19,
+    });
+    expect(ctx.policy.requestsRemaining()).toBe(71);
+  });
 });
 
 describe("chain policy", () => {
@@ -203,7 +365,8 @@ describe("chain policy", () => {
     const reason = new Error("caller gone");
     call.abort(reason);
     const wrapped = chainContext(testContext(call), {
-      allotment: Infinity,
+      ceiling: Infinity,
+      floor: () => 0,
       controller: new AbortController(),
     });
     await expect(
@@ -220,7 +383,11 @@ describe("chain policy", () => {
     const afterFailure = vi.fn(ctx.policy.afterFailure);
     ctx.policy = { ...ctx.policy, afterFailure };
     const controller = new AbortController();
-    const wrapped = chainContext(ctx, { allotment: 1, controller });
+    const wrapped = chainContext(ctx, {
+      ceiling: 1,
+      floor: () => 50,
+      controller,
+    });
     const fetch = vi.fn(async () => Response.json({ conferenceRecords: [] }));
     vi.stubGlobal("fetch", fetch);
     const list = () =>
@@ -239,35 +406,43 @@ describe("chain policy", () => {
     expect(ctx.policy.requestsRemaining()).toBe(598);
   });
 
-  it("never reclassifies a Google failure when a cutoff fires", () => {
-    const controller = new AbortController();
-    const ctx = testContext(undefined, true);
-    const wrapped = chainContext(ctx, { allotment: 100, controller });
-    const stop = new CalendarChainStop("cutoff");
-    controller.abort(stop);
-    for (const err of [
-      new GoogleHttpError("meet", 401, "{}"),
-      new GoogleHttpError(
-        "meet",
-        403,
-        '{"error":{"errors":[{"reason":"insufficientPermissions"}]}}',
-      ),
-      new GoogleAnswerError(),
-      new GoogleTooLargeError(),
-      new GoogleFileTooLargeError(),
-      new GoogleReadRefusal("input", "fixture"),
-    ]) {
-      err.cause = stop;
-      err.name = "AbortError";
-      expect(wrapped.isLocalStop(err)).toBe(false);
-    }
-  });
+  it.each(["cutoff", "reserve"] as const)(
+    "never reclassifies a Google failure when a %s stop fires",
+    (reason) => {
+      const controller = new AbortController();
+      const ctx = testContext(undefined, true);
+      const wrapped = chainContext(ctx, {
+        ceiling: 100,
+        floor: () => 50,
+        controller,
+      });
+      const stop = new CalendarChainStop(reason);
+      controller.abort(stop);
+      for (const err of [
+        new GoogleHttpError("meet", 401, "{}"),
+        new GoogleHttpError(
+          "meet",
+          403,
+          '{"error":{"errors":[{"reason":"insufficientPermissions"}]}}',
+        ),
+        new GoogleAnswerError(),
+        new GoogleTooLargeError(),
+        new GoogleFileTooLargeError(),
+        new GoogleReadRefusal("input", "fixture"),
+      ]) {
+        err.cause = stop;
+        err.name = "AbortError";
+        expect(wrapped.isLocalStop(err)).toBe(false);
+      }
+    },
+  );
 
   it("rethrows a caller abort from transcript entries instead of recording a text preview", async () => {
     const call = new AbortController();
     const reason = new Error("caller gone");
     const { context } = chainContext(testContext(call), {
-      allotment: Infinity,
+      ceiling: Infinity,
+      floor: () => 0,
       controller: new AbortController(),
     });
     const describeFailure = vi.fn(context.policy.describeFailure);
@@ -334,7 +509,8 @@ describe("chain policy", () => {
           },
         };
         const wrapped = chainContext(ctx, {
-          allotment: Infinity,
+          ceiling: Infinity,
+          floor: () => 0,
           controller: chain,
         });
         const read = googleGetJson(

@@ -7,7 +7,9 @@ vi.mock("../../googleSettings.ts", () => ({
 vi.mock("../../userProfile.ts", () => ({
   userTimeZone: () => "Europe/Berlin",
 }));
-vi.mock("../../googleWorkspaceLinking.ts", () => ({
+// Partial: the scheduler's real `meetLookupCode` decides which events start a chain.
+vi.mock("../../googleWorkspaceLinking.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../googleWorkspaceLinking.ts")>()),
   findMeetRecordsForCalendarEvent: vi.fn(async () => []),
 }));
 
