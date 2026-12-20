@@ -181,6 +181,8 @@ const MESSAGES = {
     "GitHub returned an incomplete or inconsistent list of this pull request's comments.",
   prCommentLimit:
     "This pull request has more comments than a Watch can check (at most 1,000).",
+  prCommentTracked:
+    "This pull request has had more comments than a Watch can track (at most 1,000). Create a new Watch.",
   invalidUser:
     "The GitHub username isn't valid: use 1 to 39 letters, digits, hyphens or underscores.",
   userEvidence:

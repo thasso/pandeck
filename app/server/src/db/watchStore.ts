@@ -10,6 +10,7 @@ import {
   type GithubPullRequestWatchSource,
   type GithubReviewThreadReplyWatchSource,
   type GithubReviewThreadResolvedWatchSource,
+  type GithubPullRequestCommentWatchSource,
   type GithubReviewWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
@@ -40,6 +41,15 @@ import {
   threadResolutionClaimsOwed,
   threadResolutionStatus,
 } from "../watches/watchGithubThreadResolution.ts";
+import {
+  publicPullRequestCommentLocator,
+  publicPullRequestCommentProgress,
+  publicPullRequestCommentSource,
+  pullRequestCommentClaimsOwed,
+  pullRequestCommentStatus,
+  savedPullRequestCommentBatch,
+  savedPullRequestCommentState,
+} from "../watches/watchGithubPullRequestComments.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
@@ -112,6 +122,16 @@ export type GithubThreadResolutionWatchCursor = {
   resolved: boolean;
   closing?: "merged" | "closed";
 };
+/**
+ * A pull request comment Watch's progress (`docs/watches.md`): every general
+ * comment ID its creation and checks have seen, by any author, ascending and
+ * unique, at most 1,000, never evicted. `closing` as for
+ * {@link GithubReviewWatchCursor}.
+ */
+export type GithubPullRequestCommentWatchCursor = {
+  comments: number[];
+  closing?: "merged" | "closed";
+};
 export type WatchCursor =
   | JiraWatchCursor
   | SlackWatchCursor
@@ -119,7 +139,8 @@ export type WatchCursor =
   | GithubCiWatchCursor
   | GithubReviewWatchCursor
   | GithubThreadReplyWatchCursor
-  | GithubThreadResolutionWatchCursor;
+  | GithubThreadResolutionWatchCursor
+  | GithubPullRequestCommentWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -196,6 +217,19 @@ export type GithubThreadResolutionWatchDefinition = DefinitionSettings & {
   threadId: string;
 };
 
+/**
+ * Like {@link GithubWatchDefinition}, for new general comments on that pull
+ * request, plus, only for `authors: "user"`, the account ID the named
+ * username had at creation, never the checking account's. Private, like the
+ * other pins: never in a summary, detail, card, history, log or prompt.
+ */
+export type GithubPullRequestCommentWatchDefinition = DefinitionSettings & {
+  source: GithubPullRequestCommentWatchSource;
+  authority: GithubWatchAuthority;
+  pullRequestNodeId: string;
+  authorAccountId?: number;
+};
+
 export type WatchDefinition =
   | JiraWatchDefinition
   | SlackWatchDefinition
@@ -203,7 +237,8 @@ export type WatchDefinition =
   | GithubCiWatchDefinition
   | GithubReviewWatchDefinition
   | GithubThreadReplyWatchDefinition
-  | GithubThreadResolutionWatchDefinition;
+  | GithubThreadResolutionWatchDefinition
+  | GithubPullRequestCommentWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -283,6 +318,16 @@ export type GithubThreadResolutionWatchRecord = WatchRecord & {
   progress: Progress & { cursor: GithubThreadResolutionWatchCursor };
 };
 
+/**
+ * A pull request comment Watch's record. Its saved state is typed but
+ * unchecked: every consumer reads it strictly
+ * (`watchGithubPullRequestComments.ts`) first.
+ */
+export type GithubPullRequestCommentWatchRecord = WatchRecord & {
+  definition: GithubPullRequestCommentWatchDefinition;
+  progress: Progress & { cursor: GithubPullRequestCommentWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -350,6 +395,13 @@ export function isGithubThreadResolutionWatch(
   return row.definition.source.kind === "githubReviewThreadResolved";
 }
 
+/** A pull request comment Watch, by its source alone, like a review Watch. */
+export function isGithubPullRequestCommentWatch(
+  row: WatchRecord,
+): row is GithubPullRequestCommentWatchRecord {
+  return row.definition.source.kind === "githubPullRequestComment";
+}
+
 /** Any kind of GitHub Watch: all poll, hold and deliver on one arm. */
 export function isGithubSourceWatch(
   row: WatchRecord,
@@ -358,13 +410,15 @@ export function isGithubSourceWatch(
   | GithubCiWatchRecord
   | GithubReviewWatchRecord
   | GithubThreadReplyWatchRecord
-  | GithubThreadResolutionWatchRecord {
+  | GithubThreadResolutionWatchRecord
+  | GithubPullRequestCommentWatchRecord {
   return (
     isGithubWatch(row) ||
     isGithubCiWatch(row) ||
     isGithubReviewWatch(row) ||
     isGithubThreadReplyWatch(row) ||
-    isGithubThreadResolutionWatch(row)
+    isGithubThreadResolutionWatch(row) ||
+    isGithubPullRequestCommentWatch(row)
   );
 }
 
@@ -539,13 +593,15 @@ function createGithub(
     | GithubCiWatchDefinition
     | GithubReviewWatchDefinition
     | GithubThreadReplyWatchDefinition
-    | GithubThreadResolutionWatchDefinition,
+    | GithubThreadResolutionWatchDefinition
+    | GithubPullRequestCommentWatchDefinition,
   cursor:
     | GithubWatchCursor
     | GithubCiWatchCursor
     | GithubReviewWatchCursor
     | GithubThreadReplyWatchCursor
-    | GithubThreadResolutionWatchCursor,
+    | GithubThreadResolutionWatchCursor
+    | GithubPullRequestCommentWatchCursor,
   now: number,
   nextCheckAtMs: number,
   match?: WatchMatchBatch,
@@ -575,7 +631,9 @@ function createGithub(
  * what its kind writes (`savedThreadResolutionState`), its delivery status
  * included, before the write as after it: a damaged state stays unrecorded
  * when a pause or expiry changes only the state around it. Its status is
- * recorded without text naming a pin (`threadResolutionStatus`).
+ * recorded without text naming a pin (`threadResolutionStatus`). A pull
+ * request comment Watch is recorded the same way, by its own checks
+ * (`savedPullRequestCommentState`, `pullRequestCommentStatus`).
  */
 function recordHistory(
   id: string,
@@ -584,17 +642,25 @@ function recordHistory(
 ): void {
   const { source } = saved.definition;
   const resolution = source.kind === "githubReviewThreadResolved";
+  const comments = source.kind === "githubPullRequestComment";
   if (
-    resolution &&
+    (resolution || comments) &&
     [saved, ...(before ? [before] : [])].some(
       (state) =>
         "error" in
-        savedThreadResolutionState(
-          state as Pick<
-            GithubThreadResolutionWatchRecord,
-            "state" | "definition"
-          > & { progress: unknown },
-        ),
+        (resolution
+          ? savedThreadResolutionState(
+              state as Pick<
+                GithubThreadResolutionWatchRecord,
+                "state" | "definition"
+              > & { progress: unknown },
+            )
+          : savedPullRequestCommentState(
+              state as Pick<
+                GithubPullRequestCommentWatchRecord,
+                "state" | "definition"
+              > & { progress: unknown },
+            )),
     )
   )
     return;
@@ -606,13 +672,19 @@ function recordHistory(
           saved.definition as GithubThreadResolutionWatchDefinition,
           progress.delivery,
         )
-      : progress.delivery;
+      : comments && progress.delivery
+        ? pullRequestCommentStatus(
+            saved.definition as GithubPullRequestCommentWatchDefinition,
+            progress.delivery,
+          )
+        : progress.delivery;
   const batch = progress.lastMatch;
   if (!batch) return;
   if (
     source.kind === "githubPullRequestReview" ||
     source.kind === "githubReviewThreadReply" ||
-    source.kind === "githubReviewThreadResolved"
+    source.kind === "githubReviewThreadResolved" ||
+    source.kind === "githubPullRequestComment"
   ) {
     // Before any lookup: a restored ID no check writes isn't even bindable.
     if (
@@ -620,11 +692,17 @@ function recordHistory(
         ? !savedReviewBatch(source, batch, "pending")
         : source.kind === "githubReviewThreadReply"
           ? !savedThreadReplyBatch(source, batch, "pending")
-          : !savedThreadResolutionBatch(
-              saved.definition as GithubThreadResolutionWatchDefinition,
-              batch,
-              "pending",
-            )
+          : source.kind === "githubReviewThreadResolved"
+            ? !savedThreadResolutionBatch(
+                saved.definition as GithubThreadResolutionWatchDefinition,
+                batch,
+                "pending",
+              )
+            : !savedPullRequestCommentBatch(
+                saved.definition as GithubPullRequestCommentWatchDefinition,
+                batch,
+                "pending",
+              )
     )
       return;
     if (batch.id === previous) {
@@ -792,9 +870,12 @@ export function watchExpired(row: WatchRecord, now: number): boolean {
   // create or edit writes it, never coerced. Anything else neither throws
   // nor ends the Watch here: its own saved-state check fails it alone,
   // before any read, resume or delivery (`savedThreadReplyState`), and so
-  // does a discussion resolution Watch's (`savedThreadResolutionState`).
+  // does a discussion resolution Watch's (`savedThreadResolutionState`) and
+  // a pull request comment Watch's (`savedPullRequestCommentState`).
   if (
-    (isGithubThreadReplyWatch(row) || isGithubThreadResolutionWatch(row)) &&
+    (isGithubThreadReplyWatch(row) ||
+      isGithubThreadResolutionWatch(row) ||
+      isGithubPullRequestCommentWatch(row)) &&
     !savedMs(expiry)
   )
     return false;
@@ -821,21 +902,29 @@ export function effectiveWatchState(
 export function hasPending(row: WatchRecord): boolean {
   return isGithubThreadResolutionWatch(row)
     ? threadResolutionClaimsOwed(row.progress)
-    : watchHasPendingMatch(row.progress);
+    : isGithubPullRequestCommentWatch(row)
+      ? pullRequestCommentClaimsOwed(row.progress)
+      : watchHasPendingMatch(row.progress);
 }
 
 /**
  * The progress a scheduler pass, delivery, expiry or approval may act on. A
  * discussion resolution Watch has one only while its whole saved state is
  * exactly what its kind writes (`savedThreadResolutionState`); a damaged one
- * has none, so nothing schedules, delivers, settles or rewrites it. Other
+ * has none, so nothing schedules, delivers, settles or rewrites it, and so
+ * does a pull request comment Watch (`savedPullRequestCommentState`). Other
  * kinds keep their own checks.
  */
 export function usableProgress(row: WatchRecord): Progress | undefined {
-  return isGithubThreadResolutionWatch(row) &&
-    "error" in savedThreadResolutionState(row)
-    ? undefined
-    : row.progress;
+  if (isGithubThreadResolutionWatch(row))
+    return "error" in savedThreadResolutionState(row)
+      ? undefined
+      : row.progress;
+  if (isGithubPullRequestCommentWatch(row))
+    return "error" in savedPullRequestCommentState(row)
+      ? undefined
+      : row.progress;
+  return row.progress;
 }
 
 /** A full commit SHA exactly as a check writes it: 40 lowercase hex. */
@@ -914,6 +1003,12 @@ function publicMatch(
       batch,
       delivery === "keep" ? "history" : "pending",
     );
+  if (source.kind === "githubPullRequestComment")
+    return savedPullRequestCommentBatch(
+      definition as GithubPullRequestCommentWatchDefinition,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
   const { id, count, matchedAtMs } = batch;
   const facts =
     typeof id === "string" &&
@@ -925,11 +1020,13 @@ function publicMatch(
     reviews?: unknown;
     threadReplies?: unknown;
     threadResolution?: unknown;
+    prComments?: unknown;
   };
   if (
     foreign.reviews !== undefined ||
     foreign.threadReplies !== undefined ||
-    foreign.threadResolution !== undefined
+    foreign.threadResolution !== undefined ||
+    foreign.prComments !== undefined
   )
     return;
   const ref: unknown = batch.pullRequest;
@@ -959,6 +1056,8 @@ function publicProgress(
 > {
   if (isGithubThreadResolutionWatch(row))
     return publicThreadResolutionProgress(row);
+  if (isGithubPullRequestCommentWatch(row))
+    return publicPullRequestCommentProgress(row);
   const { definition, progress } = row;
   const lastMatch =
     progress.lastMatch && publicMatch(definition, progress.lastMatch, "drop");
@@ -976,11 +1075,12 @@ function publicProgress(
 function summaryOf(row: WatchRecord): WatchSummary {
   const { id, sessionId, state, definition } = row;
   const source = definition.source;
-  // A review discussion or discussion resolution Watch shows only rebuilt
-  // scalars, damaged or not.
+  // A review discussion, discussion resolution or pull request comment
+  // Watch shows only rebuilt scalars, damaged or not.
   const { name, frequency, expiresAtMs } =
     source.kind === "githubReviewThreadReply" ||
-    source.kind === "githubReviewThreadResolved"
+    source.kind === "githubReviewThreadResolved" ||
+    source.kind === "githubPullRequestComment"
       ? publicThreadReplySettings(definition)
       : definition;
   return {
@@ -1010,12 +1110,15 @@ function summaryOf(row: WatchRecord): WatchSummary {
               ? publicThreadReplyLocator(source)
               : source.kind === "githubReviewThreadResolved"
                 ? publicThreadResolutionLocator(source)
-                : // A pull request state or review Watch: its pull request.
-                  {
-                    kind: source.kind,
-                    repo: source.repo,
-                    number: source.number,
-                  },
+                : source.kind === "githubPullRequestComment"
+                  ? // Its pull request alone, never its author filter.
+                    publicPullRequestCommentLocator(source)
+                  : // A pull request state or review Watch: its pull request.
+                    {
+                      kind: source.kind,
+                      repo: source.repo,
+                      number: source.number,
+                    },
     frequency,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     ...publicProgress(row),
@@ -1050,9 +1153,9 @@ function detail(id: string): WatchDetail | null {
     return match ? [match] : [];
   });
   const { definition } = row;
-  // A review discussion or discussion resolution Watch's own fields only,
-  // rebuilt from scalars: nothing else stored, its pins included, reaches a
-  // client.
+  // A review discussion, discussion resolution or pull request comment
+  // Watch's own fields only, rebuilt from scalars: nothing else stored, its
+  // pins included, reaches a client.
   const { name, frequency, expiresAtMs, source, prompt } =
     definition.source.kind === "githubReviewThreadReply"
       ? {
@@ -1064,7 +1167,12 @@ function detail(id: string): WatchDetail | null {
             ...publicThreadReplySettings(definition),
             source: publicThreadResolutionSource(definition.source),
           }
-        : { ...definition, prompt: definition.reaction.prompt };
+        : definition.source.kind === "githubPullRequestComment"
+          ? {
+              ...publicThreadReplySettings(definition),
+              source: publicPullRequestCommentSource(definition.source),
+            }
+          : { ...definition, prompt: definition.reaction.prompt };
   return {
     id,
     version: row.version,

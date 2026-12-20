@@ -7,10 +7,12 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  GITHUB_COMMENT_AUTHORS,
   GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubCiEventHolds,
   githubCommitHref,
+  githubIssueCommentHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewEventHolds,
@@ -22,6 +24,7 @@ import {
   GITHUB_GRAPHQL_INT_MAX,
   isGithubThreadPullNumber,
   isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
@@ -324,6 +327,57 @@ describe("GitHub review discussion helpers", () => {
       expect(githubReviewCommentHref("acme/web", 7, id)).toBeUndefined();
     expect(githubReviewCommentHref("acme/../web", 7, 9)).toBeUndefined();
     expect(githubReviewCommentHref("acme/web", 0, 9)).toBeUndefined();
+  });
+});
+
+describe("GitHub pull request comment helpers", () => {
+  it("offers exactly everyone, bots and one user, never an implicit default", () => {
+    expect(GITHUB_COMMENT_AUTHORS).toEqual(["all", "bots", "user"]);
+  });
+
+  it("takes a bare GitHub username of 1 to 39 characters, never an @, a link or padding", () => {
+    for (const login of [
+      "a",
+      "Ada-Lovelace",
+      "dependabot",
+      "a_b",
+      "a".repeat(39),
+    ])
+      expect([login, isGithubWatchLogin(login)]).toEqual([login, true]);
+    for (const bad of [
+      "",
+      "@ada",
+      " ada",
+      "ada ",
+      "-ada",
+      "ada-",
+      "_ada",
+      "a".repeat(40),
+      "ada lovelace",
+      "https://github.com/ada",
+      "ada/web",
+      "ada\n",
+      "äda",
+      9001,
+      null,
+    ])
+      expect([bad, isGithubWatchLogin(bad)]).toEqual([bad, false]);
+  });
+
+  it("links a general comment as its pull request's issuecomment anchor, large IDs exactly, and nothing unsafe", () => {
+    expect(githubIssueCommentHref("acme/web", 7, 101)).toBe(
+      "https://github.com/acme/web/pull/7#issuecomment-101",
+    );
+    expect(githubIssueCommentHref("acme/web", 7, Number.MAX_SAFE_INTEGER)).toBe(
+      `https://github.com/acme/web/pull/7#issuecomment-${Number.MAX_SAFE_INTEGER}`,
+    );
+    for (const id of [0, -1, 1.5, "9", Number.MAX_SAFE_INTEGER + 1, null])
+      expect(githubIssueCommentHref("acme/web", 7, id)).toBeUndefined();
+    expect(githubIssueCommentHref("acme/../web", 7, 9)).toBeUndefined();
+    expect(
+      githubIssueCommentHref("https://github.com/acme/web", 7, 9),
+    ).toBeUndefined();
+    expect(githubIssueCommentHref("acme/web", 0, 9)).toBeUndefined();
   });
 });
 

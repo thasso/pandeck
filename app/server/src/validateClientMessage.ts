@@ -58,6 +58,7 @@ import {
   githubWatchStartAllowed,
   isGithubThreadPullNumber,
   isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -323,6 +324,15 @@ const GITHUB_THREAD_REPLY_CREATE_KEYS = new Set([
   "rootCommentId",
   "start",
 ]);
+const GITHUB_COMMENT_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "authors",
+  "authorLogin",
+  "start",
+]);
 const MERGED_BUILD_CREATE_KEYS = new Set([
   ...CREATE_SETTINGS,
   "source",
@@ -339,6 +349,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const review = command.source === "githubPullRequestReview";
   const thread = command.source === "githubReviewThreadReply";
   const resolution = command.source === "githubReviewThreadResolved";
+  const comment = command.source === "githubPullRequestComment";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -348,20 +359,23 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !review &&
     !thread &&
     !resolution &&
+    !comment &&
     !mergedBuild
   )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : thread || resolution
-      ? GITHUB_THREAD_REPLY_CREATE_KEYS
-      : ci
-        ? GITHUB_CI_CREATE_KEYS
-        : github || review
-          ? GITHUB_CREATE_KEYS
-          : slack
-            ? SLACK_CREATE_KEYS
-            : JIRA_CREATE_KEYS;
+    : comment
+      ? GITHUB_COMMENT_CREATE_KEYS
+      : thread || resolution
+        ? GITHUB_THREAD_REPLY_CREATE_KEYS
+        : ci
+          ? GITHUB_CI_CREATE_KEYS
+          : github || review
+            ? GITHUB_CREATE_KEYS
+            : slack
+              ? SLACK_CREATE_KEYS
+              : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -393,6 +407,18 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         githubWatchSha(command.sha) !== undefined) &&
       GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
       (command.start === "now" || command.start === "includeCurrent")
+    );
+  // An explicit author filter, never broadened: a username only with, and
+  // always with, one user's comments.
+  if (comment)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadResolutionPullNumber(command.number) &&
+      (command.authors === "user"
+        ? isGithubWatchLogin(command.authorLogin)
+        : (command.authors === "all" || command.authors === "bots") &&
+          !("authorLogin" in command)) &&
+      command.start === "now"
     );
   if (resolution)
     return (
