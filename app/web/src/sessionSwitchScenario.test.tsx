@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "@assistant/shared";
 import { describeTimelineCache } from "@assistant/shared/runtime";
+import { bodyContentHash } from "@assistant/shared/session";
 import type { SessionTimelineCacheRecord } from "./lib/sessionTimelineCache.ts";
 
 /**
@@ -186,6 +187,65 @@ function windowedSnapshot(
   };
 }
 
+const OUTPUT = {
+  entryId: "result",
+  blockIndex: 0,
+  kind: "toolOutput",
+} as const;
+
+function lazyOutputSnapshot(sessionId: string, full: string) {
+  const msg = windowedSnapshot(sessionId, 0);
+  msg.snapshot.timeline = [
+    {
+      id: OUTPUT.entryId,
+      seq: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      type: "message",
+      role: "toolResult",
+      toolCallId: "call",
+      content: [
+        {
+          type: "text",
+          text: full.slice(0, 8),
+          lazy: {
+            ...OUTPUT,
+            contentHash: bodyContentHash(full),
+            fullLength: full.length,
+            previewLength: 8,
+          },
+        },
+      ],
+    },
+  ];
+  return msg;
+}
+
+const outputReads = (socket: ScenarioSocket) =>
+  socket.sent.filter((msg) => msg.type === "loadTimelineBlock");
+
+const loadOutput = () =>
+  actions!.loadTimelineBlock(OUTPUT.entryId, OUTPUT.blockIndex, OUTPUT.kind);
+
+function answerOutput(
+  socket: ScenarioSocket,
+  sessionId: string,
+  content: string,
+) {
+  socket.receive({
+    type: "timelineBlockLoaded",
+    sessionId,
+    ...OUTPUT,
+    content,
+  });
+}
+
+function currentOutput() {
+  const row = uiState!.timeline[0];
+  const block = row?.type === "message" ? row.content[0] : undefined;
+  if (block?.type !== "text") throw new Error("Missing tool output");
+  return block;
+}
+
 /** An accepted base plus one new entry, with the server's whole-range check. */
 function appendTo(base: SessionTimelineCacheRecord) {
   const start = base.descriptor.startIndex + base.descriptor.entryCount;
@@ -272,6 +332,192 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("durable block reuse across sessions", () => {
+  it("keeps the active body and pending read through byte pressure, then reads an evicted ref once on reopen", async () => {
+    const socket = await connect();
+    const full = "x".repeat(768 * 1024);
+    const a = lazyOutputSnapshot("s-a", full);
+    const b = lazyOutputSnapshot("s-b", full);
+    await act(async () => socket.receive(a));
+    await act(async () => loadOutput());
+    await act(async () => answerOutput(socket, "s-a", full));
+    const hydrated = currentOutput();
+    expect(hydrated.text).toBe(full);
+    expect(hydrated.lazy).toBeUndefined();
+
+    // Late answers still belong to their own session. Enough cache pressure
+    // to evict A must not strip its currently rendered body.
+    await act(async () => {
+      answerOutput(socket, "s-b", full);
+      answerOutput(socket, "s-c", full);
+    });
+    expect(currentOutput()).toBe(hydrated);
+    await act(async () => socket.receive(a));
+    expect(currentOutput().text).toBe(full);
+    expect(currentOutput().lazy).toBeUndefined();
+
+    // A real switch discards A's reducer-held view. B can replay its answer.
+    await act(async () => socket.receive(b));
+    await act(async () => loadOutput());
+    expect(outputReads(socket)).toHaveLength(1);
+    expect(currentOutput().lazy).toBeUndefined();
+    await act(async () => socket.receive(a));
+    await act(async () => loadOutput());
+    expect(outputReads(socket)).toHaveLength(2);
+    expect(currentOutput().lazy).toBeDefined();
+
+    await act(async () => {
+      answerOutput(socket, "s-d", full);
+      answerOutput(socket, "s-e", full);
+      loadOutput();
+    });
+    expect(outputReads(socket)).toHaveLength(2);
+    await act(async () => answerOutput(socket, "s-a", full));
+    expect(currentOutput().text).toBe(full);
+    expect(currentOutput().lazy).toBeUndefined();
+  });
+
+  it("settles a scheduled retry on oversized success without losing another session's hit", async () => {
+    const socket = await connect();
+    const full = "x".repeat(2 * 1024 * 1024 + 1);
+    const a = lazyOutputSnapshot("s-a", full);
+    const b = lazyOutputSnapshot("s-b", "small reusable output");
+    await act(async () => socket.receive(a));
+    await act(async () => loadOutput());
+    await act(async () =>
+      socket.receive({
+        type: "timelineBlockFailed",
+        sessionId: "s-a",
+        ...OUTPUT,
+        reason: "error",
+        message: "Transient failure",
+      }),
+    );
+    // An effect can ask again before the delayed retry. The success answers
+    // both, even if it can't leave a cache entry for the timer to see.
+    await act(async () => loadOutput());
+    expect(outputReads(socket)).toHaveLength(2);
+    await act(async () => {
+      answerOutput(socket, "s-b", "small reusable output");
+      answerOutput(socket, "s-a", full);
+    });
+    expect(currentOutput().text).toBe(full);
+    expect(currentOutput().lazy).toBeUndefined();
+    await tick(2_000);
+    expect(outputReads(socket)).toHaveLength(2);
+    await act(async () => socket.receive(b));
+    await act(async () => loadOutput());
+    expect(outputReads(socket)).toHaveLength(2);
+    expect(currentOutput().text).toBe("small reusable output");
+    await act(async () => socket.receive(a));
+    await act(async () => {
+      loadOutput();
+      loadOutput();
+    });
+    expect(outputReads(socket)).toHaveLength(3);
+    expect(currentOutput().lazy).toBeDefined();
+  });
+
+  it("replays every body kind by its own key and keeps unchanged refs hydrated on resnapshot", async () => {
+    const socket = await connect();
+    const full = "the entire output";
+    const a = lazyOutputSnapshot("s-a", full);
+    const result = a.snapshot.timeline[0];
+    if (result?.type !== "message" || result.role !== "toolResult")
+      throw new Error("Missing result");
+    const card = '{"title":"not the model output"}';
+    const cardRef = { ...OUTPUT, kind: "toolCardPayload" } as const;
+    const reasoning = "complete reasoning";
+    const thinkingRef = {
+      entryId: "call-entry",
+      blockIndex: 0,
+      kind: "thinking",
+    } as const;
+    const inputRef = {
+      entryId: "call-entry",
+      blockIndex: 1,
+      kind: "toolInput",
+    } as const;
+    const lazy = <
+      T extends typeof cardRef | typeof thinkingRef | typeof inputRef,
+    >(
+      ref: T,
+      value: string,
+    ) => ({
+      ...ref,
+      contentHash: bodyContentHash(value),
+      fullLength: value.length,
+      previewLength: 0,
+    });
+    a.snapshot.totalEntryCount = 2;
+    a.snapshot.timeline = [
+      { ...result, cardPayloadLazy: lazy(cardRef, card) },
+      {
+        id: "call-entry",
+        seq: 2,
+        createdAt: result.createdAt,
+        type: "message",
+        role: "assistant",
+        content: [
+          { type: "thinking", text: "", lazy: lazy(thinkingRef, reasoning) },
+          {
+            type: "toolCall",
+            toolCallId: "call",
+            name: "tool",
+            input: null,
+            inputLazy: lazy(inputRef, "false"),
+          },
+        ],
+      },
+    ];
+    const bodies = [
+      [OUTPUT, full],
+      [cardRef, card],
+      [thinkingRef, reasoning],
+      [inputRef, false],
+    ] as const;
+    function expectHydrated() {
+      expect(uiState!.timeline).toMatchObject([
+        { cardPayload: card, content: [{ text: full }] },
+        { content: [{ text: reasoning }, { input: false }] },
+      ]);
+      expect(currentOutput().lazy).toBeUndefined();
+    }
+
+    await act(async () => socket.receive(a));
+    await act(async () => {
+      for (const [ref] of bodies)
+        actions!.loadTimelineBlock(ref.entryId, ref.blockIndex, ref.kind);
+    });
+    expect(outputReads(socket)).toHaveLength(4);
+    await act(async () => {
+      for (const [ref, content] of bodies)
+        socket.receive({
+          type: "timelineBlockLoaded",
+          sessionId: "s-a",
+          ...ref,
+          content,
+        });
+    });
+    expectHydrated();
+    await act(async () => socket.receive(windowedSnapshot("s-b", 0)));
+    await act(async () => socket.receive(a));
+    await act(async () => {
+      for (const [ref] of bodies)
+        actions!.loadTimelineBlock(ref.entryId, ref.blockIndex, ref.kind);
+    });
+    expect(outputReads(socket)).toHaveLength(4);
+    expectHydrated();
+    await act(async () => socket.receive(a));
+    expectHydrated();
+
+    await act(async () =>
+      socket.receive(lazyOutputSnapshot("s-a", "new body for this output")),
+    );
+    expect(currentOutput().lazy).toBeDefined();
+  });
 });
 
 describe("session switch request counts", () => {

@@ -264,7 +264,10 @@ function reads(socket: ScenarioSocket) {
   );
 }
 
-function loaded(sessionId: string, content: string): ServerMessage {
+function loaded(
+  sessionId: string,
+  content: string,
+): Extract<ServerMessage, { type: "timelineBlockLoaded" }> {
   return { type: "timelineBlockLoaded", sessionId, ...BLOCK, content };
 }
 
@@ -300,7 +303,7 @@ async function openChat(initial = snapshotMessage()): Promise<ScenarioSocket> {
 
 async function reconnect(
   previous: ScenarioSocket,
-  cacheHit = false,
+  snapshot = snapshotMessage(),
 ): Promise<ScenarioSocket> {
   await act(async () => previous.close());
   await tick(1_100);
@@ -310,7 +313,7 @@ async function reconnect(
   // snapshot first, then `ready` carrying that session's state.
   await act(async () => {
     next.open();
-    next.receive(snapshotMessage(cacheHit));
+    next.receive(snapshot);
     next.receive(readyMessage(true));
   });
   await tick();
@@ -482,7 +485,7 @@ describe("durable-body reads", () => {
     // entries, so the client splices its own cached entry objects back in.
     // Every lazy ref keeps its identity, no block effect re-fires — only the
     // pending-read reissue can ask again.
-    const second = await reconnect(socket, true);
+    const second = await reconnect(socket, snapshotMessage(true));
     expect(
       new URL(second.url, "http://localhost").searchParams.get("tlf"),
     ).toBe(describeTimelineCache(TIMELINE as never, 0).fingerprint);
@@ -493,6 +496,141 @@ describe("durable-body reads", () => {
     await act(async () => second.receive(loaded(SESSION, FULL)));
     await tick();
     expect(container!.textContent).toContain(FULL);
+  });
+
+  it("keeps fetched bodies through a declaring correction and reconnect after eviction", async () => {
+    window.localStorage.setItem(
+      "assistant.prefs",
+      JSON.stringify({
+        showThinking: true,
+        expandThinking: true,
+        showTools: true,
+        expandTools: true,
+      }),
+    );
+    const inputRef = {
+      entryId: BLOCK.entryId,
+      blockIndex: 1,
+      kind: "toolInput",
+    } as const;
+    const input = { details: "full tool input stays visible" };
+    const serialized = JSON.stringify(input);
+    function declaring(
+      summary: string,
+      thinkingHash: string,
+      inputHash: string,
+    ) {
+      return {
+        id: BLOCK.entryId,
+        seq: 2,
+        createdAt: "t",
+        type: "message",
+        role: "assistant",
+        content: [
+          {
+            type: "thinking",
+            text: PREVIEW,
+            lazy: {
+              ...BLOCK,
+              fullLength: FULL.length,
+              previewLength: PREVIEW.length,
+              contentHash: thinkingHash,
+            },
+          },
+          {
+            type: "toolCall",
+            toolCallId: "call",
+            name: "custom_tool",
+            input: null,
+            inputSummary: summary,
+            inputLazy: {
+              ...inputRef,
+              fullLength: serialized.length,
+              previewLength: 0,
+              contentHash: inputHash,
+            },
+          },
+        ],
+      } as const;
+    }
+    function snapshot(entry: ReturnType<typeof declaring>) {
+      const msg = snapshotMessage();
+      msg.snapshot.timeline = [
+        msg.snapshot.timeline[0]!,
+        { ...entry, content: [...entry.content] },
+      ];
+      return msg;
+    }
+    const thinkingHash = bodyContentHash(FULL);
+    const inputHash = bodyContentHash(serialized);
+    const corrected = snapshot(
+      declaring("corrected summary", thinkingHash, inputHash),
+    );
+    const socket = await openChat(
+      snapshot(declaring("preview summary", thinkingHash, inputHash)),
+    );
+    const requests = [BLOCK, inputRef].map((ref) => ({
+      type: "loadTimelineBlock",
+      ...ref,
+    }));
+    expect(reads(socket)).toEqual(requests);
+    await act(async () => {
+      socket.receive(loaded(SESSION, FULL));
+      socket.receive({
+        type: "timelineBlockLoaded",
+        sessionId: SESSION,
+        ...inputRef,
+        content: input,
+      });
+    });
+    function expectFullBodies() {
+      expect(container!.textContent).toContain(FULL);
+      expect(container!.textContent).toContain(input.details);
+    }
+    expectFullBodies();
+
+    function delta(target: ReturnType<typeof snapshotMessage>): ServerMessage {
+      return {
+        type: "event",
+        sessionId: SESSION,
+        event: {
+          type: "timelineDelta",
+          entries: [target.snapshot.timeline[1]!],
+        },
+      };
+    }
+    await act(async () => socket.receive(delta(corrected)));
+    expectFullBodies();
+    expect(reads(socket)).toEqual(requests);
+
+    // Three 3 MiB replies for another session force the two earlier bodies
+    // out of this hook's 8 MiB cache without replacing the mounted rows.
+    const pressure = "x".repeat(768 * 1024);
+    await act(async () => {
+      for (let i = 0; i < 3; i++)
+        socket.receive({
+          ...loaded(OTHER, pressure),
+          entryId: `pressure-${i}`,
+        });
+    });
+    expectFullBodies();
+    const next = await reconnect(socket, corrected);
+    expectFullBodies();
+    expect(reads(next)).toEqual([]);
+
+    // A changed hash does not authorize carrying a body, even at the same length.
+    const changed = snapshot(
+      declaring(
+        "unverified summary",
+        bodyContentHash(FULL.toUpperCase()),
+        bodyContentHash(serialized.toUpperCase()),
+      ),
+    );
+    await act(async () => next.receive(delta(changed)));
+    await tick();
+    expect(container!.textContent).not.toContain(FULL);
+    expect(container!.textContent).not.toContain(input.details);
+    expect(reads(next)).toEqual(requests);
   });
 
   it("stops asking for a block the server says is gone, until a snapshot says otherwise", async () => {
@@ -509,7 +647,7 @@ describe("durable-body reads", () => {
     // identity and the still-open block's effect does not re-fire — so the
     // ONE bounded read that follows can only come from the snapshot requeuing
     // what the server had refused. Then it is answered, with no toggle.
-    const second = await reconnect(socket, true);
+    const second = await reconnect(socket, snapshotMessage(true));
     expect(reads(second)).toEqual([{ type: "loadTimelineBlock", ...BLOCK }]);
     await tick(3_000);
     expect(reads(second)).toHaveLength(1);

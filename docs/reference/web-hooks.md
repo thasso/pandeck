@@ -64,8 +64,13 @@ backlog/task interaction and drag/reorder behavior.
   attempts and drops other sessions' — a reconnect or reload attaches a
   transport that never saw them, and a read lost with the old one used to stay
   "pending" forever, leaving an expanded block a preview until a full page load.
-  The reducer ignores answers for a session that is not viewed, and the body
-  cache is keyed by session (`lazyBodyLifecycleScenario.test.tsx`).
+  A successful reply cancels any queued retry for the key before cache
+  admission, since success need not leave a cache entry. The reducer ignores
+  answers for a session that is not viewed. Hydrated objects keep the ref they
+  answered so the same session's snapshot can keep matching bodies without
+  rehashing them. This is separate from the hook's
+  [bounded reuse cache](../session-loading.md#durable-body-reuse-in-the-browser).
+  See `lazyBodyLifecycleScenario.test.tsx` and `sessionSwitchScenario.test.tsx`.
 - `useAssistant.ts` writes the app shell cache (`persistentStore`) only through
   a `lib/idleWriter.ts` `IdleWriter`, never straight from the effect: the
   payload is a `JSON.stringify` of the session list plus the cacheable Task list
