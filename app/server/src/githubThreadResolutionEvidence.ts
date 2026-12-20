@@ -130,7 +130,7 @@ const RATE_LIMIT_TEXT = /rate limit/i;
  * names a rate limit. No other field counts. The one rule for an answer of
  * any status.
  */
-function rateLimitedErrors(errors: unknown): boolean {
+export function githubGraphqlRateLimitedErrors(errors: unknown): boolean {
   return (
     Array.isArray(errors) &&
     errors.some((item) => {
@@ -149,7 +149,7 @@ function rateLimitedErrors(errors: unknown): boolean {
  * Whether a refused GraphQL answer's whole text (`githubRequest`'s
  * `rateLimitedRefusal`, before its diagnostic copy is cut) is a JSON object
  * whose `errors` name a rate limit, as an HTTP 200 answer's would
- * ({@link rateLimitedErrors}): structured evidence only, never words found
+ * ({@link githubGraphqlRateLimitedErrors}): structured evidence only, never words found
  * elsewhere in the text, which is parsed and dropped.
  */
 export function githubGraphqlRateLimitedText(text: string): boolean {
@@ -159,33 +159,58 @@ export function githubGraphqlRateLimitedText(text: string): boolean {
   } catch {
     return false;
   }
-  return rateLimitedErrors(record(body)?.errors);
+  return githubGraphqlRateLimitedErrors(record(body)?.errors);
 }
 
 /**
- * The `data` of one whole GraphQL answer. An answer with `errors` counts
- * for nothing, partial data included: it is `throttled` when an error is
- * GitHub's `RATE_LIMITED` type or names a rate limit, or when the answer
- * itself reported an exhausted budget (`exhausted`); else `evidence`. An
- * answer without an object `data` is `evidence`. GitHub's texts are only
- * matched, never kept.
+ * What a GraphQL evidence read's envelope alone decides: an answer from
+ * another account, a throttle (with `retryAt` when GitHub named a valid
+ * one), or an answer that proves nothing. Each read refuses with its own
+ * error type.
+ */
+export type GithubGraphqlRefuse = (
+  kind: "evidence" | "account" | "throttled",
+  retryAt?: number,
+) => Error;
+
+const threadRefuse: GithubGraphqlRefuse = (kind, retryAt) =>
+  new GithubThreadRefusal(kind, retryAt);
+
+/**
+ * The `data` of one whole GraphQL answer, refused with `refuse`. An answer
+ * with `errors` counts for nothing, partial data included: it is
+ * `throttled` when an error is GitHub's `RATE_LIMITED` type or names a rate
+ * limit, or when the answer itself reported an exhausted budget
+ * (`exhausted`); else `evidence`. An answer without an object `data` is
+ * `evidence`. GitHub's texts are only matched, never kept.
+ */
+export function githubGraphqlDataOr(
+  body: unknown,
+  exhausted: boolean,
+  retryAt: number | undefined,
+  refuse: GithubGraphqlRefuse,
+): Record<string, unknown> {
+  const answer = record(body);
+  if (!answer) throw refuse("evidence");
+  if (Object.hasOwn(answer, "errors")) {
+    const limited = exhausted || githubGraphqlRateLimitedErrors(answer.errors);
+    throw limited ? refuse("throttled", retryAt) : refuse("evidence");
+  }
+  const data = record(answer.data);
+  if (!data) throw refuse("evidence");
+  return data;
+}
+
+/**
+ * {@link githubGraphqlDataOr} for a review discussion read: its refusals
+ * are `GithubThreadRefusal`s.
  */
 export function githubGraphqlData(
   body: unknown,
   exhausted: boolean,
   retryAt: number | undefined,
 ): Record<string, unknown> {
-  const answer = record(body);
-  if (!answer) throw new GithubThreadRefusal("evidence");
-  if (Object.hasOwn(answer, "errors")) {
-    const limited = exhausted || rateLimitedErrors(answer.errors);
-    throw limited
-      ? new GithubThreadRefusal("throttled", retryAt)
-      : new GithubThreadRefusal("evidence");
-  }
-  const data = record(answer.data);
-  if (!data) throw new GithubThreadRefusal("evidence");
-  return data;
+  return githubGraphqlDataOr(body, exhausted, retryAt, threadRefuse);
 }
 
 /** One page of the lookup, as `readPage` returns its `data`. */

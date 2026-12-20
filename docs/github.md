@@ -257,6 +257,13 @@ lookup as a `graphql.query` repository read and the state as the exact
 header. A discussion resolution Watch
 ([GitHub review discussion resolution](watches.md#github-review-discussion-resolution))
 reads only these, `GET /user` and the pull request, and never writes to GitHub.
+The general comment reads
+([General comment evidence reads](pull-requests.md#general-comment-evidence-reads))
+use the same lane: the comment list as a `graphql.query` repository read, and
+the username lookup as the exact `graphql.watchUser` document, the edge's one
+entry added for them. An edge without that entry refuses the lookup, which fails
+as unsupported with no fallback to the local token; the comment list still works
+there.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

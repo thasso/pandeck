@@ -5733,7 +5733,7 @@ Accepted residuals:
   then on the exact query keys and body rules of each entry; the path is
   re-encoded from its segments. An encoded `/` is refused in every segment but
   one: the label name of `issues.labelRemove`, the last of exactly seven, where
-  it is data. Its 40 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
+  it is data. Its 41 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
   `pulls.list`, `pulls.create`, `pulls.get`, `pulls.update` (exactly one of
   `base`, `body` or `state: "closed"`), `pulls.merge` (`merge-async` with
   exactly `merge_method`, a lowercase 40-hex `sha` and
@@ -5768,21 +5768,31 @@ Accepted residuals:
   body; `docs/pull-requests.md`, "Review comment evidence reads"). An edge
   without that entry refuses the request as `github_not_allowed`; Pandeck then
   fails the read as unsupported, never as an empty list or through another
-  route. It is available to every enrolled client under the existing credential
-  rules, on the App user route or as a requested PAT, with no approval of its
-  own. No entry writes contents or workflows. Page and `per_page` values are
-  bounded per entry. The GraphQL rules: a mutation passes only as the exact
-  document Pandeck sends, shared through the import-free
-  `githubGraphqlDocuments.ts` (`MARK_READY` with exactly `{id}`; `DELETE_REF`
-  with one ref update whose `afterOid` is 40 zeros, so `updateRefs` only
-  deletes; `RESOLVE_REVIEW_THREAD` and `UNRESOLVE_REVIEW_THREAD` with exactly
-  `{threadId}`). One `node` read passes the same way, before the lexer:
-  `REVIEW_THREAD_OF` with exactly `{id}`, one review thread's ownership fields,
-  so no general `node` root reads any object by its global id. Any other
-  document goes through a lexer that skips strings, block strings and comments
-  and requires one `query` (or anonymous) operation, no `mutation`,
-  `subscription` or `fragment` definition, top-level fields (aliases included)
-  only `repository` and `viewer`, at most 64 KiB and at most 64 variables.
+  route. One more is for comment Watches naming a user: `graphql.watchUser`, the
+  exact `WATCH_USER` document
+  `query($login:String!){user(login:$login){login databaseId}}` with exactly
+  `{login}`, a bare string of 1-39 ASCII letters, digits, `-` or `_` that starts
+  and ends with a letter or digit (`WATCH_USER_LOGIN`, shared by both sides). A
+  changed byte, an alias, a named operation, another field or variable, or any
+  other login is refused before GitHub; no other `user` root passes. An edge
+  without it refuses the read as `github_not_allowed`, and only creating a Watch
+  that names a user fails as unsupported. Both entries are available to every
+  enrolled client under the existing credential rules, on the App user route or
+  as a requested PAT, with no approval of their own. No entry writes contents or
+  workflows. Page and `per_page` values are bounded per entry. The GraphQL
+  rules: a mutation passes only as the exact document Pandeck sends, shared
+  through the import-free `githubGraphqlDocuments.ts` (`MARK_READY` with exactly
+  `{id}`; `DELETE_REF` with one ref update whose `afterOid` is 40 zeros, so
+  `updateRefs` only deletes; `RESOLVE_REVIEW_THREAD` and
+  `UNRESOLVE_REVIEW_THREAD` with exactly `{threadId}`). One `node` read passes
+  the same way, before the lexer: `REVIEW_THREAD_OF` with exactly `{id}`, one
+  review thread's ownership fields, so no general `node` root reads any object
+  by its global id; `WATCH_USER` is matched the same way, so no general `user`
+  root reads a profile. Any other document goes through a lexer that skips
+  strings, block strings and comments and requires one `query` (or anonymous)
+  operation, no `mutation`, `subscription` or `fragment` definition, top-level
+  fields (aliases included) only `repository` and `viewer`, at most 64 KiB and
+  at most 64 variables.
 
   Pandeck's GitHub write tools (Task-1450, `docs/github.md`, "Write tools in
   client mode") send their proposal reads and approved writes through this
