@@ -726,7 +726,12 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
-          {watch && watch.threadReplies !== undefined ? (
+          {watch && watch.threadResolution !== undefined ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>Resolution observed</span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && watch.threadReplies !== undefined ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>
                 {typeof watch.count === "number" &&
@@ -891,7 +896,7 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
   if (origin.kind === "watch")
-    return `${origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+    return `${origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;

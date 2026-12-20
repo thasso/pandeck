@@ -57,6 +57,7 @@ import {
   githubWatchSha,
   githubWatchStartAllowed,
   isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -337,6 +338,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const ci = command.source === "githubCi";
   const review = command.source === "githubPullRequestReview";
   const thread = command.source === "githubReviewThreadReply";
+  const resolution = command.source === "githubReviewThreadResolved";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -345,12 +347,13 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !ci &&
     !review &&
     !thread &&
+    !resolution &&
     !mergedBuild
   )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : thread
+    : thread || resolution
       ? GITHUB_THREAD_REPLY_CREATE_KEYS
       : ci
         ? GITHUB_CI_CREATE_KEYS
@@ -390,6 +393,13 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         githubWatchSha(command.sha) !== undefined) &&
       GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
       (command.start === "now" || command.start === "includeCurrent")
+    );
+  if (resolution)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadResolutionPullNumber(command.number) &&
+      isGithubWatchNumber(command.rootCommentId) &&
+      command.start === "now"
     );
   if (thread)
     return (
