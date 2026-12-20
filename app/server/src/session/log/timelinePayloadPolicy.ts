@@ -175,7 +175,7 @@ export function compactToolInput(
 
 export function lazyAssistantContent(
   entry: AssistantRawEntry,
-  fullToolCallIds: ReadonlySet<string>,
+  fullToolCallIds: Pick<ReadonlySet<string>, "has">,
 ): AgentContentBlock[] {
   return entry.content.map((block, blockIndex) => {
     if (block.type === "thinking")

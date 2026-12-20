@@ -8,7 +8,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
-import type { LogEntryDraft } from "./store.ts";
+import { projectTimelineDeltaForClient } from "./projection.ts";
+import type { AssistantRawEntry } from "./rawEntry.ts";
+import type { LogEntryDraft, SessionLog as Log } from "./store.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "timeline-delta-test-"));
 process.env.ASSISTANT_CWD = tmp;
@@ -400,5 +402,237 @@ describe("timelineDelta projection", () => {
     ]);
     expect(rendered.reconnectResult).toEqual({ type: "text", text: deleted });
     expect(rendered.reconnectCall.input).toEqual({ render: true, ...bigInput });
+  });
+});
+
+const richOutput = JSON.stringify({
+  renderKind: "taskManage",
+  deletedIds: ["1"],
+  warnings: ["w".repeat(2_000)],
+});
+const taskCall = {
+  type: "toolCall",
+  toolCallId: "task",
+  name: "task_manage",
+  input: { render: true, ...bigInput },
+} as const;
+const questionCall = {
+  type: "toolCall",
+  toolCallId: "question",
+  name: "ask_questions",
+  input: { questions: [{ prompt: "p".repeat(850) }] },
+} as const;
+
+function assistant(
+  id: string,
+  ...content: AssistantRawEntry["content"]
+): LogEntryDraft {
+  return { type: "message", role: "assistant", id, content };
+}
+
+function result(
+  id: string,
+  toolCallId = "task",
+  isError = false,
+): LogEntryDraft {
+  return {
+    type: "message",
+    role: "toolResult",
+    id,
+    toolCallId,
+    isError,
+    // Omit toolName so the result policy must look up the call in the log.
+    content: [{ type: "text", text: richOutput }],
+  };
+}
+
+function compareDeltas(l: Log) {
+  const raw = l.rawEntries();
+  const snapshot = l.clientTimeline({ lazyBodies: true });
+  for (const id of new Set(["missing", ...raw.map((e) => e.id)])) {
+    const expected = projectTimelineDeltaForClient(raw, id);
+    const delta = l.clientTimelineDelta(id);
+    expect(delta, id).toEqual(expected);
+    const ids = new Set(expected.map((e) => e.id));
+    expect(delta, id).toEqual(snapshot.filter((e) => ids.has(e.id)));
+  }
+}
+
+test("indexed deltas agree at every prefix, including historical results with reused tool ids", () => {
+  const persistence = createMemoryLogPersistence();
+  const l = new SessionLog("history", persistence);
+  for (const draft of [
+    {
+      type: "message",
+      role: "user",
+      id: "hidden",
+      origin: { kind: "system" },
+      hidden: true,
+      content: [],
+      clientRequestId: "private-token",
+      metadata: { private: true },
+      providerMessageId: "inline",
+    },
+    result("early"),
+    assistant("first-call", taskCall, { ...taskCall, name: "bash" }),
+    result("first-result"),
+    assistant("reused-call", taskCall, questionCall),
+    result("later-result"),
+    result("failed-task", "task", true),
+    result("failed-question", "question", true),
+    result("answered-question", "question"),
+    assistant("invalid-question", {
+      ...questionCall,
+      input: { malformed: "p".repeat(850) },
+    }),
+    {
+      type: "message.providerBound",
+      boundEntryId: "first-call",
+      providerMessageId: "bound",
+      providerTurnEndId: "private-end",
+    },
+    {
+      type: "message.providerBound",
+      boundEntryId: "hidden",
+      providerMessageId: "",
+    },
+    {
+      type: "provider.notice",
+      severity: "warning",
+      message: "retry",
+      attempt: 2,
+    },
+    {
+      type: "command.result",
+      commandId: "clear",
+      name: "clear",
+      card: { kind: "contextClear", id: "clear", contextClear: {} },
+    },
+    { type: "run.started", runId: "bookkeeping" },
+  ] satisfies LogEntryDraft[]) {
+    l.append(draft);
+    compareDeltas(l);
+  }
+
+  const idsFor = (id: string) => l.clientTimelineDelta(id).map((e) => e.id);
+  expect(idsFor("early")).toEqual(["early"]);
+  expect(idsFor("first-result")).toEqual(["first-call", "first-result"]);
+  expect(idsFor("later-result")).toEqual(["reused-call", "later-result"]);
+  const [corrected] = l.clientTimelineDelta("first-result");
+  expect(corrected).toMatchObject({ forkable: true });
+  expect(corrected).not.toHaveProperty("providerTurnEndId");
+  expect(corrected).not.toHaveProperty("providerMessageId");
+  const [hidden] = l.clientTimelineDelta("hidden");
+  expect(hidden).toMatchObject({ hidden: true });
+  for (const field of [
+    "forkable",
+    "providerMessageId",
+    "metadata",
+    "clientRequestId",
+  ])
+    expect(hidden).not.toHaveProperty(field);
+
+  compareDeltas(new SessionLog("history", persistence));
+});
+
+test("a warm fork target catches up on copied rows and uses only its own bindings and results", () => {
+  const parent = log();
+  parent.append(assistant("call", taskCall));
+  expect(parent.clientTimelineDelta("call")[0]).not.toHaveProperty("forkable");
+  parent.bindUserEntry("call", "native-parent");
+  parent.append(result("cut"));
+  parent.append(assistant("beyond-cut", { ...taskCall, name: "bash" }));
+  compareDeltas(parent);
+
+  const child = new SessionLog("child", createMemoryLogPersistence());
+  expect(child.clientTimelineDelta("cut")).toEqual([]);
+  expect(parent.copyPrefixTo(child, "cut")).toBe(true);
+  compareDeltas(child);
+  const delta = child.clientTimelineDelta("cut");
+  expect(delta.map((e) => e.id)).toEqual(["call", "cut"]);
+  expect(delta[0]).toMatchObject({
+    inheritedFrom: { sessionId: "sess-1", entryId: "call" },
+  });
+  expect(delta[0]).not.toHaveProperty("forkable");
+});
+
+test("duplicate entry ids keep the original first-match selection and ordered rows", () => {
+  const l = log();
+  l.append(assistant("duplicated", taskCall));
+  compareDeltas(l);
+  l.append({
+    type: "provider.notice",
+    id: "duplicated",
+    severity: "warning",
+    message: "duplicate id",
+  });
+  l.append(result("result"));
+  compareDeltas(l);
+  expect(l.clientTimelineDelta("result").map((e) => e.id)).toEqual([
+    "duplicated",
+    "duplicated",
+    "result",
+  ]);
+});
+
+test("warm delta lookup reads no unrelated history and cold indexing does not read result bodies", () => {
+  const persistence = createMemoryLogPersistence();
+  let rowReads = 0;
+  let bodyReads = 0;
+  for (let seq = 0; seq < 256; seq++) {
+    persistence.append(
+      new Proxy(
+        {
+          type: "message",
+          role: "toolResult",
+          id: `result-${seq}`,
+          sessionId: "counted",
+          seq,
+          createdAt: "2026-01-01T00:00:00Z",
+          toolCallId: `unrelated-${seq}`,
+          toolName: "task_manage",
+          content: [
+            {
+              type: "text",
+              get text() {
+                bodyReads++;
+                return richOutput;
+              },
+            },
+          ],
+        },
+        {
+          get(target, key, receiver) {
+            rowReads++;
+            return Reflect.get(target, key, receiver);
+          },
+        },
+      ),
+    );
+  }
+  const l = new SessionLog("counted", persistence);
+  expect(
+    l.clientTimelineDelta(
+      l.append({
+        type: "provider.notice",
+        severity: "warning",
+        message: "warmup",
+      }).id,
+    ),
+  ).toHaveLength(1);
+  const coldBodyReads = bodyReads;
+  l.append(assistant("call", taskCall));
+  l.append(result("result"));
+  // Append stats still scan raw messages. Count only the new delta path.
+  rowReads = 0;
+  bodyReads = 0;
+  expect(l.clientTimelineDelta("result").map((e) => e.id)).toEqual([
+    "call",
+    "result",
+  ]);
+  expect({ coldBodyReads, rowReads, bodyReads }).toEqual({
+    coldBodyReads: 0,
+    rowReads: 0,
+    bodyReads: 0,
   });
 });

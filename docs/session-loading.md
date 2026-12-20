@@ -165,6 +165,19 @@ new state. The raw entry count catches every adoption, including bookkeeping
 rows such as provider bindings that do not emit an append event of their own.
 Snapshots and live body subscriptions do not use this reuse path.
 
+The first delta for a resident log builds an in-memory lookup over its raw
+entries. Later deltas catch up from a cursor, visiting only newly adopted rows.
+Load, append and fork copy do not update this index themselves. It holds entry
+and body references, not copies, and applies card policy only to tools the
+requested rows use. Snapshots still use the full projector.
+
+A result can correct the nearest preceding assistant that declares its call. The
+lazy bodies for both rows still use the last call with that tool ID anywhere in
+the log, even if it came after the result. Reusing a tool ID can invalidate the
+input-retention decision and require checking that ID's previous results.
+Duplicate entry IDs use the scan path to keep its first-match selection and
+ordered output.
+
 ## Timeline cache replies
 
 A view requested by the socket URL, `loadSession` or `openPermanentAssistant`
