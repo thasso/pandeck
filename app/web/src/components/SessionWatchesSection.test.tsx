@@ -796,6 +796,72 @@ it("sends a review Watch's exact fields from now only, refuses a link in place, 
   });
 });
 
+it("sends a discussion resolution Watch's parsed link fields from now only, with its own draft, refusing a GraphQL-unsafe number in place", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  // The reply form's draft stays its own.
+  select("source", "thread");
+  typeInto(
+    bySuffix<HTMLInputElement>("th-link")!,
+    "https://github.com/acme/web/pull/7#discussion_r90",
+  );
+  select("source", "resolution");
+  expect(named("repo")).toBeNull();
+  expect(bySuffix("th-link")).toBeNull();
+  const link = bySuffix<HTMLInputElement>("rs-link")!;
+  expect(link.value).toBe("");
+  expect(form.textContent).toContain("Original comment link");
+  expect(form.textContent).toContain("whoever resolved it");
+  expect(form.textContent).toContain("already resolved");
+  expect(form.textContent).toContain("seeing it reopened");
+  named("name")!.value = "Parser resolved";
+  named("prompt")!.value = "Continue.";
+  typeInto(link, "https://github.com/acme/web/pull/2147483648#discussion_r51");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(link.getAttribute("aria-invalid")).toBe("true");
+  expect(link.getAttribute("aria-describedby")).toMatch(
+    /rs-link-help .*rs-link-error$/,
+  );
+  typeInto(link, " https://github.com/acme/web/pull/7#discussion_r51 ");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubReviewThreadResolved",
+    name: "Parser resolved",
+    repo: "acme/web",
+    number: 7,
+    rootCommentId: 51,
+    start: "now",
+    frequency: "once",
+    prompt: "Continue.",
+  });
+  select("source", "thread");
+  expect(bySuffix<HTMLInputElement>("th-link")!.value).toBe(
+    "https://github.com/acme/web/pull/7#discussion_r90",
+  );
+});
+
 it("sends a discussion Watch's parsed link fields from now only, refuses another link in place, and states the reply rules", () => {
   render([]);
   act(() => button("Add Watch").click());

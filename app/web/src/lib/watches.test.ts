@@ -19,11 +19,15 @@ import {
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
   GITHUB_THREAD_REPLY_RULES,
+  GITHUB_THREAD_RESOLUTION_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubReviewEventLabel,
   githubReviewVerdictLabel,
   githubReviewWatchFields,
+  githubThreadReplyMatchRefs,
   githubThreadReplyWatchFields,
+  githubThreadResolutionMatchRef,
+  githubThreadResolutionWatchFields,
   githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
@@ -536,6 +540,104 @@ describe("githubThreadReplyWatchFields", () => {
       "final check",
     ])
       expect(GITHUB_THREAD_REPLY_RULES).toContain(rule);
+  });
+});
+
+describe("githubThreadResolutionWatchFields", () => {
+  it("sends exactly the parsed repository, number and original comment, always starting now", () => {
+    expect(
+      githubThreadResolutionWatchFields({
+        link: " https://github.com/acme/web.site/pull/2147483647#discussion_r3520011234 ",
+      }),
+    ).toEqual({
+      source: "githubReviewThreadResolved",
+      repo: "acme/web.site",
+      number: 2_147_483_647,
+      rootCommentId: 3_520_011_234,
+      start: "now",
+    });
+  });
+
+  it("refuses anything but the canonical link, and a number GraphQL can't read, on the link field", () => {
+    for (const link of [
+      "",
+      "acme/web#42",
+      "https://github.com/acme/web/pull/42",
+      "https://github.com/acme/web/pull/42#issuecomment-51",
+      "https://github.com/acme/web/pull/42/files#discussion_r51",
+      "https://github.com/acme/web/pull/2147483648#discussion_r51",
+      "http://github.com/acme/web/pull/42#discussion_r51",
+    ])
+      expect([link, githubThreadResolutionWatchFields({ link })]).toEqual([
+        link,
+        { field: "link", error: expect.stringContaining("original comment") },
+      ]);
+  });
+
+  it("labels the source and states the rules", () => {
+    expect(
+      watchSourceLabel({
+        kind: "githubReviewThreadResolved",
+        repo: "acme/web",
+        number: 7,
+        rootCommentId: 51,
+      }),
+    ).toBe("Resolution of acme/web#7, comment 51");
+    for (const damaged of [
+      { repo: "", number: 0, rootCommentId: 0 },
+      { repo: "acme/web", number: 2_147_483_648, rootCommentId: 51 },
+      { repo: "acme/web", number: 7, rootCommentId: 0 },
+    ])
+      expect(
+        watchSourceLabel({ kind: "githubReviewThreadResolved", ...damaged }),
+      ).toBe("Discussion resolution with an unreadable saved locator");
+    for (const rule of [
+      "whoever resolved it",
+      "already resolved",
+      "can be missed",
+      "reopened",
+      "final check",
+    ])
+      expect(GITHUB_THREAD_RESOLUTION_RULES).toContain(rule);
+  });
+
+  it("links only an exact resolution ref with a count of one, never a mixed or reply match", () => {
+    const ref = {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+    } as const;
+    expect(
+      githubThreadResolutionMatchRef({ count: 1, threadResolution: ref }),
+    ).toEqual(ref);
+    for (const match of [
+      undefined,
+      null,
+      "x",
+      { count: 2, threadResolution: ref },
+      { threadResolution: ref },
+      { count: 1, threadResolution: [ref] },
+      { count: 1, threadResolution: { ...ref, threadId: "PRRT_x" } },
+      {
+        count: 1,
+        threadResolution: { ...ref, kind: "githubReviewThreadReply" },
+      },
+      { count: 1, threadResolution: { ...ref, rootCommentId: 0 } },
+      { count: 1, threadResolution: ref, threadReplies: [] },
+      { count: 1, threadResolution: ref, pullRequest: {} },
+    ])
+      expect([match, githubThreadResolutionMatchRef(match)]).toEqual([
+        match,
+        undefined,
+      ]);
+    expect(
+      githubThreadReplyMatchRefs({
+        count: 1,
+        threadReplies: [],
+        threadResolution: ref,
+      }),
+    ).toBeUndefined();
   });
 });
 

@@ -14,8 +14,10 @@ import {
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
   GITHUB_THREAD_REPLY_RULES,
+  GITHUB_THREAD_RESOLUTION_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubThreadReplyLocator,
+  githubThreadResolutionLocator,
   githubWatchLocator,
   WATCH_FREQUENCY_LABEL,
   WATCH_STATE_LABEL,
@@ -42,6 +44,9 @@ const REVIEW_RESUME =
 
 const THREAD_RESUME =
   "Resuming compares the next check with the replies the Watch has already seen, so a reply posted during the pause still counts if it's still there. It does not restore an archived session.";
+
+const RESOLUTION_RESUME =
+  "Resuming compares the next check with the resolution state the Watch last saw. A discussion resolved and reopened during the pause isn't seen. It does not restore an archived session.";
 
 const SLACK_RESUME =
   "Resuming catches up from the existing checkpoint, including replies posted during the pause. It does not restore an archived session.";
@@ -84,50 +89,62 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const ci = source.kind === "githubCi";
   const reviews = source.kind === "githubPullRequestReview";
   const thread = source.kind === "githubReviewThreadReply";
+  const resolution = source.kind === "githubReviewThreadResolved";
   const pinned = ci && source.sha !== undefined;
   const sourceHref =
-    source.kind === "githubReviewThreadReply"
-      ? githubReviewCommentHref(
+    source.kind === "githubReviewThreadResolved"
+      ? githubThreadResolutionLocator(source) &&
+        githubReviewCommentHref(
           source.repo,
           source.number,
           source.rootCommentId,
         )
-      : source.kind === "githubCi"
-        ? source.sha !== undefined
-          ? githubCommitHref(source.repo, source.sha)
-          : githubPullRequestHref(source.repo, source.number)
-        : source.kind === "githubPullRequestState" ||
-            source.kind === "githubPullRequestReview"
-          ? githubPullRequestHref(source.repo, source.number)
-          : slack
-            ? slackThreadHref(source.channelId, source.threadTs)
-            : jiraIssueHref(source.site, source.issueKey);
+      : source.kind === "githubReviewThreadReply"
+        ? githubReviewCommentHref(
+            source.repo,
+            source.number,
+            source.rootCommentId,
+          )
+        : source.kind === "githubCi"
+          ? source.sha !== undefined
+            ? githubCommitHref(source.repo, source.sha)
+            : githubPullRequestHref(source.repo, source.number)
+          : source.kind === "githubPullRequestState" ||
+              source.kind === "githubPullRequestReview"
+            ? githubPullRequestHref(source.repo, source.number)
+            : slack
+              ? slackThreadHref(source.channelId, source.threadTs)
+              : jiraIssueHref(source.site, source.issueKey);
   // A pinned commit shows its full SHA: the reviewed target is exact.
   const sourceText =
-    source.kind === "githubReviewThreadReply"
-      ? (githubThreadReplyLocator(source) ?? "Unreadable saved locator")
-      : source.kind === "githubCi"
-        ? source.sha !== undefined
-          ? `${source.repo}@${source.sha}`
-          : `${source.repo}#${source.number}, its head at each check`
-        : source.kind === "githubPullRequestState" ||
-            source.kind === "githubPullRequestReview"
-          ? githubWatchLocator(source)
-          : slack
-            ? `${source.channelId} / ${source.threadTs}`
-            : `${source.site} / ${source.issueKey}`;
-  const filter =
-    source.kind === "githubReviewThreadReply"
-      ? "Direct replies by other accounts"
-      : source.kind === "githubCi"
-        ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "Unknown outcome")
-        : source.kind === "githubPullRequestState"
-          ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "Unknown event")
-          : source.kind === "githubPullRequestReview"
-            ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "Unknown event")
+    source.kind === "githubReviewThreadResolved"
+      ? (githubThreadResolutionLocator(source) ?? "Unreadable saved locator")
+      : source.kind === "githubReviewThreadReply"
+        ? (githubThreadReplyLocator(source) ?? "Unreadable saved locator")
+        : source.kind === "githubCi"
+          ? source.sha !== undefined
+            ? `${source.repo}@${source.sha}`
+            : `${source.repo}#${source.number}, its head at each check`
+          : source.kind === "githubPullRequestState" ||
+              source.kind === "githubPullRequestReview"
+            ? githubWatchLocator(source)
             : slack
-              ? (source.actorUserId ?? "Any other Slack user")
-              : (source.authorAccountId ?? "Any other Jira account");
+              ? `${source.channelId} / ${source.threadTs}`
+              : `${source.site} / ${source.issueKey}`;
+  const filter =
+    source.kind === "githubReviewThreadResolved"
+      ? "Resolved, by anyone"
+      : source.kind === "githubReviewThreadReply"
+        ? "Direct replies by other accounts"
+        : source.kind === "githubCi"
+          ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "Unknown outcome")
+          : source.kind === "githubPullRequestState"
+            ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "Unknown event")
+            : source.kind === "githubPullRequestReview"
+              ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "Unknown event")
+              : slack
+                ? (source.actorUserId ?? "Any other Slack user")
+                : (source.authorAccountId ?? "Any other Jira account");
   const start = reviews
     ? operation === "create"
       ? "Reviews first seen after approval"
@@ -136,25 +153,29 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
       ? operation === "create"
         ? "Replies first seen after approval"
         : "From the original creation"
-      : github || ci
-        ? source.start.kind === "includeCurrent"
-          ? ci
-            ? "Including the outcome when approved"
-            : "Including the state when approved"
-          : operation === "create"
-            ? "From approval"
-            : "From the original creation"
-        : slack
-          ? source.start.kind === "afterRoot"
-            ? "After the thread root, including existing replies"
+      : resolution
+        ? operation === "create"
+          ? "Resolutions first seen after approval"
+          : "From the original creation"
+        : github || ci
+          ? source.start.kind === "includeCurrent"
+            ? ci
+              ? "Including the outcome when approved"
+              : "Including the state when approved"
             : operation === "create"
               ? "From approval"
               : "From the original creation"
-          : source.start.kind === "afterComment"
-            ? `After comment ${source.start.commentId}`
-            : operation === "create"
-              ? "From creation"
-              : "From the original creation";
+          : slack
+            ? source.start.kind === "afterRoot"
+              ? "After the thread root, including existing replies"
+              : operation === "create"
+                ? "From approval"
+                : "From the original creation"
+            : source.start.kind === "afterComment"
+              ? `After comment ${source.start.commentId}`
+              : operation === "create"
+                ? "From creation"
+                : "From the original creation";
   const expiry = (ms: number | undefined) =>
     ms === undefined ? "No expiry" : formatWatchTime(ms);
   const effect =
@@ -162,13 +183,15 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
       ? REVIEW_RESUME
       : operation === "resume" && thread
         ? THREAD_RESUME
-        : operation === "resume" && ci
-          ? CI_RESUME
-          : operation === "resume" && github
-            ? GITHUB_RESUME
-            : slack && operation === "resume"
-              ? SLACK_RESUME
-              : EFFECT[operation];
+        : operation === "resume" && resolution
+          ? RESOLUTION_RESUME
+          : operation === "resume" && ci
+            ? CI_RESUME
+            : operation === "resume" && github
+              ? GITHUB_RESUME
+              : slack && operation === "resume"
+                ? SLACK_RESUME
+                : EFFECT[operation];
   return (
     <div className="flex flex-col gap-2">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -187,7 +210,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         </Fact>
         <Fact
           label={
-            thread
+            thread || resolution
               ? operation === "create"
                 ? "Original comment (requested)"
                 : "Original comment"
@@ -221,7 +244,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
               ? "Replies"
               : ci
                 ? "Outcome"
-                : github || reviews
+                : github || reviews || resolution
                   ? "Event"
                   : slack
                     ? "Slack user filter"
@@ -284,6 +307,16 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
           request, and its replies already there become the starting point.
           Otherwise nothing is created. {GITHUB_THREAD_REPLY_RULES} It grants no
           authority to reply, resolve or merge.
+        </p>
+      ) : null}
+      {operation === "create" && resolution ? (
+        <p>
+          Approving reads the pull request&apos;s review discussions: the
+          requested comment must be the discussion&apos;s original one on this
+          open pull request, and whether it is resolved then becomes the
+          starting point. Otherwise nothing is created.{" "}
+          {GITHUB_THREAD_RESOLUTION_RULES} It grants no authority to reply,
+          resolve, reopen or merge.
         </p>
       ) : null}
       {operation === "create" && ci ? (
