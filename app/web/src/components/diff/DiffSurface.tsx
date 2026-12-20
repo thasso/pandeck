@@ -5,29 +5,14 @@
  * the remembered diff prefs via {@link diffOptionsFromPrefs}.
  *
  * With a `comments` config, review-comment threads render as annotations
- * under their (current) lines on the additions side. Pierre's native line
- * text selection publishes the shell Add-comment action, while the built-in
- * gutter utility opens the composer directly. Comments anchor to current content — pass the config
- * only when the new side shows the working
- * tree.
+ * on the additions side. Native text selection arms the route's Add-comment
+ * action. Pass `comments.refOid` when the new side shows committed content.
  *
  * Import lazily (`React.lazy`) — this module pulls the pierre + Shiki stack
  * into its own chunk.
  */
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import {
-  getSingularPatch,
-  type FileDiffMetadata,
-  type SelectedLineRange,
-} from "@pierre/diffs";
-import type { SelectorBundle } from "@assistant/shared/comments";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { getSingularPatch, type FileDiffMetadata } from "@pierre/diffs";
 import type { DocumentLineAnchor } from "@assistant/shared/documentTargets";
 import {
   FileDiff as PierreFileDiff,
@@ -43,15 +28,11 @@ import {
 } from "./DiffWorkerProvider.tsx";
 import { PlainPatch } from "./PlainSurface.tsx";
 import {
-  useDismissEmptyComposerOnOutsideTap,
-  useDiffTextSelection,
-  useFocusComment,
-  useLineComments,
-  useStableCommentsConfig,
+  useLineCommentComposer,
   type LineCommentsConfig,
 } from "./comments.tsx";
 import { useDiffScrollRestoration } from "./useDiffScrollRestoration.ts";
-import { anchorSelection } from "./anchorSelection.ts";
+import { useRevealLineAnchor } from "./anchorSelection.ts";
 import { DocumentRangeNotice } from "../DocumentAnchorRegion.tsx";
 
 type AnnotationMeta = { node: ReactNode };
@@ -65,7 +46,7 @@ export interface DiffSurfaceProps {
   newFile?: { name: string; contents: string };
   /** Worker/highlight cache key; change it whenever the rendered content/patch changes. */
   cacheKey?: string;
-  /** Review comments for the displayed file (new side = current content). */
+  /** Review comments for the new side of the displayed diff. */
   comments?: LineCommentsConfig | undefined;
   /** 1-based current-side line or inclusive range addressed by the route. */
   lineAnchor?: DocumentLineAnchor | undefined;
@@ -83,10 +64,8 @@ export function DiffSurface(props: DiffSurfaceProps) {
  * Pierre re-renders the whole diff whenever the `options`, file or annotation
  * objects it is handed are not the SAME objects as last time: its render effect
  * has no dependency array, and it compares those three by identity (options
- * shallowly, files and annotations by reference). Its hover gutter — the "+"
- * that opens a comment — lives in that DOM, so an unrelated re-render of this
- * component makes the affordance under the reader's pointer blink out and come
- * back.
+ * shallowly, files and annotations by reference). A rebuild replaces the code
+ * DOM and re-runs highlighting.
  *
  * Our callers build those objects inline (`oldFile={{ name, contents }}`,
  * `comments={commentsConfigFor(path)}`), and above them sit the socket-fed
@@ -116,85 +95,24 @@ function DiffSurfaceContent({
   oldFile: oldFileProp,
   newFile: newFileProp,
   cacheKey,
-  comments: commentsProp,
+  comments,
   lineAnchor,
 }: DiffSurfaceProps) {
   const oldFile = useStableValue(oldFileProp, sameFile);
   const newFile = useStableValue(newFileProp, sameFile);
-  const comments = useStableCommentsConfig(commentsProp);
-  const [composerLine, setComposerLine] = useState<number | null>(null);
-  const [composerDirty, setComposerDirty] = useState(false);
-  const [composerSelectors, setComposerSelectors] =
-    useState<SelectorBundle | null>(null);
-  const [selectedLines, setSelectedLines] = useState<SelectedLineRange | null>(
-    anchorSelection(lineAnchor, "additions"),
-  );
-  useEffect(() => {
-    setSelectedLines(anchorSelection(lineAnchor, "additions"));
-  }, [lineAnchor]);
-  const commentSource = useRef<object>({}).current;
   const completionVersion = useDiffWorkerCompletionVersion();
   const workerReady = useDiffWorkerReady();
   const remountVersion = cacheKey ? completionVersion : 0;
 
-  const submitComment = useCallback(
-    (body: string, line: number) => {
-      if (comments)
-        comments.actions.onAddComment({
-          body,
-          path: comments.path,
-          line,
-          ...(comments.refOid ? { ref: comments.refOid } : {}),
-          ...(composerSelectors ? { selectors: composerSelectors } : {}),
-        });
-      setComposerLine(null);
-      setComposerDirty(false);
-      setComposerSelectors(null);
-      setSelectedLines(null);
-    },
-    [comments, composerSelectors],
-  );
-  const cancelComposer = useCallback(() => {
-    setComposerLine(null);
-    setComposerDirty(false);
-    setComposerSelectors(null);
-    setSelectedLines(null);
-  }, []);
-  const entries = useLineComments(
-    comments,
-    composerLine,
-    submitComment,
-    cancelComposer,
-    setComposerDirty,
-  );
-  // An empty line composer is disposable: tapping away from the diff closes it.
-  useDismissEmptyComposerOnOutsideTap(
-    composerLine !== null && !composerDirty,
-    cancelComposer,
-  );
-  // Bring a linked-to thread into view. The wrapper is `display: contents`, so it
-  // adds no box while still being the light-DOM root the annotations live under.
+  // A light-DOM root for the slotted annotations, without adding a box.
   const [surfaceRoot, setSurfaceRoot] = useState<HTMLDivElement | null>(null);
   useDiffScrollRestoration(surfaceRoot);
-  useFocusComment(
-    surfaceRoot,
-    comments?.focus?.commentId,
-    comments?.focus?.nonce,
-  );
-  const activateTextSelection = useCallback(
-    (line: number, selectors: SelectorBundle) => {
-      setComposerSelectors(selectors);
-      setSelectedLines(null);
-      setComposerLine(line);
-    },
-    [],
-  );
-  useDiffTextSelection({
+  const { entries, selectedLines } = useLineCommentComposer({
     root: surfaceRoot,
     contents: newFile?.contents,
-    source: commentSource,
-    enabled: Boolean(comments) && composerLine === null,
-    onActivate: activateTextSelection,
+    comments,
+    lineAnchor,
+    side: "additions",
   });
 
   // Pierre treats a new annotations ARRAY as changed annotations and re-renders
@@ -225,26 +143,7 @@ function DiffSurfaceContent({
     ],
     [entries, lineAnchor],
   );
-  useEffect(() => {
-    if (!lineAnchor || !surfaceRoot) return;
-    const reveal = () => {
-      const marker = surfaceRoot.querySelector<HTMLElement>(
-        "[data-document-line-anchor]",
-      );
-      marker?.scrollIntoView({ block: "center" });
-      return Boolean(marker);
-    };
-    if (reveal()) return;
-    const observer = new MutationObserver(() => {
-      if (reveal()) observer.disconnect();
-    });
-    observer.observe(surfaceRoot, { childList: true, subtree: true });
-    const timeout = window.setTimeout(() => observer.disconnect(), 2_000);
-    return () => {
-      observer.disconnect();
-      window.clearTimeout(timeout);
-    };
-  }, [lineAnchor, surfaceRoot]);
+  useRevealLineAnchor(surfaceRoot, lineAnchor);
 
   const parsedPatch = useMemo<FileDiffMetadata | null>(() => {
     if (patch === undefined || !patch.trim()) return null;
@@ -258,10 +157,6 @@ function DiffSurfaceContent({
       return null;
     }
   }, [patch, cacheKey]);
-  // Use Pierre's native line-range + gutter utility path. It owns pointer
-  // capture, touch-action, and pointerup dispatch; custom slotted buttons race
-  // that logic on iOS and can turn the interaction into a double-tap zoom.
-  //
   // Comments start from a text selection and the header's comment button,
   // as everywhere else: no Pierre gutter "+" or line-number selection.
   const options = useMemo(
