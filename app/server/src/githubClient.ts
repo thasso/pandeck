@@ -131,17 +131,32 @@ export class GithubHttpError extends Error {
    * gateway does not forward that header.
    */
   readonly retryAt: number | undefined;
+  /**
+   * The answer reported no rate budget left: an `x-ratelimit-remaining`
+   * of whole-number zero, whatever its reset said; a blank or other value
+   * is no evidence. Only `githubRequest` sets it.
+   */
+  readonly rateExhausted: boolean;
+  /**
+   * The caller's `rateLimitedRefusal` found the WHOLE answer rate limited,
+   * before {@link responseText} was cut; only that decision is kept.
+   */
+  readonly rateLimitedRefusal: boolean;
 
   constructor(
     status: number,
     message: string,
     responseText?: string,
     retryAt?: number,
+    rateExhausted = false,
+    rateLimitedRefusal = false,
   ) {
     super(message);
     this.name = "GithubHttpError";
     this.status = status;
     this.retryAt = retryAt;
+    this.rateExhausted = rateExhausted;
+    this.rateLimitedRefusal = rateLimitedRefusal;
     if (responseText !== undefined)
       Object.defineProperty(this, "responseText", {
         value: responseText.slice(0, 16 * 1024),
@@ -273,6 +288,17 @@ export interface GithubResponse<T> {
   nextLinked: boolean;
   /** Requests remaining in the current rate-limit window, when reported. */
   rateRemaining: number | null;
+  /**
+   * The answer reported no rate budget left, as
+   * {@link GithubHttpError.rateExhausted} reads it; absent otherwise.
+   */
+  rateExhausted?: true;
+  /**
+   * When GitHub asked to be retried (epoch ms), from a valid future
+   * `Retry-After` on any answer, a 200 included (`retryAfterAt`'s bounds);
+   * absent when none was sent. The gateway does not forward that header.
+   */
+  retryAt?: number;
   /** OAuth scopes reported for the token, when reported (classic PATs only). */
   scopes: string[] | null;
   /**
@@ -301,6 +327,19 @@ const conditionalCache = new Map<string, CachedAnswer>();
 const rateLimits = new Map<string, { remaining: number; resetAt: number }>();
 
 /**
+ * The GraphQL budget per principal, kept apart from the REST one: only
+ * answers of the GraphQL endpoint whose `x-ratelimit-resource` is `graphql`
+ * or absent, with whole-number headers. In process only, never for a
+ * stateless config, and at most {@link GRAPHQL_RATE_LIMITS_MAX} principals:
+ * an ended window goes first, then the least recently answered.
+ */
+const GRAPHQL_RATE_LIMITS_MAX = 32;
+const graphqlRateLimits = new Map<
+  string,
+  { remaining: number; resetAt: number }
+>();
+
+/**
  * REST requests left for this token and when the window resets (epoch ms), as
  * of its most recent response; `null` before any response reported them.
  */
@@ -312,6 +351,20 @@ export function githubRateLimit(
   if (!entry) return null;
   // A window that has reset is a full budget again, not the stale remainder.
   return entry.resetAt <= Date.now() ? null : entry;
+}
+
+/**
+ * GraphQL points left for this config's principal and when the window resets
+ * (epoch ms), as of its most recent GraphQL answer; `null` before any, for a
+ * stateless config, and once the window has reset. Never the REST budget.
+ */
+export function githubGraphqlRateLimit(
+  config: GithubApiConfig,
+): { remaining: number; resetAt: number } | null {
+  if (isStateless(config)) return null;
+  const entry = graphqlRateLimits.get(githubPrincipal(config));
+  if (!entry) return null;
+  return entry.resetAt <= Date.now() ? null : { ...entry };
 }
 
 export async function githubRequest<T>(
@@ -348,6 +401,18 @@ export async function githubRequest<T>(
      * called more than once for one answer, so it must be idempotent.
      */
     answeredBy?: (principal: string) => boolean;
+    /**
+     * Opt-in: a token config follows no redirect, a stateless one included;
+     * a `3xx` answer fails as its status. The gateway follows none anyway.
+     */
+    refuseRedirects?: true;
+    /**
+     * Opt-in: judges a refused answer's WHOLE text, synchronously and
+     * before the error's diagnostic copy is cut, as rate limited or not.
+     * Only the decision is kept ({@link GithubHttpError.rateLimitedRefusal});
+     * the text is not retained any longer than without it.
+     */
+    rateLimitedRefusal?: (text: string) => boolean;
   } = {},
 ): Promise<GithubResponse<T>> {
   if ("token" in config && !config.token) {
@@ -397,6 +462,7 @@ export async function githubRequest<T>(
   const fresh = sent.seen !== null && current === sent.seen;
   const overtaken = !fresh && sent.seen !== null && current !== undefined;
   const rateRemaining = numberOrNull(header("x-ratelimit-remaining"));
+  const rateExhausted = wholeOrNull(header("x-ratelimit-remaining")) === 0;
   const rateReset = numberOrNull(header("x-ratelimit-reset"));
   if (!stateless && rateRemaining !== null && rateReset !== null)
     recordCoreRateLimit(
@@ -407,6 +473,13 @@ export async function githubRequest<T>(
           : "core"),
       rateRemaining,
       rateReset * 1_000,
+    );
+  if (!stateless && GRAPHQL_PATH.test(url.pathname))
+    recordGraphqlRateLimit(
+      principal,
+      header("x-ratelimit-resource"),
+      header("x-ratelimit-remaining"),
+      header("x-ratelimit-reset"),
     );
   if (options.answeredBy && !options.answeredBy(principal))
     throw new GithubPrincipalChanged();
@@ -441,6 +514,8 @@ export async function githubRequest<T>(
       `GitHub API returned HTTP ${status} for ${method} ${url.pathname}: ${text.slice(0, 400)}`,
       text,
       retryAfterAt(header("retry-after"), Date.now()),
+      rateExhausted,
+      options.rateLimitedRefusal?.(text) === true,
     );
   } else if (
     cacheKey &&
@@ -486,12 +561,15 @@ export async function githubRequest<T>(
   const data = (
     isRaw ? text : text ? parseBody(text, ok || status === 304) : {}
   ) as T;
+  const retryAt = retryAfterAt(header("retry-after"), Date.now());
   return {
     data,
     status: status === 304 ? 200 : status,
     nextUrl: parseNextLink(link),
     nextLinked: linkNamesNext(link),
     rateRemaining,
+    ...(rateExhausted ? { rateExhausted: true as const } : {}),
+    ...(retryAt !== undefined ? { retryAt } : {}),
     scopes: parseScopes(scopes),
     principal,
   };
@@ -526,6 +604,7 @@ type RequestOptions = {
   signal?: AbortSignal;
   dispatchGuard?: () => void;
   answeredBy?: (principal: string) => boolean;
+  refuseRedirects?: true;
 };
 
 async function sendWithToken(
@@ -555,7 +634,9 @@ async function sendWithToken(
       ...(!(options.body === undefined)
         ? { body: JSON.stringify(options.body) }
         : {}),
-      ...(config.stateless ? { redirect: "manual" as const } : {}),
+      ...(config.stateless || options.refuseRedirects
+        ? { redirect: "manual" as const }
+        : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   let current = url;
@@ -564,7 +645,12 @@ async function sendWithToken(
   // Stateless: a redirect is followed here, by code, and only within the
   // API's origin; the token never goes anywhere else (Task-1449). Each
   // `Location` resolves against the URL of the answer that carried it.
-  for (let hops = 0; config.stateless && REDIRECT_STATUSES.has(res.status);) {
+  for (
+    let hops = 0;
+    config.stateless &&
+    !options.refuseRedirects &&
+    REDIRECT_STATUSES.has(res.status);
+  ) {
     const location = res.headers.get("location");
     await res.body?.cancel();
     const target = location !== null ? redirectTarget(location, current) : null;
@@ -689,6 +775,8 @@ export function githubClientStateHolds(text: string): boolean {
   for (const [key, entry] of conditionalCache)
     if (key.includes(text) || JSON.stringify(entry).includes(text)) return true;
   for (const key of rateLimits.keys()) if (key.includes(text)) return true;
+  for (const key of graphqlRateLimits.keys())
+    if (key.includes(text)) return true;
   return (
     cachedLogin !== null &&
     (cachedLogin.token.includes(text) || cachedLogin.login.includes(text))
@@ -817,6 +905,67 @@ function recordCoreRateLimit(
     rateLimits.set(principal, { remaining, resetAt });
   else if (resetAt === entry.resetAt && remaining < entry.remaining)
     entry.remaining = remaining;
+}
+
+/** The GraphQL endpoint, at the API root or under a GHES `/api`. */
+const GRAPHQL_PATH = /^(\/api)?\/graphql\/?$/;
+
+/**
+ * How far ahead a GraphQL window's reset may lie: the longest timer delay,
+ * far beyond GitHub's hourly windows, as for `Retry-After`.
+ */
+const MAX_GRAPHQL_RESET_AHEAD_MS = MAX_RETRY_AFTER_MS;
+
+/** A rate header's whole, non-negative number; null otherwise. */
+function wholeOrNull(value: string | null): number | null {
+  return value !== null && /^\d{1,15}$/.test(value.trim())
+    ? Number(value.trim())
+    : null;
+}
+
+/**
+ * The GraphQL counterpart of {@link recordCoreRateLimit}, under the same
+ * window rules: the lowest remainder per window, a later window replaces
+ * it, a late answer from an earlier one is ignored. Only a usable window
+ * counts: its reset, in epoch seconds, must lie ahead by at most
+ * {@link MAX_GRAPHQL_RESET_AHEAD_MS} once in safe milliseconds. Any other
+ * answer (a reset in milliseconds, an unsafe, ended or far one) records
+ * nothing and evicts no one; it is never clamped into a deadline.
+ */
+function recordGraphqlRateLimit(
+  principal: string,
+  resource: string | null,
+  remainingHeader: string | null,
+  resetHeader: string | null,
+): void {
+  if (resource !== null && resource !== "graphql") return;
+  const remaining = wholeOrNull(remainingHeader);
+  const reset = wholeOrNull(resetHeader);
+  if (remaining === null || reset === null) return;
+  const now = Date.now();
+  const resetAt = reset * 1_000;
+  if (
+    !Number.isSafeInteger(resetAt) ||
+    resetAt <= now ||
+    resetAt - now > MAX_GRAPHQL_RESET_AHEAD_MS
+  )
+    return;
+  const entry = graphqlRateLimits.get(principal);
+  if (entry && resetAt < entry.resetAt) return;
+  const next =
+    entry && resetAt === entry.resetAt
+      ? { remaining: Math.min(remaining, entry.remaining), resetAt }
+      : { remaining, resetAt };
+  graphqlRateLimits.delete(principal);
+  graphqlRateLimits.set(principal, next);
+  if (graphqlRateLimits.size <= GRAPHQL_RATE_LIMITS_MAX) return;
+  for (const [key, value] of graphqlRateLimits)
+    if (value.resetAt <= now) graphqlRateLimits.delete(key);
+  while (graphqlRateLimits.size > GRAPHQL_RATE_LIMITS_MAX) {
+    const oldest = graphqlRateLimits.keys().next().value;
+    if (oldest === undefined) break;
+    graphqlRateLimits.delete(oldest);
+  }
 }
 
 let cachedLogin: { token: string; login: string } | null = null;

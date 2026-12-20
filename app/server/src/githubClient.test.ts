@@ -1,5 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import {
+  GithubHttpError,
+  githubGraphqlRateLimit,
   githubPaginate,
   githubPrincipal,
   githubRateLimit,
@@ -133,6 +135,206 @@ test("only the core REST budget is recorded, never GraphQL or search", async () 
   await githubRequest(config("ghp_core"), "GET", "/search/issues");
 
   expect(githubRateLimit(config("ghp_core"))?.remaining).toBe(450);
+});
+
+test("the GraphQL budget is recorded apart from the REST one: only GraphQL answers with whole-number headers, the lowest remainder per window, a later window replacing it", async () => {
+  const reset = Math.floor(Date.now() / 1_000) + 600;
+  const answers: Record<string, string>[] = [];
+  globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+    const path = new URL(String(input)).pathname;
+    const headers =
+      path === "/graphql"
+        ? answers.shift()!
+        : {
+            "x-ratelimit-remaining": "450",
+            "x-ratelimit-reset": String(reset),
+            "x-ratelimit-resource": "core",
+          };
+    return new Response("{}", { status: 200, headers });
+  }) as unknown as typeof fetch;
+  const cfg = config("ghp_graphql_budget");
+  const graphql = (headers: Record<string, string>) => {
+    answers.push(headers);
+    return githubRequest(cfg, "POST", "/graphql", { body: {} });
+  };
+  const rate = (remaining: string, windowReset: number, resource?: string) => ({
+    "x-ratelimit-remaining": remaining,
+    "x-ratelimit-reset": String(windowReset),
+    ...(resource !== undefined ? { "x-ratelimit-resource": resource } : {}),
+  });
+
+  expect(githubGraphqlRateLimit(cfg)).toBe(null);
+  await githubRequest(cfg, "GET", "/repos/o/r/pulls/1");
+  expect(githubGraphqlRateLimit(cfg)).toBe(null);
+  await graphql(rate("4900", reset, "graphql"));
+  await graphql(rate("4950", reset));
+  expect(githubGraphqlRateLimit(cfg)).toEqual({
+    remaining: 4900,
+    resetAt: reset * 1_000,
+  });
+  // Another resource, malformed numbers and a late earlier window: ignored.
+  await graphql(rate("1", reset, "search"));
+  await graphql(rate("4.5", reset, "graphql"));
+  await graphql(rate("-1", reset, "graphql"));
+  await graphql(rate("2", reset - 3_600, "graphql"));
+  await graphql({ "x-ratelimit-remaining": "3" });
+  expect(githubGraphqlRateLimit(cfg)?.remaining).toBe(4900);
+  await graphql(rate("4999", reset + 3_600, "graphql"));
+  expect(githubGraphqlRateLimit(cfg)?.remaining).toBe(4999);
+  // The REST budget never moved, nor took a GraphQL answer.
+  expect(githubRateLimit(cfg)?.remaining).toBe(450);
+});
+
+test("the GraphQL budget map is bounded: past its size the least recently answered principal goes", async () => {
+  const reset = Math.floor(Date.now() / 1_000) + 600;
+  globalThis.fetch = vi.fn(
+    async () =>
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "x-ratelimit-remaining": "100",
+          "x-ratelimit-reset": String(reset),
+          "x-ratelimit-resource": "graphql",
+        },
+      }),
+  ) as unknown as typeof fetch;
+  for (let i = 0; i <= 32; i++)
+    await githubRequest(config(`ghp_bound_${i}`), "POST", "/graphql", {
+      body: {},
+    });
+  expect(githubGraphqlRateLimit(config("ghp_bound_0"))).toBe(null);
+  expect(githubGraphqlRateLimit(config("ghp_bound_1"))?.remaining).toBe(100);
+  expect(githubGraphqlRateLimit(config("ghp_bound_32"))?.remaining).toBe(100);
+});
+
+test("an unusable GraphQL reset records nothing on any status: milliseconds as seconds, unsafe, ended or beyond the longest timer delay; the prior window and every principal stay, and a later good window still replaces it", async () => {
+  const nowSeconds = Math.floor(Date.now() / 1_000);
+  const good = nowSeconds + 600;
+  const later = good + 3_600;
+  const day = 86_400;
+  let next: { status: number; headers: Record<string, string> } = {
+    status: 200,
+    headers: {},
+  };
+  globalThis.fetch = vi.fn(
+    async () =>
+      new Response(JSON.stringify({ message: "x" }), {
+        status: next.status,
+        headers: next.headers,
+      }),
+  ) as unknown as typeof fetch;
+  const graphql = async (
+    cfg: GithubTokenConfig,
+    remaining: string,
+    reset: string,
+    status = 200,
+  ) => {
+    next = {
+      status,
+      headers: {
+        "x-ratelimit-remaining": remaining,
+        "x-ratelimit-reset": reset,
+        "x-ratelimit-resource": "graphql",
+      },
+    };
+    await githubRequest(cfg, "POST", "/graphql", { body: {} }).catch(
+      (err: unknown) => expect(err).toBeInstanceOf(GithubHttpError),
+    );
+  };
+  const cfg = config("ghp_graphql_unusable");
+  await graphql(cfg, "4000", String(good));
+  const window = { remaining: 4_000, resetAt: good * 1_000 };
+  expect(githubGraphqlRateLimit(cfg)).toEqual(window);
+
+  for (const reset of [
+    String(later * 1_000), // milliseconds supplied as seconds
+    "99999999999999", // unsafe once in milliseconds
+    "999999999999999",
+    String(nowSeconds - 60), // already ended
+    String(nowSeconds + 25 * day), // beyond 2^31-1 ms
+  ])
+    for (const status of [200, 403])
+      for (const remaining of ["0", "10"]) {
+        await graphql(cfg, remaining, reset, status);
+        expect(githubGraphqlRateLimit(cfg)).toEqual(window);
+      }
+
+  // Up to the longest timer delay is a usable window.
+  const far = nowSeconds + 24 * day;
+  await graphql(cfg, "4321", String(far));
+  expect(githubGraphqlRateLimit(cfg)).toEqual({
+    remaining: 4_321,
+    resetAt: far * 1_000,
+  });
+
+  // An unusable answer from a new principal evicts no one from a full map.
+  for (let i = 0; i < 32; i++)
+    await graphql(config(`ghp_unusable_${i}`), "100", String(good));
+  await graphql(config("ghp_unusable_new"), "0", String(later * 1_000));
+  expect(githubGraphqlRateLimit(config("ghp_unusable_new"))).toBe(null);
+  for (let i = 0; i < 32; i++)
+    expect(githubGraphqlRateLimit(config(`ghp_unusable_${i}`))?.remaining).toBe(
+      100,
+    );
+});
+
+test("a valid Retry-After is exposed on a successful answer too; none or an invalid one adds nothing", async () => {
+  const hints = ["120", "soon", null];
+  globalThis.fetch = vi.fn(async () => {
+    const hint = hints.shift();
+    return new Response("{}", {
+      status: 200,
+      headers: hint ? { "retry-after": hint } : {},
+    });
+  }) as unknown as typeof fetch;
+  const before = Date.now();
+  const hinted = await githubRequest(
+    config("ghp_retry_200"),
+    "POST",
+    "/graphql",
+    {
+      body: {},
+    },
+  );
+  expect(hinted.retryAt! - before).toBeGreaterThanOrEqual(120_000);
+  expect(hinted.retryAt! - Date.now()).toBeLessThanOrEqual(120_000);
+  for (let i = 0; i < 2; i++) {
+    const res = await githubRequest(
+      config("ghp_retry_200"),
+      "POST",
+      "/graphql",
+      {
+        body: {},
+      },
+    );
+    expect(res).not.toHaveProperty("retryAt");
+  }
+});
+
+test("refuseRedirects: a token request follows no redirect and fails as its status; without it, nothing changes", async () => {
+  const fetchMock = vi.fn(
+    async (_input: string | URL | Request, _init?: RequestInit) =>
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://api.github.com/elsewhere" },
+      }),
+  );
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const error = await githubRequest(
+    config("ghp_redirect"),
+    "POST",
+    "/graphql",
+    {
+      body: {},
+      refuseRedirects: true,
+    },
+  ).catch((err: unknown) => err);
+  expect(error).toBeInstanceOf(GithubHttpError);
+  expect((error as GithubHttpError).status).toBe(302);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("manual");
+  await githubRequest(config("ghp_redirect"), "GET", "/x").catch(() => {});
+  expect(fetchMock.mock.calls[1]![1]).not.toHaveProperty("redirect");
 });
 
 test("out-of-order answers keep the lowest remainder of their window", async () => {

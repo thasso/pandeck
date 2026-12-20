@@ -37,6 +37,7 @@ import {
   GITHUB_WEB_BASE,
   githubCommitCiRead,
   GithubGraphqlError,
+  GithubHttpError,
   githubGraphql,
   githubPrincipal,
   githubRateLimit,
@@ -71,6 +72,16 @@ import {
   collectGithubReviewComments,
   type GithubReviewComment,
 } from "./githubReviewCommentEvidence.ts";
+import { REVIEW_THREAD_OF } from "./githubGraphqlDocuments.ts";
+import {
+  GithubThreadRefusal,
+  REVIEW_THREAD_ORIGINALS,
+  findGithubReviewThreadOfOriginal,
+  githubGraphqlData,
+  githubGraphqlRateLimitedText,
+  githubReviewThreadResolution,
+  type GithubThreadTarget,
+} from "./githubThreadResolutionEvidence.ts";
 import {
   applyMarkReady,
   applyReviewThreadResolution,
@@ -2806,6 +2817,124 @@ export async function githubPullRequestReviewComments(
   return collectGithubReviewComments(readPage, target, {
     confirm: options.confirm,
   });
+}
+
+/** How long one review discussion read may take, queue wait included. */
+const THREAD_READ_MS = 15_000;
+
+/** How one review discussion read is sent and checked. */
+interface GithubThreadReadOptions {
+  signal?: AbortSignal;
+  answeredBy: (principal: string) => boolean;
+  dispatchGuard?: () => void;
+}
+
+/**
+ * One guarded GraphQL read of a review discussion: `POST /graphql` with
+ * exactly `document` and `variables`, bounded to 15 seconds including any
+ * gateway queue wait and the caller's own deadline, guarded by
+ * `dispatchGuard` at each actual send, never following a redirect and never
+ * kept. Its `data` counts only for a whole `200` answer `answeredBy`
+ * accepts, without `errors` (`githubGraphqlData`: a rate-limit error is
+ * `throttled`, with the answer's own valid `Retry-After`).
+ */
+async function githubThreadRead(
+  config: GithubApiConfig,
+  document: string,
+  variables: Record<string, unknown>,
+  options: GithubThreadReadOptions,
+): Promise<Record<string, unknown>> {
+  const signal = requestSignal(options.signal, THREAD_READ_MS);
+  let res: GithubResponse<unknown>;
+  try {
+    res = await githubRequest<unknown>(config, "POST", "/graphql", {
+      body: { query: document, variables },
+      signal,
+      ...(options.dispatchGuard !== undefined
+        ? { dispatchGuard: options.dispatchGuard }
+        : {}),
+      answeredBy: options.answeredBy,
+      refuseRedirects: true,
+      rateLimitedRefusal: githubGraphqlRateLimitedText,
+    });
+  } catch (err) {
+    // A 403 GitHub marked as a GraphQL rate limit (an error of the
+    // `RATE_LIMITED` type or with a rate-limit message anywhere in the
+    // whole answer) or that reported an exhausted budget is a throttle,
+    // whatever its reset said; any other stays as thrown.
+    if (
+      err instanceof GithubHttpError &&
+      err.status === 403 &&
+      (err.rateExhausted || err.rateLimitedRefusal)
+    )
+      throw new GithubThreadRefusal("throttled", err.retryAt);
+    throw err;
+  }
+  signal.throwIfAborted();
+  if (!options.answeredBy(res.principal))
+    throw new GithubThreadRefusal("account");
+  if (res.status !== 200) throw new GithubThreadRefusal("evidence");
+  return githubGraphqlData(res.data, res.rateExhausted === true, res.retryAt);
+}
+
+/**
+ * The node ID of the review thread one original inline comment opens on a
+ * GitHub pull request (`githubThreadResolutionEvidence.ts`), on `config`
+ * with no fallback to another route, no other read and no tool tag: the
+ * repository read `REVIEW_THREAD_ORIGINALS` with exactly `owner`, `name`,
+ * the proven `number` and `after`, one page after another (at most ten),
+ * each as {@link githubThreadRead} sends it, so a failure, a refusal or a
+ * guard's throw leaves every later page unsent. `target` is what the
+ * caller's lifecycle read proved: every page must name that pull request
+ * number and node ID. For a Watch's creation only; a refusal is a
+ * `GithubThreadRefusal`, a provider failure THROWS as from `githubRequest`.
+ */
+export async function githubReviewThreadOfOriginal(
+  config: GithubApiConfig,
+  target: GithubThreadTarget,
+  rootCommentId: number,
+  options: GithubThreadReadOptions,
+): Promise<string> {
+  return findGithubReviewThreadOfOriginal(
+    (after) =>
+      githubThreadRead(
+        config,
+        REVIEW_THREAD_ORIGINALS,
+        {
+          owner: target.owner,
+          name: target.repo,
+          number: target.number,
+          after,
+        },
+        options,
+      ),
+    target,
+    rootCommentId,
+  );
+}
+
+/**
+ * Whether one review thread of a GitHub pull request is resolved: the exact
+ * `REVIEW_THREAD_OF` node read with exactly `{id}`, sent and checked as
+ * {@link githubThreadRead} sends it, the node required to be that thread of
+ * that pull request with a literal boolean
+ * (`githubReviewThreadResolution`). No other route, read or tool tag; a
+ * refusal is a `GithubThreadRefusal`, a provider failure THROWS as from
+ * `githubRequest`.
+ */
+export async function githubReviewThreadResolved(
+  config: GithubApiConfig,
+  target: Pick<GithubThreadTarget, "owner" | "repo" | "number">,
+  threadId: string,
+  options: GithubThreadReadOptions,
+): Promise<boolean> {
+  const data = await githubThreadRead(
+    config,
+    REVIEW_THREAD_OF,
+    { id: threadId },
+    options,
+  );
+  return githubReviewThreadResolution(data, target, threadId);
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */
