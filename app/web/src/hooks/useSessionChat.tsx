@@ -1124,7 +1124,10 @@ export function useSessionChat({
     value: EntrySummary[] | undefined;
   }>({ key: "", value: undefined });
   const skillEntries = dataOf(state.skillLibrary)?.entries;
-  const skillEntriesKey = skillEntries ? skillSummariesKey(skillEntries) : "";
+  const skillEntriesKey = useMemo(
+    () => (skillEntries ? skillSummariesKey(skillEntries) : ""),
+    [skillEntries],
+  );
   if (skillSummariesCache.current.key !== skillEntriesKey)
     skillSummariesCache.current = {
       key: skillEntriesKey,
