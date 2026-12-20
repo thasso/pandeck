@@ -28,7 +28,14 @@ import {
 } from "../lib/schedules.ts";
 import type { WatchSaveOutcome } from "../lib/watchEdit.ts";
 import { watchControlKey } from "../lib/watches.ts";
-import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import {
   readAppShellCacheRecord,
   writeAppShellCacheRecord,
@@ -119,7 +126,6 @@ import type {
   SessionAccountMoveTarget,
   SessionRuntimeChange,
   TimelineAnchorTarget,
-  TimelineCacheDescriptor,
   StateEventsMessage,
   BackgroundWorkItemSummary,
   SlackConnectionStatus,
@@ -221,6 +227,7 @@ import {
   expandTimelineSnapshot,
   loadSessionTimelineCache,
   saveSessionTimelineCache,
+  SessionTimelineMemoryCache,
   type SessionTimelineCacheRecord,
 } from "../lib/sessionTimelineCache.ts";
 import { forgetTranscriptScrollPosition } from "../lib/transcriptScroll.ts";
@@ -8815,9 +8822,7 @@ export function useAssistant({
     new Map<string, { sessionId: string; key: LiveBodyKey; count: number }>(),
   );
   const liveBodySendPendingRef = useRef(false);
-  const timelineCacheRef = useRef(
-    new Map<string, SessionTimelineCacheRecord>(),
-  );
+  const [timelineCache] = useState(() => new SessionTimelineMemoryCache());
   /** Only the latest navigation waiting on disk may send a load. */
   const pendingSessionLoadRef = useRef<{ id: string } | null>(null);
   /** The connection URL itself requests a view before `ready`. */
@@ -8828,23 +8833,26 @@ export function useAssistant({
   );
   // A warm and a load share the read and its deadline, measured from the first
   // caller. Waiters use the current cache, never a record held by the promise.
-  const readTimelineCache = useCallback((sessionId: string): Promise<void> => {
-    if (timelineCacheRef.current.has(sessionId)) return Promise.resolve();
-    const reads = timelineReadsRef.current;
-    const running = reads.get(sessionId);
-    if (running) return running.ready;
-    const { result, cancel } = startTimelineCacheRead(sessionId);
-    const read = {
-      cancel,
-      ready: result.then((record) => {
-        if (reads.get(sessionId) !== read) return;
-        reads.delete(sessionId);
-        if (record) timelineCacheRef.current.set(sessionId, record);
-      }),
-    };
-    reads.set(sessionId, read);
-    return read.ready;
-  }, []);
+  const readTimelineCache = useCallback(
+    (sessionId: string): Promise<void> => {
+      if (timelineCache.has(sessionId)) return Promise.resolve();
+      const reads = timelineReadsRef.current;
+      const running = reads.get(sessionId);
+      if (running) return running.ready;
+      const { result, cancel } = startTimelineCacheRead(sessionId);
+      const read = {
+        cancel,
+        ready: result.then((record) => {
+          if (reads.get(sessionId) !== read) return;
+          reads.delete(sessionId);
+          if (record) timelineCache.set(record);
+        }),
+      };
+      reads.set(sessionId, read);
+      return read.ready;
+    },
+    [timelineCache],
+  );
   // A newer range takes precedence over disk, not over the intent to attach.
   const retireTimelineRead = useCallback((sessionId: string) => {
     const reads = timelineReadsRef.current;
@@ -8862,10 +8870,10 @@ export function useAssistant({
       cancelPendingSessionLoad(sessionId);
       if (startupSessionIdRef.current === sessionId)
         startupSessionIdRef.current = null;
-      timelineCacheRef.current.delete(sessionId);
+      timelineCache.invalidate(sessionId);
       void deleteSessionTimelineCache(sessionId);
     },
-    [cancelPendingSessionLoad, retireTimelineRead],
+    [cancelPendingSessionLoad, retireTimelineRead, timelineCache],
   );
   // Start the optional deep-link read with the first render to overlap it with
   // hydration. The socket effect joins the same bounded wait.
@@ -8888,15 +8896,15 @@ export function useAssistant({
   });
   if (!socketRef.current) {
     socketRef.current = new AssistantSocket(() => {
+      // The old socket cannot deliver to this hook once the new URL is built.
+      timelineCache.endEpisode();
       // The address bar names the MAIN pane's session. Opening on it here would
       // view that session from this connection and arm its read dwell.
       if (isolated) return defaultSocketUrl(undefined, false);
       const sessionId = sessionIdFromPathname(location.pathname);
       startupSessionIdRef.current = sessionId;
       return defaultSocketUrl(
-        sessionId
-          ? timelineCacheRef.current.get(sessionId)?.descriptor
-          : undefined,
+        sessionId ? timelineCache.offer(sessionId, "url") : undefined,
       );
     });
   }
@@ -9204,15 +9212,23 @@ export function useAssistant({
         if (!heldTarget) return;
         msg = { ...msg, target: heldTarget };
       }
-      if (msg.type === "ready") startupSessionIdRef.current = null;
+      if (msg.type === "ready") {
+        startupSessionIdRef.current = null;
+        timelineCache.endStartup();
+        if (msg.state || !isolated)
+          timelineCache.setView(msg.state?.sessionId ?? null);
+      }
+      if (msg.type === "sessionViewCleared")
+        timelineCache.clearView(msg.sessionId);
       if (msg.type === "snapshot") {
         const id = msg.snapshot.sessionId;
         const startupView = startupSessionIdRef.current === id;
         startupSessionIdRef.current = null;
-        const expanded = expandTimelineSnapshot(
-          msg.snapshot,
-          timelineCacheRef.current.get(id),
-        );
+        const { timelineBase } = msg.snapshot;
+        const base = timelineBase
+          ? timelineCache.takeBase(id, timelineBase)
+          : undefined;
+        const expanded = expandTimelineSnapshot(msg.snapshot, base?.record);
         if (!expanded) {
           // The matching local range is unavailable or corrupt, or the splice
           // would render nothing (Task 450). The explicit recovery load takes
@@ -9230,9 +9246,13 @@ export function useAssistant({
         // Otherwise an id match alone does not answer the pending navigation:
         // this snapshot could predate a switch away or a panel release.
         if (startupView) cancelPendingSessionLoad(id);
-        const record = cacheRecordForSnapshot(expanded);
+        // Pin on arrival; warm reads can land before React commits the view.
+        timelineCache.setView(id);
+        const record = base?.invalidated
+          ? null
+          : cacheRecordForSnapshot(expanded);
         if (record) {
-          timelineCacheRef.current.set(record.sessionId, record);
+          timelineCache.set(record);
           void saveSessionTimelineCache(record);
         }
         msg = { ...msg, snapshot: expanded };
@@ -9826,6 +9846,8 @@ export function useAssistant({
         }
         transportHasConnectedRef.current = true;
       } else {
+        startupSessionIdRef.current = null;
+        timelineCache.endEpisode();
         replicaTransport.dropRequests();
         // Failed connection attempts also emit false. Writes still queued —
         // theirs, or held by a liveness probe that replaced a dead socket —
@@ -9891,6 +9913,8 @@ export function useAssistant({
     return () => {
       disposed = true;
       pendingSessionLoadRef.current = null;
+      startupSessionIdRef.current = null;
+      timelineCache.endEpisode();
       timelineReadsActiveRef.current = false;
       // Strict Mode replays the socket effect immediately. Its new listener
       // still needs the in-flight boot read; a real unmount cancels the waits.
@@ -9917,6 +9941,7 @@ export function useAssistant({
     replicaTransport,
     retireTimelineRead,
     socket,
+    timelineCache,
   ]);
 
   const actions = useMemo<AssistantActions>(() => {
@@ -9935,35 +9960,44 @@ export function useAssistant({
       dispatch({ kind: "gatewayCheckSent", integration, checkId });
       return { checkId };
     };
-    const sendSessionLoad = (
-      id: string,
-      timelineCache?: TimelineCacheDescriptor,
+    const sendTimelineView = (
+      message: Extract<
+        ClientMessage,
+        { type: "loadSession" | "openPermanentAssistant" }
+      >,
+      id?: string,
     ) => {
-      startupSessionIdRef.current = null;
-      send({
-        type: "loadSession",
-        id,
-        ...(timelineCache ? { timelineCache } : {}),
+      if (!id || !timelineCache.has(id)) {
+        send(message);
+        return;
+      }
+      socket.send(() => {
+        const descriptor = timelineCache.offer(id, "command");
+        return descriptor ? { ...message, timelineCache: descriptor } : message;
       });
+    };
+    const sendSessionLoad = (id: string) => {
+      startupSessionIdRef.current = null;
+      sendTimelineView({ type: "loadSession", id }, id);
     };
     // Reopening a retained view asks for the delta after its whole loaded range,
     // not a fresh tail that would discard older history.
     const retainTimelineForReopen = (sessionId: string) => {
       const current = stateRef.current;
-      if (current.historySessionId !== sessionId) return undefined;
+      if (current.historySessionId !== sessionId) return false;
       const descriptor = describeTimelineCache(
         current.timeline,
         current.timelineStart,
       );
       retireTimelineRead(sessionId);
-      timelineCacheRef.current.set(sessionId, {
+      timelineCache.set({
         version: 2,
         sessionId,
         timeline: current.timeline,
         descriptor,
         savedAt: Date.now(),
       });
-      return descriptor;
+      return true;
     };
     /**
      * A settings request's terminal (F018): a copy still waiting for a socket
@@ -10567,16 +10601,11 @@ export function useAssistant({
       loadSession: (id) => {
         pendingSessionLoadRef.current = null;
         recordSessionLoadMark("request", id);
-        if (isolated) {
-          const descriptor = retainTimelineForReopen(id);
-          if (descriptor) {
-            sendSessionLoad(id, descriptor);
-            return;
-          }
-        }
-        const cached = timelineCacheRef.current.get(id);
-        if (cached) {
-          sendSessionLoad(id, cached.descriptor);
+        if (
+          (isolated && retainTimelineForReopen(id)) ||
+          timelineCache.has(id)
+        ) {
+          sendSessionLoad(id);
           return;
         }
         const pending = { id };
@@ -10586,20 +10615,21 @@ export function useAssistant({
           pendingSessionLoadRef.current = null;
           if (!isolated && sessionIdFromPathname(location.pathname) !== id)
             return;
-          sendSessionLoad(id, timelineCacheRef.current.get(id)?.descriptor);
+          sendSessionLoad(id);
         });
       },
       openPermanentAssistant: () => {
         startupSessionIdRef.current = null;
         pendingSessionLoadRef.current = null;
         const current = stateRef.current;
-        const descriptor =
+        const id =
           current.session?.agentType === "personal-assistant"
-            ? retainTimelineForReopen(current.session.sessionId)
+            ? current.session.sessionId
             : undefined;
-        if (descriptor)
-          send({ type: "openPermanentAssistant", timelineCache: descriptor });
-        else send({ type: "openPermanentAssistant" });
+        sendTimelineView(
+          { type: "openPermanentAssistant" },
+          id && retainTimelineForReopen(id) ? id : undefined,
+        );
       },
       releaseSessionView: (sessionId) => {
         // A panel's load can still be waiting on its cache read. Sent after this
@@ -11815,6 +11845,8 @@ export function useAssistant({
     readTimelineCache,
     replicaTransport,
     retireTimelineRead,
+    socket,
+    timelineCache,
     scheduleLiveBodySubscriptions,
   ]);
 

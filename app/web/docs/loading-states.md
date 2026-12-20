@@ -390,13 +390,24 @@ snapshot is.
   transcript is not rewritten (§ Browser storage).
 - `lib/sessionTimelineCache.ts` keeps the reconstructed snapshot range for up to
   eight sessions in IndexedDB. A long session's range is a gapless suffix, not a
-  prefix from entry zero. A descriptor on the connection URL or `loadSession`
-  lets the server send just the entries after the matched range. Without a
-  match, the server sends a fresh window. If the client cannot reconstruct a
-  valid splice, including one that projects to zero display rows (Task-450), it
-  discards the local range and reattaches with an explicit empty descriptor to
-  request a fresh window. A live window with older entries mounts `MessageList`
-  even if it has no display rows, so "Load earlier messages" stays reachable.
+  prefix from entry zero. A descriptor on the connection URL, `loadSession`, or
+  `openPermanentAssistant` lets the server send just the entries after the
+  matched range. Without a match, the server sends a fresh window. If the client
+  cannot reconstruct a valid splice, including one that projects to zero display
+  rows (Task-450), it discards the local range and reattaches with an explicit
+  empty descriptor to request a fresh window. A live window with older entries
+  mounts `MessageList` even if it has no display rows, so "Load earlier
+  messages" stays reachable.
+- Each `useAssistant` hook also keeps eight reusable ranges in memory, evicting
+  the least recently used except for its viewed or retained session. Memory
+  eviction leaves IndexedDB alone. The connection holds the exact range for each
+  descriptor it sent, up to eight outstanding offers, including the URL. Those
+  offers can retain up to eight extra ranges after eviction, replacement or
+  invalidation. At capacity, new requests still go out without optional
+  descriptors. A matching splice consumes one offer, `ready` ends the URL offer,
+  and a lost socket retires the rest. A window or an error cannot reliably
+  identify its request, so it does not release a promise. Queued commands offer
+  a base only when sent.
 
 A direct session link starts the optional timeline read during the first render.
 A session row tap can start it before navigation. Boot, warm and load share an

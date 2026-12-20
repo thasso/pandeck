@@ -640,17 +640,18 @@ backlog/task interaction and drag/reorder behavior.
 - Clean up sockets, subscriptions, timers, and DOM listeners in effects.
 - Keep reducer updates immutable and predictable; reconcile runtime events with
   shared `@assistant/shared/runtime` types.
-- `useAssistant` offers an in-memory timeline descriptor immediately. For a cold
-  session, a direct connection or `loadSession` can join an IndexedDB read for
-  up to 300 ms from the first caller, including a row tap that warmed it. The
-  request omits the descriptor on a miss, failure or timeout. Once a read ends
-  or is retired by a snapshot, retained range, archive or deletion, its result
-  cannot change memory. Receiving a snapshot does not normally cancel a deferred
-  view request for that id. It can supply the descriptor for the current
-  navigation even if it answered an older one. The connection URL's own startup
-  snapshot already attaches the view, and an explicit corrupt recovery load
-  replaces a deferred load for the same id. Connection loss and isolated-view
-  release still cancel deferred loads. See
+- `useAssistant` can offer an in-memory timeline descriptor immediately. Its
+  per-hook cache bounds recent records and protects the exact bases offered on
+  the socket. For a cold session, a direct connection or `loadSession` can join
+  an IndexedDB read for up to 300 ms from the first caller, including a row tap
+  that warmed it. The request omits the descriptor on a miss, failure or
+  timeout. Once a read ends or is retired by a snapshot, retained range, archive
+  or deletion, its result cannot change memory. Receiving a snapshot does not
+  normally cancel a deferred view request for that id. It can supply the
+  descriptor for the current navigation even if it answered an older one. The
+  connection URL's own startup snapshot already attaches the view, and an
+  explicit corrupt recovery load replaces a deferred load for the same id.
+  Connection loss and isolated-view release still cancel deferred loads. See
   [the chat stage](../../app/web/docs/loading-states.md#the-chat-stage-task-435).
 - A delta snapshot is dispatched only after reconstructing and validating the
   range it will render. For a long session this is a gapless suffix anchored to
