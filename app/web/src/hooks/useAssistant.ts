@@ -198,6 +198,7 @@ import type { LiveRunProgress } from "../lib/runProgress.ts";
 import type {
   AgentContentBlock,
   LazyBlockKind,
+  LazyBlockRef,
   LiveBodyKey,
   LiveBodyRef,
   SnapshotRunState,
@@ -205,6 +206,7 @@ import type {
 } from "@assistant/shared/session";
 import { bodyContentHash, liveBodyKeyId } from "@assistant/shared/session";
 import { cardPayloadLoadError } from "../lib/cardPayload.ts";
+import { LazyBlockBodyCache } from "./lazyBlockBodyCache.ts";
 import {
   createDisplayProjectionCache,
   entriesToDisplayMessages,
@@ -3041,21 +3043,22 @@ function carryCardPayload(
   return { ...rest, cardPayload };
 }
 
-/** A resync can cross the handoff even if the viewer missed timelineDelta. */
-function reconcileCardPayloadSnapshot(
+/** Preserve the viewed session's loaded bodies, and reconcile card handoffs. */
+function reconcileHydratedSnapshot(
   timeline: ClientTimelineEntry[],
   state: UIState,
 ): ClientTimelineEntry[] {
   let previous: Map<string, ClientTimelineEntry> | undefined;
-  return timeline.map((entry) => {
+  return timeline.map((row) => {
     if (
-      entry.type !== "message" ||
-      entry.role !== "toolResult" ||
-      !entry.cardPayloadLazy
+      row.type !== "message" ||
+      (row.role !== "assistant" && row.role !== "toolResult")
     )
-      return entry;
-    previous ??= new Map(state.timeline.map((row) => [row.id, row]));
-    const durable = previous.get(entry.id);
+      return row;
+    previous ??= new Map(state.timeline.map((entry) => [entry.id, entry]));
+    const durable = previous.get(row.id);
+    const entry = replayLoadedTimelineEntry(row, durable);
+    if (entry.role !== "toolResult" || !entry.cardPayloadLazy) return entry;
     const live = state.liveStreams.find(
       (s) => s.kind === "tool" && s.toolCallId === entry.toolCallId,
     );
@@ -7025,7 +7028,7 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         },
         {
           timeline: reattached
-            ? reconcileCardPayloadSnapshot(snap.timeline, state)
+            ? reconcileHydratedSnapshot(snap.timeline, state)
             : snap.timeline,
           liveStreams: snap.streaming,
           optimistic: optimisticForSnapshot(
@@ -8016,6 +8019,97 @@ interface PendingLazyBlockLoad {
 const LAZY_BLOCK_MAX_ATTEMPTS = 2;
 const LAZY_BLOCK_RETRY_MS = 1_500;
 
+// Remember which ref a durable reply hydrated on the reducer-owned object.
+// This neither keeps a second body nor goes on the wire or into JSON. A
+// resnapshot can match the ref without serializing or hashing the full body.
+const loadedBodyRef = Symbol("loadedBodyRef");
+type LoadedBodySource = { [loadedBodyRef]?: LazyBlockRef | undefined };
+
+function sameLoadedRef(source: object, ref: LazyBlockRef | undefined): boolean {
+  if (!ref) return false;
+  const held = (source as LoadedBodySource)[loadedBodyRef];
+  return (
+    held === ref ||
+    (ref.contentHash !== undefined &&
+      held?.contentHash === ref.contentHash &&
+      held.kind === ref.kind &&
+      held.entryId === ref.entryId &&
+      held.blockIndex === ref.blockIndex)
+  );
+}
+
+function hydrateTimelineContentBlock(
+  block: AgentContentBlock,
+  kind: LazyBlockKind,
+  content: unknown,
+): AgentContentBlock & LoadedBodySource {
+  if (kind === "toolInput" && block.type === "toolCall") {
+    const { inputLazy, inputSummary: _summary, ...rest } = block;
+    if (!inputLazy && block.input === content) return block;
+    return { ...rest, input: content, [loadedBodyRef]: inputLazy };
+  }
+  if (
+    typeof content === "string" &&
+    ((kind === "thinking" && block.type === "thinking") ||
+      (kind === "toolOutput" && block.type === "text"))
+  ) {
+    const { lazy, ...rest } = block;
+    if (!lazy && block.text === content) return block;
+    return { ...rest, text: content, [loadedBodyRef]: lazy };
+  }
+  return block;
+}
+
+function hydrateTimelineCard(
+  entry: ToolResultEntry,
+  content: string,
+): ToolResultEntry & LoadedBodySource {
+  const { cardPayloadLazy, ...rest } = entry;
+  return { ...rest, cardPayload: content, [loadedBodyRef]: cardPayloadLazy };
+}
+
+function replayLoadedTimelineEntry(
+  entry: Extract<ClientTimelineEntry, { type: "message" }>,
+  previous: ClientTimelineEntry | undefined,
+): typeof entry {
+  if (previous?.type !== "message" || previous.role !== entry.role)
+    return entry;
+  if (
+    entry.role === "toolResult" &&
+    previous.role === "toolResult" &&
+    previous.cardPayload !== undefined &&
+    sameLoadedRef(previous, entry.cardPayloadLazy)
+  )
+    entry = hydrateTimelineCard(entry, previous.cardPayload);
+  let changed = false;
+  const content = entry.content.map((block, index) => {
+    const held = previous.content[index];
+    if (!held) return block;
+    if (
+      block.type === "toolCall" &&
+      held.type === "toolCall" &&
+      sameLoadedRef(held, block.inputLazy)
+    ) {
+      changed = true;
+      return hydrateTimelineContentBlock(block, "toolInput", held.input);
+    }
+    if (
+      (block.type === "thinking" || block.type === "text") &&
+      held.type === block.type &&
+      sameLoadedRef(held, block.lazy)
+    ) {
+      changed = true;
+      return hydrateTimelineContentBlock(
+        block,
+        block.type === "thinking" ? "thinking" : "toolOutput",
+        held.text,
+      );
+    }
+    return block;
+  });
+  return changed ? ({ ...entry, content } as typeof entry) : entry;
+}
+
 function applyTimelineBlockLoaded(
   timeline: ClientTimelineEntry[],
   entryId: string,
@@ -8039,36 +8133,14 @@ function applyTimelineBlockLoaded(
         typeof content !== "string"
       )
         return entry;
-      const { cardPayloadLazy: _ref, ...rest } = entry;
-      return { ...rest, cardPayload: content };
+      return hydrateTimelineCard(entry, content);
     }
     const block = entry.content[blockIndex];
     if (!block) return entry;
+    const hydrated = hydrateTimelineContentBlock(block, kind, content);
+    if (hydrated === block) return entry;
     const nextContent = [...entry.content];
-    if (kind === "toolInput" && block.type === "toolCall") {
-      const {
-        inputLazy: _inputLazy,
-        inputSummary: _inputSummary,
-        ...rest
-      } = block;
-      nextContent[blockIndex] = { ...rest, input: content };
-    } else if (
-      kind === "thinking" &&
-      block.type === "thinking" &&
-      typeof content === "string"
-    ) {
-      const { lazy: _lazy, ...rest } = block;
-      nextContent[blockIndex] = { ...rest, text: content };
-    } else if (
-      kind === "toolOutput" &&
-      block.type === "text" &&
-      typeof content === "string"
-    ) {
-      const { lazy: _lazy, ...rest } = block;
-      nextContent[blockIndex] = { ...rest, text: content };
-    } else {
-      return entry;
-    }
+    nextContent[blockIndex] = hydrated;
     return { ...entry, content: nextContent } as ClientTimelineEntry;
   });
 }
@@ -8783,7 +8855,7 @@ export function useAssistant({
   const heldCommentTargetsRef = useRef(new Map<string, CommentTarget>());
   /** Per-target reconnect snapshots already requested by the socket episode. */
   const commentResyncRef = useRef(new Set<string>());
-  const lazyBlockCacheRef = useRef(new Map<string, unknown>());
+  const [lazyBlockCache] = useState(() => new LazyBlockBodyCache());
   /**
    * Durable-body reads in flight, by cache key. A read leaves this map when
    * it is answered — loaded, or failed by name (`timelineBlockFailed`) — and is
@@ -9110,7 +9182,10 @@ export function useAssistant({
     };
 
     /** Retries scheduled by failed durable-body reads; torn down with the socket. */
-    const lazyBlockRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+    const lazyBlockRetryTimers = new Map<
+      string,
+      ReturnType<typeof setTimeout>
+    >();
     const rearmScheduleHistory = () => {
       if (!scheduleHistoryRearmRef.current) return;
       scheduleHistoryRearmRef.current = false;
@@ -9285,7 +9360,7 @@ export function useAssistant({
           if (read.sessionId !== msg.snapshot.sessionId) continue;
           failedLazyBlockLoadsRef.current.delete(key);
           if (
-            lazyBlockCacheRef.current.has(key) ||
+            lazyBlockCache.has(key) ||
             pendingLazyBlockLoadsRef.current.has(key)
           )
             continue;
@@ -9723,7 +9798,11 @@ export function useAssistant({
         );
         pendingLazyBlockLoadsRef.current.delete(key);
         failedLazyBlockLoadsRef.current.delete(key);
-        lazyBlockCacheRef.current.set(key, msg.content);
+        // Success retires the retry independently of cache admission or eviction.
+        const timer = lazyBlockRetryTimers.get(key);
+        if (timer !== undefined) clearTimeout(timer);
+        lazyBlockRetryTimers.delete(key);
+        lazyBlockCache.set(key, msg.content);
       }
       if (msg.type === "timelineBlockFailed") {
         const key = lazyBlockCacheKey(
@@ -9753,14 +9832,14 @@ export function useAssistant({
             },
           );
           if (msg.kind === "toolCardPayload") dispatch({ kind: "server", msg });
-        } else if (retryable) {
+        } else if (retryable && !lazyBlockRetryTimers.has(key)) {
           // One more try, later: the block is still what the reader is looking
           // at, and a transient read failure is not an answer.
           const retry = { ...pending, attempts: pending.attempts + 1 };
           const timer = setTimeout(() => {
-            lazyBlockRetryTimers.delete(timer);
+            lazyBlockRetryTimers.delete(key);
             if (stateRef.current.session?.sessionId !== retry.sessionId) return;
-            if (lazyBlockCacheRef.current.has(key)) return;
+            if (lazyBlockCache.has(key)) return;
             if (pendingLazyBlockLoadsRef.current.has(key)) return;
             if (failedLazyBlockLoadsRef.current.has(key)) return;
             pendingLazyBlockLoadsRef.current.set(key, retry);
@@ -9771,7 +9850,7 @@ export function useAssistant({
               kind: retry.kind,
             });
           }, LAZY_BLOCK_RETRY_MS);
-          lazyBlockRetryTimers.add(timer);
+          lazyBlockRetryTimers.set(key, timer);
         }
         return;
       }
@@ -9934,7 +10013,7 @@ export function useAssistant({
       replicaTransport.dropRequests();
       mutationLifecycle.cleanup();
       watchLifecycle.cleanup();
-      for (const timer of lazyBlockRetryTimers) clearTimeout(timer);
+      for (const timer of lazyBlockRetryTimers.values()) clearTimeout(timer);
       lazyBlockRetryTimers.clear();
       offMsg();
       offStatus();
@@ -9944,6 +10023,7 @@ export function useAssistant({
     cancelPendingSessionLoad,
     invalidateTimelineCache,
     isolated,
+    lazyBlockCache,
     replicaTransport,
     retireTimelineRead,
     socket,
@@ -10480,7 +10560,8 @@ export function useAssistant({
         const sessionId = stateRef.current.session?.sessionId;
         if (!sessionId) return;
         const key = lazyBlockCacheKey(sessionId, entryId, blockIndex, kind);
-        if (lazyBlockCacheRef.current.has(key)) {
+        const cached = lazyBlockCache.get(key);
+        if (cached) {
           dispatch({
             kind: "server",
             msg: {
@@ -10489,7 +10570,7 @@ export function useAssistant({
               entryId,
               blockIndex,
               kind,
-              content: lazyBlockCacheRef.current.get(key),
+              content: cached.content,
             },
           });
           return;
@@ -11848,6 +11929,7 @@ export function useAssistant({
   }, [
     invalidateTimelineCache,
     isolated,
+    lazyBlockCache,
     readTimelineCache,
     replicaTransport,
     retireTimelineRead,

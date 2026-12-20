@@ -165,6 +165,23 @@ The rejected descriptor only releases the matching offer for that session. It is
 never part of the window's splice or validation. The separate `timelineCache`
 descriptor still describes the range that the browser renders.
 
+## Durable body reuse in the browser
+
+Each `useAssistant` instance reuses successful `loadTimelineBlock` replies by
+session, entry, block index and kind. It keeps at most 8 MiB of accounted
+payload and 1,024 entries. New replies and cache hits move to the most recently
+used end; presence checks do not. A reply that cannot fit still hydrates the
+viewed row and does not evict other replies. An evicted lazy ref can load again
+when the session is reopened.
+
+The estimate charges four bytes per UTF-16 code unit in strings and object keys,
+plus fixed charges for scalar values, containers and their slots. It walks
+parsed inputs once on admission without serializing them; excessively deep
+inputs skip reuse. The cap is not a browser heap limit. It does not count cache
+keys or runtime overhead, nor does it bound reducer-held hydrated rows, timeline
+records, live streams or in-flight frames. Eviction does not remove bodies
+already rendered in the current view.
+
 ## Tool card bodies
 
 `ToolResult.cardPayload` is serialized JSON for the browser, never model
