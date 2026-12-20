@@ -186,7 +186,7 @@ export const googleDriveGetFileParamsSchema = {
     maxChars: {
       type: "number",
       description:
-        "Maximum extracted text characters to return. Defaults to 12000, maximum 100000.",
+        "Maximum extracted text characters to return. Defaults to 12000, maximum 100000. For longer text, download the file and read the saved copy in parts.",
     },
     render: {
       type: "boolean",

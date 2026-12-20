@@ -3,7 +3,8 @@
  * `google_drive_get_file` and the Drive text preview (Task-1574 AC7): the
  * exact result text, request list or thrown message of today's local code
  * for the fixtures in `googleReadFixtures.ts`. Later commits keep these
- * expectations; only the mock wiring may move.
+ * expectations; only the mock wiring may move. Task-1650 deliberately turned
+ * the two late stream failures into truncated successes.
  */
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -23,6 +24,7 @@ import {
   GOOGLE_TEST_DATE,
   type GoogleFetchStub,
   failPath,
+  prefixThenErrorResponse,
   stubGoogleFetch,
   thrownMessage,
 } from "../../test/googleReadFixtures.ts";
@@ -158,7 +160,7 @@ describe("google_drive_get_file literals", () => {
     expectRouted(stub);
   });
 
-  test("export stream failing after the prefix falls back to text/plain", async () => {
+  test("export stream failing after the prefix is a truncated markdown success", async () => {
     const stub = stubGoogleFetch();
     expect(await getText({ fileId: "stream-doc" })).toBe(
       L.DRIVE_GET_STREAM_EXPORT,
@@ -167,12 +169,37 @@ describe("google_drive_get_file literals", () => {
     expectRouted(stub);
   });
 
-  test("alt=media stream failing after the prefix throws", async () => {
+  test("alt=media stream failing after the prefix is a truncated success", async () => {
     const stub = stubGoogleFetch();
-    expect(await thrownMessage(() => getText({ fileId: "stream-txt" }))).toBe(
+    expect(await getText({ fileId: "stream-txt" })).toBe(
       L.DRIVE_GET_STREAM_MEDIA,
     );
     expect(stub.requestLines()).toBe(L.DRIVE_GET_STREAM_MEDIA_REQUESTS);
+    expectRouted(stub);
+  });
+
+  test("export stream failing before the prefix falls back to text/plain", async () => {
+    const stub = stubGoogleFetch((url) =>
+      url.pathname.endsWith("/export") && isMarkdownExport(url)
+        ? prefixThenErrorResponse(100)
+        : undefined,
+    );
+    // The same payload and requests as any failed markdown export.
+    expect(await getText({ fileId: "doc-1" })).toBe(L.DRIVE_GET_FALLBACK_500);
+    expect(stub.requestLines()).toBe(L.DRIVE_GET_FALLBACK_500_REQUESTS);
+    expectRouted(stub);
+  });
+
+  test("alt=media stream failing before the prefix throws", async () => {
+    const stub = stubGoogleFetch((url) =>
+      url.searchParams.get("alt") === "media"
+        ? prefixThenErrorResponse(100)
+        : undefined,
+    );
+    expect(await thrownMessage(() => getText({ fileId: "txt-1" }))).toBe(
+      L.DRIVE_GET_EARLY_STREAM_MEDIA,
+    );
+    expect(stub.requestLines()).toBe(L.DRIVE_GET_TEXT_REQUESTS);
     expectRouted(stub);
   });
 

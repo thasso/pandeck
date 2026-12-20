@@ -6,11 +6,12 @@
  * The core holds no state of its own beyond what a module names: the caller
  * supplies the access token, the zone, the cache key and the policy.
  *
- * `LOCAL_POLICY` is today's local behavior exactly: a `pathOrUrl` that
- * starts with `http` is fetched as given, redirects follow, bodies are read
- * whole and parsed as cast, listings are unbounded, a nested failure is
- * recorded with its message, and the Drive export tries the next format
- * after any failure.
+ * `LOCAL_POLICY` is the local tools' behavior: a `pathOrUrl` that starts
+ * with `http` is fetched as given, redirects follow, bodies are read whole
+ * and parsed as cast, except Drive text, which is read only up to the prefix
+ * it needs, as on the edge (Task-1650); listings are unbounded, a nested
+ * failure is recorded with its message, and the Drive export tries the next
+ * format after any failure.
  *
  * `edgeReadPolicy` is the edge's, fresh per call (plan v03 AC1b, AC4b, AC6,
  * AC6b): requests go only to the four API bases, redirects are never
@@ -136,7 +137,8 @@ export const LOCAL_POLICY: GoogleReadPolicy = Object.freeze({
   afterFailure: () => {},
   readBody: (res: Response) => res.text(),
   readErrorBody: (res: Response) => res.text(),
-  readText: (res: Response) => res.text(),
+  readText: (res: Response, maxChars: number) =>
+    readPrefix(res, maxChars + 1, () => {}),
   parseJson: (text: string) => (text ? JSON.parse(text) : {}),
   pages: () => LOCAL_PAGES,
   isTerminal: () => false,
