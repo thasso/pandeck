@@ -62,6 +62,7 @@ import {
 const MESSAGE_DELTA_BATCH_MS = 50;
 
 export interface RuntimeViewer {
+  /** Treat the message and nested data as read-only. Timeline rows can be log-owned or shared across viewers. */
   send(message: ServerMessage): void;
 }
 
@@ -570,6 +571,7 @@ export class RuntimeTransport {
         // Preserve event ordering: any terminal/non-delta event must see all
         // prior text/thinking first, even if the batch window has not elapsed.
         this.flush();
+        // Only the projected rows are shared across this append's deliveries.
         const entries = this.session.clientTimelineDelta(event.entry.id);
         // Never put a raw runtime entry on the client wire. All current append
         // sources project at least one row; an empty projection is safer to drop

@@ -151,6 +151,20 @@ Together those take a cold open of the heaviest session in this data set from
 is reading and parsing the log file itself (~5ms/MB; the median session's log is
 0.29 MB and the p99 is 5.35 MB); a session already resident answers in ~40ms.
 
+## Live append delivery
+
+A live `entryAppended` projects `timelineDelta` rows on the first viewer's
+request, after that viewer flushes its pending frames. Other viewers reuse those
+read-only rows while delivering the same append against the same log state. Each
+viewer still flushes its own frames and builds its own envelope. An unwatched
+append does no delta projection.
+
+The runtime holds the rows only during synchronous delivery. If a viewer
+reenters the runtime and adds to the log, the next viewer projects against the
+new state. The raw entry count catches every adoption, including bookkeeping
+rows such as provider bindings that do not emit an append event of their own.
+Snapshots and live body subscriptions do not use this reuse path.
+
 ## Timeline cache replies
 
 A view requested by the socket URL, `loadSession` or `openPermanentAssistant`

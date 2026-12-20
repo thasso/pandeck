@@ -553,6 +553,12 @@ export class LiveRuntimeSession {
   private runState: SnapshotRunState = "idle";
   private readonly streaming = new Map<string, StreamingEntry>();
   private readonly subscribers = new Set<RuntimeEventListener>();
+  private appendDelivery:
+    | {
+        entryId: string;
+        projection?: { rawCount: number; entries: ClientTimelineEntry[] };
+      }
+    | undefined;
   /** Idempotency: request ids accepted by THIS live session (checked before the busy gate). */
   private readonly handledRequestIds = new Set<string>();
   private unsubscribeAdapter: () => void;
@@ -1896,9 +1902,19 @@ export class LiveRuntimeSession {
     return this.log.clientTimelineForSnapshot(cachedFrom);
   }
 
-  /** The lazily-projected rows one appended entry touches, for a live `timelineDelta`. */
+  /** The lazy rows for a live `timelineDelta`. Treat them as read-only. */
   clientTimelineDelta(entryId: string): ClientTimelineEntry[] {
-    return this.log.clientTimelineDelta(entryId);
+    const delivery = this.appendDelivery;
+    if (delivery?.entryId !== entryId)
+      return this.log.clientTimelineDelta(entryId);
+    // Every adoption grows the raw log, including copies and provider bindings.
+    // Read after the viewer flushes: a synchronous send can reenter the runtime.
+    const rawCount = this.log.rawEntries().length;
+    if (delivery.projection?.rawCount === rawCount)
+      return delivery.projection.entries;
+    const entries = this.log.clientTimelineDelta(entryId);
+    delivery.projection = { rawCount, entries };
+    return entries;
   }
 
   /** One in-flight stream by id — the authoritative live body a viewer subscribes to. */
@@ -1932,8 +1948,24 @@ export class LiveRuntimeSession {
     return contextInfoFromSnapshot(this.getSnapshot(), opts);
   }
 
-  /** Best-effort outward delivery — a throwing subscriber is isolated and never corrupts state. */
   private emit(event: RuntimeEvent): void {
+    if (event.type !== "entryAppended") {
+      this.deliver(event);
+      return;
+    }
+    // Hold projected rows only during synchronous fan-out, and only compute
+    // them on demand. A reentrant append gets its own delivery scope.
+    const outer = this.appendDelivery;
+    this.appendDelivery = { entryId: event.entry.id };
+    try {
+      this.deliver(event);
+    } finally {
+      this.appendDelivery = outer;
+    }
+  }
+
+  /** Best-effort outward delivery — a throwing subscriber is isolated and never corrupts state. */
+  private deliver(event: RuntimeEvent): void {
     for (const listener of this.subscribers) {
       try {
         listener(event);
