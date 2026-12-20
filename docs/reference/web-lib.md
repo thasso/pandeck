@@ -972,14 +972,10 @@ capability logic.
   [Task-615](pa://task/615)). The LIST is not here — it arrives on the library's
   topic through `useAssistant`. Fetches take an `AbortSignal` so `useFetchState`
   aborts the previous entry or file when its key changes.
-- `knowledgeMarkdownDiff.ts` owns the pure Markdown diff helpers backing the KB
-  tool cards' rendered diff: frontmatter strip, `diffMarkdownLines` (line-level
-  runs), `diffMarkdownWords` (word-level segments), and
-  `buildRenderedDiffMarkdown` (a single Markdown string with inline
-  `<ins>`/`<del>` marks, line-aware so no mark spans a block boundary and block
-  markers stay outside the mark) — all over one LCS core (prefix/suffix
-  trimming, coarse fallback for huge changes) with an optional
-  `ignoreWhitespace` comparison.
+- `knowledgeMarkdownDiff.ts` supplies line-level runs (`diffMarkdownLines`) and
+  word-level segments (`diffMarkdownWords`) for native edit cards. Both use a
+  shared LCS core that trims common prefixes and suffixes, falls back to a
+  coarse diff for large changes, and supports `ignoreWhitespace`.
 - `timezone.ts` owns pure IANA-timezone wall-clock conversion
   (`zonedWallTimeToUtcMs` over `@assistant/shared/zonedTime`'s verified
   `localWallTimeMs`, and `utcMsToZonedWallTimeValue`) plus validation

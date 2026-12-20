@@ -1,9 +1,4 @@
-/**
- * Pure, framework-free helpers for the Knowledge history rich-diff views: strip
- * a leading YAML frontmatter block, compute a line-level diff (the "Rendered"
- * view), and compute a word-level diff (the inline "suggested changes" view).
- * Deterministic and unit-testable without a browser.
- */
+/** Pure line and word diff helpers used by native edit tool cards. */
 
 type MarkdownDiffRunType = "equal" | "add" | "del";
 
@@ -31,18 +26,6 @@ export interface MarkdownDiffOptions {
   tokenize?: (text: string) => string[];
 }
 
-/**
- * Remove a leading YAML frontmatter block (`---\n … \n---`) so the rendered diff
- * matches the frontmatter-free entry body the viewer shows. Text without a
- * leading `---` fence is returned unchanged.
- */
-export function stripFrontmatter(text: string): string {
-  if (!text.startsWith("---")) return text;
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
-  if (!match) return text;
-  return text.slice(match[0].length).replace(/^\r?\n/, "");
-}
-
 /** Beyond this token-pair product we skip LCS and emit a coarse whole-block diff. */
 const LCS_CELL_LIMIT = 4_000_000;
 
@@ -66,9 +49,8 @@ export function diffMarkdownLines(
 }
 
 /**
- * Word-level diff between two texts, as ordered inline segments — the basis for
- * the "Inline" (Google-Docs-style suggested changes) view. Whitespace is kept as
- * its own tokens so spacing is preserved when segments are concatenated.
+ * Word-level diff between two texts, as ordered inline segments. Whitespace is
+ * kept as its own tokens so spacing is preserved when segments are concatenated.
  */
 export function diffMarkdownWords(
   oldText: string,
@@ -83,80 +65,6 @@ export function diffMarkdownWords(
     type: run.type,
     text: run.tokens.join(""),
   }));
-}
-
-/**
- * Build a single Markdown string that renders the new document with inline
- * change marks: added words wrapped in `<ins>`, removed words in `<del>`
- * ("suggested changes"). Works line-by-line so block structure (headings,
- * lists, blank-line paragraph breaks) is preserved and no `<ins>`/`<del>` ever
- * spans a block boundary. Requires the renderer to allow raw HTML.
- */
-export function buildRenderedDiffMarkdown(
-  oldText: string,
-  newText: string,
-  options: MarkdownDiffOptions = {},
-): { markdown: string; changed: boolean } {
-  const runs = diffMarkdownLines(oldText, newText, options);
-  const out: string[] = [];
-  let changed = false;
-  for (let i = 0; i < runs.length; i++) {
-    const run = runs[i]!;
-    if (run.type === "equal") {
-      out.push(...run.lines);
-      continue;
-    }
-    const next = runs[i + 1];
-    if (run.type === "del" && next?.type === "add") {
-      // A modified region: align old/new lines by index and mark word changes.
-      changed = true;
-      const count = Math.max(run.lines.length, next.lines.length);
-      for (let k = 0; k < count; k++) {
-        const oldLine = run.lines[k];
-        const newLine = next.lines[k];
-        if (oldLine !== undefined && newLine !== undefined)
-          out.push(mergeLineInline(oldLine, newLine, options));
-        else if (oldLine !== undefined)
-          out.push(wrapLineContent(oldLine, "del"));
-        else if (newLine !== undefined)
-          out.push(wrapLineContent(newLine, "ins"));
-      }
-      i++; // Consumed the paired add run.
-      continue;
-    }
-    // A lone insertion or deletion of whole lines.
-    changed = true;
-    const tag = run.type === "add" ? "ins" : "del";
-    for (const line of run.lines) out.push(wrapLineContent(line, tag));
-  }
-  return { markdown: out.join("\n"), changed };
-}
-
-/** Leading block markup (blockquote, heading, list/ordered marker) kept outside the mark. */
-const BLOCK_MARKER =
-  /^(\s{0,3}(?:>\s?)*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)?)([\s\S]*)$/;
-
-function wrapLineContent(line: string, tag: "ins" | "del"): string {
-  const match = BLOCK_MARKER.exec(line);
-  const prefix = match?.[1] ?? "";
-  const rest = match?.[2] ?? line;
-  if (rest.trim() === "") return line;
-  return `${prefix}<${tag}>${rest}</${tag}>`;
-}
-
-function mergeLineInline(
-  oldLine: string,
-  newLine: string,
-  options: MarkdownDiffOptions,
-): string {
-  return diffMarkdownWords(oldLine, newLine, options)
-    .map((segment) => {
-      if (segment.type === "equal" || segment.text.trim() === "")
-        return segment.text;
-      const tag = segment.type === "add" ? "ins" : "del";
-      return `<${tag}>${segment.text}</${tag}>`;
-    })
-    .join("");
 }
 
 interface TokenRun {

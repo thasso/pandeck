@@ -1150,39 +1150,10 @@ export function pullRequestCiState(
 }
 
 /**
- * Review as a row states it. `unresolved` is only reachable when the provider
- * actually counted threads: `unresolvedThreads` is optional precisely because
- * REST cannot always tell, and reporting 0 there would read as "all resolved".
- */
-export type PullRequestReviewTone =
-  "changes-requested" | "unresolved" | "clear" | "requested" | "unknown";
-
-export function pullRequestReviewState(
-  item: PullRequestInventoryItem,
-): PullRequestGlyphState<PullRequestReviewTone> {
-  if (item.state !== "open") return { tone: "unknown", label: "Review closed" };
-  if (!item.review)
-    return item.reviewRequested
-      ? { tone: "requested", label: "Your review was requested" }
-      : { tone: "unknown", label: "Review unknown" };
-  if (item.review.changesRequested)
-    return { tone: "changes-requested", label: "Changes requested" };
-  const threads = item.review.unresolvedThreads;
-  if (threads !== undefined && threads > 0)
-    return {
-      tone: "unresolved",
-      label: `${threads} unresolved ${threads === 1 ? "thread" : "threads"}`,
-    };
-  if (item.reviewRequested)
-    return { tone: "requested", label: "Your review was requested" };
-  return { tone: "clear", label: "No review objections" };
-}
-
-/**
- * YOUR review, apart from the aggregate above. `none` is proven by the
- * provider; `unknown` covers an item without such evidence (`evidence:
- * false`: not read for it, or bound to another account) and a read that could
- * not prove it.
+ * Your own review, separate from the pull request's aggregate review summary.
+ * `none` requires provider proof. `unknown` covers absent evidence (not read
+ * for this item or bound to another account, `evidence: false`) and reads
+ * that could not prove the viewer's state.
  */
 export type PullRequestViewerReviewTone =
   | "changes-requested"
