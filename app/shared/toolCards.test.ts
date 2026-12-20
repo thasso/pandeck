@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  isMinutesLike,
   knowledgeEntryCardOf,
   parsePeerPromptCard,
   peerPromptToolRowsOf,
@@ -31,6 +32,17 @@ function card(
   };
   return toolCardOf(c, relativeOnly);
 }
+
+it.each([
+  ["Synthetic meeting notes", null, true],
+  ["Transcript", null, true],
+  ["Gemini notes", null, true],
+  ["Budget.xlsx", null, false],
+  ["Calendar attachment", null, false],
+  ["Calendar attachment", "text/x-transcript", true],
+] as const)("classifies Calendar minutes: %s (%s)", (title, mime, notes) => {
+  expect(isMinutesLike(title, mime)).toBe(notes);
+});
 
 describe("toolCardOf", () => {
   it("cards an edge Google answer from the call render argument only", () => {

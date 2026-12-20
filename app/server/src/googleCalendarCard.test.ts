@@ -1,0 +1,888 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  GoogleHttpError,
+  GoogleReadRefusal,
+  GoogleTooLargeError,
+} from "./googleApi.ts";
+import { CALENDAR_CARD_MAX_BYTES } from "./googleCalendarBudget.ts";
+import {
+  prepareCalendarEventsRead,
+  runCalendarCardRead,
+} from "./googleCalendarRead.ts";
+import { TOOL_CARD_PAYLOAD_MAX_BYTES } from "./mcp/tool.ts";
+import {
+  BUSY_MEET_RECORDS,
+  BUSY_WEEK_ALL_ELIGIBLE,
+  BUSY_WEEK_ARGS,
+  BUSY_WEEK_DIGEST_ROWS,
+  BUSY_WEEK_ROWS,
+} from "./test/googleCalendarBusyWeek.ts";
+import {
+  controlledClock,
+  hold,
+  meetRows,
+  testContext,
+} from "./test/googleCalendarChainFixtures.ts";
+import {
+  calendarRangeFake,
+  timedCalendarRow,
+} from "./test/googleCalendarRangeFake.ts";
+
+const guidance =
+  "The UI shows these events in a Calendar card. Do not repeat them; add only conflicts, caveats or context the card does not show. Links and Meet details are in the card; for an event's link or details, call again with render=false and a narrow range.";
+const rowFields =
+  "start,end,title,response,flags (M Meet, N notes or transcript, R recording),attendees";
+const refusal =
+  "The Calendar answer could not be reduced below the tool output limit. Narrow the date range or add a query.";
+const bytes = (value: object) => Buffer.byteLength(JSON.stringify(value));
+const read = (
+  params: Parameters<typeof prepareCalendarEventsRead>[0] = {},
+  ctx = testContext(),
+  options: Partial<Parameters<typeof runCalendarCardRead>[2]> = {},
+) =>
+  runCalendarCardRead(
+    prepareCalendarEventsRead({ ...BUSY_WEEK_ARGS, ...params }, ctx.timeZone, {
+      cardMode: true,
+    }),
+    ctx,
+    { deadlineAt: Date.now() + 120_000, ...options },
+  );
+
+function checkPage(page: Awaited<ReturnType<typeof read>>, offset = 0) {
+  for (const key of [
+    "offset",
+    "firstEventNumber",
+    "truncated",
+    "nextOffset",
+    "scanLimitReached",
+    "omittedEventCount",
+    "moreBeyondFetched",
+    "continuation",
+  ] as const)
+    expect(Reflect.get(page.card, key)).toEqual(Reflect.get(page.digest, key));
+  const next = Reflect.get(page.card, "nextOffset") as number | undefined;
+  if (next !== undefined) expect(next).toBeGreaterThan(offset);
+  expect(bytes(page.digest)).toBeLessThanOrEqual(4_244);
+  expect(bytes(page.card)).toBeLessThanOrEqual(200_000);
+  expect(page.digest.eventCount).toBe(page.card.events.length);
+  expect(Object.values(page.digest.days).flat()).toHaveLength(
+    page.card.events.length,
+  );
+  return next;
+}
+
+const wrappedErrorResponse = (status: number) =>
+  Response.json(
+    {
+      error: {
+        errors: [
+          { reason: status === 403 ? "insufficientPermissions" : "fixture" },
+        ],
+      },
+    },
+    { status },
+  );
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("returns the busy week as one card and one independently specified digest", async () => {
+  const fake = calendarRangeFake({
+    rows: BUSY_WEEK_ROWS,
+    records: BUSY_MEET_RECORDS,
+  });
+  fake.install();
+  const page = await read();
+  expect(checkPage(page)).toBeUndefined();
+  expect(page.card).not.toHaveProperty("truncated");
+  expect(page.digest).not.toHaveProperty("truncated");
+  expect(page.card.renderRequested).toBe(true);
+  expect(page.digest).toMatchObject({
+    cardShown: true,
+    calendarSummary: "Synthetic Calendar",
+    rowFields,
+    presentationGuidance: guidance,
+  });
+  const actual = Object.entries(page.digest.days).flatMap(([day, rows]) =>
+    rows.map((row) => [day, row]),
+  );
+  expect(page.card.events.map(({ id }) => id)).toEqual(BUSY_WEEK_ALL_ELIGIBLE);
+  expect(
+    actual.map(([day, row], i) => [page.card.events[i]?.id, day, row]),
+  ).toEqual(BUSY_WEEK_DIGEST_ROWS);
+  expect(JSON.stringify(page.digest)).not.toContain("calendar/event?");
+  expect(fake.calendarRequests).toHaveLength(1);
+  expect(CALENDAR_CARD_MAX_BYTES).toBeLessThan(TOOL_CARD_PAYLOAD_MAX_BYTES);
+  console.info(
+    `Busy week: card ${bytes(page.card)} bytes, digest ${bytes(page.digest)} bytes`,
+  );
+});
+
+it("prepares card mode with full expansions and default 100 without changing explicit values", () => {
+  expect(
+    prepareCalendarEventsRead(BUSY_WEEK_ARGS, "UTC", { cardMode: true }),
+  ).toMatchObject({
+    detailLevel: "full",
+    includeDescriptions: true,
+    includeMeetRecords: true,
+    includeMeetArtifacts: true,
+    maxResults: 100,
+  });
+  expect(
+    prepareCalendarEventsRead(
+      {
+        ...BUSY_WEEK_ARGS,
+        detailLevel: "compact",
+        maxResults: 500.9,
+        includeMeetRecords: false,
+      },
+      "UTC",
+      { cardMode: true },
+    ),
+  ).toMatchObject({
+    detailLevel: "compact",
+    includeDescriptions: true,
+    includeMeetRecords: true,
+    includeMeetArtifacts: true,
+    maxResults: 500,
+  });
+});
+
+function modelRows(start: number, end: number) {
+  return Array.from({ length: end - start }, (_, j) => {
+    const i = start + j;
+    return [`e-${i}`, ["10:00", "11:00", `event ${i}`, null, "", 1]];
+  });
+}
+
+function monthRows(count: number, location?: string) {
+  return Array.from({ length: count }, (_, i) =>
+    timedCalendarRow(`e-${i}`, {
+      summary: `event ${i}`,
+      attendees: [{ email: "guest@example.test" }],
+      ...(location ? { location } : {}),
+    }),
+  );
+}
+
+function checkTuples(
+  page: Awaited<ReturnType<typeof read>>,
+  start: number,
+  end: number,
+) {
+  const actual = Object.values(page.digest.days).flat();
+  expect(page.card.events.map(({ id }, i) => [id, actual[i]])).toEqual(
+    modelRows(start, end),
+  );
+}
+
+describe("two-sided paging", () => {
+  it.each([undefined, 37])(
+    "walks all 150 events across raw pages of %s, starting at offset 0",
+    async (pageSize) => {
+      const fake = calendarRangeFake({
+        rows: monthRows(150),
+        ...(pageSize === undefined ? {} : { pageSize }),
+      });
+      fake.install();
+      let cursor = 0;
+      for (const end of [50, 100, 150]) {
+        const page = await read({ offset: cursor, maxResults: 50 });
+        checkTuples(page, cursor, end);
+        if (end < 150) {
+          expect(page.card).toMatchObject({
+            offset: cursor,
+            firstEventNumber: cursor + 1,
+            truncated: true,
+            nextOffset: end,
+          });
+          expect(checkPage(page, cursor)).toBe(end);
+        } else {
+          expect(page.card).toMatchObject({
+            offset: 100,
+            firstEventNumber: 101,
+          });
+          expect(checkPage(page, cursor)).toBeUndefined();
+          expect(page.card).not.toHaveProperty("truncated");
+        }
+        cursor = end;
+      }
+    },
+  );
+
+  it("stops on the card's byte cap before the digest is full", async () => {
+    calendarRangeFake({ rows: monthRows(5, "x".repeat(80_000)) }).install();
+    let cursor = 0;
+    for (const end of [2, 4, 5]) {
+      const page = await read({ offset: cursor });
+      checkTuples(page, cursor, end);
+      if (end < 5) {
+        expect(page.digest).toMatchObject({
+          continuation: `Showing events ${cursor + 1}–${end} to stay within the tool output limit. For the next events, call again with exactly the same arguments plus offset=${end}; if this was a rendered card, keep render:true so the next card follows. Events can repeat or be skipped if the calendar changes between calls.`,
+          omittedEventCount: 5 - end,
+          moreBeyondFetched: false,
+        });
+      }
+      expect(checkPage(page, cursor)).toBe(end < 5 ? end : undefined);
+      cursor = end;
+    }
+  });
+
+  it("stops on the digest before the card is full without losing events", async () => {
+    calendarRangeFake({ rows: monthRows(150) }).install();
+    const first = await read();
+    // 83 of these literal tuples fit with paging fields reserved; 84 need 4,268 bytes.
+    expect(checkPage(first)).toBe(83);
+    expect(first.card).toMatchObject({
+      firstEventNumber: 1,
+      omittedEventCount: 67,
+      moreBeyondFetched: false,
+    });
+    expect(bytes(first.card)).toBeLessThan(100_000);
+    checkTuples(first, 0, 83);
+    const second = await read({ offset: 83 });
+    expect(checkPage(second, 83)).toBeUndefined();
+    expect(second.card).toMatchObject({ offset: 83, firstEventNumber: 84 });
+    checkTuples(second, 83, 150);
+  });
+
+  it.each([0, 1_600])(
+    "scans only 500 new filtered rows from offset %i",
+    async (offset) => {
+      const rows = Array.from({ length: offset + 501 }, (_, i) =>
+        timedCalendarRow(`filtered-${i}`, { status: "cancelled" }),
+      );
+      rows.push(timedCalendarRow("later"));
+      calendarRangeFake({
+        rows,
+        pageSize: 125,
+        returnCancelled: true,
+      }).install();
+      const page = await read({ offset });
+      expect(page.card).toMatchObject({
+        offset,
+        eventCount: 0,
+        firstEventNumber: 1,
+        omittedEventCount: 0,
+        moreBeyondFetched: true,
+      });
+      expect(page.card.events).toEqual([]);
+      expect(page.digest.days).toEqual({});
+      expect(checkPage(page, offset)).toBe(offset ? undefined : 500);
+      if (offset) expect(page.card).toHaveProperty("scanLimitReached", true);
+      else {
+        const continuation = await read({ offset: 500 });
+        expect(checkPage(continuation, 500)).toBeUndefined();
+        expect(continuation.card).toMatchObject({
+          firstEventNumber: 1,
+          events: [{ id: "later" }],
+        });
+        expect(continuation.digest.days).toEqual({
+          "2026-07-06": [["10:00", "11:00", "later", null, "", 0]],
+        });
+      }
+    },
+  );
+
+  it("can fit an otherwise rejected last row after a one-page raw lookahead", async () => {
+    const rows = meetRows(2);
+    rows[0]!.location = "x".repeat(2_000);
+    rows[1]!.status = "cancelled";
+    const fake = calendarRangeFake({
+      rows,
+      pageSize: 1,
+      returnCancelled: true,
+    });
+    fake.install();
+    const full = await read();
+    const targetBytes = bytes(full.card) + bytes({ truncated: false });
+    const page = await read({}, testContext(), { targetBytes });
+    expect(checkPage(page)).toBeUndefined();
+    expect(page.card).toMatchObject({
+      truncated: false,
+      events: [{ id: "e-0" }],
+    });
+    expect(page.digest).toMatchObject({
+      truncated: false,
+      days: { "2026-07-06": [["10:00", "11:00", "e-0", null, "M", 0]] },
+    });
+    expect(fake.calendarRequests).toHaveLength(4);
+    expect(fake.started).toEqual(["e-0", "e-0"]);
+  });
+});
+
+describe("production Meet scheduling", () => {
+  it("offers four eligible fetched events before awaiting event 0, then refills in order", async () => {
+    const rows = meetRows(6);
+    // The raw row between events 0 and 1 is ineligible and must not occupy a slot.
+    rows.splice(1, 0, timedCalendarRow("filtered", { status: "cancelled" }));
+    const gate = hold();
+    const fake = calendarRangeFake({
+      rows,
+      returnCancelled: true,
+      gate: (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? gate.promise
+          : Promise.resolve(),
+    });
+    fake.install();
+    const result = read();
+    try {
+      await vi.waitFor(() =>
+        expect(fake.started).toEqual(["e-0", "e-1", "e-2", "e-3"]),
+      );
+      expect(fake.inFlight).toBe(4);
+      expect(fake.calendarRequests).toHaveLength(1);
+    } finally {
+      gate.resolve();
+      await result;
+    }
+    const page = await result;
+    expect(checkPage(page)).toBeUndefined();
+    expect(page.card.events.map(({ id }) => id)).toEqual([
+      "e-0",
+      "e-1",
+      "e-2",
+      "e-3",
+      "e-4",
+      "e-5",
+    ]);
+    expect(page.card.events.every((event) => !event.meetDetailsNotLoaded)).toBe(
+      true,
+    );
+    expect(fake.maxInFlight).toBe(4);
+    expect(fake.inFlight).toBe(0);
+  });
+
+  it("holds the window at 4 even as later outcomes settle, then drains discarded chains", async () => {
+    const rows = meetRows(6);
+    rows[1]!.location = "x".repeat(210_000);
+    const first = hold();
+    const tail = hold();
+    let closeReason: unknown;
+    const fake = calendarRangeFake({
+      rows,
+      gate: async (url, signal) => {
+        const filter = url.searchParams.get("filter") ?? "";
+        if (filter.includes("syn-thet-aac")) await first.promise;
+        if (filter.includes("syn-thet-aec")) {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              closeReason = signal.reason;
+            },
+            { once: true },
+          );
+          await tail.promise;
+        }
+      },
+    });
+    fake.install();
+    const result = read();
+    try {
+      await vi.waitFor(() => {
+        expect(fake.meetLookups).toEqual(["e-1", "e-2", "e-3"]);
+        expect(fake.inFlight).toBe(1);
+      });
+      expect(fake.started).toEqual(["e-0", "e-1", "e-2", "e-3"]);
+    } finally {
+      first.resolve();
+      await result;
+    }
+    const page = await result;
+    expect(checkPage(page)).toBe(1);
+    expect(page.card.events).toMatchObject([{ id: "e-0" }]);
+    expect(fake.started).toEqual(["e-0", "e-1", "e-2", "e-3", "e-4"]);
+    expect(fake.started.length).toBeLessThanOrEqual(
+      page.card.events.length + 4,
+    );
+    expect(closeReason).toMatchObject({ reason: "close" });
+    expect(fake.inFlight).toBe(0);
+    expect(fake.calendarRequests).toHaveLength(1);
+  });
+
+  it("reserves edge capacity across four variable-cost chains and returns a shorter page", async () => {
+    const rows = meetRows(8);
+    const ids = rows.map(({ id }) => id);
+    const start = hold();
+    const fixture = calendarRangeFake({
+      rows,
+      records: ids,
+      participants: (id) => [90, 85, 88, 91, 90][Number(id.slice(2))] ?? 90,
+      gate: (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? start.promise
+          : Promise.resolve(),
+    });
+    fixture.install();
+    const ctx = testContext(undefined, true);
+    const pagePromise = read({}, ctx);
+    try {
+      await vi.waitFor(() =>
+        expect(fixture.started).toEqual(["e-0", "e-1", "e-2", "e-3"]),
+      );
+      expect(fixture.inFlight).toBe(4);
+    } finally {
+      start.resolve();
+      await pagePromise;
+    }
+    const page = await pagePromise;
+    expect(checkPage(page)).toBe(5);
+    expect(page.card.events.map(({ id }) => id)).toEqual([
+      "e-0",
+      "e-1",
+      "e-2",
+      "e-3",
+      "e-4",
+    ]);
+    expect(fixture.started).toEqual(["e-0", "e-1", "e-2", "e-3", "e-4"]);
+    expect(ctx.policy.requestsRemaining()).toBe(135);
+    expect(fixture.inFlight).toBe(0);
+  });
+
+  it("does not apply the edge allotment to a local Meet chain", async () => {
+    const fake = calendarRangeFake({
+      rows: meetRows(1),
+      records: ["e-0"],
+      participants: 101,
+    });
+    fake.install();
+    const page = await read();
+    expect(checkPage(page)).toBeUndefined();
+    expect(page.card.events).toMatchObject([
+      { id: "e-0", meetRecords: [{ participantCount: 101 }] },
+    ]);
+    expect(page.card.events[0]).not.toHaveProperty("meetDetailsNotLoaded");
+    expect(
+      fake.requestsByPath.get("/v2/conferenceRecords/e-0/recordings"),
+    ).toBe(1);
+  });
+
+  it("does not offer beyond maxResults or fetch across pages purely for enrichment", async () => {
+    const rows = meetRows(6);
+    const fake = calendarRangeFake({ rows, pageSize: 4 });
+    fake.install();
+    const page = await read({ maxResults: 2 });
+    expect(checkPage(page)).toBe(2);
+    expect(fake.started).toEqual(["e-0", "e-1"]);
+    expect(fake.calendarRequests).toHaveLength(1);
+  });
+
+  it.each([401, 403, 500])(
+    "handles discarded lookahead HTTP %i according to the parent policy",
+    async (status) => {
+      const rows = meetRows(4);
+      rows[1]!.location = "x".repeat(210_000);
+      const first = hold();
+      const failed = hold();
+      const fake = calendarRangeFake({
+        rows,
+        gate: async (url) => {
+          const filter = url.searchParams.get("filter") ?? "";
+          if (filter.includes("syn-thet-aac")) await first.promise;
+          if (filter.includes("syn-thet-acc"))
+            return wrappedErrorResponse(status);
+          return undefined;
+        },
+      });
+      fake.install();
+      const ctx = testContext(undefined, true);
+      const afterFailure = ctx.policy.afterFailure;
+      ctx.policy = {
+        ...ctx.policy,
+        afterFailure(err) {
+          afterFailure(err);
+          failed.resolve();
+        },
+      };
+      const result = read({}, ctx);
+      const observed = result.catch((err: unknown) => err);
+      await failed.promise;
+      first.resolve();
+      if (status === 500) expect(checkPage(await result)).toBe(1);
+      else expect(await observed).toMatchObject({ status });
+      expect(fake.inFlight).toBe(0);
+    },
+  );
+
+  it.each([401, 403, "bytes"] as const)(
+    "fails an admitted event on terminal %s",
+    async (failure) => {
+      const rows = meetRows(1);
+      calendarRangeFake({
+        rows,
+        gate: async (url) => {
+          if (url.pathname !== "/v2/conferenceRecords") return;
+          if (failure !== "bytes") return wrappedErrorResponse(failure);
+          return new Response(new Uint8Array(16 * 1024 * 1024 + 1));
+        },
+      }).install();
+      const result = read({}, testContext(undefined, true));
+      if (failure === "bytes")
+        await expect(result).rejects.toBeInstanceOf(GoogleTooLargeError);
+      else await expect(result).rejects.toMatchObject({ status: failure });
+    },
+  );
+
+  it("does not turn a genuine 401 into a local stop while the chain unwinds", async () => {
+    const clock = controlledClock();
+    const rows = meetRows(1);
+    const fake = calendarRangeFake({
+      rows,
+      gate: async (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? wrappedErrorResponse(401)
+          : undefined,
+    });
+    fake.install();
+    const ctx = testContext(undefined, true);
+    const afterFailure = ctx.policy.afterFailure;
+    let delivered: unknown;
+    ctx.policy = {
+      ...ctx.policy,
+      afterFailure(err) {
+        delivered = err;
+        afterFailure(err);
+        clock.advanceTo(90_000);
+      },
+    };
+    const result = read({}, ctx, { ...clock, deadlineAt: 120_000 });
+    await expect(result).rejects.toMatchObject({ status: 401 });
+    expect(delivered).toBeInstanceOf(GoogleHttpError);
+    await expect(result).rejects.toBe(delivered);
+    expect(fake.inFlight).toBe(0);
+  });
+
+  it.each([401, 500])(
+    "handles cutoff during an edge error body (HTTP %i)",
+    async (status) => {
+      const clock = controlledClock();
+      const reading = hold();
+      const ctx = testContext(undefined, true);
+      const readErrorBody = ctx.policy.readErrorBody;
+      const afterFailure = vi.fn(ctx.policy.afterFailure);
+      const describeFailure = vi.fn(ctx.policy.describeFailure);
+      ctx.policy = {
+        ...ctx.policy,
+        readErrorBody(res, signal) {
+          reading.resolve();
+          return readErrorBody(res, signal);
+        },
+        afterFailure,
+        describeFailure,
+      };
+      const fake = calendarRangeFake({
+        rows: meetRows(1),
+        records: ["e-0"],
+        gate: async (url, signal) => {
+          if (!url.pathname.endsWith("/recordings")) return;
+          return new Response(
+            new ReadableStream({
+              start(stream) {
+                signal?.addEventListener(
+                  "abort",
+                  () => stream.error(signal.reason),
+                  { once: true },
+                );
+              },
+            }),
+            { status },
+          );
+        },
+      });
+      fake.install();
+      const result = read({}, ctx, { ...clock, deadlineAt: 120_000 });
+      const observed = result.catch((err: unknown) => err);
+      await reading.promise;
+      clock.advanceTo(90_000);
+      if (status === 500) {
+        const page = await result;
+        expect(page.card.events).toMatchObject([
+          { id: "e-0", meetDetailsNotLoaded: true, meetRecords: [] },
+        ]);
+        expect(checkPage(page)).toBeUndefined();
+        expect(afterFailure).not.toHaveBeenCalled();
+      } else {
+        expect(await observed).toMatchObject({ status });
+        expect(afterFailure).toHaveBeenCalledOnce();
+      }
+      expect(describeFailure).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps non-terminal artifact failures on the row, including when a recording exists", async () => {
+    const rows = meetRows(1);
+    rows[0]!.organizer = { self: true };
+    calendarRangeFake({
+      rows,
+      records: ["e-0"],
+      gate: async (url) => {
+        if (url.pathname.endsWith("/transcripts"))
+          return wrappedErrorResponse(500);
+        if (url.pathname.endsWith("/recordings"))
+          return Response.json({
+            recordings: [
+              {
+                name: "conferenceRecords/e-0/recordings/r",
+                driveDestination: { file: "files/r" },
+              },
+            ],
+          });
+        return undefined;
+      },
+    }).install();
+    const page = await read({}, testContext(undefined, true));
+    expect(checkPage(page)).toBeUndefined();
+    expect(page.card.events).toMatchObject([
+      {
+        meetRecords: [
+          {
+            artifactErrors: ["transcripts: fixed error"],
+            artifacts: [{ kind: "recording" }],
+          },
+        ],
+      },
+    ]);
+    expect(page.digest.days).toEqual({
+      "2026-07-06": [["10:00", "11:00", "e-0", "organizer", "MR", 0]],
+    });
+  });
+});
+
+describe("call abort wins before publication", () => {
+  it.each(["transcripts", "recordings"])(
+    "rethrows a caller abort at the last event's %s, in both cutoff orders",
+    async (artifact) => {
+      for (const ordering of [
+        "call only",
+        "cutoff first",
+        "call first",
+      ] as const) {
+        const rows = meetRows(2);
+        const clock = controlledClock();
+        const caller = new AbortController();
+        const reason = new Error(`caller aborted: ${ordering}`);
+        const ctx = testContext(caller);
+        const describeFailure = vi.fn(ctx.policy.describeFailure);
+        ctx.policy = { ...ctx.policy, describeFailure };
+        const arrived = hold();
+        const held = hold();
+        let firstAbort: unknown;
+        const fake = calendarRangeFake({
+          rows,
+          records: ["e-1"],
+          gate: (url, signal) => {
+            if (url.pathname !== `/v2/conferenceRecords/e-1/${artifact}`)
+              return Promise.resolve();
+            signal?.addEventListener(
+              "abort",
+              () => {
+                firstAbort = signal.reason;
+              },
+              { once: true },
+            );
+            arrived.resolve();
+            return held.promise;
+          },
+        });
+        fake.install();
+        const result = read({}, ctx, { ...clock, deadlineAt: 120_000 });
+        const observed = result.catch((err: unknown) => err);
+        await arrived.promise;
+        if (ordering === "cutoff first") clock.advanceTo(90_000);
+        caller.abort(reason);
+        if (ordering === "call first") clock.advanceTo(90_000);
+        expect(await observed).toBe(reason);
+        if (ordering === "cutoff first")
+          expect(firstAbort).toMatchObject({ reason: "cutoff" });
+        else expect(firstAbort).toBe(reason);
+        expect(describeFailure).not.toHaveBeenCalled();
+        expect(fake.inFlight).toBe(0);
+      }
+    },
+  );
+
+  it.each(["transcripts", "recordings"])(
+    "rethrows a caller abort in both close orders with discarded %s held",
+    async (artifact) => {
+      for (const ordering of ["close first", "call first"] as const) {
+        const rows = meetRows(3);
+        rows[1]!.location = "x".repeat(210_000);
+        const clock = controlledClock();
+        const caller = new AbortController();
+        const reason = new Error(`caller aborted: ${ordering}`);
+        const first = hold();
+        const held = hold();
+        const arrived = hold();
+        let firstAbort: unknown;
+        const fake = calendarRangeFake({
+          rows,
+          records: ["e-2"],
+          gate: async (url, signal) => {
+            if (url.searchParams.get("filter")?.includes("syn-thet-aac"))
+              await first.promise;
+            if (url.pathname !== `/v2/conferenceRecords/e-2/${artifact}`)
+              return;
+            signal?.addEventListener(
+              "abort",
+              () => {
+                firstAbort = signal.reason;
+                if (ordering === "close first") caller.abort(reason);
+              },
+              { once: true },
+            );
+            arrived.resolve();
+            await held.promise;
+          },
+        });
+        fake.install();
+        // clearTimeout is the first effect of close, before it aborts the chain.
+        const timers = {
+          ...clock.timers,
+          clearTimeout(timer: ReturnType<typeof setTimeout>) {
+            if (ordering === "call first") caller.abort(reason);
+            clock.timers.clearTimeout(timer);
+          },
+        };
+        const result = read({}, testContext(caller), {
+          ...clock,
+          timers,
+          deadlineAt: 120_000,
+        });
+        const observed = result.catch((err: unknown) => err);
+        await arrived.promise;
+        first.resolve();
+        expect(await observed).toBe(reason);
+        if (ordering === "close first")
+          expect(firstAbort).toMatchObject({ reason: "close" });
+        else expect(firstAbort).toBe(reason);
+        expect(fake.inFlight).toBe(0);
+      }
+    },
+  );
+});
+
+describe("first-event progress", () => {
+  it("floors a first event over 200 KB at L2, then finds the next eligible raw offset", async () => {
+    const rows = meetRows(3);
+    rows[0]!.location = "x".repeat(200_000);
+    rows[1]!.status = "cancelled";
+    const fake = calendarRangeFake({
+      rows,
+      pageSize: 1,
+      returnCancelled: true,
+      records: ["e-0"],
+      gate: async (url) =>
+        url.pathname.endsWith("/transcripts")
+          ? Response.json({
+              transcripts: Array.from({ length: 400 }, (_, i) => ({
+                name: `conferenceRecords/e-0/transcripts/t-${i}`,
+                docsDestination: {
+                  document: `https://docs.google.com/document/d/fixture-${i}/edit`,
+                },
+              })),
+            })
+          : undefined,
+    });
+    fake.install();
+    const page = await read();
+    expect(checkPage(page)).toBe(2);
+    expect(page.card.events).toMatchObject([
+      {
+        id: "e-0",
+        omittedDetails: expect.arrayContaining(["location", "meetRecords"]),
+      },
+    ]);
+    expect(page.digest.days).toEqual({
+      "2026-07-06": [["10:00", "11:00", "e-0", null, "MN", 0]],
+    });
+    expect(fake.started).toEqual(["e-0"]);
+  });
+
+  it("classifies a page that cannot even fit the floor", async () => {
+    calendarRangeFake({ rows: monthRows(1) }).install();
+    const result = read({}, testContext(), { targetBytes: 300 });
+    await expect(result).rejects.toBeInstanceOf(GoogleReadRefusal);
+    await expect(result).rejects.toMatchObject({
+      code: "input",
+      message: refusal,
+    });
+  });
+
+  it.each([false, true])(
+    "keeps only the first allotment stop, notes attachment: %s",
+    async (notes) => {
+      const rows = meetRows(3);
+      if (notes)
+        rows[0]!.attachments = [
+          {
+            title: "Meeting notes",
+            fileUrl: "https://docs.google.com/document/d/fixture/edit",
+          },
+        ];
+      const fake = calendarRangeFake({
+        rows,
+        pageSize: 1,
+        records: ["e-0", "e-1", "e-2"],
+        participants: (id) => (id === "e-1" ? 6 : 101),
+      });
+      fake.install();
+      const ctx = testContext(undefined, true);
+      const afterFailure = vi.fn(ctx.policy.afterFailure);
+      ctx.policy = { ...ctx.policy, afterFailure };
+      const page = await read({}, ctx);
+      expect(page.card.events).toMatchObject([
+        { id: "e-0", meetRecords: [], meetDetailsNotLoaded: true },
+        { id: "e-1", meetRecords: [{ participantCount: 6 }] },
+      ]);
+      expect(page.card.events[1]).not.toHaveProperty("meetDetailsNotLoaded");
+      if (notes)
+        expect(page.card.events[0]?.attachments).toMatchObject([
+          { title: "Meeting notes" },
+        ]);
+      expect(page.digest.days).toEqual({
+        "2026-07-06": [
+          ["10:00", "11:00", "e-0", null, notes ? "MN" : "M", 0],
+          ["10:00", "11:00", "e-1", null, "MN", 0],
+        ],
+      });
+      expect(page.digest).not.toHaveProperty("meetDetailsNotLoaded");
+      expect(checkPage(page)).toBe(2);
+      expect(fake.calendarRequests).toHaveLength(3);
+      expect(afterFailure).not.toHaveBeenCalled();
+      expect(ctx.policy.requestsRemaining()).toBe(387);
+      expect(() => ctx.policy.beforeRequest(ctx.signal)).not.toThrow();
+    },
+  );
+
+  it("keeps the first cutoff stop through the L4 floor, not the second event", async () => {
+    const rows = meetRows(2);
+    rows[0]!.location = "x".repeat(210_000);
+    const gate = hold();
+    const fake = calendarRangeFake({
+      rows,
+      gate: (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? gate.promise
+          : Promise.resolve(),
+    });
+    fake.install();
+    const clock = controlledClock();
+    const result = read({}, testContext(), { ...clock, deadlineAt: 120_000 });
+    await vi.waitFor(() => expect(fake.started).toEqual(["e-0", "e-1"]));
+    clock.advanceTo(90_000);
+    const page = await result;
+    expect(checkPage(page)).toBe(1);
+    expect(page.card.events).toMatchObject([
+      {
+        id: "e-0",
+        meetRecords: [],
+        meetDetailsNotLoaded: true,
+        omittedDetails: expect.arrayContaining(["location"]),
+      },
+    ]);
+    expect(page.digest.days).toEqual({
+      "2026-07-06": [["10:00", "11:00", "e-0", null, "M", 0]],
+    });
+    expect(fake.inFlight).toBe(0);
+  });
+});

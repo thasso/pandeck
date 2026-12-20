@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import type { LazyBlockRef, LiveBodyRef } from "@assistant/shared/session";
+import { isMinutesLike } from "@assistant/shared/toolCards";
 import {
   CalendarDays,
   CheckCircle2,
@@ -1723,11 +1724,6 @@ function minutesLinksForEvent(event: CalendarEvent): MinutesLink[] {
   }
 
   return links;
-}
-
-function isMinutesLike(title: string, mimeType?: string | null): boolean {
-  const haystack = `${title}\n${mimeType ?? ""}`.toLowerCase();
-  return /minute|notes?|transcript|gemini|meeting/.test(haystack);
 }
 
 function LocationLine({ location }: { location: string }) {

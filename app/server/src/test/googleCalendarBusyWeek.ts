@@ -156,6 +156,139 @@ export const BUSY_MEET_RECORDS = [
   "tue-3",
 ];
 
+// Independent digest oracle: local slots, capped title prefixes and flags from the fixture above/below.
+const jp = "リリース準備のレビュー /…";
+const review = "Roadmap review: milestones and deci…";
+const sync = "Weekly team sync and cross-team upd…";
+const zh = "跨团队交接与下一周安排 /…";
+const ops = "Operations handoff and backlog revi…";
+export const BUSY_WEEK_DIGEST_ROWS = [
+  ["mon-offsite", "2026-07-06", ["all-day", "all-day", jp, "accepted", "", 8]],
+  [
+    "mon-planning",
+    "2026-07-06",
+    [
+      "10:00",
+      "11:00",
+      "Projektplanung und Wochenstart / mo…",
+      "accepted",
+      "MN",
+      9,
+    ],
+  ],
+  [
+    "mon-support",
+    "2026-07-06",
+    ["11:00", "15:00", review, "accepted", "MN", 10],
+  ],
+  ["mon-peer", "2026-07-06", ["12:00", "13:00", sync, "declined", "MN", 11]],
+  ["mon-design", "2026-07-06", ["13:00", "14:00", zh, "accepted", "MN", 12]],
+  ["mon-sales", "2026-07-06", ["14:00", "15:00", ops, "accepted", "MN", 13]],
+  ["mon-lab", "2026-07-06", ["15:00", "16:00", jp, "accepted", "MN", 14]],
+  [
+    "mon-ops",
+    "2026-07-06",
+    [
+      "16:00",
+      "17:00",
+      "Projektplanung und Wochenstart / mo…",
+      "accepted",
+      "MN",
+      15,
+    ],
+  ],
+  [
+    "tue-offsite",
+    "2026-07-07",
+    ["all-day", "all-day", review, "accepted", "", 16],
+  ],
+  ["tue-1", "2026-07-07", ["10:00", "11:00", sync, "accepted", "MN", 17]],
+  ["tue-2", "2026-07-07", ["10:00", "11:00", zh, "accepted", "MN", 18]],
+  ["tue-3", "2026-07-07", ["10:00", "11:00", ops, "accepted", "MN", 19]],
+  ["tue-4", "2026-07-07", ["10:00", "14:00", jp, "accepted", "MN", 20]],
+  [
+    "tue-5",
+    "2026-07-07",
+    [
+      "10:00",
+      "11:00",
+      "Projektplanung und Wochenstart / tu…",
+      "accepted",
+      "M",
+      21,
+    ],
+  ],
+  ["tue-6", "2026-07-07", ["10:00", "11:00", review, "accepted", "M", 22]],
+  ["tue-7", "2026-07-07", ["10:00", "11:00", sync, "accepted", "M", 23]],
+  ["tue-8", "2026-07-07", ["10:00", "11:00", zh, "accepted", "M", 24]],
+  ["wed-1", "2026-07-08", ["09:00", "10:00", ops, "accepted", "M", 25]],
+  ["wed-2", "2026-07-08", ["10:00", "11:00", jp, "accepted", "M", 8]],
+  [
+    "wed-3",
+    "2026-07-08",
+    [
+      "11:00",
+      "12:00",
+      "Projektplanung und Wochenstart / we…",
+      "accepted",
+      "M",
+      9,
+    ],
+  ],
+  ["wed-4", "2026-07-08", ["12:00", "13:00", review, "accepted", "M", 10]],
+  ["wed-5", "2026-07-08", ["13:00", "17:00", sync, "accepted", "M", 11]],
+  ["wed-6", "2026-07-08", ["14:00", "15:00", zh, "accepted", "MN", 12]],
+  ["thu-1", "2026-07-09", ["09:00", "10:00", jp, "accepted", "M", 14]],
+  [
+    "thu-2",
+    "2026-07-09",
+    [
+      "10:00",
+      "11:00",
+      "Projektplanung und Wochenstart / th…",
+      "accepted",
+      "",
+      15,
+    ],
+  ],
+  ["thu-3", "2026-07-09", ["11:00", "12:00", review, "accepted", "", 16]],
+  ["thu-4", "2026-07-09", ["12:00", "13:00", sync, "accepted", "MN", 17]],
+  ["thu-5", "2026-07-09", ["13:00", "14:00", zh, "accepted", "", 18]],
+  ["thu-6", "2026-07-09", ["14:00", "15:00", ops, "accepted", "", 19]],
+  ["thu-7", "2026-07-09", ["15:00", "16:00", jp, "accepted", "", 20]],
+  [
+    "thu-8",
+    "2026-07-09",
+    [
+      "16:00",
+      "17:00",
+      "Projektplanung und Wochenstart / th…",
+      "accepted",
+      "",
+      21,
+    ],
+  ],
+  ["fri-1", "2026-07-10", ["09:00", "10:00", review, "accepted", "", 22]],
+  ["fri-2", "2026-07-10", ["10:00", "14:00", sync, "accepted", "", 23]],
+  ["fri-3", "2026-07-10", ["11:00", "12:00", zh, "accepted", "", 24]],
+  ["fri-4", "2026-07-10", ["12:00", "13:00", ops, "declined", "", 25]],
+  ["fri-5", "2026-07-10", ["13:00", "14:00", jp, "accepted", "", 8]],
+  [
+    "fri-6",
+    "2026-07-10",
+    [
+      "14:00",
+      "15:00",
+      "Projektplanung und Wochenstart / fr…",
+      "accepted",
+      "",
+      9,
+    ],
+  ],
+  ["fri-7", "2026-07-10", ["15:00", "16:00", review, "accepted", "N", 10]],
+  ["fri-8", "2026-07-10", ["16:00", "17:00", sync, "accepted", "", 11]],
+] as const;
+
 const slot = (day: number, hour: number) =>
   `2026-07-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00+02:00`;
 

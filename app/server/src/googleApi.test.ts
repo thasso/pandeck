@@ -349,6 +349,23 @@ describe("the edge's terminal latch", () => {
     assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
   });
 
+  test("an opted-in 600-request cap counts down and refuses request 601", () => {
+    const policy = edgeReadPolicy({
+      signal: new AbortController().signal,
+      describeFailure: () => "fixed",
+      maxRequests: 600,
+    });
+    assert.equal(LOCAL_POLICY.requestsRemaining(), Infinity);
+    assert.equal(policy.requestsRemaining(), 600);
+    for (let i = 0; i < 599; i++) policy.beforeRequest(undefined);
+    assert.equal(policy.requestsRemaining(), 1);
+    assert.equal(policy.attachmentFits(null), true);
+    policy.beforeRequest(undefined);
+    assert.equal(policy.requestsRemaining(), 0);
+    assert.equal(policy.attachmentFits(null), false);
+    assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
+  });
+
   test("export fallback: EDGE only after HTTP 400; LOCAL after anything", () => {
     const policy = edge();
     assert.equal(
