@@ -93,6 +93,9 @@ const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
 export const COMPAT_SAVE_FAILED_TEXT =
   "The account could not be saved. Try again.";
 
+export const COMPAT_KEY_CLEARED_TEXT =
+  "The API key field was cleared. Enter it again to save a new key.";
+
 function refusalText(err: unknown): string {
   const code = err instanceof GatewayApiError ? err.code : undefined;
   const text =
@@ -116,6 +119,7 @@ export function GatewayCompatDialog({
   );
   const [busy, setBusy] = useState<"save" | "clearKey" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [keyClearedNotice, setKeyClearedNotice] = useState(false);
   /** The save in flight, set before any re-render can disable a control. */
   const running = useRef(false);
   const keyStored = editing?.endpoint.apiKeyConfigured === true;
@@ -125,8 +129,10 @@ export function GatewayCompatDialog({
 
   const submit = (clearKey: boolean) => {
     const typed = apiKey.trim();
+    const hadEnteredKey = typed.length > 0;
     // Out of the field before anything is checked or sent, whatever the answer.
     setApiKey("");
+    setKeyClearedNotice(false);
     if (running.current) return;
     const url = normalizeOpenAiCompatibleBaseUrl(baseUrl);
     const problem =
@@ -137,6 +143,7 @@ export function GatewayCompatDialog({
       (typed && !clearKey ? openAiCompatibleApiKeyError(typed) : undefined);
     if (problem) {
       setError(problem);
+      setKeyClearedNotice(hadEnteredKey);
       return;
     }
     const key = clearKey
@@ -165,6 +172,7 @@ export function GatewayCompatDialog({
           err.code === "vault_unavailable"
         ) {
           // It may still land: no second try from here.
+          setKeyClearedNotice(false);
           onUnconfirmed(
             editing ? VAULT_WRITE_UNKNOWN_TEXT : COMPAT_ADD_UNCONFIRMED_TEXT,
           );
@@ -172,6 +180,7 @@ export function GatewayCompatDialog({
           return;
         }
         setError(refusalText(err));
+        setKeyClearedNotice(hadEnteredKey);
       },
     );
   };
@@ -273,6 +282,9 @@ export function GatewayCompatDialog({
             </p>
           )}
           {error ? <ErrorNote message={error} /> : null}
+          {keyClearedNotice ? (
+            <ErrorNote message={COMPAT_KEY_CLEARED_TEXT} />
+          ) : null}
           <DialogFooter>
             {keyStored ? (
               <Button

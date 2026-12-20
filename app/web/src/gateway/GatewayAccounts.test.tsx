@@ -17,12 +17,15 @@ import { mount } from "../test/mount.tsx";
 import { GatewayApp } from "./GatewayApp.tsx";
 import {
   COMPAT_ADD_UNCONFIRMED_TEXT,
+  COMPAT_KEY_CLEARED_TEXT,
   COMPAT_NETWORK_NOTE,
   COMPAT_SAVE_FAILED_TEXT,
 } from "./GatewayCompatDialog.tsx";
 import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 const KEY = "sk-fake-T1617-WEB-SENTINEL-0123456789";
+const REPLACEMENT_KEY = ["sk", "fake", "replacement", "222222"].join("-");
+const KEY_CLEARED_NOTICE = COMPAT_KEY_CLEARED_TEXT;
 const SAVE = "/api/accounts/compat/save";
 
 const calls: { method: string; path: string; body?: unknown }[] = [];
@@ -478,6 +481,116 @@ test("V-W1: the page's own checks refuse a bad URL or key before sending, and th
   act(() => view.root.unmount());
 });
 
+test("V-W2: create validation failure warns that the key was cleared; re-entering it can save", async () => {
+  const view = await render();
+  await openAdd();
+  await fill("url", "https://llm.example.test/v1");
+  await fill("key", KEY);
+  await click(dialogButton("Add account"));
+  expect(document.body.textContent).toContain("Enter a name for the account.");
+  expect(dialog()?.textContent).toContain(KEY_CLEARED_NOTICE);
+  expect(input("key")?.value).toBe("");
+  expect(saves()).toHaveLength(0);
+
+  await fill("name", "Reentered");
+  await fill("key", REPLACEMENT_KEY);
+  await click(dialogButton("Add account"));
+  expect(saves().map((call) => call.body)).toEqual([
+    {
+      name: "Reentered",
+      baseUrl: "https://llm.example.test/v1",
+      thinkingFormat: "none",
+      apiKey: REPLACEMENT_KEY,
+    },
+  ]);
+  expect(dialog()).toBeNull();
+  expect(document.body.textContent).not.toContain(KEY_CLEARED_NOTICE);
+  act(() => view.root.unmount());
+});
+
+test("V-W2: after a key-clearing validation failure, keyless add remains an available choice", async () => {
+  const view = await render();
+  await openAdd();
+  await fill("url", "https://llm.example.test/v1");
+  await fill("key", KEY);
+  await click(dialogButton("Add account"));
+  expect(dialog()?.textContent).toContain(KEY_CLEARED_NOTICE);
+  await fill("name", "Keyless after correction");
+  await click(dialogButton("Add account"));
+  expect(saves().map((call) => call.body)).toEqual([
+    {
+      name: "Keyless after correction",
+      baseUrl: "https://llm.example.test/v1",
+      thinkingFormat: "none",
+    },
+  ]);
+  expect(dialog()).toBeNull();
+  act(() => view.root.unmount());
+});
+
+test("V-W2: refused key rotation warns; a keyless retry omits apiKey and preserves the stored key", async () => {
+  accounts = [KEYED];
+  let attempt = 0;
+  saveAnswer = () =>
+    Promise.resolve(
+      attempt++ === 0
+        ? json(409, { error: "integration_busy" })
+        : json(200, { accountId: KEYED.id }),
+    );
+  const view = await render();
+  await openEdit("Qwen");
+  await fill("key", KEY);
+  await click(dialogButton("Save"));
+  expect(input("key")?.value).toBe("");
+  expect(dialog()?.textContent).toContain(KEY_CLEARED_NOTICE);
+  expect(dialog()?.textContent).toContain(
+    "Leave it empty to keep the stored key.",
+  );
+
+  await click(dialogButton("Save"));
+  expect(saves().map((call) => call.body)).toEqual([
+    {
+      accountId: KEYED.id,
+      baseUrl: KEYED.endpoint.baseUrl,
+      thinkingFormat: "qwen",
+      apiKey: KEY,
+    },
+    {
+      accountId: KEYED.id,
+      baseUrl: KEYED.endpoint.baseUrl,
+      thinkingFormat: "qwen",
+    },
+  ]);
+  expect(accounts).toEqual([KEYED]);
+  expect(
+    [...document.querySelectorAll('[role="listitem"]')].some((row) =>
+      row.textContent?.includes("Key stored."),
+    ),
+  ).toBe(true);
+  expect(dialog()).toBeNull();
+  act(() => view.root.unmount());
+});
+
+test("V-W2: a refused clear-key action shows the cleared-key notice", async () => {
+  accounts = [KEYED];
+  saveAnswer = () => Promise.resolve(json(409, { error: "integration_busy" }));
+  const view = await render();
+  await openEdit("Qwen");
+  await fill("key", KEY);
+  await click(dialogButton("Remove key"));
+  expect(saves().map((call) => call.body)).toEqual([
+    {
+      accountId: KEYED.id,
+      baseUrl: KEYED.endpoint.baseUrl,
+      thinkingFormat: "qwen",
+      clearApiKey: true,
+    },
+  ]);
+  expect(input("key")?.value).toBe("");
+  expect(dialog()?.textContent).toContain(KEY_CLEARED_NOTICE);
+  act(() => view.root.unmount());
+});
+
 test("V-W1 (f): each refusal shows its fixed text, never the gateway's; an unknown one a generic text", async () => {
   const cases: Array<[number, string | undefined, string]> = [
     [400, "bad_request", "did not accept these details"],
@@ -507,6 +620,7 @@ test("V-W1 (f): each refusal shows its fixed text, never the gateway's; an unkno
     await click(dialogButton("Add account"));
     const note = dialog()?.querySelector('[role="alert"]')?.textContent ?? "";
     expect(note, String(error)).toContain(expected);
+    expect(dialog()?.textContent).not.toContain(KEY_CLEARED_NOTICE);
     expect(document.body.textContent).not.toContain("GATEWAY-TEXT-T1617");
   }
   expect(saves()).toHaveLength(cases.length);
@@ -559,6 +673,7 @@ test("V-W1 (g): an unconfirmed create closes the form, says it may still complet
   expect(listReads()).toBe(before + 1);
   // The early list does not show it; the page does not call that a failure.
   expect(document.body.textContent).not.toContain("could not be saved");
+  expect(document.body.textContent).not.toContain(KEY_CLEARED_NOTICE);
   act(() => view.root.unmount());
 });
 
