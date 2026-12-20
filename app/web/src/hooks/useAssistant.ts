@@ -2889,7 +2889,8 @@ function jsonBodyHash(value: unknown): string | undefined {
 /**
  * A declaring correction uses the SAME lazy projection a reconnect would send,
  * but this viewer may already hold an exact body from a one-shot load. Preserve
- * those bodies so an expanded block never flashes back to its preview.
+ * those bodies so an expanded block never flashes back to its preview. For
+ * fetched bodies, keep the verified ref so a later snapshot can do the same.
  */
 function carryHydratedBodies(
   entry: ClientTimelineEntry,
@@ -2914,6 +2915,8 @@ function carryHydratedBodies(
       block.lazy.contentHash === bodyContentHash(previous.text)
     ) {
       changed = true;
+      if (getLoadedBodyRef(previous))
+        return hydrateTimelineContentBlock(block, "thinking", previous.text);
       const { lazy: _lazy, ...rest } = block;
       return { ...rest, text: previous.text };
     }
@@ -2933,6 +2936,12 @@ function carryHydratedBodies(
     )
       return block;
     changed = true;
+    if (getLoadedBodyRef(previousCall))
+      return hydrateTimelineContentBlock(
+        block,
+        "toolInput",
+        previousCall.input,
+      );
     const {
       inputLazy: _inputLazy,
       inputSummary: _inputSummary,
@@ -8025,9 +8034,13 @@ const LAZY_BLOCK_RETRY_MS = 1_500;
 const loadedBodyRef = Symbol("loadedBodyRef");
 type LoadedBodySource = { [loadedBodyRef]?: LazyBlockRef | undefined };
 
+function getLoadedBodyRef(source: object): LazyBlockRef | undefined {
+  return (source as LoadedBodySource)[loadedBodyRef];
+}
+
 function sameLoadedRef(source: object, ref: LazyBlockRef | undefined): boolean {
   if (!ref) return false;
-  const held = (source as LoadedBodySource)[loadedBodyRef];
+  const held = getLoadedBodyRef(source);
   return (
     held === ref ||
     (ref.contentHash !== undefined &&
