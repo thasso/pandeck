@@ -159,6 +159,8 @@ as `timelineBase` and sends the entries after that range. A snapshot that
 rejects a non-empty offer echoes its exact descriptor as `timelineRejectedBase`
 and sends a standalone window. The two fields are mutually exclusive. A snapshot
 without an offer, or answering the empty recovery descriptor, has neither. The
+empty descriptor still forces a reattach if the session is already viewed, but
+starts with the same bounded body projection as an open without an offer. The
 startup snapshot on the URL path still precedes `ready`.
 
 The rejected descriptor only releases the matching offer for that session. It is

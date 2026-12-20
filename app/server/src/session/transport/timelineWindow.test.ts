@@ -58,10 +58,10 @@ function jsonBytes(entries: readonly ClientTimelineEntry[]): number {
   return Buffer.byteLength(JSON.stringify(entries));
 }
 
-/** A long session: 200 turns of user → assistant(tool) → result → assistant. */
-function longLog() {
+/** A long session: turns of user → assistant(tool) → result → assistant. */
+function longLog(turns = TURNS) {
   const log = new SessionLog("long", createMemoryLogPersistence());
-  for (let turn = 0; turn < TURNS; turn += 1) {
+  for (let turn = 0; turn < turns; turn += 1) {
     log.append({
       type: "message",
       role: "user",
@@ -170,6 +170,7 @@ const stubContext = () => ({}) as ContextInfo;
 function attach(
   log: InstanceType<typeof SessionLog>,
   timelineCache?: TimelineCacheDescriptor,
+  projectedFrom?: number[],
 ) {
   const sent: ServerMessage[] = [];
   const session = {
@@ -177,8 +178,11 @@ function attach(
     getSnapshot: () => ({ runState: "idle", streaming: [] }),
     clientTimeline: (opts: { lazyBodies?: boolean } = {}) =>
       log.clientTimeline(opts),
-    clientTimelineForSnapshot: (bodiesFrom?: number) =>
-      log.clientTimelineForSnapshot(bodiesFrom),
+    clientTimelineForSnapshot: (bodiesFrom?: number) => {
+      const projection = log.clientTimelineForSnapshot(bodiesFrom);
+      projectedFrom?.push(projection.contentFromRow);
+      return projection;
+    },
   } as unknown as LiveSession;
   new RuntimeTransport(
     "long",
@@ -381,13 +385,27 @@ test("a cached RANGE earns the tail-only answer", () => {
   const outOfRange = attach(log, misplaced);
   assert.equal(outOfRange.timelineStart, windowStart);
   assert.deepEqual(outOfRange.timelineRejectedBase, misplaced);
+});
 
-  // The client's "my local copy is gone" empty descriptor is a MISS, so it is
-  // answered with a window rather than the full timeline it used to get.
-  const empty = attach(log, describeTimelineCache([]));
-  assert.ok(!Object.hasOwn(empty, "timelineRejectedBase"));
-  assert.equal(empty.timelineStart, windowStart);
-  assert.ok(empty.turnStatsSeed, "and it is seeded like any other window");
+test("empty cache recovery projects the same bodied tail as an uncached open", () => {
+  const log = longLog(320); // 1,280 rows, past the 1,200-row bodied tail.
+  const uncachedFrom: number[] = [];
+  const uncached = attach(log, undefined, uncachedFrom);
+  assert.ok(uncachedFrom.length === 1 && uncachedFrom[0]! > 0);
+
+  const recoveryFrom: number[] = [];
+  const recovery = attach(log, describeTimelineCache([]), recoveryFrom);
+  assert.deepEqual(recoveryFrom, uncachedFrom, "no older bodies are built");
+  assert.deepEqual(recovery, uncached, "the window and metadata are unchanged");
+
+  const full = log.clientTimeline({ lazyBodies: true });
+  const prefix = describeTimelineCache(full.slice(0, 4));
+  const offeredFrom: number[] = [];
+  const accepted = attach(log, prefix, offeredFrom);
+  assert.deepEqual(offeredFrom, [0], "a real offer at zero needs older bodies");
+  assert.deepEqual(accepted.timelineBase, prefix);
+  assert.equal(accepted.timelineStart, prefix.entryCount);
+  assert.deepEqual(accepted.timeline, full.slice(prefix.entryCount));
 });
 
 /* ---- 6. one turn bigger than the budget: bounded, and honest about it ---- */
@@ -579,7 +597,15 @@ test("an orphan run LONGER than the bodied tail still finds its declarer", () =>
   // OUTCOME: a window that renders nothing is re-projected in full.
   const log = toolLoopLog(1_400);
   const full = log.clientTimeline({ lazyBodies: true });
-  const snapshot = attach(log);
+  const projectedFrom: number[] = [];
+  const snapshot = attach(log, describeTimelineCache([]), projectedFrom);
+  const [firstProjection] = projectedFrom;
+  assert.ok(firstProjection !== undefined && firstProjection > 0);
+  assert.deepEqual(
+    projectedFrom,
+    [firstProjection, 0],
+    "retry with all bodies",
+  );
 
   const first = snapshot.timeline[0]!;
   assert.ok(

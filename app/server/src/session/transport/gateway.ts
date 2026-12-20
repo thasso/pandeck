@@ -185,25 +185,7 @@ export class RuntimeTransport {
     // fetched backwards on demand (`loadTimelineRange`). A stale/malformed anchor
     // simply falls back to that window, preserving snapshot authority.
     const requestedCache = this.deps.timelineCache;
-    // Projected with bodies only where they are used: the tail the reader gets,
-    // plus the range the browser claims to hold (which has to be fingerprinted
-    // before a delta can answer it). Everything earlier is present, counted and
-    // summed, but carries no blocks — see `SessionLog.clientTimelineForSnapshot`.
-    let projected = this.session.clientTimelineForSnapshot(
-      requestedCache?.startIndex,
-    );
-    let fullTimeline = projected.timeline;
-    // An EMPTY descriptor is the client's "my local copy is gone" signal, not a
-    // cache hit: it must fall through to the window like any other miss.
-    //
-    // A MATCHING range is not enough either: the renderability floor applies to
-    // an accepted anchor exactly as it does to the budget walk (Task 450). A
-    // browser that cached an unrenderable range — all orphan tool results, e.g.
-    // one persisted by a build predating the floor — would otherwise be answered
-    // with the tail delta after it (usually nothing) and render an empty
-    // transcript forever, re-saving the same poisoned record on every open. The
-    // range cannot be extended here (the client holds only those entries), so
-    // the anchor is DROPPED and the window answers instead.
+    // An empty descriptor asks to reattach but offers no cached bodies.
     // Echo only descriptor fields, not arbitrary fields from the request.
     const offer =
       requestedCache && requestedCache.entryCount > 0
@@ -216,6 +198,20 @@ export class RuntimeTransport {
             fingerprint: requestedCache.fingerprint,
           }
         : undefined;
+    // Projected with bodies only where they are used: the tail the reader gets,
+    // plus the range the browser claims to hold (which has to be fingerprinted
+    // before a delta can answer it). Everything earlier is present, counted and
+    // summed, but carries no blocks — see `SessionLog.clientTimelineForSnapshot`.
+    let projected = this.session.clientTimelineForSnapshot(offer?.startIndex);
+    let fullTimeline = projected.timeline;
+    // A MATCHING range is not enough either: the renderability floor applies to
+    // an accepted anchor exactly as it does to the budget walk (Task 450). A
+    // browser that cached an unrenderable range — all orphan tool results, e.g.
+    // one persisted by a build predating the floor — would otherwise be answered
+    // with the tail delta after it (usually nothing) and render an empty
+    // transcript forever, re-saving the same poisoned record on every open. The
+    // range cannot be extended here (the client holds only those entries), so
+    // the anchor is DROPPED and the window answers instead.
     const base =
       offer &&
       timelineMatchesCacheDescriptor(fullTimeline, offer) &&
