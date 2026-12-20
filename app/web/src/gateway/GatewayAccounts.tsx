@@ -10,6 +10,7 @@ import { RefreshCw, Trash2 } from "lucide-react";
 import { ProviderMark } from "../components/common/ProviderMark.tsx";
 import type {
   GatewayUiAccount,
+  GatewayUiLoginAccount,
   GatewayUiProvider,
 } from "@assistant/shared/gatewayUi";
 import { AccountLoginDialogView } from "../components/AccountLoginDialogView.tsx";
@@ -75,11 +76,15 @@ export function GatewayAccounts({
     );
   }, [remove, removing]);
 
-  // Refreshing or a failed refresh keeps what is on screen.
+  // Refreshing or a failed refresh keeps what is on screen. Only login
+  // accounts are rows here so far.
   const list =
     accounts.status === "idle" || accounts.status === "loading"
       ? undefined
-      : accounts.data;
+      : accounts.data?.filter(
+          (account): account is GatewayUiLoginAccount =>
+            account.provider !== "openai-compatible",
+        );
 
   return (
     <section

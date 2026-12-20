@@ -10,6 +10,7 @@
  */
 import type {
   GatewayUiAccount,
+  GatewayUiCompatSaveRequest,
   GatewayUiLogin,
   GatewayUiLoginReason,
   GatewayUiLoginStartRequest,
@@ -37,7 +38,19 @@ export interface GatewayWebLoginView {
 }
 
 export type AccountsRefusalCode =
-  "unknown_account" | "unknown_login" | "login_unavailable";
+  | "unknown_account"
+  | "unknown_login"
+  | "login_unavailable"
+  // A compatible save's (Task-1617): the edge's fixed codes, and
+  // `bad_request` for a request its decoder refused.
+  | "bad_request"
+  | "compat_invalid_url"
+  | "compat_invalid_key"
+  | "compat_stale"
+  | "limit_reached"
+  | "integration_busy"
+  | "vault_locked"
+  | "vault_unavailable";
 
 export class AccountsRefusal extends Error {
   constructor(readonly code: AccountsRefusalCode) {
@@ -46,8 +59,19 @@ export class AccountsRefusal extends Error {
 }
 
 export interface GatewayWebAccounts {
+  /** The user's login accounts, then their edge-owned compatible ones. */
   list(userId: string): GatewayUiAccount[];
+  /** Removes a login or compatible account the user owns. */
   remove(userId: string, accountId: string): void;
+  /**
+   * Creates or edits one of the user's compatible accounts (Task-1617) with
+   * Pandeck's `compat.save` rules; answers its id. It may still be running
+   * when the page stops waiting, and then lands as if it had been answered.
+   */
+  saveCompat(
+    userId: string,
+    request: GatewayUiCompatSaveRequest,
+  ): Promise<{ accountId: string }>;
   start(
     actor: GatewayWebActor,
     start: GatewayUiLoginStartRequest,

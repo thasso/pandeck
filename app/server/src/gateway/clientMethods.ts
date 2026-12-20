@@ -647,6 +647,19 @@ export function isCompatFailure(code: string): code is CompatFailure {
   return Object.hasOwn(COMPAT_FAILURES, code);
 }
 
+/**
+ * A `compat.save` refusal's code: one of `COMPAT_FAILURES`, or
+ * `INVALID_PARAMS` for a request `decodeCompatSave` refused; undefined for
+ * any other error, which is no refusal.
+ */
+export function compatSaveRefusal(
+  err: unknown,
+): CompatFailure | typeof INVALID_PARAMS | undefined {
+  if (!(err instanceof WorkerMethodError)) return undefined;
+  if (err.code === INVALID_PARAMS) return INVALID_PARAMS;
+  return isCompatFailure(err.code) ? err.code : undefined;
+}
+
 export function compatError(code: CompatFailure): WorkerMethodError {
   return new WorkerMethodError(code, COMPAT_FAILURES[code]);
 }

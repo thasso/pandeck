@@ -60,6 +60,7 @@ import {
   type GatewayUiAtlassianConnectStart,
   type GatewayUiAtlassianPreset,
   type GatewayUiClients,
+  type GatewayUiCompatSave,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -80,6 +81,8 @@ import {
   type GatewayUiSlack,
   type GatewayUiTools,
   type GatewayUiSlackConnectCode,
+  decodeGatewayUiAccounts,
+  decodeGatewayUiCompatSaveRequest,
   decodeGatewayUiForgejo,
   decodeGatewayUiApiKey,
   decodeGatewayUiApiKeySetRequest,
@@ -103,6 +106,7 @@ import {
   decodeLoginRequest,
   decodeStartRequest,
   parseJson,
+  type AccountsRefusalCode,
   type GatewayWebAccounts,
   type GatewayWebActor,
 } from "./accounts.ts";
@@ -190,6 +194,17 @@ const INPUT_PATH = "/api/logins/input";
 /** A parser-valid Atlassian credential exceeds 1 KiB once JSON-escaped. */
 const MAX_ATLASSIAN_BODY_BYTES = 4 * 1_024;
 const ATLASSIAN_SET_PATH = "/api/integrations/atlassian/set";
+/**
+ * A compatible save's body as the page's `JSON.stringify` sends it: a key of
+ * 8,192 characters all escaped (16,384 bytes), a 2,048-byte URL all escaped
+ * (4,096), a 200-character name of `\u00XX` escapes (1,200), the rest under
+ * 300. A body padded or escaped otherwise may not fit; the page never sends
+ * one.
+ */
+const MAX_COMPAT_BODY_BYTES = 24 * 1_024;
+const COMPAT_SAVE_PATH = "/api/accounts/compat/save";
+/** An account id a log line may name: the edge's profile id shape. */
+const LOGGED_ACCOUNT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SWEEP_MS = 60_000;
 /** An idle socket is destroyed after this. */
 const IDLE_MS = 10_000;
@@ -202,6 +217,20 @@ const CONNECT_IDLE_MS = 40_000;
 /** Past the edge's Atlassian status (35 s) and connect (45 s) waits. */
 const ATLASSIAN_STATUS_IDLE_MS = 40_000;
 const ATLASSIAN_CONNECT_IDLE_MS = 50_000;
+
+const ACCOUNTS_STATUS: Record<AccountsRefusalCode, number> = {
+  unknown_account: 404,
+  unknown_login: 404,
+  login_unavailable: 503,
+  bad_request: 400,
+  compat_invalid_url: 400,
+  compat_invalid_key: 400,
+  compat_stale: 409,
+  limit_reached: 409,
+  integration_busy: 409,
+  vault_locked: 503,
+  vault_unavailable: 503,
+};
 
 const INTEGRATION_STATUS: Record<IntegrationsRefusalCode, number> = {
   integration_invalid: 400,
@@ -328,8 +357,16 @@ export interface GatewayWebOptions {
   now?: () => number;
   /** Tests only; never read from the config file. */
   oidcTestOptions?: OidcTestOptions;
-  /** Tests only, as `oidcTestOptions`: shorter socket idle bounds. */
-  testIdleMs?: { idle: number; integration: number; connect?: number };
+  /**
+   * Tests only, as `oidcTestOptions`: shorter socket idle bounds, and `wait`
+   * for the page's wait on a vault-bound operation.
+   */
+  testIdleMs?: {
+    idle: number;
+    integration: number;
+    connect?: number;
+    wait?: number;
+  };
 }
 
 export interface RunningGatewayWeb {
@@ -429,6 +466,7 @@ export async function startGatewayWeb(
   const integrationIdleMs =
     options.testIdleMs?.integration ?? INTEGRATION_IDLE_MS;
   const connectIdleMs = options.testIdleMs?.connect ?? CONNECT_IDLE_MS;
+  const integrationWaitMs = options.testIdleMs?.wait ?? INTEGRATION_WAIT_MS;
   // Bound the page's wait outside the adapter. A timeout does not cancel a
   // vault request or exit the user operation that owns its mutation slot.
   const waitOnVault = async <T>(
@@ -493,6 +531,7 @@ export async function startGatewayWeb(
       | GatewayUiAtlassianConnectStart
       | GatewayUiError
       | GatewayUiAccounts
+      | GatewayUiCompatSave
       | GatewayUiLoginStart
       | GatewayUiLogin
       | GatewayUiAtlassian
@@ -900,8 +939,14 @@ export async function startGatewayWeb(
     };
     const badRequest = () => json(res, 400, { error: "bad_request" });
     try {
-      if (method === "GET" && path === "/api/accounts")
-        return json(res, 200, { accounts: accounts.list(userId) });
+      if (method === "GET" && path === "/api/accounts") {
+        // Rebuilt by the shared decoder: only the wire's own members leave.
+        const listed = decodeGatewayUiAccounts({
+          accounts: accounts.list(userId),
+        });
+        if (!listed) throw new Error("the accounts did not decode");
+        return json(res, 200, listed);
+      }
       if (method === "GET" && path === "/api/logins/read") {
         const loginId = url.searchParams.get("login");
         const cursor = decodeCursor(url.searchParams.get("cursor"));
@@ -941,9 +986,59 @@ export async function startGatewayWeb(
       return text(res, 404, "not found");
     } catch (err) {
       if (err instanceof AccountsRefusal)
-        return json(res, err.code === "login_unavailable" ? 503 : 404, {
-          error: err.code,
-        });
+        return json(res, ACCOUNTS_STATUS[err.code], { error: err.code });
+      return json(res, 503, { error: "unavailable" });
+    }
+  };
+
+  /**
+   * `POST /api/accounts/compat/save` (Task-1617), for the session's user
+   * only: exactly the request's own members, else `bad_request` with no
+   * call. The page waits at most the integration wait; a save still running
+   * then answers `vault_unavailable`, unconfirmed, and lands later at most
+   * once. Only the account id is answered. A log line names the operation,
+   * an account id, the user and a fixed outcome, never a URL, name or key.
+   */
+  const compatSave = async (
+    req: IncomingMessage,
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+  ): Promise<void> => {
+    const request = decodeGatewayUiCompatSaveRequest(parseJson(body));
+    if (!request) return json(res, 400, { error: "bad_request" });
+    const operation = request.accountId === undefined ? "create" : "edit";
+    const named =
+      request.accountId !== undefined &&
+      LOGGED_ACCOUNT_ID.test(request.accountId)
+        ? ` account=${request.accountId}`
+        : "";
+    try {
+      const { accountId } = await waitOnVault(
+        req,
+        () => accounts.saveCompat(userId, request),
+        integrationIdleMs,
+        integrationWaitMs,
+      );
+      log(
+        `ui accounts: compat ${operation} ok${LOGGED_ACCOUNT_ID.test(accountId) ? ` account=${accountId}` : ""} user=${userId}`,
+      );
+      return json(res, 200, { accountId });
+    } catch (err) {
+      // The page's wait ended; the save may still land.
+      if (err instanceof IntegrationsRefusal) {
+        log(
+          `ui accounts: compat ${operation} unanswered${named} user=${userId}`,
+        );
+        return json(res, 503, { error: "vault_unavailable" });
+      }
+      if (err instanceof AccountsRefusal) {
+        log(
+          `ui accounts: compat ${operation} refused (${err.code})${named} user=${userId}`,
+        );
+        return json(res, ACCOUNTS_STATUS[err.code], { error: err.code });
+      }
+      log(`ui accounts: compat ${operation} failed${named} user=${userId}`);
       return json(res, 503, { error: "unavailable" });
     }
   };
@@ -1315,7 +1410,7 @@ export async function startGatewayWeb(
           return googleSignIn.start(userId, res);
         }
         const held = <T>(run: () => Promise<T>): Promise<T> =>
-          waitOnVault(req, run, integrationIdleMs, INTEGRATION_WAIT_MS);
+          waitOnVault(req, run, integrationIdleMs, integrationWaitMs);
         if (path === "/api/integrations/slack" && method === "GET") {
           // Answered without a vault or tools call where Slack is not offered.
           if (slackSignIn === undefined && !slackPaste)
@@ -1660,9 +1755,11 @@ export async function startGatewayWeb(
         ? MAX_INPUT_BODY_BYTES
         : method === "POST" && path === ATLASSIAN_SET_PATH
           ? MAX_ATLASSIAN_BODY_BYTES
-          : method === "POST" && path.startsWith("/api/mcp/authorize/")
-            ? MCP_API_BODY_BYTES
-            : MAX_BODY_BYTES,
+          : method === "POST" && path === COMPAT_SAVE_PATH
+            ? MAX_COMPAT_BODY_BYTES
+            : method === "POST" && path.startsWith("/api/mcp/authorize/")
+              ? MCP_API_BODY_BYTES
+              : MAX_BODY_BYTES,
     );
     if (!body) {
       res.setHeader("connection", "close");
@@ -1696,6 +1793,8 @@ export async function startGatewayWeb(
     ) {
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
       if (!session) return json(res, 401, { error: "signed_out" });
+      if (method === "POST" && path === COMPAT_SAVE_PATH)
+        return compatSave(req, body, session.userId, res);
       return accountsApi(method, path, url, body, session, res);
     }
     if (

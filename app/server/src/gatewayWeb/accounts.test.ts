@@ -225,6 +225,7 @@ function fakeAccounts() {
       record("read", actor, loginId, cursor);
       return view;
     },
+    saveCompat: () => Promise.reject(new Error("unused")),
     endActor: (actorId) => ended.push(actorId),
   };
   return {
