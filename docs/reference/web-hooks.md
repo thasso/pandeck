@@ -640,25 +640,32 @@ backlog/task interaction and drag/reorder behavior.
 - Clean up sockets, subscriptions, timers, and DOM listeners in effects.
 - Keep reducer updates immutable and predictable; reconcile runtime events with
   shared `@assistant/shared/runtime` types.
-- For the currently viewed chat, derive run state only from runtime
-  snapshots/events; session list rows are sidebar metadata and must not drive
-  the working indicator. Before a direct connection or `loadSession`,
-  `useAssistant` loads the IndexedDB timeline RANGE and offers its descriptor; a
-  delta snapshot is dispatched only after reconstructing and validating the
-  range it will render. That range is deliberately partial for a long session —
-  the timeline's gapless suffix, anchored to the live tail — and
-  `state.timelineStart` says how much precedes it (the wire's `totalEntryCount`
-  is deliberately not mirrored into state — nothing renders a total).
-  `actions.loadOlderTimeline` asks for the entries before it, one request at a
-  time; an answer that does not join the current first entry exactly is dropped,
-  and a missing/corrupt local range reattaches for a fresh WINDOWED snapshot,
-  never a splice. `state.turnStatsSeed` (server-computed, and re-sent with every
-  range) is what keeps the Session cumulative and context deltas honest over a
-  suffix, and what leaves already-rendered turn rows unchanged when older
-  entries arrive. The one row that cannot be right over a suffix is the leading
-  turn of a window a too-long turn forced open INSIDE itself: that seed says
-  `partialTurn`, and `MessageList` draws no turn-end row for the fragment rather
-  than a number a later range load would change.
+- `useAssistant` offers an in-memory timeline descriptor immediately. For a cold
+  session, a direct connection or `loadSession` can join an IndexedDB read for
+  up to 300 ms from the first caller, including a row tap that warmed it. The
+  request omits the descriptor on a miss, failure or timeout. Once a read ends
+  or is retired by a snapshot, retained range, archive or deletion, its result
+  cannot change memory. Receiving a snapshot does not normally cancel a deferred
+  view request for that id. It can supply the descriptor for the current
+  navigation even if it answered an older one. The connection URL's own startup
+  snapshot already attaches the view, and an explicit corrupt recovery load
+  replaces a deferred load for the same id. Connection loss and isolated-view
+  release still cancel deferred loads. See
+  [the chat stage](../../app/web/docs/loading-states.md#the-chat-stage-task-435).
+- A delta snapshot is dispatched only after reconstructing and validating the
+  range it will render. For a long session this is a gapless suffix anchored to
+  the live tail, and `state.timelineStart` says how much precedes it (the wire's
+  `totalEntryCount` is deliberately not mirrored into state — nothing renders a
+  total). `actions.loadOlderTimeline` asks for the entries before it, one
+  request at a time; an answer that does not join the current first entry
+  exactly is dropped, and a missing/corrupt local range reattaches for a fresh
+  WINDOWED snapshot, never a splice. `state.turnStatsSeed` (server-computed, and
+  re-sent with every range) is what keeps the Session cumulative and context
+  deltas honest over a suffix, and what leaves already-rendered turn rows
+  unchanged when older entries arrive. The one row that cannot be right over a
+  suffix is the leading turn of a window a too-long turn forced open INSIDE
+  itself: that seed says `partialTurn`, and `MessageList` draws no turn-end row
+  for the fragment rather than a number a later range load would change.
 - Avoid duplicating global app state outside `useAssistant` unless it is
   strictly local browser preference/cache.
 - Domain lists arrive by SUBSCRIPTION, not with `ready`. `App.tsx` derives the

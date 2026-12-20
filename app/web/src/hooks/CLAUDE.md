@@ -3,11 +3,11 @@
 - `useAssistant` owns global state; only browser-local preferences and caches
   may live elsewhere. Migrated mutation ids, timers and terminals use
   `mutationLifecycle`; replica reads stay separate.
-- For the viewed chat, derive run state only from runtime snapshots/events —
-  never from session-list rows. The transcript is a WINDOWED suffix: gapless,
-  anchored to the live tail, extended only by a `loadTimelineRange` answer that
-  joins its first entry, and seeded for turn stats by `turnStatsSeed`. A corrupt
-  local range falls back to a fresh windowed snapshot, never a splice.
+- Derive viewed run state from runtime snapshots/events, never session-list
+  rows. The transcript is a gapless suffix anchored to the live tail. Extend it
+  only with a joining `loadTimelineRange` and seed stats with `turnStatsSeed`.
+  Cap optional timeline cache waits at 300 ms. Corrupt splices reattach for a
+  fresh window. Matching a session id alone cannot settle a new view request.
 - Domain lists arrive by SUBSCRIPTION, never `ready`: `App.tsx` topic derivation
   covers every surface reading `sessions`, `tasks`, `projects` or `worktrees`.
   Answers override cached lists. Replica-held sessions are LIVE rows only.
