@@ -238,9 +238,11 @@ Generic app shell frame per `app/web/docs/ui-shell.md`: the three-pane layout
   layout, only when the host's `edgeSwipe` prop offers it (the app decides that
   in `lib/historyEdgeSwipe.ts`, gated on `lib/nativeShell.ts`'s
   `ownsScreenEdgeGestures`), and never under a shell surface stacked over the
-  screen (a mobile overlay, an expanded dock). It draws the left panel's content
-  under the leaving screen only when the host says Back lands there
-  (`revealsLeft`); otherwise a plain backdrop with the direction's chevron.
+  screen (a mobile overlay, an expanded dock). A left panel presented as a
+  screen is not one of those: it IS the browser screen, and the gesture drags it
+  with the rest of the shell. It draws the left panel's content under the
+  leaving screen only when the host says Back lands there (`revealsLeft`);
+  otherwise a plain backdrop with the direction's chevron.
   - Everything ELSE stacked over the screen — every modal sheet, dialog and
     popover in `components/` — is refused by `startsOnTheScreen`, which asks
     what the touch landed on instead of asking those surfaces to declare

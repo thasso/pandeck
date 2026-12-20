@@ -295,9 +295,11 @@ export function AppShell({
 
   // The edge gestures move the SCREEN, so none runs under a surface stacked
   // over it, whose own dismissal is what a gesture there would have to mean.
+  // A left panel presented as a screen is not stacked over one: it IS the
+  // browser screen, and the gesture drags it with the rest of the shell.
   const edgeSwipeAllowed =
     mobile &&
-    !overlayLeft.rendered &&
+    !(overlayLeft.rendered && !leftIsScreen) &&
     !overlayRight.rendered &&
     rightDock !== "expanded";
   const edgeBack = edgeSwipeAllowed ? edgeSwipeProp?.back : undefined;

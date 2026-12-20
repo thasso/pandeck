@@ -191,7 +191,11 @@ roving focus, arrow keys, domain shortcuts, swipe and drag behavior.
 
 List hosts preserve scroll with `useListScroll` and a stable `listKey`; each row
 has `data-list-row-id`. Keep callbacks and memoized content stable while their
-visible values are unchanged, as required by `src/CLAUDE.md`.
+visible values are unchanged, as required by `src/CLAUDE.md`. A list on a phone
+remounts every time its screen opens, so nothing may move focus into it on
+mount: WebKit scrolls a focused row into view, the restore reads that as the
+reader scrolling, and the list opens at that row instead of where it was left.
+The Sessions browser's focus landing is desktop-only for this reason.
 
 #### Session identity
 

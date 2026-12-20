@@ -67,8 +67,8 @@ const FRAME_MS = 16;
 /** px per frame: a deliberate pull, well under the flick threshold. */
 const DRAG_STEP_PX = 8;
 
-const leftPanel = (): ShellPanel => ({
-  open: false,
+const leftPanel = (open = false): ShellPanel => ({
+  open,
   width: 280,
   minWidth: 200,
   onResize: () => {},
@@ -82,13 +82,17 @@ function backTo(onNavigate: () => void, revealsLeft = true): ShellEdgeSwipe {
   return { back: { onNavigate, revealsLeft } };
 }
 
-function renderShell(edgeSwipe: ShellEdgeSwipe, stacked?: ReactNode) {
+function renderShell(
+  edgeSwipe: ShellEdgeSwipe,
+  stacked?: ReactNode,
+  { browserScreen = false } = {},
+) {
   container ??= document.createElement("div");
   if (!container.isConnected) document.body.append(container);
   root ??= createRoot(container);
   act(() => {
     root!.render(
-      <AppShell mobile left={leftPanel()} edgeSwipe={edgeSwipe}>
+      <AppShell mobile left={leftPanel(browserScreen)} edgeSwipe={edgeSwipe}>
         <main data-testid="screen">Object screen</main>
         {stacked}
       </AppShell>,
@@ -491,5 +495,30 @@ describe("AppShell edge-swipe history", () => {
     });
     expect(backs).toBe(1);
     expect(backdrop()).toBeNull();
+  });
+
+  it("runs on the browser screen: the left panel as a screen is not stacked over one", () => {
+    let forwards = 0;
+    renderShell(
+      {
+        forward: {
+          onNavigate: () => {
+            forwards += 1;
+          },
+        },
+      },
+      undefined,
+      { browserScreen: true },
+    );
+    const browser = () =>
+      document.body.querySelector<HTMLElement>("[data-testid='browser']")!;
+
+    const { prevented } = drag(500, { from: 1018, on: browser });
+    // Claimed from the list's scroller like any other screen's.
+    expect(prevented.every(Boolean)).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(forwards).toBe(1);
   });
 });
