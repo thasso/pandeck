@@ -1,5 +1,7 @@
 import type {
   CleanupEvidenceSample,
+  CleanupReportSession,
+  SessionOutcomeKind,
   WorktreeCleanupReport,
 } from "@assistant/shared";
 import { redactCredentials } from "../credentialRedaction.ts";
@@ -30,6 +32,15 @@ function summary<T>(entry: CleanupEvidenceSample<T>) {
   };
 }
 
+type SessionActivity = Pick<
+  CleanupReportSession,
+  "title" | "role" | "state" | "creator"
+> & {
+  titleOmitted?: true;
+  lastOutcome?: SessionOutcomeKind | "not-recorded";
+  interrupted?: boolean;
+};
+
 /** The entire storage extension: no transcripts, run errors, or derived status cards with unknown origin. */
 export function assessmentActivity(report: InspectedReport) {
   const { sessions, tasks } = report.details;
@@ -38,10 +49,10 @@ export function assessmentActivity(report: InspectedReport) {
       ...summary(sessions),
       sample: sessions.sample
         .slice(0, SAMPLE_LIMIT)
-        .map(({ id, title, role, state, creator }) => {
+        .map<SessionActivity>(({ id, title, role, state, creator }) => {
           const meta = sessionStore.get(id);
           if (!meta || meta.scope !== "user")
-            return { role, creator, state: "unknown" as const };
+            return { role, creator, state: "unknown" };
           return {
             // Do not share a pre-truncated title: its end might contain only
             // part of a credential, which could evade ordinary redaction.
