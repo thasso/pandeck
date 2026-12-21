@@ -2371,6 +2371,8 @@ const readyClient = (peer: WorkerConnection) =>
   peer.request(CLIENT_METHODS.hello, encodeClientMessage({}));
 
 test("Schedule wake requires 1.23 and releases only to the same TLS client and first eligible boot", async () => {
+  // Exercise the attached request check before the sweep can close the socket.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const f = await wakeListener();
   const old = await dialClient(f.edge, f.identity, undefined, undefined, {
     ...GATEWAY_CLIENT_PROTOCOL,
@@ -2452,6 +2454,8 @@ test("Schedule wake requires 1.23 and releases only to the same TLS client and f
 });
 
 test("Schedule wake persistence fence reports the failed marker only to its TLS client", async () => {
+  // Exercise the attached request check before the sweep can close the socket.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const f = await wakeListener();
   const owner = await f.dial();
   const others = await Promise.all(
