@@ -134,6 +134,38 @@ describe("kind=attachments listing", () => {
     assert.doesNotMatch(JSON.stringify(payload), /\/rest\/api\/3\/attachment/);
   });
 
+  test("A1: fractional maxResults still advances, while non-positive and invalid values retain defaults", async () => {
+    const attachments = Array.from({ length: 60 }, (_, i) =>
+      rawAttachment(String(1000 + i)),
+    );
+    stubFetch(() => Response.json(issueAnswer(attachments)));
+
+    const fractional = await lookupJiraAttachments(
+      FIXTURE_API_CONFIG,
+      { issue: "OPS-1", maxResults: 0.5 },
+      undefined,
+    );
+    assert.equal(fractional.returned, 1);
+    assert.equal(fractional.nextStartAt, 1);
+    const continuation = await lookupJiraAttachments(
+      FIXTURE_API_CONFIG,
+      { issue: "OPS-1", maxResults: 0.5, startAt: fractional.nextStartAt },
+      undefined,
+    );
+    assert.equal(continuation.returned, 1);
+    assert.equal(continuation.nextStartAt, 2);
+
+    for (const maxResults of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const page = await lookupJiraAttachments(
+        FIXTURE_API_CONFIG,
+        { issue: "OPS-1", maxResults },
+        undefined,
+      );
+      assert.equal(page.returned, 50);
+      assert.equal(page.nextStartAt, 50);
+    }
+  });
+
   test("A1: maxResults defaults to 50 and clamps to 100", async () => {
     const attachments = Array.from({ length: 120 }, (_, i) =>
       rawAttachment(String(1000 + i)),

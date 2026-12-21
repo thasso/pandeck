@@ -235,10 +235,13 @@ export async function lookupJiraAttachments(
     .sort(newestFirst);
   const total = all.length;
   const startAt = clampStartAt(params.startAt);
-  const maxResults = clampDesiredResults(
-    params.maxResults,
-    LIST_DEFAULT_RESULTS,
-    LIST_MAX_RESULTS,
+  const maxResults = Math.max(
+    1,
+    clampDesiredResults(
+      params.maxResults,
+      LIST_DEFAULT_RESULTS,
+      LIST_MAX_RESULTS,
+    ),
   );
   const issueRef = { key, issueUrl: jiraIssueUrl(config.jiraHost, key) };
   // The envelope at its longest: every optional key present, the widest

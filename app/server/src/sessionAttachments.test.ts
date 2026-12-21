@@ -57,6 +57,47 @@ describe("session attachment store", () => {
     assert.equal(read!.bytes.toString("utf8"), "%PDF-1");
   });
 
+  test("bounds the stored basename without changing the displayed name", () => {
+    const name = `${"a".repeat(220)}.pdf`;
+    const record = stageSessionAttachment("s-long-name", {
+      name,
+      mimeType: "application/pdf",
+      bytes: Buffer.from("pdf"),
+      source: "jira",
+    });
+    assert.equal(record.name, name);
+    assert.ok(Buffer.byteLength(record.file) < 255);
+    assert.equal(
+      readSessionAttachmentBytes("s-long-name", record.id)?.bytes.toString(),
+      "pdf",
+    );
+  });
+
+  test("reads a legacy indexed filename without renaming it", () => {
+    const sessionId = "s-legacy-name";
+    const dir = sessionAttachmentsDir(sessionId);
+    const file = `${Date.now()}-legacy-id-report.pdf`;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), Buffer.from("legacy"));
+    writeFileSync(
+      join(dir, "index.json"),
+      JSON.stringify([
+        {
+          id: "legacy-id",
+          name: "report.pdf",
+          mimeType: "application/pdf",
+          size: 6,
+          file,
+          createdAt: Date.now(),
+          source: "slack",
+        },
+      ]),
+    );
+    const read = readSessionAttachmentBytes(sessionId, "legacy-id");
+    assert.equal(read?.bytes.toString(), "legacy");
+    assert.equal(read?.record.file, file);
+  });
+
   test("stages exactly the bytes of a view into a larger buffer, and a later change to them does not reach the file", () => {
     // A pooled Buffer or a subarray: only its own window is written.
     const backing = new Uint8Array(64).fill(0x2a);

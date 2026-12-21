@@ -141,6 +141,25 @@ test("A6: metadata then content from the site; the staged file is the fixture, i
   assert.equal(sha256(readFileSync(staged.path)), expectedSha);
 });
 
+test("A6: a long filename is preserved exactly and staged bytes remain readable", async () => {
+  const filename = `${"a".repeat(220)}.pdf`;
+  const bytes = fixtureBytes(3);
+  stubFetch((url) => {
+    if (url.pathname === METADATA_PATH)
+      return Response.json(rawAttachment("10042", { filename, size: 3 }));
+    if (url.pathname === CONTENT_PATH) return new Response(bytes);
+    return Response.json({}, { status: 404 });
+  });
+
+  const sessionId = newSession();
+  await run(sessionId, { attachmentId: "10042" });
+  const [staged] = listSessionAttachments(sessionId);
+  assert.ok(staged);
+  assert.equal(staged.name, filename);
+  assert.equal(readFileSync(staged.path).byteLength, 3);
+  assert.deepEqual(readFileSync(staged.path), Buffer.from(bytes));
+});
+
 test("A7: one byte past the default refuses after the metadata alone, and succeeds with a raised maxBytes", async () => {
   const size = DEFAULT_LIMIT + 1;
   const bytes = fixtureBytes(size);

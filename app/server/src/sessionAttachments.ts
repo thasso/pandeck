@@ -280,7 +280,8 @@ function writeAttachment(
 ): SessionAttachmentRecord {
   const dir = sessionAttachmentsDir(sessionId);
   mkdirSync(dir, { recursive: true });
-  const file = `${Date.now()}-${safeAttachmentFileName(input.id)}-${safeAttachmentFileName(input.name)}`;
+  const name = safeAttachmentFileName(input.name).slice(0, 120);
+  const file = `${Date.now()}-${safeAttachmentFileName(input.id)}-${name}`;
   const path = join(dir, file);
   writeFileSync(path, input.bytes);
   const stored: StoredRecord = {
