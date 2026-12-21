@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { WorktreeRetireResponse } from "@assistant/shared";
+import { checkoutLifecycleOn } from "../checkoutLifecycle.ts";
+import { checkoutGitOn, withRepoLock } from "../gitExec.ts";
+import { checkoutSideOf } from "../worktrees/knowledgeCheckout.ts";
+import { mainWorktreeId } from "../worktrees/worktreeResolve.ts";
 
 /** A synthetic repo with no remote; the app provisions the commit and checkout. */
 export async function createForkTestWorktree(root: string) {
   const { projectStore } = await import("../db/projectStore.ts");
   const { createWorktree } = await import("../worktrees/worktrees.ts");
-  const repo = join(root, "repo");
-  mkdirSync(repo);
-  execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
   const id = "fork-fixture";
+  const repo = join(root, "repo");
+  const side = checkoutSideOf({ id: mainWorktreeId(id) });
+  assert.equal(await checkoutLifecycleOn(side).createDir(repo), "created");
+  const { git, repoLockKey } = checkoutGitOn(side);
+  await withRepoLock(await repoLockKey(repo), () =>
+    git(["init", "-b", "main"], repo),
+  );
   const now = new Date().toISOString();
   projectStore.put({
     id,

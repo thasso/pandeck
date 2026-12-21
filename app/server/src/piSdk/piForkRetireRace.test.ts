@@ -12,11 +12,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
 import { seedLegacyDefaultAccounts } from "../test/legacyDefaultAccounts.ts";
-import {
-  createForkTestWorktree,
-  FORK_RETIRE_OPTIONS,
-  assertForkRetirementRefused,
-} from "../test/forkWorktree.ts";
 import type { PiEngineOpened, PiEngineOpenSpec } from "./piEngineHost.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "pi-fork-retire-race-"));
@@ -25,6 +20,11 @@ process.env.DATA_DIR = join(tmp, "data");
 process.env.ASSISTANT_BACKGROUND_FETCH = "0";
 await seedLegacyDefaultAccounts();
 await import("../hub.ts");
+const {
+  createForkTestWorktree,
+  FORK_RETIRE_OPTIONS,
+  assertForkRetirementRefused,
+} = await import("../test/forkWorktree.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
 const { getWorktree, linkSessionToWorktree, worktreeIdForSession } =
   await import("../db/worktreeStore.ts");

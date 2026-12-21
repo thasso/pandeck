@@ -12,11 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
-import {
-  createForkTestWorktree,
-  FORK_RETIRE_OPTIONS,
-  assertForkRetirementRefused,
-} from "../test/forkWorktree.ts";
 import { buildRealClaudeSdkSeam } from "./sdkSeam.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "claude-sdk-fork-retire-"));
@@ -44,6 +39,11 @@ writeFileSync(
 const { CWD, DATA_DIR } = await import("../config.ts");
 assert.equal(CWD, tmp);
 assert.equal(DATA_DIR, join(tmp, "data"));
+const {
+  createForkTestWorktree,
+  FORK_RETIRE_OPTIONS,
+  assertForkRetirementRefused,
+} = await import("../test/forkWorktree.ts");
 const { installClaudeStateBuilder } =
   await import("../test/claudeSdkSession.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
