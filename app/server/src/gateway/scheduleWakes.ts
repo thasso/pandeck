@@ -357,6 +357,7 @@ export function openScheduleWakes(options: {
       binding,
       lifetime.signal,
       {
+        current: canDispatch,
         probe: (signal) =>
           canDispatch() ? options.probe(id, signal) : Promise.resolve(false),
         beforeWrite(probeAnswered) {

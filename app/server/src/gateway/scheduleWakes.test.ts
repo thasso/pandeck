@@ -41,6 +41,10 @@ const BOOT = "01".repeat(16);
 const OTHER_BOOT = "ab".repeat(16);
 const BOX = { id: "client-a", userId: "u1", label: "Fixture-Owner/old-box" };
 const OTHER_BOX = { ...BOX, id: "client-b" };
+const SECOND_BOX = { ...OTHER_BOX, label: "Fixture-Owner/new-box" };
+const SECOND_WS = uuid(41);
+const SECOND_PATH = `/api/v2/workspaces/${SECOND_WS}`;
+const SECOND_BUILDS = `${SECOND_PATH}/builds`;
 const LOOKUP = `/api/v2/users/${CODER_OWNER}/workspace/old-box?include_deleted=false`;
 
 const tokenRecord = (coderUserId = CODER_OWNER) =>
@@ -57,7 +61,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-async function fixture() {
+async function fixture(deadline?: (ms: number) => AbortSignal) {
   await mkdir(DATA_DIR, { recursive: true });
   const stateDir = await mkdtemp(join(DATA_DIR, "schedule-wakes-"));
   const path = join(stateDir, "schedule-wakes.json");
@@ -73,6 +77,10 @@ async function fixture() {
   const row = workspace();
   row.latest_build.status = "stopped";
   row.latest_build.transition = "stop";
+  const second = workspace(SECOND_WS);
+  second.name = "new-box";
+  second.latest_build.status = "stopped";
+  second.latest_build.transition = "stop";
   let named = row;
   let readStatus = 200;
   let writeStatus = 201;
@@ -106,12 +114,21 @@ async function fixture() {
       const answer = () => reply(writeStatus, build);
       if (holdWrite) holdWrite(answer);
       else answer();
+    } else if (
+      request.path ===
+        `/api/v2/users/${CODER_OWNER}/workspace/new-box?include_deleted=false` ||
+      (request.path === SECOND_PATH && request.method === "GET")
+    ) {
+      reply(200, second);
+    } else if (request.path === SECOND_BUILDS && request.method === "POST") {
+      reply(201, { ...queued("start", SECOND_WS), id: uuid(42) });
     } else reply(404, { message: CODER_CANARY });
   });
   function open(deploymentUrl: string | null = CODER_ORIGIN) {
     const coder = createCoderApi({
       deploymentUrl: deploymentUrl ?? undefined,
       endpoint: fake.endpoint,
+      deadline,
       log: (line) => logs.push(line),
       vault: {
         async integrationGet() {
@@ -208,8 +225,9 @@ async function fixture() {
       bootId = BOOT,
       openedAt = clock.now,
       buildId = NEW_BUILD,
+      caller = signal(),
     ) {
-      return wakes.release(client, { buildId, bootId }, openedAt, signal());
+      return wakes.release(client, { buildId, bootId }, openedAt, caller);
     },
     fire(at = DUE - LEAD) {
       clock.now = at;
@@ -241,6 +259,210 @@ async function fixture() {
       },
   };
 }
+
+test("two stopped workspaces of one user due together both start exactly once", async () => {
+  const f = await fixture();
+  expect(await f.set(DUE)).toMatchObject({ stored: true });
+  expect(await f.set(DUE, SECOND_BOX)).toMatchObject({ stored: true });
+  const fire = f.clock.callback;
+  f.fire();
+  fire?.();
+  await vi.waitFor(() =>
+    expect(
+      f.logs.filter((line) => line.startsWith("scheduleWake: wake ")),
+    ).toHaveLength(2),
+  );
+  expect(f.posts()).toEqual([
+    [BUILDS, { transition: "start", template_version_id: SOURCE }],
+    [SECOND_BUILDS, { transition: "start", template_version_id: SOURCE }],
+  ]);
+  expect((await f.state()).attempts).toEqual({ [WS]: DUE, [SECOND_WS]: DUE });
+});
+
+async function readyToReleaseWhileSecondWakes(
+  f: Awaited<ReturnType<typeof fixture>>,
+) {
+  await f.set(DUE);
+  f.fire();
+  await f.done("queued");
+  f.row.latest_build = { ...queued("start"), status: "running" };
+  // Pin the first build's boot on a post-start connection.
+  f.clock.now++;
+  expect((await f.set(null)).scheduledStart?.buildId).toBe(NEW_BUILD);
+  await f.set(DUE + LEAD, SECOND_BOX);
+  const probing = deferred<void>();
+  const finish = deferred<boolean>();
+  f.probe(() => {
+    probing.resolve();
+    return finish.promise;
+  });
+  f.fire(DUE);
+  await probing.promise;
+  return finish;
+}
+
+test("a release waits for the user's active wake and stops the exact eligible build once", async () => {
+  const deadlines = vi.fn((_ms: number) => signal());
+  const f = await fixture(deadlines);
+  const finish = await readyToReleaseWhileSecondWakes(f);
+  const reads = f.vaultReads;
+  deadlines.mockClear();
+  const release = f.release();
+  expect(await f.release()).toEqual({ refused: "used" });
+  expect(f.vaultReads).toBe(reads);
+  expect(deadlines).not.toHaveBeenCalled();
+  expect(f.posts()).toHaveLength(1);
+  finish.resolve(false);
+  expect(await release).toEqual({ released: true });
+  // Wake write, then the release's fresh read and independent write deadlines.
+  expect(deadlines.mock.calls).toEqual([[30_000], [15_000], [30_000]]);
+  expect(await f.release()).toEqual({ refused: "used" });
+  expect(f.posts()).toEqual([
+    [BUILDS, { transition: "start", template_version_id: SOURCE }],
+    [SECOND_BUILDS, { transition: "start", template_version_id: SOURCE }],
+    [BUILDS, { transition: "stop" }],
+  ]);
+});
+
+test.each(["attended", "replaced"] as const)(
+  "a release queued behind a wake still refuses when the start is %s",
+  async (reason) => {
+    const f = await fixture();
+    const finish = await readyToReleaseWhileSecondWakes(f);
+    const reads = f.vaultReads;
+    const release = f.release();
+    if (reason === "attended") {
+      expect(f.wakes.attended(BOX)).toEqual({ applied: true });
+    } else {
+      f.row.latest_build.id = uuid(43);
+    }
+    finish.resolve(false);
+    expect(await release).toEqual({ refused: reason });
+    expect(f.vaultReads - reads).toBe(reason === "attended" ? 0 : 1);
+    expect(f.posts().map(([path]) => path)).toEqual([BUILDS, SECOND_BUILDS]);
+  },
+);
+
+test.each(["caller abort", "edge shutdown"] as const)(
+  "%s cancels a release before the active wake finishes",
+  async (reason) => {
+    const f = await fixture();
+    const finish = await readyToReleaseWhileSecondWakes(f);
+    const caller = new AbortController();
+    const reads = f.vaultReads;
+    const release = f.release(BOX, BOOT, f.clock.now, NEW_BUILD, caller.signal);
+    if (reason === "caller abort") caller.abort();
+    else f.wakes.close();
+    expect(await release).toEqual({ refused: "failed" });
+    if (reason === "caller abort")
+      expect(await f.release()).toEqual({ refused: "used" });
+    finish.resolve(false);
+    await vi.waitFor(() =>
+      expect(
+        f.logs.filter((line) => line.startsWith("scheduleWake: wake")),
+      ).toHaveLength(2),
+    );
+    expect(f.vaultReads).toBe(reads);
+    expect(f.posts()).toHaveLength(reason === "caller abort" ? 2 : 1);
+  },
+);
+
+test.each(["clear and republish", "revoke"] as const)(
+  "a queued wake does not read or start after %s",
+  async (change) => {
+    const f = await fixture();
+    await f.set(DUE);
+    await f.set(DUE, SECOND_BOX);
+    const probing = deferred<void>();
+    const finish = deferred<boolean>();
+    f.probe(() => {
+      probing.resolve();
+      return finish.promise;
+    });
+    f.fire();
+    await probing.promise;
+    expect((await f.state()).attempts[SECOND_WS]).toBe(DUE);
+    expect(f.vaultReads).toBe(3); // Two binds and only the admitted wake.
+    if (change === "revoke") f.wakes.revoke(SECOND_BOX.id);
+    else {
+      expect(await f.set(null, SECOND_BOX)).toMatchObject({ stored: true });
+      expect(await f.set(DUE, SECOND_BOX)).toMatchObject({ stored: true });
+    }
+    const reads = f.vaultReads;
+    finish.resolve(false);
+    await vi.waitFor(() =>
+      expect(f.logs).toContain(
+        change === "revoke"
+          ? "scheduleWake: wake_discarded"
+          : "scheduleWake: wake cancelled",
+      ),
+    );
+    expect(f.vaultReads).toBe(reads);
+    expect(f.posts().map(([path]) => path)).toEqual([BUILDS]);
+    expect((await f.state()).attempts[SECOND_WS]).toBe(DUE);
+    expect(f.clock.callback).toBeUndefined();
+  },
+);
+
+test("a failed scheduled write frees the same user's next writer without retry", async () => {
+  const f = await fixture();
+  await f.set(DUE);
+  await f.set(DUE, SECOND_BOX);
+  f.writeStatus(503);
+  f.fire();
+  await vi.waitFor(() => expect(f.posts()).toHaveLength(2));
+  await f.done("queued");
+  const { clients } = await f.state();
+  expect(clients[BOX.id]?.lastWake).toMatchObject({ outcome: "uncertain" });
+  expect(clients[SECOND_BOX.id]?.lastWake).toMatchObject({
+    outcome: "started",
+  });
+  expect(f.posts().map(([path]) => path)).toEqual([BUILDS, SECOND_BUILDS]);
+  expect(f.clock.callback).toBeUndefined();
+});
+
+test("an admitted wake excludes manual writers but does not block another gateway user", async () => {
+  const f = await fixture();
+  await f.set(DUE);
+  await f.set(DUE, { ...SECOND_BOX, userId: "u2" });
+  const reading = deferred<() => void>();
+  f.waitRead(reading.resolve);
+  f.fire();
+  const respond = await reading.promise;
+  await f.done("queued");
+  expect(f.posts().map(([path]) => path)).toEqual([SECOND_BUILDS]);
+  expect(
+    await f.coder.call(BOX.userId, { op: "start", workspaceId: WS }),
+  ).toEqual({
+    ok: false,
+    code: "coder_busy",
+    effects: "none",
+  });
+  respond();
+  await vi.waitFor(() =>
+    expect(
+      f.logs.filter((line) => line === "scheduleWake: wake queued"),
+    ).toHaveLength(2),
+  );
+  expect(f.posts().map(([path]) => path)).toEqual([SECOND_BUILDS, BUILDS]);
+});
+
+test("a wake refuses immediately if a manual writer already holds the user's lock", async () => {
+  const f = await fixture();
+  await f.set(DUE, SECOND_BOX);
+  const reading = deferred<() => void>();
+  f.waitRead(reading.resolve);
+  const manual = f.coder.call(BOX.userId, { op: "start", workspaceId: WS });
+  const respond = await reading.promise;
+  f.fire();
+  await f.done("coder_busy");
+  expect(f.posts()).toEqual([]);
+  respond();
+  expect(await manual).toMatchObject({ ok: true, outcome: "queued" });
+  await f.set(DUE, SECOND_BOX);
+  expect(f.clock.callback).toBeUndefined();
+  expect(f.posts().map(([path]) => path)).toEqual([BUILDS]);
+});
 
 test("durable lead, boot pin, exact single-use release, and next due after stop", async () => {
   const f = await fixture();

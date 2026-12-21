@@ -55,7 +55,8 @@ export class AssistantSocket {
   private reconnectTimer: number | undefined;
   private closed = false;
   /** Set while a liveness probe waits for proof the open socket still works. */
-  private probe: { id: string; timer: number } | undefined;
+  private probe:
+    { id: string; timer: number; trustedInput: boolean } | undefined;
   private removeLifecycleListeners: (() => void) | undefined;
   /**
    * What the CURRENT socket's server last heard about this window. A new
@@ -150,6 +151,7 @@ export class AssistantSocket {
       // Ignore a superseded socket's close; only the active socket drives
       // status + reconnect.
       if (this.ws !== ws) return;
+      this.endProbe();
       this.ws = undefined;
       this.emitStatus(false);
       if (!this.closed) this.scheduleReconnect();
@@ -225,12 +227,14 @@ export class AssistantSocket {
       this.emitStatus(false);
       this.open();
     }, LIVENESS_PROBE_TIMEOUT_MS);
-    this.probe = { id, timer };
+    this.probe = { id, timer, trustedInput: false };
   }
 
   private socketProvedAlive(): void {
+    const trustedInput = this.probe?.trustedInput;
     this.endProbe();
     this.sendPresence();
+    if (trustedInput) this.writeInteraction();
     const pending = this.queue;
     this.queue = [];
     for (const msg of pending) this.send(msg);
@@ -331,16 +335,20 @@ export class AssistantSocket {
   }
 
   private sendInteraction(event: Event): void {
-    const ws = this.ws;
-    if (
-      !event.isTrusted ||
-      this.reportedInteraction ||
-      !ws ||
-      ws.readyState !== WebSocket.OPEN ||
-      this.probe
-    )
+    if (!event.isTrusted || this.reportedInteraction) return;
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    if (this.probe) {
+      // This evidence belongs to this probe only, not the reconnect queue.
+      this.probe.trustedInput = true;
       return;
-    // Never queue or replay a gesture. A later real input can try again.
+    }
+    this.writeInteraction();
+  }
+
+  private writeInteraction(): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.reportedInteraction)
+      return;
     try {
       ws.send(
         JSON.stringify({ type: "userInteraction" } satisfies ClientMessage),

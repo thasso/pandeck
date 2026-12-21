@@ -606,8 +606,12 @@ release receipt also breaks it.
 A trusted pointer press (`pointerdown`) or key press (`keydown`) in Pandeck, or
 a run-starting command such as a prompt or approval, cancels automatic stop for
 that startup. Reconnect, restored navigation, merely reading and wheel scrolling
-do not do this by themselves. Pandeck does not look for SSH or IDE users. An
-interaction after the edge dispatches a stop cannot undo it.
+do not do this by themselves. If real input arrives during the browser's resume
+check, Pandeck reports it before sending held navigation when the same socket
+answers. The input is not replayed on a replacement socket. If the socket is
+unavailable or the report fails to send, the next real input can still count.
+Pandeck does not look for SSH or IDE users. An interaction after the edge
+dispatches a stop cannot undo it.
 
 ## Sync and storage
 

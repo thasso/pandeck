@@ -120,10 +120,16 @@ same owner and deployment does not move the pin.
 A Schedule start requires Coder to report the workspace stopped and the bound
 client to be offline. The edge probes any connections for that client and closes
 silent ones at the ten-second bound. Any answer, or a connection still live at
-the final check, prevents the start. The probe holds the user's Coder writer
-lock, so even a manual write for that user can receive `coder_busy` while the
-edge waits. It starts the last build's template version without sending new
-parameters. It never creates or reconfigures a workspace for a Schedule.
+the final check, prevents the start. The edge starts the last build's template
+version without sending new parameters. It never creates or reconfigures a
+workspace for a Schedule.
+
+Only one Coder write runs per gateway user at a time, including its initial
+reads and any probe. A scheduled start or release waits for earlier scheduled
+writes by the same user, so a wake can start later than its five-minute lead.
+Manual and scheduled writes still refuse with `coder_busy` if the other kind
+already holds the lock. Manual writes do not wait. A release can time out while
+waiting and is not retried.
 
 The edge can stop only the exact build it started this way. It requires the
 bound client's post-start connection and first pinned Pandeck boot, an unused

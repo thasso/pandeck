@@ -63,7 +63,12 @@ export function createCoderApi(options: {
   if (options.deploymentUrl !== undefined && !origin)
     throw new Error("Invalid Coder workspace origin");
 
-  const writers = new Set<string>();
+  // Only live scheduled writes can wait behind a scheduled writer, without
+  // reserving any Coder read or probe time yet. Manual writers fail fast.
+  const writers = new Map<
+    string,
+    "manual" | Set<(admitted: boolean) => void>
+  >();
   const deadline =
     options.deadline ?? ((ms: number) => AbortSignal.timeout(ms));
 
@@ -413,21 +418,55 @@ export function createCoderApi(options: {
     }
   }
 
+  const failed = (
+    code: CoderFailure | "binding_changed",
+    effects: "none" | "possible" = "none",
+  ) => ({ kind: "failed" as const, code, effects });
+
+  async function scheduledWrite<T>(
+    userId: string,
+    caller: AbortSignal,
+    operation: () => Promise<T>,
+  ) {
+    if (caller.aborted) return failed("coder_unavailable");
+    const held = writers.get(userId);
+    if (held === "manual") return failed("coder_busy");
+    const waiting = held ?? new Set<(admitted: boolean) => void>();
+    if (held) {
+      const admitted = await new Promise<boolean>((resolve) => {
+        const finish = (admitted: boolean) => {
+          waiting.delete(finish);
+          caller.removeEventListener("abort", cancel);
+          resolve(admitted);
+        };
+        const cancel = () => finish(false);
+        waiting.add(finish);
+        caller.addEventListener("abort", cancel, { once: true });
+      });
+      if (!admitted) return failed("coder_unavailable");
+    } else {
+      writers.set(userId, waiting);
+    }
+    try {
+      // A caller can abort after admission but before this continuation runs.
+      if (caller.aborted) return failed("coder_unavailable");
+      return await operation();
+    } finally {
+      const next = waiting.values().next().value;
+      // Keep the lock held across the handoff so a manual call can't barge in.
+      if (next) next(true);
+      else writers.delete(userId);
+    }
+  }
+
   type CoderContext = Awaited<ReturnType<typeof context>>;
   async function internal<T>(
     userId: string,
     pins: ScheduleWakePins | undefined,
-    caller: AbortSignal | undefined,
-    write: boolean,
+    caller: AbortSignal,
     readMs: number,
     operation: (ctx: CoderContext, signal: AbortSignal) => Promise<T>,
   ) {
-    const failed = (
-      code: CoderFailure | "binding_changed",
-      effects: "none" | "possible" = "none",
-    ) => ({ kind: "failed" as const, code, effects });
-    if (write && writers.has(userId)) return failed("coder_busy");
-    if (write) writers.add(userId);
     try {
       const signal = bounded(readMs, caller);
       const ctx = await context(userId, signal, caller, pins);
@@ -438,8 +477,6 @@ export function createCoderApi(options: {
       if (error instanceof CoderRefusal)
         return failed(error.code, error.effects);
       return failed("coder_unexpected");
-    } finally {
-      if (write) writers.delete(userId);
     }
   }
 
@@ -450,7 +487,6 @@ export function createCoderApi(options: {
         userId,
         undefined,
         signal,
-        false,
         READ_TIMEOUT_MS,
         async ({ deployment, record, reads, checked }) => {
           const [owner, name, extra] = label.split("/");
@@ -477,7 +513,6 @@ export function createCoderApi(options: {
         userId,
         pins,
         signal,
-        false,
         READ_TIMEOUT_MS,
         async ({ reads, checked }) => {
           checked((await reads.workspace(pins.workspaceId)).id);
@@ -490,60 +525,66 @@ export function createCoderApi(options: {
       pins: ScheduleWakePins,
       signal: AbortSignal,
       guards: {
+        current: () => boolean;
         probe: (signal: AbortSignal) => Promise<boolean>;
         beforeWrite: (
           probeAnswered: boolean,
         ) => "cancelled" | "client_online" | undefined;
       },
     ) {
-      return internal(
-        userId,
-        pins,
-        signal,
-        true,
-        READ_TIMEOUT_MS + WAKE_PROBE_TIMEOUT_MS,
-        async ({ reads, write, checked }, preWrite) =>
-          checked(
-            await wakeStart(
-              reads,
-              write,
-              pins.coderUserId,
-              pins.workspaceId,
-              () => guards.probe(preWrite),
-              guards.beforeWrite,
+      return scheduledWrite(userId, signal, async () => {
+        if (!guards.current()) return { kind: "cancelled" as const };
+        return internal(
+          userId,
+          pins,
+          signal,
+          READ_TIMEOUT_MS + WAKE_PROBE_TIMEOUT_MS,
+          async ({ reads, write, checked }, preWrite) =>
+            checked(
+              await wakeStart(
+                reads,
+                write,
+                pins.coderUserId,
+                pins.workspaceId,
+                () => guards.probe(preWrite),
+                guards.beforeWrite,
+              ),
             ),
-          ),
-      );
+        );
+      });
     },
     scheduledStop(
       userId: string,
       pins: ScheduleWakePins,
       buildId: string,
       signal: AbortSignal,
-      beforeWrite: () => "attended" | "replaced" | undefined,
+      veto: () => "attended" | "replaced" | undefined,
     ) {
-      return internal(
-        userId,
-        pins,
-        signal,
-        true,
-        READ_TIMEOUT_MS,
-        async ({ reads, write, checked }) => {
-          const answer = checked(
-            await scheduledStop(
-              reads,
-              write,
-              pins.coderUserId,
-              pins.workspaceId,
-              buildId,
-              beforeWrite,
-            ),
-          );
-          return "refused" in answer
-            ? { kind: "refused" as const, refused: answer.refused }
-            : { kind: "released" as const };
-        },
-      );
+      return scheduledWrite(userId, signal, async () => {
+        const refused = veto();
+        if (refused) return { kind: "refused" as const, refused };
+        return internal(
+          userId,
+          pins,
+          signal,
+          READ_TIMEOUT_MS,
+          async ({ reads, write, checked }) => {
+            const answer = checked(
+              await scheduledStop(
+                reads,
+                write,
+                pins.coderUserId,
+                pins.workspaceId,
+                buildId,
+                veto,
+              ),
+            );
+            return "refused" in answer
+              ? { kind: "refused" as const, refused: answer.refused }
+              : { kind: "released" as const };
+          },
+        );
+      });
     },
     async call(userId: string, input: unknown, signal?: AbortSignal) {
       const started = performance.now();
@@ -577,7 +618,7 @@ export function createCoderApi(options: {
           effects: "none" as const,
         };
       }
-      if (writing) writers.add(userId);
+      if (writing) writers.set(userId, "manual");
       const answer = await run(
         read,
         userId,

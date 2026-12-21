@@ -3142,6 +3142,13 @@ for operator recovery and the identity limit.
   online. After closing silent connections the edge checks the live map again,
   including new admissions. A dispatched write has its own 30 s bound.
 
+Only scheduled starts and releases wait behind other scheduled writes of the
+same gateway user. They recheck eligibility after admission and start their
+Coder read and probe deadlines only then. Their durable attempt or claim still
+precedes admission and is never replayed. A release's existing 50 s link limit
+includes the wait. Caller cancellation or edge shutdown prevents dispatch from a
+waiting request. `set`, `attended` and confirmations do not wait for the writer.
+
 `stateDir/schedule-wakes.json` is private, versioned JSON. It stores one pinned
 binding per client, the current due, the last result and in-flight or scheduled
 build state. It contains IDs, deployment origins, instants, numeric revisions,
