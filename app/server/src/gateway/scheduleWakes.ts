@@ -237,7 +237,8 @@ export function openScheduleWakes(options: {
     "Schedule wake state",
     { privateDirectory: "create" },
   );
-  let writable = true;
+  let disabled: "state_read" | "state_write" | undefined;
+  let failedAttempt: { binding: Binding; dueAtMs: number } | undefined;
   let state: ReturnType<typeof readState>;
   try {
     state = file.read(readState);
@@ -245,7 +246,7 @@ export function openScheduleWakes(options: {
     log("scheduleWake: state_read");
     // Unknown ownership or attempts are never treated as an empty binding file.
     state = readState(undefined);
-    writable = false;
+    disabled = "state_read";
   }
   const { clients, attempts } = state;
   const lifetime = new AbortController();
@@ -258,7 +259,7 @@ export function openScheduleWakes(options: {
       handle.unref();
       return () => clearTimeout(handle);
     });
-  const enabled = () => writable && !lifetime.signal.aborted;
+  const enabled = () => disabled === undefined && !lifetime.signal.aborted;
   const current = (id: string, binding: Binding) =>
     enabled() && clients.get(id) === binding && binding.state === "bound";
   const active = (id: string, userId: string) => {
@@ -293,7 +294,7 @@ export function openScheduleWakes(options: {
     } catch {
       // Do not dispatch using a store whose last mutation wasn't durable.
       log("scheduleWake: state_write");
-      writable = false;
+      disabled = "state_write";
       cancelTimer?.();
       return false;
     }
@@ -341,7 +342,7 @@ export function openScheduleWakes(options: {
     binding.inFlight = flight;
     attempts.set(binding.workspaceId, dueAtMs);
     if (!save()) {
-      binding.lastWake = { dueAtMs, outcome: "failed", code: "state_write" };
+      failedAttempt = { binding, dueAtMs };
       delete binding.inFlight;
       return;
     }
@@ -459,9 +460,25 @@ export function openScheduleWakes(options: {
     openedAt: number,
     signal: AbortSignal,
   ): Promise<ScheduleWakeSetAnswer> {
+    const binding = clients.get(client.id);
+    if (disabled === "state_write" && !lifetime.signal.aborted) {
+      // Report only the failed marker, never the fenced record's ownership or
+      // earlier outcome. A revoked binding is removed from clients.
+      const answer = unavailable(false, "state_write");
+      if (
+        failedAttempt &&
+        failedAttempt.binding === binding &&
+        binding.userId === client.userId
+      )
+        answer.lastWake = {
+          dueAtMs: failedAttempt.dueAtMs,
+          outcome: "failed",
+          code: "state_write",
+        };
+      return answer;
+    }
     if (!enabled())
       throw new StateWriteError("Schedule wake state is unavailable.");
-    const binding = clients.get(client.id);
     if (!binding) {
       const previous = pending.get(client.id);
       if (previous) {

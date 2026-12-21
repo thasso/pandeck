@@ -849,6 +849,7 @@ const wakeReasons = [
   "not_bound",
   "conflict",
   "rebind_needed",
+  "state_write",
 ] as const;
 const wakeOutcomes = [
   "started",
@@ -1011,8 +1012,20 @@ export function decodeScheduleWakeSetAnswer(
     ...(isLastScheduleWake(row.lastWake) ? { lastWake: row.lastWake } : {}),
   };
   if (row.support === "available") return { ...receipt, support: "available" };
-  if (row.support === "unavailable" && isOneOf(row.reason, wakeReasons))
+  if (row.support === "unavailable" && isOneOf(row.reason, wakeReasons)) {
+    const { lastWake } = receipt;
+    if (
+      row.reason === "state_write" &&
+      (receipt.stored ||
+        receipt.scheduledStart ||
+        (lastWake &&
+          (lastWake.outcome !== "failed" ||
+            lastWake.code !== "state_write" ||
+            lastWake.workspaceStatus !== undefined)))
+    )
+      malformed("Schedule wake set answer");
     return { ...receipt, support: "unavailable", reason: row.reason };
+  }
   malformed("Schedule wake set answer");
 }
 

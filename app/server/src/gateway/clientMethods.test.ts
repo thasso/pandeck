@@ -205,6 +205,33 @@ describe("Schedule wake (1.23)", () => {
     );
   });
 
+  test("Schedule wake persistence fence answers carry no storage or release authority", () => {
+    const answer = {
+      support: "unavailable",
+      reason: "state_write",
+      stored: false,
+    };
+    const lastWake = { dueAtMs: 2000, outcome: "failed", code: "state_write" };
+    expect(decodeScheduleWakeSetAnswer({ json: answer })).toEqual(answer);
+    expect(
+      decodeScheduleWakeSetAnswer({ json: { ...answer, lastWake } }),
+    ).toEqual({
+      ...answer,
+      lastWake,
+    });
+    for (const json of [
+      { ...answer, stored: true },
+      {
+        ...answer,
+        scheduledStart: { buildId, dueAtMs: 2000, attended: false },
+      },
+      { ...answer, lastWake: { dueAtMs: 2000, outcome: "started" } },
+      { ...answer, lastWake: { ...lastWake, code: "client_online" } },
+      { ...answer, lastWake: { ...lastWake, workspaceStatus: "stopped" } },
+    ])
+      expect(() => decodeScheduleWakeSetAnswer({ json })).toThrow();
+  });
+
   test("closed answers include only the outcome, IDs and instants", () => {
     const answer = {
       support: "available",

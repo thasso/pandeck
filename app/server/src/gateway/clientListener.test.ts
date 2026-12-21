@@ -2451,6 +2451,52 @@ test("Schedule wake requires 1.23 and releases only to the same TLS client and f
   await assert.rejects(sendWakeSet(booted, WAKE_DUE), { code: CLIENT_REVOKED });
 });
 
+test("Schedule wake persistence fence reports the failed marker only to its TLS client", async () => {
+  const f = await wakeListener();
+  const owner = await f.dial();
+  const others = await Promise.all(
+    ["u1", "u2"].map(async (user) =>
+      dialClient(f.edge, await enroll(f.edge, user, WAKE_LABEL)),
+    ),
+  );
+  assert.deepEqual(await sendWakeSet(owner, WAKE_DUE), {
+    stored: true,
+    support: "available",
+  });
+  const file = join(f.stateDir, "schedule-wakes.json");
+  const persisted = await readFile(file, "utf8");
+  const reads = f.fake.seen.length;
+  await mkdir(`${file}.tmp`);
+  f.fire();
+  assert.ok(f.logs.includes("scheduleWake: state_write"));
+  // Removing the obstacle doesn't lift the in-process fence.
+  await rmdir(`${file}.tmp`);
+  const unavailable = {
+    stored: false,
+    support: "unavailable",
+    reason: "state_write",
+  };
+  assert.deepEqual(await sendWakeSet(owner, WAKE_DUE), {
+    ...unavailable,
+    lastWake: { dueAtMs: WAKE_DUE, outcome: "failed", code: "state_write" },
+  });
+  for (const other of others)
+    assert.deepEqual(await sendWakeSet(other, null), unavailable);
+  await assert.rejects(
+    owner.request(
+      CLIENT_METHODS.scheduleWakeAttended,
+      encodeClientMessage({ bootId: WAKE_BOOT }),
+    ),
+    { code: "state_write_failed" },
+  );
+  assert.deepEqual(await sendWakeRelease(owner), { refused: "failed" });
+  assert.equal(f.fake.seen.length, reads);
+  assert.deepEqual(f.posts(), []);
+  assert.equal(await readFile(file, "utf8"), persisted);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await assert.rejects(sendWakeSet(owner, WAKE_DUE), { code: CLIENT_REVOKED });
+});
+
 test("Schedule wake N1: a silent socket times out but a newer connection for that client fences the POST", async () => {
   const f = await wakeListener();
   const probing = deferred<void>();
@@ -2772,6 +2818,39 @@ test("coder.api is minor-gated and bound to the registry user, not the payload o
 
   const writes = () =>
     fake.seen.filter((item) => item.path === BUILDS || item.path === EXTEND);
+  const configure = {
+    op: "prepare",
+    operation: "configure",
+    workspaceId: WS,
+    changes: { disk: "120" },
+  } as const;
+  const proposed = await call(configure);
+  assert.ok(proposed.ok);
+  state.evaluate = (version, inputs) =>
+    version === ACTIVE && inputs.disk === "120"
+      ? form(parameter("disk", "SECRET-CANARY", { diagnostics: [diagnostic] }))
+      : evaluate(version, inputs);
+  const refusal = { ok: false, code: "coder_form_error", effects: "none" };
+  const requests = [
+    configure,
+    { op: "apply", proposal: proposed.proposal },
+  ] as const;
+  const replies = await Promise.all(
+    requests.map((input) =>
+      owner.request(CLIENT_METHODS.coderApi, encodeClientMessage(input)),
+    ),
+  );
+  assert.deepEqual(
+    replies.map((reply) => reply.json),
+    [refusal, refusal],
+  );
+  assert.deepEqual(
+    requests.map((input, i) => decodeCoderClientAnswer(input, replies[i]!)),
+    [refusal, refusal],
+  );
+  assert.deepEqual(writes(), []);
+  state.evaluate = evaluate;
+
   const prepared = await call({
     op: "prepare",
     operation: "delete",

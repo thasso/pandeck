@@ -413,7 +413,6 @@ export const isCoderFailureCode = oneOf<CoderFailureCode>(
   "coder_stop_first",
   "coder_requires_active",
   "coder_no_change",
-  "coder_form_error",
 );
 const failure = shape<{
   ok: false;
@@ -422,8 +421,7 @@ const failure = shape<{
 }>(
   {
     ok: oneOf(false),
-    code: (value): value is CoderFailureCode =>
-      value !== "coder_form_error" && isCoderFailureCode(value),
+    code: isCoderFailureCode,
     effects: oneOf("none", "possible"),
   },
   ["effects"],

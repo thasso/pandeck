@@ -1,4 +1,11 @@
-import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { DATA_DIR } from "../config.ts";
@@ -754,6 +761,26 @@ test("an unreadable wake file and a marker write failure both fail closed", asyn
   f.fire();
   expect(f.fake.seen.map(({ path }) => path)).toEqual([LOOKUP]);
   expect(f.logs).toContain("scheduleWake: state_write");
+  expect(f.clock.callback).toBeUndefined();
+  await rmdir(`${f.path}.tmp`);
+  const attempted = {
+    stored: false,
+    support: "unavailable",
+    reason: "state_write",
+    lastWake: { dueAtMs: DUE, outcome: "failed", code: "state_write" },
+  };
+  expect(await f.set(null)).toEqual(attempted);
+  expect(await f.set(DUE, { ...BOX, userId: "u2" })).toEqual({
+    stored: false,
+    support: "unavailable",
+    reason: "state_write",
+  });
+  expect(f.clock.callback).toBeUndefined();
+  expect(f.vaultReads).toBe(1);
+  f.wakes.close();
+  await expect(f.set(DUE)).rejects.toThrow(
+    "Schedule wake state is unavailable",
+  );
   await writeFile(f.path, "synthetic-invalid-state");
   f.reopen();
   await expect(f.set(DUE)).rejects.toThrow(
@@ -762,6 +789,42 @@ test("an unreadable wake file and a marker write failure both fail closed", asyn
   expect(await readFile(f.path, "utf8")).toBe("synthetic-invalid-state");
   expect(f.posts()).toEqual([]);
 });
+
+test.each(["set", "attendance", "release"])(
+  "Schedule wake persistence fence hides prior success after a failed %s write",
+  async (source) => {
+    const f = await fixture();
+    await f.set(DUE);
+    f.fire();
+    await f.done("queued");
+    f.clock.now++;
+    expect(await f.set(null)).toMatchObject({
+      scheduledStart: { buildId: NEW_BUILD, attended: false },
+      lastWake: { outcome: "started" },
+    });
+    const persisted = await readFile(f.path, "utf8");
+    const seen = f.fake.seen.length;
+    const vaultReads = f.vaultReads;
+    await mkdir(`${f.path}.tmp`);
+    if (source === "set")
+      await expect(f.set(DUE + LEAD)).rejects.toThrow("could not be saved");
+    else if (source === "attendance")
+      expect(() => f.wakes.attended(BOX)).toThrow("could not be saved");
+    else expect(await f.release()).toEqual({ refused: "failed" });
+    await rmdir(`${f.path}.tmp`);
+    expect(await f.set(DUE)).toEqual({
+      stored: false,
+      support: "unavailable",
+      reason: "state_write",
+    });
+    expect(f.clock.callback).toBeUndefined();
+    expect(() => f.wakes.attended(BOX)).toThrow("state is unavailable");
+    expect(await f.release()).toEqual({ refused: "failed" });
+    expect(f.fake.seen).toHaveLength(seen);
+    expect(f.vaultReads).toBe(vaultReads);
+    expect(await readFile(f.path, "utf8")).toBe(persisted);
+  },
+);
 
 test("internal methods are not Coder public operations", async () => {
   const f = await fixture();

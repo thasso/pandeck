@@ -489,6 +489,46 @@ test.each([
   },
 );
 
+test.each([
+  [
+    "none",
+    { effects: "none" },
+    "Nothing was changed in Coder: Coder could not evaluate these parameter choices. Ask for a new proposal if still wanted.",
+  ],
+  ["possible", { effects: "possible" }, uncertain],
+  ["missing", {}, uncertain],
+  [
+    "rich diagnostics",
+    { effects: "none", parameters: [control], diagnostics: [] },
+    uncertain,
+  ],
+  ["unknown field", { effects: "none", message: CODER_CANARY }, uncertain],
+] as const)(
+  "an approved configure form refusal preserves its write receipt (%s)",
+  async (_case, fields, message) => {
+    const { seen } = await openEdge((request) =>
+      request.op === "prepare"
+        ? { ok: true, op: "prepare", proposal: configure }
+        : { ok: false, code: "coder_form_error", ...fields },
+    );
+    const card = await propose(
+      {
+        operation: "configure",
+        workspaceId: WS,
+        versionId: ACTIVE,
+        changes: { disk: "128" },
+      },
+      context(),
+    );
+    const result = await resolveApproval(card.id, "approved");
+    expect(result.card).toMatchObject({ status: "failed", error: message });
+    expect(result.outcomePrompt).toContain(message);
+    expect(seen.filter(({ op }) => op === "apply")).toEqual([
+      { op: "apply", proposal: configure },
+    ]);
+  },
+);
+
 test("losing an apply reply fails the card, and reconnect does not replay it", async () => {
   let cut = () => {};
   const { link, seen, peers } = await openEdge((request) => {
