@@ -388,7 +388,11 @@ export async function buildJiraMutationItems(
       const description = normalizeOptionalMarkdown(raw.description);
       const fieldChanges: JiraIssueMutationFieldChangeDisplay[] = [];
       addKnownFieldChange(fieldChanges, raw, { fields: {} });
-      await addAdvancedFieldChanges(deps, fieldChanges, raw.fields, {});
+      addAdvancedFieldChanges(
+        fieldChanges,
+        await resolveAdvancedFields(deps, raw.fields),
+        {},
+      );
       await assertCreateFieldsAvailable(
         config,
         projectKey,
@@ -464,11 +468,17 @@ export async function buildJiraMutationItems(
     if (!raw.issue?.trim())
       throw new JiraMutationError(`edit item ${clientId} requires issue.`);
     const issue = normalizeIssueInput(raw.issue).toUpperCase();
+    const advanced = await resolveAdvancedFields(deps, raw.fields);
+    // The read names every advanced field too: Jira returns only the fields
+    // asked for, and a field left out would show as empty before the edit.
     const current = await jiraGet<JiraIssueResponse>(
       config,
       `/rest/api/3/issue/${encodeURIComponent(issue)}`,
       {
-        fields: "summary,description,status,assignee,labels,components,parent",
+        fields: [
+          "summary,description,status,assignee,labels,components,parent",
+          ...advanced.map((field) => field.fieldId),
+        ].join(","),
         expand: "names",
       },
       ...signalOptions(deps.signal),
@@ -528,12 +538,7 @@ export async function buildJiraMutationItems(
         value: description ?? null,
       });
     }
-    await addAdvancedFieldChanges(
-      deps,
-      fieldChanges,
-      raw.fields,
-      current.fields ?? {},
-    );
+    addAdvancedFieldChanges(fieldChanges, advanced, current.fields ?? {});
     await assertEditableContentFields(config, key, fieldChanges, deps.signal);
     const linkChanges = await buildLinkChanges(
       config,
@@ -879,39 +884,50 @@ function addKnownFieldChange(
   );
 }
 
-async function addAdvancedFieldChanges(
+interface AdvancedField {
+  fieldId: string;
+  label: string;
+  rawValue: unknown;
+}
+
+/** The advanced fields an item writes, as Jira ids with Jira's names. */
+async function resolveAdvancedFields(
   deps: Pick<JiraMutationDeps, "fieldMap">,
-  changes: JiraIssueMutationFieldChangeDisplay[],
   fields: Record<string, unknown> | undefined,
-  currentFields: Record<string, unknown>,
-): Promise<void> {
+): Promise<AdvancedField[]> {
   const rawFieldNames = Object.keys(fields ?? {});
-  if (rawFieldNames.length === 0) return;
-  const resolution = resolveJiraFieldInputs(
-    await deps.fieldMap(),
-    rawFieldNames,
-  );
+  if (rawFieldNames.length === 0) return [];
+  const fieldMap = await deps.fieldMap();
+  const resolution = resolveJiraFieldInputs(fieldMap, rawFieldNames);
   if (resolution.unresolved.length > 0)
     throw new JiraMutationError(
       `Could not resolve Jira field(s): ${resolution.unresolved.join(", ")}`,
     );
-  for (
-    let fieldIndex = 0;
-    fieldIndex < resolution.requested.length;
-    fieldIndex += 1
-  ) {
-    const requested = resolution.requested[fieldIndex]!;
+  return resolution.requested.map((requested, fieldIndex) => {
     const fieldId = resolution.apiFieldIds[fieldIndex] ?? requested;
-    const rawValue = fields?.[rawFieldNames[fieldIndex]!];
+    return {
+      fieldId,
+      // Jira's own name, so a card never shows `customfield_12942`.
+      label: fieldMap.byId.get(fieldId)?.name ?? requested,
+      rawValue: fields?.[rawFieldNames[fieldIndex]!],
+    };
+  });
+}
+
+function addAdvancedFieldChanges(
+  changes: JiraIssueMutationFieldChangeDisplay[],
+  advanced: AdvancedField[],
+  currentFields: Record<string, unknown>,
+): void {
+  for (const { fieldId, label, rawValue } of advanced)
     changes.push({
       fieldId,
-      label: requested,
+      label,
       from: valueToText(currentFields[fieldId]) ?? null,
       to: valueToText(rawValue) ?? null,
       operation: "set",
       value: rawValue,
     });
-  }
 }
 
 function addCollectionChange(

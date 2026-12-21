@@ -245,6 +245,93 @@ test("an executed comment or edit says what it did, not 'created'", () => {
   expect(html).toContain("High");
 });
 
+test("an edit states a date-range field the way a person would", () => {
+  const range = (start: string, end: string) => JSON.stringify({ start, end });
+  const html = renderToStaticMarkup(
+    <ApprovalCard
+      approval={card({
+        body: {
+          kind: "jiraIssue",
+          items: [
+            {
+              clientId: "e1",
+              issueKey: "PROD-270",
+              operation: "edit",
+              fieldChanges: [
+                {
+                  fieldId: "customfield_12938",
+                  label: "Target end",
+                  from: range("2026-10-01", "2026-10-31"),
+                  to: range("2027-01-01", "2027-03-31"),
+                },
+                {
+                  fieldId: "customfield_12939",
+                  label: "Window",
+                  from: null,
+                  to: range("2027-04-03", "2027-04-09"),
+                },
+              ],
+            },
+          ],
+        },
+      })}
+    />,
+  );
+  expect(html).toContain("Target end");
+  expect(html).toContain("Q1 2027");
+  expect(html).toContain("2026");
+  expect(html).not.toContain("&quot;start&quot;");
+  expect(html).not.toContain("{");
+});
+
+test("only a custom field's exact start/end JSON reads as a date range", () => {
+  const withGoal = (goal: string) =>
+    JSON.stringify({ start: "2027-01-01", end: "2027-03-31", goal });
+  const range = JSON.stringify({ start: "2027-01-01", end: "2027-03-31" });
+  const html = renderToStaticMarkup(
+    <ApprovalCard
+      approval={card({
+        body: {
+          kind: "jiraIssue",
+          items: [
+            {
+              clientId: "e1",
+              issueKey: "PROD-1",
+              operation: "edit",
+              fieldChanges: [
+                // A system field keeps its text even when it parses as a range.
+                {
+                  fieldId: "description",
+                  label: "Description",
+                  from: null,
+                  to: range,
+                },
+                // Extra keys are content: the change must stay visible.
+                {
+                  fieldId: "customfield_1",
+                  label: "Plan",
+                  from: withGoal("prototype"),
+                  to: withGoal("launch"),
+                },
+                // Same range, respaced: shown raw rather than as a no-op.
+                {
+                  fieldId: "customfield_2",
+                  label: "Window",
+                  from: range,
+                  to: range.replace(",", ", "),
+                },
+              ],
+            },
+          ],
+        },
+      })}
+    />,
+  );
+  expect(html).not.toContain("Q1 2027");
+  expect(html).toContain("prototype");
+  expect(html).toContain("launch");
+});
+
 const rankItem: JiraIssueApprovalBody["items"][number] = {
   clientId: "r1",
   issueKey: "PA-12",
