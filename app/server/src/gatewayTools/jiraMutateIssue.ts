@@ -3,8 +3,8 @@
  * structure and shared prepare/apply core (`jiraMutate.ts`,
  * `jiraMutateApply.ts`), run with the calling user's Atlassian credential. On
  * `/mcp` the harness's own permission prompt approves the call (D-W), so one
- * call prepares and applies at once; Pandeck's client mode still drops write
- * entries (`remoteTools.ts`).
+ * call prepares and applies at once, but never uploads. Two-phase calls can
+ * prepare uploads from declared metadata and apply them with sealed bytes.
  *
  * One call, under the tool's own 45 s deadline (derived from Claude Code's
  * measured 60 s MCP tool-call limit), run by the shared write runner
@@ -23,6 +23,7 @@
  */
 import type { JiraIssueMutationItemDisplay } from "@assistant/shared/jiraMutation";
 import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
+import type { JiraUploadPrepareDeps } from "../jiraAttachments.ts";
 import type { JiraFieldMap } from "../jiraFields.ts";
 import {
   buildJiraMutationItems,
@@ -44,6 +45,7 @@ import {
   type NestedResults,
 } from "../mutationResultCodec.ts";
 import { jiraConfigOf } from "./atlassian.ts";
+import { checkDeclaredSources, declaredSource } from "./declaredUploads.ts";
 import {
   ToolError,
   type AtlassianCredential,
@@ -59,6 +61,12 @@ import {
   type PrepareProduct,
 } from "./twoPhase.ts";
 import { REDACTED } from "./upstreamText.ts";
+import {
+  UPLOAD_MISMATCH,
+  UPLOAD_SOURCE_MISSING,
+  type AttachedUpload,
+  type UploadEntry,
+} from "./uploads.ts";
 import {
   WRITE_DEADLINE_MS,
   runWrite,
@@ -392,12 +400,33 @@ const JIRA_WRITE: WriteProduct<JiraConfig> = {
     err instanceof JiraMutationError,
 };
 
+/** The declared source is already frozen on Pandeck. Read no bytes here. */
+function declaredPrepareDeps(
+  uploads: ReadonlyMap<string, UploadEntry>,
+): Pick<JiraUploadPrepareDeps, "statUpload" | "freezeUpload"> {
+  const sourceOf = (request: Parameters<typeof declaredSource>[1]) => {
+    const source = declaredSource(uploads, request);
+    if (!source) throw new JiraMutationError(UPLOAD_SOURCE_MISSING);
+    return source;
+  };
+  return {
+    statUpload: (request) => ({ size: sourceOf(request).size }),
+    async freezeUpload(request, limitBytes) {
+      const source = sourceOf(request);
+      return limitBytes !== undefined && source.size > limitBytes
+        ? "overLimit"
+        : source;
+    },
+  };
+}
+
 /**
  * One call's phases: prepare's reads on its own signal, apply on the call's;
  * the field list prepare resolved is kept for apply (`callFieldMap`).
  */
 function jiraPhases(
   items: JiraMutationParams["items"],
+  uploads?: ReadonlyMap<string, UploadEntry>,
 ): (
   config: JiraConfig,
   credential: AtlassianCredential,
@@ -415,6 +444,7 @@ function jiraPhases(
             describeWriteFailure(err, credential, [signal]),
           matchesHttpStatus: (err, statuses) =>
             err instanceof AtlassianHttpError && statuses.includes(err.status),
+          ...(uploads ? declaredPrepareDeps(uploads) : {}),
         });
       },
       apply(prepared, signal, stopBefore) {
@@ -433,10 +463,11 @@ function jiraPhases(
 /** Jira's prepare for `tools.prepare`: the one-call prepare, on its own. */
 const JIRA_PREPARE = (
   items: JiraMutationParams["items"],
+  uploads: ReadonlyMap<string, UploadEntry> | undefined,
 ): PrepareProduct<JiraConfig, JiraIssueMutationItemDisplay> => ({
   ...JIRA_WRITE,
   prepare: (config, credential, signal) =>
-    jiraPhases(items)(config, credential).prepare(signal),
+    jiraPhases(items, uploads)(config, credential).prepare(signal),
   check: checkJiraIssueItems,
 });
 
@@ -460,15 +491,23 @@ export function jiraOutcomeOf(record: JiraResultRecord): JiraResultRecord {
     ...(record.error !== undefined ? { error: ERROR_FALLBACK } : {}),
     ...(record.linkChanges ? { linkChanges: blanked(record.linkChanges) } : {}),
     ...(record.rankSteps ? { rankSteps: blanked(record.rankSteps) } : {}),
+    ...(record.attachment
+      ? {
+          attachment:
+            record.attachment.resultId !== undefined ? { resultId: null } : {},
+        }
+      : {}),
   };
 }
 
-/** Jira's apply for `tools.apply`: the shared apply and its result contract. */
-const JIRA_APPLY: ApplyProduct<
+/** Jira's apply uses only the bytes the host attached to this call. */
+const JIRA_APPLY = (
+  upload: AttachedUpload | undefined,
+): ApplyProduct<
   JiraConfig,
   JiraIssueMutationItemDisplay,
   JiraResultRecord
-> = {
+> => ({
   ...JIRA_WRITE,
   check: checkJiraIssueItems,
   apply: (config, credential, items, deps) =>
@@ -477,16 +516,27 @@ const JIRA_APPLY: ApplyProduct<
       fieldMap: callFieldMap(config).apply(deps.signal),
       describeError: (err) =>
         describeWriteFailure(err, credential, [deps.signal]),
+      ...(upload
+        ? {
+            stagedBytes: (attachment) =>
+              upload.stagedBytes(attachment).catch(() => {
+                throw new JiraMutationError(UPLOAD_MISMATCH);
+              }),
+          }
+        : {}),
     }),
   vetting: vettingFor,
   record: buildJiraResultRecord,
   shrink: shrinkJiraResults,
   outcomeOf: jiraOutcomeOf,
-};
+});
 
-/** An upload is local-only, regardless of the connection's upload context. */
-function refuseUploads(items: unknown, path: "mcp" | "client"): void {
-  if (!Array.isArray(items)) return;
+/** Refuse an upload without its phase's upload context before credentials. */
+function gateUploads(
+  items: unknown,
+  via: { path: "mcp" | "client"; uploads: boolean },
+): void {
+  if (via.uploads || !Array.isArray(items)) return;
   if (
     (items as unknown[]).some(
       (item) =>
@@ -497,7 +547,7 @@ function refuseUploads(items: unknown, path: "mcp" | "client"): void {
     )
   )
     throw new ToolError(
-      path === "mcp"
+      via.path === "mcp"
         ? "Uploading attachments isn't available on this connection; nothing was written to Jira."
         : "Uploading attachments to Jira is not available through this gateway yet; nothing was written to Jira.",
     );
@@ -514,7 +564,7 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
   deadlineMs: WRITE_DEADLINE_MS,
   async execute(params, ctx) {
     const { items } = params as JiraMutationParams;
-    refuseUploads(items, "mcp");
+    gateUploads(items, { path: "mcp", uploads: false });
     const { credential, prepared, applied } = await runWrite(
       ctx,
       JIRA_WRITE,
@@ -534,12 +584,19 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
   phases: {
     prepare(params, ctx) {
       const { items } = params as JiraMutationParams;
-      refuseUploads(items, "client");
-      return runPrepare(ctx, JIRA_PREPARE(items));
+      gateUploads(items, {
+        path: "client",
+        uploads: ctx.uploads !== undefined,
+      });
+      if (ctx.uploads) checkDeclaredSources(items, ctx.uploads);
+      return runPrepare(ctx, JIRA_PREPARE(items, ctx.uploads));
     },
     apply(request, ctx) {
-      refuseUploads(request.items, "client");
-      return runApply(ctx, JIRA_APPLY, request);
+      gateUploads(request.items, {
+        path: "client",
+        uploads: ctx.upload !== undefined,
+      });
+      return runApply(ctx, JIRA_APPLY(ctx.upload), request);
     },
   },
 };

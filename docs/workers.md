@@ -2860,8 +2860,9 @@ path above.
   accept up to 200 records; each product keeps its own closed check: Atlassian
   proposals allow 10 and Gmail archive allows 200. Its guards, outcome table,
   texts and rollback are in `docs/approvals.md` "Gateway-prepared cards".
-- **Gateway uploads** (Task-1441 P8a, `tools/gateway/remoteUploads.ts`, the
-  edge's side under "Client-mode uploads"). `confluence_mutate_page`'s
+- **Gateway uploads** (Task-1441 P8a, Task-1704 PR-C,
+  `tools/gateway/remoteUploads.ts`, the edge's side under "Client-mode
+  uploads"). In `confluence_mutate_page` and `jira_mutate_issue`,
   `uploadAttachment` items keep the local schema, `sourceAttachmentId` or
   `sourcePath`, and Pandeck resolves the source as the local tool does.
   - **Freeze.** Before `tools.prepare`, a stat pre-check of every upload item
@@ -2874,18 +2875,22 @@ path above.
     a repeated session attachment reuses its freeze, any other source must still
     fit on a fresh stat and is read at most one chunk past what is left, so a
     source that grows meanwhile is refused the same way. A host path is copied
-    under a staging id the call chose (`p8a-` and 16 hex digits); a failed or
-    refused proposal discards exactly those copies and never an attachment that
-    existed before.
+    under a staging id the call chose (`p8a-` and 16 hex digits). On a freeze
+    failure discard only this call's copies. Once prepare starts, discard only
+    if the approval store confirms no card references them. A failed
+    notification can follow a committed card; it does not make the copies
+    disposable. Existing session attachments stay.
   - **Prepare and binding.** The wire items name each frozen copy by
     `sourceAttachmentId`, and `tools.prepare` carries
     `uploads: [{stagedAttachmentId, name, mimeType, size, sha256, source}]`.
     Before any card is persisted, each prepared upload row must carry its frozen
     source exactly (staged id, digest, size, source, media type) and a target
-    name by the local rule; a row naming a source this call did not freeze, or
-    any other mismatch, is "The gateway answered something this server can't
-    show as a proposal; nothing was prepared." So an answer cannot select
-    another local file.
+    name by the local rule. Jira takes the trimmed `fileName` or the source
+    name, maps empty MIME to `null`, and cannot replace by attachment id.
+    Confluence keeps MIME as declared and the site's title for replacement. A
+    row naming a source this call did not freeze, or any other mismatch, is "The
+    gateway answered something this server can't show as a proposal; nothing was
+    prepared." So an answer cannot select another local file.
   - **Apply.** Approved, the executor reads one stream per staged id from the
     card (items sharing one must agree, W at most 100 MiB), then sends
     `uploads.open` with the streams and W (30 s), then each staged copy in 1 MiB
@@ -2899,10 +2904,19 @@ path above.
     whose `received`, `streamComplete` or `sealed` is not what that put should
     give, reads "The approved file is no longer the same on this server; nothing
     was written. Ask for the upload again."; an open or put the link can't ask
-    or that is not answered is unreachable. Every failure before `tools.apply`
-    is sent releases the upload and claims nothing was written. After it, the
-    outcome table applies with the upload text (`docs/approvals.md`) and Pandeck
-    releases nothing: the edge releases an upload an apply took itself.
+    or that is not answered is unreachable. A failure before `tools.apply` is
+    sent releases only an upload this attempt opened and claims nothing was
+    written. Busy open owns nothing to release. After the send, the outcome
+    table applies with the product's upload text (`docs/approvals.md`). Pandeck
+    releases nothing: the edge releases an upload an apply took itself. None of
+    these outcomes discards the card's staged copies.
+  - **Deploy Jira uploads edge first.** A PR-B Pandeck still refuses uploads
+    locally against the new edge. A new Pandeck against a PR-B edge gets the
+    missing-context refusal below; a pre-PR-B edge refuses the operation at
+    argument checking. In both cases Pandeck raises no card and discards its new
+    copies. If the edge rolls back to PR-B after preparing a card, its apply
+    refuses before credentials, retires the consumed upload and leaves the card
+    failed with nothing written.
 - **Gateway file tools** (Task-1441 P7a, `FILE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteFiles.ts`). `confluence_download_attachment`, listed with
   `effect: "read"`, `actionKey: "confluence:read"` and
@@ -5091,22 +5105,28 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
     fixed text (busy, invalid, expired, in use), and a bad put or request
     discards the upload. An id another connection opened reads as unknown and
     discards nothing.
-  - **Gates.** The edge admits an upload item only through these methods: a
-    prepare that declared `uploads`, or an apply that names `uploadId`. On
-    `/mcp` an upload is refused with "Uploading attachments isn't available on
-    this connection yet; upload from a Pandeck session in client mode instead.
-    Nothing was written to Confluence." (`MCP_UPLOAD_UNAVAILABLE`, Task-1441
-    P7b), and through `tools.call` with "Uploading attachments is not available
-    through this gateway yet; nothing was written to Confluence." The apply
-    consumes the sealed upload synchronously, before its deadline starts: every
-    upload item must name a sealed stream with its exact size and digest, the
-    items' total must be the open's W, and every stream must be used; otherwise
-    the upload is discarded and the apply refused (`invalid_params`) with
-    nothing written. The shared apply reads its bytes from the upload
-    (`stagedBytes`), and an item whose bytes are missing or differ fails "The
-    gateway did not receive the file for this upload; nothing was written." or
-    "The file received for this item does not match the approved one; nothing
-    was written for it."
+  - **Gates.** `confluence_mutate_page` and `jira_mutate_issue` admit upload
+    items only in a prepare that declared `uploads` or an apply that names
+    `uploadId`. Prepare rejects undeclared or unused sources, upload items with
+    `sourcePath`, and calls over 100 MiB of upload work before reading
+    credentials. Jira refuses `/mcp` with "Uploading attachments isn't available
+    on this connection; nothing was written to Jira." A two-phase Jira call
+    lacking its upload context reads "Uploading attachments to Jira is not
+    available through this gateway yet; nothing was written to Jira." Both gates
+    precede credentials. On Confluence `/mcp` an upload is refused with
+    "Uploading attachments isn't available on this connection yet; upload from a
+    Pandeck session in client mode instead. Nothing was written to Confluence."
+    (`MCP_UPLOAD_UNAVAILABLE`, Task-1441 P7b), and through `tools.call` with
+    "Uploading attachments is not available through this gateway yet; nothing
+    was written to Confluence." The apply consumes the sealed upload
+    synchronously, before its deadline starts: every upload item must name a
+    sealed stream with its exact size and digest, the items' total must be the
+    open's W, and every stream must be used; otherwise the upload is discarded
+    and the apply refused (`invalid_params`) with nothing written. The shared
+    apply reads its bytes from the upload (`stagedBytes`), and an item whose
+    bytes are missing or differ fails "The gateway did not receive the file for
+    this upload; nothing was written." or "The file received for this item does
+    not match the approved one; nothing was written for it."
   - **Reservation and lifetime.** `uploads.open` reserves `2U + 2 MiB` (U the
     streams' bytes, so at most 202 MiB) from the process's one 210 MiB
     `FileBudget`, the one file downloads take, before any byte arrives; a held

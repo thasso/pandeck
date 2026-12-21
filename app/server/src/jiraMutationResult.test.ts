@@ -11,9 +11,11 @@
  * record's effects, and every non-GET request but the JQL search must reach
  * `fetch` with a mark of its own.
  */
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { JiraIssueMutationItemDisplay } from "@assistant/shared/jiraMutation";
 import { errorText } from "./errors.ts";
+import { vettingFor } from "./gatewayTools/mutationResultVetting.ts";
 import type { JiraConfig } from "./jiraClient.ts";
 import {
   buildFieldMap,
@@ -78,6 +80,16 @@ afterEach(() => {
 
 type Input = NonNullable<JiraMutationParams["items"]>;
 
+const UPLOAD_BYTES = Uint8Array.of(0, 0xff, 1);
+const FROZEN_UPLOAD = {
+  name: "file.bin",
+  mimeType: "application/octet-stream",
+  size: UPLOAD_BYTES.byteLength,
+  sha256: createHash("sha256").update(UPLOAD_BYTES).digest("hex"),
+  source: "session attachment file.bin",
+  stagedAttachmentId: "fixture",
+};
+
 interface RunOptions {
   answer?: (request: SeenJiraRequest) => Response | undefined;
   fake?: FakeJiraOptions;
@@ -110,6 +122,7 @@ async function run(
     describeError: errorText,
     matchesHttpStatus: (err, statuses) =>
       new RegExp(`HTTP (?:${statuses.join("|")})\\b`).test(errorText(err)),
+    freezeUpload: async () => FROZEN_UPLOAD,
   });
   const sent = wire(prepared.items);
   const applied = wire(sent);
@@ -118,6 +131,7 @@ async function run(
     await applyJiraMutationItems(config, applied, {
       ...ledger.hooks,
       fieldMap,
+      stagedBytes: async () => UPLOAD_BYTES,
       describeError: errorText,
       ...(options.stopBefore ? { stopBefore: options.stopBefore } : {}),
     });
@@ -138,6 +152,7 @@ const RESULT_PATHS = new Set<string>([
   ...JIRA_RESULT_FIELDS.linkChanges.map((key) => `linkChanges[].${key}`),
   ...JIRA_RESULT_FIELDS.rankSteps.map((key) => `rankSteps[].${key}`),
   ...JIRA_RESULT_FIELDS.sprint.map((key) => `sprint.${key}`),
+  ...JIRA_RESULT_FIELDS.attachment.map((key) => `attachment.${key}`),
 ]);
 
 /** A changed path as the table names it: a sprint result's parts as the result. */
@@ -252,15 +267,21 @@ describe("completeness: apply changes only the contract's result fields", () => 
       RANK,
       RANK_TOP,
       SPRINT,
+      {
+        operation: "uploadAttachment",
+        issue: "STAR-1",
+        sourceAttachmentId: "fixture",
+      },
     ]);
-    expect(applied.map((item) => item.error)).toEqual(Array(8).fill(undefined));
+    expect(applied.map((item) => item.error)).toEqual(Array(9).fill(undefined));
     expect(applied[3]).toMatchObject({
       issueKey: "STAR-200",
       resultIssueKey: "STAR-200",
     });
     expect(applied[5]!.rankResultOrder).toBeDefined();
     expect(applied[7]!.sprint?.result).toBeDefined();
-    expect(effects).toEqual(Array(8).fill("possible"));
+    expect(applied[8]!.attachment?.resultId).toBe("10077");
+    expect(effects).toEqual(Array(9).fill("possible"));
     expectContract(sent, applied, effects);
   });
 
@@ -408,6 +429,88 @@ const build = (
   applied: JiraIssueMutationItemDisplay,
   sent: JiraIssueMutationItemDisplay = jiraProposalOf(applied),
 ) => buildJiraResultRecord(applied, sent, fakeVetting, "possible");
+
+describe("Jira attachment results", () => {
+  const attachment = {
+    fileName: FROZEN_UPLOAD.name,
+    mediaType: FROZEN_UPLOAD.mimeType,
+    size: FROZEN_UPLOAD.size,
+    sha256: FROZEN_UPLOAD.sha256,
+    source: FROZEN_UPLOAD.source,
+    stagedAttachmentId: FROZEN_UPLOAD.stagedAttachmentId,
+  };
+  const sent = item({ operation: "uploadAttachment", attachment });
+  const applied = (resultId: string | null) => ({
+    ...sent,
+    attachment: { ...attachment, resultId },
+  });
+
+  test.each(["10077", "1234567890123456789", null])(
+    "keeps numeric or null result %s and merges only that result",
+    (id) => {
+      const record = wire(build(applied(id), sent));
+      expect(record.attachment).toEqual({ resultId: id });
+      expect(jiraProposalOf(applied(id))).toEqual(sent);
+      expect(checkJiraResult(record, sent, SITE)).toBe(true);
+      const card = structuredClone(sent);
+      mergeJiraResult(card, record, false);
+      expect(card).toEqual(applied(id));
+      mergeJiraResult(card, { effects: "possible", attachment: {} }, false);
+      expect(card).toEqual(sent);
+    },
+  );
+
+  test.each(["att1", "0", "012", "../1", "12345678901234567890"])(
+    "drops and refuses malformed id %s",
+    (id) => {
+      expect(build(applied(id), sent).attachment).toEqual({});
+      expect(
+        checkJiraResult(
+          { effects: "possible", attachment: { resultId: id } },
+          sent,
+          SITE,
+        ),
+      ).toBe(false);
+    },
+  );
+
+  test("drops a numeric result that contains the credential", () => {
+    const token = "12345678901234";
+    const vet = vettingFor({ site: SITE, email: "me@x.test", token });
+    const record = buildJiraResultRecord(
+      applied(`98${token}`),
+      sent,
+      vet,
+      "possible",
+    );
+    expect(record).toEqual({ effects: "possible", attachment: {} });
+  });
+
+  test("the record's closed attachment structure matches the proposal's presence", () => {
+    expect(build(applied("10077"), item())).toEqual({ effects: "possible" });
+    expect(
+      checkJiraResult({ effects: "possible", attachment: {} }, item(), SITE),
+    ).toBe(false);
+    expect(checkJiraResult({ effects: "possible" }, sent, SITE)).toBe(false);
+    expect(
+      checkJiraResult({ effects: "possible", attachment: {} }, sent, SITE),
+    ).toBe(true);
+    expect(
+      checkJiraResult(
+        { effects: "possible", attachment: { resultId: 10077 } },
+        sent,
+        SITE,
+      ),
+    ).toBe(false);
+    expect(
+      checkJiraResult(
+        { effects: "possible", attachment: { source: attachment.source } },
+        sent,
+        SITE,
+      ),
+    ).toBe(false);
+  });
+});
 
 describe("buildJiraResultRecord vets every result on its raw value (A1)", () => {
   test("a created key holding the secret is null, sets no key, and backs no link", () => {

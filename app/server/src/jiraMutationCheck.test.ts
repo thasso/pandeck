@@ -7,6 +7,7 @@
 import { describe, expect, test } from "vitest";
 import type { JiraIssueMutationItemDisplay } from "@assistant/shared/jiraMutation";
 import {
+  JIRA_ATTACHMENT_RULES,
   JIRA_FIELD_CHANGE_RULES,
   JIRA_ITEM_RULES,
   JIRA_LINK_CHANGE_RULES,
@@ -112,6 +113,9 @@ test("the tables' result rules are exactly the contract's result fields", () => 
   );
   expect(resultKeys(JIRA_SPRINT_RULES)).toEqual(
     [...JIRA_RESULT_FIELDS.sprint].sort(),
+  );
+  expect(resultKeys(JIRA_ATTACHMENT_RULES)).toEqual(
+    [...JIRA_RESULT_FIELDS.attachment].sort(),
   );
   expect(resultKeys(JIRA_FIELD_CHANGE_RULES)).toEqual([]);
 });
@@ -228,26 +232,46 @@ describe("refuses", () => {
   });
 });
 
-test("the gateway refuses an upload even with no attachment key", () => {
-  expect(passes({ ...full(), operation: "uploadAttachment" })).toBe(false);
+const attachment = {
+  fileName: "report.bin",
+  mediaType: null,
+  size: 3,
+  source: "session attachment report.bin",
+  stagedAttachmentId: "fixture",
+  sha256: "a".repeat(64),
+};
+const upload = {
+  clientId: "upload-1",
+  issueKey: "STAR-1",
+  operation: "uploadAttachment",
+  fieldChanges: [],
+};
+
+test("an upload has a complete attachment and no results", () => {
+  expect(passes({ ...upload, attachment })).toBe(true);
+  expect(passes(upload)).toBe(false);
+  expect(passes({ ...upload, attachment: undefined })).toBe(false);
+  expect(
+    passes({ ...upload, attachment: { ...attachment, resultId: "10077" } }),
+  ).toBe(false);
+  expect(
+    passes({ ...upload, attachment: { ...attachment, mediaType: 7 } }),
+  ).toBe(false);
+  expect(
+    passes({ ...upload, attachment: { ...attachment, extra: true } }),
+  ).toBe(false);
+});
+
+test.each(Object.keys(attachment))("upload attachment requires %s", (key) => {
+  const incomplete: Record<string, unknown> = { ...attachment };
+  delete incomplete[key];
+  expect(passes({ ...upload, attachment: incomplete })).toBe(false);
 });
 
 test("the gateway refuses an attachment key on another operation", () => {
-  for (const attachment of [
-    {
-      fileName: "report.bin",
-      mediaType: null,
-      size: 3,
-      source: "session attachment report.bin",
-      stagedAttachmentId: "fixture",
-      sha256: "a".repeat(64),
-    },
-    null,
-    undefined,
-    "fixture",
-  ]) {
-    expect(passes({ ...full(), attachment })).toBe(false);
-  }
+  for (const operation of ["edit", "comment"])
+    for (const value of [attachment, null, undefined, "fixture"])
+      expect(passes({ ...full(), operation, attachment: value })).toBe(false);
 });
 
 test("a create carries exactly the empty key", () => {
