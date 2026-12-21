@@ -19,7 +19,7 @@ import { edgeReadDeps, jiraReadFailure } from "./jiraRead.ts";
  * An attachment list over the 4 MiB read: the local wording, without the
  * caller's issue (Task-1704).
  */
-export const ATTACHMENT_LIST_TOO_LARGE =
+const ATTACHMENT_LIST_TOO_LARGE =
   "The attachment list is larger than the 4 MiB read limit; nothing was listed.";
 
 export const jiraLookup: ToolDescriptor = {
