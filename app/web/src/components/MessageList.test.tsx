@@ -1649,6 +1649,77 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("labels a GitHub issue comment Watch turn with its count and links each comment on the issue page", () => {
+    const ref = (commentId: number, createdAtMs: number) =>
+      ({
+        kind: "githubIssueComment",
+        repo: "acme/web",
+        number: 26_242,
+        commentId,
+        createdAtMs,
+      }) as const;
+    const issueComments = [
+      ref(203, 1_700_000_000_000),
+      ref(201, 1_700_000_060_000),
+      ref(3_520_011_299, 1_700_000_060_000),
+    ];
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Triage comments",
+      count: 4,
+      issueComments,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Answer." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("matched"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.match(/^GitHub issue (comment )?Watch: Triage comments:/),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    show({});
+    expect(container.textContent).toContain("4 comments matched");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/issues/26242#issuecomment-203",
+      "https://github.com/acme/web/issues/26242#issuecomment-201",
+      "https://github.com/acme/web/issues/26242#issuecomment-3520011299",
+    ]);
+    for (const fields of [
+      { count: 2 },
+      { issueComments: [...issueComments].reverse() },
+      { issueComments: [{ ...issueComments[0], commentId: 0 }], count: 1 },
+      {
+        issueComments: [
+          { ...issueComments[0], kind: "githubPullRequestComment" },
+        ],
+        count: 1,
+      },
+      {
+        issueComments: [{ ...issueComments[0], url: "https://x.test" }],
+        count: 1,
+      },
+      { prComments: [] },
+      { issue: { ...issueComments[0], kind: "githubIssueState" } },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
   it("labels a GitHub pull request comment Watch turn with its count and links only valid comment anchors", () => {
     const ref = (commentId: number, createdAtMs: number) =>
       ({

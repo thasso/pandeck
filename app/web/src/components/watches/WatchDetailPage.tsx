@@ -25,6 +25,7 @@ import {
   formatWatchTime,
   GITHUB_CI_EVENT_LABEL,
   GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_ISSUE_COMMENT_RULES,
   GITHUB_ISSUE_EVENT_HELP,
   GITHUB_ISSUE_RULES,
   GITHUB_PULL_REQUEST_COMMENT_RULES,
@@ -209,8 +210,9 @@ export function WatchDetailPage({
   const resolution = locator.kind === "githubReviewThreadResolved";
   const comments = locator.kind === "githubPullRequestComment";
   const issue = locator.kind === "githubIssueState";
+  const issueComments = locator.kind === "githubIssueComment";
   const sourceHref =
-    locator.kind === "githubIssueState"
+    locator.kind === "githubIssueState" || locator.kind === "githubIssueComment"
       ? githubIssueLocator(locator) &&
         githubIssueHref(locator.repo, locator.number)
       : locator.kind === "githubPullRequestComment"
@@ -240,7 +242,7 @@ export function WatchDetailPage({
                   ? slackThreadHref(locator.channelId, locator.threadTs)
                   : jiraIssueHref(locator.site, locator.issueKey);
   const sourceTitle =
-    locator.kind === "githubIssueState"
+    locator.kind === "githubIssueState" || locator.kind === "githubIssueComment"
       ? (githubIssueLocator(locator) ?? "Unreadable saved locator")
       : locator.kind === "githubPullRequestComment"
         ? (githubPullRequestCommentLocator(locator) ??
@@ -265,7 +267,8 @@ export function WatchDetailPage({
   const actor =
     source?.kind === "githubIssueState"
       ? (githubIssueEventLabel(source.event) ?? "…")
-      : source?.kind === "githubPullRequestComment"
+      : source?.kind === "githubPullRequestComment" ||
+          source?.kind === "githubIssueComment"
         ? githubCommentAuthorsLabel(source)
         : source?.kind === "githubReviewThreadResolved"
           ? "Resolved, by anyone"
@@ -289,7 +292,8 @@ export function WatchDetailPage({
       ? source.start.kind === "includeCurrent"
         ? "Including an issue already closed when the Watch was created"
         : "With changes after it was created"
-      : source?.kind === "githubPullRequestComment"
+      : source?.kind === "githubPullRequestComment" ||
+          source?.kind === "githubIssueComment"
         ? "With comments first seen after it was created"
         : source?.kind === "githubReviewThreadResolved"
           ? "With a resolution first seen after it was created"
@@ -605,7 +609,7 @@ export function WatchDetailPage({
                       ? locator.sha !== undefined
                         ? "Commit"
                         : "Pull request head (followed)"
-                      : issue
+                      : issue || issueComments
                         ? "Issue"
                         : github || reviews || comments
                           ? "Pull request"
@@ -632,7 +636,7 @@ export function WatchDetailPage({
                 <dt className="text-xs text-muted-foreground">
                   {thread
                     ? "Replies"
-                    : comments
+                    : comments || issueComments
                       ? "Comment authors"
                       : resolution || issue
                         ? "Event"
@@ -656,15 +660,17 @@ export function WatchDetailPage({
                 ? "The issue, event and starting point"
                 : comments
                   ? "The pull request, comment authors and starting point"
-                  : thread || resolution
-                    ? "The discussion and starting point"
-                    : ci
-                      ? "The target, outcome and starting point"
-                      : github || reviews
-                        ? "The pull request, event and starting point"
-                        : slack
-                          ? "The thread, user filter and starting point"
-                          : "The issue, author and starting point"}{" "}
+                  : issueComments
+                    ? "The issue, comment authors and starting point"
+                    : thread || resolution
+                      ? "The discussion and starting point"
+                      : ci
+                        ? "The target, outcome and starting point"
+                        : github || reviews
+                          ? "The pull request, event and starting point"
+                          : slack
+                            ? "The thread, user filter and starting point"
+                            : "The issue, author and starting point"}{" "}
               can&apos;t be changed. To watch something else, add a new Watch
               from the session.
             </p>
@@ -698,6 +704,14 @@ export function WatchDetailPage({
                   ? `${GITHUB_ISSUE_EVENT_HELP[source.event]} `
                   : ""}
                 {GITHUB_ISSUE_RULES}
+              </p>
+            ) : issueComments ? (
+              <p className="text-xs text-muted-foreground">
+                {source?.kind === "githubIssueComment" &&
+                GITHUB_COMMENT_AUTHORS_HELP[source.authors]
+                  ? `${GITHUB_COMMENT_AUTHORS_HELP[source.authors]} `
+                  : ""}
+                {GITHUB_ISSUE_COMMENT_RULES}
               </p>
             ) : comments ? (
               <p className="text-xs text-muted-foreground">

@@ -20,6 +20,7 @@ import {
   GITHUB_CI_EVENT_LABEL,
   GITHUB_COMMENT_AUTHORS_HELP,
   GITHUB_COMMENT_AUTHORS_LABEL,
+  GITHUB_ISSUE_COMMENT_RULES,
   GITHUB_ISSUE_EVENT_HELP,
   GITHUB_ISSUE_EVENT_LABEL,
   GITHUB_ISSUE_RULES,
@@ -29,6 +30,7 @@ import {
   GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
+  githubIssueCommentWatchFields,
   githubIssueWatchFields,
   githubPullRequestCommentWatchFields,
   githubReviewWatchFields,
@@ -43,6 +45,7 @@ import {
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
   type GithubCiWatchDraft,
+  type GithubIssueCommentWatchDraft,
   type GithubIssueWatchDraft,
   type GithubPullRequestCommentWatchDraft,
   type GithubReviewWatchDraft,
@@ -97,7 +100,8 @@ type SourceKind =
   | "thread"
   | "resolution"
   | "comments"
-  | "issue";
+  | "issue"
+  | "issueComments";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
@@ -120,6 +124,7 @@ const SOURCE_FIELDS = {
   resolution: [],
   comments: [],
   issue: [],
+  issueComments: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -281,6 +286,22 @@ export function WatchCreateDialog({
     field: IssueField;
     error: string;
   }>();
+  // No author filter is assumed here either.
+  const [issueComments, setIssueComments] =
+    useState<GithubIssueCommentWatchDraft>({
+      repo: "",
+      number: "",
+      authors: "",
+      authorLogin: "",
+    });
+  const [issueCommentsError, setIssueCommentsError] = useState<{
+    field: CommentField;
+    error: string;
+  }>();
+  const editIssueComments = (change: Partial<GithubIssueCommentWatchDraft>) => {
+    setIssueComments((draft) => ({ ...draft, ...change }));
+    setIssueCommentsError(undefined);
+  };
   const editIssue = (change: Partial<GithubIssueWatchDraft>) => {
     setIssue((draft) => ({ ...draft, ...change }));
     setIssueError(undefined);
@@ -327,6 +348,17 @@ export function WatchCreateDialog({
       setIssueError(undefined);
       setSentFor("issue");
       onCreate({ ...settings, ...fieldsIssue });
+      return;
+    }
+    if (source === "issueComments") {
+      const fieldsComments = githubIssueCommentWatchFields(issueComments);
+      if ("error" in fieldsComments) {
+        setIssueCommentsError(fieldsComments);
+        return;
+      }
+      setIssueCommentsError(undefined);
+      setSentFor("issueComments");
+      onCreate({ ...settings, ...fieldsComments });
       return;
     }
     if (source === "comments") {
@@ -496,6 +528,23 @@ export function WatchCreateDialog({
         {commentsError.error}
       </FieldError>
     ) : null;
+  const issueCommentsInvalid = (name: CommentField, help?: string) =>
+    issueCommentsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-ic-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const issueCommentsFieldError = (name: CommentField) =>
+    issueCommentsError?.field === name ? (
+      <FieldError id={`${id}-ic-${name}-error`}>
+        {issueCommentsError.error}
+      </FieldError>
+    ) : null;
   const issueInvalid = (name: IssueField, help?: string) =>
     issueError?.field === name
       ? {
@@ -577,7 +626,8 @@ export function WatchCreateDialog({
                         next === "thread" ||
                         next === "resolution" ||
                         next === "comments" ||
-                        next === "issue"
+                        next === "issue" ||
+                        next === "issueComments"
                         ? next
                         : "jira",
                     );
@@ -590,6 +640,7 @@ export function WatchCreateDialog({
                     setResolutionError(undefined);
                     setCommentsError(undefined);
                     setIssueError(undefined);
+                    setIssueCommentsError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -619,6 +670,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="issue">
                     GitHub issue closed or reopened
+                  </NativeSelectOption>
+                  <NativeSelectOption value="issueComments">
+                    GitHub issue comments
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -932,6 +986,115 @@ export function WatchCreateDialog({
                       created.
                     </FieldDescription>
                     {commentsFieldError("authorLogin")}
+                  </Field>
+                ) : null}
+              </Fragment>
+            ) : source === "issueComments" ? (
+              <Fragment key="issueComments">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-ic-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-ic-repo`}
+                    value={issueComments.repo}
+                    onChange={(event) =>
+                      editIssueComments({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...issueCommentsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The issue’s repository on GitHub.com, as owner/repo.
+                  </FieldDescription>
+                  {issueCommentsFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-ic-number`}>
+                    Issue number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-ic-number`}
+                    value={issueComments.number}
+                    onChange={(event) =>
+                      editIssueComments({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={10}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...issueCommentsInvalid("number")}
+                  />
+                  <FieldDescription>
+                    An issue, open or closed, not a pull request.
+                  </FieldDescription>
+                  {issueCommentsFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-ic-authors`}>
+                    Whose comments count
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-ic-authors`}
+                    value={issueComments.authors}
+                    required
+                    onChange={(event) =>
+                      editIssueComments({
+                        authors:
+                          GITHUB_COMMENT_AUTHORS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "",
+                      })
+                    }
+                    {...issueCommentsInvalid(
+                      "authors",
+                      `${id}-ic-authors-help`,
+                    )}
+                  >
+                    <NativeSelectOption value="" disabled>
+                      Choose…
+                    </NativeSelectOption>
+                    {GITHUB_COMMENT_AUTHORS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_COMMENT_AUTHORS_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-ic-authors-help`}>
+                    {issueComments.authors
+                      ? `${GITHUB_COMMENT_AUTHORS_HELP[issueComments.authors]} `
+                      : "Everyone, bots, or one GitHub user. "}
+                    {GITHUB_ISSUE_COMMENT_RULES}
+                  </FieldDescription>
+                  {issueCommentsFieldError("authors")}
+                </Field>
+                {issueComments.authors === "user" ? (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-ic-login`}>
+                      GitHub username
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-ic-login`}
+                      value={issueComments.authorLogin}
+                      onChange={(event) =>
+                        editIssueComments({ authorLogin: event.target.value })
+                      }
+                      placeholder="octocat"
+                      required
+                      maxLength={40}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      {...issueCommentsInvalid("authorLogin")}
+                    />
+                    <FieldDescription>
+                      Not your own account. Looked up once, when the Watch is
+                      created.
+                    </FieldDescription>
+                    {issueCommentsFieldError("authorLogin")}
                   </Field>
                 ) : null}
               </Fragment>
@@ -1415,6 +1578,13 @@ export function WatchCreateDialog({
                   On the first match prompts once, for the earliest new comment.
                   On new matches prompts once per check with every new comment
                   it found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "issueComments" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new comment.
+                  On new matches prompts once per check with every new comment
+                  it found, closed issue or not, until you pause or remove the
+                  Watch.
                 </FieldDescription>
               ) : source === "issue" ? (
                 <FieldDescription>

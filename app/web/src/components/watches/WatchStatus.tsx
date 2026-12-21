@@ -3,6 +3,7 @@ import {
   githubCommitHref,
   githubIssueCommentHref,
   githubIssueHref,
+  githubIssuePageCommentHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewHref,
@@ -14,6 +15,7 @@ import {
 import {
   formatWatchTime,
   githubCiOutcomeLabel,
+  githubIssueCommentMatchRefs,
   githubIssueEventLabel,
   githubIssueMatchRef,
   githubPullRequestCommentMatchRefs,
@@ -82,6 +84,34 @@ export function WatchMatchLinks({
     if (!comments) return null;
     return comments.map((ref) => {
       const href = githubIssueCommentHref(ref.repo, ref.number, ref.commentId);
+      if (!href) return null;
+      const created = formatWatchTime(ref.createdAtMs);
+      return (
+        <a
+          key={ref.commentId}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={`Created ${created}`}
+        >
+          {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+          {`Comment, ${created}`}
+        </a>
+      );
+    });
+  }
+  if (refs.issueComments !== undefined) {
+    // Only a batch exactly as a check writes it links: each comment's
+    // anchor on the issue page, built here from its checked IDs.
+    const comments = githubIssueCommentMatchRefs(refs);
+    if (!comments) return null;
+    return comments.map((ref) => {
+      const href = githubIssuePageCommentHref(
+        ref.repo,
+        ref.number,
+        ref.commentId,
+      );
       if (!href) return null;
       const created = formatWatchTime(ref.createdAtMs);
       return (
