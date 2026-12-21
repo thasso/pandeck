@@ -12,6 +12,7 @@ import {
   formatWatchTime,
   GITHUB_CI_EVENT_LABEL,
   GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_ISSUE_COMMENT_RULES,
   GITHUB_ISSUE_EVENT_HELP,
   GITHUB_ISSUE_RULES,
   GITHUB_PULL_REQUEST_COMMENT_RULES,
@@ -107,9 +108,10 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const resolution = source.kind === "githubReviewThreadResolved";
   const comments = source.kind === "githubPullRequestComment";
   const issue = source.kind === "githubIssueState";
+  const issueComments = source.kind === "githubIssueComment";
   const pinned = ci && source.sha !== undefined;
   const sourceHref =
-    source.kind === "githubIssueState"
+    source.kind === "githubIssueState" || source.kind === "githubIssueComment"
       ? githubIssueLocator(source) &&
         githubIssueHref(source.repo, source.number)
       : source.kind === "githubPullRequestComment"
@@ -140,7 +142,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                   : jiraIssueHref(source.site, source.issueKey);
   // A pinned commit shows its full SHA: the reviewed target is exact.
   const sourceText =
-    source.kind === "githubIssueState"
+    source.kind === "githubIssueState" || source.kind === "githubIssueComment"
       ? (githubIssueLocator(source) ?? "Unreadable saved locator")
       : source.kind === "githubPullRequestComment"
         ? (githubPullRequestCommentLocator(source) ??
@@ -163,7 +165,8 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const filter =
     source.kind === "githubIssueState"
       ? (githubIssueEventLabel(source.event) ?? "Unknown event")
-      : source.kind === "githubPullRequestComment"
+      : source.kind === "githubPullRequestComment" ||
+          source.kind === "githubIssueComment"
         ? githubCommentAuthorsLabel(source)
         : source.kind === "githubReviewThreadResolved"
           ? "Resolved, by anyone"
@@ -198,7 +201,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
             : operation === "create"
               ? "Changes first seen after approval"
               : "From the original creation"
-          : comments
+          : comments || issueComments
             ? operation === "create"
               ? "Comments first seen after approval"
               : "From the original creation"
@@ -230,7 +233,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         ? THREAD_RESUME
         : operation === "resume" && resolution
           ? RESOLUTION_RESUME
-          : operation === "resume" && comments
+          : operation === "resume" && (comments || issueComments)
             ? COMMENT_RESUME
             : operation === "resume" && issue
               ? ISSUE_RESUME
@@ -267,7 +270,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                 ? pinned
                   ? "Commit"
                   : "Followed pull request"
-                : issue
+                : issue || issueComments
                   ? "Issue"
                   : github || reviews || comments
                     ? "Pull request"
@@ -293,7 +296,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
           label={
             thread
               ? "Replies"
-              : comments
+              : comments || issueComments
                 ? "Comment authors"
                 : ci
                   ? "Outcome"
@@ -381,6 +384,18 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
           point; the pull request must be open. Otherwise nothing is created.{" "}
           {GITHUB_PULL_REQUEST_COMMENT_RULES} It grants no authority to reply,
           review or merge.
+        </p>
+      ) : null}
+      {operation === "create" && issueComments ? (
+        <p>
+          {source.authors === "user"
+            ? `Approving looks up the username, which must name the same account it named when the Watch was proposed and not the connected one. ${GITHUB_COMMENT_AUTHORS_HELP.user} `
+            : `${GITHUB_COMMENT_AUTHORS_HELP[source.authors] ?? ""} `}
+          Approving reads the issue: the number must name this issue, not a pull
+          request, and its comments become the starting point, whether it is
+          open or closed. Otherwise nothing is created.{" "}
+          {GITHUB_ISSUE_COMMENT_RULES} It grants no authority to comment, close
+          or reopen.
         </p>
       ) : null}
       {operation === "create" && issue ? (
