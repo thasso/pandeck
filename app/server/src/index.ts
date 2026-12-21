@@ -239,8 +239,12 @@ import {
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
+import { createScheduledRelease } from "./schedules/scheduledRelease.ts";
 import { createScheduleWakePublisher } from "./schedules/scheduleWakePublisher.ts";
 import { publishScheduleWakeStatus } from "./schedules/scheduleWakeStatus.ts";
+import { readInstanceActivity } from "./instanceActivity.ts";
+import { sessionRuntime } from "./session/runtimeInstance.ts";
+import { onStateTopicCommitted } from "./stateTopics.ts";
 import {
   closeReviewJobAdmissions,
   recoverPullRequestReviewJobs,
@@ -437,6 +441,12 @@ const GRACEFUL_SHUTDOWN_TIMEOUT_MS =
     : 55 * 60_000;
 let shutdownRequested = false;
 let scheduleWake: ReturnType<typeof createScheduleWakePublisher>;
+let scheduledRelease: ReturnType<typeof createScheduledRelease> | undefined;
+
+function stopScheduleWake(): void {
+  scheduledRelease?.stop();
+  scheduleWake?.stop();
+}
 
 /** Both harness drivers qualify; a placeholder without a runtime does not. */
 function isPromptQueueDriver(
@@ -1873,6 +1883,7 @@ wss.on("connection", (ws, req) => {
     initialSessionRoute(req),
     requestPublicBaseUrl(req),
     WEB_BUILD_ID,
+    scheduleWake?.noteDeliberateInteraction,
   );
   startSocketHeartbeat(ws);
   connection.init().catch((err) => {
@@ -1961,7 +1972,7 @@ function requestGracefulShutdown(signal: NodeJS.Signals): void {
   stopPermanentAssistant();
   stopMemoryMaintenance();
   stopTaskAutoArchiveSweep();
-  scheduleWake?.stop();
+  stopScheduleWake();
   stopScheduleClock();
   stopSessionAutoArchiveSweep();
   stopOpenAiResetAutoRedeemSweep();
@@ -2092,19 +2103,52 @@ if (homeImportRefusal !== undefined) {
   process.exit(1);
 }
 const installCoderApproval = registerCoderApproval();
+const onSchedulesSettingsChanged = (listener: () => void) =>
+  onSettingsChanged(({ sections }) => {
+    if (sections.includes("schedules")) listener();
+  });
+const logScheduleWake = (diagnostic: string) =>
+  console.warn(`[schedules] ${diagnostic}`);
+const scheduleWakeEnabled =
+  !shutdownRequested && !hub.isReloadQueued() && Boolean(CODER_APP_STATUS);
+if (scheduleWakeEnabled && GATEWAY_RELAY) {
+  scheduledRelease = createScheduledRelease({
+    store: scheduleStore,
+    onSettingsChange: onSchedulesSettingsChanged,
+    onWorkChange: (sample) =>
+      onStateTopicCommitted(["background", "watches"], sample),
+    onTurnChange: (sample) =>
+      sessionRuntime.subscribeEvents((_sessionId, event) => {
+        if (event.type === "runStateChanged") sample();
+      }),
+    readActivity: (now) =>
+      readInstanceActivity({
+        now,
+        runningTurns: () => hub.runningCount({ includeRuntime: true }),
+      }),
+    log: logScheduleWake,
+  });
+}
 // Load the attendance veto before the server serves users or dials a link.
 scheduleWake = createScheduleWakePublisher({
-  enabled: !shutdownRequested && Boolean(CODER_APP_STATUS),
+  enabled: scheduleWakeEnabled,
   clientMode: Boolean(GATEWAY_RELAY),
   dataDir: DATA_DIR,
   store: scheduleStore,
-  onSettingsChange: (listener) =>
-    onSettingsChanged(({ sections }) => {
-      if (sections.includes("schedules")) listener();
-    }),
-  publish: ({ status }) => publishScheduleWakeStatus(status),
-  log: (diagnostic) => console.warn(`[schedules] ${diagnostic}`),
+  onSettingsChange: onSchedulesSettingsChanged,
+  publish(snapshot) {
+    scheduledRelease?.update(snapshot);
+    publishScheduleWakeStatus(snapshot.status);
+  },
+  log: logScheduleWake,
 });
+if (scheduleWake) {
+  // Dev reloads share the same admission boundary as production drains.
+  hub.registerLifecycleDrainParticipant({
+    closeAdmissions: stopScheduleWake,
+    drain: async () => {},
+  });
+}
 // Opt-in: dial a standalone gateway when its socket is configured, otherwise
 // preserve the one-shot in-process boot. The socket link reconnects and resyncs
 // without starting or stopping the gateway. Every profiled open gets a lease.
@@ -2520,7 +2564,10 @@ server.listen(PORT, HOST, () => {
       // Only a claim made while running starts a session; boot never does.
       claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
     });
-    bootStep("Schedule wake", () => scheduleWake?.start());
+    bootStep("Schedule wake", () => {
+      scheduledRelease?.start();
+      scheduleWake?.start();
+    });
   });
   bootStep("Watch polling", () => {
     const stop = startWatchPolling(recoverWatchDeliveries);

@@ -17,6 +17,10 @@ type ConnectionPort = {
     retired: Promise<void>;
   };
   attended: (bootId: string, signal: AbortSignal) => Promise<boolean>;
+  release: (
+    input: { buildId: string; bootId: string },
+    signal: AbortSignal,
+  ) => Promise<boolean>;
 };
 
 // null is a connected edge older than 1.23. Only the current link calls disconnect.
@@ -25,11 +29,14 @@ export interface ScheduleWakeLink {
   disconnected(revoked?: boolean): void;
 }
 
-type Snapshot = {
+export type ScheduleWakeSnapshot = {
   status: ScheduleWakeStatus | null;
   bootId: string;
   attendedThisBoot: boolean;
-  connection?: { generation: number; scheduledStart?: ScheduledStart };
+  connection?: { generation: number } & (
+    | { scheduledStart?: undefined }
+    | { scheduledStart: ScheduledStart; release: () => Promise<boolean> }
+  );
 };
 type Connection = {
   port: ConnectionPort;
@@ -63,7 +70,7 @@ export function createScheduleWakePublisher(options: {
     onWrite(listener: () => void): () => void;
   };
   onSettingsChange: (listener: () => void) => () => void;
-  publish: (snapshot: Snapshot) => void;
+  publish: (snapshot: ScheduleWakeSnapshot) => void;
   log: (diagnostic: string) => void;
 }) {
   if (!options.enabled) return undefined;
@@ -98,17 +105,34 @@ export function createScheduleWakePublisher(options: {
 
   function publish(): void {
     if (!started) return;
+    const peer = opened;
+    const start = peer?.scheduledStart;
     options.publish({
       status,
       bootId,
       attendedThisBoot: veto > 0,
-      ...(opened && {
-        connection: {
-          generation: opened.generation,
-          ...(opened.scheduledStart && {
-            scheduledStart: opened.scheduledStart,
-          }),
-        },
+      ...(peer && {
+        connection: start
+          ? {
+              generation: peer.generation,
+              scheduledStart: start,
+              async release() {
+                // The receipt can expire without the underlying link closing.
+                if (
+                  stopped ||
+                  opened !== peer ||
+                  peer.scheduledStart !== start ||
+                  veto > 0 ||
+                  start.attended
+                )
+                  return false;
+                return peer.port.release(
+                  { buildId: start.buildId, bootId },
+                  peer.lifetime.signal,
+                );
+              },
+            }
+          : { generation: peer.generation },
       }),
     });
   }
@@ -148,7 +172,9 @@ export function createScheduleWakePublisher(options: {
     const answer = await call.answer;
     if (!stopped && opened === peer && desired === next) {
       status = answer?.status ?? unavailable("gateway_unavailable");
-      if (answer?.scheduledStart) peer.scheduledStart = answer.scheduledStart;
+      if (answer?.scheduledStart)
+        peer.scheduledStart = { ...answer.scheduledStart };
+      else delete peer.scheduledStart;
       publish();
     }
     // Timeout ends the local wait, not necessarily the wire request. Do not
@@ -237,13 +263,15 @@ export function createScheduleWakePublisher(options: {
   return {
     link,
     noteDeliberateInteraction() {
-      if (!file || stopped || interacted) return;
+      // Existing browser sockets remain open during drain. Keep the veto for
+      // the next boot even though stop() has already retired the transport.
+      if (!file || interacted) return;
       interacted = true;
       veto++;
       pending = true;
       writePending(true);
       publish();
-      if (opened) announceAttendance(opened);
+      if (!stopped && opened) announceAttendance(opened);
     },
     start() {
       if (started || stopped) return;

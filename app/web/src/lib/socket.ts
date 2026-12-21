@@ -63,6 +63,7 @@ export class AssistantSocket {
    * anything to say.
    */
   private reportedAttended = false;
+  private reportedInteraction = false;
 
   constructor(private readonly url: string | (() => string)) {}
 
@@ -111,6 +112,7 @@ export class AssistantSocket {
     );
     this.ws = ws;
     this.reportedAttended = false;
+    this.reportedInteraction = false;
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
@@ -283,12 +285,17 @@ export class AssistantSocket {
     };
     const onResume = () => this.checkLiveness();
     const onFocusChange = () => this.sendPresence();
+    const onInput = (event: Event) => this.sendInteraction(event);
+    document.addEventListener("pointerdown", onInput, true);
+    document.addEventListener("keydown", onInput, true);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onResume);
     window.addEventListener("online", onResume);
     window.addEventListener("focus", onFocusChange);
     window.addEventListener("blur", onFocusChange);
     this.removeLifecycleListeners = () => {
+      document.removeEventListener("pointerdown", onInput, true);
+      document.removeEventListener("keydown", onInput, true);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onResume);
       window.removeEventListener("online", onResume);
@@ -321,6 +328,27 @@ export class AssistantSocket {
         focused,
       } satisfies ClientMessage),
     );
+  }
+
+  private sendInteraction(event: Event): void {
+    const ws = this.ws;
+    if (
+      !event.isTrusted ||
+      this.reportedInteraction ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      this.probe
+    )
+      return;
+    // Never queue or replay a gesture. A later real input can try again.
+    try {
+      ws.send(
+        JSON.stringify({ type: "userInteraction" } satisfies ClientMessage),
+      );
+      this.reportedInteraction = true;
+    } catch {
+      // The write didn't happen, so this socket's next input can still count.
+    }
   }
 
   send(msg: PendingSend): void {

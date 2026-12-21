@@ -645,6 +645,7 @@ export class Connection implements Viewer {
     private readonly initialRoute?: InitialSessionRoute,
     private readonly publicBaseUrl?: string,
     private readonly webBuildId?: string,
+    private readonly noteDeliberateInteraction?: () => void,
   ) {}
 
   private settings(): AppSettings {
@@ -833,7 +834,13 @@ export class Connection implements Viewer {
   }
 
   private async dispatch(msg: ClientMessage): Promise<void> {
-    if (hub.isReloadQueued() && isRunStartingMessage(msg)) {
+    const runStarting = isRunStartingMessage(msg);
+    // During drain an existing socket can still report deliberate input. It
+    // must protect the build even if the command itself cannot start a turn.
+    if (runStarting || msg.type === "userInteraction")
+      this.noteDeliberateInteraction?.();
+    if (msg.type === "userInteraction") return;
+    if (hub.isReloadQueued() && runStarting) {
       this.send({
         type: "error",
         message:

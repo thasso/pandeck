@@ -130,6 +130,7 @@ import {
   decodeSlackStatusAnswer,
   decodeScheduleWakeAttendedAnswer,
   decodeScheduleWakeProbe,
+  decodeScheduleWakeReleaseAnswer,
   decodeScheduleWakeSetAnswer,
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
@@ -309,6 +310,8 @@ const PUT_CALL_MS = 30_000;
 const SETTINGS_READ_MS = 15_000;
 // The edge bounds confirm/resolve to 15 seconds. Leave time for the link.
 const SCHEDULE_WAKE_CALL_MS = 20_000;
+// Release can use both the edge's 15 s read and its separate 30 s write bound.
+const SCHEDULE_WAKE_RELEASE_MS = 50_000;
 /**
  * How long a settings write waits for its own echo before the save returns
  * (Task-1652 PR2 AC9); a later echo is reconciled like any push.
@@ -1661,6 +1664,19 @@ export function startGatewayClientLink(
         // Both valid applied values are acknowledgements. Refused, malformed
         // and timed-out responses retain the pending bit.
         return answer !== undefined;
+      },
+      async release(input, signal) {
+        if (connection !== opened || opened.isEnded || signal.aborted)
+          return false;
+        return boundedToolRequest(
+          opened,
+          CLIENT_METHODS.scheduleWakeRelease,
+          encodeClientMessage(input),
+          signal,
+          (payload) => "released" in decodeScheduleWakeReleaseAnswer(payload),
+          () => false,
+          SCHEDULE_WAKE_RELEASE_MS,
+        ).catch(() => false);
       },
     });
   };

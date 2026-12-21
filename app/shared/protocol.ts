@@ -9047,6 +9047,8 @@ export type ClientMessage =
    * client shows in a visible, focused window (`docs/notifications.md`).
    */
   | { type: "clientPresence"; visible: boolean; focused: boolean }
+  /** Deliberate input on this socket. Connection and passive presence do not count. */
+  | { type: "userInteraction" }
   /** Resolve compact metadata for generic pa:// object links. */
   | { type: "resolveObjectLinks"; requestId: string; uris: string[] }
   | { type: "deleteSession"; id: string; requestId?: string }

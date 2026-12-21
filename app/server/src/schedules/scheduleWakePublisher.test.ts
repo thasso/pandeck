@@ -115,7 +115,11 @@ function fakePeer(answer: Answer = available) {
     return { answer: Promise.resolve(answer), retired: Promise.resolve() };
   });
   return {
-    port: { set, attended },
+    port: {
+      set,
+      attended,
+      release: vi.fn<Port["release"]>().mockResolvedValue(true),
+    },
     sets,
     methods,
     dues: () => sets.map(({ dueAtMs }) => dueAtMs),
@@ -398,6 +402,39 @@ test("offline input survives restart and sends attendance before set; only a cur
   expect(unattended.current()?.attendedThisBoot).toBe(false);
 });
 
+test("first interaction during drain persists for the next boot without using the link", async () => {
+  const first = make();
+  first.publisher.start();
+  first.publisher.stop();
+  const drainingPeer = fakePeer();
+  first.publisher.link.connected(drainingPeer.port);
+  first.publisher.noteDeliberateInteraction();
+  await flushed();
+  expect(drainingPeer.methods).toEqual([]);
+  expect(readFileSync(file, "utf8").trim()).toBe("true");
+  expect(first.current()?.attendedThisBoot).toBe(true);
+
+  const restarted = make();
+  const peer = fakePeer({ ...available, scheduledStart: receipt });
+  const ack = deferred<boolean>();
+  peer.port.attended.mockImplementationOnce(() => {
+    peer.methods.push("attended");
+    return ack.promise;
+  });
+  restarted.publisher.link.connected(peer.port);
+  restarted.publisher.start();
+  expect(peer.methods).toEqual(["attended"]);
+  expect(readFileSync(file, "utf8").trim()).toBe("true");
+  ack.resolve(true);
+  await flushed();
+  expect(peer.methods).toEqual(["attended", "set"]);
+  expect(readFileSync(file, "utf8").trim()).toBe("false");
+  expect(restarted.current()).toMatchObject({
+    attendedThisBoot: true,
+    connection: { scheduledStart: receipt },
+  });
+});
+
 test("repairs an unreadable bit only after a valid acknowledgement", async () => {
   writeFileSync(file, "invalid JSON");
   const { publisher, current, log } = make();
@@ -437,6 +474,26 @@ test("an acknowledgement of inherited attendance cannot clear a fresh interactio
   await flushed();
   expect(readFileSync(file, "utf8").trim()).toBe("false");
   expect(current()?.attendedThisBoot).toBe(true);
+});
+
+test("an admitted receipt loses its release authority immediately on interaction", async () => {
+  const { publisher, current } = make();
+  const peer = fakePeer({ ...available, scheduledStart: receipt });
+  publisher.link.connected(peer.port);
+  publisher.start();
+  await flushed();
+  const pinned = current()?.connection;
+  expect(pinned?.scheduledStart).toEqual(receipt);
+  if (!pinned?.scheduledStart) throw new Error("missing receipt");
+  const ack = deferred<boolean>();
+  peer.port.attended.mockReturnValueOnce(ack.promise);
+  publisher.noteDeliberateInteraction();
+  expect(peer.port.attended).toHaveBeenCalledTimes(1);
+  expect(await pinned.release()).toBe(false);
+  ack.resolve(true);
+  await flushed();
+  expect(await pinned.release()).toBe(false);
+  expect(peer.port.release).not.toHaveBeenCalled();
 });
 
 test("attendance bypasses a blocked set and a failed bit write still vetoes release for this boot", async () => {
