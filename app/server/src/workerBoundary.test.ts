@@ -801,6 +801,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   // Request timeouts and list checks shared with `gitHosting.ts`.
   "hostingRequests.ts",
   "httpRetry.ts",
+  // Issue attachments' listing and download core (Task-1704).
+  "jiraAttachments.ts",
   "jiraClient.ts",
   "jiraFields.ts",
   "jiraLookup.ts",

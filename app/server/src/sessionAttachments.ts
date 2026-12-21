@@ -31,7 +31,7 @@ import { DATA_DIR } from "./config.ts";
 import { inferMimeFromName } from "./mimeByName.ts";
 
 export type SessionAttachmentSource =
-  "upload" | "slack" | "confluence" | "github" | "agent";
+  "upload" | "slack" | "confluence" | "jira" | "github" | "agent";
 
 /** One addressable attachment stored for a session. */
 export interface SessionAttachmentRecord {

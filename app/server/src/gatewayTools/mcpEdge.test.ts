@@ -443,7 +443,7 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   assert.deepEqual(
     (lookup.inputSchema.properties as Record<string, { enum?: string[] }>).kind!
       .enum,
-    ["fields", "projects", "users", "issueLinkTypes", "sprints"],
+    ["fields", "projects", "users", "issueLinkTypes", "sprints", "attachments"],
   );
   onIssue = (url) =>
     Promise.resolve(

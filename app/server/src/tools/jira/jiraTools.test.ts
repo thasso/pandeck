@@ -267,9 +267,10 @@ describe("jira_lookup kind dispatch + payload invariants", () => {
 });
 
 describe("assistantJiraTools registry", () => {
-  test("exposes the consolidated 4-tool surface and no legacy discovery tools", () => {
+  test("exposes the consolidated 5-tool surface and no legacy discovery tools", () => {
     const names = assistantJiraTools.map((tool) => tool.name).sort();
     expect(names).toEqual([
+      "jira_download_attachment",
       "jira_get_issue",
       "jira_lookup",
       "jira_mutate_issue",
