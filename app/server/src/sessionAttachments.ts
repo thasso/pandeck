@@ -65,6 +65,16 @@ function safeAttachmentFileName(name: string): string {
   return cleaned || "attachment";
 }
 
+/** Bound the stored component while retaining a short, ordinary final suffix. */
+function boundedAttachmentFileName(name: string): string {
+  const cleaned = safeAttachmentFileName(name);
+  const dot = cleaned.lastIndexOf(".");
+  const suffix = dot > 0 ? cleaned.slice(dot) : "";
+  if (/^\.[a-zA-Z0-9]{1,16}$/.test(suffix))
+    return `${cleaned.slice(0, 120 - suffix.length)}${suffix}`;
+  return cleaned.slice(0, 120);
+}
+
 /** Persist an uploaded (base64) prompt attachment and index it. */
 export function persistUploadedAttachment(
   sessionId: string,
@@ -280,7 +290,7 @@ function writeAttachment(
 ): SessionAttachmentRecord {
   const dir = sessionAttachmentsDir(sessionId);
   mkdirSync(dir, { recursive: true });
-  const name = safeAttachmentFileName(input.name).slice(0, 120);
+  const name = boundedAttachmentFileName(input.name);
   const file = `${Date.now()}-${safeAttachmentFileName(input.id)}-${name}`;
   const path = join(dir, file);
   writeFileSync(path, input.bytes);

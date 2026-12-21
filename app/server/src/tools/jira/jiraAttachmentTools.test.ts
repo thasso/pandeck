@@ -156,6 +156,7 @@ test("A6: a long filename is preserved exactly and staged bytes remain readable"
   const [staged] = listSessionAttachments(sessionId);
   assert.ok(staged);
   assert.equal(staged.name, filename);
+  assert.ok(staged.file.endsWith(".pdf"));
   assert.equal(readFileSync(staged.path).byteLength, 3);
   assert.deepEqual(readFileSync(staged.path), Buffer.from(bytes));
 });
