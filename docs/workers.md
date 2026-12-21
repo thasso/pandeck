@@ -2123,7 +2123,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.22`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.23`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2138,31 +2138,32 @@ path above.
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
   profile methods and `settings.events`, Task-1652, 1.20 `slack.watch`, the
   internal Slack Watch thread read, 1.21 opt-in tool card payloads, Task-1687,
-  and 1.22 the typed `coder.api`, Task-1695. A peer of any 1.x connects). The
-  edge and Pandeck's link speak 1.22. The relay's git credential helper
-  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
-  `github.credential` request and answers no gateway request, so announcing 1.13
-  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
-  needs. On the worker protocol's framing, `client.hello {}` answers
-  `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
-  Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
-  trailing slash or API suffix), or `null` when the edge has no instance. Older
-  edges omit it. The other methods include `accounts.list` and the gateway's
-  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
-  requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below. From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`
-  and edits a login or compatible account owned by the certificate's user. It
-  requires a name or an enabled state and rejects extra keys, including
-  `userId`. The edge trims the name, collapses whitespace and keeps at most 80
-  characters, refusing an empty name. Omitted metadata and the endpoint revision
-  are unchanged. From 1.18 the update also takes `enterprise?` (a boolean) and
-  `priority?` (a safe integer), and it requires at least one of the four fields.
-  `accounts.list` and `accounts.changed` give a 1.18 peer every login and
-  compatible account's `enterprise` and `priority`; an older peer's list carries
-  neither. Pandeck rejects a list whose values have the wrong type and keeps its
-  previous mirror.
+  1.22 the typed `coder.api`, Task-1695, and 1.23 the
+  [Schedule wake protocol](#schedule-wake-protocol), Task-1696. A peer of any
+  1.x connects). The edge and Pandeck's link speak 1.23. The relay's git
+  credential helper (`relay/gitCredential.ts`) deliberately announces 1.12: it
+  makes one `github.credential` request and answers no gateway request, so
+  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
+  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
+  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
+  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
+  fragment, trailing slash or API suffix), or `null` when the edge has no
+  instance. Older edges omit it. The other methods include `accounts.list` and
+  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
+  server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below. From 1.16, `accounts.update {accountId, name?, enabled?}`
+  answers `{}` and edits a login or compatible account owned by the
+  certificate's user. It requires a name or an enabled state and rejects extra
+  keys, including `userId`. The edge trims the name, collapses whitespace and
+  keeps at most 80 characters, refusing an empty name. Omitted metadata and the
+  endpoint revision are unchanged. From 1.18 the update also takes `enterprise?`
+  (a boolean) and `priority?` (a safe integer), and it requires at least one of
+  the four fields. `accounts.list` and `accounts.changed` give a 1.18 peer every
+  login and compatible account's `enterprise` and `priority`; an older peer's
+  list carries neither. Pandeck rejects a list whose values have the wrong type
+  and keeps its previous mirror.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -3112,6 +3113,52 @@ path above.
   mode, Clear of an unfinished login is still unsupported, and `gateway:dev`'s
   own vault runs both drivers in its process; a vault process runs them as
   children ("Remote vault").
+
+#### Schedule wake protocol
+
+The 1.23 link uses these internal methods over the authenticated client
+connection. None accepts a workspace name or ID from the caller. See
+[Schedule wake](schedules.md#schedule-wake) for local delivery and
+[Coder binding and stop safeguards](coder-workspaces.md#schedule-wake-and-automatic-stop)
+for operator recovery and the identity limit.
+
+- Client → edge: `scheduleWake.set {dueAtMs, bootId}` publishes one instant or
+  `null` to clear. A bound client's value is saved before checking the vault and
+  Coder. `stored` confirms this particular value independently of support or any
+  last-wake result. The first eligible post-start connection pins a boot and can
+  receive `scheduledStart`; subsequent connections with the same boot can still
+  receive it. A different boot cannot.
+- Client → edge: `scheduleWake.attended {bootId}` marks any current scheduled or
+  in-flight start for that client. `{applied: true}` confirms the durable veto;
+  `{applied: false}` confirms there was no such start to mark. The protective
+  notification does not require the pinned boot.
+- Client → edge: `scheduleWake.release {buildId, bootId}` either reports
+  `{released: true}` for a queued stop or a fixed refusal. The edge claims the
+  single attempt durably before checking the exact latest running build and
+  rechecking the veto and binding at dispatch.
+- Edge → client: `scheduleWake.probe {}` checks apparently live connections
+  before starting. Probes run concurrently under a shared 10 s bound inside the
+  per-user writer lock and the 25 s pre-write deadline. Any answer counts as
+  online. After closing silent connections the edge checks the live map again,
+  including new admissions. A dispatched write has its own 30 s bound.
+
+`stateDir/schedule-wakes.json` is private, versioned JSON. It stores one pinned
+binding per client, the current due, the last result and in-flight or scheduled
+build state. It contains IDs, deployment origins, instants, numeric revisions,
+flags and fixed statuses/codes, not credentials or Schedule content. A
+per-workspace high-water mark prevents replay of attempted instants, even after
+revocation and reenrollment. A write can prune unbound marks more than seven
+days behind both the edge clock and every bound due. Revocation removes the
+binding and due. The existing revocation sweep also removes them after a
+successful registry read; registry read failure is not revocation.
+
+The edge re-arms from durable state at startup. An unfinished start is uncertain
+and a claimed release stays spent. An unreadable or corrupt file blocks wake and
+release. A write failure fences all wake-store mutations and start/stop dispatch
+for the life of that edge process. A failure reported to a client does not prove
+that the old due was cleared. Repair storage and restart the edge; it uses the
+last durable state and the same attempt rules. Reconnect the client and check
+the new publication. Do not clear the state file as a retry mechanism.
 
 #### Standalone harnesses
 

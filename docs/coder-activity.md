@@ -56,4 +56,6 @@ deadline moved. Coder decides bumps and honors its template and mandatory
 limits. It can apply one more bump when leaving working. Idle does not stop the
 workspace or shorten its existing deadline. After enabling for the first time,
 check the card during a real turn to confirm the installed agent accepts the
-report. This feature does not change the workspace's stop policy.
+report. Reporting does not change the workspace's stop policy. The separate
+[Schedule wake](schedules.md#schedule-wake) controller uses the same activity
+read for its idle check without changing how reports reach Coder.

@@ -10,8 +10,8 @@ workspace agent socket and needs neither a gateway nor a Coder user token.
 
 1. Upgrade the gateway edge and its sealing vault together. Coder needs
    `gateway-vault/1.12` or later. For agent tools, use a Pandeck client and edge
-   that speak `gateway-client/1.22` or later. The gateway page does not need a
-   Pandeck client.
+   that speak `gateway-client/1.22` or later. Schedule wake requires 1.23 or
+   later on both. The gateway page does not need a Pandeck client.
 2. In the edge's mode-0600
    [UI JSON file](workers.md#the-gateways-sign-in-and-ui), passed to
    `--ui-config`, add the following top-level member alongside the existing UI
@@ -94,6 +94,53 @@ recovered.** The gateway page requires typing the exact name shown. The agent
 card shows the target and warning and requires a fresh click for that specific
 deletion. There are no standing grants, bulk deletes or automatic cleanup.
 
+## Schedule wake and automatic stop
+
+[Schedule wake](schedules.md#schedule-wake) lets the gateway start a stopped
+workspace for its next Schedule. Run Pandeck on Coder in gateway client mode
+with the workspace app slug, a connected Coder account and a vault that is
+unlocked when the wake fires. The enrollment label must be
+`<coder username>/<workspace name>`.
+
+The gateway matches the label to the connected Coder owner, resolves the name
+under that owner and pins the owner ID, deployment origin and immutable
+workspace ID. Only one active client can hold the binding. Disconnecting does
+not transfer it. If the Schedules page says another client is linked, revoke
+that client on the gateway page first. Reconnect the new client so it
+republishes and binds.
+
+The gateway never resolves a bound client's label again. Deleting and recreating
+a workspace with the same name does not move the binding. A changed deployment
+or Coder owner, lost ownership, or a 404/410 on the pinned workspace lookup
+voids it. A proxy or permission failure that looks like a 404/410 also counts as
+missing. Check the deployment, account and workspace access, then revoke the old
+client and reenroll with the correct label. Replacing only the token for the
+same owner and deployment does not move the pin.
+
+A Schedule start requires Coder to report the workspace stopped and the bound
+client to be offline. The edge probes any connections for that client and closes
+silent ones at the ten-second bound. Any answer, or a connection still live at
+the final check, prevents the start. The probe holds the user's Coder writer
+lock, so even a manual write for that user can receive `coder_busy` while the
+edge waits. It starts the last build's template version without sending new
+parameters. It never creates or reconfigures a workspace for a Schedule.
+
+The edge can stop only the exact build it started this way. It requires the
+bound client's post-start connection and first pinned Pandeck boot, an unused
+release, no attendance veto, and a fresh check that the exact build is still the
+latest running start. The server supplies the local Schedule gate and five
+continuous idle minutes. After the first boot pin, restarting Pandeck forfeits
+automatic stop for that build. Before the pin, an
+[unacknowledged attendance veto](schedules.md#sync-and-storage) survives a
+restart. No release authority means normal Coder policy applies.
+
+**Identity limit:** the gateway cannot prove the enrolled client runs inside
+that workspace. A mislabeled client of the same owner can report itself idle
+while the bound workspace is busy and cause that workspace's scheduled build to
+stop. The offline probe detects some mismatches; it does not prove physical
+workspace identity. Manual, reused and replaced builds are outside the automatic
+stop path.
+
 ## Parameters and their limits
 
 The gateway uses Coder's dynamic evaluation with the connected Coder owner
@@ -154,8 +201,12 @@ The edge checks identity, deployment, schema, ownership and the immutable
 target, then re-derives and compares the proposal against current Coder state.
 It cannot certify that otherwise valid request inputs are the ones the user saw.
 There is no signing scheme or guarantee against a race after the final upstream
-check. No arbitrary Coder API calls, template administration, SSH, remote agent
-execution or scheduling are provided.
+check. The edge also trusts the Pandeck server for the local gate, idleness and
+interaction evidence on an automatic Schedule stop. That internal path is not a
+`coder.api` operation, a gateway page action or an agent tool. Public stops
+still need the usual approval or confirmation. No arbitrary Coder API calls,
+template administration, SSH, remote agent execution or gateway-side Schedule
+execution are provided.
 
 Build receipts mean **queued**, not complete. Check the workspace in Coder or
 refresh its status to see what happened. Extend reports the updated deadline. A
