@@ -13,6 +13,10 @@ import {
   githubCiEventHolds,
   githubCommitHref,
   githubIssueCommentHref,
+  githubIssueHref,
+  githubIssueWatchStartAllowed,
+  GITHUB_ISSUE_WATCH_EVENTS,
+  isGithubIssueWatchNumber,
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewEventHolds,
@@ -378,6 +382,58 @@ describe("GitHub pull request comment helpers", () => {
       githubIssueCommentHref("https://github.com/acme/web", 7, 9),
     ).toBeUndefined();
     expect(githubIssueCommentHref("acme/web", 0, 9)).toBeUndefined();
+  });
+});
+
+describe("GitHub issue Watch helpers", () => {
+  it("has exactly the two events", () => {
+    expect(GITHUB_ISSUE_WATCH_EVENTS).toEqual(["closed", "reopened"]);
+  });
+
+  it("allows includeCurrent only for closed, and now for both events", () => {
+    expect(githubIssueWatchStartAllowed("closed", "now")).toBe(true);
+    expect(githubIssueWatchStartAllowed("reopened", "now")).toBe(true);
+    expect(githubIssueWatchStartAllowed("closed", "includeCurrent")).toBe(true);
+    expect(githubIssueWatchStartAllowed("reopened", "includeCurrent")).toBe(
+      false,
+    );
+    for (const [event, start] of [
+      ["merged", "now"],
+      ["Closed", "now"],
+      ["closed", "afterRoot"],
+      ["closed", undefined],
+      [undefined, "now"],
+      ["closed", { kind: "now" }],
+    ])
+      expect([
+        event,
+        start,
+        githubIssueWatchStartAllowed(event, start),
+      ]).toEqual([event, start, false]);
+  });
+
+  it("takes a positive whole number GraphQL reads as an Int", () => {
+    expect(isGithubIssueWatchNumber(1)).toBe(true);
+    expect(isGithubIssueWatchNumber(GITHUB_GRAPHQL_INT_MAX)).toBe(true);
+    for (const bad of [0, -1, 1.5, GITHUB_GRAPHQL_INT_MAX + 1, "7", NaN, null])
+      expect([bad, isGithubIssueWatchNumber(bad)]).toEqual([bad, false]);
+  });
+
+  it("links an issue only from an exact owner/repo and valid number, never a pull request path", () => {
+    expect(githubIssueHref("acme/web.site", 26_242)).toBe(
+      "https://github.com/acme/web.site/issues/26242",
+    );
+    for (const bad of [
+      "acme",
+      "acme/web/issues",
+      "https://github.com/acme/web",
+      "../web",
+      "",
+      7,
+    ])
+      expect(githubIssueHref(bad, 7)).toBeUndefined();
+    for (const bad of [0, -3, 1.5, GITHUB_GRAPHQL_INT_MAX + 1, "7", null])
+      expect(githubIssueHref("acme/web", bad)).toBeUndefined();
   });
 });
 

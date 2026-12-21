@@ -1,14 +1,17 @@
 import {
   GITHUB_CI_WATCH_EVENTS,
   GITHUB_COMMENT_AUTHORS,
+  GITHUB_ISSUE_WATCH_EVENTS,
   GITHUB_WATCH_LOGIN,
   GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubIssueWatchStartAllowed,
   githubWatchStartAllowed,
   GITHUB_GRAPHQL_INT_MAX,
   GITHUB_THREAD_PULL_NUMBER_MAX,
+  isGithubIssueWatchNumber,
   isGithubThreadPullNumber,
   isGithubThreadResolutionPullNumber,
   isGithubWatchLogin,
@@ -21,6 +24,7 @@ import {
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
+  isGithubIssueWatch,
   isGithubPullRequestCommentWatch,
   isGithubThreadResolutionWatch,
   watchStore,
@@ -41,6 +45,10 @@ import {
   publicPullRequestCommentLocator,
   publicPullRequestCommentProgress,
 } from "../watches/watchGithubPullRequestComments.ts";
+import {
+  publicIssueProgress,
+  publicIssueSource,
+} from "../watches/watchGithubIssueState.ts";
 
 const WATCH_ID = /^[a-f\d-]{36}$/;
 const STATES = ["active", "paused", "completed", "expired"] as const;
@@ -359,6 +367,32 @@ const githubPullRequestCommentCreateFields = {
     description: "now: comments already on the pull request never count.",
   },
 };
+const githubIssueCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubIssueState" },
+  repo: githubReviewCreateFields.repo,
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: GITHUB_GRAPHQL_INT_MAX,
+    description:
+      "Number of an issue, never a pull request: a pull request's number is refused. Checked about every 5 minutes, so a close undone before the next check, or a reopen closed again, is missed.",
+  },
+  event: {
+    type: "string",
+    enum: GITHUB_ISSUE_WATCH_EVENTS,
+    description:
+      "closed: a check sees the issue closed, by anyone, after a check saw it open. reopened: a check sees it open after a check saw it closed. Continuous matches each such change; the issue's comments never count.",
+  },
+  start: {
+    type: "string",
+    enum: ["now", "includeCurrent"],
+    default: "now",
+    description:
+      "now: only a change after setup counts. includeCurrent: only with closed; an issue already closed at setup matches once right away.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -427,6 +461,33 @@ function createRequest(
         sha !== undefined
           ? { ...settings, sha }
           : { ...settings, number: fields.number as number },
+    };
+  }
+  if (fields.source === "githubIssueState") {
+    exact(fields, ["operation", ...Object.keys(githubIssueCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubIssueWatchNumber(fields.number))
+      throw new Error(
+        "number must be a positive whole number of at most 2147483647.",
+      );
+    const event = oneOf(fields.event, "event", GITHUB_ISSUE_WATCH_EVENTS);
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now", "includeCurrent"] as const);
+    if (!githubIssueWatchStartAllowed(event, start))
+      throw new Error("start includeCurrent is only for event closed.");
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubIssueState",
+        repo: fields.repo as string,
+        number: fields.number,
+        event,
+        start,
+      },
     };
   }
   if (fields.source === "githubPullRequestComment") {
@@ -576,6 +637,7 @@ function createRequest(
       "githubReviewThreadReply",
       "githubReviewThreadResolved",
       "githubPullRequestComment",
+      "githubIssueState",
     ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
@@ -691,8 +753,8 @@ function listedSettings({
 }
 
 /**
- * A listed Watch's last check and delivery status: a discussion resolution
- * or pull request comment Watch's only as checked scalars, whatever a
+ * A listed Watch's last check and delivery status: a discussion resolution,
+ * pull request comment or issue Watch's only as checked scalars, whatever a
  * restore left in its progress.
  */
 function listedProgress(row: WatchRecord) {
@@ -701,7 +763,9 @@ function listedProgress(row: WatchRecord) {
       ? publicThreadResolutionProgress(row)
       : isGithubPullRequestCommentWatch(row)
         ? publicPullRequestCommentProgress(row)
-        : row.progress;
+        : isGithubIssueWatch(row)
+          ? publicIssueProgress(row)
+          : row.progress;
   return {
     lastCheckedAtMs,
     checkFailed: checkError !== undefined,
@@ -777,12 +841,13 @@ const read = defineAgentTool({
         id,
         version,
         state,
-        // A review discussion, discussion resolution or pull request comment
-        // Watch shows only rebuilt scalars, and a comment Watch never its
-        // author filter or username.
+        // A review discussion, discussion resolution, pull request comment
+        // or issue Watch shows only rebuilt scalars, a comment Watch never
+        // its author filter or username, an issue Watch never its pin.
         ...(definition.source.kind === "githubReviewThreadReply" ||
         definition.source.kind === "githubReviewThreadResolved" ||
-        definition.source.kind === "githubPullRequestComment"
+        definition.source.kind === "githubPullRequestComment" ||
+        definition.source.kind === "githubIssueState"
           ? listedSettings(publicThreadReplySettings(definition))
           : {
               name: definition.name,
@@ -808,20 +873,27 @@ const read = defineAgentTool({
                   ? publicThreadResolutionLocator(definition.source)
                   : definition.source.kind === "githubPullRequestComment"
                     ? publicPullRequestCommentLocator(definition.source)
-                    : definition.source.kind === "githubCi" &&
-                        definition.source.sha !== undefined
-                      ? {
-                          kind: definition.source.kind,
-                          repo: definition.source.repo,
-                          sha: definition.source.sha,
-                          event: definition.source.event,
-                        }
-                      : {
-                          kind: definition.source.kind,
-                          repo: definition.source.repo,
-                          number: definition.source.number,
-                          event: definition.source.event,
-                        },
+                    : definition.source.kind === "githubIssueState"
+                      ? (({ kind, repo, number, event }) => ({
+                          kind,
+                          repo,
+                          number,
+                          event,
+                        }))(publicIssueSource(definition.source))
+                      : definition.source.kind === "githubCi" &&
+                          definition.source.sha !== undefined
+                        ? {
+                            kind: definition.source.kind,
+                            repo: definition.source.repo,
+                            sha: definition.source.sha,
+                            event: definition.source.event,
+                          }
+                        : {
+                            kind: definition.source.kind,
+                            repo: definition.source.repo,
+                            number: definition.source.number,
+                            event: definition.source.event,
+                          },
         ...listedProgress(row),
       };
     });
@@ -838,9 +910,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, or with source githubPullRequestComment new general comments there by everyone, bots or one user, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, with source githubPullRequestComment new general comments there by everyone, bots or one user, or with source githubIssueState one GitHub.com issue being closed or reopened, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply comment bot event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply comment bot issue event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -930,6 +1002,22 @@ const manage = defineAgentTool({
                 properties: { authors: { const: "user" } },
                 required: ["authorLogin"],
               },
+            ],
+          },
+          {
+            ...variant("create", githubIssueCreateFields, [
+              "source",
+              "name",
+              "prompt",
+              "repo",
+              "number",
+              "event",
+              "frequency",
+            ]),
+            // includeCurrent only with closed; an omitted start is now.
+            anyOf: [
+              { properties: { event: { const: "closed" } } },
+              { properties: { start: { const: "now" } } },
             ],
           },
           variant("create", githubThreadReplyCreateFields, [

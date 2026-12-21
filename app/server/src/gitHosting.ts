@@ -92,6 +92,13 @@ import {
   type GithubPullRequestComment,
 } from "./githubPullRequestCommentEvidence.ts";
 import {
+  GITHUB_ISSUE_STATE,
+  githubIssueObservation,
+  githubIssueRefuse,
+  type GithubIssueObservation,
+  type GithubIssueTarget,
+} from "./githubIssueEvidence.ts";
+import {
   applyMarkReady,
   applyReviewThreadResolution,
   commentPullRequest,
@@ -3046,6 +3053,38 @@ export async function githubUserAccountId(
     answer.retryAt,
     login,
     selfAccountId,
+  );
+}
+
+/**
+ * Whether one GitHub issue is open or closed (`githubIssueEvidence.ts`), on
+ * `config` with no fallback to another route, no other read and no tool
+ * tag: the repository read `GITHUB_ISSUE_STATE` with exactly `owner`,
+ * `name` and `number`, sent and checked as {@link githubGraphqlEvidenceRead}
+ * sends it, its `data` counting only for a whole answer without `errors`.
+ * A pull request of that number is refused, never read. A refusal is a
+ * `GithubIssueRefusal`, a provider failure THROWS as from `githubRequest`.
+ */
+export async function githubIssueState(
+  config: GithubApiConfig,
+  target: GithubIssueTarget,
+  options: GithubThreadReadOptions,
+): Promise<GithubIssueObservation> {
+  const answer = await githubGraphqlEvidenceRead(
+    config,
+    GITHUB_ISSUE_STATE,
+    { owner: target.owner, name: target.repo, number: target.number },
+    options,
+    githubIssueRefuse,
+  );
+  return githubIssueObservation(
+    githubGraphqlDataOr(
+      answer.body,
+      answer.exhausted,
+      answer.retryAt,
+      githubIssueRefuse,
+    ),
+    target,
   );
 }
 

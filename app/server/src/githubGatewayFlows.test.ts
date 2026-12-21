@@ -26,6 +26,7 @@ import {
 import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
+  githubIssueState,
   githubPullRequestComments,
   githubPullRequestReviewComments,
   githubUserAccountId,
@@ -41,6 +42,10 @@ import {
   WATCH_USER,
 } from "./githubGraphqlDocuments.ts";
 import { PULL_REQUEST_COMMENTS } from "./githubPullRequestCommentEvidence.ts";
+import {
+  GITHUB_ISSUE_STATE,
+  GithubIssueRefusal,
+} from "./githubIssueEvidence.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
   githubConfigForRepo,
@@ -231,8 +236,34 @@ function generalComments(variables: Record<string, unknown>) {
   };
 }
 
+/**
+ * An issue Watch's state read: number 8 is a pull request (only its type
+ * comes back), any other number a closed issue of the repository asked for.
+ */
+function issueState(variables: Record<string, unknown>) {
+  const repo = `${String(variables.owner)}/${String(variables.name)}`;
+  return {
+    data: {
+      repository: {
+        nameWithOwner: repo,
+        issueOrPullRequest:
+          variables.number === 8
+            ? { __typename: "PullRequest" }
+            : {
+                __typename: "Issue",
+                id: `I_${String(variables.number)}`,
+                number: variables.number,
+                state: "CLOSED",
+                repository: { nameWithOwner: repo },
+              },
+      },
+    },
+  };
+}
+
 function graphqlQuery(query: string, variables: Record<string, unknown>) {
   if (query === PULL_REQUEST_COMMENTS) return generalComments(variables);
+  if (query === GITHUB_ISSUE_STATE) return issueState(variables);
   if (query.includes("reviewThreads"))
     return {
       data: {
@@ -1222,6 +1253,40 @@ test("comment Watch: the general comment pages and the username read pass the re
       { id: "graphql.query", path: "/graphql", pat },
       { id: "graphql.query", path: "/graphql", pat },
       { id: "graphql.watchUser", path: "/graphql", pat },
+    ]),
+  );
+});
+
+test("issue Watch: the issue state read passes the real edge on the App user route and the PAT-request route, exactly as sent; a pull request number is refused, never read", async () => {
+  sent.length = 0;
+  const reads = hits.get("graphql.query") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    expect(
+      await githubIssueState(config, { owner, repo, number: 26_242 }, options),
+    ).toEqual({ number: 26_242, nodeId: "I_26242", state: "closed" });
+    const pull = await githubIssueState(
+      config,
+      { owner, repo, number: 8 },
+      options,
+    ).catch((err: unknown) => err);
+    expect(pull).toBeInstanceOf(GithubIssueRefusal);
+    expect((pull as GithubIssueRefusal).kind).toBe("pullRequest");
+  }
+  // Two state reads on each route, nothing else.
+  expect(hits.get("graphql.query")).toBe(reads + 4);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
     ]),
   );
 });

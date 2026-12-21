@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 import { Eye, Pause, Play, Trash2 } from "lucide-react";
 import {
   githubCommitHref,
+  githubIssueHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   jiraIssueHref,
@@ -24,6 +25,8 @@ import {
   formatWatchTime,
   GITHUB_CI_EVENT_LABEL,
   GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_ISSUE_EVENT_HELP,
+  GITHUB_ISSUE_RULES,
   GITHUB_PULL_REQUEST_COMMENT_RULES,
   GITHUB_REVIEW_EVENT_LABEL,
   GITHUB_REVIEW_RULES,
@@ -31,6 +34,8 @@ import {
   GITHUB_THREAD_RESOLUTION_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCommentAuthorsLabel,
+  githubIssueEventLabel,
+  githubIssueLocator,
   githubPullRequestCommentLocator,
   githubThreadReplyLocator,
   githubThreadResolutionLocator,
@@ -203,98 +208,112 @@ export function WatchDetailPage({
   const thread = locator.kind === "githubReviewThreadReply";
   const resolution = locator.kind === "githubReviewThreadResolved";
   const comments = locator.kind === "githubPullRequestComment";
+  const issue = locator.kind === "githubIssueState";
   const sourceHref =
-    locator.kind === "githubPullRequestComment"
-      ? githubPullRequestCommentLocator(locator) &&
-        githubPullRequestHref(locator.repo, locator.number)
-      : locator.kind === "githubReviewThreadResolved"
-        ? githubThreadResolutionLocator(locator) &&
-          githubReviewCommentHref(
-            locator.repo,
-            locator.number,
-            locator.rootCommentId,
-          )
-        : locator.kind === "githubReviewThreadReply"
-          ? githubReviewCommentHref(
+    locator.kind === "githubIssueState"
+      ? githubIssueLocator(locator) &&
+        githubIssueHref(locator.repo, locator.number)
+      : locator.kind === "githubPullRequestComment"
+        ? githubPullRequestCommentLocator(locator) &&
+          githubPullRequestHref(locator.repo, locator.number)
+        : locator.kind === "githubReviewThreadResolved"
+          ? githubThreadResolutionLocator(locator) &&
+            githubReviewCommentHref(
               locator.repo,
               locator.number,
               locator.rootCommentId,
             )
-          : locator.kind === "githubCi"
-            ? locator.sha !== undefined
-              ? githubCommitHref(locator.repo, locator.sha)
-              : githubPullRequestHref(locator.repo, locator.number)
-            : locator.kind === "githubPullRequestState" ||
-                locator.kind === "githubPullRequestReview"
-              ? githubPullRequestHref(locator.repo, locator.number)
-              : locator.kind === "slackThreadReply"
-                ? slackThreadHref(locator.channelId, locator.threadTs)
-                : jiraIssueHref(locator.site, locator.issueKey);
+          : locator.kind === "githubReviewThreadReply"
+            ? githubReviewCommentHref(
+                locator.repo,
+                locator.number,
+                locator.rootCommentId,
+              )
+            : locator.kind === "githubCi"
+              ? locator.sha !== undefined
+                ? githubCommitHref(locator.repo, locator.sha)
+                : githubPullRequestHref(locator.repo, locator.number)
+              : locator.kind === "githubPullRequestState" ||
+                  locator.kind === "githubPullRequestReview"
+                ? githubPullRequestHref(locator.repo, locator.number)
+                : locator.kind === "slackThreadReply"
+                  ? slackThreadHref(locator.channelId, locator.threadTs)
+                  : jiraIssueHref(locator.site, locator.issueKey);
   const sourceTitle =
-    locator.kind === "githubPullRequestComment"
-      ? (githubPullRequestCommentLocator(locator) ?? "Unreadable saved locator")
-      : locator.kind === "githubReviewThreadResolved"
-        ? (githubThreadResolutionLocator(locator) ?? "Unreadable saved locator")
-        : locator.kind === "githubReviewThreadReply"
-          ? (githubThreadReplyLocator(locator) ?? "Unreadable saved locator")
-          : locator.kind === "githubCi"
-            ? locator.sha !== undefined
-              ? `${locator.repo}@${locator.sha}`
-              : `${locator.repo}#${locator.number}`
-            : locator.kind === "githubPullRequestState" ||
-                locator.kind === "githubPullRequestReview"
-              ? githubWatchLocator(locator)
-              : locator.kind === "slackThreadReply"
-                ? `${locator.channelId} / ${locator.threadTs}`
-                : locator.issueKey;
+    locator.kind === "githubIssueState"
+      ? (githubIssueLocator(locator) ?? "Unreadable saved locator")
+      : locator.kind === "githubPullRequestComment"
+        ? (githubPullRequestCommentLocator(locator) ??
+          "Unreadable saved locator")
+        : locator.kind === "githubReviewThreadResolved"
+          ? (githubThreadResolutionLocator(locator) ??
+            "Unreadable saved locator")
+          : locator.kind === "githubReviewThreadReply"
+            ? (githubThreadReplyLocator(locator) ?? "Unreadable saved locator")
+            : locator.kind === "githubCi"
+              ? locator.sha !== undefined
+                ? `${locator.repo}@${locator.sha}`
+                : `${locator.repo}#${locator.number}`
+              : locator.kind === "githubPullRequestState" ||
+                  locator.kind === "githubPullRequestReview"
+                ? githubWatchLocator(locator)
+                : locator.kind === "slackThreadReply"
+                  ? `${locator.channelId} / ${locator.threadTs}`
+                  : locator.issueKey;
   // A comment Watch's filter and username come from its loaded detail only,
   // never from the summary.
   const actor =
-    source?.kind === "githubPullRequestComment"
-      ? githubCommentAuthorsLabel(source)
-      : source?.kind === "githubReviewThreadResolved"
-        ? "Resolved, by anyone"
-        : source?.kind === "githubReviewThreadReply"
-          ? "Direct replies by other accounts"
-          : source?.kind === "githubCi"
-            ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
-            : source?.kind === "githubPullRequestState"
-              ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
-              : source?.kind === "githubPullRequestReview"
-                ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
-                : source?.kind === "slackThreadReply"
-                  ? (source.actorUserId ??
-                    "Anyone except the connected Slack account")
-                  : source
-                    ? (source.authorAccountId ??
-                      "Anyone except the connected Jira account")
-                    : "…";
+    source?.kind === "githubIssueState"
+      ? (githubIssueEventLabel(source.event) ?? "…")
+      : source?.kind === "githubPullRequestComment"
+        ? githubCommentAuthorsLabel(source)
+        : source?.kind === "githubReviewThreadResolved"
+          ? "Resolved, by anyone"
+          : source?.kind === "githubReviewThreadReply"
+            ? "Direct replies by other accounts"
+            : source?.kind === "githubCi"
+              ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
+              : source?.kind === "githubPullRequestState"
+                ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
+                : source?.kind === "githubPullRequestReview"
+                  ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
+                  : source?.kind === "slackThreadReply"
+                    ? (source.actorUserId ??
+                      "Anyone except the connected Slack account")
+                    : source
+                      ? (source.authorAccountId ??
+                        "Anyone except the connected Jira account")
+                      : "…";
   const starts =
-    source?.kind === "githubPullRequestComment"
-      ? "With comments first seen after it was created"
-      : source?.kind === "githubReviewThreadResolved"
-        ? "With a resolution first seen after it was created"
-        : source?.kind === "githubReviewThreadReply"
-          ? "With replies first seen after it was created"
-          : source?.kind === "githubCi"
-            ? source.start.kind === "includeCurrent"
-              ? "Including the outcome when the Watch was created"
-              : "With outcomes after it was created"
-            : source?.kind === "githubPullRequestState"
+    source?.kind === "githubIssueState"
+      ? source.start.kind === "includeCurrent"
+        ? "Including an issue already closed when the Watch was created"
+        : "With changes after it was created"
+      : source?.kind === "githubPullRequestComment"
+        ? "With comments first seen after it was created"
+        : source?.kind === "githubReviewThreadResolved"
+          ? "With a resolution first seen after it was created"
+          : source?.kind === "githubReviewThreadReply"
+            ? "With replies first seen after it was created"
+            : source?.kind === "githubCi"
               ? source.start.kind === "includeCurrent"
-                ? "Including its state when the Watch was created"
-                : "With changes after it was created"
-              : source?.kind === "githubPullRequestReview"
-                ? "With reviews first seen after it was created"
-                : source?.kind === "slackThreadReply"
-                  ? source.start.kind === "afterRoot"
-                    ? "After the thread root, including existing replies"
-                    : "With replies after it was created"
-                  : source
-                    ? source.start.kind === "afterComment"
-                      ? `After comment #${source.start.commentId}`
-                      : "With comments after it was created"
-                    : "…";
+                ? "Including the outcome when the Watch was created"
+                : "With outcomes after it was created"
+              : source?.kind === "githubPullRequestState"
+                ? source.start.kind === "includeCurrent"
+                  ? "Including its state when the Watch was created"
+                  : "With changes after it was created"
+                : source?.kind === "githubPullRequestReview"
+                  ? "With reviews first seen after it was created"
+                  : source?.kind === "slackThreadReply"
+                    ? source.start.kind === "afterRoot"
+                      ? "After the thread root, including existing replies"
+                      : "With replies after it was created"
+                    : source
+                      ? source.start.kind === "afterComment"
+                        ? `After comment #${source.start.commentId}`
+                        : "With comments after it was created"
+                      : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -586,11 +605,13 @@ export function WatchDetailPage({
                       ? locator.sha !== undefined
                         ? "Commit"
                         : "Pull request head (followed)"
-                      : github || reviews || comments
-                        ? "Pull request"
-                        : slack
-                          ? "Slack thread"
-                          : "Jira issue"}
+                      : issue
+                        ? "Issue"
+                        : github || reviews || comments
+                          ? "Pull request"
+                          : slack
+                            ? "Slack thread"
+                            : "Jira issue"}
                 </dt>
                 <dd className={ci ? "break-all font-mono" : "break-words"}>
                   {sourceHref ? (
@@ -613,7 +634,7 @@ export function WatchDetailPage({
                     ? "Replies"
                     : comments
                       ? "Comment authors"
-                      : resolution
+                      : resolution || issue
                         ? "Event"
                         : ci
                           ? "Outcome"
@@ -631,17 +652,19 @@ export function WatchDetailPage({
               </div>
             </dl>
             <p className="text-xs text-muted-foreground">
-              {comments
-                ? "The pull request, comment authors and starting point"
-                : thread || resolution
-                  ? "The discussion and starting point"
-                  : ci
-                    ? "The target, outcome and starting point"
-                    : github || reviews
-                      ? "The pull request, event and starting point"
-                      : slack
-                        ? "The thread, user filter and starting point"
-                        : "The issue, author and starting point"}{" "}
+              {issue
+                ? "The issue, event and starting point"
+                : comments
+                  ? "The pull request, comment authors and starting point"
+                  : thread || resolution
+                    ? "The discussion and starting point"
+                    : ci
+                      ? "The target, outcome and starting point"
+                      : github || reviews
+                        ? "The pull request, event and starting point"
+                        : slack
+                          ? "The thread, user filter and starting point"
+                          : "The issue, author and starting point"}{" "}
               can&apos;t be changed. To watch something else, add a new Watch
               from the session.
             </p>
@@ -667,6 +690,14 @@ export function WatchDetailPage({
             ) : resolution ? (
               <p className="text-xs text-muted-foreground">
                 {GITHUB_THREAD_RESOLUTION_RULES}
+              </p>
+            ) : issue ? (
+              <p className="text-xs text-muted-foreground">
+                {source?.kind === "githubIssueState" &&
+                GITHUB_ISSUE_EVENT_HELP[source.event]
+                  ? `${GITHUB_ISSUE_EVENT_HELP[source.event]} `
+                  : ""}
+                {GITHUB_ISSUE_RULES}
               </p>
             ) : comments ? (
               <p className="text-xs text-muted-foreground">

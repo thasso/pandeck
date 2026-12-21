@@ -43,18 +43,22 @@ site, account, issue and any anchor comment; the Slack workspace, user and
 credential source; or the GitHub route and account with the pull request node (a
 CI Watch: the repository ID, and the node when following; a comment Watch for
 one user: also the account ID the username named at proposal, which execution's
-lookup must answer again). Existing Watches are bound by ID and definition/state
-fences. The executor rechecks the grant or approval, the reviewed target and the
-expiry after its asynchronous reads and again before writing. Every Slack and
-GitHub create also requires the card to be still executing. GitHub review,
-review discussion, discussion resolution and pull request comment creates check
-synchronously right before each request leaves, including after a gateway queue
-wait and before a retry, so a revoked grant stops them unsent
-([Agent tools](watches.md#agent-tools)). A pull request comment create's
-proposal checks its caller, target, expiry and cancellation the same way at each
-preview read and after the last, so it makes no card once its caller can't, and
-a damaged comment Watch's resume is refused at proposal. `watch:delete` may be
-granted on a card, not from the inspector's picker.
+lookup must answer again; an issue Watch: the issue node instead, never its
+state, which execution reads again as the baseline). Existing Watches are bound
+by ID and definition/state fences. The executor rechecks the grant or approval,
+the reviewed target and the expiry after its asynchronous reads and again before
+writing. Every Slack and GitHub create, and an issue Watch's resume, also
+requires the card to be still executing. GitHub review, review discussion,
+discussion resolution, pull request comment and issue creates, and an issue
+Watch resume's account proof, check synchronously right before each request
+leaves, including after a gateway queue wait and before a retry, so a revoked
+grant stops them unsent ([Agent tools](watches.md#agent-tools)). A pull request
+comment or issue create's proposal checks its caller, target, expiry and
+cancellation the same way at each preview read and after the last, so it makes
+no card once its caller can't, and a damaged comment or issue Watch's resume is
+refused at proposal. An issue create's card says whether an issue already closed
+at execution prompts the session right away; only a Closed create can ask for
+that. `watch:delete` may be granted on a card, not from the inspector's picker.
 
 A `managedPullRequestMerge` card that confirmed a GitHub merge into the default
 branch offers [Watch the resulting build](watches.md#watch-the-resulting-build)

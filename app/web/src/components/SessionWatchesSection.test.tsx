@@ -948,6 +948,114 @@ it("sends a pull request comment Watch only with an explicit filter, asks for a 
   expect(form.textContent).toContain("your own included");
 });
 
+it("sends an issue Watch closed from now by default, offers an already closed issue only for Closed and keeps its own draft", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return element;
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "issue")?.textContent,
+  ).toBe("GitHub issue closed or reopened");
+  select("source", "github");
+  named("repo")!.value = "acme/pr";
+  select("source", "issue");
+  const event = bySuffix<HTMLSelectElement>("is-event")!;
+  const start = () => bySuffix<HTMLSelectElement>("is-start")!;
+  expect(event.value).toBe("closed");
+  expect(
+    [...event.options].map((option) => [option.value, option.textContent]),
+  ).toEqual([
+    ["closed", "Closed"],
+    ["reopened", "Reopened"],
+  ]);
+  expect(start().value).toBe("now");
+  expect(
+    [...start().options].map((option) => [option.value, option.textContent]),
+  ).toEqual([
+    ["now", "Changes from now"],
+    ["includeCurrent", "Include an issue already closed"],
+  ]);
+  expect(form.textContent).toContain("about every five minutes");
+  expect(form.textContent).toContain("Comments on the issue never count");
+  expect(form.textContent).toContain("An issue, not a pull request");
+  named("name")!.value = "Issue closed";
+  named("prompt")!.value = "Ship the fix notes.";
+  const repo = bySuffix<HTMLInputElement>("is-repo")!;
+  const number = bySuffix<HTMLInputElement>("is-number")!;
+  // The pull request draft never leaks into the issue's.
+  expect(repo.value).toBe("");
+  typeInto(repo, "https://github.com/acme/web/issues/7");
+  typeInto(number, "26242");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(repo.getAttribute("aria-invalid")).toBe("true");
+  typeInto(repo, " acme/web ");
+  typeInto(number, "#26242");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(number.getAttribute("aria-invalid")).toBe("true");
+  expect(repo.getAttribute("aria-invalid")).not.toBe("true");
+  typeInto(number, " 26242 ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubIssueState",
+    name: "Issue closed",
+    repo: "acme/web",
+    number: 26_242,
+    event: "closed",
+    start: "now",
+    frequency: "once",
+    prompt: "Ship the fix notes.",
+  });
+
+  select("is-start", "includeCurrent");
+  expect(form.textContent).toContain("If the issue is already closed");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ event: "closed", start: "includeCurrent" }),
+  );
+  // A reopen can't include the current state: the option goes and the start
+  // falls back to changes from now.
+  select("is-event", "reopened");
+  expect(start().value).toBe("now");
+  expect([...start().options].map((option) => option.value)).toEqual(["now"]);
+  expect(form.textContent).toContain("after a check saw it closed");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubIssueState",
+      event: "reopened",
+      start: "now",
+    }),
+  );
+  // Each source keeps its own draft.
+  select("source", "github");
+  expect(named("repo")!.value).toBe("acme/pr");
+  select("source", "issue");
+  expect(bySuffix<HTMLInputElement>("is-repo")!.value).toBe(" acme/web ");
+  expect(bySuffix<HTMLSelectElement>("is-event")!.value).toBe("reopened");
+});
+
 it("sends a discussion Watch's parsed link fields from now only, refuses another link in place, and states the reply rules", () => {
   render([]);
   act(() => button("Add Watch").click());

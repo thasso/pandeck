@@ -508,6 +508,92 @@ it("shows a one-user comment create's username as entered and the lookup it repe
   );
 });
 
+it.each([
+  ["closed", "includeCurrent", "Closed", "after a check saw it open"],
+  ["reopened", "now", "Reopened", "after a check saw it closed"],
+] as const)(
+  "shows an issue create for %s from %s with its event, baseline and rules, and never a node ID",
+  (event, start, label, help) => {
+    const { before: _before, watchId: _id, ...rest } = body;
+    render(
+      {
+        ...rest,
+        operation: "create",
+        settings: {
+          ...settings,
+          pendingMatch: false,
+          source: {
+            kind: "githubIssueState",
+            repo: "acme/web",
+            number: 26_242,
+            event,
+            start: { kind: start },
+          },
+        },
+      },
+      { title: "Create a Watch" },
+    );
+    const text = host.textContent ?? "";
+    expect(text).toContain("Issueacme/web#26242");
+    expect(text).not.toContain("(requested)");
+    expect(text).toContain(label);
+    expect(text).toContain(help);
+    expect(text).toContain(
+      start === "includeCurrent"
+        ? "Including an issue already closed when approved"
+        : "Changes first seen after approval",
+    );
+    expect(text).toContain("Approving reads the issue");
+    expect(text).toContain("not a pull request");
+    expect(text.includes("approving prompts the session right away")).toBe(
+      start === "includeCurrent",
+    );
+    expect(text).toContain("about every five minutes");
+    expect(text).toContain("grants no authority to comment, close or reopen");
+    expect(text).not.toContain("I_kwDO");
+    expect(
+      host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+        ?.href,
+    ).toBe("https://github.com/acme/web/issues/26242");
+  },
+);
+
+it("shows an issue resume against the state last seen, without a new read, and an unreadable locator without a link", () => {
+  const issue: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    state: "paused",
+    pendingMatch: false,
+    source: {
+      kind: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+      event: "closed",
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render({ ...rest, operation: "resume", watchId: "watch-1", settings: issue });
+  expect(host.textContent).toContain(
+    "Resuming compares the next check with the issue state the Watch last saw",
+  );
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).not.toContain("Approving reads");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: {
+      ...issue,
+      source: { ...issue.source, number: 0 } as typeof issue.source,
+    },
+  });
+  expect(host.textContent).toContain("Unreadable saved locator");
+  expect(host.querySelector('a[href^="https://github.com/"]')).toBeNull();
+});
+
 it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
   const { before: _before, watchId: _id, ...rest } = body;
   const create = (event: "headChanged" | "conflict") =>

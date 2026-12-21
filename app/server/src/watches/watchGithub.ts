@@ -41,6 +41,13 @@
  * request's general comments (`pullRequestComments`) and the account a
  * username names (`userAccountId`); a gateway too old to forward the
  * username read fails it as `unsupported`, never through a broader read.
+ *
+ * An issue's state (`issue`) is one GraphQL read under the same rules,
+ * needing no pull request: guarded at its send with the GraphQL budget,
+ * checked against the proven login, answered only by a literal issue of
+ * exactly that number in exactly that repository, and, with a pin, only by
+ * that same issue node. A number naming a pull request is refused as such;
+ * no pull request is read for it and nothing is shared or kept.
  */
 import {
   GITHUB_API_BASE,
@@ -55,6 +62,7 @@ import {
 } from "../githubClient.ts";
 import {
   githubCommitCiEvidence,
+  githubIssueState,
   githubPullRequestComments,
   githubPullRequestLifecycle,
   githubPullRequestReviewComments,
@@ -64,6 +72,10 @@ import {
   githubUserAccountId,
 } from "../gitHosting.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
+import {
+  GithubIssueRefusal,
+  type GithubIssueObservation,
+} from "../githubIssueEvidence.ts";
 import {
   GithubReviewRefusal,
   type GithubReview,
@@ -191,6 +203,13 @@ const MESSAGES = {
     "GitHub has no user with this username, or the connected account can't see it.",
   userSelf:
     "This username is the GitHub account the Watch checks with. Name another user, or watch all comments.",
+  invalidIssue: "The GitHub issue number isn't valid.",
+  issueEvidence:
+    "GitHub didn't show this issue's state. Check the repository and number, and that the connected account can see the issue.",
+  issuePullRequest:
+    "This number is a pull request, not an issue. Watch it as a pull request instead.",
+  issueReplaced:
+    "This issue number no longer names the issue the Watch was created for. Create a new Watch.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -363,9 +382,26 @@ interface WatchGithub {
     login: string,
     options?: WatchGithubThreadOptions,
   ): Promise<number>;
+  /**
+   * Whether issue `number` (a GraphQL `Int`) of this repository is open or
+   * closed, from one `GITHUB_ISSUE_STATE` read (`githubIssueState`) guarded
+   * at each send with the GraphQL budget and `demand`; no pull request is
+   * read or needed. With `nodeId` (the gateway's node ID grammar), only
+   * that exact issue node counts (`issueReplaced` otherwise). A malformed
+   * number or pin is `invalidIssue` before any send. A pull request of that
+   * number fails as `issuePullRequest`, any answer that does not prove that
+   * issue's state (missing, not visible, moved, malformed, GraphQL errors)
+   * as `issueEvidence`: never closed by default. A fresh copy, never shown;
+   * current when it resolves, assert again synchronously before any effect.
+   */
+  issue(
+    number: number,
+    nodeId?: string,
+    options?: WatchGithubReadOptions,
+  ): Promise<GithubIssueObservation>;
 }
 
-/** How an automatic pull request read or account proof is guarded. */
+/** How an automatic pull request or issue read or account proof is guarded. */
 interface WatchGithubReadOptions {
   /**
    * Runs synchronously before the read and right before it actually leaves
@@ -487,14 +523,16 @@ type WatchGithubRead =
   | "threads"
   | "thread"
   | "prComments"
-  | "user";
+  | "user"
+  | "issue";
 
 /** The GraphQL reads; every other read is REST core. */
 const isGraphqlRead = (what: WatchGithubRead): boolean =>
   what === "threads" ||
   what === "thread" ||
   what === "prComments" ||
-  what === "user";
+  what === "user" ||
+  what === "issue";
 
 function classify(
   err: unknown,
@@ -568,6 +606,17 @@ function classify(
           what === "user" ? "userEvidence" : "prCommentEvidence",
         );
     }
+  if (err instanceof GithubIssueRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "pullRequest":
+        return new WatchGithubError("issuePullRequest");
+      default:
+        return new WatchGithubError("issueEvidence");
+    }
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
@@ -590,7 +639,9 @@ function classify(
                 ? "prCommentEvidence"
                 : what === "user"
                   ? "userEvidence"
-                  : "identity",
+                  : what === "issue"
+                    ? "issueEvidence"
+                    : "identity",
     );
   if (err instanceof GithubHttpError) {
     if (
@@ -1080,6 +1131,44 @@ export function watchGithubBatch(
               ),
             userOptions,
           );
+        },
+        async issue(number, nodeId, readOptions = {}) {
+          if (
+            !isGithubGraphqlNumber(number) ||
+            (nodeId !== undefined && !isGithubThreadId(nodeId))
+          )
+            throw new WatchGithubError("invalidIssue");
+          const { demand } = readOptions;
+          // Refuse before any send, as for a pull request read.
+          assertCurrent();
+          demand?.();
+          let observed: GithubIssueObservation;
+          try {
+            observed = await dispatch(
+              pinned,
+              assertCurrent,
+              "issue",
+              (guard) =>
+                githubIssueState(
+                  pinned,
+                  { owner, repo, number },
+                  threadReadOptions(guard),
+                ),
+              demand,
+            );
+          } catch (err) {
+            if (err instanceof WatchGithubError && err.kind === "account")
+              proof.accountChanged = true;
+            throw err;
+          }
+          assertCurrent();
+          if (nodeId !== undefined && observed.nodeId !== nodeId)
+            throw new WatchGithubError("issueReplaced");
+          return {
+            number: observed.number,
+            nodeId: observed.nodeId,
+            state: observed.state,
+          };
         },
       };
     },

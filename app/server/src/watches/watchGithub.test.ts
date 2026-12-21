@@ -22,6 +22,7 @@ import {
 } from "../githubClient.ts";
 import { REVIEW_THREAD_OF, WATCH_USER } from "../githubGraphqlDocuments.ts";
 import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
+import { GITHUB_ISSUE_STATE } from "../githubIssueEvidence.ts";
 import {
   PULL_REQUEST_COMMENTS,
   type GithubPullRequestComment,
@@ -3139,10 +3140,11 @@ test("gateway: a busy discussion read is retried, guarded again, only while the 
 type DiscussionRoute = "local" | "app" | "pat";
 
 /**
- * A GraphQL read every route case runs: the thread lookup and state, and a
- * comment Watch's general comment list and username read.
+ * A GraphQL read every route case runs: the thread lookup and state, a
+ * comment Watch's general comment list and username read, and an issue's
+ * state.
  */
-type DiscussionRead = "lookup" | "state" | "comments" | "user";
+type DiscussionRead = "lookup" | "state" | "comments" | "user" | "issue";
 
 type ConnectedGithub = Awaited<ReturnType<WatchGithubBatch["connect"]>>;
 
@@ -3157,6 +3159,7 @@ function discussionBody(
   if (query === PULL_REQUEST_COMMENTS)
     return commentsData(60, variables.after, { repo });
   if (query === WATCH_USER) return namedUser();
+  if (query === GITHUB_ISSUE_STATE) return issueState(variables, repo);
   return threadState(false, {}, repo);
 }
 
@@ -3169,8 +3172,10 @@ const discussionFirstBody = (read: DiscussionRead, repo: string) =>
         ? PULL_REQUEST_COMMENTS
         : read === "user"
           ? WATCH_USER
-          : REVIEW_THREAD_OF,
-    { after: null },
+          : read === "issue"
+            ? GITHUB_ISSUE_STATE
+            : REVIEW_THREAD_OF,
+    { after: null, number: ISSUE },
     repo,
   );
 
@@ -3189,6 +3194,8 @@ function discussionRead(
       return github.pullRequestComments(proven);
     case "user":
       return github.userAccountId(proven, NAMED);
+    case "issue":
+      return github.issue(ISSUE, ISSUE_ID);
   }
 }
 
@@ -3200,7 +3207,9 @@ const discussionSuccess = (read: DiscussionRead): unknown =>
       ? false
       : read === "comments"
         ? commentsOf(60)
-        : NAMED_ID;
+        : read === "issue"
+          ? { number: ISSUE, nodeId: ISSUE_ID, state: "open" }
+          : NAMED_ID;
 
 /** The kind a GraphQL answer that proves nothing fails `read` with. */
 const discussionEvidence = (read: DiscussionRead): WatchGithubErrorKind =>
@@ -3210,7 +3219,9 @@ const discussionEvidence = (read: DiscussionRead): WatchGithubErrorKind =>
       ? "threadStateEvidence"
       : read === "comments"
         ? "prCommentEvidence"
-        : "userEvidence";
+        : read === "issue"
+          ? "issueEvidence"
+          : "userEvidence";
 
 /**
  * Sets `route` up under a principal of its own (`tag`): every GraphQL
@@ -3263,7 +3274,7 @@ async function discussionRoute(
 }
 
 const discussionCases = (["local", "app", "pat"] as const).flatMap((route) =>
-  (["lookup", "state", "comments", "user"] as const).map(
+  (["lookup", "state", "comments", "user", "issue"] as const).map(
     (read) => [route, read] as const,
   ),
 );
@@ -4438,3 +4449,611 @@ test.each(
       );
   },
 );
+
+/* ------------------------------- issue state ------------------------------- */
+
+/** An issue number past 16 bits, and its node ID. */
+const ISSUE = 26_242;
+const ISSUE_ID = "I_kwDOIssue26242";
+
+/**
+ * The answer to {@link GITHUB_ISSUE_STATE} for `variables.number`: an open
+ * issue of `repo`, its node fields replaced by `over`.
+ */
+function issueState(
+  variables: Record<string, unknown>,
+  repo = "acme/web",
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    data: {
+      repository: {
+        nameWithOwner: repo,
+        issueOrPullRequest: {
+          __typename: "Issue",
+          id: ISSUE_ID,
+          number: variables.number,
+          state: "OPEN",
+          repository: { nameWithOwner: repo },
+          ...over,
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Local GitHub answering the issue read with `issueReply` (by default an
+ * open issue of the repository asked for); a pull request read or any
+ * other GraphQL query is a 400.
+ */
+function localIssue(
+  issueReply: (variables: Record<string, unknown>) => Reply = (variables) => ({
+    body: issueState(
+      variables,
+      `${String(variables.owner)}/${String(variables.name)}`,
+    ),
+  }),
+): void {
+  reply = async (path, _signal, _url, body) => {
+    if (path === "/user") return defaultReply(path);
+    if (path !== "/graphql")
+      return { status: 400, body: { message: SENTINEL } };
+    const { query, variables } = body as GraphqlBody;
+    if (query === GITHUB_ISSUE_STATE) return issueReply(variables);
+    return { status: 400, body: { message: SENTINEL } };
+  };
+}
+
+test("local: an issue's state is one GraphQL read after the account proof, no pull request read; the exact document and variables, POST, no redirect followed, a fresh minimal copy each time", async () => {
+  let state = "OPEN";
+  localIssue((variables) => ({
+    body: issueState(variables, "ACME/Web", { state, title: SENTINEL }),
+  }));
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const open = await github.issue(ISSUE);
+  expect(open).toEqual({ number: ISSUE, nodeId: ISSUE_ID, state: "open" });
+  state = "CLOSED";
+  // With its pin, only that node counts; read anew, nothing kept.
+  const closed = await github.issue(ISSUE, ISSUE_ID);
+  expect(closed).toEqual({ number: ISSUE, nodeId: ISSUE_ID, state: "closed" });
+  expect(closed).not.toBe(open);
+  expect(JSON.stringify([open, closed])).not.toContain(SENTINEL);
+  expect(paths()).toEqual(["/user", "/graphql", "/graphql"]);
+  const sent = graphqlCalls();
+  for (const call of sent) {
+    expect(call.body).toEqual({
+      query: GITHUB_ISSUE_STATE,
+      variables: { owner: "acme", name: "web", number: ISSUE },
+    });
+    expect(edgeId(call.body)).toBe("graphql.query");
+    expect([call.method, call.redirect, call.auth, call.ifNoneMatch]).toEqual([
+      "POST",
+      "manual",
+      `Bearer ${TOKEN}`,
+      null,
+    ]);
+  }
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("an invalid issue number or pin is refused before any send; no pull request proof is needed or used", async () => {
+  localIssue();
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const before = calls.length;
+  for (const number of [0, -1, 1.5, Number.NaN, 2_147_483_648, 2 ** 53, "7"])
+    expect((await failure(github.issue(number as number))).kind).toBe(
+      "invalidIssue",
+    );
+  for (const pin of ["", "I x", `${ISSUE_ID}\n`, "I".repeat(257), 7, null])
+    expect((await failure(github.issue(ISSUE, pin as string))).kind).toBe(
+      "invalidIssue",
+    );
+  expect(calls).toHaveLength(before);
+  expect(await github.issue(2_147_483_647)).toEqual({
+    number: 2_147_483_647,
+    nodeId: ISSUE_ID,
+    state: "open",
+  });
+  expect(paths()).toEqual(["/user", "/graphql"]);
+});
+
+test("issue answers: a pull request, another repository or number, a moved, missing, replaced or malformed issue, GraphQL errors and odd statuses each fail with a fixed kind after exactly one send; never closed by default", async () => {
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const data = (
+    over: Record<string, unknown> = {},
+    repo = "acme/web",
+  ): unknown => issueState({ number: ISSUE }, repo, over);
+  const cases: [string, Reply, WatchGithubErrorKind, string?][] = [
+    [
+      "pull request",
+      {
+        body: {
+          data: {
+            repository: {
+              nameWithOwner: "acme/web",
+              issueOrPullRequest: { __typename: "PullRequest" },
+            },
+          },
+        },
+      },
+      "issuePullRequest",
+    ],
+    ["another root", { body: data({}, "acme/api") }, "issueEvidence"],
+    [
+      "moved",
+      { body: data({ repository: { nameWithOwner: "acme/new" } }) },
+      "issueEvidence",
+    ],
+    ["another number", { body: data({ number: ISSUE + 1 }) }, "issueEvidence"],
+    [
+      "string number",
+      { body: data({ number: String(ISSUE) }) },
+      "issueEvidence",
+    ],
+    ["lowercase state", { body: data({ state: "closed" }) }, "issueEvidence"],
+    ["null state", { body: data({ state: null }) }, "issueEvidence"],
+    ["bad node ID", { body: data({ id: "I x" }) }, "issueEvidence"],
+    [
+      "missing issue",
+      {
+        body: {
+          data: {
+            repository: { nameWithOwner: "acme/web", issueOrPullRequest: null },
+          },
+        },
+      },
+      "issueEvidence",
+    ],
+    [
+      "not found",
+      {
+        body: {
+          data: { repository: null },
+          errors: [{ type: "NOT_FOUND", message: SENTINEL }],
+        },
+      },
+      "issueEvidence",
+    ],
+    [
+      "partial data",
+      {
+        body: {
+          ...(data({ state: "CLOSED" }) as object),
+          errors: [{ message: SENTINEL }],
+        },
+      },
+      "issueEvidence",
+    ],
+    ["not JSON", { body: `{${SENTINEL}` }, "issueEvidence"],
+    ["202", { status: 202, body: data() }, "issueEvidence"],
+    ["304", { status: 304 }, "failed"],
+    [
+      "redirect",
+      { status: 301, headers: { location: "https://api.github.com/graphql2" } },
+      "failed",
+    ],
+    ["502", { status: 502, body: { message: SENTINEL } }, "failed"],
+    ["401", { status: 401, body: { message: SENTINEL } }, "denied"],
+    [
+      "replaced",
+      { body: data({ id: "I_kwDOOther" }) },
+      "issueReplaced",
+      ISSUE_ID,
+    ],
+    [
+      "pin case",
+      { body: data({ id: ISSUE_ID.toLowerCase() }) },
+      "issueReplaced",
+      ISSUE_ID,
+    ],
+  ];
+  const outcomes = [];
+  for (const [name, answer, , pin] of cases) {
+    localIssue(() => answer);
+    const before = graphqlCalls().length;
+    const error = await failure(github.issue(ISSUE, pin));
+    // One send each: no retry, no redirect followed, no other read.
+    outcomes.push([name, error.kind, graphqlCalls().length - before]);
+  }
+  expect(outcomes).toEqual(cases.map(([name, , kind]) => [name, kind, 1]));
+  expect(paths().filter((path) => path !== "/graphql")).toEqual(["/user"]);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("demand and beforeDispatch guard the issue read at its send with the GraphQL budget: withdrawn or refused, it stays unsent and the caller's error arrives unchanged", async () => {
+  localIssue();
+  const budgets: string[] = [];
+  let refuse: Error | undefined;
+  const github = await watchGithubBatch({
+    beforeDispatch: (_budget, resource) => {
+      budgets.push(resource);
+      if (refuse && resource === "graphql") throw refuse;
+    },
+  }).connect({ owner: "acme", repo: "web" });
+  expect(budgets).toEqual(["core"]);
+
+  // demand runs once before the read and once at its send.
+  const gone = new Error("gone");
+  for (const allowed of [0, 1]) {
+    let runs = 0;
+    const result = await github
+      .issue(ISSUE, undefined, {
+        demand: () => {
+          runs += 1;
+          if (runs > allowed) throw gone;
+        },
+      })
+      .catch((err: unknown) => err);
+    expect([allowed, result]).toEqual([allowed, gone]);
+  }
+  expect(graphqlCalls()).toHaveLength(0);
+  let runs = 0;
+  await github.issue(ISSUE, undefined, { demand: () => void (runs += 1) });
+  expect([runs, graphqlCalls().length]).toEqual([2, 1]);
+  expect(budgets).toEqual(["core", "graphql"]);
+
+  const cooldown = new Error("cooldown");
+  refuse = cooldown;
+  expect(await github.issue(ISSUE).catch((err: unknown) => err)).toBe(cooldown);
+  expect(graphqlCalls()).toHaveLength(1);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("a GraphQL cooldown holds the issue read, never a REST one; an issue answer already in flight still counts after a sibling starts the cooldown", async () => {
+  const reset = Math.floor(Date.now() / 1_000) + 600;
+  localIssue((variables) => ({
+    body: issueState(variables),
+    headers: {
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-reset": String(reset),
+      "x-ratelimit-resource": "graphql",
+    },
+  }));
+  const guard = githubWatchDispatchGuard(Date.now);
+  const github = await watchGithubBatch({ beforeDispatch: guard }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  // The read leaves before the window is known and its answer counts.
+  expect((await github.issue(ISSUE)).state).toBe("open");
+  const held = await github.issue(ISSUE).catch((err: unknown) => err);
+  expect(held).toBeInstanceOf(GithubWatchHold);
+  expect((held as GithubWatchHold).until).toBe(reset * 1_000);
+  expect(graphqlCalls()).toHaveLength(1);
+  // The REST identity budget is untouched: a new batch still proves.
+  await watchGithubBatch({ beforeDispatch: guard }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect(paths().filter((path) => path === "/user")).toHaveLength(2);
+
+  resetGithubWatchCooldown();
+  let cooling = false;
+  localIssue((variables) => {
+    cooling = true;
+    return { body: issueState(variables) };
+  });
+  const sibling = await watchGithubBatch({
+    beforeDispatch: () => {
+      if (cooling) throw new Error("cooldown");
+    },
+  }).connect({ owner: "acme", repo: "web" });
+  expect((await sibling.issue(ISSUE)).state).toBe("open");
+});
+
+test("cancellation and the read's own deadline: an abort as the issue answer arrives refuses it; an aborted batch sends nothing; the read is bounded to 15 seconds", async () => {
+  deliverDespiteAbort = true;
+  const controller = new AbortController();
+  localIssue((variables) => {
+    controller.abort();
+    return { body: issueState(variables) };
+  });
+  const github = await watchGithubBatch({ signal: controller.signal }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(github.issue(ISSUE))).kind).toBe("aborted");
+  expect(graphqlCalls()).toHaveLength(1);
+  expect(github.isCurrent()).toBe(false);
+  expect((await failure(github.issue(ISSUE))).kind).toBe("aborted");
+  expect(graphqlCalls()).toHaveLength(1);
+
+  deliverDespiteAbort = false;
+  const timers: { ms: number; controller: AbortController }[] = [];
+  const timeout = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms: number) => {
+      const timer = new AbortController();
+      timers.push({ ms, controller: timer });
+      return timer.signal;
+    });
+  try {
+    reply = async (path, signal) => {
+      if (path !== "/graphql") return defaultReply(path);
+      return new Promise<Reply>((_resolve, reject) => {
+        signal?.addEventListener(
+          "abort",
+          () => reject(new Error("The operation timed out.")),
+          { once: true },
+        );
+        timers
+          .at(-1)!
+          .controller.abort(new DOMException("timed out", "TimeoutError"));
+      });
+    };
+    const fresh = await watchGithubBatch().connect({
+      owner: "acme",
+      repo: "web",
+    });
+    expect((await failure(fresh.issue(ISSUE))).kind).toBe("failed");
+    expect(timers.map((timer) => timer.ms)).toEqual([15_000, 15_000]);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+test("local: a token replaced while the issue answer is in flight refuses it; restoring the token does not revive the handle, a new batch proves again", async () => {
+  const gate = deferred();
+  localIssue((variables) => ({ body: issueState(variables) }));
+  const inner = reply;
+  reply = async (path, signal, url, body) => {
+    if (path === "/graphql") await gate.promise;
+    return inner(path, signal, url, body);
+  };
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const reading = github.issue(ISSUE);
+  await vi.waitFor(() => expect(graphqlCalls()).toHaveLength(1));
+  updateGithubSettings({ token: OTHER_TOKEN });
+  gate.resolve();
+  expect((await failure(reading)).kind).toBe("changed");
+  updateGithubSettings({ token: TOKEN });
+  expect((await failure(github.issue(ISSUE))).kind).toBe("changed");
+  expect(graphqlCalls()).toHaveLength(1);
+  const fresh = await watchGithubBatch().connect(
+    { owner: "acme", repo: "web" },
+    github.binding,
+  );
+  expect((await fresh.issue(ISSUE, ISSUE_ID)).state).toBe("open");
+});
+
+test("a shared proof: issue reads of one batch prove the route once; a connect whose demand is gone sends nothing of its own, its sibling still reads", async () => {
+  localIssue();
+  const batch = watchGithubBatch();
+  let wanted = true;
+  const gone = new Error("gone");
+  const demand = () => {
+    if (!wanted) throw gone;
+  };
+  const [a, b] = await Promise.all([
+    batch.connect({ owner: "acme", repo: "web" }, undefined, { demand }),
+    batch.connect({ owner: "acme", repo: "api" }),
+  ]);
+  wanted = false;
+  expect(
+    await a.issue(ISSUE, undefined, { demand }).catch((e: unknown) => e),
+  ).toBe(gone);
+  expect((await b.issue(ISSUE + 1)).number).toBe(ISSUE + 1);
+  expect(paths()).toEqual(["/user", "/graphql"]);
+  expect(
+    graphqlCalls().map((call) => (call.body as GraphqlBody).variables),
+  ).toEqual([{ owner: "acme", name: "api", number: ISSUE + 1 }]);
+});
+
+/** The fake edge answering the issue read for `repo`. */
+function edgeIssue(
+  request: GithubGatewayRequest,
+  repo: string,
+  headers: Record<string, string> = {},
+  over: Record<string, unknown> = {},
+): RemoteGithubResult {
+  if (request.path !== "/graphql") return edgeDefault(request);
+  const login = request.credential === "pat" ? "octo-pat" : "octo";
+  const { query, variables } = request.body as GraphqlBody;
+  if (query !== GITHUB_ISSUE_STATE)
+    return {
+      ok: true,
+      answer: { status: 400, headers: {}, body: SENTINEL, login },
+    };
+  return ok(issueState(variables, repo, over), login, headers);
+}
+
+test.each(["app", "pat"] as const)(
+  "gateway (%s lane): the issue read goes through the edge's allowlist as the exact repository read, never tagged and never falling back; its GraphQL budget is the lane's own; a pull request number is refused as such",
+  async (lane) => {
+    await clientMode();
+    const owner = lane === "pat" ? "beta" : "acme";
+    const reset = String(Math.floor(Date.now() / 1_000) + 600);
+    let over: Record<string, unknown> = { state: "CLOSED" };
+    answer = async (request) =>
+      edgeIssue(
+        request,
+        `${owner}/web`,
+        {
+          "x-ratelimit-remaining": lane === "pat" ? "4321" : "4999",
+          "x-ratelimit-reset": reset,
+          "x-ratelimit-resource": "graphql",
+        },
+        over,
+      );
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    expect(await github.issue(ISSUE, ISSUE_ID)).toEqual({
+      number: ISSUE,
+      nodeId: ISSUE_ID,
+      state: "closed",
+    });
+    over = { __typename: "PullRequest" };
+    expect((await failure(github.issue(ISSUE))).kind).toBe("issuePullRequest");
+    const sent = edge.filter((request) => request.path === "/graphql");
+    expect(sent).toHaveLength(2);
+    for (const request of sent) {
+      expect(request).toEqual({
+        method: "POST",
+        path: "/graphql",
+        query: {},
+        body: {
+          query: GITHUB_ISSUE_STATE,
+          variables: { owner, name: "web", number: ISSUE },
+        },
+        ...(lane === "pat" ? { credential: "pat" } : {}),
+      });
+      expect(edgeId(request.body)).toBe("graphql.query");
+    }
+    // Only the proof and the issue reads: no pull request read.
+    expect(edge.map((request) => request.path)).toEqual([
+      "/user",
+      "/graphql",
+      "/graphql",
+    ]);
+    expect(
+      githubGraphqlRateLimit(githubConfigForRepo(owner, "web")!)?.remaining,
+    ).toBe(lane === "pat" ? 4321 : 4999);
+    expect(calls).toEqual([]);
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test("gateway: an issue answer under another login refuses the read even when it failed, ending the batch's currency for its siblings; an edge refusing the read is unsupported, never a local read", async () => {
+  await clientMode();
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? {
+          ok: true,
+          answer: {
+            status: 502,
+            headers: {},
+            body: SENTINEL,
+            login: "mallory",
+          },
+        }
+      : edgeDefault(request);
+  const batch = watchGithubBatch();
+  const github = await batch.connect({ owner: "acme", repo: "web" });
+  const sibling = await batch.connect({ owner: "acme", repo: "api" });
+  expect((await failure(github.issue(ISSUE))).kind).toBe("account");
+  expect(github.isCurrent()).toBe(false);
+  expect(sibling.isCurrent()).toBe(false);
+  const sent = edge.length;
+  // Even once the login is restored, nothing of the batch is sent again.
+  answer = async (request) => edgeIssue(request, "acme/web");
+  expect((await failure(github.issue(ISSUE))).kind).toBe("account");
+  expect((await failure(sibling.issue(ISSUE))).kind).toBe("account");
+  expect(edge).toHaveLength(sent);
+
+  // A successful-looking answer under another login counts for nothing.
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? ok(issueState({ number: ISSUE }), "mallory")
+      : edgeDefault(request);
+  const second = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(second.issue(ISSUE))).kind).toBe("account");
+  expect(second.isCurrent()).toBe(false);
+
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? { ok: false, code: "github_not_allowed" }
+      : edgeDefault(request);
+  const fresh = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(fresh.issue(ISSUE))).kind).toBe("unsupported");
+  expect(fresh.isCurrent()).toBe(true);
+  expect(calls).toEqual([]);
+});
+
+test("gateway: a login change on the lane seen by the issue read ends the proof even once the old login returns; the read stays unsent and a fresh batch proves again", async () => {
+  await clientMode();
+  answer = async (request) => edgeIssue(request, "acme/web");
+  const batch = watchGithubBatch();
+  const github = await batch.connect({ owner: "acme", repo: "web" });
+  const sibling = await batch.connect({ owner: "acme", repo: "api" });
+  const config = githubConfigForRepo("acme", "web")!;
+  answer = async () => ok(user({ login: "mallory" }), "mallory");
+  await githubRequest(config, "GET", "/user");
+  const before = edge.length;
+  expect((await failure(github.issue(ISSUE))).kind).toBe("changed");
+  expect(edge).toHaveLength(before);
+  // Another call answers under the proven login again: still ended.
+  answer = async (request) => edgeIssue(request, "acme/web");
+  await githubRequest(config, "GET", "/user");
+  const restored = edge.length;
+  expect((await failure(github.issue(ISSUE))).kind).toBe("changed");
+  expect((await failure(sibling.issue(ISSUE))).kind).toBe("changed");
+  expect(edge).toHaveLength(restored);
+  const fresh = await watchGithubBatch().connect(
+    { owner: "acme", repo: "web" },
+    github.binding,
+  );
+  expect((await fresh.issue(ISSUE)).state).toBe("open");
+});
+
+test("gateway: a busy issue read is retried, guarded again with demand and the GraphQL budget, only while the route is current and the read still wanted", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let reads = 0;
+  let onBusy = (): void => {
+    updateGithubSettings({ enabled: false });
+  };
+  answer = async (request) => {
+    if (request.path !== "/graphql") return edgeDefault(request);
+    reads += 1;
+    if (reads === 1) {
+      onBusy();
+      return { ok: false, code: "github_busy" };
+    }
+    return edgeIssue(request, "acme/web");
+  };
+  let guards = 0;
+  const options = {
+    beforeDispatch: (_budget: unknown, resource: string) => {
+      if (resource === "graphql") guards += 1;
+    },
+  };
+  const github = await watchGithubBatch(options).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(github.issue(ISSUE))).kind).toBe("changed");
+  expect([reads, guards]).toEqual([1, 1]);
+
+  updateGithubSettings({ enabled: true });
+  reads = 0;
+  guards = 0;
+  let wanted = true;
+  const gone = new Error("gone");
+  onBusy = () => {
+    wanted = false;
+  };
+  const again = await watchGithubBatch(options).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const demand = () => {
+    if (!wanted) throw gone;
+  };
+  expect(
+    await again.issue(ISSUE, undefined, { demand }).catch((e: unknown) => e),
+  ).toBe(gone);
+  expect([reads, guards]).toEqual([1, 1]);
+
+  reads = 0;
+  guards = 0;
+  onBusy = () => {};
+  expect((await again.issue(ISSUE)).state).toBe("open");
+  expect([reads, guards]).toEqual([2, 2]);
+});

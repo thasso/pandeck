@@ -13,9 +13,11 @@ import {
   isJiraMutationItemIndex,
 } from "@assistant/shared/jiraMutation";
 import {
+  githubIssueWatchStartAllowed,
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
+  isGithubIssueWatchNumber,
   isGithubThreadPullNumber,
   isGithubThreadResolutionPullNumber,
   isGithubWatchLogin,
@@ -31,6 +33,10 @@ import {
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
   type GithubCiWatchTarget,
+  type GithubIssueEventRef,
+  type GithubIssueWatchCreate,
+  type GithubIssueWatchEvent,
+  type GithubIssueWatchSource,
   type GithubPullRequestCommentAuthors,
   type GithubPullRequestCommentEventRef,
   type GithubPullRequestCommentWatchCreate,
@@ -222,6 +228,12 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
     return locator
       ? `Resolution of ${locator}`
       : "Discussion resolution with an unreadable saved locator";
+  }
+  if (source.kind === "githubIssueState") {
+    const locator = githubIssueLocator(source);
+    return locator
+      ? `Issue ${locator}`
+      : "Issue with an unreadable saved locator";
   }
   if (source.kind === "githubPullRequestComment") {
     const locator = githubPullRequestCommentLocator(source);
@@ -730,9 +742,11 @@ export function githubThreadReplyMatchRefs(
     threadReplies,
     threadResolution,
     prComments,
+    issue,
     count,
   } = match as Record<string, unknown>;
   if (
+    issue !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -869,9 +883,11 @@ export function githubThreadResolutionMatchRef(
     threadReplies,
     threadResolution,
     prComments,
+    issue,
     count,
   } = match as Record<string, unknown>;
   if (
+    issue !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1041,9 +1057,11 @@ export function githubPullRequestCommentMatchRefs(
     threadReplies,
     threadResolution,
     prComments,
+    issue,
     count,
   } = match as Record<string, unknown>;
   if (
+    issue !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1099,4 +1117,152 @@ export function githubPullRequestCommentMatchRefs(
     });
   }
   return refs;
+}
+
+export const GITHUB_ISSUE_EVENT_LABEL: Record<GithubIssueWatchEvent, string> = {
+  closed: "Closed",
+  reopened: "Reopened",
+};
+
+/** What each issue event counts, as every surface explains it. */
+export const GITHUB_ISSUE_EVENT_HELP: Record<GithubIssueWatchEvent, string> = {
+  closed:
+    "Matches when a check sees the issue closed after a check saw it open, whoever closed it and for whatever reason.",
+  reopened:
+    "Matches when a check sees the issue open after a check saw it closed, whoever reopened it.",
+};
+
+/**
+ * The rules every issue Watch surface states (`docs/watches.md`): a change
+ * between two checks, the observation gap, no comments, no pull requests.
+ */
+export const GITHUB_ISSUE_RULES =
+  "GitHub is checked about every five minutes, so an issue closed and reopened in between, or reopened and closed again, can be missed, and nothing says who changed it or exactly when. Comments on the issue never count, and a pull request’s number is refused. Continuous matches each change a check sees.";
+
+/** The issue event label, or undefined for a value no Watch writes. */
+export function githubIssueEventLabel(event: unknown): string | undefined {
+  return event === "closed" || event === "reopened"
+    ? GITHUB_ISSUE_EVENT_LABEL[event]
+    : undefined;
+}
+
+/** The issue fields of the create form, as typed. */
+export interface GithubIssueWatchDraft {
+  repo: string;
+  number: string;
+  event: GithubIssueWatchEvent;
+  /** includeCurrent only for closed: an issue already closed matches once. */
+  start: GithubIssueWatchCreate["start"];
+}
+
+/**
+ * The issue create fields a draft gives, or the first field that can't be
+ * sent and why. Exactly `owner/repo` and a number GitHub's GraphQL reads as
+ * an `Int`; a link is refused rather than taken apart. `includeCurrent`
+ * only with closed: a reopen needs the Watch to see the issue closed first.
+ */
+export function githubIssueWatchFields(
+  draft: GithubIssueWatchDraft,
+):
+  | Pick<
+      GithubIssueWatchCreate,
+      "source" | "repo" | "number" | "event" | "start"
+    >
+  | { error: string; field: "repo" | "number" | "start" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,9}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubIssueWatchNumber(number))
+    return { field: "number", error: "Enter the issue number." };
+  if (!githubIssueWatchStartAllowed(draft.event, draft.start))
+    return {
+      field: "start",
+      error: "A reopen only counts after the Watch sees the issue closed.",
+    };
+  return {
+    source: "githubIssueState",
+    repo,
+    number,
+    event: draft.event,
+    start: draft.start,
+  };
+}
+
+/**
+ * An issue Watch's `owner/repo#N`, or undefined when a field isn't valid: a
+ * damaged saved locator arrives as empty scalars (`""`, `0`), which must
+ * name nothing.
+ */
+export function githubIssueLocator(
+  source: Pick<GithubIssueWatchSource, "repo" | "number">,
+): string | undefined {
+  const { repo, number } = source;
+  if (!githubWatchRepo(repo) || !isGithubIssueWatchNumber(number)) return;
+  return `${repo}#${number}`;
+}
+
+const ISSUE_REF_KEYS = ["kind", "repo", "number", "event", "current"];
+
+/**
+ * An issue match's ref exactly as a check or create writes it, or
+ * undefined: only `issue` among the ref kinds, a count of exactly 1, and one
+ * ref with exactly its own keys, a valid repository and issue, an event,
+ * and `current` true only for closed. Imported chat origins may be
+ * anything, so nothing else links.
+ */
+export function githubIssueMatchRef(
+  match: unknown,
+): GithubIssueEventRef | undefined {
+  if (!match || typeof match !== "object") return;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    prComments,
+    issue,
+    count,
+  } = match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    threadReplies !== undefined ||
+    threadResolution !== undefined ||
+    prComments !== undefined ||
+    count !== 1 ||
+    !issue ||
+    typeof issue !== "object" ||
+    Array.isArray(issue)
+  )
+    return;
+  const ref = issue as Record<string, unknown>;
+  const keys = Object.keys(ref);
+  if (
+    keys.length !== ISSUE_REF_KEYS.length ||
+    !ISSUE_REF_KEYS.every((key) => keys.includes(key)) ||
+    ref.kind !== "githubIssueState" ||
+    !githubWatchRepo(ref.repo) ||
+    !isGithubIssueWatchNumber(ref.number) ||
+    typeof ref.current !== "boolean" ||
+    !githubIssueWatchStartAllowed(
+      ref.event,
+      ref.current ? "includeCurrent" : "now",
+    )
+  )
+    return;
+  const { repo, number, event, current } =
+    ref as unknown as GithubIssueEventRef;
+  return { kind: "githubIssueState", repo, number, event, current };
 }
