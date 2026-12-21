@@ -24,7 +24,8 @@ export type WatchSource =
   | GithubReviewWatchSource
   | GithubReviewThreadReplyWatchSource
   | GithubReviewThreadResolvedWatchSource
-  | GithubPullRequestCommentWatchSource;
+  | GithubPullRequestCommentWatchSource
+  | GithubIssueWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -519,6 +520,77 @@ export function githubIssueCommentHref(
   return `${pull}#issuecomment-${commentId}`;
 }
 
+/**
+ * The change a GitHub issue Watch waits for: `closed` is a check seeing the
+ * issue closed after the Watch saw it open, `reopened` the reverse.
+ */
+export type GithubIssueWatchEvent = "closed" | "reopened";
+
+export const GITHUB_ISSUE_WATCH_EVENTS: readonly GithubIssueWatchEvent[] = [
+  "closed",
+  "reopened",
+];
+
+/** An issue number an issue Watch can read: a positive GraphQL `Int`. */
+export function isGithubIssueWatchNumber(value: unknown): value is number {
+  return isGithubWatchNumber(value) && value <= GITHUB_GRAPHQL_INT_MAX;
+}
+
+/**
+ * Whether an issue Watch for `event` may start at `start`: `now` always,
+ * `includeCurrent` only for `closed`, so an issue already closed when the
+ * Watch is created can match at once. An open issue never matches
+ * `reopened` at creation: a reopen counts only after a check saw it closed.
+ */
+export function githubIssueWatchStartAllowed(
+  event: unknown,
+  start: unknown,
+): boolean {
+  return (
+    (event === "closed" || event === "reopened") &&
+    (start === "now" || (start === "includeCurrent" && event === "closed"))
+  );
+}
+
+/**
+ * One issue on GitHub.com, by its exact repository and number, never a pull
+ * request: a check sees only whether it is open or closed, about every five
+ * minutes, so a close and reopen between two checks is never seen.
+ */
+export interface GithubIssueWatchSource {
+  kind: "githubIssueState";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  event: GithubIssueWatchEvent;
+  start: { kind: "now" } | { kind: "includeCurrent" };
+}
+
+/**
+ * The one change an issue Watch observed. `current` means the issue was
+ * already closed when the Watch was created with `includeCurrent`; otherwise
+ * a check saw the opposite state before this one. Nothing says who changed
+ * it or when; the link is built locally ({@link githubIssueHref}).
+ */
+export interface GithubIssueEventRef {
+  kind: "githubIssueState";
+  repo: string;
+  number: number;
+  event: GithubIssueWatchEvent;
+  current: boolean;
+}
+
+/** The issue's page on GitHub.com, only for a valid locator. */
+export function githubIssueHref(
+  repo: unknown,
+  number: unknown,
+): string | undefined {
+  const locator = githubWatchRepo(repo);
+  if (!locator || !isGithubIssueWatchNumber(number)) return;
+  return `https://github.com/${locator.owner}/${locator.repo}/issues/${number}`;
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -640,6 +712,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -650,6 +723,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -660,6 +734,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -670,6 +745,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       /**
@@ -684,6 +760,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       /**
@@ -698,6 +775,7 @@ export type WatchEventRefs =
       reviews?: never;
       threadResolution?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -709,6 +787,7 @@ export type WatchEventRefs =
       reviews?: never;
       threadReplies?: never;
       prComments?: never;
+      issue?: never;
     }
   | {
       /**
@@ -723,6 +802,19 @@ export type WatchEventRefs =
       reviews?: never;
       threadReplies?: never;
       threadResolution?: never;
+      issue?: never;
+    }
+  | {
+      /** One observed close or reopen; its batch's `count` is always 1. */
+      issue: GithubIssueEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -768,7 +860,8 @@ export interface WatchSummary {
         GithubReviewThreadResolvedWatchSource,
         "kind" | "repo" | "number" | "rootCommentId"
       >
-    | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">;
+    | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">
+    | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -961,6 +1054,26 @@ export type GithubPullRequestCommentWatchCreate = WatchCreateSettings & {
     | { authors: "user"; authorLogin: string }
   );
 
+/**
+ * A GitHub.com issue close or reopen Watch on the GitHub integration's own
+ * route for the repository. The server proves the account and that the
+ * number names an issue, never a pull request, and reads its state as the
+ * baseline when the Watch is created, never at a proposal.
+ */
+export interface GithubIssueWatchCreate extends WatchCreateSettings {
+  source: "githubIssueState";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  event: GithubIssueWatchEvent;
+  /**
+   * `includeCurrent` lets an issue already closed match at once; only
+   * `closed` takes it ({@link githubIssueWatchStartAllowed}).
+   */
+  start: GithubIssueWatchSource["start"]["kind"];
+}
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
@@ -969,7 +1082,8 @@ export type WatchCreate =
   | GithubReviewWatchCreate
   | GithubReviewThreadReplyWatchCreate
   | GithubReviewThreadResolvedWatchCreate
-  | GithubPullRequestCommentWatchCreate;
+  | GithubPullRequestCommentWatchCreate
+  | GithubIssueWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

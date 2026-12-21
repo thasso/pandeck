@@ -19,6 +19,7 @@ import {
 } from "../githubGraphqlDocuments.ts";
 import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
 import { PULL_REQUEST_COMMENTS } from "../githubPullRequestCommentEvidence.ts";
+import { GITHUB_ISSUE_STATE } from "../githubIssueEvidence.ts";
 import {
   githubJson,
   startGithubFake,
@@ -602,6 +603,12 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
       gql(WATCH_USER, { login }),
     ],
   ),
+  // Issue Watches: one issue's state is an ordinary repository read, as
+  // `githubIssueState` sends it; no new id.
+  ...[1, 26_242, 2_147_483_647].map((number): [string, Request] => [
+    "graphql.query",
+    gql(GITHUB_ISSUE_STATE, { owner: OWNER, name: REPO, number }),
+  ]),
 ];
 
 test("every allowlist entry accepts what gitHosting sends, and every id is covered", () => {
