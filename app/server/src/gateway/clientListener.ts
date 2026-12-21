@@ -172,6 +172,7 @@ import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
 import { githubCoverage } from "./githubCoverage.ts";
 import { createForgejoApi, type ForgejoApiLimits } from "./forgejoApi.ts";
+import { createCoderApi } from "./coderApi.ts";
 import {
   createPushTickets,
   gitPushRefusal,
@@ -375,6 +376,8 @@ export interface ClientListenerOptions {
    * answers `forgejo_not_configured`.
    */
   forgejoBaseUrl?: string;
+  /** The pinned origin for Coder workspace management, not for enrollment. */
+  coderDeploymentUrl?: string;
   /**
    * The edge's `context7` and `braveSearch` switches (Task-1609) and its
    * `tempo` switch (Task-1608), read once at edge start from the page's
@@ -494,6 +497,8 @@ interface ClientListenerDeps {
    * name still the instance's; no entry passes it.
    */
   forgejoApiEndpoint?: TokenEndpoint | undefined;
+  /** Tests only: moves the connection, not the Coder origin. */
+  coderEndpoint?: TokenEndpoint | undefined;
   /** Test seam: `forgejo.api`'s other bounds; no entry passes it. */
   forgejoApiLimits?: Partial<ForgejoApiLimits> | undefined;
   /**
@@ -529,6 +534,8 @@ export interface RunningClientListener {
    * and the gateway page both use.
    */
   readonly userOperations: UserOperations;
+  /** Internal Coder reads. No client protocol or edge tool dispatch here. */
+  readonly coderApi: ReturnType<typeof createCoderApi>;
   /** Adds or replaces a user's account and tells its clients. */
   putAccount(account: UserAccountRecord): void;
   /** Removes an account, revokes its leases and tells its clients. */
@@ -1054,6 +1061,8 @@ export async function startClientListener(
     slackUserTokens,
     forgejoBaseUrl,
     forgejoEndpoint: deps.forgejoApiEndpoint,
+    coderDeploymentUrl: options.coderDeploymentUrl,
+    coderEndpoint: deps.coderEndpoint,
     keyedServices,
     apiKeyEndpoints: deps.apiKeyEndpoints,
     now,
@@ -1083,6 +1092,14 @@ export async function startClientListener(
             )
             .catch(() => log(`client ${client.id} logins.event: failed`));
     },
+    log,
+  });
+
+  const coderApi = createCoderApi({
+    deploymentUrl: options.coderDeploymentUrl,
+    endpoint: deps.coderEndpoint,
+    vault: deps.vault,
+    users: userOperations,
     log,
   });
 
@@ -2584,6 +2601,7 @@ export async function startClientListener(
     registry,
     machinePool,
     userOperations,
+    coderApi,
     putAccount,
     removeAccount,
     accountsChanged,

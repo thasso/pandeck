@@ -378,6 +378,7 @@ const scans = new Map(
     resolve(SRC_ROOT, "../../shared/openAiCompatibleModels.ts"),
     resolve(SRC_ROOT, "../../shared/accountRanking.ts"),
     resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
+    resolve(SRC_ROOT, "../../shared/gatewayUi.ts"),
   ].map((file) => [relative(SRC_ROOT, file), scanModule(file)]),
 );
 
@@ -469,6 +470,8 @@ const GATEWAY_ALLOWED = new Set([
   // The `/models` entry mapper Pandeck's Test and the page's discovery share
   // (Task-1617).
   "../../shared/openAiCompatibleModels.ts",
+  // The Coder proposal/reply contract is an import-free shared leaf.
+  "../../shared/gatewayUi.ts",
   // Exact byte matching for credential echoes in collected answers.
   "credentialEcho.ts",
   "errors.ts",
@@ -519,6 +522,11 @@ test("the gateway reaches no server state", () => {
     pending.push(...(scans.get(target)?.imports ?? []));
   }
   assert.deepEqual([...reached].sort(), [...GATEWAY_ALLOWED].sort());
+  for (const [module, scan] of modules)
+    assert.ok(
+      !scan.valueImports.has("../../shared/gatewayUi.ts"),
+      `${module} must import only Coder types from gatewayUi`,
+    );
   // The ranking Pandeck and the gateway share imports nothing, not even a
   // type, so it can never pull server code into the gateway's closure.
   assert.deepEqual(
@@ -587,6 +595,16 @@ const GATEWAY_EDGE = [
   "clientListener",
   "clientMethods",
   "clientRegistry",
+  // Task-1695: only the edge probes Coder identity, projects reads and sends workspace actions.
+  "coderActions",
+  "coderApi",
+  "coderConfig",
+  "coderHttp",
+  "coderProjection",
+  "coderProposal",
+  "coderReads",
+  "coderRequest",
+  "coderToken",
   // Edge-owned compatible accounts: lane, fences, vault key record (Task-1610).
   "compatAccounts",
   // The page's bounded `/models` discovery, refused on a credential echo

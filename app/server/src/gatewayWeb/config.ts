@@ -45,6 +45,8 @@ export interface GatewayWebConfig {
    * browser.
    */
   coder?: CoderPreset;
+  /** Pinned Coder workspace HTTPS origin, independent of Google enrollment. */
+  coderWorkspaces?: { url: string };
   /**
    * "Connect GitHub" (Task-1445): the GitHub App's client id, the only key.
    * The App's secret and key stay with the vault (`--integrations-config`).
@@ -496,6 +498,25 @@ function forgejoPreset(value: unknown): ForgejoPreset | undefined {
   return { baseUrl };
 }
 
+function coderWorkspacePreset(value: unknown): { url: string } | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    refuse("coderWorkspaces must be an object");
+  const raw = value as Record<string, unknown>;
+  if (Object.keys(raw).some((key) => key !== "url"))
+    refuse("coderWorkspaces takes only url");
+  // Check spelling before URL can normalize away a path, empty query or userinfo.
+  const url = raw.url;
+  if (
+    typeof url === "string" &&
+    /^https:\/\/[^/?#@\s\\\p{Cc}]+\/?(?![\s\S])/iu.test(url)
+  ) {
+    const parsed = URL.parse(url);
+    if (parsed && parsed.port !== "0") return { url: parsed.origin };
+  }
+  refuse("coderWorkspaces.url must be an HTTPS origin");
+}
+
 function githubPreset(value: unknown): GithubPreset | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -583,6 +604,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
   const slack = slackPreset(raw.slack);
   const issuer = text(oidc.issuer, "oidc.issuer");
   const coder = coderPreset(raw.coder, issuer);
+  const coderWorkspaces = coderWorkspacePreset(raw.coderWorkspaces);
   const github = githubPreset(raw.github);
   const githubPersonalTokens =
     raw.githubPersonalTokens === undefined ? false : raw.githubPersonalTokens;
@@ -618,6 +640,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     ...(atlassian ? { atlassian } : {}),
     ...(slack ? { slack } : {}),
     ...(coder ? { coder } : {}),
+    ...(coderWorkspaces ? { coderWorkspaces } : {}),
     ...(github ? { github } : {}),
     githubPersonalTokens,
     ...(google ? { google } : {}),
