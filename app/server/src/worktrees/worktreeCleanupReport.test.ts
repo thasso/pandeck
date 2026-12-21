@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   renameSync,
   symlinkSync,
   writeFileSync,
@@ -19,7 +20,9 @@ import type {
 import type { GitHostingProvider } from "../gitHosting.ts";
 import { deferred } from "../test/fakeLoginHoldLink.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "cleanup-report-"));
+// Worker scripts match Git's absolute paths, including on macOS with an
+// aliased temp directory.
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), "cleanup-report-")));
 process.env.ASSISTANT_CWD = tmp;
 process.env.ASSISTANT_BACKGROUND_FETCH = "0";
 const { inspectWorktreeCleanup, CleanupReportBusyError } =

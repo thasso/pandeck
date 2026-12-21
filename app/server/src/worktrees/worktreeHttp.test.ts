@@ -12,6 +12,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,7 +29,8 @@ vi.mock("../harnesses/oneShot.ts", async (original) => ({
   runOneShot: vi.fn(),
 }));
 
-const tmp = mkdtempSync(join(tmpdir(), "worktree-http-test-"));
+// Worker scripts match Git's absolute paths, not a temp directory alias.
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), "worktree-http-test-")));
 process.env.ASSISTANT_CWD = tmp;
 
 const { handleWorktreeApi } = await import("./worktreeHttp.ts");
