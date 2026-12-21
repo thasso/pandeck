@@ -317,12 +317,13 @@ export function webAccounts(operations: UserOperations): GatewayWebAccounts {
 
 /** A seam refusal as the page's fixed code; anything else rethrown. */
 function settingsRefusal(err: unknown): never {
-  if (err instanceof UserOperationRefusal)
+  if (err instanceof UserOperationRefusal) {
     throw err.code === "unknown_client" ||
       err.code === "limit_reached" ||
       err.code === "unknown_request"
       ? new ClientsRefusal(err.code)
       : new IntegrationsRefusal(err.code);
+  }
   throw err;
 }
 
@@ -538,6 +539,14 @@ function webIntegrations(
         .then(browserForgejo, settingsRefusal),
     clearForgejo: (userId) =>
       operations.clearForgejoToken(userId).catch(settingsRefusal),
+    coder: {
+      status: (userId, options) =>
+        operations.coderStatus(userId, options).catch(settingsRefusal),
+      set: (userId, token) =>
+        operations.setCoderToken(userId, token).catch(settingsRefusal),
+      clear: (userId) =>
+        operations.clearCoderToken(userId).catch(settingsRefusal),
+    },
     apiKeyStatus: (service, userId, options) =>
       operations
         .apiKeyStatus(service, userId, options)
@@ -853,6 +862,9 @@ export async function startEdge(
       // Task-1607: the one Forgejo instance `forgejo.api` sends a token to,
       // read here once; a change needs an edge restart.
       ...(ui?.forgejo ? { forgejoBaseUrl: ui.forgejo.baseUrl } : {}),
+      ...(ui?.coderWorkspaces
+        ? { coderDeploymentUrl: ui.coderWorkspaces.url }
+        : {}),
       // Task-1609: Context7 and Brave Search by key only with the page's
       // switches, read here once; a change needs an edge restart. Task-1608:
       // Tempo likewise, whose key `tempo.api` forwards.
@@ -915,6 +927,14 @@ export async function startEdge(
               vault: { githubToken: gateway.githubToken },
             }),
           ),
+          coder: {
+            async call(userId, input, signal) {
+              const answer = await edge.coderApi.call(userId, input, signal);
+              if (answer.ok && answer.op === "status")
+                throw new Error("Coder connection uses the integration port");
+              return answer;
+            },
+          },
           clients: webClients(edge.userOperations),
           requests: webRequests(gateway.requests),
           tools: webTools(edge),
