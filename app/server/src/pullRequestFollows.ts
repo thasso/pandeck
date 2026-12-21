@@ -22,10 +22,10 @@
  * newer-format file turns the store read-only rather than being replaced, and
  * the store never crashes the build that reads it.
  *
- * Updates are small read-modify-write steps on the in-memory store, each
- * persisted atomically (tmp + rename) — so an abandoned build still running
- * beside its successor interleaves its changes instead of overwriting the
- * other's whole view.
+ * Updates are synchronous read-modify-write steps. On a writable store the
+ * file is replaced atomically before either cached map changes. Automatic
+ * observations and retirements still work in memory on a read-only store;
+ * an unfollow that cannot be recorded fails.
  */
 import { copyFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -146,8 +146,8 @@ interface FollowState {
   follows: Map<string, PullRequestFollowRecord>;
   unfollowed: Map<string, UnfollowRecord>;
   /**
-   * Why the file may not be written: it could not be read, or it is a newer
-   * format. Memory still works for this process.
+   * Why the file may not be written. Automatic changes still work in memory
+   * for this process, but a user cannot unfollow.
    */
   readOnly?: string;
 }
@@ -438,8 +438,8 @@ function normalizeUnfollow(value: unknown): UnfollowRecord | undefined {
 
 /* --------------------------------- writing -------------------------------- */
 
-function persist(state: FollowState): void {
-  if (state.readOnly) return;
+function persist(state: FollowState): boolean {
+  if (state.readOnly) return false;
   const stored: StoredFollows = {
     version: STORE_VERSION,
     follows: [...state.follows.values()],
@@ -447,13 +447,32 @@ function persist(state: FollowState): void {
   };
   try {
     followsFile.write(stored);
+    return true;
   } catch (err) {
-    // Memory keeps serving this process; the next change tries again.
     console.warn(
       "[pull-requests] failed to persist follow records:",
       errorText(err),
     );
+    return false;
   }
+}
+
+function copyState(state: FollowState): FollowState {
+  // Writers replace records rather than mutating them.
+  return {
+    ...state,
+    follows: new Map(state.follows),
+    unfollowed: new Map(state.unfollowed),
+  };
+}
+
+function commitChanges(state: FollowState, next: FollowState): boolean {
+  // Only automatic writers reach here on a read-only store. Update the loaded
+  // state rather than `memory` so an unreadable file is still retried on load.
+  if (!state.readOnly && !persist(next)) return false;
+  state.follows = next.follows;
+  state.unfollowed = next.unfollowed;
+  return true;
 }
 
 /* ----------------------------------- API ---------------------------------- */
@@ -714,26 +733,27 @@ export function observePullRequestFollows(
 ): void {
   if (!observations.length) return;
   const state = load();
+  const next = copyState(state);
   let changed = false;
   for (const observation of observations) {
     const { identity, pull, at, viewer } = observation;
     const key = viewerKey(identity, viewer);
     if (key === null || !boundToViewer(pull, viewer)) continue;
-    const existing = state.follows.get(key);
+    const existing = next.follows.get(key);
     if (existing) {
-      const next = observed(existing, observation);
-      if (next !== existing) {
-        state.follows.set(key, next);
+      const updated = observed(existing, observation);
+      if (updated !== existing) {
+        next.follows.set(key, updated);
         changed = true;
       }
       continue;
     }
-    const unfollow = state.unfollowed.get(key);
+    const unfollow = next.unfollowed.get(key);
     if (unfollow && !newSinceUnfollow(unfollow, pull, at)) {
       // Track the request flag of newer reads, so a request cleared and then
       // made again counts as new evidence.
       if (at > unfollow.seenAt) {
-        state.unfollowed.set(key, {
+        next.unfollowed.set(key, {
           ...unfollow,
           seenAt: at,
           requested: pull.reviewRequested,
@@ -743,17 +763,17 @@ export function observePullRequestFollows(
       continue;
     }
     if (!qualifiesForFollow(pull)) continue;
-    state.unfollowed.delete(key);
-    state.follows.set(key, observed(undefined, observation));
+    next.unfollowed.delete(key);
+    next.follows.set(key, observed(undefined, observation));
     changed = true;
   }
   const horizon = Date.now() - UNFOLLOW_RETENTION_MS;
-  for (const [key, entry] of state.unfollowed)
+  for (const [key, entry] of next.unfollowed)
     if (entry.seenAt < horizon) {
-      state.unfollowed.delete(key);
+      next.unfollowed.delete(key);
       changed = true;
     }
-  if (changed) persist(state);
+  if (changed) commitChanges(state, next);
 }
 
 /**
@@ -801,29 +821,31 @@ export function retirePullRequestFollows(
     ended.set(key, Math.max(readAt, ended.get(key) ?? readAt));
   }
   const state = load();
+  const next = copyState(state);
   let changed = false;
-  for (const [key, follow] of state.follows) {
+  for (const [key, follow] of next.follows) {
     const readAt = ended.get(followKey(follow));
     if (readAt !== undefined && readIsCurrentFor(follow, readAt)) {
-      state.follows.delete(key);
+      next.follows.delete(key);
       changed = true;
     }
   }
-  for (const [key, unfollow] of state.unfollowed) {
+  for (const [key, unfollow] of next.unfollowed) {
     const readAt = ended.get(followKey(unfollow));
     if (readAt !== undefined && readAt >= unfollow.seenAt) {
-      state.unfollowed.delete(key);
+      next.unfollowed.delete(key);
       changed = true;
     }
   }
-  if (changed) persist(state);
+  if (changed) commitChanges(state, next);
 }
 
 /**
  * Stop following one pull request because you asked — your follow only:
  * another account's, or any while no account is proven, is not yours to end.
  * Remembers the newest read and review the follow knew, so only something
- * newer follows it again. `false` = you had no follow.
+ * newer follows it again. `false` means you had no follow. Throws if the
+ * unfollow cannot be written.
  */
 export function unfollowPullRequest(
   identity: PullRequestFollowIdentity,
@@ -835,12 +857,15 @@ export function unfollowPullRequest(
   const state = load();
   const follow = state.follows.get(key);
   if (!follow) return false;
-  state.follows.delete(key);
+  if (state.readOnly)
+    throw new Error("Follow records are read-only; still following.");
+  const next = copyState(state);
+  next.follows.delete(key);
   const reviewedAt = later(
     follow.reviewedAt,
     reviewTimeOf(follow.viewerReview),
   );
-  state.unfollowed.set(key, {
+  next.unfollowed.set(key, {
     projectId: follow.projectId,
     provider: follow.provider,
     repositoryKey: follow.repositoryKey,
@@ -851,7 +876,8 @@ export function unfollowPullRequest(
     requested: follow.requested,
     ...(reviewedAt !== undefined ? { reviewedAt } : {}),
   });
-  persist(state);
+  if (!commitChanges(state, next))
+    throw new Error("Could not save the unfollow; still following.");
   return true;
 }
 
