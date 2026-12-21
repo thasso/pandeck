@@ -36,6 +36,7 @@ import {
   GITHUB_API_FAILURES,
   GIT_CREDENTIAL_FAILURES,
   LOGIN_CLEAR_MINOR,
+  SCHEDULE_WAKE_MINOR,
   PREPARE_ANSWER_MAX_BYTES,
   TEMPO_API_MINOR,
   TOOLS_CHANGED_MINOR,
@@ -72,6 +73,13 @@ import {
   INTEGRATION_STATUS_MINOR,
   SETTINGS_FAILURES,
   SETTINGS_MINOR,
+  decodeScheduleWakeSet,
+  decodeScheduleWakeSetAnswer,
+  decodeScheduleWakeAttended,
+  decodeScheduleWakeAttendedAnswer,
+  decodeScheduleWakeRelease,
+  decodeScheduleWakeReleaseAnswer,
+  decodeScheduleWakeProbe,
   decodeSettingsEventsFrame,
   decodeSettingsItems,
   decodeSettingsItemsAnswer,
@@ -137,9 +145,124 @@ describe("tool card payloads (1.21)", () => {
   });
 });
 
+describe("Schedule wake (1.23)", () => {
+  const bootId = "a0".repeat(16);
+  const buildId = "11111111-1111-4111-8111-111111111111";
+  test("minor and exact JSON requests", () => {
+    expect(SCHEDULE_WAKE_MINOR).toBe(23);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.22", SCHEDULE_WAKE_MINOR),
+    ).toBe(false);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.23", SCHEDULE_WAKE_MINOR),
+    ).toBe(true);
+    for (const dueAtMs of [null, 0, Number.MAX_SAFE_INTEGER])
+      expect(decodeScheduleWakeSet({ json: { bootId, dueAtMs } })).toEqual({
+        bootId,
+        dueAtMs,
+      });
+    for (const dueAtMs of [
+      1.01,
+      Infinity,
+      "1",
+      undefined,
+      Number.MAX_SAFE_INTEGER + 1,
+    ])
+      invalidParams(() => decodeScheduleWakeSet({ json: { bootId, dueAtMs } }));
+    invalidParams(() =>
+      decodeScheduleWakeSet({
+        json: { bootId, dueAtMs: null, workspaceId: buildId },
+      }),
+    );
+    for (const id of ["A".repeat(32), `${bootId}\n`, "123", null])
+      invalidParams(() => decodeScheduleWakeAttended({ json: { bootId: id } }));
+    expect(decodeScheduleWakeAttended({ json: { bootId } })).toEqual({
+      bootId,
+    });
+    invalidParams(() =>
+      decodeScheduleWakeAttended({ json: { bootId, clientId: "someone" } }),
+    );
+    expect(decodeScheduleWakeRelease({ json: { bootId, buildId } })).toEqual({
+      bootId,
+      buildId,
+    });
+    invalidParams(() =>
+      decodeScheduleWakeRelease({ json: { bootId, buildId: "manual" } }),
+    );
+    invalidParams(() =>
+      decodeScheduleWakeRelease({
+        json: { bootId, buildId },
+        text: { body: "extra" },
+      }),
+    );
+    expect(decodeScheduleWakeProbe({ json: {} })).toBeUndefined();
+    invalidParams(() => decodeScheduleWakeProbe({ json: { bootId } }));
+    invalidParams(() =>
+      decodeScheduleWakeProbe({
+        json: {},
+        byteParts: { junk: [new Uint8Array(0)] },
+      }),
+    );
+  });
+
+  test("closed answers include only the outcome, IDs and instants", () => {
+    const answer = {
+      support: "available",
+      stored: true,
+      scheduledStart: { buildId, dueAtMs: 2000, attended: false },
+      lastWake: {
+        dueAtMs: 20,
+        outcome: "failed",
+        code: "coder_not_stopped",
+        workspaceStatus: "dormant",
+      },
+    };
+    expect(decodeScheduleWakeSetAnswer({ json: answer })).toEqual(answer);
+    const locked = {
+      stored: true,
+      support: "unavailable",
+      reason: "vault_unavailable",
+    };
+    expect(decodeScheduleWakeSetAnswer({ json: locked })).toEqual(locked);
+    for (const value of [
+      { ...locked, reason: "unknown" },
+      { ...answer, reason: "rebind_needed" },
+      { support: "unavailable", stored: false },
+      { ...answer, token: "canary" },
+      { ...answer, lastWake: { ...answer.lastWake, code: "CANARY" } },
+      {
+        ...answer,
+        lastWake: { ...answer.lastWake, workspaceStatus: "CANARY" },
+      },
+      { ...answer, scheduledStart: { ...answer.scheduledStart, bootId } },
+    ])
+      expect(() => decodeScheduleWakeSetAnswer({ json: value })).toThrow();
+    expect(
+      decodeScheduleWakeAttendedAnswer({ json: { applied: false } }),
+    ).toEqual({ applied: false });
+    expect(() =>
+      decodeScheduleWakeAttendedAnswer({ json: { applied: "true" } }),
+    ).toThrow();
+    expect(
+      decodeScheduleWakeReleaseAnswer({ json: { released: true } }),
+    ).toEqual({ released: true });
+    expect(
+      decodeScheduleWakeReleaseAnswer({ json: { refused: "not_owner" } }),
+    ).toEqual({ refused: "not_owner" });
+    expect(() =>
+      decodeScheduleWakeReleaseAnswer({ json: { refused: "CANARY" } }),
+    ).toThrow();
+    expect(() =>
+      decodeScheduleWakeReleaseAnswer({
+        json: { refused: "used", released: true },
+      }),
+    ).toThrow();
+  });
+});
+
 describe("the version", () => {
-  test("is 1.21; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.22");
+  test("is 1.23; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.23");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -163,6 +286,8 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.19")).toBe(true);
     expect(compatible("gateway-client/1.20")).toBe(true);
     expect(compatible("gateway-client/1.21")).toBe(true);
+    expect(compatible("gateway-client/1.22")).toBe(true);
+    expect(compatible("gateway-client/1.23")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);

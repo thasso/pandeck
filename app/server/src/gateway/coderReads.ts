@@ -19,7 +19,24 @@ export function coderReads(
   json: (path: string, body?: string) => Promise<unknown>,
   ownerId: string,
 ) {
+  async function namedWorkspace(name: string) {
+    // Exact owner-scoped lookup, never a partial name or a paginated list.
+    const row = coderObject(
+      await json(
+        `/api/v2/users/${ownerId}/workspace/${name}?include_deleted=false`,
+      ),
+    );
+    if (row.owner_id !== ownerId) refuse("coder_not_owner");
+    if (
+      !isCoderId(row.id) ||
+      typeof row.name !== "string" ||
+      row.name.toLowerCase() !== name.toLowerCase()
+    )
+      refuse("coder_unexpected");
+    return row.id;
+  }
   return {
+    namedWorkspace,
     async workspace(workspaceId: string): Promise<Workspace> {
       const row = coderObject(await json(`/api/v2/workspaces/${workspaceId}`));
       if (row.owner_id !== ownerId) refuse("coder_not_owner");
@@ -50,23 +67,13 @@ export function coderReads(
       return row.template_id;
     },
     async requireUnusedName(name: string) {
-      // Exact existence check. A paginated owner:me list cannot prove absence.
-      const value = await json(
-        `/api/v2/users/${ownerId}/workspace/${name}?include_deleted=false`,
-      ).catch((error: unknown) => {
+      try {
+        await namedWorkspace(name);
+      } catch (error) {
         if (error instanceof CoderRefusal && error.code === "coder_gone")
-          return undefined;
+          return;
         throw error;
-      });
-      if (value === undefined) return;
-      const row = coderObject(value);
-      if (row.owner_id !== ownerId) refuse("coder_not_owner");
-      if (
-        !isCoderId(row.id) ||
-        typeof row.name !== "string" ||
-        row.name.toLowerCase() !== name.toLowerCase()
-      )
-        refuse("coder_unexpected");
+      }
       refuse("coder_name_taken");
     },
     async buildParameters(workspace: Workspace) {
