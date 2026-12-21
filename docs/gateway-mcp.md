@@ -218,9 +218,9 @@ All four examples use the server name `pandeck-gateway`, port 8795 and
 
 Every example also raises the harness's time limit to 300 s. The gateway answers
 each call in one JSON response, after the tool has finished, and allows a call
-up to 155 s (`confluence_download_attachment` may take 150 s); a file answer
-then has up to 120 s more to arrive. Most tools finish in seconds, but a client
-with a 60 s limit would cut off the slow ones.
+up to 155 s (`confluence_download_attachment` and `jira_download_attachment` may
+take 150 s); a file answer then has up to 120 s more to arrive. Most tools
+finish in seconds, but a client with a 60 s limit would cut off the slow ones.
 
 #### Claude Code
 

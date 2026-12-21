@@ -79,6 +79,7 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["jira_get_issue", "read", "jira:read"],
       ["jira_search_issues", "read", "jira:read"],
       ["jira_lookup", "read", "jira:read"],
+      ["jira_download_attachment", "read", "jira:read"],
       ["confluence_search", "read", "confluence:read"],
       ["confluence_get_page", "read", "confluence:read"],
       ["confluence_lookup", "read", "confluence:read"],
@@ -710,11 +711,13 @@ test("the two enriched Google reads extend /mcp's bound; other Google reads stay
 test("the /mcp bound counts only the tools /mcp lists: a file tool without file.mcp is left out (P7b N2a)", () => {
   const writes = EDGE_TOOLS.filter((tool) => !tool.file);
   const download = EDGE_TOOLS.filter((tool) => tool.file);
-  // The Confluence, GitHub and Drive downloads, all 150 s (Task-1566,
-  // Task-1576), and the Slack file read, 150 s without file.mcp (Task-1614).
+  // The Jira, Confluence, GitHub and Drive downloads, all 150 s (Task-1704,
+  // Task-1566, Task-1576), and the Slack file read, 150 s without file.mcp
+  // (Task-1614).
   assert.deepEqual(
     download.map((tool) => tool.name),
     [
+      "jira_download_attachment",
       "confluence_download_attachment",
       "slack_file_read",
       "github_download_file",

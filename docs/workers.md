@@ -2936,7 +2936,17 @@ path above.
   `repository` of 1 to 201 characters, `path` of 1 to 4,096, `ref` null or 1 to
   255, `sha` 40 lowercase hex characters, `size` a safe integer and `lfsPointer`
   a boolean, and nothing else; it stages the bytes under source `github` and
-  answers `githubDownloadResult`, the twin's result. `google_drive_download`
+  answers `githubDownloadResult`, the twin's result. `jira_download_attachment`
+  (Task-1704), listed with `actionKey: "jira:read"` and the same `file` shape
+  (50 MiB default, cap 100 MiB, `JIRA_FILE_MAX_BYTES`), joins `gateway-jira`
+  under the local tool's definition (`jiraAttachments.ts`, class `local`). Its
+  adapter checks the edge's text exactly: `status: "saved_attachment"` and an
+  `attachment` of exactly `id` (a numeric Jira id), `filename` (at most 512
+  characters), `mimeType` and `author` (null or at most 255), `size` (null or a
+  safe integer) and `created` (null or at most 64), and nothing else; it stages
+  the bytes under source `jira` and answers the local tool's result, so local
+  and client mode agree field for field and byte for byte
+  (`tools/jira/jiraDownloadOracle.test.ts`). `google_drive_download`
   (Task-1576), listed with `actionKey: "google:drive_download"` and
   `file: {limitParam: "maxDownloadBytes", defaultBytes, maxBytes}` (50 MiB
   default, cap 100 MiB, `GOOGLE_DRIVE_FILE_MAX_BYTES`), joins `gateway-google`
@@ -3063,10 +3073,10 @@ path above.
   Jira, Confluence and Google tools are not offered in client mode; their
   gateway groups replace them. The edge lists its file tools, and sends file
   answers, to every `gateway-client/1.x` peer whatever version it announced: a
-  peer before 1.2 sees `confluence_download_attachment`, `github_download_file`
-  and `google_drive_download` but cannot take their answers. A Pandeck from
-  before P7a drops the entry at admission (it is not a mapped read), so only
-  other pre-1.2 clients see a tool they cannot use.
+  peer before 1.2 sees `confluence_download_attachment`, `github_download_file`,
+  `jira_download_attachment` and `google_drive_download` but cannot take their
+  answers. A Pandeck from before P7a drops the entry at admission (it is not a
+  mapped read), so only other pre-1.2 clients see a tool they cannot use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3689,9 +3699,10 @@ The edge runs integration tools for its clients' users (Task-1397, M22): a tool
 host and a standalone MCP endpoint, three Jira read tools: `jira_get_issue`,
 plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
-(Task-1439), four file tools, `confluence_download_attachment` (Task-1441),
-`github_download_file` (Task-1566), `google_drive_download` (Task-1576, below)
-and `slack_file_read` (Task-1614, below), four Slack read tools: `slack_search`,
+(Task-1439), five file tools, `jira_download_attachment` (Task-1704, below),
+`confluence_download_attachment` (Task-1441), `github_download_file`
+(Task-1566), `google_drive_download` (Task-1576, below) and `slack_file_read`
+(Task-1614, below), four Slack read tools: `slack_search`,
 `slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
 eleven GitHub read tools (Task-1449, below), `github_list_notifications` on the
 user's personal access token and the `/mcp`-only `github_get_ref_checks`
@@ -3779,7 +3790,23 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   part of Jira's body reaches the caller. Over OAuth, `jira_lookup kind=sprints`
   needs the Jira Software scopes in the default list (Task-1439 P1), so it works
   for a grant made after the user signs in with Atlassian again; a grant from
-  before that keeps being refused.
+  before that keeps being refused. `jira_lookup kind=attachments` (Task-1704)
+  reads at most 4 MiB of the issue's JSON; a longer list answers the fixed "The
+  attachment list is larger than the 4 MiB read limit; nothing was listed."
+  (`docs/jira-tempo.md` "Attachments").
+- **Jira attachment download** (Task-1704, `gatewayTools/jiraDownload.ts`).
+  `jira_download_attachment` runs the local tool's core (`jiraAttachments.ts`)
+  with its schema and description: action key `jira:read`, integration
+  `atlassian`, the file deadline of 150 s, and
+  `file: {limitParam: "maxBytes", defaultBytes: 50 MiB, maxBytes: 100 MiB}`. The
+  id must be digits before the credential is read; the metadata read is bounded
+  at 256 KiB, a declared size over E is refused before the content request, and
+  both paths come from the id alone. It answers
+  `{status: "saved_attachment", attachment}` with the file beside it. Failures
+  are fixed texts in `JIRA_DOWNLOAD_TEXT`: invalid id, not found or not visible
+  (404), the credential remedy (401/403), over the limit naming `maxBytes` and
+  `ctx.maxFileCap`, metadata over its read, or failed; none quotes Jira's body,
+  a file name or a URL. Registered right after `jira_lookup`.
 - **Jira mutation core** (Task-1463). The prepare (`jiraMutate.ts`) and apply
   (`jiraMutateApply.ts`) halves of `jira_mutate_issue`, with `jiraRank.ts`,
   `jiraSprint.ts`, `jiraPermissions.ts` and the typed errors in
@@ -4939,20 +4966,22 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   failure's effects as `possible` unless it says `none`.
 - **File answers** (`gateway-client/1.2`, Task-1441 P7a). A file tool's
   descriptor declares `file: {limitParam, defaultBytes, maxBytes}`, which
-  `tools.list` carries: `confluence_download_attachment` (`maxBytes`, 50 MiB
-  default, 100 MiB cap, a 150 s deadline), `github_download_file` (`maxBytes`,
-  25 MiB default, 100 MiB cap, a 150 s deadline), `google_drive_download`
-  (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a 150 s deadline) and
-  `slack_file_read` (`maxDownloadBytes`, 10 MiB default, 20 MiB cap, a 150 s
-  deadline, client link only). Its `tools.call` answers one of three shapes: a
-  file, `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly
-  one byte stream `file` (`size` its length, `sha256` its lowercase hex digest);
-  a plain success, `{ok: true, text}` with no stream; or a failure. A client
-  reads a file only with `decodeFileAnswer`, chosen by the tool it called and
-  never by the reply, and refuses any stream on another call's answer. A file
-  tool runs on `/mcp` only with `file.mcp` ("`/mcp` file results" below), under
-  its `/mcp` limits; one without it is left out of the `/mcp` listing and a call
-  answers "No such tool." before any vault read. The host's file path, in order:
+  `tools.list` carries: `jira_download_attachment` (`maxBytes`, 50 MiB default,
+  100 MiB cap, a 150 s deadline), `confluence_download_attachment` (`maxBytes`,
+  50 MiB default, 100 MiB cap, a 150 s deadline), `github_download_file`
+  (`maxBytes`, 25 MiB default, 100 MiB cap, a 150 s deadline),
+  `google_drive_download` (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a
+  150 s deadline) and `slack_file_read` (`maxDownloadBytes`, 10 MiB default, 20
+  MiB cap, a 150 s deadline, client link only). Its `tools.call` answers one of
+  three shapes: a file, `{ok: true, text, file: {name, mimeType, size, sha256}}`
+  with exactly one byte stream `file` (`size` its length, `sha256` its lowercase
+  hex digest); a plain success, `{ok: true, text}` with no stream; or a failure.
+  A client reads a file only with `decodeFileAnswer`, chosen by the tool it
+  called and never by the reply, and refuses any stream on another call's
+  answer. A file tool runs on `/mcp` only with `file.mcp` ("`/mcp` file results"
+  below), under its `/mcp` limits; one without it is left out of the `/mcp`
+  listing and a call answers "No such tool." before any vault read. The host's
+  file path, in order:
   - a caller that cannot report when its answer has left (no `onSettled`) is
     answered `failed` before anything else;
   - the call's E comes from the spec in effect, `file` in client mode and
@@ -4983,14 +5012,16 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   client's connection, so a client that stops reading cannot hold the permit. A
   client connection takes messages of at most 2 MiB (4 MiB buffered, 8 partial,
   256 served). Download failures are fixed texts chosen by error type, HTTP
-  status or reason, never by a message (`gatewayTools/confluenceDownload.ts`).
+  status or reason, never by a message (`gatewayTools/confluenceDownload.ts`,
+  `gatewayTools/jiraDownload.ts`).
 
 - **`/mcp` file results** (Task-1441 P7b; `gatewayTools/mcpFileResult.ts`,
-  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment`,
-  `github_download_file` and `google_drive_download` are listed with their own
-  description and limit text (`file.mcp`) and answer the file inside the
-  `tools/call` result: no `gateway-client` wire changes, and the client listing
-  never carries `file.mcp`.
+  `gatewayTools/mcp.ts`). On `/mcp`, `jira_download_attachment`,
+  `confluence_download_attachment`, `github_download_file` and
+  `google_drive_download` are listed with their own description and limit text
+  (`file.mcp`) and answer the file inside the `tools/call` result: no
+  `gateway-client` wire changes, and the client listing never carries
+  `file.mcp`.
   - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
     (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
     it before any classification, and an over-limit call answers P7a's text with
@@ -5014,7 +5045,11 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
     `{status: "downloaded_file", file: {id, name, mimeType, size, modifiedTime}, exportMimeType, sourceBytes}`
     (never a link, owner or parent), its `uri`
     `pandeck-gateway://google/drive/<file id>`, and its media type the file's or
-    the export's.
+    the export's. `jira_download_attachment`'s projection is
+    `{status: "downloaded_attachment", attachment: {id, filename, mimeType, size, created}}`
+    (never the author, a URL, path or session field), its `uri`
+    `pandeck-gateway://jira/attachment/<attachment id>`, and its media type the
+    attachment's own, else the download's `Content-Type`.
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
     the answer is a fixed 500 "Internal error." with no file byte. The body is

@@ -423,10 +423,11 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
   // The downloads are listed with their `/mcp` form (Task-1441 P7b,
-  // Task-1566 github_download_file, Task-1576 google_drive_download);
-  // Google's five reads (Task-1574) and the Gmail archive (Task-1576);
-  // GitHub's notifications and /mcp-only ref checks (Task-1551 B1).
-  assert.equal(tools.length, 34);
+  // Task-1566 github_download_file, Task-1576 google_drive_download,
+  // Task-1704 jira_download_attachment); Google's five reads (Task-1574) and
+  // the Gmail archive (Task-1576); GitHub's notifications and /mcp-only ref
+  // checks (Task-1551 B1).
+  assert.equal(tools.length, 35);
   // Every tool but the write tools (Task-1463, Task-1576) is read-only.
   const writes = new Set([
     "jira_mutate_issue",
@@ -443,7 +444,7 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   assert.deepEqual(
     (lookup.inputSchema.properties as Record<string, { enum?: string[] }>).kind!
       .enum,
-    ["fields", "projects", "users", "issueLinkTypes", "sprints"],
+    ["fields", "projects", "users", "issueLinkTypes", "sprints", "attachments"],
   );
   onIssue = (url) =>
     Promise.resolve(
@@ -493,6 +494,7 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "jira_get_issue",
       "jira_search_issues",
       "jira_lookup",
+      "jira_download_attachment",
       "confluence_search",
       "confluence_get_page",
       "confluence_lookup",

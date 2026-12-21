@@ -924,6 +924,93 @@ test("the edge's real GitHub download is accepted as a file tool: github:read, m
     assert.deepEqual(acceptRemoteTools([variant]), [], label);
 });
 
+/** The edge's real Jira download entry (Task-1704 PR-A), as listed. */
+const edgeJiraDownload = (): Record<string, unknown> => {
+  const listed = createEdgeTools({ log: () => {} })
+    .host.list(() => true)
+    .find((entry) => entry.name === "jira_download_attachment");
+  assert.ok(listed);
+  return JSON.parse(JSON.stringify(listed)) as Record<string, unknown>;
+};
+
+/** The route contract's numbers: 50 MiB default, 100 MiB at most. */
+const JIRA_FILE_LIMITS = {
+  limitParam: "maxBytes",
+  defaultBytes: 52_428_800,
+  maxBytes: 104_857_600,
+};
+
+test("the edge's real Jira download is accepted as a file tool: jira:read, maxBytes, 104857600 at most (Task-1704 A12)", () => {
+  const entry = edgeJiraDownload();
+  assert.deepEqual(entry.file, JIRA_FILE_LIMITS);
+  assert.deepEqual(acceptRemoteTools([entry]), [
+    {
+      name: "jira_download_attachment",
+      effect: "read",
+      actionKey: "jira:read",
+      product: "jira",
+      file: JIRA_FILE_LIMITS,
+    },
+  ]);
+  const variants: Array<[string, Record<string, unknown>]> = [
+    ["a write", { ...entry, effect: "write" }],
+    ["the write key", { ...entry, actionKey: "jira:write" }],
+    ["another product's key", { ...entry, actionKey: "confluence:read" }],
+    ["no file", { ...entry, file: undefined }],
+    [
+      "another limit argument",
+      {
+        ...entry,
+        file: { ...JIRA_FILE_LIMITS, limitParam: "maxDownloadBytes" },
+      },
+    ],
+    [
+      "maxBytes one past 104857600",
+      { ...entry, file: { ...JIRA_FILE_LIMITS, maxBytes: 104_857_601 } },
+    ],
+    [
+      "defaultBytes one past 104857600",
+      {
+        ...entry,
+        file: {
+          ...JIRA_FILE_LIMITS,
+          maxBytes: 104_857_601,
+          defaultBytes: 104_857_601,
+        },
+      },
+    ],
+    [
+      "defaultBytes over maxBytes",
+      {
+        ...entry,
+        file: { ...JIRA_FILE_LIMITS, maxBytes: 10, defaultBytes: 11 },
+      },
+    ],
+  ];
+  for (const [label, variant] of variants)
+    assert.deepEqual(acceptRemoteTools([variant]), [], label);
+  // The cap itself is inside.
+  assert.deepEqual(
+    acceptRemoteTools([
+      {
+        ...entry,
+        file: {
+          limitParam: "maxBytes",
+          maxBytes: 104_857_600,
+          defaultBytes: 104_857_600,
+        },
+      },
+    ]).map((tool) => "file" in tool && tool.file),
+    [
+      {
+        limitParam: "maxBytes",
+        maxBytes: 104_857_600,
+        defaultBytes: 104_857_600,
+      },
+    ],
+  );
+});
+
 /** The edge's real Slack file read entry (Task-1614), as listed. */
 const edgeSlackFileRead = (): Record<string, unknown> => {
   const listed = createEdgeTools({ log: () => {} })

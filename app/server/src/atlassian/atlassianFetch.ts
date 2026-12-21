@@ -209,11 +209,21 @@ async function strictResponseText(
     const text = await boundedText(reader, maxBytes + 1);
     if (Buffer.byteLength(text) > maxBytes) {
       if (!res.ok) return "";
-      throw new Error("Atlassian response exceeds the read limit.");
+      throw new AtlassianReadLimitError();
     }
     return text;
   } finally {
     await reader.cancel().catch(() => undefined);
+  }
+}
+
+/**
+ * A strict read's body ran past `maxResponseBytes`. The body was cancelled
+ * unparsed; a caller that bounds a read may answer it with its own refusal.
+ */
+export class AtlassianReadLimitError extends Error {
+  constructor() {
+    super("Atlassian response exceeds the read limit.");
   }
 }
 

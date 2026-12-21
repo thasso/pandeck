@@ -1,5 +1,5 @@
 import type { ApprovalCard } from "@assistant/shared";
-import { defineAgentTool } from "../../mcp/tool.ts";
+import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import { getJiraToolConfig } from "../../jiraSettings.ts";
 import {
   createApproval,
@@ -23,6 +23,16 @@ import {
   updateCustomFieldProfile,
   type JiraCustomFieldProfile,
 } from "../../jiraFieldCache.ts";
+import {
+  JIRA_ATTACHMENT_MAX_BYTES,
+  JIRA_DOWNLOAD_DEFAULT_BYTES,
+  JIRA_DOWNLOAD_DESCRIPTION,
+  JIRA_DOWNLOAD_LABEL,
+  JIRA_DOWNLOAD_SCHEMA,
+  JIRA_DOWNLOAD_SEARCH_HINT,
+  downloadJiraAttachment,
+  type JiraDownloadParams,
+} from "../../jiraAttachments.ts";
 import {
   JIRA_LOOKUP_DESCRIPTION,
   lookupParamsSchema,
@@ -51,6 +61,7 @@ import {
   type SearchIssuesParams,
 } from "../../jiraSearch.ts";
 import { errorText } from "../../errors.ts";
+import { stageSessionAttachment } from "../../sessionAttachments.ts";
 import { applyOnGateway } from "../gateway/remoteApply.ts";
 import { GATEWAY_ROUTE } from "../gateway/remoteWriteRules.ts";
 import { resolveUserNames } from "../../jiraUsers.ts";
@@ -236,6 +247,47 @@ export const jiraLookupTool = defineAgentTool<LookupParams>({
   },
 });
 
+/** `maxBytes` within `[1, JIRA_ATTACHMENT_MAX_BYTES]`, the default when absent. */
+function downloadLimit(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value))
+    return JIRA_DOWNLOAD_DEFAULT_BYTES;
+  return Math.min(JIRA_ATTACHMENT_MAX_BYTES, Math.max(1, Math.trunc(value)));
+}
+
+export const jiraDownloadAttachmentTool = defineAgentTool<JiraDownloadParams>({
+  name: "jira_download_attachment",
+  label: JIRA_DOWNLOAD_LABEL,
+  description: JIRA_DOWNLOAD_DESCRIPTION,
+  searchHint: JIRA_DOWNLOAD_SEARCH_HINT,
+  parameters: JIRA_DOWNLOAD_SCHEMA,
+  async execute(params, ctx) {
+    const config = getJiraToolConfig();
+    const { metadata, bytes, contentType } = await downloadJiraAttachment(
+      config,
+      params.attachmentId,
+      downloadLimit(params.maxBytes),
+      ctx.signal,
+    );
+    const staged = stageSessionAttachment(ctx.session.sessionId, {
+      name: metadata.filename || metadata.id,
+      mimeType: metadata.mimeType ?? contentType ?? "",
+      bytes,
+      source: "jira",
+    });
+    return jsonResult({
+      status: "saved_attachment",
+      attachment: metadata,
+      sessionAttachment: {
+        id: staged.id,
+        name: staged.name,
+        mimeType: staged.mimeType,
+        size: staged.size,
+        path: staged.path,
+      },
+    });
+  },
+});
+
 /**
  * @payload JiraIssueMutationDisplay
  * @purpose Structured approval proposal/result for Jira creates, Markdown content, fields, transitions, comments, and native links.
@@ -340,6 +392,7 @@ export const assistantJiraTools = [
   jiraGetIssueTool,
   jiraSearchIssuesTool,
   jiraLookupTool,
+  jiraDownloadAttachmentTool,
   jiraMutateIssueTool,
 ];
 

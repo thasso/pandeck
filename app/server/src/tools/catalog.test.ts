@@ -879,6 +879,98 @@ describe("client mode: the gateway's Jira tools (Task-1398)", () => {
     assert.ok(!active("assistant").has("jira_get_issue"));
     assert.ok(!active("assistant").has("jira_other"));
   });
+
+  // A14 (Task-1704 PR-A): the download, deferred after jira_lookup, local.
+  test("locally the download sits in the deferred Jira group right after jira_lookup, local and out of Plan", () => {
+    for (const persona of PERSONAS) {
+      const group = toolGroupsFor(persona).find((g) => g.id === "jira");
+      if (!group) continue;
+      assert.equal(group.loading, "deferred");
+      const names = group.tools.map((t) => t.name);
+      assert.equal(
+        names.indexOf("jira_download_attachment"),
+        names.indexOf("jira_lookup") + 1,
+        persona,
+      );
+      const download = group.tools.find(
+        (t) => t.name === "jira_download_attachment",
+      )!;
+      assert.equal(download.sideEffects, "local");
+      assert.equal(download.label, "Jira: Download Attachment");
+      const all = agentToolsFor(persona).map((t) => t.name);
+      assert.ok(
+        !modeGatedActiveToolNames(
+          "plan",
+          agentToolsFor(persona),
+          new Set(all),
+        ).has("jira_download_attachment"),
+        persona,
+      );
+    }
+    assert.ok(
+      toolGroupsFor("assistant").some((g) => g.id === "jira"),
+      "the assistant has the Jira group",
+    );
+  });
+
+  test("a download listed with its file limits joins the gateway group as the local tool, local and out of Plan; without them it is refused", () => {
+    const file = {
+      limitParam: "maxBytes",
+      defaultBytes: 52_428_800,
+      maxBytes: 104_857_600,
+    };
+    uninstall = installRemoteToolPort({
+      callFile: () => Promise.reject(new Error("unused")),
+      uploads: {
+        open: () => Promise.reject(new Error("unused")),
+        put: () => Promise.reject(new Error("unused")),
+        release: () => {},
+      },
+      call: () => Promise.reject(new Error("unused")),
+      prepare: () => Promise.reject(new Error("unused")),
+      apply: () => Promise.reject(new Error("unused")),
+    });
+    applyListing(
+      acceptRemoteTools([
+        listed("jira_lookup"),
+        { ...listed("jira_download_attachment"), file },
+      ]),
+    );
+    for (const persona of PERSONAS) {
+      const group = toolGroupsFor(persona).find((g) => g.id === "gateway-jira");
+      assert.ok(group, persona);
+      assert.deepEqual(
+        group.tools.map((t) => [t.name, t.sideEffects]),
+        [
+          ["jira_lookup", "none"],
+          ["jira_download_attachment", "local"],
+        ],
+        persona,
+      );
+      const download = group.tools.find(
+        (t) => t.name === "jira_download_attachment",
+      )!;
+      assert.equal(download.label, "Jira: Download Attachment");
+      assert.notEqual(
+        download.description,
+        "jira_download_attachment on the gateway.",
+      );
+      const names = agentToolsFor(persona).map((t) => t.name);
+      assert.ok(
+        !modeGatedActiveToolNames(
+          "plan",
+          agentToolsFor(persona),
+          new Set(names),
+        ).has("jira_download_attachment"),
+        persona,
+      );
+    }
+    // Without its file limits the name is never read as a read tool.
+    assert.deepEqual(
+      acceptRemoteTools([listed("jira_download_attachment")]),
+      [],
+    );
+  });
 });
 
 describe("client mode: the gateway's Slack tools (Task-1455)", () => {

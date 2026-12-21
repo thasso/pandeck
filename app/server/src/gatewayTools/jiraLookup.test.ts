@@ -21,6 +21,12 @@ import {
   projectsLookupPayload,
   usersLookupPayload,
 } from "../test/jiraReadFixtures.ts";
+import {
+  attachmentsLookupPayload,
+  issueAttachmentsBody,
+  paddedJson,
+  rawAttachment,
+} from "../test/jiraAttachmentFixtures.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import { createToolHost, type ToolCaller } from "./host.ts";
 import { EDGE_TOOLS } from "./tools.ts";
@@ -559,4 +565,71 @@ test("the deadline or the caller's abort ends every read, and nothing follows", 
       assert.equal(seen.length, count, `${label}: no request after the end`);
       assertSignals(seen);
     }
+});
+
+// A4 (Task-1704): the edge answers kind=attachments with the page the local
+// tool answers (`tools/jira/jiraTools.test.ts`), both held to the fixture's
+// hand-written payload.
+test("kind=attachments answers the local tool's page through one bounded read with the signal", async () => {
+  const seen = stubJiraFetch((request) =>
+    request.path === "/rest/api/3/issue/OPS-1"
+      ? json(issueAttachmentsBody())
+      : undefined,
+  );
+  assert.deepEqual(
+    await lookup({ kind: "attachments", issue: "OPS-1", maxResults: 2 }),
+    { ok: true, text: JSON.stringify(attachmentsLookupPayload(FAKE.site)) },
+  );
+  assert.deepEqual(
+    seen.map((request) => [request.path, request.query]),
+    [["/rest/api/3/issue/OPS-1", { fields: "attachment" }]],
+  );
+  assert.equal(seen[0]!.auth, BASIC);
+  assertSignals(seen);
+});
+
+test("kind=attachments without an issue answers its fixed text and sends nothing", async () => {
+  const seen = stubJiraFetch();
+  assert.deepEqual(await lookup({ kind: "attachments" }), {
+    ok: false,
+    code: "tool_error",
+    message:
+      "kind=attachments requires issue (an issue key or id, e.g. OPS-73).",
+  });
+  assert.equal(seen.length, 0);
+});
+
+test("an attachment list over 4 MiB answers the fixed text, no marker in it or the log", async () => {
+  const MARK = "MARKER-a4-51c0";
+  const body = paddedJson(
+    {
+      key: "OPS-1",
+      fields: {
+        attachment: [
+          rawAttachment("10001", {
+            filename: `${MARK}.pdf`,
+            content: `https://${MARK}.invalid/x`,
+          }),
+        ],
+      },
+    },
+    4 * 1024 * 1024 + 1,
+  );
+  stubJiraFetch((request) =>
+    request.path === "/rest/api/3/issue/OPS-1" ? new Response(body) : undefined,
+  );
+  const { host: edge, lines } = host();
+  const answer = await edge.call(
+    "jira_lookup",
+    { kind: "attachments", issue: "OPS-1" },
+    tokenCaller(),
+  );
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message:
+      "The attachment list is larger than the 4 MiB read limit; nothing was listed.",
+  });
+  assert.ok(lines.length > 0);
+  for (const line of lines) assert.ok(!line.includes(MARK), line);
 });

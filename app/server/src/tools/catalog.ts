@@ -247,6 +247,7 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   jira_get_issue: "none",
   jira_search_issues: "none",
   jira_lookup: "none",
+  jira_download_attachment: "local",
   jira_mutate_issue: "external",
   confluence_search: "none",
   confluence_get_page: "none",
