@@ -226,6 +226,19 @@ test("the pull read maps state once, and answers null for an empty body", async 
   expect(await readPullRequest(config, ref, 5)).toBeNull();
 });
 
+test.each([undefined, "future-state", 23])(
+  "GitHub detail refuses lifecycle %s",
+  async (state) => {
+    answer(
+      json({ number: 5, title: "T", html_url: "u", state, merged: false }),
+    );
+    const pull = await readPullRequest(config, ref, 5);
+    expect(() => githubPullRequestState(pull!)).toThrow(
+      expect.objectContaining({ name: "PullRequestStateUnknownError" }),
+    );
+  },
+);
+
 test("only a write's own HTTP rejection is typed; the message is unchanged", async () => {
   const upstream = {
     message: "Validation failed",

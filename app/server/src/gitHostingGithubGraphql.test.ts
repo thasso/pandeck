@@ -14,6 +14,7 @@ vi.mock("./githubSettings.ts", async (importActual) => ({
   getGithubToolConfig: vi.fn(),
 }));
 import {
+  PullRequestStateUnknownError,
   hostingProviderFor,
   type GitHostingProvider,
   type RemoteRepoRef,
@@ -790,6 +791,159 @@ test("a full branch page crowded by forks falls back to the REST lookup", async 
     review: null,
   });
 });
+
+function branchNode(state: unknown, owner = "acme") {
+  return {
+    number: 12,
+    title: "test pull",
+    url: `https://github.com/${owner}/repo/pull/12`,
+    state,
+    headRepository: { nameWithOwner: `${owner}/repo` },
+  };
+}
+
+const branchTarget = (branch: string) => ({ branch, headSha: null });
+
+test("GitHub GraphQL still projects explicit CLOSED, ignoring a fork's unknown state", async () => {
+  const calls = stubFetch(() => ({
+    data: {
+      repository: {
+        b0: {
+          nodes: [branchNode("FUTURE_STATE", "fork"), branchNode("CLOSED")],
+          pageInfo: { hasNextPage: false },
+        },
+      },
+    },
+  }));
+  const [answer] = await githubProvider(ref, config).branchStatuses!([
+    branchTarget("alpha"),
+  ]);
+  assert.equal(answer?.pr?.state, "closed");
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    ["/graphql"],
+  );
+});
+
+// A batch never answers partially, but its error preserves which branch
+// actually reported a lifecycle we could not read.
+test.each([
+  "healthy",
+  "malformed page",
+  "REST outage",
+  "REST unknown lifecycle",
+  "same branch REST outage",
+])(
+  "GitHub preserves unknown lifecycle evidence beside %s",
+  async (scenario) => {
+    const rawState = "SOMETHING_NEW";
+    const restFailure = new Error("HTTP 502 " + "x".repeat(2048));
+    const calls = stubFetch((request) => {
+      if (request.path !== "/graphql") {
+        if (scenario !== "REST unknown lifecycle") throw restFailure;
+        return [
+          {
+            number: 31,
+            title: "REST pull",
+            state: rawState,
+            html_url: "https://github.com/acme/repo/pull/31",
+            head: { ref: "beta", repo: { full_name: "acme/repo" } },
+          },
+        ];
+      }
+      return {
+        data: {
+          repository: {
+            b0: {
+              nodes:
+                scenario === "same branch REST outage"
+                  ? [branchNode(rawState), branchNode("OPEN", "fork")]
+                  : [branchNode(rawState)],
+              pageInfo: { hasNextPage: scenario === "same branch REST outage" },
+            },
+            b1: scenario.startsWith("REST")
+              ? {
+                  nodes: [branchNode("OPEN", "fork")],
+                  pageInfo: { hasNextPage: true },
+                }
+              : {
+                  nodes: [branchNode("CLOSED")],
+                  ...(scenario === "malformed page"
+                    ? {}
+                    : { pageInfo: { hasNextPage: false } }),
+                },
+          },
+        },
+      };
+    });
+    await assert.rejects(
+      githubProvider(ref, config).branchStatuses!([
+        branchTarget("alpha"),
+        branchTarget("beta"),
+      ]),
+      (error: unknown) => {
+        assert.ok(error instanceof PullRequestStateUnknownError);
+        assert.deepEqual(
+          error.branches,
+          scenario === "REST unknown lifecycle" ? ["alpha", "beta"] : ["alpha"],
+        );
+        assert.ok(!error.message.includes(rawState));
+        assert.ok(error.message.length < 512);
+        if (scenario === "healthy" || scenario === "REST unknown lifecycle")
+          assert.equal(error.cause, undefined);
+        else if (scenario === "malformed page")
+          assert.match(String(error.cause), /without page information/);
+        else assert.equal(error.cause, restFailure);
+        return true;
+      },
+    );
+    assert.deepEqual(
+      calls.map((call) => call.path),
+      scenario.includes("REST")
+        ? ["/graphql", "/repos/acme/repo/pulls"]
+        : ["/graphql"],
+    );
+  },
+);
+
+test.each([true, false])(
+  "GitHub stops issuing chunks on ordinary failure (prior unknown: %s)",
+  async (hasUnknown) => {
+    let requests = 0;
+    const outage = new Error("HTTP 502");
+    stubFetch(() => {
+      if (++requests > 1 || !hasUnknown) throw outage;
+      return {
+        data: {
+          repository: Object.fromEntries(
+            Array.from({ length: 10 }, (_, index) => [
+              `b${index}`,
+              {
+                nodes: [branchNode(index === 0 ? null : "CLOSED")],
+                pageInfo: { hasNextPage: false },
+              },
+            ]),
+          ),
+        },
+      };
+    });
+    const targets = Array.from({ length: 21 }, (_, index) =>
+      branchTarget(`feature-${index}`),
+    );
+    await assert.rejects(
+      githubProvider(ref, config).branchStatuses!(targets),
+      (error: Error & { branches?: string[] }) => {
+        if (hasUnknown) {
+          assert.equal(error.name, "PullRequestStateUnknownError");
+          assert.deepEqual(error.branches, ["feature-0"]);
+          assert.equal(error.cause, outage);
+        } else assert.equal(error, outage);
+        return true;
+      },
+    );
+    assert.equal(requests, hasUnknown ? 2 : 1);
+  },
+);
 
 test("a branch answer without a node list is unknown, not empty", async () => {
   stubFetch(() => ({ data: { repository: { b0: {} } } }));

@@ -218,9 +218,10 @@ async function withDeadline<T>(
 }
 
 /**
- * Keep old rows for a project whose provider read failed. A successful build is
- * authoritative for that project, including an empty list. Projects no longer
- * represented by registered worktrees are swept.
+ * Keep a failed project's old rows and timestamp, except for terminal evidence
+ * tied to worktrees whose provider reported an unrecognized lifecycle. A
+ * successful build is authoritative, including an empty list. Projects no
+ * longer represented by registered worktrees are swept.
  */
 export function mergePullRequestInventoryBuild(
   previous: PullRequestInventorySnapshot | null,
@@ -228,11 +229,24 @@ export function mergePullRequestInventoryBuild(
   builtAt: number,
 ): PullRequestInventorySnapshot {
   const failed = new Set(build.failedProjectIds);
+  const unknown = new Set(build.unknownStateWorktreeIds);
   const projects: PullRequestInventorySnapshot["projects"] = {};
   for (const projectId of build.projectIds) {
     if (failed.has(projectId)) {
       const retained = previous?.projects[projectId];
-      if (retained) projects[projectId] = retained;
+      if (retained)
+        projects[projectId] =
+          unknown.size === 0
+            ? retained
+            : {
+                fetchedAt: retained.fetchedAt,
+                items: retained.items.filter(
+                  (item) =>
+                    item.state === "open" ||
+                    item.worktreeId === undefined ||
+                    !unknown.has(item.worktreeId),
+                ),
+              };
       continue;
     }
     projects[projectId] = {

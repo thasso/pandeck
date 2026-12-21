@@ -2020,6 +2020,19 @@ whatever its base looks like. The provider therefore maps a draft's `false` onto
 `null` (a draft says nothing about mergeability), and a non-draft `false` is
 still only a candidate conflict until the watcher's second read confirms it.
 
+Lifecycle is separate from mergeability. A read projects only explicit open,
+closed or merged evidence. An unrecognized or missing lifecycle without merge
+evidence throws `PullRequestStateUnknownError`; it is never read as closed.
+Forgejo's detail `merged` flag comes from the validated state, so a non-boolean
+provider flag cannot mark the pull request merged. Branch lookups and native
+stack members follow the same rule. The newest-terminal lookup validates all its
+own-branch candidates before picking one. A GitHub branch-status batch still
+answers all or nothing; its error identifies only the branches proven to have an
+unrecognized lifecycle, even if another branch failed for another reason. An
+ordinary card merge refuses on this error even though it can normally tolerate
+an unavailable detail read. A successful creation reports open if its response
+did not state a recognized lifecycle.
+
 ## The Pull Requests inventory
 
 `GET /api/pull-requests` (`pullRequestHttp.ts` → `pullRequestInventory.ts`)
@@ -2127,16 +2140,16 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   previous items. Leaving the list never retires a follow.
 - **Retire.** Only a CONFIRMED merged or closed state ends a follow — every
   account's, with every unfollow of it: a direct re-read's answer with an
-  explicit state, or the worktree projection's terminal pull request for the
-  same identity. A re-read whose state the provider did not state, or states in
-  a way not known here, is left unanswered (`failed`), never read as closed. The
-  confirmation carries its READ time — the re-read's, or the time the worktree
-  projection asked the provider (kept by its 15 s cache) — and ends only records
-  that have seen nothing newer: a record whose `since` or `observedAt` is later
-  (a reopened pull request observed open since) is kept, and so is an unfollow
-  seen since. Each record is judged against the store as it is when the build
-  records. A terminal re-read older than the record shows the item last-known
-  (`skipped`). Checkout cleanup is separate and unchanged.
+  explicit state, or the worktree projection's explicit terminal state for the
+  same identity. An unrecognized state fails the worktree projection and retires
+  nothing. A direct re-read with an unrecognized state is left unanswered
+  (`failed`). The confirmation carries its READ time — the re-read's, or the
+  time the worktree projection asked the provider (kept by its 15 s cache) — and
+  ends only records that have seen nothing newer: a record whose `since` or
+  `observedAt` is later (a reopened pull request observed open since) is kept,
+  and so is an unfollow seen since. Each record is judged against the store as
+  it is when the build records. A terminal re-read older than the record shows
+  the item last-known (`skipped`). Checkout cleanup is separate and unchanged.
 - **Time decides what is new.** Every observation carries the time the provider
   was READ — the open list's request time (kept by its 60 s cache) or the
   re-read's — not the time it is recorded. A read older than a record's
@@ -2511,11 +2524,15 @@ A completed build is merged per project into the versioned, private cache file
 `DATA_DIR/cache/pull-requests/inventory.json`, written by tmp+rename. This is
 derived provider state rather than durable user-authored data, so a corrupt or
 old-version file is a cold cache. A project whose provider read failed retains
-its older items and timestamp; a successful empty answer removes them. Projects
-with no registered worktrees are swept. A mutation bumps the snapshot epoch, so
-a build that started before it cannot overwrite the newer state and runs again.
-Removing a worktree — every path: the panel's Remove, an agent's
-`worktree_remove`, a retirement, a run's cleanup — calls
+its older items and timestamp, except that a worktree whose provider reported an
+unrecognized lifecycle loses its cached merged and closed items. Open items keep
+their worktree links. Ordinary outages keep the older items, including for other
+worktrees in a failed batch that did not report an unrecognized lifecycle. The
+pruned cache is saved across restarts. A successful empty answer removes the
+older items. Projects with no registered worktrees are swept. A mutation bumps
+the snapshot epoch, so a build that started before it cannot overwrite the newer
+state and runs again. Removing a worktree — every path: the panel's Remove, an
+agent's `worktree_remove`, a retirement, a run's cleanup — calls
 `forgetWorktreeInPullRequestInventory` once the removal succeeded
 (`worktreeRemoval.ts`). It rewrites the snapshot at once, with no provider read:
 a merged or closed item listed for that checkout is dropped, an open one loses

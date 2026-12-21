@@ -35,6 +35,7 @@ import type {
 import { checkoutGitOn } from "../gitExec.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import {
+  PullRequestStateUnknownError,
   ciBesideReviewGates,
   hostingProviderForRepo,
   repositoryCapabilitiesFor,
@@ -66,6 +67,10 @@ interface StatusRead {
   payload: WorktreeHostingStatusResponse;
   readAt: number;
 }
+
+type StatusAnswer =
+  | PromiseFulfilledResult<StatusRead>
+  | (PromiseRejectedResult & { unknownState: boolean });
 
 export function invalidateWorktreeHosting(worktreeId: string): void {
   cache.delete(worktreeId);
@@ -121,10 +126,8 @@ export async function worktreeHostingStatus(
  * whose provider has a batched read share ONE provider request — all answered
  * or all rejected — and every other row takes the per-row reads.
  */
-async function readStatuses(
-  rows: ResolvedRow[],
-): Promise<PromiseSettledResult<StatusRead>[]> {
-  const results: PromiseSettledResult<StatusRead>[] = new Array(rows.length);
+async function readStatuses(rows: ResolvedRow[]): Promise<StatusAnswer[]> {
+  const results: StatusAnswer[] = new Array(rows.length);
   const batches = new Map<
     string,
     { provider: GitHostingProvider; indexes: number[] }
@@ -140,7 +143,7 @@ async function readStatuses(
       return;
     }
     jobs.push(async () => {
-      results[index] = await settle(perRowStatus(resolved));
+      results[index] = await settleStatus(perRowStatus(resolved), "per-row");
     });
   });
   for (const { provider, indexes } of batches.values())
@@ -157,14 +160,25 @@ async function readStatuses(
         );
         await Promise.all(
           indexes.map(async (index, position) => {
-            results[index] = await settle(
+            results[index] = await settleStatus(
               batchedStatus(members[position]!, answers[position]!, askedAt),
+              "batch",
             );
           }),
         );
-      } catch (err) {
-        for (const index of indexes)
-          results[index] = { status: "rejected", reason: err };
+      } catch (reason) {
+        const unknownBranches = new Set(
+          reason instanceof PullRequestStateUnknownError ? reason.branches : [],
+        );
+        for (const index of indexes) {
+          const { row } = rows[index]!;
+          results[index] = {
+            status: "rejected",
+            reason,
+            unknownState:
+              !isMainWorktreeId(row.id) && unknownBranches.has(row.branch),
+          };
+        }
       }
     });
   const workers = Array.from(
@@ -177,10 +191,18 @@ async function readStatuses(
   return results;
 }
 
-function settle<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
+function settleStatus(
+  promise: Promise<StatusRead>,
+  source: "per-row" | "batch",
+): Promise<StatusAnswer> {
   return promise.then(
     (value) => ({ status: "fulfilled", value }),
-    (reason: unknown) => ({ status: "rejected", reason }),
+    (reason: unknown) => ({
+      status: "rejected",
+      reason,
+      unknownState:
+        source === "per-row" && reason instanceof PullRequestStateUnknownError,
+    }),
   );
 }
 
@@ -399,6 +421,8 @@ export interface WorktreeHostingStatusRead {
   statuses: WorktreeHostingStatusResponse[];
   /** Worktrees whose provider identity or pull-request lookup failed. */
   failedWorktreeIds: string[];
+  /** Failed rows for which the provider returned an unrecognized lifecycle. */
+  unknownStateWorktreeIds: string[];
   /** When each answered worktree's provider was asked, by worktree id. */
   readAt: Record<string, number>;
 }
@@ -415,6 +439,7 @@ export async function worktreeHostingStatusesWithFailures(
   const out: WorktreeHostingStatusResponse[] = [];
   const readAt: Record<string, number> = {};
   const failedWorktreeIds = new Set<string>();
+  const unknownStateWorktreeIds = new Set<string>();
   const misses: WorktreeRow[] = [];
   for (const row of rows) {
     const cached = cache.get(row.id);
@@ -443,12 +468,20 @@ export async function worktreeHostingStatusesWithFailures(
     if (answer.status === "fulfilled") {
       out.push(answer.value.payload);
       readAt[answer.value.payload.worktreeId] = answer.value.readAt;
+    } else {
+      // Omit the row. Preserve why it failed so inventory can distinguish
+      // an outage from an explicit answer with an unrecognized lifecycle.
+      const { id } = resolved[index]!.row;
+      failedWorktreeIds.add(id);
+      if (answer.unknownState) unknownStateWorktreeIds.add(id);
     }
-    // Omit: absence means unknown, and preserve this project's persisted
-    // inventory rather than turning an outage into a confident deletion.
-    else failedWorktreeIds.add(resolved[index]!.row.id);
   });
-  return { statuses: out, failedWorktreeIds: [...failedWorktreeIds], readAt };
+  return {
+    statuses: out,
+    failedWorktreeIds: [...failedWorktreeIds],
+    unknownStateWorktreeIds: [...unknownStateWorktreeIds],
+    readAt,
+  };
 }
 
 export async function createWorktreePullRequest(
