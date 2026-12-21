@@ -227,6 +227,24 @@ const commentMatch = {
 const commentHref = (id: number) =>
   `https://github.com/acme/web/pull/7#issuecomment-${id}`;
 
+const issueSource = {
+  kind: "githubIssueState",
+  repo: "acme/web",
+  number: 26_242,
+} as const;
+const issueRef = {
+  ...issueSource,
+  event: "closed",
+  current: false,
+} as const;
+const issueMatch = {
+  id: "issue-batch",
+  count: 1,
+  matchedAtMs: 42,
+  issue: issueRef,
+};
+const issueHref = "https://github.com/acme/web/issues/26242";
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -630,6 +648,63 @@ describe("the Watches page", () => {
     }
   });
 
+  it("identifies an issue Watch and links its closed, reopened and already-closed matches to the issue", () => {
+    renderPage([
+      summary({ id: "w1", source: issueSource, lastMatch: issueMatch }),
+      summary({
+        id: "w2",
+        source: issueSource,
+        lastMatch: {
+          ...issueMatch,
+          issue: { ...issueRef, event: "reopened" },
+        },
+      }),
+      summary({
+        id: "w3",
+        source: issueSource,
+        lastMatch: { ...issueMatch, issue: { ...issueRef, current: true } },
+      }),
+    ]);
+    expect(text()).toContain("Issue acme/web#26242");
+    expect(
+      [...container.querySelectorAll(`a[href="${issueHref}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toEqual(["Closed", "Reopened", "Already closed when the Watch started"]);
+  });
+
+  it("drops a malformed, foreign, miscounted or mixed issue ref instead of linking it", () => {
+    for (const lastMatch of [
+      { ...issueMatch, count: 2 },
+      { ...issueMatch, issue: { ...issueRef, number: 0 } },
+      { ...issueMatch, issue: { ...issueRef, repo: "acme/web/extra" } },
+      { ...issueMatch, issue: { ...issueRef, event: "merged" } },
+      {
+        ...issueMatch,
+        issue: { ...issueRef, event: "reopened", current: true },
+      },
+      { ...issueMatch, issue: { ...issueRef, url: "https://untrusted.test" } },
+      { ...issueMatch, issue: { ...issueRef, kind: "githubPullRequestState" } },
+      { ...issueMatch, pullRequest: githubRef },
+      { ...issueMatch, prComments: [commentRef(103, 1_000)] },
+      { ...issueMatch, threadReplies: [threadRef(9)] },
+      { ...issueMatch, issue: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: issueSource,
+          lastMatch: lastMatch as unknown as typeof issueMatch,
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.startsWith("https://github.com/"),
+        ),
+      ).toEqual([]);
+    }
+  });
+
   it("drops a malformed, foreign or mixed resolution ref instead of linking it", () => {
     for (const lastMatch of [
       { ...resolutionMatch, count: 2 },
@@ -974,6 +1049,76 @@ describe("a Watch's detail", () => {
       "acme/web#7",
       "Merged (when created)",
     ]);
+  });
+
+  it("shows an issue Watch's issue, event, start and rules with its change history", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: issueSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...issueSource,
+            event: "closed",
+            start: { kind: "includeCurrent" },
+          },
+          history: [
+            { ...issueMatch, id: "b1", issue: { ...issueRef, current: true } },
+            { ...issueMatch, id: "b2" },
+          ],
+        }),
+      ),
+    });
+    expect(text()).toContain("Issue");
+    expect(text()).toContain("Closed");
+    expect(text()).toContain(
+      "Including an issue already closed when the Watch was created",
+    );
+    expect(text()).toContain("The issue, event and starting point");
+    expect(text()).toContain("about every five minutes");
+    expect(text()).toContain("Comments on the issue never count");
+    expect(text()).not.toContain("Jira issue");
+    expect(
+      [...container.querySelectorAll(`a[href="${issueHref}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toEqual([
+      "acme/web#26242",
+      "Already closed when the Watch started",
+      "Closed",
+    ]);
+  });
+
+  it("shows a reopen issue Watch from now and an unreadable saved locator without a link", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: issueSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: { ...issueSource, event: "reopened", start: { kind: "now" } },
+        }),
+      ),
+    });
+    expect(text()).toContain("Reopened");
+    expect(text()).toContain("With changes after it was created");
+    expect(text()).toContain("after a check saw it closed");
+    renderDetail({
+      watch: summary({ id: "w1", source: { ...issueSource, number: 0 } }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...issueSource,
+            number: 0,
+            event: "closed",
+            start: { kind: "now" },
+          },
+        }),
+      ),
+    });
+    expect(text()).toContain("Unreadable saved locator");
+    expect(
+      [...container.querySelectorAll("a")].filter((link) =>
+        link.getAttribute("href")?.startsWith("https://github.com/"),
+      ),
+    ).toEqual([]);
   });
 
   it("explains a head change or conflict Watch's checks and links its history commits", () => {

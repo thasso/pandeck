@@ -266,7 +266,14 @@ as unsupported with no fallback to the local token; the comment list still works
 there. A pull request comment Watch
 ([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
 only these, `GET /user` and the pull request, looks a username up only while it
-is proposed and created, and never writes to GitHub.
+is proposed and created, and never writes to GitHub. The issue state read
+(`githubIssueState` in `gitHosting.ts`) uses the same lane as one
+`graphql.query` repository read: `repository { issueOrPullRequest }` by number,
+asking only the type, node ID, number, state and repository. It adds no route,
+gateway policy or forwarded header. A number that names a pull request is
+refused from the type alone, never read as one. An issue Watch
+([GitHub issue state](watches.md#github-issue-state)) reads only this and
+`GET /user`, and never writes to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

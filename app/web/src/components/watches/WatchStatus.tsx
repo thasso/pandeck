@@ -2,6 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import {
   githubCommitHref,
   githubIssueCommentHref,
+  githubIssueHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewHref,
@@ -13,6 +14,8 @@ import {
 import {
   formatWatchTime,
   githubCiOutcomeLabel,
+  githubIssueEventLabel,
+  githubIssueMatchRef,
   githubPullRequestCommentMatchRefs,
   githubReviewVerdictLabel,
   githubThreadReplyMatchRefs,
@@ -32,6 +35,27 @@ export function WatchMatchLinks({
   refs: WatchEventRefs;
   includeIssue?: boolean;
 }) {
+  if (refs.issue !== undefined) {
+    // Checked first, so an issue ref mixed into any other kind links
+    // nothing: only a match exactly as a check or create writes it links,
+    // to the issue page built here from its checked repository and number.
+    const ref = githubIssueMatchRef(refs);
+    const href = ref && githubIssueHref(ref.repo, ref.number);
+    if (!ref || !href) return null;
+    return (
+      <a
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+        {ref.current
+          ? "Already closed when the Watch started"
+          : githubIssueEventLabel(ref.event)}
+      </a>
+    );
+  }
   if (refs.threadResolution !== undefined) {
     // Only a batch exactly as a check writes it links: the original
     // comment's anchor, never a supplied URL.

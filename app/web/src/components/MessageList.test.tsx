@@ -1580,6 +1580,75 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("labels a GitHub issue Watch turn and links only an exact issue ref to the issue", () => {
+    const issue = {
+      kind: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+      event: "closed",
+      current: false,
+    } as const;
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Fix shipped",
+      count: 1,
+      issue,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Ship the notes." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("Issue change observed"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub issue Watch: Fix shipped:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) => [
+        link.getAttribute("href"),
+        link.textContent,
+      ]);
+    show({});
+    expect(container.textContent).toContain("GitHub issue Watch: Fix shipped");
+    expect(container.textContent).toContain("Issue change observed");
+    expect(links()).toEqual([
+      ["https://github.com/acme/web/issues/26242", "acme/web#26242 Closed"],
+    ]);
+    show({ issue: { ...issue, event: "reopened" } });
+    expect(links()).toEqual([
+      ["https://github.com/acme/web/issues/26242", "acme/web#26242 Reopened"],
+    ]);
+    show({ issue: { ...issue, current: true } });
+    expect(links()).toEqual([
+      [
+        "https://github.com/acme/web/issues/26242",
+        "acme/web#26242 Already closed when the Watch started",
+      ],
+    ]);
+    for (const fields of [
+      { count: 2 },
+      { issue: { ...issue, number: 0 } },
+      { issue: { ...issue, repo: "https://untrusted.test/x" } },
+      { issue: { ...issue, url: "https://x.test" } },
+      { issue: { ...issue, event: "reopened", current: true } },
+      { issue: { ...issue, kind: "githubPullRequestState" } },
+      { prComments: [] },
+      { pullRequest: { ...issue, kind: "githubPullRequestState" } },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
   it("labels a GitHub pull request comment Watch turn with its count and links only valid comment anchors", () => {
     const ref = (commentId: number, createdAtMs: number) =>
       ({

@@ -1,14 +1,15 @@
 # Session Watches
 
-A Watch checks an exact Jira issue, Slack thread, GitHub pull request or GitHub
-commit and prompts the existing session when it finds a match. To add a Watch,
-open a session's inspector and choose **Watches → Add Watch**, then pick Jira
-issue comments, Slack thread replies, GitHub pull request state, GitHub CI
-outcome, GitHub pull request reviews, GitHub review discussion replies, GitHub
-review discussion resolution or GitHub pull request comments. The inspector
-shows the last check, newest batch of matches, errors and delivery status. It
-also lets you pause, resume or remove a Watch. All Watches across sessions are
-on the Watches page; see [Managing Watches](#managing-watches). Agents can
+A Watch checks an exact Jira issue, Slack thread, GitHub pull request, GitHub
+commit or GitHub issue and prompts the existing session when it finds a match.
+To add a Watch, open a session's inspector and choose **Watches → Add Watch**,
+then pick Jira issue comments, Slack thread replies, GitHub pull request state,
+GitHub CI outcome, GitHub pull request reviews, GitHub review discussion
+replies, GitHub review discussion resolution, GitHub pull request comments or a
+GitHub issue being closed or reopened. The inspector shows the last check,
+newest batch of matches, errors and delivery status. It also lets you pause,
+resume or remove a Watch. All Watches across sessions are on the Watches page;
+see [Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
 
@@ -753,6 +754,93 @@ lifecycle Watch on one pull request cost three requests per check, with no
 username read. Demand is checked before each page: once no Watch still needs the
 list, no further page leaves and nothing is committed.
 
+## GitHub issue state
+
+An issue Watch prompts the session when a check sees one GitHub.com issue
+**Closed** or **Reopened**. To add one, choose **GitHub issue closed or
+reopened** in the create form, enter the repository as exactly `owner/repo` and
+the issue number (at most GraphQL's `Int`), and pick the event. The form keeps
+its own draft beside the others. Comments on the issue never count, and the
+Watch never acts on pull requests: a number that names a pull request is refused
+at creation, and a pull request's state has its own
+[Watch](#github-pull-request-state).
+
+Each check proves the account with `GET /user`, then reads the issue's state
+with one GraphQL `repository` read by number (`githubIssueState` in
+`gitHosting.ts`). The answer must name an `Issue` of exactly that number in
+exactly that repository; a pull request, a missing, inaccessible, moved or
+malformed issue, or any answer with GraphQL `errors` proves nothing. Only the
+state (open or closed) and the node ID are kept: no title, body, author, label,
+close reason or timeline is read.
+
+Creation follows the [pull request state rules](#github-pull-request-state):
+Settings → GitHub enabled, `githubConfigForRepo`'s route with no fallback, and
+the route, proven account ID and the issue's node ID bound on the server and
+never shown. Another route or account, or a number that names another issue or a
+pull request by then, never inherits the Watch: its checks fail with a fixed
+message, keep the saved state and back off. The Watch saves the last state a
+check verified, and only a change between two checks counts:
+
+- **Closed** matches open to closed.
+- **Reopened** matches closed to open, so it counts only after a check has seen
+  the issue closed.
+
+An unchanged state never matches, and an issue Watch never ends by itself: Once
+completes when its delivery settles, and Continuous matches each change a check
+sees until it is paused, removed or expires. **Changes from now**, the default,
+records the state seen at creation, or at execution for an approved create.
+**Include an issue already closed**, offered only for **Closed**, also matches
+at creation when the issue is closed then; that match is marked as already
+closed when the Watch started, and a Continuous Watch then waits for the issue
+to reopen and close again. A reopen can't include the current state. A proposal
+reads the account and the issue, never keeping its state: its card pins the
+route, account and node ID, and execution reads the issue again, accepts only
+that node ID and starts from what it sees then. The proposal rechecks its
+caller, the target session, the expiry and cancellation before each read leaves
+and after the last, as a comment create does. Repository, number, event and
+start can't be edited later.
+
+Issue Watches share the GitHub tick, budgets, throttling and backoff described
+for pull request state. Watches due together on the same route, account,
+repository, number and node ID share one issue read, and every group on one
+account shares one account proof per tick. A failed read keeps the saved state
+and doesn't rearm a match. Polling sees snapshots: an issue closed and reopened
+between checks, or reopened and closed again, looks unchanged, and so does a
+change while the Watch is paused or owes a delivery, which is never polled.
+Resuming rechecks the account, not the issue, and the next check compares with
+the state last seen. An agent's approved resume goes ahead only while its grant,
+caller, target, card (still executing) and the reviewed Watch version all hold,
+checked again at every send of its account proof, after a gateway queue wait and
+before each busy retry: once any of them goes, or the Watch is edited, removed,
+damaged or expired, nothing more is sent and the Watch stays paused. A Watch
+whose session is removed during a check sends nothing more for it, at any later
+send or retry, and nothing it then reads, fails or is throttled with is written
+to it; the next tick removes it. The throttle itself still holds every automatic
+read. An archived session's Watch is checked as usual.
+
+Delivery proves the account again and reads nothing else, admitting each match
+once (`watch:<batch ID>`). The match and its marked untrusted context name the
+repository, issue number, event, the check time and a link built locally
+(`…/issues/N`), and say whether the issue was already closed when the Watch was
+created. They say what a check saw then, not when or why the issue changed, who
+changed it or its state now, carry no issue text, and grant no authority to
+comment, close or reopen. Summaries show only the repository and issue;
+`watch_read` lists add the event, and the detail and cards show the start too.
+Status, check errors and delivery details show only fixed server text. Damaged
+saved state follows the
+[pull request comment rules](#github-pull-request-comments): it is skipped
+before grouping and never read, delivered, settled or rewritten. A match counts
+exactly one issue, and one still owed must report the state the Watch saved,
+since no check runs until it settles. An agent's resume or edit of a damaged
+issue Watch is refused at proposal and again at execution; pause and removal
+still work. So does a Watch known to be an issue Watch only by its source kind,
+issue pin or saved state, whose source is lost or names another kind, or whose
+definition or progress isn't readable JSON: it lists with the fixed read failure
+and no repository or issue, never blocks other Watches, is never edited, and
+keeps its stored columns until it is removed. A history entry that isn't JSON is
+left out of the detail and `watch_read`, kept as stored; the other entries still
+show.
+
 ## Watch for replies
 
 When an approved Jira card has posted a comment, that comment's row offers
@@ -1076,11 +1164,18 @@ bare `authorLogin`; start `now` may be omitted. It proves the account, reads the
 pull request and, for one user, looks the username up before proposing, pins the
 route, account, node ID and that account ID on the server, and at execution
 accepts only them and reads the comment list for the baseline
-([GitHub pull request comments](#github-pull-request-comments)). Resume rechecks
-the Watch's own Jira, Slack or GitHub account before enabling it. An edit, pause
-or removal needs no Jira, Slack or GitHub call and never changes the source or
-its authority. An approval, read or comment in one integration never authorizes
-a Watch on another. None of these operations writes to Jira, Slack or GitHub.
+([GitHub pull request comments](#github-pull-request-comments)). An issue create
+names `source: "githubIssueState"` with the repository, number (at most
+GraphQL's `Int`), event (`closed` or `reopened`) and start (`now`, the default,
+or `includeCurrent` only for `closed`, which the published schema also states);
+it proves the account and reads the issue before proposing, pins the route,
+account and the issue's node ID on the server, and at execution accepts only
+them and reads the state again for the baseline
+([GitHub issue state](#github-issue-state)). Resume rechecks the Watch's own
+Jira, Slack or GitHub account before enabling it. An edit, pause or removal
+needs no Jira, Slack or GitHub call and never changes the source or its
+authority. An approval, read or comment in one integration never authorizes a
+Watch on another. None of these operations writes to Jira, Slack or GitHub.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.

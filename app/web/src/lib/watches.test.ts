@@ -16,6 +16,13 @@ import {
   githubCiLocator,
   githubCiOutcomeLabel,
   githubCiWatchFields,
+  githubIssueEventLabel,
+  GITHUB_ISSUE_EVENT_HELP,
+  GITHUB_ISSUE_EVENT_LABEL,
+  GITHUB_ISSUE_RULES,
+  githubIssueLocator,
+  githubIssueMatchRef,
+  githubIssueWatchFields,
   githubCommentAuthorsLabel,
   GITHUB_COMMENT_AUTHORS_HELP,
   GITHUB_COMMENT_AUTHORS_LABEL,
@@ -823,6 +830,171 @@ describe("githubPullRequestCommentWatchFields", () => {
         threadReplies: [],
         prComments: [ref(9)],
       }),
+    ).toBeUndefined();
+  });
+});
+
+describe("githubIssueWatchFields", () => {
+  const draft = {
+    repo: " acme/web ",
+    number: " 26242 ",
+    event: "closed",
+    start: "now",
+  } as const;
+
+  it("sends the trimmed repository and number with the chosen event, starting now by default", () => {
+    expect(githubIssueWatchFields(draft)).toEqual({
+      source: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+      event: "closed",
+      start: "now",
+    });
+    expect(
+      githubIssueWatchFields({ ...draft, start: "includeCurrent" }),
+    ).toMatchObject({ event: "closed", start: "includeCurrent" });
+    expect(githubIssueWatchFields({ ...draft, event: "reopened" })).toEqual({
+      source: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+      event: "reopened",
+      start: "now",
+    });
+    expect(
+      githubIssueWatchFields({ ...draft, number: "2147483647" }),
+    ).toMatchObject({ number: 2_147_483_647 });
+  });
+
+  it("refuses links, paths, numbers GraphQL can't read and a reopen that includes the current state, each on its own field", () => {
+    for (const repo of [
+      "acme",
+      "https://github.com/acme/web",
+      "acme/web/issues/7",
+    ])
+      expect(githubIssueWatchFields({ ...draft, repo })).toMatchObject({
+        field: "repo",
+      });
+    for (const number of ["0", "-1", "1.5", "2147483648", "#7", "7a", ""])
+      expect(githubIssueWatchFields({ ...draft, number })).toMatchObject({
+        field: "number",
+        error: "Enter the issue number.",
+      });
+    expect(
+      githubIssueWatchFields({
+        ...draft,
+        event: "reopened",
+        start: "includeCurrent",
+      }),
+    ).toMatchObject({ field: "start" });
+  });
+
+  it("labels the events and the source, explains the rules and refuses unknown values", () => {
+    const source = {
+      kind: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+    } as const;
+    expect(watchSourceLabel(source)).toBe("Issue acme/web#26242");
+    expect(githubIssueLocator(source)).toBe("acme/web#26242");
+    for (const damaged of [
+      { repo: "", number: 7 },
+      { repo: "acme/web", number: 0 },
+      { repo: "acme/web", number: 2_147_483_648 },
+    ]) {
+      expect(watchSourceLabel({ ...source, ...damaged })).toBe(
+        "Issue with an unreadable saved locator",
+      );
+      expect(githubIssueLocator({ ...source, ...damaged })).toBeUndefined();
+    }
+    expect(GITHUB_ISSUE_EVENT_LABEL).toEqual({
+      closed: "Closed",
+      reopened: "Reopened",
+    });
+    expect(githubIssueEventLabel("closed")).toBe("Closed");
+    expect(githubIssueEventLabel("merged")).toBeUndefined();
+    expect(GITHUB_ISSUE_EVENT_HELP.closed).toContain(
+      "after a check saw it open",
+    );
+    expect(GITHUB_ISSUE_EVENT_HELP.reopened).toContain(
+      "after a check saw it closed",
+    );
+    for (const rule of [
+      "five minutes",
+      "can be missed",
+      "Comments",
+      "pull request",
+    ])
+      expect(GITHUB_ISSUE_RULES).toContain(rule);
+  });
+
+  it("links only an exact issue ref with a count of one, current only for closed, never a mixed or foreign match", () => {
+    const ref = {
+      kind: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+      event: "closed",
+      current: false,
+    } as const;
+    expect(githubIssueMatchRef({ count: 1, issue: ref })).toEqual(ref);
+    expect(
+      githubIssueMatchRef({ count: 1, issue: { ...ref, current: true } }),
+    ).toEqual({ ...ref, current: true });
+    expect(
+      githubIssueMatchRef({ count: 1, issue: { ...ref, event: "reopened" } }),
+    ).toEqual({ ...ref, event: "reopened" });
+    for (const match of [
+      undefined,
+      null,
+      "x",
+      { issue: ref },
+      { count: 2, issue: ref },
+      { count: 1, issue: [ref] },
+      { count: 1, issue: { ...ref, current: "true" } },
+      { count: 1, issue: { ...ref, event: "reopened", current: true } },
+      { count: 1, issue: { ...ref, event: "merged" } },
+      { count: 1, issue: { ...ref, kind: "githubPullRequestState" } },
+      { count: 1, issue: { ...ref, repo: "acme/../web" } },
+      { count: 1, issue: { ...ref, number: 0 } },
+      { count: 1, issue: { ...ref, number: 2_147_483_648 } },
+      { count: 1, issue: { ...ref, title: "x" } },
+      { count: 1, issue: { ...ref, url: "https://evil.example/" } },
+      (({ current: _c, ...rest }) => ({ count: 1, issue: rest }))(ref),
+      { count: 1, issue: ref, pullRequest: {} },
+      { count: 1, issue: ref, prComments: [] },
+      { count: 1, issue: ref, comments: [] },
+      { count: 1, issue: ref, threadResolution: {} },
+    ])
+      expect([match, githubIssueMatchRef(match)]).toEqual([match, undefined]);
+    // An issue ref mixed into another kind's match links nothing there either.
+    expect(
+      githubThreadResolutionMatchRef({
+        count: 1,
+        threadResolution: {
+          kind: "githubReviewThreadResolved",
+          repo: "acme/web",
+          number: 7,
+          rootCommentId: 51,
+        },
+        issue: ref,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubPullRequestCommentMatchRefs({
+        count: 1,
+        prComments: [
+          {
+            kind: "githubPullRequestComment",
+            repo: "acme/web",
+            number: 7,
+            commentId: 9,
+            createdAtMs: 1_000,
+          },
+        ],
+        issue: ref,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({ count: 1, threadReplies: [], issue: ref }),
     ).toBeUndefined();
   });
 });
