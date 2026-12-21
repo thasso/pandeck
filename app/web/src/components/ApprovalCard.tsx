@@ -1381,7 +1381,7 @@ function coderValue(value: string | null, masked = false): string {
   return masked
     ? "Hidden"
     : value === null
-      ? "No value"
+      ? "No value shown"
       : JSON.stringify(value);
 }
 

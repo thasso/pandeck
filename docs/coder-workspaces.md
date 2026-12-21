@@ -162,8 +162,11 @@ refresh its status to see what happened. Extend reports the updated deadline. A
 stale proposal, changed target, name conflict or policy refusal needs a fresh
 read and decision. The gateway returns fixed failure reasons, not Coder's
 response text. If it says nothing changed, correct the stated cause before
-asking again. If it cannot confirm the effect after sending a request, check
-Coder first. Nothing automatically retries an ambiguous write.
+asking again. The gateway page keeps your create or configure draft open after
+an apply refusal that confirms nothing changed, unless the workspace is no
+longer yours or the connection needs attention. Review and confirm a new
+proposal to apply it. If the gateway cannot confirm the effect after sending a
+request, check Coder first. Nothing automatically retries an ambiguous write.
 
 Stopping, configuring or deleting the workspace running this Pandeck may
 interrupt the session before the result is recorded. An interrupted approval can

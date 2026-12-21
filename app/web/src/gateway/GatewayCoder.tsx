@@ -27,7 +27,12 @@ import { Input } from "../components/ui/input.tsx";
 import { useFetchState } from "../hooks/useFetchState.ts";
 import { dataOf, type LoadState } from "../lib/loadState.ts";
 import { coderConnectionAction } from "./gatewayApi.ts";
-import { coderApi, coderError, coderMessage } from "./coderGatewayApi.ts";
+import {
+  coderApi,
+  coderError,
+  coderMessage,
+  RecoverableCoderApplyRefusal,
+} from "./coderGatewayApi.ts";
 import { GatewayCoderConfirm } from "./GatewayCoderConfirm.tsx";
 import { GatewayCoderEditor } from "./GatewayCoderEditor.tsx";
 import { GatewayRow } from "./GatewayRow.tsx";
@@ -140,12 +145,16 @@ export function GatewayCoder({ status, reloadStatus }: GatewayCoderProps) {
     });
   }
 
-  function mutate(work: () => Promise<string>) {
+  function mutate(work: () => Promise<string>, preserveDraftOnRefusal = false) {
     setNotice(undefined);
     run("write", async () => {
+      let keepDraft = false;
       try {
         setNotice({ ok: true, message: await work() });
       } catch (error) {
+        keepDraft =
+          preserveDraftOnRefusal &&
+          error instanceof RecoverableCoderApplyRefusal;
         setNotice({
           ok: false,
           message:
@@ -154,11 +163,13 @@ export function GatewayCoder({ status, reloadStatus }: GatewayCoderProps) {
               : "Coder may have accepted this. Check the workspace before trying again.",
         });
       } finally {
-        // Each attempt consumes the displayed proposal, even on a refusal.
-        // Only refresh reads automatically. No mutation is ever resent.
+        // Keep only the editor, never the confirmation. The next Review
+        // must prepare a new proposal from current Coder state.
         setProposal(undefined);
-        setView({ kind: "list" });
-        list.reload();
+        if (!keepDraft) {
+          setView({ kind: "list" });
+          list.reload();
+        }
       }
     });
   }
@@ -174,6 +185,8 @@ export function GatewayCoder({ status, reloadStatus }: GatewayCoderProps) {
       return;
     const displayed = proposal;
     availableProposal.current = undefined;
+    const preserveDraftOnRefusal =
+      displayed.operation === "create" || displayed.operation === "configure";
     mutate(async () => {
       const answer = await coderApi.apply(displayed, expectedName);
       const target = answer.workspaceName;
@@ -190,7 +203,7 @@ export function GatewayCoder({ status, reloadStatus }: GatewayCoderProps) {
         case "delete":
           return `Deletion of ${target} queued (${build}). A successful deletion destroys the workspace and its disk. Check that it is gone.`;
       }
-    });
+    }, preserveDraftOnRefusal);
   }
 
   if (!connection && status.status !== "error") return null;

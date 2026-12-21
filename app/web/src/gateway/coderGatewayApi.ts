@@ -100,6 +100,22 @@ export function coderError(error: unknown, fallback?: string) {
   );
 }
 
+// Only a definite apply refusal with no session or account problem can leave
+// the current editor open. Listener failures and unknown outcomes never qualify.
+export class RecoverableCoderApplyRefusal extends Error {}
+
+function canKeepDraft(code: string | undefined) {
+  return (
+    code !== undefined &&
+    Object.hasOwn(TEXT, code) &&
+    code !== "coder_not_configured" &&
+    code !== "coder_not_connected" &&
+    code !== "coder_reconnect" &&
+    code !== "integration_rejected" &&
+    code !== "coder_not_owner"
+  );
+}
+
 type Ok<Op extends keyof CoderAnswers> = Extract<CoderAnswer<Op>, { ok: true }>;
 
 // This is an edge projection, not Coder's response. Transport loss, unusable
@@ -164,8 +180,12 @@ async function request<Op extends keyof CoderAnswers>(
           : undefined;
     const reason = coderMessage(code);
     if (!writing) throw new Error(reason);
-    if (row.ok === false && row.effects === "none")
-      throw new Error(`Nothing was changed in Coder. ${reason}`);
+    if (row.ok === false && row.effects === "none") {
+      const message = `Nothing was changed in Coder. ${reason}`;
+      if (op === "apply" && canKeepDraft(code))
+        throw new RecoverableCoderApplyRefusal(message);
+      throw new Error(message);
+    }
     // These are listener failures, before an edge operation is invoked.
     if (response.status === 401 && row.error === "signed_out")
       throw new Error(`Nothing was changed in Coder. ${reason}`);

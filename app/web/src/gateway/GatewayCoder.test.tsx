@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import type {
+  CoderFailureCode,
   CoderParameter,
   CoderProposal,
   CoderWorkspace,
@@ -64,6 +65,24 @@ const STOP = {
   operation: "stop",
   impact: "stop",
 } satisfies CoderProposal;
+const undisplayed = {
+  name: "motd",
+  displayName: "Message of the day",
+  masked: false,
+  value: null,
+};
+const empty = {
+  name: "empty",
+  displayName: "Empty default",
+  masked: false,
+  value: "",
+};
+const hidden = {
+  name: "secret",
+  displayName: "Access value",
+  masked: true,
+  value: null,
+};
 const CREATED = {
   ...BINDING,
   operation: "create",
@@ -94,13 +113,9 @@ const CREATED = {
       masked: false,
       value: "test",
     },
-    {
-      name: "secret",
-      displayName: "Access value",
-      source: "preset",
-      masked: true,
-      value: null,
-    },
+    { ...hidden, source: "preset" },
+    { ...undisplayed, source: "default" },
+    { ...empty, source: "default" },
   ],
 } satisfies CoderProposal;
 
@@ -261,6 +276,11 @@ function input(label: string) {
   return found as HTMLInputElement;
 }
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+function proposalFact(label: string) {
+  return [...dialog().querySelectorAll("dt")].find(
+    (term) => term.textContent === label,
+  )?.nextElementSibling?.textContent;
+}
 const click = (label: string, within = document.body) =>
   act(async () => button(label, within).click());
 async function type(
@@ -444,8 +464,14 @@ test("creation retains correctable structured errors, evaluates presets and dyna
     choices: { tools: '["git","shell"]', region: "test" },
   });
   expect(dialog().textContent).toContain("Core tools");
-  expect(dialog().textContent).toContain('["git","shell"]');
-  expect(dialog().textContent).toContain("Hidden");
+  expect(proposalFact("Choice: tools")).toBe('["git","shell"]');
+  expect(proposalFact("Access value (secret, preset)")).toBe("Hidden");
+  expect(proposalFact("Empty default (empty, default)")).toBe(
+    '"" (empty string)',
+  );
+  expect(proposalFact("Message of the day (motd, default)")).toBe(
+    "No value shown",
+  );
   expect(requests.matching("/apply")).toHaveLength(0);
   await click("Create workspace", dialog());
   expect(requests.matching("/apply")[0]?.body).toEqual({ proposal: CREATED });
@@ -483,27 +509,41 @@ test("configure opens current build values, locks carried immutable and masked f
     fromVersion: { id: CURRENT, name: "old" },
     toVersion: { id: ACTIVE, name: "new" },
     activeVersionId: ACTIVE,
-    changes: [{ name: "disk", displayName: "Disk", from: "100", to: "140" }],
-    added: [],
+    changes: [
+      { name: "disk", displayName: "Disk", from: "100", to: "140" },
+      {
+        name: "new-frozen",
+        displayName: "New immutable",
+        from: null,
+        to: "first-setting",
+      },
+    ],
+    added: [hidden, undisplayed, empty],
     removed: [],
   } satisfies CoderProposal;
-  const parameters = (disk: string) => [
+  const parameters = (disk: string, initial = "initial") => [
     field("Disk", disk, {
       type: "number",
       default: "50",
       validation: { min: 50, max: 200, monotonic: "increasing" },
     }),
     field("Pinned", "carried", { mutable: false }),
-    field("New immutable", "initial", { name: "new-frozen", mutable: false }),
+    field("New immutable", initial, { name: "new-frozen", mutable: false }),
     field("Private", undefined, { masked: true }),
     field("Temporary", undefined, { masked: true, ephemeral: true }),
   ];
   const requests = route(renderWorkspace(), ({ path, body }) => {
     if (path.endsWith("/config")) {
-      const { disk } = (body?.changes ?? {}) as Record<string, string>;
+      const { disk, "new-frozen": initial } = (body?.changes ?? {}) as Record<
+        string,
+        string
+      >;
       if (disk === "120") return stale.promise;
-      if (disk === "140") return live.promise;
-      return ok("config", { ...config, parameters: parameters("100") });
+      if (disk === "140" && initial === undefined) return live.promise;
+      return ok("config", {
+        ...config,
+        parameters: parameters(disk ?? "100", initial),
+      });
     }
     if (path.endsWith("/prepare")) return ok("prepare", { proposal: CONFIG });
     if (path.endsWith("/apply")) return queued(CONFIG);
@@ -540,12 +580,14 @@ test("configure opens current build values, locks carried immutable and masked f
   );
   expect(disk.value).toBe("140");
   expect(button("Review configuration").disabled).toBe(false);
+  await type(input("New immutable"), "first-setting");
+  await tick();
   await click("Review configuration");
   expect(requests.matching("/prepare")[0]?.body).toEqual({
     operation: "configure",
     workspaceId: WS,
     versionId: ACTIVE,
-    changes: { disk: "140" },
+    changes: { disk: "140", "new-frozen": "first-setting" },
   });
   for (const phrase of [
     '"100" → "140"',
@@ -554,6 +596,16 @@ test("configure opens current build values, locks carried immutable and masked f
     "may stay stopped",
   ])
     expect(dialog().textContent).toContain(phrase);
+  expect(proposalFact("Change: New immutable (new-frozen)")).toBe(
+    'No previous value → "first-setting"',
+  );
+  expect(proposalFact("Added: Access value (secret)")).toBe("Hidden");
+  expect(proposalFact("Added: Empty default (empty)")).toBe(
+    '"" (empty string)',
+  );
+  expect(proposalFact("Added: Message of the day (motd)")).toBe(
+    "No value shown",
+  );
   await click("Apply configuration", dialog());
   expect(requests.matching("/apply")[0]?.body).toEqual({ proposal: CONFIG });
   expect(text()).toContain(
@@ -584,6 +636,223 @@ async function openEditor(operation: "create" | "configure") {
   }
   await tick();
 }
+
+test.each<{
+  operation: "create" | "configure";
+  code: CoderFailureCode | "signed_out";
+  effects?: "none" | "possible";
+  status: number;
+  keepDraft: boolean;
+  message: string;
+}>([
+  {
+    operation: "create",
+    code: "coder_name_taken",
+    effects: "none",
+    status: 409,
+    keepDraft: true,
+    message: "You already have a workspace with that name.",
+  },
+  {
+    operation: "configure",
+    code: "coder_busy",
+    effects: "none",
+    status: 409,
+    keepDraft: true,
+    message: "Another Coder change is in progress.",
+  },
+  {
+    operation: "configure",
+    code: "coder_changed",
+    effects: "none",
+    status: 409,
+    keepDraft: true,
+    message: "Coder changed since you reviewed the proposal.",
+  },
+  {
+    operation: "configure",
+    code: "coder_form_error",
+    effects: "none",
+    status: 422,
+    keepDraft: true,
+    message: "Check the fields below.",
+  },
+  {
+    operation: "create",
+    code: "coder_name_taken",
+    status: 409,
+    keepDraft: false,
+    message:
+      "Coder may have accepted this. Check the workspace before trying again.",
+  },
+  {
+    operation: "configure",
+    code: "coder_unavailable",
+    effects: "possible",
+    status: 503,
+    keepDraft: false,
+    message:
+      "Coder may have accepted this. Check the workspace before trying again.",
+  },
+  {
+    operation: "create",
+    code: "coder_reconnect",
+    effects: "none",
+    status: 409,
+    keepDraft: false,
+    message: "Reconnect your Coder account to continue.",
+  },
+  {
+    operation: "configure",
+    code: "signed_out",
+    status: 401,
+    keepDraft: false,
+    message: "Your gateway session ended.",
+  },
+])(
+  "$operation apply: $code ($effects) keeps draft: $keepDraft",
+  async ({ operation, code, effects, status, keepDraft, message }) => {
+    const creating = operation === "create";
+    const editorOp = creating ? "form" : "config";
+    const review = creating ? "Review creation" : "Review configuration";
+    const apply = creating ? "Create workspace" : "Apply configuration";
+    const choicesKey = creating ? "choices" : "changes";
+    const prepareBody = (region: string, name: string) =>
+      creating
+        ? {
+            operation,
+            versionId: ACTIVE,
+            name,
+            presetId: PRESET,
+            choices: { region },
+          }
+        : {
+            operation,
+            versionId: ACTIVE,
+            workspaceId: WS,
+            changes: { region },
+          };
+    const proposalFor = (region: string, name: string): CoderProposal => {
+      const choice = { name: "region", value: region };
+      return creating
+        ? {
+            ...CREATED,
+            name,
+            choices: [choice],
+            effective: [
+              {
+                ...choice,
+                displayName: "Region",
+                masked: false,
+                source: "choice",
+              },
+            ],
+          }
+        : {
+            ...BINDING,
+            ...TARGET,
+            operation,
+            templateId: TEMPLATE,
+            impact: "restart_active",
+            fromVersion: { id: CURRENT, name: "old" },
+            toVersion: { id: ACTIVE, name: "new" },
+            activeVersionId: ACTIVE,
+            changes: [
+              {
+                name: "region",
+                displayName: "Region",
+                from: "original",
+                to: region,
+              },
+            ],
+            added: [],
+            removed: [],
+          };
+    };
+    const first = proposalFor("draft-region", "fresh-box");
+    const next = proposalFor("revised-region", "revised-box");
+    const requests = route(renderWorkspace(), ({ path, body }) => {
+      const choices = body?.[choicesKey] as Record<string, string> | undefined;
+      if (path.endsWith(`/${editorOp}`))
+        return ok(editorOp, {
+          ...(creating ? {} : editorVersion),
+          parameters: [field("Region", choices?.region ?? "original")],
+          diagnostics: [],
+        });
+      if (path.endsWith("/prepare"))
+        return ok("prepare", {
+          proposal: choices?.region === "draft-region" ? first : next,
+        });
+      if (path.endsWith("/apply")) {
+        if (requests.matching("/apply").length > 1) return queued(next);
+        return json(
+          code === "signed_out"
+            ? { error: code }
+            : { ok: false, code, effects },
+          status,
+        );
+      }
+      return undefined;
+    });
+    await openEditor(operation);
+    if (creating) {
+      await select("coder-preset", PRESET);
+      await tick();
+    }
+    await type(input("Region"), "draft-region");
+    await tick();
+    await click(review);
+    expect(requests.matching("/prepare").map(({ body }) => body)).toEqual([
+      prepareBody("draft-region", "fresh-box"),
+    ]);
+    expect(requests.matching("/apply")).toHaveLength(0);
+    const staleConfirm = button(apply, dialog());
+    await act(async () => staleConfirm.click());
+    expect(text()).toContain(message);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => staleConfirm.click());
+    await tick();
+    expect(requests.matching("/apply").map(({ body }) => body)).toEqual([
+      { proposal: first },
+    ]);
+    expect(requests.matching("/prepare")).toHaveLength(1);
+    if (!keepDraft) {
+      expect(document.querySelector("#coder-version")).toBeNull();
+      expect(button("New workspace")).toBeDefined();
+      expect(requests.matching("/workspaces")).toHaveLength(2);
+      return;
+    }
+
+    expect(input("Region").value).toBe("draft-region");
+    expect(input("Region").disabled).toBe(false);
+    expect(button("Back to workspaces").disabled).toBe(false);
+    expect(input("Version").value).toBe(ACTIVE);
+    if (creating) {
+      expect(input("Workspace name").value).toBe("fresh-box");
+      expect(input("Template").value).toBe(TEMPLATE);
+      expect(input("Preset").value).toBe(PRESET);
+      await type(input("Workspace name"), "revised-box");
+    }
+    await type(input("Region"), "revised-region");
+    await tick();
+    await click(review);
+    expect(requests.matching("/prepare").map(({ body }) => body)).toEqual([
+      prepareBody("draft-region", "fresh-box"),
+      prepareBody("revised-region", "revised-box"),
+    ]);
+    expect(dialog().textContent).toContain("revised-region");
+    expect(dialog().textContent).not.toContain("draft-region");
+    await act(async () => staleConfirm.click());
+    expect(requests.matching("/apply")).toHaveLength(1);
+    await click(apply, dialog());
+    expect(requests.matching("/apply").map(({ body }) => body)).toEqual([
+      { proposal: first },
+      { proposal: next },
+    ]);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(button("New workspace")).toBeDefined();
+  },
+);
 
 test.each(["create", "configure"] as const)(
   "%s can remove one obsolete edit without rolling back the parent or unrelated choices",

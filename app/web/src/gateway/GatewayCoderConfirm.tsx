@@ -39,7 +39,7 @@ function displayed(value: CoderAddedParameter) {
   return value.masked
     ? "Hidden"
     : value.value === null
-      ? "No value"
+      ? "No value shown"
       : valueText(value.value);
 }
 

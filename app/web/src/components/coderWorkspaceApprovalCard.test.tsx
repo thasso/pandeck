@@ -24,6 +24,12 @@ const masked = {
   masked: true,
   value: "SECRET-CANARY",
 } as const;
+const undisplayed = {
+  name: "motd",
+  displayName: "Message of the day",
+  masked: false,
+  value: null,
+} as const;
 const create = {
   ...common,
   operation: "create",
@@ -48,13 +54,7 @@ const create = {
       source: "preset",
     },
     { ...masked, source: "default" },
-    {
-      name: "optional",
-      displayName: "Optional value",
-      masked: false,
-      value: null,
-      source: "default",
-    },
+    { ...undisplayed, source: "default" },
   ],
 } satisfies CoderWorkspaceApprovalBody;
 const configure = {
@@ -71,7 +71,7 @@ const configure = {
     { name: "disk", displayName: "Disk size", from: "64", to: "128" },
     { name: "new", displayName: "New value", from: null, to: "enabled" },
   ],
-  added: [masked],
+  added: [masked, undisplayed],
   removed: [{ name: "retired", displayName: "Old value" }],
 } satisfies CoderWorkspaceApprovalBody;
 const stop = {
@@ -128,7 +128,7 @@ test.each([create, configure, stop, remove])(
   },
 );
 
-test("create shows the exact choices and the effective values without revealing hidden or absent values", () => {
+test("create distinguishes explicit, empty, hidden and undisplayed effective values", () => {
   const html = render(create);
   for (const text of [
     "new-box",
@@ -143,8 +143,8 @@ test("create shows the exact choices and the effective values without revealing 
     "&quot;128&quot;",
     "Hidden field (secret, default)",
     ">Hidden<",
-    "Optional value",
-    ">No value<",
+    "Message of the day (motd, default)",
+    ">No value shown<",
   ])
     expect(html).toContain(text);
   expect(html).toContain("queues its first start");
@@ -165,6 +165,9 @@ test("running configure warns about lost work and unpinned start; stopped config
     "&quot;64&quot; → &quot;128&quot;",
     "No previous value → &quot;enabled&quot;",
     "Added: Hidden field",
+    ">Hidden<",
+    "Added: Message of the day (motd)",
+    ">No value shown<",
     "Removed: Old value",
   ])
     expect(running).toContain(text);
