@@ -245,9 +245,24 @@ const PRODUCTS = [
     item: COMMENT_ITEM,
     other: CONFLUENCE_COMMENT_ITEM,
     host: (body: unknown) => (body as { jiraHost?: string }).jiraHost,
-    // A create whose key is not the empty one.
     invalid: [
+      // A create whose key is not the empty one.
       { ...COMMENT_ITEM, operation: "create", createProjectKey: "OPS" },
+      // A valid upload shape, but this request did not freeze a source.
+      {
+        clientId: COMMENT_ITEM.clientId,
+        issueKey: COMMENT_ITEM.issueKey,
+        operation: "uploadAttachment",
+        fieldChanges: [],
+        attachment: {
+          fileName: "report.bin",
+          mediaType: null,
+          size: 3,
+          source: "session attachment report.bin",
+          stagedAttachmentId: "fixture",
+          sha256: "a".repeat(64),
+        },
+      },
     ],
     disabled:
       "Jira tools are disabled. Enable them in Settings → Jira. Nothing was written.",
@@ -423,7 +438,7 @@ test.each(byProduct)(
 );
 
 test.each(byProduct)(
-  "%s: a proposal that fails the closed validator raises no card (AC3, P6-F2)",
+  "%s: an invalid or unbound proposal raises no card (AC3, P6-F2)",
   async (product, entry) => {
     const tool = remote(product);
     // The valid proposal passes, so each refusal below is its own defect.
@@ -438,7 +453,7 @@ test.each(byProduct)(
       [{ ...entry.item, error: "done before approval" }],
       // A key the item type lacks.
       [{ ...entry.item, extra: 1 }],
-      entry.invalid,
+      ...entry.invalid.map((item) => [item]),
       // The other product's item.
       [entry.other],
     ]) {

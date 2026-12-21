@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import type { ConfluencePageMutationItemDisplay } from "@assistant/shared";
+import type { JiraIssueMutationItemDisplay } from "@assistant/shared/jiraMutation";
 import { afterAll, afterEach, beforeEach, test, vi } from "vitest";
 
 const hooks = vi.hoisted(() => ({
@@ -116,6 +117,7 @@ const { remoteToolsFor } = await import("./remoteToolGroup.ts");
 const {
   UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
   UPLOAD_TOO_LARGE_NOTHING_WRITTEN,
+  bindsFrozenUploads,
   cardUploads,
 } = await import("./remoteUploads.ts");
 type ToolCallContext = import("../../mcp/tool.ts").ToolCallContext;
@@ -745,6 +747,113 @@ test("a new version shows the site's title, which an override must equal (K2)", 
       { message: UNEXPECTED_ANSWER },
     );
   }
+});
+
+test("Jira binding uses the requested or source name, normalizes empty MIME and cannot replace", () => {
+  const source = {
+    stagedAttachmentId: "stage-1",
+    sha256: "a".repeat(64),
+    size: 3,
+    source: "session attachment file.bin",
+    name: "file.bin",
+    mimeType: "",
+  };
+  const request = {
+    operation: "uploadAttachment",
+    sourceAttachmentId: "stage-1",
+  };
+  const frozen = {
+    items: [request],
+    byIndex: [source],
+    uploads: [source],
+    stageIds: [],
+  };
+  const attachment = {
+    stagedAttachmentId: source.stagedAttachmentId,
+    sha256: source.sha256,
+    size: source.size,
+    source: source.source,
+    fileName: source.name,
+    mediaType: null,
+  };
+  const row: JiraIssueMutationItemDisplay = {
+    clientId: "item-1",
+    issueKey: "OPS-7",
+    operation: "uploadAttachment",
+    fieldChanges: [],
+    attachment,
+  };
+  assert.equal(bindsFrozenUploads([request], frozen, [row], "jira"), true);
+  assert.equal(
+    bindsFrozenUploads([request], frozen, [row], "confluence"),
+    false,
+  );
+  const emptyMimeRow = { ...row, attachment: { ...attachment, mediaType: "" } };
+  assert.equal(
+    bindsFrozenUploads([request], frozen, [emptyMimeRow], "jira"),
+    false,
+  );
+  assert.equal(
+    bindsFrozenUploads([request], frozen, [emptyMimeRow], "confluence"),
+    true,
+  );
+  assert.equal(
+    bindsFrozenUploads(
+      [{ ...request, attachmentId: "10077" }],
+      frozen,
+      [row],
+      "jira",
+    ),
+    false,
+  );
+  assert.equal(
+    bindsFrozenUploads(
+      [{ ...request, fileName: " renamed.bin " }],
+      frozen,
+      [{ ...row, attachment: { ...attachment, fileName: "renamed.bin" } }],
+      "jira",
+    ),
+    true,
+  );
+  for (const change of [
+    { stagedAttachmentId: "other" },
+    { sha256: "b".repeat(64) },
+    { size: 7 },
+    { source: "other source" },
+    { mediaType: "text/plain" },
+    { fileName: "other.bin" },
+  ]) {
+    assert.equal(
+      bindsFrozenUploads(
+        [request],
+        frozen,
+        [{ ...row, attachment: { ...attachment, ...change } }],
+        "jira",
+      ),
+      false,
+    );
+  }
+  assert.equal(
+    bindsFrozenUploads(
+      [request],
+      frozen,
+      [{ ...row, operation: "comment" }],
+      "jira",
+    ),
+    false,
+  );
+  assert.equal(bindsFrozenUploads([request], frozen, [], "jira"), false);
+  assert.equal(bindsFrozenUploads([request], undefined, [row], "jira"), false);
+  assert.deepEqual(cardUploads([row]), {
+    streams: [
+      {
+        stagedAttachmentId: source.stagedAttachmentId,
+        sha256: source.sha256,
+        size: source.size,
+      },
+    ],
+    work: source.size,
+  });
 });
 
 // --- the card's sources at apply ---------------------------------------------

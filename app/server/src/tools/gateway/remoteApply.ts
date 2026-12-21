@@ -178,7 +178,10 @@ const JIRA: GatewayKind<JiraIssueMutationItemDisplay, JiraResultRecord> = {
         }
       : undefined,
   proposalOf: jiraProposalOf,
-  checkProposal: checkJiraIssueItems,
+  // The edge understands upload rows before the client can send their bytes.
+  checkProposal: (items): items is JiraIssueMutationItemDisplay[] =>
+    checkJiraIssueItems(items) &&
+    !items.some((item) => item.operation === "uploadAttachment"),
   checkResult: checkJiraResult,
   merge: mergeJiraResult,
   summarize: summarizeJiraApplication,

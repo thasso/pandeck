@@ -15,6 +15,7 @@
  * (`workerBoundary.test.ts`).
  */
 import type {
+  JiraAttachmentUploadDisplay,
   JiraIssueLinkChangeDisplay,
   JiraIssueMutationItemDisplay,
   JiraIssueRankStepDisplay,
@@ -61,11 +62,13 @@ export const JIRA_RESULT_FIELDS = {
   linkChanges: ["resultOk", "error"],
   rankSteps: ["resultOk", "error"],
   sprint: ["result"],
+  attachment: ["resultId"],
 } as const satisfies {
   item: readonly (keyof JiraIssueMutationItemDisplay)[];
   linkChanges: readonly (keyof JiraIssueLinkChangeDisplay)[];
   rankSteps: readonly (keyof JiraIssueRankStepDisplay)[];
   sprint: readonly (keyof JiraSprintUpdateDisplay)[];
+  attachment: readonly (keyof JiraAttachmentUploadDisplay)[];
 };
 
 type SprintResult = NonNullable<JiraSprintUpdateDisplay["result"]>;
@@ -87,6 +90,8 @@ export interface JiraResultRecord {
   /** Present exactly when the sent item has `rankSteps`, aligned with them. */
   rankSteps?: NestedResults;
   sprintResult?: SprintResult;
+  /** Present exactly when the sent item has an attachment. */
+  attachment?: { resultId?: string | null };
 }
 
 /** The item as a proposal: a copy without pure result fields. `issueKey` stays. */
@@ -101,6 +106,9 @@ export function jiraProposalOf(
     for (const key of JIRA_RESULT_FIELDS.rankSteps) delete step[key];
   if (proposal.sprint)
     for (const key of JIRA_RESULT_FIELDS.sprint) delete proposal.sprint[key];
+  if (proposal.attachment)
+    for (const key of JIRA_RESULT_FIELDS.attachment)
+      delete proposal.attachment[key];
   return proposal;
 }
 
@@ -231,6 +239,15 @@ export function buildJiraResultRecord(
     const kept = vettedSprintResult(sprintResult, vet);
     if (kept) record.sprintResult = kept;
   }
+  if (sent.attachment) {
+    record.attachment = {};
+    const raw = applied.attachment?.resultId;
+    if (raw === null) record.attachment.resultId = null;
+    else if (raw !== undefined) {
+      const id = vet.identifier(raw, "jiraAttachmentId");
+      if (id !== undefined) record.attachment.resultId = id;
+    }
+  }
   return record;
 }
 
@@ -263,6 +280,11 @@ function recordShape(site: string): Check<JiraResultRecord> {
         endDate: req(instant),
       }),
     ),
+    attachment: opt(
+      closed<NonNullable<JiraResultRecord["attachment"]>>({
+        resultId: opt(nullable(formatted("jiraAttachmentId"))),
+      }),
+    ),
   });
 }
 
@@ -280,7 +302,7 @@ function alignedWith(
  * closed, typed, formatted and capped; nested results aligned with the sent
  * arrays; a sprint result only for a sprint item; a created key only for a
  * keyless create, equal to its result key; a comment ID only for a comment
- * item without an error.
+ * item without an error; an attachment result exactly when sent.
  */
 export function checkJiraResult(
   record: unknown,
@@ -304,7 +326,8 @@ export function checkJiraResult(
     return false;
   return (
     alignedWith(record.linkChanges, sent.linkChanges) &&
-    alignedWith(record.rankSteps, sent.rankSteps)
+    alignedWith(record.rankSteps, sent.rankSteps) &&
+    (record.attachment === undefined) === (sent.attachment === undefined)
   );
 }
 
@@ -344,6 +367,11 @@ export function mergeJiraResult(
   if (card.sprint) {
     if (record.sprintResult === undefined) delete card.sprint.result;
     else card.sprint.result = { ...record.sprintResult };
+  }
+  if (card.attachment) {
+    const id = record.attachment?.resultId;
+    if (id === undefined) delete card.attachment.resultId;
+    else card.attachment.resultId = id;
   }
 }
 

@@ -52,7 +52,6 @@ import {
   approvalCardReference,
   createApproval,
 } from "../../pendingApprovals.ts";
-import type { ConfluencePageMutationItemDisplay } from "@assistant/shared";
 import {
   RemoteToolRefusal,
   remoteProductEnabled,
@@ -183,8 +182,12 @@ const WRITES: Record<
         return "Jira attachment uploads are not available through the gateway yet; nothing was prepared.";
       return undefined;
     },
-    proposal(site, items, warnings) {
-      if (!checkJiraIssueItems(items)) return undefined;
+    proposal(site, items, warnings, uploads) {
+      if (
+        !checkJiraIssueItems(items) ||
+        !bindsFrozenUploads(uploads.requested, uploads.frozen, items, "jira")
+      )
+        return undefined;
       return {
         title: jiraMutationTitle(items),
         summary: jiraProposalSummary(items, warnings),
@@ -206,7 +209,8 @@ const WRITES: Record<
         !bindsFrozenUploads(
           uploads.requested,
           uploads.frozen,
-          items as ConfluencePageMutationItemDisplay[],
+          items,
+          "confluence",
         )
       )
         return undefined;

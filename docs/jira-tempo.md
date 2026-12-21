@@ -326,8 +326,9 @@ only (Task-1704 PR-B).
   fails before the card is committed, it discards this proposal's host-path
   copies. Committed cards keep their copies even after approval, rejection or
   expiry. Existing session attachments are pinned, not copied or removed. The
-  gateway client and the edge (`/mcp`, prepare and apply) refuse uploads before
-  contacting Jira.
+  gateway client refuses upload proposals before contacting the edge. The edge
+  refuses uploads on `/mcp` and in two-phase calls without an upload context,
+  before contacting Jira.
 
 - **Never through `jira.api`:** all three refuse the gateway credential variant
   before any request, since its read drops the byte bound. Client mode uses the
