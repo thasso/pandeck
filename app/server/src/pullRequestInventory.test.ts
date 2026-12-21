@@ -21,6 +21,7 @@ import {
   type WorktreeRow,
 } from "./db/worktreeStore.ts";
 import {
+  PullRequestStateUnknownError,
   invalidateRepositoryCapabilities,
   type GitHostingProvider,
 } from "./gitHosting.ts";
@@ -32,8 +33,10 @@ import {
 import {
   bindFollowsToViewer,
   listPullRequestFollows,
+  observePullRequestFollows,
   resetPullRequestFollowsForTests,
   unfollowPullRequest,
+  unloadPullRequestFollowsForTests,
 } from "./pullRequestFollows.ts";
 import {
   listRepliesSeenForTests,
@@ -85,8 +88,19 @@ const {
   setFollowViewerLoginForTests,
   setForgejoViewerLoginForTests,
 } = await import("./pullRequestInventory.ts");
-const { pullRequestInventoryResponse } =
-  await import("./pullRequestInventorySnapshot.ts");
+const {
+  pullRequestInventoryResponse,
+  readPullRequestInventorySnapshot,
+  resetPullRequestInventorySnapshotForTests,
+  unloadPullRequestInventorySnapshotForTests,
+  writePullRequestInventorySnapshot,
+} = await import("./pullRequestInventorySnapshot.ts");
+const {
+  readPullRequestInventory,
+  refreshPullRequestInventorySnapshot,
+  resetPullRequestInventorySyncForTests,
+  setPullRequestInventorySyncOperationsForTests,
+} = await import("./pullRequestInventorySync.ts");
 const { invalidateFollowRechecks } =
   await import("./pullRequestFollowRecheck.ts");
 
@@ -1360,6 +1374,191 @@ test("a terminal branch projection retires the follow too", async () => {
   );
   assert.deepEqual(listPullRequestFollows(), []);
 });
+
+test.each([
+  { batch: false, unknown: true },
+  { batch: true, unknown: true },
+  { batch: false, unknown: false },
+  { batch: true, unknown: false },
+])(
+  "inventory sync and reload (batch=$batch, unrecognized lifecycle=$unknown)",
+  async ({ batch, unknown }) => {
+    const p = "retained-lifecycle";
+    const q = "unrelated-lifecycle";
+    const a = spawnedRow(p, `lifecycle-a-${batch}-${unknown}`, "feature-1");
+    const b = spawnedRow(p, `lifecycle-b-${batch}-${unknown}`, "feature-2");
+    const c = spawnedRow(q, `lifecycle-c-${batch}-${unknown}`, "feature-5");
+    const rows = [mainRow(p), a, b, mainRow(q), c];
+    const cached = (
+      projectId: string,
+      number: number,
+      state: PullRequestInventoryItem["state"],
+      worktreeId?: string,
+    ): PullRequestInventoryItem => ({
+      ...pull(projectId, number, { mine: true }),
+      projectId,
+      provider: "forgejo",
+      repositoryKey: `acme/${projectId}`,
+      repoWebUrl: repoWebUrl(projectId),
+      state,
+      ...(worktreeId ? { worktreeId } : {}),
+      sessionIds: [],
+      taskIds: [],
+    });
+    const seeded = [
+      cached(p, 1, "merged", a.id),
+      cached(p, 3, "open", a.id),
+      cached(p, 2, "closed", b.id),
+      cached(p, 4, "open"),
+    ];
+    const terminal = (
+      projectId: string,
+      number: number,
+      state: "closed" | "merged",
+    ) => ({
+      number,
+      url: pullUrl(projectId, number),
+      title: `Pull ${number}`,
+      state,
+    });
+    const recheck = vi.fn(async (_numbers: number[]) => new Map());
+    const outage = new Error("HTTP 502");
+    const refusal = unknown
+      ? new PullRequestStateUnknownError(
+          batch ? { branches: [a.branch], cause: outage } : { number: 1 },
+        )
+      : outage;
+    let recovered = false;
+    const perRow = provider(p, {
+      findPullRequestForBranch: async (branch) => {
+        if (branch === b.branch) return terminal(p, 2, "closed");
+        if (recovered) return terminal(p, 1, "merged");
+        throw refusal;
+      },
+    });
+    const batchProvider = provider(p, {
+      branchStatuses: async () => {
+        throw refusal;
+      },
+    });
+    serveProviders({
+      [mainPath(p)]: provider(p, {
+        listOpenPullRequests: async () =>
+          [3, 4].map((number) => pull(p, number, { mine: true })),
+        readPullRequests: recheck,
+      }),
+      [a.path]: batch ? batchProvider : perRow,
+      [b.path]: batch ? batchProvider : perRow,
+      [mainPath(q)]: provider(q),
+      [c.path]: provider(q, {
+        findPullRequestForBranch: async () => terminal(q, 5, "merged"),
+      }),
+    });
+    const expireReads = () => {
+      for (const row of rows) invalidateWorktreeHosting(row.id);
+      invalidateProjectPullRequests();
+      resetPullRequestInventoryCacheForTests();
+    };
+    const hasFollow = () =>
+      listPullRequestFollows().some(
+        (follow) => follow.projectId === p && follow.number === 1,
+      );
+    let now = 200;
+    setForgejoViewerLoginForTests(() => "me");
+    setPullRequestInventorySyncOperationsForTests({
+      build: (current) => buildPullRequestInventory(rows, { current }),
+      read: readPullRequestInventorySnapshot,
+      write: writePullRequestInventorySnapshot,
+      now: () => now,
+    });
+    try {
+      writePullRequestInventorySnapshot({
+        version: 1,
+        builtAt: 100,
+        projects: {
+          [p]: { items: seeded, fetchedAt: 100 },
+          [q]: { items: [cached(q, 5, "merged", c.id)], fetchedAt: 100 },
+        },
+      });
+      observePullRequestFollows([
+        {
+          identity: {
+            projectId: p,
+            provider: "forgejo",
+            repositoryKey: `acme/${p}`,
+            number: 1,
+          },
+          repoWebUrl: repoWebUrl(p),
+          // Forgejo follows use the unbound account key.
+          viewer: undefined,
+          at: 100,
+          pull: {
+            ...cached(p, 1, "open"),
+            mine: false,
+            reviewRequested: true,
+            viewerReview: myReview,
+          },
+        },
+      ]);
+      assert.equal(hasFollow(), true);
+
+      const answer = await refreshPullRequestInventorySnapshot();
+      assert.equal(answer.sync.failed, true);
+      assert.deepEqual(
+        recheck.mock.calls.map(([numbers]) => numbers),
+        [[1]],
+      );
+      const stored = readPullRequestInventorySnapshot();
+      assert.deepEqual(stored?.projects[p], {
+        items: unknown ? seeded.slice(1) : seeded,
+        fetchedAt: 100,
+      });
+      assert.equal(stored?.projects[q]?.fetchedAt, 200);
+      assert.deepEqual(
+        stored?.projects[q]?.items.map((item) => [
+          item.number,
+          item.state,
+          item.worktreeId,
+        ]),
+        [[5, "merged", c.id]],
+      );
+      assert.equal(hasFollow(), true);
+
+      unloadPullRequestInventorySnapshotForTests();
+      unloadPullRequestFollowsForTests();
+      assert.deepEqual(readPullRequestInventorySnapshot(), stored);
+      assert.equal(hasFollow(), true);
+      assert.deepEqual(
+        readPullRequestInventory()
+          .items.map((item) => item.number)
+          .sort(),
+        unknown ? [2, 3, 4, 5] : [1, 2, 3, 4, 5],
+      );
+
+      if (!batch && unknown) {
+        expireReads();
+        recovered = true;
+        now = 300;
+        const recovery = await refreshPullRequestInventorySnapshot();
+        assert.equal(recovery.sync.failed, false);
+        assert.equal(
+          readPullRequestInventorySnapshot()?.projects[p]?.fetchedAt,
+          300,
+        );
+        const merged = recovery.items.find(
+          (item) => item.projectId === p && item.number === 1,
+        );
+        assert.equal(merged?.state, "merged");
+        assert.equal(merged?.worktreeId, a.id);
+        assert.equal(hasFollow(), false);
+      }
+    } finally {
+      expireReads();
+      resetPullRequestInventorySyncForTests();
+      resetPullRequestInventorySnapshotForTests();
+    }
+  },
+);
 
 /* ------------------- follows: bound to the current GitHub viewer ------------------ */
 

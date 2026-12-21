@@ -159,7 +159,12 @@ test("POST refresh builds once with automatic sync off; GET only observes progre
   });
   const build = vi.fn(async () => {
     await gate;
-    return { items: [item()], projectIds: ["pa"], failedProjectIds: [] };
+    return {
+      items: [item()],
+      projectIds: ["pa"],
+      failedProjectIds: [],
+      unknownStateWorktreeIds: [],
+    };
   });
   setPullRequestInventorySyncOperationsForTests({
     build,
@@ -198,6 +203,7 @@ test("a refresh no provider answered is a failure, not an empty inventory", asyn
       items: [],
       projectIds: ["pa"],
       failedProjectIds: ["pa"],
+      unknownStateWorktreeIds: [],
     }),
     read: () => null,
     write: () => {

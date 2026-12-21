@@ -420,6 +420,8 @@ export interface PullRequestInventoryBuild {
   projectIds: string[];
   /** Projects whose provider-backed source failed during this build. */
   failedProjectIds: string[];
+  /** Worktrees whose provider reported an unrecognized lifecycle. */
+  unknownStateWorktreeIds: string[];
 }
 
 /** Test-facing item-only facade; production needs the build metadata below. */
@@ -540,6 +542,7 @@ export async function buildPullRequestInventory(
     items,
     projectIds: [...new Set(rows.map((row) => row.projectId))].sort(),
     failedProjectIds: [...failedProjectIds].sort(),
+    unknownStateWorktreeIds: hostingRead.unknownStateWorktreeIds,
   };
 }
 

@@ -17,7 +17,10 @@ import type {
   PullRequestDetail,
   PullRequestInventoryItem,
 } from "@assistant/shared";
-import type { GitHostingProvider } from "../gitHosting.ts";
+import {
+  PullRequestStateUnknownError,
+  type GitHostingProvider,
+} from "../gitHosting.ts";
 import { deferred } from "../test/fakeLoginHoldLink.ts";
 
 // Worker scripts match Git's absolute paths, including on macOS with an
@@ -177,6 +180,20 @@ function provider(
   );
   return { resolve, read };
 }
+
+test("an unrecognized PR lifecycle supplies no current cleanup evidence", async () => {
+  const f = fixture("unknown-pr-state");
+  card(f, f.tip, "open");
+  const pr = provider(f.tip, false);
+  pr.read.mockRejectedValue(new PullRequestStateUnknownError({ number: 7 }));
+
+  const answer = await inspect(f, pr.resolve);
+  assert.equal(pr.read.mock.calls.length, 1);
+  const [relation] = answer.details.pullRequests.sample;
+  assert.equal(relation?.currentUnavailable, true);
+  assert.equal(relation?.current, undefined);
+  assert.equal(relation?.delivered, undefined);
+});
 
 test("inspects dirty and ignored files and notes even with live holders, a run and an open PR", async () => {
   const f = fixture("blocked-branch");

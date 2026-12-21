@@ -127,11 +127,14 @@ import {
   type GithubPull,
 } from "./githubPullRequestWrites.ts";
 import {
+  PullRequestStateUnknownError,
   REQUEST_TIMEOUT_MS,
   pullRequestWriteResult,
+  recheckState,
   requestSignal,
   requireData,
   requirePullRequestList,
+  requireStatedPullRequestState,
 } from "./hostingRequests.ts";
 import {
   closePullRequestWith,
@@ -187,6 +190,8 @@ import {
   type GithubViewerReplyFields,
   type ReadViewerReplies,
 } from "./githubViewerReplies.ts";
+
+export { PullRequestStateUnknownError } from "./hostingRequests.ts";
 
 /** The same ref verdict for the provider and agent-facing ref waits. */
 export function githubRefChecksVerdict(
@@ -655,7 +660,9 @@ export interface GitHostingProvider {
    * pull request) `pullRequestReview` for many branches of this repository in
    * ONE provider request, answered in request order. A provider without a
    * cheap batch leaves it out and callers issue the per-row reads. It is all
-   * or nothing: a THROW means none of the rows was answered.
+   * or nothing: a THROW means none of the rows was answered. A
+   * PullRequestStateUnknownError names only the branches proven to have an
+   * unrecognized lifecycle, even if other rows failed for ordinary reasons.
    */
   branchStatuses?(requests: BranchStatusRequest[]): Promise<BranchStatus[]>;
   /**
@@ -1098,21 +1105,6 @@ export interface ViewerRepliesRequest {
 
 /** Most pull requests one {@link GitHostingProvider.readViewerReplies} call takes. */
 export const MAX_VIEWER_REPLY_READS = 10;
-
-/**
- * A re-read's lifecycle state, only when the provider stated it: `merged` set,
- * or a known state. Anything else proves nothing — and a follow must never be
- * retired on a guess (`pullRequestFollows.ts`).
- */
-function recheckState(
-  state: unknown,
-  merged: unknown,
-): PullRequestRecheck["state"] | undefined {
-  if (merged === true || state === "MERGED") return "merged";
-  if (state === "open" || state === "OPEN") return "open";
-  if (state === "closed" || state === "CLOSED") return "closed";
-  return undefined;
-}
 
 /** Both a caller's cancellation and the provider's own, whichever is set. */
 function eitherSignal(
@@ -1874,14 +1866,15 @@ interface GithubRepository {
   delete_branch_on_merge?: boolean;
 }
 
+function toPullRequestInfo(
+  pull: GithubPull | ForgejoPull,
+  state: WorktreePullRequestInfo["state"],
+): WorktreePullRequestInfo {
+  return { number: pull.number, url: pull.html_url, title: pull.title, state };
+}
+
 function toGithubPullRequestInfo(pull: GithubPull): WorktreePullRequestInfo {
-  const merged = pull.merged === true || Boolean(pull.merged_at);
-  return {
-    number: pull.number,
-    url: pull.html_url,
-    title: pull.title,
-    state: merged ? "merged" : pull.state === "open" ? "open" : "closed",
-  };
+  return toPullRequestInfo(pull, githubPullRequestState(pull).state);
 }
 
 /*
@@ -1981,12 +1974,6 @@ function reviewFromGithubGraphql(
   );
 }
 
-function githubGraphqlState(
-  state: string | undefined,
-): "open" | "merged" | "closed" {
-  return state === "MERGED" ? "merged" : state === "OPEN" ? "open" : "closed";
-}
-
 /** Branch lookups per query; each costs a connection per candidate pull request. */
 const BRANCH_STATUS_BATCH = 10;
 
@@ -2033,6 +2020,8 @@ async function githubBranchStatuses(
   restLookup: (branch: string) => Promise<Pick<BranchStatus, "pr" | "review">>,
 ): Promise<BranchStatus[]> {
   const out: BranchStatus[] = [];
+  const unknownBranches = new Set<string>();
+  let failure: PromiseRejectedResult | undefined;
   for (let start = 0; start < requests.length; start += BRANCH_STATUS_BATCH) {
     const chunk = requests.slice(start, start + BRANCH_STATUS_BATCH);
     const declarations = ["$owner: String!", "$name: String!"];
@@ -2066,24 +2055,32 @@ async function githubBranchStatuses(
       out.push(...chunk.map(() => ({ pr: null, ci: null, review: null })));
       continue;
     }
-    const data = await githubGraphql<{
-      repository?: Record<
-        string,
-        GithubBranchPulls | GithubRollupHolder | null
-      > | null;
-    }>(
-      config,
-      `query(${declarations.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join("\n")} } }`,
-      variables,
-      signal(),
-    );
-    if (!data.repository)
-      throw new Error(
-        `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
+    let repository: Record<
+      string,
+      GithubBranchPulls | GithubRollupHolder | null
+    >;
+    try {
+      const data = await githubGraphql<{
+        repository?: typeof repository | null;
+      }>(
+        config,
+        `query(${declarations.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join("\n")} } }`,
+        variables,
+        signal(),
       );
-    const repository = data.repository;
+      if (!data.repository)
+        throw new Error(
+          `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
+        );
+      repository = data.repository;
+    } catch (reason) {
+      failure = { status: "rejected", reason };
+      break;
+    }
     const own = `${ref.owner}/${ref.repo}`.toLowerCase();
-    const answers = await Promise.all(
+    // Settle all work already issued: an outage must not hide another row's
+    // positive evidence of an unrecognized lifecycle.
+    const answers = await Promise.allSettled(
       chunk.map(async (request, index): Promise<BranchStatus> => {
         const commit = repository[`c${index}`] as GithubRollupHolder | null;
         const ci =
@@ -2093,31 +2090,36 @@ async function githubBranchStatuses(
                 `${repoWebUrl}/commit/${request.headSha}`,
               )
             : null;
-        if (request.branch === null) return { pr: null, ci, review: null };
+        const { branch } = request;
+        if (branch === null) return { pr: null, ci, review: null };
         const page = repository[`b${index}`] as GithubBranchPulls | null;
         const listed = requireGraphqlNodes(
           page,
-          `the pull requests for ${request.branch}`,
+          `the pull requests for ${branch}`,
         );
         // A same-named branch on a FORK is not ours; see `headIsOwnBranch`.
         const pulls = listed.filter(
           (pull) => pull.headRepository?.nameWithOwner?.toLowerCase() === own,
         );
+        // A partial page can still prove that an own-branch candidate has
+        // an unrecognized state. Record that before trying the REST fallback.
+        const stated = pulls.flatMap((pull) => {
+          const state = recheckState(pull.state, undefined, "graphql");
+          if (state) return [{ pull, state }];
+          unknownBranches.add(branch);
+          return [];
+        });
         // Without a page flag the page proves nothing: it may be the full one
         // a fork crowded ours off.
         const hasNextPage = page?.pageInfo?.hasNextPage;
         if (typeof hasNextPage !== "boolean")
           throw new Error(
-            `GitHub answered the pull requests for ${request.branch} without page information.`,
+            `GitHub answered the pull requests for ${branch} without page information.`,
           );
         if (hasNextPage && pulls.length < listed.length)
-          return { ...(await restLookup(request.branch)), ci };
-        const picked = pickBranchPull(
-          pulls.map((pull) => ({
-            pull,
-            state: githubGraphqlState(pull.state),
-          })),
-        );
+          return { ...(await restLookup(branch)), ci };
+        // This provisional answer is withheld if any lifecycle was unknown.
+        const picked = pickBranchPull(stated);
         return {
           pr: picked
             ? {
@@ -2135,8 +2137,27 @@ async function githubBranchStatuses(
         };
       }),
     );
-    out.push(...answers);
+    answers.forEach((answer, index) => {
+      if (answer.status === "fulfilled") {
+        out.push(answer.value);
+        return;
+      }
+      const branch = chunk[index]!.branch;
+      if (
+        branch !== null &&
+        answer.reason instanceof PullRequestStateUnknownError
+      )
+        unknownBranches.add(branch);
+      else failure ??= answer;
+    });
+    if (failure) break;
   }
+  if (unknownBranches.size > 0)
+    throw new PullRequestStateUnknownError({
+      branches: [...unknownBranches],
+      cause: failure?.reason,
+    });
+  if (failure) throw failure.reason;
   return out;
 }
 
@@ -3370,15 +3391,10 @@ function githubProvider(
       if (open.length > 0) return { open };
       // Only worth a second request once nothing is open: it exists to say
       // "already merged/closed" instead of "no pull request".
-      const terminal = (await recentPullsForBranch(headBranch)).find(
-        (pull) => pull.state !== "open",
-      );
-      return {
-        open,
-        ...(terminal
-          ? { latestTerminal: toGithubPullRequestInfo(terminal) }
-          : {}),
-      };
+      const terminal = (await recentPullsForBranch(headBranch))
+        .map(toGithubPullRequestInfo)
+        .find((pull) => pull.state !== "open");
+      return { open, ...(terminal ? { latestTerminal: terminal } : {}) };
     },
     async findPullRequestForBranch(headBranch) {
       return (
@@ -3388,8 +3404,16 @@ function githubProvider(
       );
     },
     async createPullRequest(input) {
-      return toGithubPullRequestInfo(
-        await createPullRequest(config, ref, input, parentSignal),
+      const pull = await createPullRequest(config, ref, input, parentSignal);
+      // A successful write already opened the pull request. Do not turn a
+      // missing lifecycle field in that response into a failed creation.
+      return toPullRequestInfo(
+        pull,
+        recheckState(
+          pull.state,
+          pull.merged === true || Boolean(pull.merged_at),
+          "rest",
+        ) ?? "open",
       );
     },
     async markPullRequestReady(prNumber) {
@@ -3433,12 +3457,9 @@ function githubProvider(
       return {
         number: stackNumber,
         members: pulls.map((pull) => {
-          if (
-            typeof pull?.number !== "number" ||
-            typeof pull.state !== "string"
-          )
+          if (typeof pull?.number !== "number")
             throw new Error(
-              `GitHub listed a member of stack ${stackNumber} without its number or state.`,
+              `GitHub listed a member of stack ${stackNumber} without its number.`,
             );
           return {
             number: pull.number,
@@ -3956,13 +3977,11 @@ export function forgejoReadyPullRequestTitle(title: string): string {
   return title.replace(/^(?:WIP:|\[WIP\])\s*/i, "");
 }
 
-function toPullRequestInfo(pull: ForgejoPull): WorktreePullRequestInfo {
-  return {
-    number: pull.number,
-    url: pull.html_url,
-    title: pull.title,
-    state: pull.merged ? "merged" : pull.state === "open" ? "open" : "closed",
-  };
+function toForgejoPullRequestInfo(pull: ForgejoPull): WorktreePullRequestInfo {
+  return toPullRequestInfo(
+    pull,
+    requireStatedPullRequestState(pull.state, pull.merged, pull.number),
+  );
 }
 
 function forgejoProvider(
@@ -4147,7 +4166,7 @@ function forgejoProvider(
         );
         for (const pull of pulls)
           if (headIsOwnBranch(pull, headBranch, ref))
-            open.push(toPullRequestInfo(pull));
+            open.push(toForgejoPullRequestInfo(pull));
         if (pulls.length < MAX_PULL_REQUESTS) {
           exhausted = true;
           break;
@@ -4158,18 +4177,17 @@ function forgejoProvider(
           `Forgejo still reported open pull requests after ${OPEN_PULL_REQUEST_PAGE_CAP} pages; the exact set for ${headBranch} could not be established.`,
         );
       if (open.length > 0) return { open };
-      const terminal = (await recentPullsForBranch(headBranch)).find(
-        (pull) => pull.state !== "open",
-      );
-      return {
-        open,
-        ...(terminal ? { latestTerminal: toPullRequestInfo(terminal) } : {}),
-      };
+      const terminal = (await recentPullsForBranch(headBranch))
+        .map(toForgejoPullRequestInfo)
+        .find((pull) => pull.state !== "open");
+      return { open, ...(terminal ? { latestTerminal: terminal } : {}) };
     },
     async findPullRequestForBranch(headBranch) {
       return (
         pickBranchPull(
-          (await recentPullsForBranch(headBranch)).map(toPullRequestInfo),
+          (await recentPullsForBranch(headBranch)).map(
+            toForgejoPullRequestInfo,
+          ),
         ) ?? null
       );
     },
@@ -4192,7 +4210,11 @@ function forgejoProvider(
           signal: signal(),
         },
       );
-      return toPullRequestInfo(res.data);
+      const pull = res.data;
+      return toPullRequestInfo(
+        pull,
+        recheckState(pull.state, pull.merged, "rest") ?? "open",
+      );
     },
     async markPullRequestReady(prNumber) {
       if (!hasForgejoCredential(config))
@@ -4267,16 +4289,17 @@ function forgejoProvider(
       );
       const pull = res.data;
       if (!pull) return null;
+      const state = requireStatedPullRequestState(
+        pull.state,
+        pull.merged,
+        pull.number,
+      );
       const draft =
         pull.draft === true || /^(?:WIP:|\[WIP\])/i.test(pull.title);
       return {
         number: pull.number,
-        state: pull.merged
-          ? "merged"
-          : pull.state === "open"
-            ? "open"
-            : "closed",
-        merged: pull.merged,
+        state,
+        merged: state === "merged",
         // Gitea/Forgejo answer `mergeable: false` for EVERY work-in-progress
         // pull request, whatever its base looks like, so a draft's `false` is
         // UNKNOWN and travels as `null` — the same value GitHub uses while it

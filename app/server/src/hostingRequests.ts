@@ -48,6 +48,73 @@ export function requirePullRequestList<T>(value: unknown, what: string): T[] {
   return value as T[];
 }
 
+type PullRequestState = "open" | "closed" | "merged";
+type LifecycleVocabulary = "rest" | "graphql";
+
+/** An unrecognized lifecycle proves nothing; a follow must not retire on it. */
+export function recheckState(
+  state: unknown,
+  merged: unknown,
+  vocabulary?: LifecycleVocabulary,
+): PullRequestState | undefined {
+  if (merged === true || (vocabulary !== "rest" && state === "MERGED"))
+    return "merged";
+  if (
+    (vocabulary !== "graphql" && state === "open") ||
+    (vocabulary !== "rest" && state === "OPEN")
+  )
+    return "open";
+  if (
+    (vocabulary !== "graphql" && state === "closed") ||
+    (vocabulary !== "rest" && state === "CLOSED")
+  )
+    return "closed";
+  return undefined;
+}
+
+/** A read failed, with explicit evidence of an unrecognized lifecycle. */
+export class PullRequestStateUnknownError extends Error {
+  readonly branches: readonly string[];
+
+  constructor({
+    number,
+    branches = [],
+    cause,
+  }: {
+    number?: number;
+    branches?: readonly string[];
+    cause?: unknown;
+  } = {}) {
+    const subject = branches.length
+      ? `for ${branches
+          .slice(0, 3)
+          .map((branch) => branch.slice(0, 80))
+          .join(
+            ", ",
+          )}${branches.length > 3 ? ` and ${branches.length - 3} more` : ""}`
+      : typeof number === "number"
+        ? `for pull request #${number}`
+        : "for a pull request";
+    super(
+      `The provider reported a lifecycle state this app does not understand ${subject}.`,
+      { cause },
+    );
+    this.name = "PullRequestStateUnknownError";
+    this.branches = branches;
+  }
+}
+
+export function requireStatedPullRequestState(
+  state: unknown,
+  merged: unknown,
+  number: number,
+  vocabulary: LifecycleVocabulary = "rest",
+): PullRequestState {
+  const known = recheckState(state, merged, vocabulary);
+  if (!known) throw new PullRequestStateUnknownError({ number });
+  return known;
+}
+
 /** Generic writes deliberately reject JSON null and retain explicit empty URLs. */
 export function pullRequestWriteResult(data: { html_url?: string }): {
   url?: string;

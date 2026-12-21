@@ -50,6 +50,13 @@ function item(projectId: string, number: number): PullRequestInventoryItem {
   };
 }
 
+const emptyBuild = () => ({
+  items: [],
+  projectIds: [],
+  failedProjectIds: [],
+  unknownStateWorktreeIds: [],
+});
+
 function emptySnapshot(): PullRequestInventorySnapshot | null {
   return null;
 }
@@ -60,9 +67,9 @@ test("a refresh writes the completed provider projection", async () => {
   const write = vi.fn();
   const operations: PullRequestInventorySyncOperations = {
     build: async () => ({
+      ...emptyBuild(),
       items: [item("pa", 7)],
       projectIds: ["pa"],
-      failedProjectIds: [],
     }),
     read: emptySnapshot,
     write,
@@ -97,9 +104,9 @@ test("concurrent refresh requests share one build", async () => {
   const build = vi.fn(async () => {
     await gate;
     return {
+      ...emptyBuild(),
       items: [item("pa", 8)],
       projectIds: ["pa"],
-      failedProjectIds: [],
     };
   });
   const write = vi.fn();
@@ -132,9 +139,9 @@ test("invalidation discards an older in-flight build and rebuilds", async () => 
       calls += 1;
       if (calls === 1) await gate;
       return {
+        ...emptyBuild(),
         items: [item("pa", calls)],
         projectIds: ["pa"],
-        failedProjectIds: [],
       };
     },
     read: emptySnapshot,
@@ -165,9 +172,9 @@ test("an explicit refresh supersedes an in-flight build, whatever the deployment
       calls += 1;
       if (calls === 1) await gate;
       return {
+        ...emptyBuild(),
         items: [item("pa", calls)],
         projectIds: ["pa"],
-        failedProjectIds: [],
       };
     },
     read: emptySnapshot,
@@ -203,6 +210,7 @@ test("a failed project retains its older rows while successful projects replace"
   const merged = mergePullRequestInventoryBuild(
     previous,
     {
+      ...emptyBuild(),
       items: [item("beta", 4)],
       projectIds: ["alpha", "beta"],
       failedProjectIds: ["alpha"],
@@ -220,6 +228,48 @@ test("a failed project retains its older rows while successful projects replace"
   });
 });
 
+test("unknown lifecycle drops only joined terminal items from a retained project", () => {
+  const open = { ...item("pa", 1), worktreeId: "unknown" };
+  const unrelated = {
+    ...item("pa", 2),
+    state: "closed" as const,
+    worktreeId: "other",
+  };
+  const unjoined = { ...item("pa", 3), state: "closed" as const };
+  const previous: PullRequestInventorySnapshot = {
+    version: 1,
+    builtAt: 100,
+    projects: {
+      pa: {
+        fetchedAt: 80,
+        items: [
+          open,
+          unrelated,
+          unjoined,
+          { ...item("pa", 4), state: "merged", worktreeId: "unknown" },
+          { ...item("pa", 5), state: "closed", worktreeId: "unknown" },
+        ],
+      },
+    },
+  };
+  const merged = mergePullRequestInventoryBuild(
+    previous,
+    {
+      ...emptyBuild(),
+      projectIds: ["pa"],
+      failedProjectIds: ["pa"],
+      unknownStateWorktreeIds: ["unknown"],
+    },
+    200,
+  );
+  assert.deepEqual(merged, {
+    version: 1,
+    builtAt: 200,
+    projects: { pa: { fetchedAt: 80, items: [open, unrelated, unjoined] } },
+  });
+  assert.equal(previous.projects.pa?.items.length, 5);
+});
+
 test("a successful empty project removes its old rows", () => {
   const previous: PullRequestInventorySnapshot = {
     version: 1,
@@ -229,7 +279,7 @@ test("a successful empty project removes its old rows", () => {
 
   const merged = mergePullRequestInventoryBuild(
     previous,
-    { items: [], projectIds: ["pa"], failedProjectIds: [] },
+    { ...emptyBuild(), projectIds: ["pa"] },
     200,
   );
 
@@ -242,7 +292,7 @@ test("a cold all-provider failure stays cold", () => {
       mergePullRequestInventoryBuild(
         null,
         {
-          items: [],
+          ...emptyBuild(),
           projectIds: ["pa"],
           failedProjectIds: ["pa"],
         },
@@ -289,15 +339,11 @@ test("cold failure recovers to an authoritative empty snapshot on explicit retry
   const build = vi
     .fn<PullRequestInventorySyncOperations["build"]>()
     .mockResolvedValueOnce({
-      items: [],
+      ...emptyBuild(),
       projectIds: ["pa"],
       failedProjectIds: ["pa"],
     })
-    .mockResolvedValueOnce({
-      items: [],
-      projectIds: ["pa"],
-      failedProjectIds: [],
-    });
+    .mockResolvedValueOnce({ ...emptyBuild(), projectIds: ["pa"] });
   setPullRequestInventorySyncOperationsForTests({
     build,
     read: () => snapshot,
@@ -325,11 +371,7 @@ test("cold failure recovers to an authoritative empty snapshot on explicit retry
 test("the deployment gate disables the timer and unsolicited refresh requests", async () => {
   vi.useFakeTimers();
   try {
-    const build = vi.fn(async () => ({
-      items: [],
-      projectIds: [],
-      failedProjectIds: [],
-    }));
+    const build = vi.fn(async () => emptyBuild());
     setPullRequestInventorySyncOperationsForTests({
       build,
       read: emptySnapshot,
@@ -363,6 +405,7 @@ test("one failed project does not slow healthy projects below the normal cadence
       async build() {
         calls += 1;
         return {
+          ...emptyBuild(),
           items: [item("beta", calls)],
           projectIds: ["alpha", "beta"],
           failedProjectIds: ["alpha"],
@@ -399,7 +442,7 @@ test("the loop is idempotent, backs off repeated failures, and stops its timer",
       async build() {
         calls += 1;
         if (calls <= 2) throw new Error("provider unavailable");
-        return { items: [], projectIds: [], failedProjectIds: [] };
+        return emptyBuild();
       },
       read: emptySnapshot,
       write: vi.fn(),
@@ -460,7 +503,7 @@ test("a build that missed its deadline finishes before the next one starts", asy
       peak = Math.max(peak, running);
       try {
         if (calls === 1) await gate;
-        return { items: [], projectIds: ["pa"], failedProjectIds: [] };
+        return { ...emptyBuild(), projectIds: ["pa"] };
       } finally {
         running -= 1;
       }
@@ -491,7 +534,7 @@ test("a mutation while waiting for an abandoned build does not discard the next 
     async build() {
       calls += 1;
       if (calls === 1) await gate;
-      return { items: [], projectIds: ["pa"], failedProjectIds: [] };
+      return { ...emptyBuild(), projectIds: ["pa"] };
     },
     read: emptySnapshot,
     write: vi.fn(),
@@ -520,7 +563,7 @@ test("forgetting a removed worktree drops its terminal rows and unjoins open one
   };
   const write = vi.fn();
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    build: async () => emptyBuild(),
     read: () => ({
       version: 1,
       builtAt: 1,
@@ -544,7 +587,7 @@ test("forgetting a removed worktree drops its terminal rows and unjoins open one
 test("forgetting a worktree the snapshot never joined writes nothing", () => {
   const write = vi.fn();
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    build: async () => emptyBuild(),
     read: () => ({
       version: 1,
       builtAt: 1,
@@ -566,7 +609,7 @@ test("a review checkout joins its pull request in the snapshot at once", () => {
   const elsewhere = item("other", 2);
   const write = vi.fn();
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    build: async () => emptyBuild(),
     read: () => ({
       version: 1,
       builtAt: 1,
@@ -617,7 +660,7 @@ test("a joined checkout keeps your review evidence, still bound to the identity 
   };
   const write = vi.fn();
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    build: async () => emptyBuild(),
     read: () => ({
       version: 1,
       builtAt: 1,
@@ -653,7 +696,7 @@ test("a joined checkout keeps your review evidence, still bound to the identity 
 test("joining a checkout the snapshot already shows writes nothing", () => {
   const write = vi.fn();
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    build: async () => emptyBuild(),
     read: () => ({
       version: 1,
       builtAt: 1,
@@ -739,11 +782,7 @@ test("unfollow drops the record and, without a provider read, the items only it 
   const write = vi.fn((next: PullRequestInventorySnapshot) => {
     stored = next;
   });
-  const build = vi.fn(async () => ({
-    items: [],
-    projectIds: [],
-    failedProjectIds: [],
-  }));
+  const build = vi.fn(async () => emptyBuild());
   setPullRequestInventorySyncOperationsForTests({
     build,
     read: () => stored,
@@ -807,7 +846,7 @@ test("a failed unfollow leaves the snapshot alone and the in-flight build curren
     async build(current) {
       currents.push(current);
       if (currents.length === 1) await gate;
-      return { items: [followed], projectIds: ["pa"], failedProjectIds: [] };
+      return { ...emptyBuild(), items: [followed], projectIds: ["pa"] };
     },
     read: () => stored,
     write,
@@ -877,7 +916,7 @@ test("A2-F4: a build abandoned at its deadline, or made obsolete, is told it is 
       async build(current) {
         currents.push(current);
         if (currents.length === 1) await gate;
-        return { items: [], projectIds: ["pa"], failedProjectIds: [] };
+        return { ...emptyBuild(), projectIds: ["pa"] };
       },
       read: emptySnapshot,
       write: vi.fn(),
@@ -942,7 +981,7 @@ test("A2-F1: an unfollow under another account leaves that account's follow alon
   };
   const write = vi.fn();
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({ items: [], projectIds: [], failedProjectIds: [] }),
+    build: async () => emptyBuild(),
     read: () => ({
       version: 1,
       builtAt: 1,
@@ -1023,15 +1062,15 @@ test("a review checkout join and an unfollow keep each other's snapshot change a
       if (currents.length === 1) {
         await gate;
         return {
+          ...emptyBuild(),
           items: [listed(2), listed(3)],
           projectIds: ["pa"],
-          failedProjectIds: [],
         };
       }
       return {
+        ...emptyBuild(),
         items: stored.projects.pa!.items,
         projectIds: ["pa"],
-        failedProjectIds: [],
       };
     },
     read: () => stored,
