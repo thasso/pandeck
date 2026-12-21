@@ -2,7 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanupReportFixture as sample } from "../../../component-preview/fixtures/worktreeCleanupReport.ts";
+import {
+  cleanUnverifiedFixture,
+  cleanupReportFixture as sample,
+} from "../../../component-preview/fixtures/worktreeCleanupReport.ts";
 import {
   pullRequestPath,
   useSessionRouting,
@@ -88,6 +91,16 @@ it("retains known losses and verified refs while a Recheck fails, without offeri
   );
   expect(text).toContain(".env.local");
   expect(text).toContain("Exact commit history on a remote");
+  expect(text.indexOf("origin/fix/reconnect-timeout")).toBeLessThan(
+    text.indexOf(".env.local"),
+  );
+  expect(text.indexOf("Use and blockers.")).toBeLessThan(
+    text.indexOf(".env.local"),
+  );
+  expect(
+    host.querySelector('[aria-labelledby="cleanup-losses"]')?.textContent,
+  ).toContain("Removing the folder loses local files and review notes.");
+  expect(host.querySelector("details")?.open).toBe(false);
   expect(text).toContain("Main checkout threads attached to this branch");
   expect(text).toContain("Queue at last refresh: Blocked");
   expect(button("Remove worktree…").disabled).toBe(false);
@@ -108,6 +121,126 @@ it("retains known losses and verified refs while a Recheck fails, without offeri
   expect(host.textContent).not.toContain(".env.local");
   expect(host.textContent).not.toContain("Remove worktree…");
 });
+
+it("leads with conditional commit risk when the file scan is clean and no copy is verified", async () => {
+  await show();
+  await answer(0, { ...cleanUnverifiedFixture, checkedAt: Date.now() });
+  const lead = host.querySelector('[aria-labelledby="cleanup-losses"]');
+  expect(lead?.textContent).toContain(
+    "Deleting the local branch could lose committed work.",
+  );
+  expect(lead?.classList.contains("border-warning")).toBe(true);
+  expect(lead?.textContent).not.toContain("2 commits");
+  expect(lead?.textContent).not.toContain("No checkout-only edits");
+});
+
+it.each(["earlier", "exact"] as const)(
+  "keeps the scope of an %s merge receipt visible",
+  async (delivered) => {
+    await show();
+    const current = sample.details.pullRequests.sample[0]!;
+    await answer(0, {
+      ...cleanUnverifiedFixture,
+      checkedAt: Date.now(),
+      preservation: delivered === "earlier" ? "partial" : "delivered",
+      details: {
+        ...cleanUnverifiedFixture.details,
+        pullRequests: {
+          count: 1,
+          sample: [
+            {
+              ...current,
+              delivered,
+              current: { ...current.current, state: "merged" },
+            },
+          ],
+        },
+      },
+    });
+    const loss = host.querySelector('[aria-labelledby="cleanup-losses"]');
+    const preservation = host.querySelector(
+      '[aria-labelledby="cleanup-preservation"]',
+    );
+    expect(preservation?.textContent).toContain(
+      "example/pandeck #213 merged into main",
+    );
+    if (delivered === "earlier") {
+      expect(preservation?.textContent).toContain(
+        "That merge does not cover later local commits.",
+      );
+      expect(loss?.classList.contains("border-warning")).toBe(true);
+      expect(loss?.textContent).toContain(
+        "Deleting the local branch could lose committed work.",
+      );
+    } else {
+      expect(preservation?.textContent).toContain(
+        "The original commits are not verified on a remote ref.",
+      );
+    }
+  },
+);
+
+it("does not equate an unreadable source with a missing copy or a clean checkout", async () => {
+  await show();
+  await answer(0, {
+    ...cleanUnverifiedFixture,
+    checkedAt: Date.now(),
+    preservation: "unknown",
+    content: undefined,
+  });
+  const loss = host.querySelector('[aria-labelledby="cleanup-losses"]');
+  expect(loss?.classList.contains("border-warning")).toBe(true);
+  expect(loss?.textContent).toContain(
+    "Deleting the local branch could lose committed work.",
+  );
+  expect(loss?.textContent).toContain("The file check was incomplete.");
+  expect(
+    host.querySelector('[aria-labelledby="cleanup-preservation"]')?.textContent,
+  ).toContain("That does not prove a copy is missing.");
+});
+
+it.each([false, true])(
+  "names only the surviving local copy and flags the doomed backup (file remote: %s)",
+  async (fileRemote) => {
+    await show();
+    await answer(0, {
+      ...report(),
+      preservation: fileRemote ? "remote-history" : "local-base",
+      localBase: {
+        ref: "refs/heads/main",
+        relation: fileRemote ? "behind" : "contains",
+        tip: sample.head,
+      },
+      remotes: {
+        count: fileRemote ? 2 : 1,
+        sample: [
+          {
+            name: "nested-backup",
+            local: true,
+            state: "inside-checkout",
+            checkedAt: Date.now(),
+            refs: [],
+          },
+          ...(fileRemote
+            ? [{ ...sample.remotes!.sample[0], local: true }]
+            : []),
+        ],
+      },
+    });
+    const loss = host.querySelector('[aria-labelledby="cleanup-losses"]');
+    const preservation = host.querySelector(
+      '[aria-labelledby="cleanup-preservation"]',
+    );
+    expect(loss?.textContent).toContain("storage for the backup nested-backup");
+    expect(loss?.textContent).toContain("It is not a surviving copy.");
+    expect(preservation?.textContent).not.toContain("nested-backup");
+    expect(preservation?.textContent).toContain(
+      fileRemote
+        ? "This copy is local, not hosted upstream."
+        : "main contains the branch tip locally. No upstream copy was verified.",
+    );
+  },
+);
 
 it("rejects mismatched and delayed answers after the checkout changes", async () => {
   await show();

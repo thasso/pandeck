@@ -869,8 +869,11 @@ open. The report is an object screen on a phone, with Back to the Pull Requests
 index; browser history and reload preserve the checkout id.
 
 The report leads with **What would be lost?** and **Where is the work
-preserved?**. File and note risks remain visible above preservation evidence,
-and the queue's advisory state is separate from both. The page labels the check
+preserved?**, followed by use and blockers before the detailed evidence. A clean
+file scan does not downplay branch deletion when commits have no verified copy.
+The lead names the ref or merge that was verified, distinguishes local from
+network copies, and keeps files and notes at risk visible even when the branch
+is preserved. The queue's advisory state is separate. The page labels the check
 time and offers **Recheck**; a same-checkout refresh retains earlier evidence
 with a warning and a different id gets a placeholder. **Open worktree** is
 secondary. **Remove worktree…** is on the report, by the list of consequences,

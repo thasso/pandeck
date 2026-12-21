@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ClipboardList, RotateCw, Trash2 } from "lucide-react";
+import { ChevronRight, ClipboardList, RotateCw, Trash2 } from "lucide-react";
 import type {
   CleanupEvidenceSample,
   CleanupReportDetails,
   CleanupReportPullRequest,
   CleanupReportRef,
+  CleanupReportRemote,
   CleanupReportReviewNote,
   SessionListItem,
   WorktreeCleanupReport,
@@ -196,107 +197,270 @@ const CONTENT_LABELS = {
   submodules: "Populated submodules",
 } as const;
 
-function Losses({ report, navigate }: { report: Report; navigate: Navigate }) {
+function EvidenceDisclosure({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <details className="group space-y-2">
+      <summary className="flex w-fit cursor-pointer list-none items-center gap-1 font-medium [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-4 group-open:rotate-90" aria-hidden />
+        {label}
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+function Losses({ report }: { report: Report }) {
   const {
     content,
     checkout,
     details: { notes },
+    preservation,
   } = report;
-  const losses =
-    content &&
-    Object.keys(CONTENT_LABELS).some(
-      (key) => content[key as keyof typeof CONTENT_LABELS].count > 0,
-    );
+  const files =
+    content && Object.values(content).some(({ count }) => count > 0);
   const incomplete =
     !content || Object.values(content).some(({ partial }) => partial);
-  const noteLoss =
-    notes &&
-    notes.threads.count + notes.reviewSets.count + notes.mainThreads.count > 0;
-  const knownLosses = Boolean(losses || noteLoss);
-  const headline = knownLosses
-    ? losses && noteLoss
-      ? "Local files and review notes could be lost."
-      : losses
-        ? "Local files could be lost."
-        : "Local review notes could be lost."
-    : checkout === "missing"
-      ? "The registered folder is missing."
-      : incomplete || !notes || checkout !== "on-branch"
-        ? "Some local work could not be checked."
-        : "No checkout-only edits or review notes were found.";
+  const notesLostWithFolder =
+    notes && notes.threads.count + notes.reviewSets.count > 0;
+  const mainNotes = !!notes?.mainThreads.count;
+  const branchRisk =
+    preservation === "partial" ||
+    preservation === "unverified-copy" ||
+    (preservation === "unknown" &&
+      !!report.branchTip &&
+      checkout !== "off-branch");
+  const branchWarning = "Deleting the local branch could lose committed work.";
+  const folderLoss = files
+    ? notesLostWithFolder
+      ? "local files and review notes"
+      : "local files"
+    : notesLostWithFolder
+      ? "local review notes"
+      : undefined;
+  const uncertain = incomplete || !notes || checkout !== "on-branch";
+  const headline =
+    checkout === "off-branch"
+      ? "Checked-out commits could be lost."
+      : folderLoss
+        ? `Removing the folder loses ${folderLoss}.`
+        : branchRisk
+          ? branchWarning
+          : mainNotes
+            ? "Deleting the branch loses its main checkout review notes."
+            : checkout === "missing"
+              ? "The registered folder is missing."
+              : uncertain
+                ? "Some local work could not be checked."
+                : "No checkout-only edits or review notes were found.";
+  const doomed =
+    report.remotes?.sample.filter(({ state }) => state === "inside-checkout") ??
+    [];
   return (
     <section
       aria-labelledby="cleanup-losses"
-      className={`space-y-3 border-l-2 pl-4 ${knownLosses || incomplete ? "border-warning" : "border-border"}`}
+      className={`min-w-0 space-y-1.5 border-l-2 pl-3 ${folderLoss || mainNotes || branchRisk || uncertain || doomed.length ? "border-warning" : "border-border"}`}
     >
-      <h2 id="cleanup-losses" className="text-sm font-semibold">
+      <h2 id="cleanup-losses" className="font-medium text-muted-foreground">
         What would be lost?
       </h2>
       <p className="text-xl font-semibold tracking-tight">{headline}</p>
+      {branchRisk && headline !== branchWarning ? <p>{branchWarning}</p> : null}
+      {mainNotes && (folderLoss || branchRisk || checkout === "off-branch") ? (
+        <p>
+          Main checkout notes for this branch go only if the branch is deleted.
+        </p>
+      ) : null}
       {checkout === "off-branch" ? (
-        <p>
-          HEAD is detached or differs from the managed branch. Keeping the
-          branch may not keep the checked-out commits.
-        </p>
-      ) : null}
-      {checkout === "missing" ? (
-        <p>
-          The check cannot say what was in the folder. Any branch evidence below
-          is for the branch still on disk, not the missing checkout.
-        </p>
-      ) : null}
-      {checkout !== "missing" && incomplete ? (
-        <p>
-          The file check was incomplete. A missing count does not mean there is
-          nothing to lose.
-        </p>
-      ) : null}
-      {content ? (
-        <ul className="space-y-2">
-          {(Object.keys(CONTENT_LABELS) as Array<keyof typeof CONTENT_LABELS>)
-            .filter((key) => content[key].count > 0 || content[key].partial)
-            .map((key) => (
-              <EvidenceGroup
-                key={key}
-                label={CONTENT_LABELS[key]}
-                evidence={content[key]}
-                render={(name) => <Code>{name}</Code>}
-              />
-            ))}
-        </ul>
+        <>
+          <p>
+            HEAD is detached or on a different branch. Keeping the managed
+            branch may not keep the checked-out commits.
+          </p>
+          {folderLoss ? (
+            <p>Removing the folder also loses {folderLoss}.</p>
+          ) : null}
+        </>
       ) : null}
       {content && content.submodules.count > 0 ? (
         <p>
-          The ref check covers the parent repository. Submodules can hold
-          separate local commits and branches.
+          Submodules can hold separate local commits and branches. The ref check
+          covers only the parent repository.
         </p>
       ) : null}
-      {!notes ? (
-        <p>Local review notes could not be checked.</p>
-      ) : noteLoss ? (
-        <Notes notes={notes} report={report} navigate={navigate} />
+      {checkout === "missing" ? (
+        <p>The check cannot say what was in the missing folder.</p>
+      ) : incomplete ? (
+        <p>The file check was incomplete.</p>
       ) : null}
-      <p>
-        {report.preservation === "remote-history"
-          ? "A remote held the exact branch history when checked. That does not preserve changes or notes listed here."
-          : report.preservation === "delivered"
-            ? "The branch work was delivered, but the original branch commits are not verified on a remote ref."
-            : report.preservation === "local-base"
-              ? "The branch commits are in another local branch. No upstream copy was verified."
-              : "Deleting the local branch could lose committed work that has no verified copy."}
-      </p>
+      {!notes ? <p>Local review notes could not be checked.</p> : null}
+      {doomed[0] ? (
+        <p>
+          Removing the folder also removes{" "}
+          {doomed.length === 1
+            ? "storage for the backup "
+            : "storage for local backups including "}
+          <Code>{doomed[0].name}</Code>.{" "}
+          {doomed.length === 1
+            ? "It is not a surviving copy."
+            : "They are not surviving copies."}
+        </p>
+      ) : null}
     </section>
   );
 }
 
-const PRESERVATION: Record<Report["preservation"], string> = {
-  "remote-history": "Exact commit history on a remote",
-  delivered: "Work delivered into a pull request base",
-  "local-base": "Exact history in another local branch",
-  partial: "Only part of the work has a verified copy",
-  "unverified-copy": "No copy of the full branch verified",
-  unknown: "Preservation could not be verified",
-};
+function LocalEvidence({
+  report,
+  navigate,
+}: {
+  report: Report;
+  navigate: Navigate;
+}) {
+  const {
+    content,
+    details: { notes },
+  } = report;
+  const groups = content
+    ? Object.entries(CONTENT_LABELS).flatMap(([key, label]) => {
+        const evidence = content[key as keyof typeof CONTENT_LABELS];
+        return evidence.count || evidence.partial ? [{ label, evidence }] : [];
+      })
+    : [];
+  const noteLoss =
+    notes &&
+    notes.threads.count + notes.reviewSets.count + notes.mainThreads.count > 0;
+  if (!groups.length && !noteLoss) return null;
+  return (
+    <EvidenceDisclosure label="Files and review notes checked">
+      {groups.length > 0 ? (
+        <ul className="space-y-2">
+          {groups.map(({ label, evidence }) => (
+            <EvidenceGroup
+              key={label}
+              label={label}
+              evidence={evidence}
+              render={(name) => <Code>{name}</Code>}
+            />
+          ))}
+        </ul>
+      ) : null}
+      {notes && noteLoss ? (
+        <Notes notes={notes} report={report} navigate={navigate} />
+      ) : null}
+    </EvidenceDisclosure>
+  );
+}
+
+function shortRef(ref: string) {
+  return ref.replace(/^refs\/heads\//, "");
+}
+
+function exactRef(
+  report: Report,
+): { remote: CleanupReportRemote; ref: CleanupReportRef } | undefined {
+  // Prefer a network remote if both kinds exist. All refs remain in the details.
+  for (const local of [false, true]) {
+    for (const remote of report.remotes?.sample ?? []) {
+      if (!!remote.local !== local) continue;
+      const ref = remote.refs.find(({ relation }) => relation === "contains");
+      if (ref) return { remote, ref };
+    }
+  }
+  return undefined;
+}
+
+function PreservationSummary({ report }: { report: Report }) {
+  const {
+    preservation,
+    localBase,
+    details: { pullRequests },
+  } = report;
+  const exact =
+    preservation === "remote-history" ? exactRef(report) : undefined;
+  const receipt = pullRequests.sample.find(
+    ({ delivered }) =>
+      delivered === (preservation === "partial" ? "earlier" : "exact"),
+  );
+  const label = exact
+    ? exact.remote.local
+      ? "Exact history in another local repository"
+      : "Exact commit history on a remote"
+    : preservation === "delivered"
+      ? "Branch work merged"
+      : preservation === "local-base"
+        ? "Exact history in another local branch"
+        : preservation === "partial"
+          ? receipt
+            ? "Earlier work merged"
+            : "Part of the branch is verified"
+          : preservation === "unverified-copy"
+            ? "No copy of the full branch verified"
+            : "Preservation could not be verified";
+  return (
+    <section
+      aria-labelledby="cleanup-preservation"
+      className="min-w-0 space-y-1.5 border-l-2 border-border pl-3"
+    >
+      <h2
+        id="cleanup-preservation"
+        className="font-medium text-muted-foreground"
+      >
+        Where is the work preserved?
+      </h2>
+      <p className="text-xl font-semibold tracking-tight">{label}</p>
+      {exact ? (
+        <p>
+          <Code>
+            {exact.remote.name}/{shortRef(exact.ref.ref)}
+          </Code>{" "}
+          held the branch history at check time.
+          {exact.remote.local
+            ? " This copy is local, not hosted upstream."
+            : " Remote refs can move or disappear."}
+        </p>
+      ) : null}
+      {receipt &&
+      (preservation === "delivered" || preservation === "partial") ? (
+        <p className="break-words">
+          {receipt.repositoryKey} #{receipt.number} merged into{" "}
+          <Code>{receipt.current?.baseBranch ?? receipt.baseBranch}</Code>.{" "}
+          {preservation === "partial"
+            ? "That merge does not cover later local commits."
+            : "The original commits are not verified on a remote ref."}
+        </p>
+      ) : null}
+      {preservation === "delivered" && localBase?.relation !== "contains" ? (
+        <p>Deleting the branch could lose the original commit history.</p>
+      ) : null}
+      {(preservation === "local-base" || preservation === "delivered") &&
+      localBase?.relation === "contains" ? (
+        <p>
+          <Code>{shortRef(localBase.ref)}</Code> contains the branch tip
+          locally. No upstream copy was verified.
+        </p>
+      ) : null}
+      {preservation === "partial" && !receipt ? (
+        <p>
+          Some commits were found in the remote refs checked. The full branch
+          was not verified.
+        </p>
+      ) : null}
+      {preservation === "unverified-copy" || preservation === "unknown" ? (
+        <p>
+          {preservation === "unknown"
+            ? "Some sources could not be checked. That does not prove a copy is missing."
+            : "The refs and merge receipts checked did not prove a surviving copy."}
+        </p>
+      ) : null}
+    </section>
+  );
+}
 
 const RELATION: Record<CleanupReportRef["relation"], string> = {
   contains: "contains the branch tip",
@@ -328,64 +492,41 @@ function Preservation({ report }: { report: Report }) {
     details: { pullRequests },
     commits,
   } = report;
-  const exact =
-    remotes?.sample.flatMap((remote) =>
-      remote.refs
-        .filter((ref) => ref.relation === "contains")
-        .map((ref) => ({ remote, ref })),
-    ) ?? [];
   return (
     <section
-      aria-labelledby="cleanup-preservation"
+      aria-labelledby="cleanup-git-evidence"
       className="space-y-3 border-t border-border pt-4"
     >
-      <h2 id="cleanup-preservation" className="text-sm font-semibold">
-        Where is the work preserved?
+      <h2 id="cleanup-git-evidence" className="text-lg font-semibold">
+        Git evidence
       </h2>
-      <p className="text-xl font-semibold tracking-tight">
-        {PRESERVATION[report.preservation]}
-      </p>
-      <dl className="space-y-1 text-muted-foreground">
-        <div>
-          <dt className="inline">Managed branch </dt>
-          <dd className="inline">
-            <Code>{report.details.branch}</Code>:{" "}
-            {report.branchTip ? <Code>{report.branchTip}</Code> : "tip unknown"}
-          </dd>
-        </div>
-        <div>
-          <dt className="inline">Checked-out HEAD </dt>
-          <dd className="inline">
-            {report.head ? <Code>{report.head}</Code> : "unknown"}
-            {report.headRef ? (
-              <>
-                {" "}
-                on <Code>{report.headRef}</Code>
-              </>
-            ) : null}
-          </dd>
-        </div>
-      </dl>
-      {exact.length > 0 ? (
-        <>
-          <ul className="space-y-2">
-            {exact.slice(0, 4).map(({ remote, ref }) => (
-              <li key={`${remote.name}:${ref.ref}`}>
-                <p className="font-medium">
-                  {remote.name}
-                  {remote.baseRef === ref.ref ? " (remote base)" : ""}
-                  {remote.local ? " in a separate local repository" : ""}
-                </p>
-                <RefLine ref={ref} />
-              </li>
-            ))}
-          </ul>
-          <p>
-            The remotes advertised these refs during this check. They can move
-            or be deleted.
-          </p>
-        </>
-      ) : null}
+      <EvidenceDisclosure label="Checkout and branch commit IDs">
+        <dl className="space-y-1 text-muted-foreground">
+          <div>
+            <dt className="inline">Managed branch </dt>
+            <dd className="inline">
+              <Code>{report.details.branch}</Code>:{" "}
+              {report.branchTip ? (
+                <Code>{report.branchTip}</Code>
+              ) : (
+                "tip unknown"
+              )}
+            </dd>
+          </div>
+          <div>
+            <dt className="inline">Checked-out HEAD </dt>
+            <dd className="inline">
+              {report.head ? <Code>{report.head}</Code> : "unknown"}
+              {report.headRef ? (
+                <>
+                  {" "}
+                  on <Code>{report.headRef}</Code>
+                </>
+              ) : null}
+            </dd>
+          </div>
+        </dl>
+      </EvidenceDisclosure>
       {pullRequests.sample
         .filter((pr) => pr.delivered)
         .map((pr, index) => (
@@ -415,12 +556,9 @@ function Preservation({ report }: { report: Report }) {
               : ""}
           </p>
           {commits.count > 0 ? (
-            <details>
-              <summary className="cursor-pointer font-medium">
-                Commit IDs outside the local base
-              </summary>
+            <EvidenceDisclosure label="Commit IDs outside the local base">
               <Sample evidence={commits} render={(id) => <Code>{id}</Code>} />
-            </details>
+            </EvidenceDisclosure>
           ) : null}
         </div>
       ) : (
@@ -447,9 +585,11 @@ function Preservation({ report }: { report: Report }) {
                       ? "Could not verify an advertisement. Cached tracking refs do not count."
                       : remote.state === "shared-objects"
                         ? "Uses shared object storage. An independent copy was not verified."
-                        : remote.state === "limited"
-                          ? "Only some advertised heads could be checked."
-                          : "Advertised heads read."}
+                        : remote.state === "inside-checkout"
+                          ? "Its repository or storage would be removed with this checkout."
+                          : remote.state === "limited"
+                            ? "Only some advertised heads could be checked."
+                            : "Advertised heads read."}
                   {remote.unreadableHeads
                     ? ` ${remote.unreadableHeads} advertised ${remote.unreadableHeads === 1 ? "head has" : "heads have"} unreadable local history.`
                     : ""}
@@ -462,17 +602,15 @@ function Preservation({ report }: { report: Report }) {
               not checked.
             </p>
           ) : null}
-          <details className="space-y-2">
-            <summary className="cursor-pointer font-medium">
-              Remote refs checked
-            </summary>
+          <EvidenceDisclosure label="Remote refs checked">
             {remotes.sample.map((remote, index) => (
               <div
                 key={index}
                 className="space-y-1 border-b border-border pb-2"
               >
                 <p className="font-medium">
-                  {remote.name}{" "}
+                  {remote.name}
+                  {remote.local ? " (local repository)" : ""}{" "}
                   <span className="text-xs font-normal text-muted-foreground">
                     <Time value={remote.checkedAt} />
                   </span>
@@ -495,7 +633,7 @@ function Preservation({ report }: { report: Report }) {
                 ) : null}
               </div>
             ))}
-          </details>
+          </EvidenceDisclosure>
         </>
       )}
       <p className="text-muted-foreground">
@@ -767,8 +905,8 @@ function RemovalConsequences({ report }: { report: Report }) {
         removal.
       </li>
       <li>
-        Tasks, workflow history, pull requests and remote refs are not deleted
-        by this action.
+        Tasks, workflow history and pull requests stay. Removing this folder
+        also removes any local Git storage inside it.
       </li>
     </ul>
   );
@@ -859,7 +997,19 @@ export function WorktreeCleanupReportPage({
           ) : null}
           {report ? (
             <>
-              <Losses report={report} navigate={navigate} />
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Losses report={report} />
+                <PreservationSummary report={report} />
+                <p className="border-t border-border pt-3 sm:col-span-2">
+                  <strong className="font-medium">Use and blockers.</strong>{" "}
+                  {report.details.blockers[0] ??
+                    "No live-use signal found in the records checked."}
+                  {report.details.blockers.length > 1
+                    ? ` ${report.details.blockers.length - 1} more below.`
+                    : ""}
+                </p>
+              </div>
+              <LocalEvidence report={report} navigate={navigate} />
               <Preservation report={report} />
               <Activity
                 details={report.details}

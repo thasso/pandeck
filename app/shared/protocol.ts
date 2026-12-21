@@ -7080,7 +7080,13 @@ export interface CleanupReportRef {
 
 export interface CleanupReportRemote {
   name: string;
-  state: "checked" | "unreachable" | "self" | "shared-objects" | "limited";
+  state:
+    | "checked"
+    | "unreachable"
+    | "self"
+    | "shared-objects"
+    | "inside-checkout"
+    | "limited";
   /** A file remote on the checkout's side, not an off-machine backup. */
   local?: boolean;
   checkedAt: number;

@@ -156,3 +156,43 @@ export const cleanupReportFixture: Extract<
     },
   },
 };
+
+const empty = { count: 0, sample: [] };
+
+/** A clean checkout whose branch has never been published. */
+export const cleanUnverifiedFixture: typeof cleanupReportFixture = {
+  ...cleanupReportFixture,
+  preservation: "unverified-copy",
+  content: {
+    tracked: empty,
+    untracked: empty,
+    ignored: empty,
+    unaccounted: empty,
+    submodules: empty,
+  },
+  remotes: {
+    count: 1,
+    sample: [
+      {
+        name: "origin",
+        state: "checked",
+        checkedAt: checkedAt + 415,
+        refs: [
+          { ref: "refs/heads/main", tip: base, relation: "behind" },
+          { ref: "refs/heads/fix/reconnect-timeout", relation: "absent" },
+        ],
+      },
+    ],
+  },
+  outsideCheckedRefs: 2,
+  details: {
+    ...cleanupReportFixture.details,
+    blockers: [],
+    pullRequests: empty,
+    notes: { threads: empty, reviewSets: empty, mainThreads: empty },
+    sessions: {
+      count: 1,
+      sample: cleanupReportFixture.details.sessions.sample.slice(0, 1),
+    },
+  },
+};

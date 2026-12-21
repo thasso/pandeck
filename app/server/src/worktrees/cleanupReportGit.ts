@@ -1,4 +1,4 @@
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   CleanupEvidenceSample,
   CleanupReportRef,
@@ -9,7 +9,10 @@ import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { checkoutGitOn } from "../gitExec.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
 import { checkWorktreeCheckout } from "./sessionCwd.ts";
-import { localRemotePath } from "./worktreeFetch.ts";
+import {
+  inspectLocalRemoteStorage,
+  localRemotePath,
+} from "./localRemoteStorage.ts";
 
 // Neither replace refs nor grafted parents are upstream objects. Partial
 // clones must answer from the objects already here, not fetch behind our back.
@@ -228,27 +231,22 @@ export function cleanupReportGit(row: WorktreeRow) {
     common: string,
     signal: AbortSignal,
   ) {
-    // Fresh identities, never the repo-lock key cache. A file remote can
-    // share objects without sharing refs (e.g. git clone --shared).
-    const remote = await gitDir(path, "--git-common-dir", signal);
-    if (remote === common) return "self";
+    const storage = await inspectLocalRemoteStorage(
+      row,
+      root,
+      path,
+      signal,
+      REPORT_GIT_ENV,
+    );
+    if (storage.state !== "unresolved" && storage.common === common)
+      return "self";
+    if (storage.state === "inside-checkout") return "inside-checkout";
+    if (storage.state === "unresolved") return "unreachable";
     if (
-      (await files.realpath(root, join(remote, "objects"))) ===
-      (await files.realpath(root, join(common, "objects")))
+      storage.alternates ||
+      storage.objects === (await files.realpath(root, join(common, "objects")))
     )
       return "shared-objects";
-    try {
-      await files.inspect(root, join(remote, "objects/info/alternates"), {
-        follow: false,
-      });
-      return "shared-objects";
-    } catch (error) {
-      if (
-        checkoutFailureOf(error) !== "filesystem" ||
-        (error as NodeJS.ErrnoException).code !== "ENOENT"
-      )
-        throw error;
-    }
     return undefined;
   }
 
@@ -299,14 +297,16 @@ export function cleanupReportGit(row: WorktreeRow) {
           run(["ls-remote", "--get-url", "--", name], remoteSignal);
         try {
           const url = await readUrl();
-          const address = url.stdout.trim();
+          const address = url.stdout.replace(/\n$/, "");
           if (url.code !== 0 || !address) return receipt;
-          const local =
-            isAbsolute(address) ||
-            address.startsWith("./") ||
-            address.startsWith("../")
-              ? resolve(root, address)
-              : localRemotePath(address, root);
+          const local = await localRemotePath(
+            row,
+            root,
+            address,
+            remoteSignal,
+            REPORT_GIT_ENV,
+          );
+          if (local === null) return { ...receipt, local: true };
           if (local) {
             receipt.local = true;
             const shared = await localIndependence(local, common, remoteSignal);
@@ -320,7 +320,7 @@ export function cleanupReportGit(row: WorktreeRow) {
             { env: REPORT_GIT_ENV, stopWhenTruncated: true },
           );
           const after = await readUrl();
-          if (after.code !== 0 || after.stdout.trim() !== address)
+          if (after.code !== 0 || after.stdout.replace(/\n$/, "") !== address)
             return receipt;
           if (local) {
             const shared = await localIndependence(local, common, remoteSignal);

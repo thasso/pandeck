@@ -1,5 +1,8 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { cleanupReportFixture } from "../../fixtures/worktreeCleanupReport.ts";
+import {
+  cleanUnverifiedFixture,
+  cleanupReportFixture,
+} from "../../fixtures/worktreeCleanupReport.ts";
 import { WorktreeCleanupReportPage } from "../../../src/components/worktree/WorktreeCleanupReportPage.tsx";
 import { failed, ready } from "../../../src/lib/loadState.ts";
 import { Button } from "../../../src/components/ui/button.tsx";
@@ -7,28 +10,28 @@ import { Button } from "../../../src/components/ui/button.tsx";
 function ReportStory({
   narrow = false,
   stale = false,
+  unverified = false,
 }: {
   narrow?: boolean;
   stale?: boolean;
+  unverified?: boolean;
 }) {
   const noop = () => {};
+  const fixture = unverified ? cleanUnverifiedFixture : cleanupReportFixture;
   return (
     <div
       className="mx-auto h-screen w-full bg-background"
       style={{ maxWidth: narrow ? 390 : 1120 }}
     >
       <WorktreeCleanupReportPage
-        worktreeId={cleanupReportFixture.worktreeId}
+        worktreeId={fixture.worktreeId}
         back={narrow ? { label: "Pull Requests", onClick: noop } : undefined}
         state={
           stale
-            ? failed(
-                "The Worker did not answer this check.",
-                cleanupReportFixture,
-              )
-            : ready(cleanupReportFixture)
+            ? failed("The Worker did not answer this check.", fixture)
+            : ready(fixture)
         }
-        advisory="Blocked"
+        advisory={unverified ? "Needs inspection" : "Blocked"}
         onReload={noop}
         navigate={noop}
         removal={(_report, disabled) => (
@@ -53,6 +56,11 @@ type Story = StoryObj<typeof meta>;
 export const Desktop: Story = {};
 export const Mobile: Story = {
   args: { narrow: true },
+  parameters: { viewport: { defaultViewport: "mobile1" } },
+};
+export const CleanUnverified: Story = { args: { unverified: true } };
+export const CleanUnverifiedMobile: Story = {
+  args: { unverified: true, narrow: true },
   parameters: { viewport: { defaultViewport: "mobile1" } },
 };
 export const FailedRefresh: Story = { args: { stale: true } };

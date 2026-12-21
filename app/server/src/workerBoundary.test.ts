@@ -104,6 +104,7 @@ const MIGRATED_CHECKOUT_READERS = [
   "workflow/operationTriage.ts",
   "workflow/rebaseRepair.ts",
   "worktrees/checkoutPresence.ts",
+  "worktrees/localRemoteStorage.ts",
   "worktrees/sessionCwd.ts",
   "worktrees/worktreeCleanup.ts",
   "worktrees/worktreeComments.ts",
@@ -1452,6 +1453,7 @@ test("literal CommonJS loads count as imports, into and out of the Worker side",
  */
 const SIDE_BOUND_MODULES = [
   "documentGrantTargets.ts",
+  "worktrees/localRemoteStorage.ts",
   "worktrees/worktreeDiff.ts",
   "worktrees/worktreeFetch.ts",
   "worktrees/worktreeRemote.ts",

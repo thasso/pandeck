@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test, vi } from "vitest";
 import type {
   PullRequestCardStatus,
@@ -59,7 +66,7 @@ function fixture(id: string) {
   const path = join(tmp, `${id}-checkout`);
   mkdirSync(root);
   git(root, "init", "-b", "main");
-  writeFileSync(join(root, ".gitignore"), ".env\nnode_modules/\n");
+  writeFileSync(join(root, ".gitignore"), ".env\nnode_modules/\n/backups/\n");
   git(root, "add", ".gitignore");
   const baseCommit = commit(root, "README.md");
   git(root, "worktree", "add", "-b", id, path);
@@ -317,6 +324,94 @@ test("ignores tracking refs after upstream deletion and a remote alias into this
     offline.remotes?.sample.some(
       ({ name, state }) => name === "origin" && state === "unreachable",
     ),
+  );
+});
+
+test("excludes ignored local backups lost with the checkout, including aliases", async () => {
+  const f = fixture("nested-backup");
+  const nested = join(f.path, "backups", "copy with space:1.git");
+  git(tmp, "init", "--bare", nested);
+  git(f.path, "push", nested, `HEAD:refs/heads/${f.branch}`);
+  const alias = join(tmp, "external-alias");
+  symlinkSync(join(f.path, "backups"), alias);
+  git(f.root, "remote", "add", "absolute", nested);
+  git(f.root, "remote", "add", "relative", relative(f.root, nested));
+  git(
+    f.root,
+    "remote",
+    "add",
+    "url",
+    pathToFileURL(join(alias, "copy with space:1.git")).href,
+  );
+  mkdirSync(join(f.path, "backups", "subdir"));
+  symlinkSync(join(f.path, "backups", "subdir"), join(f.root, "storage-link"));
+  git(
+    f.root,
+    "remote",
+    "add",
+    "dotdot",
+    "./storage-link/../copy with space:1.git",
+  );
+  assert.ok(git(f.root, "ls-remote", "dotdot").includes(f.tip));
+
+  const answer = await inspect(f);
+  assert.equal(answer.preservation, "unverified-copy");
+  assert.equal(answer.content?.ignored.count, 1);
+  assert.ok(answer.content?.ignored.sample.includes("backups/"));
+  assert.deepEqual(
+    answer.remotes?.sample.map(({ name, state, local }) => [
+      name,
+      state,
+      local,
+    ]),
+    [
+      ["absolute", "inside-checkout", true],
+      ["dotdot", "inside-checkout", true],
+      ["relative", "inside-checkout", true],
+      ["url", "inside-checkout", true],
+    ],
+  );
+  assert.ok(!JSON.stringify(answer.remotes).includes(nested));
+
+  // Prefix collision: this repository is a sibling, not inside the checkout.
+  const outside = `${f.path}-backup.git`;
+  git(tmp, "init", "--bare", outside);
+  git(f.path, "push", outside, `HEAD:refs/heads/${f.branch}`);
+  git(f.root, "remote", "remove", "absolute");
+  git(f.root, "remote", "add", "survivor", outside.slice(0, -4));
+  const withSurvivor = await inspect(f);
+  assert.equal(withSurvivor.preservation, "remote-history");
+  assert.equal(
+    withSurvivor.remotes?.sample.find(({ name }) => name === "survivor")?.state,
+    "checked",
+  );
+});
+
+test("checks the common directory and object store of a file remote outside the checkout", async () => {
+  const f = fixture("dependent-backup");
+  const repository = join(tmp, "outside-repository");
+  const common = join(f.path, "backups", "outside-repository.git");
+  mkdirSync(join(f.path, "backups"));
+  git(tmp, "init", "--separate-git-dir", common, repository);
+  git(f.path, "push", repository, `HEAD:refs/heads/${f.branch}`);
+  git(f.root, "remote", "add", "common-dir", repository);
+
+  const objectsRemote = join(tmp, "outside-objects.git");
+  git(tmp, "init", "--bare", objectsRemote);
+  git(f.path, "push", objectsRemote, `HEAD:refs/heads/${f.branch}`);
+  const objects = join(f.path, "backups", "objects");
+  renameSync(join(objectsRemote, "objects"), objects);
+  symlinkSync(objects, join(objectsRemote, "objects"));
+  git(f.root, "remote", "add", "objects", objectsRemote);
+  const borrowed = join(tmp, "outside-alternate.git");
+  git(tmp, "clone", "--bare", "--shared", objectsRemote, borrowed);
+  git(f.root, "remote", "add", "alternate", borrowed);
+
+  const answer = await inspect(f);
+  assert.equal(answer.preservation, "unverified-copy");
+  assert.deepEqual(
+    answer.remotes?.sample.map(({ state }) => state),
+    ["inside-checkout", "inside-checkout", "inside-checkout"],
   );
 });
 
