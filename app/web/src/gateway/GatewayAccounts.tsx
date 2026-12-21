@@ -3,9 +3,9 @@
  * gateway page (Task-1402 B2, Task-1617): the list with each login account's
  * needs-login state and each compatible account's endpoint, Add (a login's
  * first login opens in the dialog, D5; a compatible account opens its form),
- * Log in again, Edit (compatible), and Remove after a confirmation. Logins
- * render in B1's `AccountLoginDialogView`, the same view Pandeck's Settings
- * uses.
+ * Log in again, Edit and Discover models (compatible, Task-1617 PR2), and
+ * Remove after a confirmation. Logins render in B1's `AccountLoginDialogView`,
+ * the same view Pandeck's Settings uses.
  */
 import {
   lazy,
@@ -14,13 +14,15 @@ import {
   useState,
   type SyntheticEvent,
 } from "react";
-import { Pencil, RefreshCw, Server, Trash2 } from "lucide-react";
+import { Pencil, RefreshCw, Search, Server, Trash2 } from "lucide-react";
 import { ProviderMark } from "../components/common/ProviderMark.tsx";
 import type {
   GatewayUiAccount,
   GatewayUiCompatAccount,
   GatewayUiCompatSave,
   GatewayUiCompatSaveRequest,
+  GatewayUiCompatTest,
+  GatewayUiError,
   GatewayUiProvider,
 } from "@assistant/shared/gatewayUi";
 import { AccountLoginDialogView } from "../components/AccountLoginDialogView.tsx";
@@ -35,12 +37,14 @@ import { Button } from "../components/ui/button.tsx";
 import { Field, FieldLabel } from "../components/ui/field.tsx";
 import { Input } from "../components/ui/input.tsx";
 import type { LoadState } from "../lib/loadState.ts";
+import { GatewayApiError } from "./gatewayApi.ts";
 import type { GatewayLogin } from "./useGatewayLogin.ts";
 import type {
   GatewayCompatDialogProps,
   GatewayCompatTarget,
 } from "./GatewayCompatDialog.tsx";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 /**
  * The compatible account form loads on its first open, outside the entry
@@ -78,6 +82,78 @@ export interface GatewayAccountsProps {
   saveCompat: (
     request: GatewayUiCompatSaveRequest,
   ) => Promise<GatewayUiCompatSave>;
+  /** Discovers a compatible account's models; rejects with the refusal. */
+  discoverCompat: (accountId: string) => Promise<GatewayUiCompatTest>;
+}
+
+/** Fixed text per discovery refusal; nothing from the gateway is shown. */
+const DISCOVERY_REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> =
+  {
+    compat_unreachable:
+      "The gateway's network cannot reach this endpoint (no DNS answer, no route or no connection). Check that the gateway host can reach it.",
+    compat_tls:
+      "The gateway reached the endpoint but could not establish a trusted HTTPS connection.",
+    compat_rejected: "The endpoint refused the API key.",
+    compat_not_found:
+      "The endpoint has no model list at this base URL. Check the path, usually ending in /v1.",
+    compat_failed: "The endpoint answered, but not with a usable model list.",
+    compat_timeout: "The endpoint did not finish answering in time.",
+    compat_invalid_models:
+      "The endpoint's model list is too long or malformed, so the gateway kept nothing.",
+    compat_credential_echo:
+      "The endpoint's answer contained the API key; the gateway kept nothing.",
+    compat_key_missing:
+      "The gateway has no usable key for this account. Edit it and enter the key again.",
+    compat_invalid_url:
+      "Add a base URL to this account before discovering models.",
+    compat_stale:
+      "The account changed during discovery. Choose Discover models again.",
+    vault_locked:
+      "The gateway's vault is locked, so it cannot read the key. Ask its operator to unlock it.",
+    vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
+    integration_busy:
+      "Another change to your OpenAI-compatible accounts is still running. Try again.",
+    unknown_account: "The gateway no longer has this account. Reload the page.",
+    signed_out: "Your session ended. Reload the page and sign in again.",
+  };
+
+/** `compat_rejected` for an account that had no key when it was asked (D4). */
+const DISCOVERY_REJECTED_KEYLESS_TEXT =
+  "The endpoint refused the request. If it needs an API key, edit the account to add one.";
+
+export const DISCOVERY_FAILED_TEXT =
+  "Models could not be discovered. Try again.";
+
+/** `keyed` is the row's key state when the discovery was asked, not now. */
+function discoveryRefusalText(err: unknown, keyed: boolean): string {
+  const code = err instanceof GatewayApiError ? err.code : undefined;
+  if (code === "compat_rejected" && !keyed)
+    return DISCOVERY_REJECTED_KEYLESS_TEXT;
+  return (
+    (code && Object.hasOwn(DISCOVERY_REFUSAL_TEXT, code)
+      ? DISCOVERY_REFUSAL_TEXT[code]
+      : undefined) ?? DISCOVERY_FAILED_TEXT
+  );
+}
+
+/** A row's last discovery, until the next action on that row. */
+type DiscoveryResult =
+  { kind: "found"; models: number } | { kind: "refused"; message: string };
+
+function discoveredText(models: number): string {
+  const found = models === 1 ? "1 model" : `${models} models`;
+  return `Discovered ${found}. This checks the model list, not a chat.`;
+}
+
+function discoveryNote(result: DiscoveryResult | undefined) {
+  if (!result) return undefined;
+  return result.kind === "found" ? (
+    <p role="status" className="text-sm text-muted-foreground">
+      {discoveredText(result.models)}
+    </p>
+  ) : (
+    <ErrorNote message={result.message} />
+  );
 }
 
 /** A compatible account's key and models, as its row's second line says. */
@@ -86,7 +162,7 @@ function compatDetail({ endpoint }: GatewayUiCompatAccount): string {
   const count = endpoint.models.length;
   const models =
     count === 0
-      ? "No models yet: press Test in Pandeck Settings."
+      ? "No models yet: choose Discover models."
       : count === 1
         ? "1 model."
         : `${count} models.`;
@@ -98,6 +174,7 @@ export function GatewayAccounts({
   login,
   remove,
   saveCompat,
+  discoverCompat,
 }: GatewayAccountsProps) {
   const [name, setName] = useState("");
   const [compat, setCompat] = useState<GatewayCompatTarget | null>(null);
@@ -106,6 +183,40 @@ export function GatewayAccounts({
   const [removing, setRemoving] = useState<GatewayUiAccount | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  /** The account whose discovery runs; one at a time on this page. */
+  const [discovering, setDiscovering] = useState<string | null>(null);
+  const [discoveries, setDiscoveries] = useState<
+    Record<string, DiscoveryResult>
+  >({});
+
+  const settleDiscovery = (accountId: string, result?: DiscoveryResult) =>
+    setDiscoveries((current) => {
+      const next = { ...current };
+      if (result) next[accountId] = result;
+      else delete next[accountId];
+      return next;
+    });
+
+  const discover = (account: GatewayUiCompatAccount) => {
+    if (discovering !== null) return;
+    // The refusal's wording follows the key state the request was made with.
+    const keyed = account.endpoint.apiKeyConfigured;
+    settleDiscovery(account.id);
+    setDiscovering(account.id);
+    discoverCompat(account.id).then(
+      ({ models }) => {
+        setDiscovering(null);
+        settleDiscovery(account.id, { kind: "found", models });
+      },
+      (err: unknown) => {
+        setDiscovering(null);
+        settleDiscovery(account.id, {
+          kind: "refused",
+          message: discoveryRefusalText(err, keyed),
+        });
+      },
+    );
+  };
 
   const add = (provider: GatewayUiProvider) => {
     const trimmed = name.trim();
@@ -150,6 +261,7 @@ export function GatewayAccounts({
       icon: <Trash2 />,
       destructive: true,
       onSelect: () => {
+        settleDiscovery(account.id);
         setRemoveError(null);
         setRemoving(account);
       },
@@ -188,17 +300,35 @@ export function GatewayAccounts({
                   <>
                     OpenAI-compatible,{" "}
                     {account.endpoint.baseUrl || "no base URL yet"}
-                    <span className="block">{compatDetail(account)}</span>
+                    <span className="block">
+                      {discovering === account.id
+                        ? "Discovering models…"
+                        : compatDetail(account)}
+                    </span>
                   </>
                 }
                 primary={{
                   id: "edit",
                   label: "Edit",
                   icon: <Pencil />,
-                  onSelect: () => setCompat({ kind: "edit", account }),
+                  onSelect: () => {
+                    settleDiscovery(account.id);
+                    setCompat({ kind: "edit", account });
+                  },
                 }}
                 menuLabel={`More actions for ${account.name}`}
-                menu={removeMenu(account)}
+                menu={[
+                  {
+                    id: "discover",
+                    label: "Discover models",
+                    icon: <Search />,
+                    disabled:
+                      account.endpoint.baseUrl === "" || discovering !== null,
+                    onSelect: () => discover(account),
+                  },
+                  ...removeMenu(account),
+                ]}
+                note={discoveryNote(discoveries[account.id])}
               />
             ) : (
               <GatewayRow

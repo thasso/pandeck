@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import type {
   GatewayUiApiKeyProblem,
   GatewayUiApiKeySetRequest,
+  GatewayUiError,
 } from "./gatewayUi.ts";
 import {
   ATLASSIAN_AUTHORIZE_URL,
@@ -13,6 +14,8 @@ import {
   decodeGatewayUiClients,
   decodeGatewayUiCompatSave,
   decodeGatewayUiCompatSaveRequest,
+  decodeGatewayUiCompatTest,
+  decodeGatewayUiCompatTestRequest,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
   decodeGatewayUiGithub,
@@ -1121,5 +1124,66 @@ describe("gateway UI compatible accounts (Task-1617)", () => {
         decodeGatewayUiCompatSave(value),
         JSON.stringify(value),
       ).toBeUndefined();
+  });
+
+  // S-T (Task-1617 PR2): model discovery's request and answer.
+  test("a discovery request is exactly {accountId}, the id bounded", () => {
+    expect(decodeGatewayUiCompatTestRequest({ accountId: COMPAT.id })).toEqual({
+      accountId: COMPAT.id,
+    });
+    expect(
+      decodeGatewayUiCompatTestRequest({ accountId: "a".repeat(128) }),
+    ).toEqual({ accountId: "a".repeat(128) });
+    for (const value of [
+      undefined,
+      null,
+      [],
+      "x",
+      {},
+      { accountId: "" },
+      { accountId: 1 },
+      { accountId: "a".repeat(129) },
+      { accountId: COMPAT.id, userId: "u2" },
+      { accountId: COMPAT.id, models: [] },
+    ])
+      expect(
+        decodeGatewayUiCompatTestRequest(value),
+        JSON.stringify(value),
+      ).toBeUndefined();
+  });
+
+  test("a discovery answer is exactly {models}, a count 0..1000", () => {
+    for (const models of [0, 1, 1000])
+      expect(decodeGatewayUiCompatTest({ models })).toEqual({ models });
+    for (const value of [
+      undefined,
+      null,
+      [],
+      {},
+      { models: -1 },
+      { models: 1001 },
+      { models: 1.5 },
+      { models: "2" },
+      { models: 2, accountId: COMPAT.id },
+    ])
+      expect(
+        decodeGatewayUiCompatTest(value),
+        JSON.stringify(value),
+      ).toBeUndefined();
+  });
+
+  test("the error union carries the discovery codes", () => {
+    const codes: GatewayUiError["error"][] = [
+      "compat_unreachable",
+      "compat_tls",
+      "compat_rejected",
+      "compat_not_found",
+      "compat_failed",
+      "compat_timeout",
+      "compat_invalid_models",
+      "compat_credential_echo",
+      "compat_key_missing",
+    ];
+    expect(new Set(codes).size).toBe(9);
   });
 });

@@ -14,6 +14,7 @@ import {
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
   decodeGatewayUiCompatSave,
+  decodeGatewayUiCompatTest,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
   decodeGatewayUiApiKey,
@@ -41,6 +42,7 @@ import {
   type GatewayUiClient,
   type GatewayUiCompatSave,
   type GatewayUiCompatSaveRequest,
+  type GatewayUiCompatTest,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -169,6 +171,18 @@ export async function saveCompatAccount(
 ): Promise<GatewayUiCompatSave> {
   const response = await post("/api/accounts/compat/save", request);
   return decoded(decodeGatewayUiCompatSave(await response.json()));
+}
+
+/**
+ * Has the gateway discover one compatible account's models (Task-1617 PR2):
+ * the edge reads the account's key and asks the endpoint once. The answer is
+ * the number of models it stored; a refusal is a fixed code.
+ */
+export async function discoverCompatModels(
+  accountId: string,
+): Promise<GatewayUiCompatTest> {
+  const response = await post("/api/accounts/compat/test", { accountId });
+  return decoded(decodeGatewayUiCompatTest(await response.json()));
 }
 
 export async function fetchAtlassian(

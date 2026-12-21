@@ -144,6 +144,7 @@ import {
   type StatusIntegration,
 } from "./clientMethods.ts";
 import type { CompatFillOutcome } from "./compatAccounts.ts";
+import type { CompatDiscoveryLimits } from "./compatDiscovery.ts";
 import type { CompatUpstream } from "./compatUpstream.ts";
 import {
   ClientRegistry,
@@ -500,6 +501,10 @@ interface ClientListenerDeps {
    * name still the fixed origin's; no entry passes it.
    */
   apiKeyEndpoints?: Partial<Record<KeyedService, TokenEndpoint>> | undefined;
+  /** Test seam: the CA a page discovery's https endpoint is checked against. */
+  compatCa?: string | string[] | undefined;
+  /** Test seam: a page discovery's shorter bounds; no entry passes it. */
+  compatDiscoveryLimits?: CompatDiscoveryLimits | undefined;
   /** Test seam: the push route's stamps, numbers only. */
   gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
   /** Tests only: drive the push route's timers. */
@@ -1063,6 +1068,8 @@ export async function startClientListener(
     putAccount,
     removeAccount,
     compat: deps.compat,
+    compatCa: deps.compatCa,
+    compatDiscoveryLimits: deps.compatDiscoveryLimits,
     loginChanged: () => accountsChanged(LOGIN_CLEAR_MINOR),
     // Only a client's connections take events; a session reads its login.
     send: (actor, loginId, accountId, event) => {

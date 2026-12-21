@@ -65,6 +65,7 @@ test("a section chunk that fails to load leaves the rest of the page up", async 
           },
           remove: pending,
           saveCompat: pending,
+          discoverCompat: pending,
         }}
         google={{
           status: { status: "loading" },

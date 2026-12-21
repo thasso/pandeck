@@ -49,7 +49,17 @@ export interface GatewayUiError {
     | "session_changed"
     | "compat_invalid_url"
     | "compat_invalid_key"
-    | "compat_stale";
+    | "compat_stale"
+    // Model discovery's (Task-1617 PR2).
+    | "compat_unreachable"
+    | "compat_tls"
+    | "compat_rejected"
+    | "compat_not_found"
+    | "compat_failed"
+    | "compat_timeout"
+    | "compat_invalid_models"
+    | "compat_credential_echo"
+    | "compat_key_missing";
 }
 
 /** A login account's provider, and the kind of login a start begins. */
@@ -119,6 +129,21 @@ export interface GatewayUiCompatSaveRequest {
 /** What a compatible save answers: the account it created or edited. */
 export interface GatewayUiCompatSave {
   accountId: string;
+}
+
+/**
+ * `POST /api/accounts/compat/test` (Task-1617 PR2), "Discover models": the
+ * edge calls the account's `GET <baseUrl>/models` with its stored key and
+ * saves a valid, credential-checked list for the revision it read. Success
+ * shows the endpoint answered, not that a chat works.
+ */
+export interface GatewayUiCompatTestRequest {
+  accountId: string;
+}
+
+/** What a discovery answers: how many models it saved. */
+export interface GatewayUiCompatTest {
+  models: number;
 }
 
 /**
@@ -1021,6 +1046,38 @@ export function decodeGatewayUiCompatSave(
   if (!isRecord(value) || !hasExactKeys(value, ["accountId"])) return undefined;
   return isCompatId(value.accountId)
     ? { accountId: value.accountId }
+    : undefined;
+}
+
+/** A discovery request: exactly `{accountId}`, or undefined. */
+export function decodeGatewayUiCompatTestRequest(
+  value: unknown,
+): GatewayUiCompatTestRequest | undefined {
+  if (
+    !isRecord(value) ||
+    Array.isArray(value) ||
+    !hasExactKeys(value, ["accountId"])
+  )
+    return undefined;
+  return isCompatId(value.accountId)
+    ? { accountId: value.accountId }
+    : undefined;
+}
+
+/** The edge's model bound: a count above it is no answer of its. */
+const MAX_COMPAT_MODELS = 1000;
+
+/** A discovery's answer: exactly `{models}`, a count 0..1000, or undefined. */
+export function decodeGatewayUiCompatTest(
+  value: unknown,
+): GatewayUiCompatTest | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["models"])) return undefined;
+  const { models } = value;
+  return typeof models === "number" &&
+    Number.isSafeInteger(models) &&
+    models >= 0 &&
+    models <= MAX_COMPAT_MODELS
+    ? { models }
     : undefined;
 }
 

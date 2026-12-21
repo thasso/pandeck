@@ -363,6 +363,7 @@ export async function startGateway(
         onObservationsCommitted: options.onObservationsCommitted,
         relayDedupIntervals: options.relayDedupIntervals,
         compat,
+        compatCa: options.compatCa,
         forwarder: (machine, compatFill) =>
           createForwarder({
             ...forwarderDeps,

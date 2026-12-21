@@ -50,11 +50,28 @@ export type AccountsRefusalCode =
   | "limit_reached"
   | "integration_busy"
   | "vault_locked"
-  | "vault_unavailable";
+  | "vault_unavailable"
+  // A model discovery's (Task-1617 PR2), beside the save's codes above.
+  | "compat_unreachable"
+  | "compat_tls"
+  | "compat_rejected"
+  | "compat_not_found"
+  | "compat_failed"
+  | "compat_timeout"
+  | "compat_invalid_models"
+  | "compat_credential_echo"
+  | "compat_key_missing";
 
 export class AccountsRefusal extends Error {
   constructor(readonly code: AccountsRefusalCode) {
     super(code);
+  }
+}
+
+/** A discovery ended by the page's abort: no refusal, nothing to answer. */
+export class AccountsCancelled extends Error {
+  constructor() {
+    super("cancelled");
   }
 }
 
@@ -72,6 +89,17 @@ export interface GatewayWebAccounts {
     userId: string,
     request: GatewayUiCompatSaveRequest,
   ): Promise<{ accountId: string }>;
+  /**
+   * Discovers one of the user's compatible accounts' models on the edge
+   * (Task-1617 PR2) and saves them; answers their count. `signal` aborts
+   * it unless its save is already queued; then it throws
+   * `AccountsCancelled`.
+   */
+  testCompat(
+    userId: string,
+    accountId: string,
+    signal: AbortSignal,
+  ): Promise<{ models: number }>;
   start(
     actor: GatewayWebActor,
     start: GatewayUiLoginStartRequest,

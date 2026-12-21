@@ -1276,6 +1276,34 @@ ships in phase 2, on the server's host. Its same-host form:
   every other key; only the keyless placeholder is exempt. A keyed 2xx body
   still streams unchanged and keeps only the existing literal key check on
   header values.
+- **Page model discovery** (Task-1617 PR2, `gateway/compatDiscovery.ts`). The
+  page's Discover models is the edge's only own call to a compatible endpoint.
+  It reads the key first (`compatAccounts.discoveryTarget`): ownership and base
+  URL, then the vault record outside the lane, then a fence (account still the
+  user's, else `unknown_account`; revision unchanged, else `compat_stale`), and
+  only then the record's meaning (locked `vault_locked`, unavailable
+  `vault_unavailable`; absent, malformed, no entry or another origin
+  `compat_key_missing`). It never touches the forwarding target. Then one
+  `GET <baseUrl>/models`: its own socket (`agent: false`),
+  `accept-encoding: identity`, `Bearer <key>` only for a keyed account, no
+  redirect followed, and one 15 s deadline that starts before the DNS lookup. A
+  2xx body is collected up to 4 MiB, any other up to 64 KiB (response bytes, not
+  a memory bound); a declared or actual overrun or a compressed body destroys
+  the request, never draining it. The collector records why it destroyed the
+  request, so its own destroy never reads as a network fault. Precedence, first
+  match wins: cancelled; any credential form of a keyed account's key in the raw
+  bytes, `compat_credential_echo`; a transfer fault (encoding or cap
+  `compat_failed`; the deadline `compat_timeout` once connected, else
+  `compat_unreachable`; an error after the response `compat_failed`; before it a
+  TLS code `compat_tls`, else `compat_unreachable`); the status (401/403
+  `compat_rejected`, 404/405 `compat_not_found`, other non-2xx `compat_failed`);
+  non-JSON or JSON without a `data` array `compat_failed`; the shared mapper
+  (`openAiCompatibleModels.ts`, the same as a client's Test) and
+  `parseCompatModels`, else `compat_invalid_models`; a second credential check
+  over each mapped id, name, owner and status and the whole list,
+  `compat_credential_echo`; then the models. A match refuses the whole answer
+  and saves nothing; discovery never scrubs. Outcomes are fixed codes: no
+  upstream status, text or body reaches an answer, a log or a push.
 - A refusal the gateway answers itself (an unknown or revoked lease, a route the
   lease does not cover, a profile that needs a new login, an unreadable
   credential, an unreachable upstream, a `/compat` request while its account has
@@ -2156,8 +2184,10 @@ path above.
   gateway page (Task-1617, "The gateway's sign-in and UI") runs the same save
   and removal operations for its signed-in user, so its changes reach clients as
   the same `accounts.changed` pushes and a client cannot tell where a change was
-  made. Only the edge calls a compatible endpoint, for model requests and a
-  client's Test (a save calls none). It reaches what its host reaches, and
+  made. The page's Discover models is an edge call too; its list is stored
+  through the same save and reaches clients as the same push. Only the edge
+  calls a compatible endpoint, for model requests, a client's Test and the
+  page's discovery (a save calls none). It reaches what its host reaches, and
   Pandeck adds no address restriction.
 - **Settings profile** (1.19, Task-1652; `gateway/settingsProfiles.ts`). The
   edge keeps one non-secret settings profile (`"default"`) per gateway user in
@@ -6293,9 +6323,8 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     one is set" are the client protocol's. Refusals: `400` `bad_request`,
     `compat_invalid_url`, `compat_invalid_key`; `404 unknown_account`; `409`
     `compat_stale`, `integration_busy`, `limit_reached`; `503` `vault_locked`,
-    `vault_unavailable`, `unavailable`. No rename, enable switch, model list or
-    discovery here: a page-made account has no models until a client's Settings
-    Test discovers them.
+    `vault_unavailable`, `unavailable`. No rename, enable switch or model list
+    here; models come from Discover models below or a client's Settings Test.
   - The save runs under the integration routes' 27 s page wait. A keyed save
     waits for the user's save lane, then the vault's read (up to 20 s) and write
     (up to 10 s), so it can outlive that wait; `503 vault_unavailable` then
@@ -6303,10 +6332,51 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     fixed "may still complete" text, closes the add form and adds "Reload the
     page before adding it again.", reloads the list once, and never sends the
     save again or reads an unchanged list as a failure.
+    - **Discover models** (Task-1617 PR2).
+      `POST /api/accounts/compat/test {accountId}` → `{models: n}`, the number
+      of models stored. The body cap is the page's 1 KiB default and the decoder
+      takes exactly `accountId` (an id of at most 128 characters), else
+      `400 bad_request`. The edge reads the account's key, asks the endpoint
+      once ("Page model discovery" under "Credentials") and, for a clean, valid
+      list, saves it through the same save operation with `models.forRevision`
+      set to the revision it read, so every 1.9+ client gets it as the usual
+      `accounts.changed` push. One discovery per user at a time; a second
+      answers `integration_busy`.
+
+    | Status | Codes                                                                                                |
+    | ------ | ---------------------------------------------------------------------------------------------------- |
+    | 200    | `{models}`                                                                                           |
+    | 400    | `bad_request`, `compat_invalid_url` (no or bad base URL)                                             |
+    | 404    | `unknown_account`                                                                                    |
+    | 409    | `compat_stale` (edited during discovery), `integration_busy`                                         |
+    | 422    | `compat_rejected` (401/403), `compat_invalid_models`, `compat_credential_echo`, `compat_key_missing` |
+    | 502    | `compat_unreachable`, `compat_tls`, `compat_not_found` (404/405), `compat_failed`, `compat_timeout`  |
+    | 503    | `vault_locked`, `vault_unavailable`, `unavailable`                                                   |
+
+    The endpoint's verdict is never answered as 401 or 403, so the page never
+    reads it as its own session ending. The route waits up to 40 s, above the 15
+    s endpoint deadline plus the 20 s vault read; past it the answer is
+    `503 vault_unavailable` (not confirmed: a save already queued may still
+    land, once) and the discovery is aborted. A client that closes the request
+    aborts it too. Each request gets exactly one outcome; a later settle adds no
+    answer or log line. Abort is checked before the key read, before the
+    endpoint call and before the save; a save already queued is not withdrawn.
+
+  - The page's row menu offers Discover models, disabled without a base URL or
+    while another discovery on the page runs. While it runs, the row says
+    "Discovering models…"; success shows "Discovered N models. This checks the
+    model list, not a chat." on the row, and a refusal its fixed text in the
+    row's error note (`compat_rejected` uses the keyless wording when the row
+    had no key at request time; an unknown code the generic text). The result
+    stays until the next action on that row. Every answer reloads the list once,
+    except `unknown_account`: the row then stays with its text until the page or
+    another action reloads. Nothing retries by itself.
   - One log line per save,
     `ui accounts: compat <create|edit> <ok|refused (<code>)|unanswered|failed>[ account=<id>] user=<id>`,
     the account id only when it has the profile-id shape; never the URL, name,
-    key or body. Removal logs nothing, as before.
+    key or body. Removal logs nothing, as before. One line per discovery,
+    `ui accounts: compat discover <ok|refused (<code>)|unanswered|cancelled|failed>[ account=<id>] user=<id>`,
+    with the same account-id rule and never the URL, key, status or body.
   - The page sends the key only in this body. Its password field is emptied when
     the save is pressed, before the answer, and never filled again. It checks a
     URL and a key with `openAiCompatibleValidation.ts` first and shows fixed
@@ -6321,7 +6391,7 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     cloud edge outside it needs DNS for the LLM gateway's name or a route to its
     address (for example a VPN such as NetBird) first; that is an operator
     prerequisite outside Pandeck, and until it is met the account is saved but
-    its requests fail.
+    its requests fail and its discovery answers `compat_unreachable`.
 - **Atlassian credential, clients and MCP tokens** (Task-1405). Behind the
   session, the user only from it (a body `userId` is ignored), over the same
   seam as `gateway-client/1.0`, through the `GatewayWebIntegrations` and

@@ -185,6 +185,7 @@ const NO_ACCOUNTS: GatewayWebAccounts = {
     throw new AccountsRefusal("unknown_login");
   },
   saveCompat: () => Promise.reject(new Error("unused")),
+  testCompat: () => Promise.reject(new Error("unused")),
   endActor: () => {},
 };
 
