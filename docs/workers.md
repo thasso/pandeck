@@ -4240,7 +4240,9 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   IANA `timeZone`, and the answer's top-level `timeZone` names the zone used;
   `google_drive_get_file`'s description does not name `google_drive_download`; a
   folder or a non-text file answers the edge's own text. Otherwise an answer is
-  the local tool's payload with only `timeZone` added.
+  the local tool's payload with only `timeZone` added. Both modes read Drive
+  text only to `maxChars + 1` characters, so a stream error after that prefix
+  still answers the truncated text (Task-1650).
 
   Card previews use two additional client-only reads in
   `gatewayTools/googlePreviews.ts`: `google_drive_preview` needs Drive and
