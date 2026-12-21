@@ -17,6 +17,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   isGitHostingProviderKind,
+  type CleanupEvidenceSample,
+  type CleanupReportReviewNote,
   type WorktreePurpose,
   type WorktreePurposeKind,
   type WorktreePurposeSource,
@@ -110,6 +112,20 @@ export function listWorktrees(
     .prepare(`SELECT * FROM worktrees ${where} ORDER BY created_at_ms`)
     .all(...params) as unknown as DbWorktreeRow[];
   return rows.map(fromRow);
+}
+
+/** Earlier owners of the base branch, including tombstones holding delivery cards. */
+export function cleanupReceiptOwners(row: WorktreeRow): string[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT id FROM worktrees
+    WHERE project_id = ? AND main_repo_root = ? AND branch = ? AND id != ?
+    ORDER BY created_at_ms DESC, id LIMIT 7`,
+    )
+    .all(row.projectId, row.mainRepoRoot, row.baseBranch, row.id) as {
+    id: string;
+  }[];
+  return rows.map(({ id }) => id);
 }
 
 /* -------------------------------- writes --------------------------------- */
@@ -688,6 +704,51 @@ export function setCommentAttachedSession(id: string, sessionId: string): void {
 /** Delete a comment; replies cascade via the FK. */
 export function deleteComment(id: string): void {
   getDb().prepare("DELETE FROM worktree_comments WHERE id = ?").run(id);
+}
+
+/** Bounded decision evidence only: never load or send review bodies. */
+export function cleanupReviewNotes(
+  worktreeId: string,
+  mainWorktreeId: string,
+): NonNullable<import("@assistant/shared").CleanupReportDetails["notes"]> {
+  const db = getDb();
+  const threads = (
+    id: string,
+    owner?: string,
+  ): CleanupEvidenceSample<CleanupReportReviewNote> => {
+    const where = `WHERE worktree_id = ? AND parent_id IS NULL${owner === undefined ? "" : " AND owner_worktree_id = ?"}`;
+    const params = owner === undefined ? [id] : [id, owner];
+    const count = (
+      db
+        .prepare(`SELECT COUNT(*) AS count FROM worktree_comments ${where}`)
+        .get(...params) as { count: number }
+    ).count;
+    const rows = db
+      .prepare(
+        `SELECT id, substr(coalesce(current_path, anchor_path), 1, 512) AS path, coalesce(current_line, anchor_line) AS line
+      FROM worktree_comments ${where} ORDER BY created_at_ms DESC, id LIMIT 5`,
+      )
+      .all(...params) as unknown as CleanupReportReviewNote[];
+    return { count, sample: rows };
+  };
+  return {
+    threads: threads(worktreeId),
+    mainThreads: threads(mainWorktreeId, worktreeId),
+    reviewSets: {
+      count: (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM worktree_review_sets WHERE worktree_id = ?",
+          )
+          .get(worktreeId) as { count: number }
+      ).count,
+      sample: db
+        .prepare(
+          "SELECT id FROM worktree_review_sets WHERE worktree_id = ? ORDER BY created_at_ms DESC, id LIMIT 5",
+        )
+        .all(worktreeId) as unknown as CleanupReportReviewNote[],
+    },
+  };
 }
 
 export interface MainCommentRetentionDeletion {

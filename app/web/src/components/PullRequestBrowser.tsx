@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
 import {
   ArrowRight,
   ChevronDown,
@@ -40,6 +40,7 @@ import {
   pullRequestFilterCount,
   PULL_REQUEST_GROUPS,
   PULL_REQUEST_REASON_FILTERS,
+  matchesPullRequestView,
   reasonFilterActive,
   type PullRequestGroupBy,
   type PullRequestGroupId,
@@ -58,6 +59,7 @@ import {
   dataOf,
   errorOf,
   isPending,
+  mapData,
   type LoadState,
 } from "../lib/loadState.ts";
 import { projectColor, projectDisplayKey } from "../lib/projectDisplay.ts";
@@ -88,8 +90,8 @@ const NO_JOBS: readonly PullRequestReviewJob[] = [];
 const PULL_REQUEST_SHORTCUTS: ShortcutGroup = {
   title: "Pull Requests",
   shortcuts: [
-    { keys: ["↑", "↓"], label: "Move between pull request rows" },
-    { keys: ["enter"], label: "Open the focused pull request" },
+    { keys: ["↑", "↓"], label: "Move between pull request and cleanup rows" },
+    { keys: ["enter"], label: "Open the focused row" },
   ],
 };
 
@@ -442,9 +444,8 @@ export interface WorktreeCleanupProps {
   /** When the server built that answer; the rows' ages count from it. */
   fetchedAt: number | undefined;
   onReload: () => void;
-  onOpenWorktree: (id: string) => void;
-  /** Open one worktree's removal dialog (the app's removal overlay). */
-  onRemoveWorktree?: ((id: string) => void) | undefined;
+  onOpenReport: (id: string) => void;
+  selectedId?: string | undefined;
 }
 
 /**
@@ -501,18 +502,47 @@ export function PullRequestBrowser({
   );
 
   const items = dataOf(inventory);
-  // The `?? []` is NOT a fallback anyone renders: this view is computed on
-  // every frame, and on exactly the frames where an empty list would be a lie
-  // (`items === undefined`) only `InventoryPlaceholder` renders, so `view.empty`
-  // is read only by `InventoryRows`, after the inventory answered.
-  const view = useMemo(
+  const cleanupState = cleanup?.state;
+  const showCleanup = listView.reasons.includes("cleanup");
+  const cleanupInProject = useMemo(
     () =>
-      buildPullRequestInbox(items ?? [], {
+      showCleanup && cleanupState
+        ? listView.projectId === null
+          ? cleanupState
+          : mapData(cleanupState, (rows) =>
+              rows.filter(
+                ({ worktree }) => worktree.projectId === listView.projectId,
+              ),
+            )
+        : undefined,
+    [cleanupState, showCleanup, listView.projectId],
+  );
+  const { view, foldedCleanup } = useMemo(() => {
+    // An unanswered or failed cleanup read cannot replace the terminal PR row.
+    const covered = new Set(
+      cleanupInProject?.status === "error" || !cleanupInProject
+        ? []
+        : dataOf(cleanupInProject)?.map(({ worktree }) => worktree.id),
+    );
+    let foldedCleanup = false;
+    const remaining = (items ?? []).filter((item) => {
+      if (
+        item.state === "open" ||
+        !item.worktreeId ||
+        !covered.has(item.worktreeId)
+      )
+        return true;
+      foldedCleanup ||= matchesPullRequestView(item, listView);
+      return false;
+    });
+    return {
+      view: buildPullRequestInbox(remaining, {
         view: listView,
         projectLabels: projectTitles,
       }),
-    [items, listView, projectTitles],
-  );
+      foldedCleanup,
+    };
+  }, [items, cleanupInProject, listView, projectTitles]);
 
   const jobsByRow = useMemo(
     () => latestReviewJobs(reviewJobs ?? NO_JOBS),
@@ -525,41 +555,38 @@ export function PullRequestBrowser({
     onDone: onReload,
   });
 
+  const browser = useRef<HTMLDivElement>(null);
   const handleFocusSibling = useCallback((delta: 1 | -1) => {
-    // From the row or from its action: both move between rows.
-    const from = document.activeElement?.closest<HTMLElement>(
-      "[data-pull-request-row]",
-    );
-    if (!from) return;
+    const selector = "[data-pull-request-row], [data-cleanup-row]";
+    const from = document.activeElement?.closest<HTMLElement>(selector);
+    if (!browser.current || !from) return;
     const rows = [
-      ...document.querySelectorAll<HTMLElement>("[data-pull-request-row]"),
-    ];
-    const next = rows[rows.indexOf(from) + delta];
-    if (next) next.focus({ preventScroll: false });
+      ...browser.current.querySelectorAll<HTMLElement>(selector),
+    ].filter((row) => !row.closest("[hidden], [inert]"));
+    const index = rows.indexOf(from);
+    if (index >= 0) rows[index + delta]?.focus({ preventScroll: false });
   }, []);
 
-  // The cleanup queue is its own read: an inventory that has not answered — or
-  // failed — must not hide the checkouts it found. A checkout whose pull
-  // request sits in Needs cleanup is listed here too, and the row above opens
-  // its pull request.
-  const cleanupSection = cleanup ? (
-    <WorktreeCleanupSection
-      cleanup={cleanup.state}
-      fetchedAt={cleanup.fetchedAt}
-      projects={projectsById}
-      query=""
-      density={density}
-      onReload={cleanup.onReload}
-      onOpenWorktree={cleanup.onOpenWorktree}
-      onRemoveWorktree={cleanup.onRemoveWorktree}
-    />
-  ) : null;
+  // An unavailable PR inventory never hides the local cleanup queue.
+  const cleanupSection =
+    cleanup && cleanupInProject ? (
+      <WorktreeCleanupSection
+        cleanup={cleanupInProject}
+        fetchedAt={cleanup.fetchedAt}
+        projects={projectsById}
+        density={density}
+        onReload={cleanup.onReload}
+        onOpenReport={cleanup.onOpenReport}
+        onFocusSibling={handleFocusSibling}
+        selectedId={cleanup.selectedId}
+      />
+    ) : null;
 
   // ONE tree whatever the inventory says, with the cleanup section in a fixed
   // place after it: an element that moved between two shapes would remount
   // and lose its filter.
   return (
-    <div className="flex flex-col">
+    <div ref={browser} className="flex flex-col">
       {/* No gap between groups: a project band meets the last row above it
           on that row's own hairline. */}
       <div className="flex flex-col">
@@ -579,7 +606,10 @@ export function PullRequestBrowser({
           <InventoryRows
             view={view}
             filtered={pullRequestFilterCount(listView) > 0}
-            showEmpty={providerRefresh?.notice !== "failed"}
+            foldedCleanup={foldedCleanup}
+            showEmpty={
+              providerRefresh?.notice !== "failed" && !errorOf(inventory)
+            }
             saved={providerRefresh?.notice === "disabled"}
             projectsById={projectsById}
             selected={selected}
@@ -622,6 +652,7 @@ function InventoryPlaceholder() {
 function InventoryRows({
   view,
   filtered,
+  foldedCleanup,
   showEmpty,
   saved,
   projectsById,
@@ -639,6 +670,7 @@ function InventoryRows({
   view: ReturnType<typeof buildPullRequestInbox>;
   /** The bar narrows the list, so an empty one says so. */
   filtered: boolean;
+  foldedCleanup: boolean;
   /** An incomplete refresh cannot establish an empty inventory. */
   showEmpty: boolean;
   saved: boolean;
@@ -658,11 +690,13 @@ function InventoryRows({
     <>
       {view.empty && showEmpty ? (
         <EmptyBox>
-          {filtered
-            ? "No pull requests match these filters."
-            : saved
-              ? "No pull requests in the saved results."
-              : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
+          {foldedCleanup
+            ? "Finished pull requests with a checkout are listed under Worktree cleanup."
+            : filtered
+              ? "No pull requests match these filters."
+              : saved
+                ? "No pull requests in the saved results."
+                : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
         </EmptyBox>
       ) : null}
 

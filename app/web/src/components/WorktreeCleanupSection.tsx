@@ -1,12 +1,12 @@
 import { memo, useMemo, useState } from "react";
 import {
+  ArrowRight,
   Brush,
   CircleCheck,
   FolderKanban,
   HardDrive,
   Lock,
   ScanSearch,
-  Trash2,
 } from "lucide-react";
 import type {
   WorktreeCleanupItem,
@@ -14,7 +14,6 @@ import type {
 } from "@assistant/shared";
 import { ErrorNote, RefreshIndicator, Skeleton } from "./common/load.tsx";
 import { ListRow } from "./common/ListRow.tsx";
-import { ListRowActions } from "./common/ListRowActions.tsx";
 import { ListGroupSection } from "./ListGroupSection.tsx";
 import { SessionDeliveryMark } from "./SessionDeliveryMark.tsx";
 import { Button } from "./ui/button.tsx";
@@ -65,15 +64,16 @@ const CleanupRow = memo(function CleanupRow({
   now,
   density,
   onOpen,
-  onRemove,
+  onFocusSibling,
+  active,
 }: {
   item: WorktreeCleanupItem;
   project?: CleanupRowProject | undefined;
   now: number;
   density: RowDensity;
   onOpen: (id: string) => void;
-  /** Opens the worktree's own removal dialog (`useWorktreeRetire`). */
-  onRemove?: ((id: string) => void) | undefined;
+  onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
+  active: boolean;
 }) {
   const { worktree, state } = item;
   const summary = cleanupSummary(item);
@@ -81,17 +81,20 @@ const CleanupRow = memo(function CleanupRow({
   const stateLabel = cleanupStateLabel(state);
   return (
     <ListRow
+      interaction="content"
+      role="group"
+      tabIndex={0}
       rowProps={{
         "data-cleanup-row": "",
         "data-cleanup-state": state,
         "data-list-row-id": `worktree-cleanup:${worktree.id}`,
       }}
-      // The Remove action is a real control, so the frame is not an ARIA
-      // button; the branch name is the row's open button.
-      interaction="content"
-      ariaLabel={`Worktree ${worktree.branch} — ${stateLabel}: ${summary}, quiet ${quietFor}`}
+      active={active}
+      aria-current={active ? "page" : undefined}
+      ariaLabel={`Worktree ${worktree.branch}, ${state === "ready" ? "ready to inspect" : stateLabel}: ${summary}, quiet ${quietFor}`}
       density={density}
       onOpen={() => onOpen(worktree.id)}
+      onFocusSibling={onFocusSibling}
       context={
         <>
           {project ? (
@@ -142,18 +145,7 @@ const CleanupRow = memo(function CleanupRow({
           />
         )
       }
-      title={
-        <Button
-          variant="link"
-          className="h-auto min-w-0 max-w-full justify-start truncate p-0 text-left text-sm font-medium text-foreground"
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpen(worktree.id);
-          }}
-        >
-          {worktree.branch}
-        </Button>
-      }
+      title={worktree.branch}
       signals={
         <>
           <span
@@ -173,25 +165,27 @@ const CleanupRow = memo(function CleanupRow({
           ) : null}
         </>
       }
-      actions={
-        onRemove ? (
-          <ListRowActions
-            actions={[
-              {
-                id: "remove",
-                label: "Remove worktree…",
-                accessibleLabel: `Remove worktree ${worktree.branch}…`,
-                icon: <Trash2 />,
-                // Marked out only where removal is what the row asks for
-                // (nothing is lost); elsewhere the dialog explains or refuses.
-                ...(state === "ready"
-                  ? { variant: "destructive" as const, highlighted: true }
-                  : {}),
-                onSelect: () => onRemove(worktree.id),
-              },
-            ]}
-          />
-        ) : undefined
+      trailing={
+        <Button
+          variant="outline"
+          size="xs"
+          aria-label={`Inspect ${worktree.branch}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpen(worktree.id);
+          }}
+          onKeyDown={(event) => {
+            if (
+              !onFocusSibling ||
+              (event.key !== "ArrowUp" && event.key !== "ArrowDown")
+            )
+              return;
+            event.preventDefault();
+            onFocusSibling(event.key === "ArrowDown" ? 1 : -1);
+          }}
+        >
+          <ArrowRight /> Inspect
+        </Button>
       }
     />
   );
@@ -203,10 +197,8 @@ const CleanupRow = memo(function CleanupRow({
  *   worktree, Ready, Blocked or Needs inspection with the reasons the server
  *   gave (`docs/worktree-ownership.md`, The cleanup queue).
  * @useWhen Under the pull-request groups of `PullRequestBrowser`.
- * @intent Nothing is removed without the user, one worktree at a time: each
- *   row's Remove opens that worktree's own removal dialog and consent ladder,
- *   the same as its page's Remove. Bulk removal is deferred (C1b). Hidden while
- *   the source has answered with nothing.
+ * @intent Each row opens the decision report for this checkout, never a
+ *   destructive action. Hidden after an answered empty queue.
  */
 export function WorktreeCleanupSection({
   cleanup,
@@ -215,8 +207,9 @@ export function WorktreeCleanupSection({
   query = "",
   density,
   onReload,
-  onOpenWorktree,
-  onRemoveWorktree,
+  onOpenReport,
+  onFocusSibling,
+  selectedId,
 }: {
   cleanup: LoadState<WorktreeCleanupItem[]>;
   /** When the server built that answer: the rows' clock. */
@@ -226,9 +219,9 @@ export function WorktreeCleanupSection({
   projects: ReadonlyMap<string, CleanupRowProject>;
   density: RowDensity;
   onReload: () => void;
-  onOpenWorktree: (id: string) => void;
-  /** Opens one worktree's removal dialog; absent, rows offer no Remove. */
-  onRemoveWorktree?: ((id: string) => void) | undefined;
+  onOpenReport: (id: string) => void;
+  onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
+  selectedId?: string | undefined;
 }) {
   const data = dataOf(cleanup);
   const now = fetchedAt ?? 0;
@@ -265,7 +258,8 @@ export function WorktreeCleanupSection({
     <ListGroupSection
       id="worktree-cleanup"
       title="Worktree cleanup"
-      count={data.length}
+      count={rows.length}
+      containsSelected={rows.some(({ worktree }) => worktree.id === selectedId)}
       icon={<Brush size={14} className="shrink-0" aria-hidden />}
       actions={
         isPending(cleanup) ? (
@@ -303,9 +297,18 @@ export function WorktreeCleanupSection({
           ))}
         </ToggleGroup>
       </div>
+      <p className="px-2 py-1 text-xs text-muted-foreground">
+        Cached shortlist. Ready means ready to inspect, not ready to remove.
+      </p>
       {rows.length === 0 ? (
         <p className="px-2 py-2 text-xs text-muted-foreground">
-          No worktrees are {cleanupFilterLabel(filter).toLowerCase()}.
+          {query.trim()
+            ? "No worktrees match your search."
+            : filter === "ready"
+              ? "No worktrees are marked Ready."
+              : filter === "inspect"
+                ? "No worktrees are marked Needs inspection."
+                : "No worktrees are marked Blocked."}
         </p>
       ) : null}
       {rows.map((item) => (
@@ -315,8 +318,9 @@ export function WorktreeCleanupSection({
           project={projects.get(item.worktree.projectId)}
           now={now}
           density={density}
-          onOpen={onOpenWorktree}
-          onRemove={onRemoveWorktree}
+          onOpen={onOpenReport}
+          onFocusSibling={onFocusSibling}
+          active={item.worktree.id === selectedId}
         />
       ))}
     </ListGroupSection>

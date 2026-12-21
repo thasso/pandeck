@@ -160,7 +160,7 @@ const defaultOperations: WorktreeRemovalOperations = {
 /** Injectable seams for the full retire sequence. */
 export interface WorktreeRetireOperations {
   resolveWorktree(worktreeId: string): Promise<WorktreeRow | undefined>;
-  refreshBase(row: WorktreeRow): Promise<string>;
+  refreshBase(row: WorktreeRow, forBranchDeletion: boolean): Promise<string>;
   branchContained(row: WorktreeRow, baseTarget: string): Promise<boolean>;
   /**
    * The local git guards removal asks first; throws `WorktreeRemovalBlockedError`.
@@ -188,9 +188,9 @@ export interface WorktreeRetireOperations {
 
 const defaultRetireOperations: WorktreeRetireOperations = {
   resolveWorktree: resolveWorktreeRow,
-  async refreshBase(row) {
+  async refreshBase(row, forBranchDeletion) {
     try {
-      return await baseBranchTarget(row);
+      return await baseBranchTarget(row, { forBranchDeletion });
     } catch (error) {
       // A review's implementation branch may already have been deleted.
       // Its merged PR receipt or a remote ref can still prove preservation.
@@ -451,11 +451,12 @@ async function verifyRetirement(
   // fatal only to the one decision it was needed for: deleting the branch
   // unconsented. Throwing instead made such a worktree unretirable by any
   // answer the dialog could give, force included.
+  const verifiesDeletion = options.deleteBranch === true && !options.force;
   let baseTarget: string | undefined;
   try {
-    baseTarget = await operations.refreshBase(row);
+    baseTarget = await operations.refreshBase(row, verifiesDeletion);
   } catch (err) {
-    if (options.deleteBranch && !options.force)
+    if (verifiesDeletion)
       return {
         refusal: `${row.baseBranch} could not be refreshed, so delivery of ${row.branch} cannot be verified: ${err instanceof Error ? err.message : String(err)} Nothing was removed — keep the branch, or explicitly confirm discarding it.`,
         kind: "delivery",
@@ -470,7 +471,7 @@ async function verifyRetirement(
   // containment check that ran and passed proves delivery, and a surface must
   // not describe a forced or checkout-only retirement as verified.
   let deliveryVerified = false;
-  if (baseTarget !== undefined && options.deleteBranch && !options.force) {
+  if (baseTarget !== undefined && verifiesDeletion) {
     if (!(await operations.branchContained(row, baseTarget)))
       return {
         refusal: `${row.branch} is not contained in the refreshed ${row.baseBranch}. Nothing was removed — check the branch, keep it, or explicitly confirm discarding it.`,

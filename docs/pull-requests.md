@@ -2047,13 +2047,12 @@ Selection has two halves, and they come from different reads:
 - An open pull request you FOLLOW is inventoried too, whether or not the list
   still names it for you (see [Follows](#follows)).
 - A MERGED or CLOSED pull request is inventoried while a local active worktree
-  still holds its head branch. That is the **Needs cleanup** group: the checkout
-  is the thing left to deal with, and this is what keeps a merged pull request
-  visible until it is gone. The same checkout is also a row of the worktree
-  cleanup queue (`docs/worktree-ownership.md`), where its row's Remove opens the
-  single-item removal (bulk removal is deferred to C1b); a review checkout
-  records its pull request's identity, so the queue joins it to this inventory.
-  It is derived from the per-worktree hosting projection
+  still holds its head branch. The browser shows **Needs cleanup** only when the
+  checkout id is not covered by the Worktree cleanup shortlist. Otherwise the
+  checkout's report provides access to the full PR identity. Removal stays on
+  the report and requires its own verification (`docs/worktree-ownership.md`); a
+  review checkout records its PR identity so the queue can join it to this
+  inventory. It is derived from the per-worktree hosting projection
   (`worktreeHostingStatuses`, 15 s cache), which already reads a branch's latest
   pull request in whatever state — never from a second list call.
 
@@ -2786,7 +2785,8 @@ marks read). The groups, in order:
    `incomplete`, or a reviewed commit or head that was not read. It starts
    folded and is never counted as yours. Unknown is never drawn as done.
 6. **Needs cleanup** — merged or closed with a local worktree still holding the
-   head branch, unchanged.
+   head branch, when the cleanup section cannot cover that id. Covered checkouts
+   appear once under **Worktree cleanup**.
 
 A request is only a RE-request when the provider proves it: GitHub clears a
 direct request when you submit a review, and the request and `viewerReview` come
@@ -3036,8 +3036,8 @@ own words, and whether the checkout was retired, refused with its `refusalKind`,
 failed, absent or not asked for), plus the Task suggestions the projection
 reports it actually WROTE. Merging a pull request with no local worktree works;
 the cleanup half is simply absent. A pull request that is already terminal
-performs no second merge and runs the cleanup alone — that is the Needs cleanup
-group's own button, and it is what makes a refused cleanup retryable.
+performs no second merge and runs the cleanup alone. The cleanup report offers
+the separate verified removal action for the surviving checkout.
 
 That rule reaches back into the shared seam: once the provider has ACCEPTED,
 every local projection is best-effort. The card patches are wrapped per card
@@ -3098,12 +3098,12 @@ request.
 Failures stay INLINE on the object: the dialog holds the refusal that it asked
 for — and keeps it across a close, since the dialog is the flow that issued the
 write and the one place it is retried — and there is no banner. Success is
-silent while the object survives — a merge that keeps the checkout leaves the
-pull request listed under Needs cleanup, where the state change speaks for
-itself. Only when the pull request LEAVES the inventory with its checkout does
-the sanctioned toast speak, naming it and reporting the server's own account of
-each phase. The inventory is refetched after every attempt rather than patched
-locally.
+silent while the object survives. A merge that keeps the checkout leaves its
+pull request in the inventory and linked from the cleanup report or, if
+uncovered, the Needs cleanup group. Only when the pull request LEAVES the
+inventory with its checkout does the sanctioned toast speak, naming it and
+reporting the server's own account of each phase. The inventory is refetched
+after every attempt rather than patched locally.
 
 **A failure the server ANSWERED and one that never came back are different
 facts**, and the surface says so. An answered refusal (`PullRequestApiError`)

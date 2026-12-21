@@ -68,28 +68,25 @@ export function cleanupRows(
 
 /**
  * The row's one line: why it is Ready, or its FIRST reason (the rest are in
- * its title and the confirmation). Never "clean" for something unknown — the
- * server never classifies an unknown as Ready.
+ * its title and the report). Cached observations never prove preservation.
  */
 export function cleanupSummary(item: WorktreeCleanupItem): string {
   const [first, ...rest] = item.reasons;
-  if (first)
-    return rest.length > 0 ? `${first.text} (+${rest.length})` : first.text;
+  if (first) {
+    const text = cachedReason(first);
+    return rest.length > 0 ? `${text} (+${rest.length})` : text;
+  }
   switch (item.facts.preservedBy) {
     case "base":
-      return `Merged into ${item.worktree.baseBranch}`;
+      return `In local ${item.worktree.baseBranch} at last check`;
     case "remote-base":
-      return `Merged into the remote ${item.worktree.baseBranch}`;
+      return `Contained in cached upstream ${item.worktree.baseBranch}`;
     case "merged-pull-request":
-      return "Its pull request merged";
+      return "Pull request last seen merged";
     case "remote-branch":
-      // Ready on its remote branch alone: a finished review of the author's
-      // work, or our own feature whose pull request merged.
-      return item.facts.purpose === "review"
-        ? "Review finished; the author's branch keeps the work"
-        : "Its pull request merged; its remote branch keeps the work";
+      return "Matches cached upstream; open to verify";
     default:
-      return "Nothing to lose";
+      return "No local changes flagged at last check";
   }
 }
 
@@ -97,7 +94,24 @@ export function cleanupSummary(item: WorktreeCleanupItem): string {
 export function cleanupReasonsText(
   reasons: readonly WorktreeCleanupReason[],
 ): string {
-  return reasons.map((reason) => reason.text).join(" ");
+  return reasons.map(cachedReason).join(" ");
+}
+
+function cachedReason(reason: WorktreeCleanupReason): string {
+  switch (reason.code) {
+    case "closed-unmerged":
+      return "Pull request last seen closed without merging; matches cached upstream.";
+    case "unmerged-pushed":
+      return "Work outside the base matches cached upstream; open to verify.";
+    case "diverged":
+      return "Diverged from cached upstream; open to verify.";
+    case "unpushed":
+      return "No copy found in the cached comparison; open to verify.";
+    case "pull-request-open":
+      return "Pull request last seen open.";
+    default:
+      return reason.text;
+  }
 }
 
 /** "3 d" since the latest activity of the worktree or anyone holding it. */

@@ -204,10 +204,13 @@ export function presenceNow(side: CheckoutSide, path: string): PresenceAnswer {
 export async function checkPresence(
   side: CheckoutSide,
   path: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   const entry = entryFor(side, path);
   const ticket = ++entry.issued;
   const exists = await probe(entry);
+  signal?.throwIfAborted();
   apply(entry, ticket, exists);
   return exists;
 }

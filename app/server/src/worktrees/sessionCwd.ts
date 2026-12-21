@@ -129,8 +129,11 @@ let checkSettledForTests: ((checked: CheckedCheckout) => void) | undefined;
  */
 export async function checkWorktreeCheckout(
   worktreeId: string | undefined,
+  signal?: AbortSignal,
 ): Promise<CheckedCheckout> {
-  const checked = await checkOnce(worktreeId);
+  signal?.throwIfAborted();
+  const checked = await checkOnce(worktreeId, signal);
+  signal?.throwIfAborted();
   checkSettledForTests?.(checked);
   return checked;
 }
@@ -139,7 +142,10 @@ export async function checkWorktreeCheckout(
  * The check split at its first yield: the store reads (the row, the project)
  * run now and throw synchronously; the promise is the Worker half alone.
  */
-function checkOnce(worktreeId: string | undefined): Promise<CheckedCheckout> {
+function checkOnce(
+  worktreeId: string | undefined,
+  signal?: AbortSignal,
+): Promise<CheckedCheckout> {
   if (!worktreeId) return Promise.resolve({ worktreeId, verdict: "none" });
   if (isMainWorktreeId(worktreeId))
     return checkMainCheckout(projectIdFromMainWorktreeId(worktreeId)).then(
@@ -151,7 +157,7 @@ function checkOnce(worktreeId: string | undefined): Promise<CheckedCheckout> {
   const row = getWorktree(worktreeId);
   if (!row || row.status !== "active")
     return Promise.resolve({ worktreeId, verdict: "missing-db" });
-  return checkPresence(checkoutSideOf(row), row.path).then(
+  return checkPresence(checkoutSideOf(row), row.path, signal).then(
     (present): CheckedCheckout =>
       present
         ? { worktreeId, verdict: "live", path: row.path }

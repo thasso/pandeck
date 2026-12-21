@@ -59,7 +59,8 @@ vi.mock("./worktreeIgnoredFiles.ts", async (importOriginal) => {
 const { createWorktree, removeWorktree, WorktreeNoLongerIdleError } =
   await import("./worktrees.ts");
 const { preflightWorktreeCleanup } = await import("./worktreeCleanup.ts");
-const { retireWorktree } = await import("../worktreeRemoval.ts");
+const { preflightRetireWorktree, retireWorktree } =
+  await import("../worktreeRemoval.ts");
 const { failFileForTests } = await import("../fileReads.ts");
 const {
   addWorktreeComment,
@@ -131,6 +132,124 @@ const remove = (worktreeId: string) =>
 function refusalOf(answer: Awaited<ReturnType<typeof remove>>): string {
   return answer.status === "refused" ? answer.refusal : "";
 }
+
+test.each([
+  ["remove", "exact"],
+  ["remove", "squash"],
+  ["preflight", "exact"],
+  ["preflight", "squash"],
+  ["retire", "exact"],
+  ["retire", "squash"],
+])(
+  "%s refuses branch deletion with only a checkout-local backup (%s)",
+  async (route, proof) => {
+    const record = await createWorktree({
+      projectId: "cl-proj",
+      name: `doomed-${route}-${proof}`,
+    });
+    appendFileSync(
+      join(repoPath, ".git", "info", "exclude"),
+      "\n/removal-backup.git/\n",
+    );
+    const backup = join(record.path, "removal-backup.git");
+    sh(tmp, "init", "--bare", backup);
+    writeFileSync(
+      join(record.path, "feature.txt"),
+      "not preserved outside the checkout\n",
+    );
+    sh(record.path, "add", "feature.txt");
+    sh(record.path, "commit", "-m", "Add feature");
+    const tip = sh(record.path, "rev-parse", "HEAD");
+    const deliveredTip =
+      proof === "exact"
+        ? tip
+        : sh(
+            record.path,
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD^",
+            "-m",
+            "Squash feature",
+          );
+    sh(record.path, "push", backup, `${deliveredTip}:refs/heads/main`);
+    // Retire fetches the configured base and passes the exact fetched OID to
+    // Remove. Test that path as well as Remove's own fallback, without a server.
+    sh(repoPath, "remote", "add", "origin", backup);
+    const deleteBranch = { deleteBranch: true, force: false };
+    try {
+      if (route === "preflight") {
+        const refusal = await preflightRetireWorktree(
+          record.id,
+          deleteBranch,
+          async () => undefined,
+        );
+        assert.ok(
+          refusal?.includes("Nothing was removed"),
+          `preflight accepted the ${proof} backup`,
+        );
+      } else if (route === "retire") {
+        const result = await retireWorktree(record.id, deleteBranch);
+        assert.match(refusalOf(result), /keep (the branch|it)/);
+      } else {
+        await assert.rejects(
+          () => removeWorktree(record.id, deleteBranch),
+          /not merged/,
+        );
+      }
+      assert.equal(getWorktree(record.id)?.status, "active");
+      assert.ok(existsSync(backup));
+      assert.equal(sh(repoPath, "rev-parse", record.branch), tip);
+
+      const kept = await retireWorktree(record.id, {
+        deleteBranch: false,
+        force: false,
+      });
+      assert.equal(kept.status, "retired");
+      assert.equal(kept.deliveryVerified, false);
+      assert.ok(!existsSync(backup));
+      assert.equal(sh(repoPath, "rev-parse", record.branch), tip);
+    } finally {
+      sh(repoPath, "remote", "remove", "origin");
+    }
+  },
+);
+
+test("retire still accepts a squashed base from an independent local repository", async () => {
+  const record = await createWorktree({
+    projectId: "cl-proj",
+    name: "surviving-base",
+  });
+  const backup = `${record.path}-backup.git`;
+  sh(tmp, "init", "--bare", backup);
+  writeFileSync(
+    join(record.path, "feature.txt"),
+    "preserved outside the checkout\n",
+  );
+  sh(record.path, "add", "feature.txt");
+  sh(record.path, "commit", "-m", "Add another feature");
+  const squash = sh(
+    record.path,
+    "commit-tree",
+    "HEAD^{tree}",
+    "-p",
+    "HEAD^",
+    "-m",
+    "Squash another feature",
+  );
+  sh(record.path, "push", backup, `${squash}:refs/heads/main`);
+  // Use Git's optional .git suffix; a physical sibling, not a nested store.
+  sh(repoPath, "remote", "add", "origin", backup.slice(0, -4));
+  try {
+    const result = await remove(record.id);
+    assert.equal(result.status, "retired");
+    assert.equal(result.deliveryVerified, true);
+    assert.ok(!existsSync(record.path));
+    assert.equal(sh(backup, "rev-parse", "refs/heads/main"), squash);
+  } finally {
+    sh(repoPath, "remote", "remove", "origin");
+  }
+});
 
 let serial = 0;
 
