@@ -173,8 +173,18 @@ export function cleanupReportRelations(row: WorktreeRow) {
     ) ?? [];
   // Inventory joins a PR to all origin cards, including cards on other
   // worktrees. Related rows can affect counts/open-state even outside the sample.
-  for (const item of cached)
-    for (const id of item.sessionIds) sourceSessionIds.add(id);
+  for (const item of cached) {
+    // The disk cache validates the outer snapshot, not each item's provenance.
+    const sources: unknown = item.sessionIds;
+    if (!Array.isArray(sources)) {
+      sourcesIncomplete = true;
+      continue;
+    }
+    for (const id of sources) {
+      if (typeof id === "string" && id.trim()) sourceSessionIds.add(id);
+      else sourcesIncomplete = true;
+    }
+  }
   for (const item of cached.slice(0, 10)) {
     const url = webLink(item.url, item.number);
     candidates.push({

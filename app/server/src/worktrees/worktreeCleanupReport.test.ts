@@ -14,6 +14,7 @@ import { test, vi } from "vitest";
 import type {
   PullRequestCardStatus,
   PullRequestDetail,
+  PullRequestInventoryItem,
 } from "@assistant/shared";
 import type { GitHostingProvider } from "../gitHosting.ts";
 import { deferred } from "../test/fakeLoginHoldLink.ts";
@@ -34,6 +35,10 @@ const { pullRequestCardStore } = await import("../db/pullRequestCardStore.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
 const { attachRunWorktree, createRun } = await import("../db/workflowStore.ts");
 const { getDb } = await import("../db/index.ts");
+const {
+  writePullRequestInventorySnapshot,
+  resetPullRequestInventorySnapshotForTests,
+} = await import("../pullRequestInventorySnapshot.ts");
 const { scriptWorkerAnswersForTests } =
   await import("../test/workerAnswers.ts");
 const { FILE_METHODS } = await import("../workerProtocol/fileMethods.ts");
@@ -534,6 +539,55 @@ test.each(["personal", "enterprise", "deleted enterprise", "missing"])(
     assert.equal(answer.details.pullRequests.sample[0]?.viaBaseCheckout, true);
     assert.doesNotMatch(JSON.stringify(answer), new RegExp(source));
     assert.equal(capture.mock.lastCall?.[1], kind !== "personal");
+  },
+);
+
+test.each(["enterprise", "missing provenance"])(
+  "keeps the factual inventory observation and protects its %s",
+  async (kind) => {
+    const f = fixture(`saved-inventory-${kind.replaceAll(" ", "-")}`);
+    const source = `${f.id}-external`;
+    if (kind === "enterprise")
+      sessionStore.upsert({
+        id: source,
+        title: "Origin session",
+        harness: "pi",
+        agentType: "developer",
+        requiresEnterprise: true,
+      });
+    const item = {
+      projectId: f.projectId,
+      worktreeId: f.id,
+      provider: "github",
+      repositoryKey: "acme/fixture",
+      number: 7,
+      state: "open",
+      baseBranch: "main",
+      taskIds: [],
+      ...(kind === "enterprise" ? { sessionIds: [source] } : {}),
+    } as PullRequestInventoryItem;
+    writePullRequestInventorySnapshot({
+      version: 1,
+      builtAt: 5,
+      projects: { [f.projectId]: { fetchedAt: 5, items: [item] } },
+    });
+    const capture = vi.fn<
+      NonNullable<Parameters<typeof inspectWorktreeCleanup>[3]>
+    >(() => "fixture-token");
+    try {
+      const report = await inspectWorktreeCleanup(
+        f.id,
+        undefined,
+        async () => null,
+        capture,
+      );
+      assert.equal(report.status, "inspected");
+      assert.equal(report.details.pullRequests.sample[0]?.state, "open");
+      assert.equal(capture.mock.lastCall?.[1], true);
+      assert.doesNotMatch(JSON.stringify(report), new RegExp(source));
+    } finally {
+      resetPullRequestInventorySnapshotForTests();
+    }
   },
 );
 
