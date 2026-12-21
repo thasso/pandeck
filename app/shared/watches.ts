@@ -25,7 +25,8 @@ export type WatchSource =
   | GithubReviewThreadReplyWatchSource
   | GithubReviewThreadResolvedWatchSource
   | GithubPullRequestCommentWatchSource
-  | GithubIssueWatchSource;
+  | GithubIssueWatchSource
+  | GithubIssueCommentWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -591,6 +592,54 @@ export function githubIssueHref(
   return `https://github.com/${locator.owner}/${locator.repo}/issues/${number}`;
 }
 
+/**
+ * New comments on one GitHub.com issue, open or closed, by an explicit author
+ * filter as for a pull request comment Watch
+ * ({@link GithubPullRequestCommentWatchSource}). Only comments a check sees
+ * after the Watch starts count, so the only start is `now`; closing or
+ * reopening the issue neither matches nor ends it. `authorLogin` is the
+ * username as entered, only for `user`: shown on the Watch's detail and
+ * approval, never in a summary, and never looked up again after creation.
+ */
+export type GithubIssueCommentWatchSource = {
+  kind: "githubIssueComment";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: { kind: "now" };
+} & (
+  | { authors: "all" | "bots"; authorLogin?: never }
+  | { authors: "user"; authorLogin: string }
+);
+
+/**
+ * One new comment an issue comment Watch matched: its numeric ID and
+ * creation time. No author, text or link; the link is built locally
+ * ({@link githubIssuePageCommentHref}).
+ */
+export interface GithubIssueCommentEventRef {
+  kind: "githubIssueComment";
+  repo: string;
+  number: number;
+  commentId: number;
+  createdAtMs: number;
+}
+
+/**
+ * A comment's anchor on the issue page, only for a valid locator and ID.
+ * {@link githubIssueCommentHref} is a pull request page's anchor instead.
+ */
+export function githubIssuePageCommentHref(
+  repo: unknown,
+  number: unknown,
+  commentId: unknown,
+): string | undefined {
+  const issue = githubIssueHref(repo, number);
+  if (!issue || !isGithubWatchNumber(commentId)) return;
+  return `${issue}#issuecomment-${commentId}`;
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -713,6 +762,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -724,6 +774,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -735,6 +786,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -746,6 +798,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       /**
@@ -761,6 +814,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       /**
@@ -776,6 +830,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -788,6 +843,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       prComments?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       /**
@@ -803,6 +859,7 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       issue?: never;
+      issueComments?: never;
     }
   | {
       /** One observed close or reopen; its batch's `count` is always 1. */
@@ -815,6 +872,23 @@ export type WatchEventRefs =
       threadReplies?: never;
       threadResolution?: never;
       prComments?: never;
+      issueComments?: never;
+    }
+  | {
+      /**
+       * Oldest first by creation time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      issueComments: GithubIssueCommentEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -861,7 +935,8 @@ export interface WatchSummary {
         "kind" | "repo" | "number" | "rootCommentId"
       >
     | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">
-    | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">;
+    | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">
+    | Pick<GithubIssueCommentWatchSource, "kind" | "repo" | "number">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -1074,6 +1149,28 @@ export interface GithubIssueWatchCreate extends WatchCreateSettings {
   start: GithubIssueWatchSource["start"]["kind"];
 }
 
+/**
+ * New comments on one GitHub.com issue, open or closed, on the GitHub
+ * integration's own route for the repository, by an explicit author filter
+ * as for {@link GithubPullRequestCommentWatchCreate}: comments already on it
+ * never match. The server proves the account and that the number names an
+ * issue, never a pull request, and for `user` resolves the bare username
+ * once before approval and again at execution, to an account ID that must
+ * not be the checking account's. The comment baseline is read only when
+ * the Watch is created, never at a proposal.
+ */
+export type GithubIssueCommentWatchCreate = WatchCreateSettings & {
+  source: "githubIssueComment";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: GithubIssueCommentWatchSource["start"]["kind"];
+} & (
+    | { authors: "all" | "bots"; authorLogin?: never }
+    | { authors: "user"; authorLogin: string }
+  );
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
@@ -1083,7 +1180,8 @@ export type WatchCreate =
   | GithubReviewThreadReplyWatchCreate
   | GithubReviewThreadResolvedWatchCreate
   | GithubPullRequestCommentWatchCreate
-  | GithubIssueWatchCreate;
+  | GithubIssueWatchCreate
+  | GithubIssueCommentWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

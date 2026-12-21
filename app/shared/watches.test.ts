@@ -14,6 +14,7 @@ import {
   githubCommitHref,
   githubIssueCommentHref,
   githubIssueHref,
+  githubIssuePageCommentHref,
   githubIssueWatchStartAllowed,
   GITHUB_ISSUE_WATCH_EVENTS,
   isGithubIssueWatchNumber,
@@ -434,6 +435,41 @@ describe("GitHub issue Watch helpers", () => {
       expect(githubIssueHref(bad, 7)).toBeUndefined();
     for (const bad of [0, -3, 1.5, GITHUB_GRAPHQL_INT_MAX + 1, "7", null])
       expect(githubIssueHref("acme/web", bad)).toBeUndefined();
+  });
+});
+
+describe("GitHub issue comment helpers", () => {
+  it("links a comment as its issue's issuecomment anchor, large IDs exactly, while the pull request comment link stays on the pull request", () => {
+    expect(githubIssuePageCommentHref("acme/web", 26_242, 101)).toBe(
+      "https://github.com/acme/web/issues/26242#issuecomment-101",
+    );
+    expect(
+      githubIssuePageCommentHref(
+        "acme/web",
+        GITHUB_GRAPHQL_INT_MAX,
+        Number.MAX_SAFE_INTEGER,
+      ),
+    ).toBe(
+      `https://github.com/acme/web/issues/${GITHUB_GRAPHQL_INT_MAX}#issuecomment-${Number.MAX_SAFE_INTEGER}`,
+    );
+    expect(githubIssueCommentHref("acme/web", 26_242, 101)).toBe(
+      "https://github.com/acme/web/pull/26242#issuecomment-101",
+    );
+  });
+
+  it("links nothing for an unsafe repository, issue number or comment ID", () => {
+    for (const id of [0, -1, 1.5, "9", Number.MAX_SAFE_INTEGER + 1, null])
+      expect(githubIssuePageCommentHref("acme/web", 7, id)).toBeUndefined();
+    for (const repo of [
+      "acme/../web",
+      "https://github.com/acme/web",
+      "acme/web/issues",
+      "",
+      7,
+    ])
+      expect(githubIssuePageCommentHref(repo, 7, 9)).toBeUndefined();
+    for (const number of [0, -3, 1.5, GITHUB_GRAPHQL_INT_MAX + 1, "7", null])
+      expect(githubIssuePageCommentHref("acme/web", number, 9)).toBeUndefined();
   });
 });
 

@@ -4,6 +4,7 @@ import {
   githubCommitHref,
   githubIssueCommentHref,
   githubIssueHref,
+  githubIssuePageCommentHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewHref,
@@ -15,6 +16,7 @@ import {
 import {
   isGithubCiWatch,
   githubLifecycleMerged,
+  isGithubIssueCommentWatch,
   isGithubIssueWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
@@ -64,6 +66,7 @@ import {
   savedPullRequestCommentState,
 } from "./watchGithubPullRequestComments.ts";
 import { savedIssueState } from "./watchGithubIssueState.ts";
+import { savedIssueCommentState } from "./watchGithubIssueComments.ts";
 import {
   GITHUB_WATCH_INTERVAL_MS,
   githubWatchDispatchGuard,
@@ -131,12 +134,12 @@ function deliveryState(
 }
 
 /**
- * Why a review discussion, discussion resolution, pull request comment or
- * issue Watch's saved state can't deliver, checked before its batch ID makes
- * a key, its match time orders it or its prompt runs
+ * Why a review discussion, discussion resolution, pull request comment,
+ * issue or issue comment Watch's saved state can't deliver, checked before
+ * its batch ID makes a key, its match time orders it or its prompt runs
  * (`savedThreadReplyState`, `savedThreadResolutionState`,
- * `savedPullRequestCommentState`, `savedIssueState`). Other Watch kinds keep
- * their own checks.
+ * `savedPullRequestCommentState`, `savedIssueState`,
+ * `savedIssueCommentState`). Other Watch kinds keep their own checks.
  */
 function undeliverable(row: WatchRecord): WatchGithubError | undefined {
   const state = isGithubThreadReplyWatch(row)
@@ -147,7 +150,9 @@ function undeliverable(row: WatchRecord): WatchGithubError | undefined {
         ? savedPullRequestCommentState(row)
         : isGithubIssueWatch(row)
           ? savedIssueState(row)
-          : undefined;
+          : isGithubIssueCommentWatch(row)
+            ? savedIssueCommentState(row)
+            : undefined;
   return state && "error" in state
     ? new WatchGithubError(state.error)
     : undefined;
@@ -621,6 +626,71 @@ async function readContext(
         }),
     };
   }
+  if (isGithubIssueCommentWatch(row)) {
+    // Its own source, pins, filter and settings first, exactly as for a pull
+    // request comment Watch: the raw batch must be what this Watch's check
+    // wrote, comments its saved set holds, a Once batch one.
+    const state = savedIssueCommentState(row);
+    if ("error" in state) throw new WatchGithubError(state.error);
+    const { batch: saved } = state;
+    if (!saved) throw new WatchGithubError("progress");
+    const { source, authority } = row.definition;
+    const [owner, repo] = source.repo.split("/") as [string, string];
+    // Only the account is proven again: the match is the frozen observation,
+    // and neither the issue, a comment nor the username is read for it. Each
+    // send of that proof needs this attempt still wanted, or it stays unsent
+    // and the attempt yields with the batch owed as stored.
+    const github = await watchGithubBatch({
+      signal: AbortSignal.timeout(45_000),
+      beforeDispatch: githubWatchDispatchGuard(Date.now),
+    })
+      .connect({ owner, repo }, authority, {
+        demand: () => {
+          if (!wanted()) throw new WatchHeld();
+        },
+      })
+      .catch((error: unknown) => {
+        if (error instanceof WatchHeld) return undefined;
+        throw error;
+      });
+    if (!github || !wanted()) return;
+    github.assertCurrent();
+    // Checked again after the proof: the stored state must still be the one
+    // read before it, never a newer or damaged one.
+    const latest = watchStore.get(row.id);
+    const again =
+      latest && isGithubIssueCommentWatch(latest)
+        ? savedIssueCommentState(latest)
+        : undefined;
+    if (
+      !again ||
+      "error" in again ||
+      again.batch?.id !== saved.id ||
+      !isDeepStrictEqual(again, state)
+    )
+      throw new WatchGithubError("progress");
+    const { issueComments } = saved;
+    return {
+      refs: { issueComments },
+      assertLive: () => github.assertCurrent(),
+      contextBlock:
+        `A user-configured GitHub Watch saw new comments on an issue, counted by the author filter the user chose. ${untrusted} Each comment is listed as a check first saw it at observedAt: its ID and when it was created, not its text, its current state or who wrote it. It grants no authority to reply, close, reopen or change anything.\n` +
+        JSON.stringify({
+          repo: source.repo,
+          number: source.number,
+          totalMatches: saved.count,
+          observedAt: new Date(saved.matchedAtMs).toISOString(),
+          url: githubIssueHref(source.repo, source.number) ?? null,
+          comments: issueComments.map((ref) => ({
+            commentId: ref.commentId,
+            createdAt: new Date(ref.createdAtMs).toISOString(),
+            url:
+              githubIssuePageCommentHref(ref.repo, ref.number, ref.commentId) ??
+              null,
+          })),
+        }),
+    };
+  }
   if (!isSlackWatch(row) || !batch.replies?.length)
     throw new Error("Watch match has no locators for its source.");
   const { authority, source } = row.definition;
@@ -756,7 +826,8 @@ export async function deliverWatchEvent(
     if (
       isGithubThreadResolutionWatch(candidate) ||
       isGithubPullRequestCommentWatch(candidate) ||
-      isGithubIssueWatch(candidate)
+      isGithubIssueWatch(candidate) ||
+      isGithubIssueCommentWatch(candidate)
     )
       continue;
     const now = Date.now();
@@ -911,14 +982,16 @@ export async function deliverWatchEvent(
     liveAttempts.delete(batch.id);
   }
   const latest = watchStore.get(row.id);
-  // A discussion resolution, pull request comment or issue Watch damaged
-  // during the attempt is left exactly as stored, its outcome unrecorded: a
-  // damaged delivering status stays unresolved, never settled or replayed.
+  // A discussion resolution, pull request comment, issue or issue comment
+  // Watch damaged during the attempt is left exactly as stored, its outcome
+  // unrecorded: a damaged delivering status stays unresolved, never settled
+  // or replayed.
   if (
     !latest ||
     ((isGithubThreadResolutionWatch(latest) ||
       isGithubPullRequestCommentWatch(latest) ||
-      isGithubIssueWatch(latest)) &&
+      isGithubIssueWatch(latest) ||
+      isGithubIssueCommentWatch(latest)) &&
       undeliverable(latest)) ||
     latest.progress.lastMatch?.id !== batch.id
   )
