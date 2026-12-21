@@ -268,12 +268,12 @@ interface PullRequestAnnotation {
  * cached. `ciStatus`'s `null` is a real answer ("this head has no checks") and
  * is cached as one.
  *
- * The review read is SKIPPED when the worktree projection already has one for
- * this pull request: that is the same number-keyed answer from a fresher cache.
- * Skipping writes nothing, so a later build whose worktree projection has no
- * review still performs the read. The CI read cannot be reused that way — the
- * worktree projection's CI belongs to the LOCAL head, which need not be the
- * head the provider has.
+ * Reuse the list entry's review, which pairs with its viewer evidence, or
+ * fall back to the worktree projection's number-keyed review. Either takes
+ * precedence over the shared annotation's review and gates CI in both paths
+ * below. Skipping the review read writes nothing to its cache. Never reuse
+ * the worktree projection's CI: it belongs to the local head, which need not
+ * be the head the provider has.
  */
 async function annotate(
   key: string,
@@ -281,8 +281,8 @@ async function annotate(
   number: number,
   reusedReview: WorktreePullRequestReview | undefined,
 ): Promise<PullRequestAnnotation> {
-  // The open list may already have read all of it in the same request
-  // (GitHub's GraphQL list): no per-pull-request round trip at all.
+  // A list read may already have cached detail and CI for this PR: no
+  // per-pull-request round trip at all.
   const listed = provider.openPullRequestAnnotation?.(number);
   if (listed) {
     const ci = ciBesideReviewGates(listed.ci, reusedReview ?? listed.review);
@@ -1257,13 +1257,9 @@ async function inventoryItem(
   const { candidate, provider } = unit;
   const hosting = hostingByKey.get(candidate.key);
   const { pull } = candidate;
+  const reusedReview = pull.review ?? hosting?.status.review;
   const annotation: PullRequestAnnotation = provider
-    ? await annotate(
-        candidate.key,
-        provider,
-        pull.number,
-        hosting?.status.review,
-      )
+    ? await annotate(candidate.key, provider, pull.number, reusedReview)
     : {};
   // Capabilities decide which merge methods the view may OFFER, so they are
   // read for every open pull request. Their own per-repository cache coalesces
@@ -1272,7 +1268,7 @@ async function inventoryItem(
   const capabilities = provider
     ? await repositoryCapabilitiesFor(provider)
     : undefined;
-  const review = hosting?.status.review ?? annotation.review;
+  const review = reusedReview ?? annotation.review;
   // The worktree for this pull request is the one that PUBLISHED it when the
   // hosting projection found it there; otherwise the project's active worktree
   // standing on the head branch, which is the case where no projection has an

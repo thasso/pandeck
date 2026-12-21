@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { afterEach, beforeEach, test } from "vitest";
 import type { PullRequestInventoryItem } from "@assistant/shared";
+import { bindGithubViewerSelection } from "./githubViewerReview.ts";
 import {
   pullRequestInventoryResponse,
   pullRequestInventorySnapshotPathForTests,
@@ -29,6 +30,35 @@ function item(): PullRequestInventoryItem {
     state: "open",
     sessionIds: [],
     taskIds: [],
+  };
+}
+
+function githubSelection(): PullRequestInventoryItem {
+  return {
+    ...item(),
+    provider: "github",
+    repoWebUrl: "https://github.com/acme/pa",
+    url: "https://github.com/acme/pa/pull/7",
+    mine: true,
+    reviewRequested: true,
+    assignedToMe: true,
+    teamReviewRequests: ["core"],
+    viewerReview: { login: "alice", latest: null, standing: null },
+    review: { changesRequested: true },
+    ci: { state: "success", total: 1 },
+    author: "alice",
+    headSha: "a".repeat(40),
+    worktreeId: "wt-7",
+  };
+}
+
+function snapshotOf(
+  one: PullRequestInventoryItem,
+): PullRequestInventorySnapshot {
+  return {
+    version: 1,
+    builtAt: 200,
+    projects: { pa: { items: [one], fetchedAt: 123 } },
   };
 }
 
@@ -121,4 +151,124 @@ test("your review evidence is served only against the GitHub login configured no
   assert.equal(served(github("alice"), "bob").title, "Pull 7");
   // A provider without such evidence is untouched.
   assert.deepEqual(served(item(), "bob"), item());
+});
+
+test("the GitHub selection binder changes only selection fields and reuses unaffected rows", () => {
+  const row: PullRequestInventoryItem = {
+    ...githubSelection(),
+    followed: { since: 100, reasons: ["review-requested"] },
+    viewerReplies: {
+      login: "alice",
+      threads: { replies: [], count: 0 },
+      comments: { replies: [], count: 0 },
+    },
+  };
+  const { assignedToMe: _assignee, teamReviewRequests: _teams, ...rest } = row;
+  const cleared = { ...rest, mine: false, reviewRequested: false };
+  const forgejo = item();
+  const rows = [row, cleared, forgejo];
+  assert.equal(
+    bindGithubViewerSelection(rows, () => "Alice"),
+    rows,
+  );
+  const bound = bindGithubViewerSelection(rows, () => "bob");
+  assert.deepEqual(bound, [cleared, cleared, forgejo]);
+  assert.equal(bound[1], cleared);
+  assert.equal(bound[2], forgejo);
+});
+
+test("a snapshot served after an account switch clears only viewer-relative facts", () => {
+  const row: PullRequestInventoryItem = {
+    ...githubSelection(),
+    followed: { since: 100, reasons: ["review-requested"] },
+    viewerReplies: {
+      login: "alice",
+      threads: { replies: [], count: 0 },
+      comments: { replies: [], count: 0 },
+    },
+  };
+  const {
+    assignedToMe: _assignee,
+    teamReviewRequests: _teams,
+    viewerReview: _review,
+    followed: _follow,
+    viewerReplies: _replies,
+    ...rest
+  } = row;
+  assert.deepEqual(
+    pullRequestInventoryResponse(snapshotOf(row), () => "bob").items,
+    [{ ...rest, mine: false, reviewRequested: false }],
+  );
+});
+
+test("an unproven login hides selection flags until the same login is proven", () => {
+  const row = githubSelection();
+  const snapshot = snapshotOf(row);
+  const raw = structuredClone(snapshot);
+  writePullRequestInventorySnapshot(snapshot);
+
+  const {
+    assignedToMe: _assignee,
+    teamReviewRequests: _teams,
+    viewerReview: _review,
+    ...rest
+  } = row;
+  assert.deepEqual(pullRequestInventoryResponse(snapshot, () => null).items, [
+    { ...rest, mine: false, reviewRequested: false },
+  ]);
+  assert.equal(
+    pullRequestInventoryResponse(snapshot, () => "Alice").items[0],
+    row,
+  );
+  assert.deepEqual(snapshot, raw);
+  unloadPullRequestInventorySnapshotForTests();
+  assert.deepEqual(readPullRequestInventorySnapshot(), raw);
+});
+
+test("a team selection without a GitHub login witness is dropped", () => {
+  for (const viewerReview of [
+    undefined,
+    { incomplete: "unreadable" as const },
+  ]) {
+    const row = {
+      ...githubSelection(),
+      mine: false,
+      reviewRequested: false,
+    };
+    if (viewerReview) row.viewerReview = viewerReview;
+    else delete row.viewerReview;
+    delete row.assignedToMe;
+    assert.equal(
+      "teamReviewRequests" in
+        pullRequestInventoryResponse(snapshotOf(row), () => "alice").items[0]!,
+      false,
+    );
+  }
+});
+
+test.each(["merged", "closed"] as const)(
+  "a %s GitHub row has no viewer selection witness",
+  (state) => {
+    const row = { ...githubSelection(), state };
+    delete row.viewerReview;
+    delete row.assignedToMe;
+    delete row.teamReviewRequests;
+    assert.deepEqual(
+      pullRequestInventoryResponse(snapshotOf(row), () => "alice").items,
+      [{ ...row, mine: false, reviewRequested: false }],
+    );
+  },
+);
+
+test("GitHub account binding leaves Forgejo selection flags untouched", () => {
+  const row = {
+    ...item(),
+    reviewRequested: true,
+    assignedToMe: true,
+    teamReviewRequests: ["core"],
+  };
+  assert.equal(
+    pullRequestInventoryResponse(snapshotOf(row), () => "bob").items[0],
+    row,
+  );
 });

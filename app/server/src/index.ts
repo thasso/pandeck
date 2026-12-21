@@ -2633,8 +2633,8 @@ server.listen(PORT, HOST, () => {
     .then((m) => {
       m.startPullRequestInventorySync();
       // A GitHub write (a replaced PAT, a changed gateway coverage) may change
-      // who "you" are: re-read the lists under it now. The served answer is
-      // bound to the current identity regardless (`bindGithubViewerReviews`).
+      // who "you" are: re-read the lists under it now. The served answer binds
+      // review evidence and selection flags even when that refresh fails.
       onSettingsChanged(({ sections }) => {
         if (sections.includes("github"))
           m.rereadPullRequestsForGithubIdentity();

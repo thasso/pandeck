@@ -456,6 +456,7 @@ test("the open list reads ownership, review requests and annotations in one quer
       mine: true,
       reviewRequested: false,
       updatedAt: Date.parse("2026-09-01T00:00:00Z"),
+      review: { changesRequested: false },
       viewerReview: { login: "me", latest: null, standing: null },
     },
     {
@@ -468,6 +469,7 @@ test("the open list reads ownership, review requests and annotations in one quer
       mine: false,
       reviewRequested: true,
       draft: true,
+      review: { changesRequested: true },
       viewerReview: {
         login: "me",
         latest: {
@@ -515,6 +517,26 @@ test("the open list reads ownership, review requests and annotations in one quer
   assert.equal(provider.openPullRequestAnnotation!(8), undefined);
   // Another provider object for the same repository shares the annotations.
   assert.ok(githubProvider(ref, config).openPullRequestAnnotation!(7));
+});
+
+test("an unread review connection does not attest to an aggregate list review", async () => {
+  stubFetch((request) => {
+    if (request.path !== "/graphql") return [];
+    const answer = openListAnswer();
+    const nodes = answer.data.repository.pullRequests.nodes;
+    const { latestOpinionatedReviews: _unread, ...withoutReviews } = nodes[0]!;
+    return {
+      data: {
+        ...answer.data,
+        repository: { pullRequests: { nodes: [withoutReviews] } },
+      },
+    };
+  });
+  const pull = (await githubProvider(ref, config).listOpenPullRequests())?.[0];
+
+  assert.ok(pull);
+  assert.equal(pull.viewerReview?.login, "me");
+  assert.equal("review" in pull, false);
 });
 
 test("a write drops the repository's annotations", async () => {
@@ -1118,6 +1140,9 @@ test("followed pull requests are re-read by number in one query, whatever their 
   // The same list-shaped facts the open list gives, your review included.
   assert.equal(answers.get(8)?.pull.reviewRequested, true);
   assert.equal(answers.get(8)?.pull.viewerReview?.latest?.id, "PRR_2");
+  assert.equal(answers.get(8)?.pull.viewerReview?.standing?.id, "PRR_1");
+  assert.deepEqual(answers.get(7)?.pull.review, { changesRequested: false });
+  assert.deepEqual(answers.get(8)?.pull.review, { changesRequested: true });
   // An OPEN answer annotates like the list, so the inventory reads no more.
   assert.equal(
     provider.openPullRequestAnnotation!(7)?.detail.headSha,

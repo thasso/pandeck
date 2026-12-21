@@ -231,8 +231,9 @@ export const PULL_REQUEST_GROUPS: readonly PullRequestGroupMeta[] = [
 
 /**
  * Every reason filter this pull request matches. A terminal pull request is
- * listed for its checkout alone. An open one with none of the reasons the
- * server selects on comes from an older snapshot, which listed it as yours.
+ * listed for its checkout alone. Keep open rows with no reason visible under
+ * "Yours": the snapshot may lack a reason or the server may no longer be able
+ * to bind its selection flags to the current account.
  */
 export function pullRequestReasonFilters(
   item: PullRequestInventoryItem,
