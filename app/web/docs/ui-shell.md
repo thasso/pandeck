@@ -895,13 +895,19 @@ destructive action. There is no bulk action.
 editor without submitting; only **Run assessment** or **Retry assessment** sends
 it. The answer shows the question, what the stored records support about work
 completion, and the checkout check's separate limits. It never enters the
-factual verdict or removal dialog. The browser counts freshness from the start
-of the report request with its elapsed-time clock. Waiting for the report uses
-part of the budget; the server's displayed timestamp doesn't drive expiry. When
-only the clock expires, an answer already received stays readable with an
-outdated warning and no rerun. A late answer, recheck, navigation, removal or a
-known change in the checkout or tip clears the advice. A provider or model
-failure does not replace the report.
+factual verdict or removal dialog. The browser counts 60 seconds from the start
+of the report request, including transit and sleep. It uses local elapsed and
+wall-clock intervals, not the server's displayed timestamp. A forward clock jump
+can expire the report early; a backward jump never gives time back. The page
+rechecks on resume, visibility, focus and `pageshow`, before opening or
+submitting removal (including a retry), and before AI actions and accepting
+answers. Expiry requires an explicit **Recheck**. The removal dialog still
+verifies the checkout on the server.
+
+When only the clock expires, an answer already received stays readable with an
+outdated warning and no rerun. The page drops late answers. Recheck, navigation,
+removal or a known change in the checkout or tip clears the advice. A provider
+or model failure does not replace the report.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,

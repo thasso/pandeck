@@ -41,14 +41,14 @@ export type RunCleanupAssessment = (
 export function CleanupAssessment({
   worktreeId,
   evidenceId,
-  deadline,
+  checkFreshness,
   expired,
   onRun,
   onRecheck,
 }: {
   worktreeId: string;
   evidenceId: string | undefined;
-  deadline: number | undefined;
+  checkFreshness: (() => boolean) | undefined;
   expired: boolean;
   onRun: RunCleanupAssessment;
   onRecheck: () => void;
@@ -74,21 +74,21 @@ export function CleanupAssessment({
     }
   }, [answer]);
 
+  const isFresh = () => !expired && checkFreshness?.() !== false;
+
   function editQuestion() {
+    if (!isFresh()) return;
     focusEditor.current = true;
     setAnswer(undefined);
   }
 
   async function run() {
-    const pastDeadline = () =>
-      deadline !== undefined && performance.now() >= deadline;
     if (
+      !isFresh() ||
       !evidenceId ||
       !question.trim() ||
       active.current ||
-      obsolete ||
-      expired ||
-      pastDeadline()
+      obsolete
     )
       return;
     const controller = new AbortController();
@@ -101,14 +101,14 @@ export function CleanupAssessment({
         { evidenceId, question: question.trim() },
         controller.signal,
       );
-      if (controller.signal.aborted || pastDeadline()) return;
+      if (controller.signal.aborted || !isFresh()) return;
       if (result.evidenceId !== evidenceId || result.worktreeId !== worktreeId)
         throw new CleanupAssessmentObsolete(
           "Recheck before running the assessment again.",
         );
       setAnswer(result);
     } catch (failure) {
-      if (controller.signal.aborted || pastDeadline()) return;
+      if (controller.signal.aborted || !isFresh()) return;
       setObsolete(failure instanceof CleanupAssessmentObsolete);
       setError(
         failure instanceof Error
@@ -136,7 +136,9 @@ export function CleanupAssessment({
           aria-expanded={open}
           aria-controls={`${id}-panel`}
           disabled={!evidenceId}
-          onClick={() => setOpen(!open)}
+          onClick={() => {
+            if (isFresh()) setOpen(!open);
+          }}
         >
           <Sparkles aria-hidden /> Ask AI to assess
         </Button>
@@ -169,6 +171,7 @@ export function CleanupAssessment({
                 maxLength={CLEANUP_ASSESSMENT_QUESTION_MAX}
                 disabled={busy}
                 onChange={(event) => {
+                  if (!isFresh()) return;
                   setQuestion(event.target.value);
                   if (!obsolete) setError(undefined);
                 }}

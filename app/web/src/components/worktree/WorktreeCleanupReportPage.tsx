@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { ChevronRight, ClipboardList, RotateCw, Trash2 } from "lucide-react";
 import type {
   CleanupEvidenceSample,
@@ -970,7 +977,7 @@ interface PageProps {
   worktreeId: string;
   state: LoadState<WorktreeCleanupReport>;
   stale?: boolean;
-  deadline?: number | undefined;
+  checkFreshness?: (() => boolean) | undefined;
   clockExpired?: boolean;
   advisory?: string | undefined;
   inventoryStatus?: ReactNode;
@@ -988,7 +995,7 @@ export function WorktreeCleanupReportPage({
   worktreeId,
   state,
   stale = false,
-  deadline,
+  checkFreshness,
   clockExpired = false,
   advisory,
   inventoryStatus,
@@ -1082,7 +1089,7 @@ export function WorktreeCleanupReportPage({
                   key={`${worktreeId}:${report.evidenceId ?? report.checkedAt}:${assessmentInvalid}`}
                   worktreeId={worktreeId}
                   evidenceId={assessmentInvalid ? undefined : report.evidenceId}
-                  deadline={deadline}
+                  checkFreshness={checkFreshness}
                   expired={!assessmentInvalid && clockExpired}
                   onRun={onAssess}
                   onRecheck={onReload}
@@ -1130,7 +1137,7 @@ interface ScreenProps extends Omit<
   PageProps,
   | "state"
   | "stale"
-  | "deadline"
+  | "checkFreshness"
   | "clockExpired"
   | "onReload"
   | "removal"
@@ -1159,6 +1166,9 @@ export function WorktreeCleanupReportScreen({
   const loaded = dataOf(state);
   const data = loaded?.report;
   const [expiredReport, markExpiry] = useState<typeof loaded>();
+  const activeClock = useRef<{ loaded: typeof loaded; check: () => boolean }>(
+    undefined,
+  );
   const [obsoleteEvidence, setObsoleteEvidence] = useState<string>();
   const evidenceId = data?.status === "inspected" ? data.evidenceId : undefined;
   const changedHead =
@@ -1178,13 +1188,47 @@ export function WorktreeCleanupReportScreen({
     registry.current = registryMarker;
     if (registryMarker !== "loading") reload();
   }, [registryMarker, reload]);
-  useEffect(() => {
-    if (!loaded || loaded.expiredOnReceipt) return;
-    const timer = setTimeout(
-      () => markExpiry(loaded),
-      Math.max(0, Math.ceil(loaded.deadline - performance.now())),
-    );
-    return () => clearTimeout(timer);
+  // Install and retire the clock with the committed report, before its actions
+  // can run. Pending callbacks for an earlier report must not affect this one.
+  useLayoutEffect(() => {
+    if (loaded?.report.status !== "inspected" || loaded.expiredOnReceipt)
+      return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clock = {
+      loaded,
+      check() {
+        if (activeClock.current !== clock) return false;
+        clearTimeout(timer);
+        const remaining = loaded.remainingMs();
+        if (remaining === 0) {
+          markExpiry(loaded);
+          return false;
+        }
+        timer = setTimeout(clock.check, Math.ceil(remaining));
+        return true;
+      },
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") clock.check();
+    };
+    activeClock.current = clock;
+    clock.check();
+    window.addEventListener("focus", clock.check);
+    window.addEventListener("pageshow", clock.check);
+    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("resume", clock.check);
+    return () => {
+      activeClock.current = undefined;
+      clearTimeout(timer);
+      window.removeEventListener("focus", clock.check);
+      window.removeEventListener("pageshow", clock.check);
+      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("resume", clock.check);
+    };
+  }, [loaded]);
+  const checkFreshness = useCallback(() => {
+    const clock = activeClock.current;
+    return !!clock && clock.loaded === loaded && clock.check();
   }, [loaded]);
   const recheck = () => {
     if (evidenceId) setObsoleteEvidence(evidenceId);
@@ -1195,7 +1239,7 @@ export function WorktreeCleanupReportScreen({
       {...props}
       state={mapData(state, ({ report }) => report)}
       stale={invalidated}
-      deadline={loaded?.deadline}
+      checkFreshness={checkFreshness}
       clockExpired={
         !!loaded && (loaded.expiredOnReceipt || expiredReport === loaded)
       }
@@ -1216,6 +1260,7 @@ export function WorktreeCleanupReportScreen({
             report={report}
             sessions={sessions}
             sessionsFresh={sessionsFresh}
+            checkFreshness={checkFreshness}
             onRetired={recheck}
           />
         )
@@ -1228,11 +1273,13 @@ function ReportRemoval({
   report,
   sessions,
   sessionsFresh,
+  checkFreshness,
   onRetired,
 }: {
   report: Report;
   sessions: SessionListItem[];
   sessionsFresh: boolean;
+  checkFreshness: () => boolean;
   onRetired: () => void;
 }) {
   const removal = useWorktreeRetire({
@@ -1240,6 +1287,7 @@ function ReportRemoval({
     sessions,
     sessionsFresh,
     merged: false,
+    canRemove: checkFreshness,
     onRetired,
   });
   return (
