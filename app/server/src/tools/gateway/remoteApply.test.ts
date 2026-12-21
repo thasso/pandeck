@@ -623,7 +623,7 @@ test("a card that is no valid proposal, or not for an Atlassian site, is never s
   );
 });
 
-test("a Jira upload card is not sent until its client transfer route is enabled", async () => {
+test("an incomplete Jira upload card is refused before transfer", async () => {
   const card = jiraCard([
     {
       clientId: "upload-1",
@@ -636,7 +636,6 @@ test("a Jira upload card is not sent until its client transfer route is enabled"
         size: 3,
         source: "session attachment report.bin",
         stagedAttachmentId: "fixture",
-        sha256: "a".repeat(64),
       },
     },
   ]);

@@ -86,7 +86,7 @@ export const JIRA_DOWNLOAD_LABEL = "Jira: Download Attachment";
 export const JIRA_DOWNLOAD_SEARCH_HINT =
   "jira attachment download file image pdf spreadsheet issue fetch";
 export const JIRA_DOWNLOAD_DESCRIPTION =
-  "Download one Jira issue attachment into this session's attachment store. The bytes never enter your context: the result names a session attachment id and its path on this host. Inspect it with read_attachment, convert_pdf or convert_xlsx, read the path in parts, or copy it into the KB with kb_write (sourceAttachmentId).";
+  "Download one Jira issue attachment into this session's attachment store. The bytes never enter your context: the result names a session attachment id and its path on this host. Inspect it with read_attachment, convert_pdf or convert_xlsx, read the path in parts, copy it into the KB with kb_write (sourceAttachmentId), or change the file and attach it back with jira_mutate_issue operation=uploadAttachment.";
 
 export const JIRA_DOWNLOAD_SCHEMA = {
   type: "object",

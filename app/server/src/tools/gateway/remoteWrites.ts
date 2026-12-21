@@ -17,11 +17,11 @@
  * have been cut (P6a L-a). The tool's `sideEffects` is the catalog's
  * classification of its name (`classifiedByCatalog`).
  *
- * A Confluence upload (Task-1441 P8a) freezes its sources here first, under
+ * Confluence and Jira uploads freeze their sources here first, under
  * one work budget (`remoteUploads.ts`), checking the call's signal and the
  * route before each item and once more before `tools.prepare`. The prepared
  * upload rows must be bound to what was frozen before the card persists;
- * until then any refusal discards the copies this call made.
+ * on failure, copies this call made are discarded only if no card kept them.
  *
  * Imports no catalog, tool group or local tool module
  * (`architecture.test.ts`).
@@ -86,7 +86,7 @@ import {
 } from "./remoteWriteRules.ts";
 import {
   bindsFrozenUploads,
-  discardStaged,
+  discardUnlessCommitted,
   freezeRemoteUploads,
   type FrozenSources,
 } from "./remoteUploads.ts";
@@ -158,9 +158,7 @@ const WRITES: Record<
       uploads: Uploads,
       params: Record<string, unknown>,
     ): Proposal | undefined;
-    /** Refuse an unsupported operation before looking up the route. */
-    refuse?(items: readonly unknown[]): string | undefined;
-    /** Whether the call may upload (Confluence only). */
+    /** Whether the call may upload. */
     uploads?: true;
   }
 > = {
@@ -168,20 +166,8 @@ const WRITES: Record<
     label: JIRA_MUTATE_ISSUE_LABEL,
     description: JIRA_MUTATE_ISSUE_DESCRIPTION,
     parameters: mutateIssueParamsSchema,
+    uploads: true,
     siteOk: isAtlassianSite,
-    refuse(items) {
-      if (
-        items.some(
-          (item) =>
-            typeof item === "object" &&
-            item !== null &&
-            "operation" in item &&
-            item.operation === "uploadAttachment",
-        )
-      )
-        return "Jira attachment uploads are not available through the gateway yet; nothing was prepared.";
-      return undefined;
-    },
     proposal(site, items, warnings, uploads) {
       if (
         !checkJiraIssueItems(items) ||
@@ -279,8 +265,6 @@ export function remoteWriteTool(
       const requested: unknown[] = Array.isArray(params.items)
         ? params.items
         : [];
-      const refusal = write.refuse?.(requested);
-      if (refusal !== undefined) throw new Error(refusal);
       const signal = ctx.signal ?? new AbortController().signal;
       /** The route, and with a signal that fired, the call's own text. */
       const fence = (): RemoteToolPort => {
@@ -305,8 +289,8 @@ export function remoteWriteTool(
           ctx,
         );
       } catch (err) {
-        // No card persisted: the copies this call made go (v03 K4).
-        if (frozen) discardStaged(ctx.session.sessionId, frozen.stageIds);
+        if (frozen)
+          discardUnlessCommitted(ctx.session.sessionId, frozen.stageIds);
         throw err;
       }
     },

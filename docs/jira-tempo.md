@@ -283,8 +283,8 @@ ordinary issue edit of the sprint field.
 ### Attachments
 
 Listing and downloading run in the shared core `jiraAttachments.ts`, so the
-local tools, client mode and the edge answer the same fields. Upload is local
-only (Task-1704 PR-B).
+local tools, client mode and the edge answer the same fields. Upload works
+locally and in client mode (Task-1704).
 
 - **List:** `jira_lookup kind=attachments` with `issue` (a key or id) reads
   `GET /rest/api/3/issue/{key}?fields=attachment` and answers
@@ -308,16 +308,20 @@ only (Task-1704 PR-B).
   `sessionAttachment` holds `id`, `name`, `mimeType`, `size` and `path`. The
   bytes never enter the agent's context: it inspects them with
   `read_attachment`, `convert_pdf` or `convert_xlsx`, reads `path` in parts, or
-  copies the file into the KB with `kb_write` (`sourceAttachmentId`).
+  copies the file into the KB with `kb_write` (`sourceAttachmentId`). It can
+  also change the file and attach it back with
+  `jira_mutate_issue operation=uploadAttachment`.
 - **Upload:** `jira_mutate_issue operation=uploadAttachment` takes an `issue`
   and exactly one of `sourceAttachmentId` (a current-session attachment) or
   `sourcePath` (an absolute path to a regular file on this host). The optional
   `fileName` defaults to the source name. Prepare checks the issue and its
   filenames (4 MiB), `CREATE_ATTACHMENTS` permission (64 KiB), and attachment
   settings (64 KiB). It refuses if attachments are disabled. The site's
-  `uploadLimit`, when valid and smaller, lowers the 100 MiB per-file freeze
-  bound before any copy is written. A same-name attachment warns but does not
-  block the proposal: Jira keeps both files.
+  `uploadLimit`, when valid and smaller, lowers the local freeze bound before
+  any copy is written. In client mode Pandeck freezes on its own host and
+  declares the copies to the edge, which checks the site limit before a card can
+  be raised. A same-name attachment warns but does not block the proposal: Jira
+  keeps both files.
 
   The card names the file, size, type and source. Approval (including an
   automatic approval under the `jira:uploadAttachment` session grant) checks the
@@ -325,10 +329,11 @@ only (Task-1704 PR-B).
   shown. A missing or changed staged file fails without a write. If prepare
   fails before the card is committed, it discards this proposal's host-path
   copies. Committed cards keep their copies even after approval, rejection or
-  expiry. Existing session attachments are pinned, not copied or removed. The
-  gateway client refuses upload proposals before contacting the edge. The edge
-  refuses uploads on `/mcp` and in two-phase calls without an upload context,
-  before contacting Jira.
+  expiry. Existing session attachments are pinned, not copied or removed. In
+  client mode Pandeck sends the approved bytes through the gateway upload store
+  before apply, and the edge sends the multipart POST. The edge refuses uploads
+  on `/mcp` and in two-phase calls without an upload context before contacting
+  Jira. Deploy the edge first (see `docs/workers.md` "Gateway uploads").
 
 - **Never through `jira.api`:** all three refuse the gateway credential variant
   before any request, since its read drops the byte bound. Client mode uses the
@@ -348,7 +353,8 @@ only (Task-1704 PR-B).
 | Download, client mode          | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | the edge's file permit and the 102 MiB link frame       | Task-1705          |
 | Download, `/mcp`               | 11,534,336 B | the limit argument, clamped to 11,534,336                                                                         | `/mcp`'s file answer bound for external clients         | None               |
 | Upload, local                  | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file                                        | Task-1705          |
-| Upload, client mode / `/mcp`   | n/a          | None                                                                                                              | Refused                                                 | n/a                |
+| Upload, client mode            | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file and per proposal                       | Task-1705          |
+| Upload, `/mcp`                 | n/a          | None                                                                                                              | Refused                                                 | n/a                |
 | After download                 | n/a          | `read_attachment maxCharacters`; Read with offset/limit on `path`; `convert_pdf`/`convert_xlsx` by `attachmentId` | their own bounds                                        | n/a                |
 
 Retained ceilings and absences: Jira's issue read has no attachment paging, so

@@ -28,6 +28,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type { FrozenUpload } from "../../confluenceAttachmentChange.ts";
+import { approvalsForSession } from "../../pendingApprovals.ts";
 import type {
   RemoteUploadSource,
   RemoteUploadStream,
@@ -217,12 +218,39 @@ export async function freezeRemoteUploads(
   };
 }
 
-/** Removes what this call staged; a card that persisted keeps its copies. */
-export function discardStaged(
+/** Try every owned id without masking the proposal failure. */
+function discardStaged(sessionId: string, stageIds: readonly string[]): void {
+  for (const stageId of stageIds) {
+    try {
+      discardStagedAttachment(sessionId, stageId);
+    } catch {
+      // Keep the original error and try the other ids.
+    }
+  }
+}
+
+/** A notification can throw after insertion. Only discard on known absence. */
+export function discardUnlessCommitted(
   sessionId: string,
   stageIds: readonly string[],
 ): void {
-  for (const stageId of stageIds) discardStagedAttachment(sessionId, stageId);
+  if (stageIds.length === 0) return;
+  try {
+    const committed = approvalsForSession(sessionId).some(
+      ({ body }) =>
+        (body.kind === "jiraIssue" || body.kind === "confluencePage") &&
+        body.items.some(
+          ({ attachment }) =>
+            attachment?.stagedAttachmentId !== undefined &&
+            stageIds.includes(attachment.stagedAttachmentId),
+        ),
+    );
+    if (committed) return;
+  } catch {
+    // An unreadable store cannot confirm that no card needs the bytes.
+    return;
+  }
+  discardStaged(sessionId, stageIds);
 }
 
 /**
