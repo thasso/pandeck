@@ -4339,6 +4339,9 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   markup semantics; only their skip note differs,
   `Attachment: <name> (not read: too large)`, budgeted the same way.
   `attachmentFits` stays edge-only: locally every declared size is fetched.
+  Calendar and Meet calendar-match descriptions use the same markup scanner
+  through a synchronous entry (`htmlToText`), with no input cap and no
+  checkpoints; on the edge their size is bounded by the 16 MiB JSON answer cap.
 
   **Texts**, answered `tool_error`, never Google's status line, body, reason, a
   header or an input value: input refusals use the local wording without the
