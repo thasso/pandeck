@@ -168,6 +168,11 @@ export const GRANTABLE_OPERATIONS: readonly GrantableOperation[] = [
     "Jira: edit sprints",
     "Change a sprint's name, dates or goal.",
   ),
+  op(
+    "jira:uploadAttachment",
+    "Jira: upload attachments",
+    "Attach files to issues.",
+  ),
   op("confluence:create", "Confluence: create pages", "Create new pages."),
   op("confluence:edit", "Confluence: edit pages", "Change existing pages."),
   op(

@@ -12,6 +12,7 @@
  * gateway path can run the same cases against the same fake.
  */
 import { afterEach, expect, test, vi } from "vitest";
+import type { JiraIssueMutationItemDisplay } from "@assistant/shared/jiraMutation";
 import {
   json,
   stubJiraFetch,
@@ -21,6 +22,7 @@ import {
   fakeJiraAnswer,
   type FakeJiraOptions,
 } from "../../test/jiraMutateFetch.ts";
+import { jiraMutationTitle, jiraProposalSummary } from "./jiraProposalCard.ts";
 
 vi.mock("../../jiraSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../jiraSettings.ts")>()),
@@ -66,6 +68,38 @@ const withoutCardId = (text: string): string =>
   text.replace(/appr_\d+_[0-9a-f]{8}/g, "appr_ID");
 
 let session = 0;
+
+test("the local-only Jira upload's single, all-upload, and mixed card copy", () => {
+  const upload: JiraIssueMutationItemDisplay = {
+    clientId: "upload-1",
+    issueKey: "OPS-7",
+    operation: "uploadAttachment",
+    fieldChanges: [],
+    attachment: {
+      fileName: "report.bin",
+      mediaType: null,
+      size: 3,
+      source: "session attachment report.bin",
+      stagedAttachmentId: "fixture",
+      sha256: "a".repeat(64),
+    },
+  };
+  const extra = { ...upload, clientId: "upload-2", issueKey: "OPS-8" };
+  const comment: JiraIssueMutationItemDisplay = {
+    clientId: "comment",
+    issueKey: "OPS-7",
+    operation: "comment",
+    fieldChanges: [],
+  };
+  expect(jiraMutationTitle([upload])).toBe("Attach report.bin to OPS-7");
+  expect(jiraMutationTitle([upload, extra])).toBe(
+    "Attach 2 files to Jira issues",
+  );
+  expect(jiraMutationTitle([upload, comment])).toBe("2 Jira changes");
+  expect(jiraProposalSummary([upload, comment], [])).toBe(
+    "attach report.bin to OPS-7, comment OPS-7",
+  );
+});
 
 async function observe(oracle: OracleCase): Promise<Observed> {
   const answer = oracle.answer?.();

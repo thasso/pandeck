@@ -5,6 +5,7 @@ import type * as Protocol from "./protocol.ts";
 // The leaf holds the declarations; the wire model re-exports them unchanged,
 // so the web and every existing `@assistant/shared` import keep compiling.
 test("the Jira mutation display types are the same from the leaf and the wire model", () => {
+  expectTypeOf<Leaf.JiraAttachmentUploadDisplay>().toEqualTypeOf<Protocol.JiraAttachmentUploadDisplay>();
   expectTypeOf<Leaf.JiraIssueMutationItemDisplay>().toEqualTypeOf<Protocol.JiraIssueMutationItemDisplay>();
   expectTypeOf<Leaf.JiraIssueMutationFieldChangeDisplay>().toEqualTypeOf<Protocol.JiraIssueMutationFieldChangeDisplay>();
   expectTypeOf<Leaf.JiraIssueLinkChangeDisplay>().toEqualTypeOf<Protocol.JiraIssueLinkChangeDisplay>();

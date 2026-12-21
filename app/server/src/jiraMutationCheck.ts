@@ -48,6 +48,7 @@ const operation = oneOf<JiraIssueMutationOperation>()([
   "comment",
   "rank",
   "sprint",
+  "uploadAttachment",
 ]);
 const rankPosition = oneOf<JiraIssueRankPosition>()([
   "before",
@@ -121,6 +122,9 @@ export const JIRA_SPRINT_RULES = {
   result,
 } satisfies RuleTable<JiraSprintUpdateDisplay>;
 
+// Jira attachment proposals are local-only. This is not a result field.
+const notOnGateway = opt((_value: unknown): _value is never => false);
+
 export const JIRA_ITEM_RULES = {
   clientId: req(str),
   issueKey: req(str),
@@ -155,6 +159,7 @@ export const JIRA_ITEM_RULES = {
   ),
   rankResultOrder: result,
   sprint: opt(closed<JiraSprintUpdateDisplay>(JIRA_SPRINT_RULES)),
+  attachment: notOnGateway,
   resultIssueKey: result,
   resultIssueUrl: result,
   resultCommentId: result,
@@ -164,12 +169,14 @@ export const JIRA_ITEM_RULES = {
 
 const closedItem = closed<JiraIssueMutationItemDisplay>(JIRA_ITEM_RULES);
 
-/** One item: closed, and a create's key still the empty one. */
+/** One gateway item: closed, no uploads, and a create's key still empty. */
 const jiraItem: Check<JiraIssueMutationItemDisplay> = (
   value,
   depth,
 ): value is JiraIssueMutationItemDisplay =>
   closedItem(value, depth) &&
+  !Object.hasOwn(value, "attachment") &&
+  value.operation !== "uploadAttachment" &&
   (value.operation !== "create" || value.issueKey === "");
 
 /** Whether `value` is a `jira_mutate_issue` proposal (1 to 10 items). */

@@ -159,6 +159,8 @@ const WRITES: Record<
       uploads: Uploads,
       params: Record<string, unknown>,
     ): Proposal | undefined;
+    /** Refuse an unsupported operation before looking up the route. */
+    refuse?(items: readonly unknown[]): string | undefined;
     /** Whether the call may upload (Confluence only). */
     uploads?: true;
   }
@@ -168,6 +170,19 @@ const WRITES: Record<
     description: JIRA_MUTATE_ISSUE_DESCRIPTION,
     parameters: mutateIssueParamsSchema,
     siteOk: isAtlassianSite,
+    refuse(items) {
+      if (
+        items.some(
+          (item) =>
+            typeof item === "object" &&
+            item !== null &&
+            "operation" in item &&
+            item.operation === "uploadAttachment",
+        )
+      )
+        return "Jira attachment uploads are not available through the gateway yet; nothing was prepared.";
+      return undefined;
+    },
     proposal(site, items, warnings) {
       if (!checkJiraIssueItems(items)) return undefined;
       return {
@@ -257,6 +272,11 @@ export function remoteWriteTool(
     ...(write.searchHint ? { searchHint: write.searchHint } : {}),
     classifiedByCatalog: true,
     async execute(params, ctx: ToolCallContext): Promise<ToolResult> {
+      const requested: unknown[] = Array.isArray(params.items)
+        ? params.items
+        : [];
+      const refusal = write.refuse?.(requested);
+      if (refusal !== undefined) throw new Error(refusal);
       const signal = ctx.signal ?? new AbortController().signal;
       /** The route, and with a signal that fired, the call's own text. */
       const fence = (): RemoteToolPort => {
@@ -269,7 +289,6 @@ export function remoteWriteTool(
         return port;
       };
       fence();
-      const requested = Array.isArray(params.items) ? params.items : [];
       const frozen = write.uploads
         ? await freezeRemoteUploads(ctx.session.sessionId, requested, fence)
         : undefined;

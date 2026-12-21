@@ -44,10 +44,11 @@ import {
   type NestedResults,
 } from "../mutationResultCodec.ts";
 import { jiraConfigOf } from "./atlassian.ts";
-import type {
-  AtlassianCredential,
-  AtlassianToolDescriptor,
-  ObjectSchema,
+import {
+  ToolError,
+  type AtlassianCredential,
+  type AtlassianToolDescriptor,
+  type ObjectSchema,
 } from "./descriptor.ts";
 import { edgeReadDeps } from "./jiraRead.ts";
 import { vettingFor } from "./mutationResultVetting.ts";
@@ -483,6 +484,25 @@ const JIRA_APPLY: ApplyProduct<
   outcomeOf: jiraOutcomeOf,
 };
 
+/** An upload is local-only, regardless of the connection's upload context. */
+function refuseUploads(items: unknown, path: "mcp" | "client"): void {
+  if (!Array.isArray(items)) return;
+  if (
+    (items as unknown[]).some(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        "operation" in item &&
+        item.operation === "uploadAttachment",
+    )
+  )
+    throw new ToolError(
+      path === "mcp"
+        ? "Uploading attachments isn't available on this connection; nothing was written to Jira."
+        : "Uploading attachments to Jira is not available through this gateway yet; nothing was written to Jira.",
+    );
+}
+
 export const jiraMutateIssue: AtlassianToolDescriptor = {
   name: "jira_mutate_issue",
   description: JIRA_MUTATE_ISSUE_EDGE_DESCRIPTION,
@@ -493,10 +513,12 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
   maxResultChars: 60_000,
   deadlineMs: WRITE_DEADLINE_MS,
   async execute(params, ctx) {
+    const { items } = params as JiraMutationParams;
+    refuseUploads(items, "mcp");
     const { credential, prepared, applied } = await runWrite(
       ctx,
       JIRA_WRITE,
-      jiraPhases((params as JiraMutationParams).items),
+      jiraPhases(items),
     );
     return projectMutationResult(
       {
@@ -510,8 +532,14 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
     );
   },
   phases: {
-    prepare: (params, ctx) =>
-      runPrepare(ctx, JIRA_PREPARE((params as JiraMutationParams).items)),
-    apply: (request, ctx) => runApply(ctx, JIRA_APPLY, request),
+    prepare(params, ctx) {
+      const { items } = params as JiraMutationParams;
+      refuseUploads(items, "client");
+      return runPrepare(ctx, JIRA_PREPARE(items));
+    },
+    apply(request, ctx) {
+      refuseUploads(request.items, "client");
+      return runApply(ctx, JIRA_APPLY, request);
+    },
   },
 };

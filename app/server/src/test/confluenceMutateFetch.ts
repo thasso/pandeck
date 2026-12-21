@@ -7,6 +7,7 @@
  * matched without its `/ex/confluence/<cloudId>` prefix. Every value is fake.
  */
 import { vi } from "vitest";
+import { captureMultipart } from "./multipartCapture.ts";
 
 export interface SeenConfluenceWrite {
   url: URL;
@@ -158,40 +159,6 @@ export const isWrite = (request: SeenConfluenceWrite): boolean =>
   request.method !== "GET";
 
 /**
- * The parts of a multipart body, read whole as a server would before it
- * answers (a streamed upload completes only then); `undefined` for any other
- * body.
- */
-async function uploadOf(
-  init: RequestInit | undefined,
-): Promise<SeenUpload | undefined> {
-  const body = init?.body;
-  const type = new Headers(init?.headers).get("content-type") ?? "";
-  const form =
-    body instanceof ReadableStream && type.startsWith("multipart/form-data")
-      ? await new Response(body, {
-          headers: { "content-type": type },
-        }).formData()
-      : body instanceof FormData
-        ? body
-        : undefined;
-  if (!form) return undefined;
-  const fields: [string, string][] = [];
-  let file: File | undefined;
-  for (const [name, value] of form.entries()) {
-    if (typeof value === "string") fields.push([name, value]);
-    else if (name === "file") file = value;
-  }
-  if (!file) return undefined;
-  return {
-    fileName: file.name,
-    mediaType: file.type,
-    text: await file.text(),
-    fields,
-  };
-}
-
-/**
  * Stubs `fetch`; `answer` goes first, the fake site answers what it leaves
  * undefined.
  */
@@ -212,8 +179,11 @@ export function stubConfluenceWriteFetch(
         body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
         signal: init?.signal ?? undefined,
       };
-      const upload = await uploadOf(init);
-      if (upload) request.upload = upload;
+      const upload = await captureMultipart(init);
+      if (upload) {
+        const { bytes, ...parts } = upload;
+        request.upload = { ...parts, text: new TextDecoder().decode(bytes) };
+      }
       seen.push(request);
       return (
         (await answer?.(request)) ?? fakeConfluenceAnswer(request, options)

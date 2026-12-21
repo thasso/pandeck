@@ -7,11 +7,11 @@
  */
 import { jiraGet, type JiraConfig } from "./jiraClient.ts";
 import { JiraMutationError } from "./jiraMutationErrors.ts";
-import { signalOptions } from "./jiraRead.ts";
+import { signalOptions, withSignal } from "./jiraRead.ts";
 
 /** The issue-scoped permissions the Jira tools gate a write on. */
 export type JiraIssuePermission =
-  "ADD_COMMENTS" | "LINK_ISSUES" | "SCHEDULE_ISSUES";
+  "ADD_COMMENTS" | "CREATE_ATTACHMENTS" | "LINK_ISSUES" | "SCHEDULE_ISSUES";
 
 type JiraPermissionsResponse = {
   permissions?: Record<
@@ -26,7 +26,12 @@ export async function assertIssuePermission(
   permission: JiraIssuePermission,
   action: string,
   signal?: AbortSignal,
+  maxResponseBytes?: number,
 ): Promise<void> {
+  const options =
+    maxResponseBytes === undefined
+      ? signalOptions(signal)
+      : ([withSignal(signal, { maxResponseBytes })] as const);
   const response = await jiraGet<JiraPermissionsResponse>(
     config,
     "/rest/api/3/mypermissions",
@@ -34,7 +39,7 @@ export async function assertIssuePermission(
       issueKey,
       permissions: permission,
     },
-    ...signalOptions(signal),
+    ...options,
   );
   if (response.permissions?.[permission]?.havePermission === false) {
     throw new JiraMutationError(

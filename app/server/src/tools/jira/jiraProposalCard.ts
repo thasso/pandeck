@@ -16,7 +16,7 @@ import { jiraSprintItemLabel } from "../../jiraSprint.ts";
 /** The tool's label, local and on the gateway. */
 export const JIRA_MUTATE_ISSUE_LABEL = "Jira: Prepare Issue Changes";
 
-/** Short human label for one mutation item (edit/create/comment). */
+/** Short human label for one mutation item. */
 function jiraMutationItemLabel(item: JiraIssueMutationItemDisplay): string {
   if (item.operation === "create")
     return `create ${item.createProjectKey ?? "?"} ${item.createIssueType ?? ""}`.trim();
@@ -24,6 +24,8 @@ function jiraMutationItemLabel(item: JiraIssueMutationItemDisplay): string {
   if (item.operation === "rank")
     return `rank ${(item.rankIssueKeys ?? []).join(", ")} ${item.rankPosition ?? ""}`.trim();
   if (item.operation === "sprint") return jiraSprintItemLabel(item);
+  if (item.operation === "uploadAttachment" && item.attachment)
+    return `attach ${item.attachment.fileName} to ${item.issueKey}`;
   return item.issueKey;
 }
 
@@ -46,6 +48,8 @@ export function jiraMutationTitle(
     }
     if (item.operation === "sprint")
       return `Edit sprint ${item.sprint?.name ?? ""}`.trim();
+    if (item.operation === "uploadAttachment" && item.attachment)
+      return `Attach ${item.attachment.fileName} to ${item.issueKey}`;
     return `Edit ${item.issueKey}`;
   }
   const kinds = new Set(items.map((item) => item.operation ?? "edit"));
@@ -55,6 +59,8 @@ export function jiraMutationTitle(
     if (only === "comment") return `Comment on ${items.length} Jira issues`;
     if (only === "rank") return `Rank ${items.length} Jira backlogs`;
     if (only === "sprint") return `Edit ${items.length} Jira sprints`;
+    if (only === "uploadAttachment")
+      return `Attach ${items.length} files to Jira issues`;
   }
   return `${items.length} Jira changes`;
 }
