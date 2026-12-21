@@ -3019,6 +3019,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             listError={state.scheduleListError}
             onRetry={actions.retrySchedules}
             paused={state.settings.schedules.paused}
+            scheduleWake={state.scheduleWake}
             mutations={state.scheduleMutations}
             attempts={state.scheduleAttempts}
             onSetPaused={actions.setSchedulesPaused}
@@ -3036,6 +3037,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       schedulesAnswered,
       state.scheduleListError,
       state.settings.schedules.paused,
+      state.scheduleWake,
       state.scheduleMutations,
       state.scheduleAttempts,
       actions,
@@ -8359,6 +8361,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           listError={state.scheduleListError}
                           onRetry={actions.retrySchedules}
                           paused={state.settings.schedules.paused}
+                          scheduleWake={state.scheduleWake}
                           mutations={state.scheduleMutations}
                           attempts={state.scheduleAttempts}
                           onSetPaused={actions.setSchedulesPaused}

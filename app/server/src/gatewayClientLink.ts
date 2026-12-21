@@ -70,6 +70,7 @@ import { join } from "node:path";
 import type {
   GatewayCheckReason,
   GatewayCheckUnavailable,
+  ScheduleWakeStatus,
 } from "@assistant/shared";
 import {
   installRemoteCredentialProfileUpdater,
@@ -101,6 +102,7 @@ import {
   KEYED_API_MAX_REQUEST_BYTES,
   KEYED_API_MINOR,
   LOGIN_CLEAR_MINOR,
+  SCHEDULE_WAKE_MINOR,
   SETTINGS_MINOR,
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
@@ -126,6 +128,9 @@ import {
   decodeIntegrationStatus,
   decodeKeyedStatusAnswer,
   decodeSlackStatusAnswer,
+  decodeScheduleWakeAttendedAnswer,
+  decodeScheduleWakeProbe,
+  decodeScheduleWakeSetAnswer,
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
@@ -186,6 +191,7 @@ import {
   type RemoteCoderApproval,
 } from "./remoteCoder.ts";
 import { installRemoteTempoPort } from "./remoteTempo.ts";
+import type { ScheduleWakeLink } from "./schedules/scheduleWakePublisher.ts";
 import {
   installRemoteForgejo,
   type RemoteForgejoResult,
@@ -301,6 +307,8 @@ const OPEN_CALL_MS = 30_000;
 const PUT_CALL_MS = 30_000;
 /** Bounds one logical settings read or write (Task-1652 AC11, PR2 AC8). */
 const SETTINGS_READ_MS = 15_000;
+// The edge bounds confirm/resolve to 15 seconds. Leave time for the link.
+const SCHEDULE_WAKE_CALL_MS = 20_000;
 /**
  * How long a settings write waits for its own echo before the save returns
  * (Task-1652 PR2 AC9); a later echo is reconciled like any push.
@@ -353,6 +361,7 @@ export interface GatewayClientLinkOptions {
   log?: (line: string) => void;
   /** Boot composition only: pass the sealed apply capability to the approval executor. */
   installCoderApproval?: (approval: RemoteCoderApproval) => void;
+  scheduleWake?: ScheduleWakeLink;
 }
 
 function failure(err: unknown): string {
@@ -435,6 +444,7 @@ export function startGatewayClientLink(
     connection?.end("the client is revoked on the gateway");
     connecting?.end("the client is revoked on the gateway");
     resolveReady(false);
+    options.scheduleWake?.disconnected(true);
     stateChanged();
     log("this client was revoked on the gateway; re-enroll");
     if (source === "marker") schedule();
@@ -655,6 +665,10 @@ export function startGatewayClientLink(
       protocol: GATEWAY_CLIENT_PROTOCOL,
       limits: LINK_LIMITS,
       handlers: {
+        [CLIENT_METHODS.scheduleWakeProbe]: (payload) => {
+          decodeScheduleWakeProbe(payload);
+          return Promise.resolve(encodeControlDone());
+        },
         [CLIENT_METHODS.accountsChanged]: (payload) => {
           if (ownsAccountMirror(opened)) {
             const accounts = decodeAccounts(payload);
@@ -712,7 +726,10 @@ export function startGatewayClientLink(
           )
             return markRevoked("handshake");
         }
-        if (wasConnected) stateChanged();
+        if (wasConnected) {
+          options.scheduleWake?.disconnected();
+          stateChanged();
+        }
         if (closing) return;
         log(`connection ended: ${reason}`);
         schedule();
@@ -787,6 +804,7 @@ export function startGatewayClientLink(
         log("could not update the remembered Forgejo instance");
       }
       connection = opened;
+      publishScheduleWakeConnection(opened);
       stateChanged();
       log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);
       log(`ready as client ${clientId} of user ${userId}`);
@@ -1556,6 +1574,95 @@ export function startGatewayClientLink(
       signal.removeEventListener("abort", cancel);
       controller.signal.removeEventListener("abort", stop);
     }
+  };
+
+  const decodeWakeSet = (payload: Payload) => {
+    const answer = decodeScheduleWakeSetAnswer(payload);
+    const status: ScheduleWakeStatus =
+      answer.support === "unavailable"
+        ? {
+            state: "unavailable",
+            reason: answer.reason,
+            remembered: answer.stored,
+          }
+        : answer.stored
+          ? { state: "available" }
+          : {
+              state: "unavailable",
+              reason: "gateway_unavailable",
+              remembered: false,
+            };
+    const last = answer.lastWake;
+    if (last && last.outcome !== "running" && last.outcome !== "started")
+      status.lastWake = { ...last, outcome: last.outcome };
+    return {
+      status,
+      ...(answer.stored &&
+        answer.scheduledStart && { scheduledStart: answer.scheduledStart }),
+    };
+  };
+
+  const publishScheduleWakeConnection = (opened: WorkerConnection): void => {
+    if (!options.scheduleWake) return;
+    if (!gatewayClientSpeaks(opened.peerVersion, SCHEDULE_WAKE_MINOR)) {
+      options.scheduleWake.connected(null);
+      return;
+    }
+    options.scheduleWake.connected({
+      set(input, signal) {
+        let retired = Promise.resolve();
+        const answer = boundedToolRequest<
+          ReturnType<typeof decodeWakeSet> | undefined
+        >(
+          opened,
+          CLIENT_METHODS.scheduleWakeSet,
+          encodeClientMessage(input),
+          signal,
+          decodeWakeSet,
+          () => undefined,
+          SCHEDULE_WAKE_CALL_MS,
+          (request) => {
+            retired = request.then(
+              () => undefined,
+              () => undefined,
+            );
+          },
+        ).catch((err: unknown) => {
+          if (!(err instanceof WorkerRequestError)) return undefined;
+          const reason =
+            err.code === "state_write_failed"
+              ? "state_write"
+              : err.code === "schedule_wake_outdated"
+                ? "old_gateway"
+                : err.code === CLIENT_REVOKED
+                  ? "client_revoked"
+                  : undefined;
+          return (
+            reason &&
+            ({
+              status: { state: "unavailable", reason, remembered: false },
+            } as const)
+          );
+        });
+        return { answer, retired };
+      },
+      async attended(bootId, signal) {
+        const answer = await boundedToolRequest<
+          ReturnType<typeof decodeScheduleWakeAttendedAnswer> | undefined
+        >(
+          opened,
+          CLIENT_METHODS.scheduleWakeAttended,
+          encodeClientMessage({ bootId }),
+          signal,
+          decodeScheduleWakeAttendedAnswer,
+          () => undefined,
+          SCHEDULE_WAKE_CALL_MS,
+        ).catch(() => undefined);
+        // Both valid applied values are acknowledgements. Refused, malformed
+        // and timed-out responses retain the pending bit.
+        return answer !== undefined;
+      },
+    });
   };
 
   /**

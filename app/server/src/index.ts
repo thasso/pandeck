@@ -238,6 +238,9 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import { scheduleStore } from "./db/scheduleStore.ts";
+import { createScheduleWakePublisher } from "./schedules/scheduleWakePublisher.ts";
+import { publishScheduleWakeStatus } from "./schedules/scheduleWakeStatus.ts";
 import {
   closeReviewJobAdmissions,
   recoverPullRequestReviewJobs,
@@ -433,6 +436,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT_MS =
     ? shutdownGraceEnv
     : 55 * 60_000;
 let shutdownRequested = false;
+let scheduleWake: ReturnType<typeof createScheduleWakePublisher>;
 
 /** Both harness drivers qualify; a placeholder without a runtime does not. */
 function isPromptQueueDriver(
@@ -1957,6 +1961,7 @@ function requestGracefulShutdown(signal: NodeJS.Signals): void {
   stopPermanentAssistant();
   stopMemoryMaintenance();
   stopTaskAutoArchiveSweep();
+  scheduleWake?.stop();
   stopScheduleClock();
   stopSessionAutoArchiveSweep();
   stopOpenAiResetAutoRedeemSweep();
@@ -2087,6 +2092,19 @@ if (homeImportRefusal !== undefined) {
   process.exit(1);
 }
 const installCoderApproval = registerCoderApproval();
+// Load the attendance veto before the server serves users or dials a link.
+scheduleWake = createScheduleWakePublisher({
+  enabled: !shutdownRequested && Boolean(CODER_APP_STATUS),
+  clientMode: Boolean(GATEWAY_RELAY),
+  dataDir: DATA_DIR,
+  store: scheduleStore,
+  onSettingsChange: (listener) =>
+    onSettingsChanged(({ sections }) => {
+      if (sections.includes("schedules")) listener();
+    }),
+  publish: ({ status }) => publishScheduleWakeStatus(status),
+  log: (diagnostic) => console.warn(`[schedules] ${diagnostic}`),
+});
 // Opt-in: dial a standalone gateway when its socket is configured, otherwise
 // preserve the one-shot in-process boot. The socket link reconnects and resyncs
 // without starting or stopping the gateway. Every profiled open gets a lease.
@@ -2096,6 +2114,7 @@ if (GATEWAY_RELAY) {
     socketPath: GATEWAY_RELAY.socketPath,
     relayPort: GATEWAY_RELAY.port,
     installCoderApproval,
+    ...(scheduleWake && { scheduleWake: scheduleWake.link }),
   });
 } else if (GATEWAY_ENABLED) {
   startGatewayLink({
@@ -2495,13 +2514,14 @@ server.listen(PORT, HOST, () => {
   // owed work restored. Its boot tick runs the first maintenance sweep, which
   // also deletes Schedules whose target session was deleted while down. Each
   // claim wakes its target's scheduled prompts lane.
-  bootStep("schedule clock", () =>
+  bootStep("schedule clock", () => {
     startScheduleClock({
       claimed: (target) => offerDelivery(target),
       // Only a claim made while running starts a session; boot never does.
       claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
-    }),
-  );
+    });
+    bootStep("Schedule wake", () => scheduleWake?.start());
+  });
   bootStep("Watch polling", () => {
     const stop = startWatchPolling(recoverWatchDeliveries);
     hub.registerLifecycleDrainParticipant({
