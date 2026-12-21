@@ -339,7 +339,12 @@ async function openNewSession(
         );
       }
       if (String(url).endsWith("/api/pull-requests"))
-        return json({ status: "ready", items: [], fetchedAt: 0 });
+        return json({
+          status: "ready",
+          items: [],
+          fetchedAt: 0,
+          sync: { automatic: true, refreshing: false, failed: false },
+        });
       if (String(url).endsWith("/api/pull-requests/checkout")) {
         reviewSeam.checkouts += 1;
         await reviewSeam.checkoutGate;

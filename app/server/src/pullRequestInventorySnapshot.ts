@@ -114,7 +114,7 @@ export function pullRequestInventoryResponse(
   forgejoLoginFor: (
     repoWebUrl: string,
   ) => string | null = currentForgejoViewerLogin,
-): PullRequestInventoryResponse {
+): Omit<Extract<PullRequestInventoryResponse, { status: "ready" }>, "sync"> {
   const projects = Object.values(snapshot.projects);
   return {
     status: "ready",

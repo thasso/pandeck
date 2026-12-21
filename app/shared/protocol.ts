@@ -6348,9 +6348,19 @@ export interface PullRequestInventoryItem {
  * A project whose provider could not be reached during a completed build keeps
  * its last persisted items rather than turning an outage into an empty answer.
  */
-export type PullRequestInventoryResponse =
+export type PullRequestInventoryResponse = {
+  /** Process-local refresh state, independent of the persisted snapshot. */
+  sync: {
+    /** This server is configured to run automatic refreshes. */
+    automatic: boolean;
+    /** A provider refresh is in progress, not merely scheduled. */
+    refreshing: boolean;
+    /** The last completed refresh failed in whole or in part. */
+    failed: boolean;
+  };
+} & (
   | {
-      /** No provider-backed snapshot has landed yet. This is loading, not empty. */
+      /** No provider-backed snapshot has landed yet, even if no refresh is running. */
       status: "cold";
       items: [];
       fetchedAt: null;
@@ -6360,7 +6370,8 @@ export type PullRequestInventoryResponse =
       items: PullRequestInventoryItem[];
       /** Oldest project refresh represented here, for staleness display. */
       fetchedAt: number;
-    };
+    }
+);
 
 /**
  * POST /api/pull-requests/merge — the Pull Requests view's ONE "Merge & clean

@@ -28,13 +28,12 @@ import type {
 } from "@assistant/shared";
 import { WorktreeCleanupSection } from "./WorktreeCleanupSection.tsx";
 import { usePullRequestRepliesSeen } from "./pullRequest/usePullRequestRepliesSeen.tsx";
-import { LinkButton } from "./common/LinkButton.tsx";
 import {
-  EmptyBox,
-  ErrorNote,
-  RefreshIndicator,
-  Skeleton,
-} from "./common/load.tsx";
+  PullRequestInventoryStatus,
+  type PullRequestRefreshProps,
+} from "./pullRequest/PullRequestInventoryStatus.tsx";
+import { LinkButton } from "./common/LinkButton.tsx";
+import { EmptyBox, RefreshIndicator, Skeleton } from "./common/load.tsx";
 import {
   buildPullRequestInbox,
   DEFAULT_PULL_REQUEST_VIEW,
@@ -405,6 +404,9 @@ const JOB_LINE_CLASS: Record<Exclude<PullRequestRowTone, "turn">, string> = {
 interface Props {
   /** The app's ONE inventory projection (`hooks/usePullRequestInventory.ts`). */
   inventory: LoadState<PullRequestInventoryItem[]>;
+  providerRefresh?: PullRequestRefreshProps | undefined;
+  /** The detail pane owns the notice when it and the list are both visible. */
+  showInventoryStatus?: boolean;
   /** Retry the inventory read, for the inline failure. */
   onReload: () => void;
   projects: ProjectRecord[];
@@ -464,6 +466,8 @@ export interface WorktreeCleanupProps {
  */
 export function PullRequestBrowser({
   inventory,
+  providerRefresh,
+  showInventoryStatus = true,
   onReload,
   projects,
   selected,
@@ -559,17 +563,24 @@ export function PullRequestBrowser({
       {/* No gap between groups: a project band meets the last row above it
           on that row's own hairline. */}
       <div className="flex flex-col">
-        {items === undefined ? (
-          <InventoryPlaceholder
-            error={errorOf(inventory)}
+        {showInventoryStatus ? (
+          <PullRequestInventoryStatus
+            refresh={providerRefresh}
+            hasSnapshot={items !== undefined}
+            readError={errorOf(inventory)}
             onReload={onReload}
           />
+        ) : null}
+        {items === undefined ? (
+          inventory.status === "loading" && showInventoryStatus ? (
+            <InventoryPlaceholder />
+          ) : null
         ) : (
           <InventoryRows
-            inventory={inventory}
             view={view}
             filtered={pullRequestFilterCount(listView) > 0}
-            onReload={onReload}
+            showEmpty={providerRefresh?.notice !== "failed"}
+            saved={providerRefresh?.notice === "disabled"}
             projectsById={projectsById}
             selected={selected}
             density={density}
@@ -590,19 +601,10 @@ export function PullRequestBrowser({
 }
 
 /**
- * The inventory before it answered (R1/R4): reserved rows rather than a claim
- * that there is nothing here, or the failure. Only `items === undefined` draws
- * this — once an answer landed, even a failed refresh keeps rendering it.
+ * Reserved rows while the first local read or provider refresh is pending.
+ * Once a snapshot lands, even a failed refresh keeps rendering it.
  */
-function InventoryPlaceholder({
-  error,
-  onReload,
-}: {
-  error: string | undefined;
-  onReload: () => void;
-}) {
-  if (error)
-    return <ErrorNote message={error} onRetry={onReload} className="m-1" />;
+function InventoryPlaceholder() {
   return (
     <div
       role="status"
@@ -618,10 +620,10 @@ function InventoryPlaceholder({
 
 /** The answered inventory: the search box, its state, and the three groups. */
 function InventoryRows({
-  inventory,
   view,
   filtered,
-  onReload,
+  showEmpty,
+  saved,
   projectsById,
   selected,
   density,
@@ -634,11 +636,12 @@ function InventoryRows({
   onRetryReviewJob,
   onOpenSession,
 }: {
-  inventory: LoadState<PullRequestInventoryItem[]>;
   view: ReturnType<typeof buildPullRequestInbox>;
   /** The bar narrows the list, so an empty one says so. */
   filtered: boolean;
-  onReload: () => void;
+  /** An incomplete refresh cannot establish an empty inventory. */
+  showEmpty: boolean;
+  saved: boolean;
   projectsById: ReadonlyMap<string, RowProject>;
   selected: PullRequestTarget | null | undefined;
   density: RowDensity;
@@ -651,19 +654,15 @@ function InventoryRows({
   onRetryReviewJob: ((jobId: string) => void) | undefined;
   onOpenSession: ((sessionId: string) => void) | undefined;
 }) {
-  const error = errorOf(inventory);
   return (
     <>
-      {/* R2 again: a failed refresh keeps the last answer and adds this note. */}
-      {error ? (
-        <ErrorNote message={error} onRetry={onReload} className="mb-1" />
-      ) : null}
-
-      {view.empty ? (
+      {view.empty && showEmpty ? (
         <EmptyBox>
           {filtered
             ? "No pull requests match these filters."
-            : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
+            : saved
+              ? "No pull requests in the saved results."
+              : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
         </EmptyBox>
       ) : null}
 

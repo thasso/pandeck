@@ -1,7 +1,7 @@
 /**
  * `pnpm dev:sandbox`: this checkout's dev server as a first run, with none of
- * your data. Server and Vite start from an empty environment (no tokens or
- * integration secrets from your shell) with their own DATA_DIR, HOME, XDG
+ * your data. Server and Vite start from an allowlisted environment (no tokens
+ * or integration secrets from your shell) with their own DATA_DIR, HOME, XDG
  * directories and agent working directory under one sandbox folder, and listen
  * on loopback only. `--reset` wipes that folder for a fresh first run; it only
  * ever deletes a folder this script created.
@@ -36,9 +36,10 @@ export function assertSandboxRoot(root) {
     );
 }
 
-/** The sandbox's complete environment: nothing is inherited but PATH. */
+/** Allowlisted shell settings only. Tokens and provider configuration never pass through. */
 export function sandboxEnvironment(root, port, from = process.env) {
   const home = join(root, "home");
+  const prSync = from.ASSISTANT_BACKGROUND_PR_SYNC;
   return {
     PATH: from.PATH ?? "/usr/bin:/bin",
     TERM: from.TERM ?? "dumb",
@@ -52,6 +53,9 @@ export function sandboxEnvironment(root, port, from = process.env) {
     ASSISTANT_CWD: join(root, "work"),
     ASSISTANT_HOST: "127.0.0.1",
     ASSISTANT_PORT: String(port),
+    ...(prSync === "0" || prSync === "1"
+      ? { ASSISTANT_BACKGROUND_PR_SYNC: prSync }
+      : {}),
     VITE_SERVER_PROXY: `http://127.0.0.1:${port}`,
   };
 }

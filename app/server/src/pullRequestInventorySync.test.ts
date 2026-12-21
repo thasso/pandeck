@@ -7,6 +7,7 @@ import {
   joinWorktreeInPullRequestInventory,
   mergePullRequestInventoryBuild,
   obsoletePullRequestInventoryBuild,
+  readPullRequestInventory,
   refreshPullRequestInventoryNow,
   refreshPullRequestInventorySnapshot,
   requestPullRequestInventoryRefresh,
@@ -73,6 +74,7 @@ test("a refresh writes the completed provider projection", async () => {
     status: "ready",
     items: [item("pa", 7)],
     fetchedAt: 123,
+    sync: { automatic: false, refreshing: false, failed: false },
   });
   assert.deepEqual(write.mock.calls, [
     [
@@ -174,6 +176,7 @@ test("an explicit refresh supersedes an in-flight build, whatever the deployment
   setPullRequestInventorySyncOperationsForTests(operations);
   const background = refreshPullRequestInventorySnapshot();
   const explicit = refreshPullRequestInventoryNow();
+  assert.equal(refreshPullRequestInventoryNow(), explicit);
   release();
 
   // One coalesced refresh, answered by the build that started after the click:
@@ -260,12 +263,61 @@ test("a refresh deadline releases a build that never settles", async () => {
     setPullRequestInventorySyncOperationsForTests(operations);
 
     const refresh = refreshPullRequestInventorySnapshot();
+    assert.deepEqual(readPullRequestInventory().sync, {
+      automatic: false,
+      refreshing: true,
+      failed: false,
+    });
     const rejected = assert.rejects(refresh, /timed out after 100 ms/);
     await vi.advanceTimersByTimeAsync(100);
     await rejected;
+    assert.deepEqual(readPullRequestInventory(), {
+      status: "cold",
+      items: [],
+      fetchedAt: null,
+      sync: { automatic: false, refreshing: false, failed: true },
+    });
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("cold failure recovers to an authoritative empty snapshot on explicit retry", async () => {
+  let snapshot: PullRequestInventorySnapshot | null = null;
+  const build = vi
+    .fn<PullRequestInventorySyncOperations["build"]>()
+    .mockResolvedValueOnce({
+      items: [],
+      projectIds: ["pa"],
+      failedProjectIds: ["pa"],
+    })
+    .mockResolvedValueOnce({
+      items: [],
+      projectIds: ["pa"],
+      failedProjectIds: [],
+    });
+  setPullRequestInventorySyncOperationsForTests({
+    build,
+    read: () => snapshot,
+    write: (next) => {
+      snapshot = next;
+    },
+    now: () => 200,
+  });
+  await assert.rejects(
+    refreshPullRequestInventoryNow(),
+    /No pull request provider answered/,
+  );
+  assert.equal(readPullRequestInventory().status, "cold");
+  assert.equal(readPullRequestInventory().sync.failed, true);
+
+  await refreshPullRequestInventoryNow();
+  assert.deepEqual(readPullRequestInventory(), {
+    status: "ready",
+    items: [],
+    fetchedAt: 200,
+    sync: { automatic: false, refreshing: false, failed: false },
+  });
 });
 
 test("the deployment gate disables the timer and unsolicited refresh requests", async () => {
@@ -322,6 +374,11 @@ test("one failed project does not slow healthy projects below the normal cadence
     startPullRequestInventorySync({ force: true });
     await vi.advanceTimersByTimeAsync(0);
     assert.equal(calls, 1);
+    assert.deepEqual(readPullRequestInventory().sync, {
+      automatic: true,
+      refreshing: false,
+      failed: true,
+    });
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     assert.equal(calls, 2);
     await vi.advanceTimersByTimeAsync(5 * 60_000);

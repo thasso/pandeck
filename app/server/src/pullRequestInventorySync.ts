@@ -77,6 +77,8 @@ const defaultOperations: PullRequestInventorySyncOperations = {
 
 let operations = defaultOperations;
 let inFlight: Promise<PullRequestInventoryResponse> | undefined;
+let explicitRefresh: Promise<PullRequestInventoryResponse> | undefined;
+let lastRefreshFailed = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let started = false;
 let consecutiveFailures = 0;
@@ -89,6 +91,25 @@ let requestTimer: ReturnType<typeof setTimeout> | undefined;
  * it doubled the provider and git load it was already too slow for.
  */
 let runningBuild: Promise<void> | undefined;
+
+function inventoryAnswer(
+  snapshot: PullRequestInventorySnapshot | null,
+  refreshing: boolean,
+): PullRequestInventoryResponse {
+  const sync = {
+    automatic: BACKGROUND_PR_SYNC_ENABLED || started,
+    refreshing,
+    failed: lastRefreshFailed,
+  };
+  return snapshot
+    ? { ...pullRequestInventoryResponse(snapshot), sync }
+    : { status: "cold", items: [], fetchedAt: null, sync };
+}
+
+/** A local read, even when the cache is cold or a build failed. */
+export function readPullRequestInventory(): PullRequestInventoryResponse {
+  return inventoryAnswer(operations.read(), inFlight !== undefined);
+}
 
 /** Refresh now, sharing one provider-backed build with concurrent callers. */
 export function refreshPullRequestInventorySnapshot(): Promise<PullRequestInventoryResponse> {
@@ -105,6 +126,7 @@ export function refreshPullRequestInventorySnapshot(): Promise<PullRequestInvent
       },
       (err) => {
         consecutiveFailures += 1;
+        lastRefreshFailed = true;
         throw err;
       },
     )
@@ -150,7 +172,8 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
       operations.now(),
     );
     operations.write(snapshot);
-    return pullRequestInventoryResponse(snapshot);
+    lastRefreshFailed = build.failedProjectIds.length > 0;
+    return inventoryAnswer(snapshot, false);
   }
 }
 
@@ -240,11 +263,15 @@ export function mergePullRequestInventoryBuild(
  * TIMER, and one explicit request cannot multiply provider traffic.
  */
 export function refreshPullRequestInventoryNow(): Promise<PullRequestInventoryResponse> {
+  if (explicitRefresh) return explicitRefresh;
   invalidateProjectPullRequests();
   forgetAllOpenPullAnnotations();
   invalidateAllPullRequestInventoryReads();
   obsoletePullRequestInventoryBuild();
-  return refreshPullRequestInventorySnapshot();
+  explicitRefresh = refreshPullRequestInventorySnapshot().finally(() => {
+    explicitRefresh = undefined;
+  });
+  return explicitRefresh;
 }
 
 /**
@@ -465,7 +492,7 @@ function loggedRefresh(): Promise<void> {
 }
 
 /**
- * Start the production-only refresh loop and seed a cold cache at boot.
+ * Start the configured refresh loop and seed a cold cache at boot.
  *
  * The delay starts after a build COMPLETES rather than at its start. The
  * per-pull-request read caches stand for the same period, so a fixed interval
@@ -518,6 +545,8 @@ export function setPullRequestInventorySyncOperationsForTests(
 export function resetPullRequestInventorySyncForTests(): void {
   stopPullRequestInventorySync();
   inFlight = undefined;
+  explicitRefresh = undefined;
+  lastRefreshFailed = false;
   runningBuild = undefined;
   epoch = 0;
   consecutiveFailures = 0;

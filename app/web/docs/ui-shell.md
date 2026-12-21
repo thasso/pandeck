@@ -830,8 +830,15 @@ update; filter by project, by the reasons a pull request is listed for (review
 requested, following, yours, assigned, team, cleanup) and by hiding drafts. The
 choices are browser-local preferences. The bar's `⋯` holds **Refresh**, with the
 shown answer's age as its hint (`docs/pull-requests.md`, The Pull Requests
-view); the detail page offers the same Refresh among its object actions. By
-turn, the groups answer "whose move is it", in this order:
+view); the detail page offers the same Refresh among its object actions. When
+automatic refresh is off, a refresh has failed, or there is no snapshot and
+nothing is running, the list and the detail page offer Refresh in place. The
+detail page owns the notice when both panes are visible. On a phone, the
+expanded dock owns it while it covers the page. An incomplete refresh keeps the
+rows already on screen and does not claim that a missing PR is gone. The
+separate cleanup list stays visible.
+
+By turn, the groups answer "whose move is it", in this order:
 
 1. **Your turn** — a review to give or give again, an unseen reply to your
    review or comment after it, or your own pull request needing feedback
