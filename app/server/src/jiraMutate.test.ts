@@ -315,7 +315,44 @@ describe("injected seams (AC3, AC8)", () => {
   });
 });
 
-describe("advanced field labels", () => {
+describe("advanced field changes", () => {
+  test("an edit reads each advanced field's current value from Jira", async () => {
+    // Jira answers only the fields the read names, as the real API does.
+    vi.mocked(jiraGet).mockImplementation(async (_config, path, query) => {
+      const answer = jiraAnswer(path) as { fields?: Record<string, unknown> };
+      if (!/^\/rest\/api\/3\/issue\/NEB-1$/.test(path)) return answer as never;
+      const held: Record<string, unknown> = {
+        ...answer.fields,
+        [POINTS.id]: 3,
+        [EPIC.id]: "NEB-5",
+      };
+      const asked = String(
+        (query as Record<string, unknown> | undefined)?.fields ?? "",
+      ).split(",");
+      return {
+        ...answer,
+        fields: Object.fromEntries(
+          Object.entries(held).filter(([id]) => asked.includes(id)),
+        ),
+      } as never;
+    });
+    const { items } = await buildJiraMutationItems(
+      config,
+      [{ issue: "NEB-1", fields: { "Story Points": 5, [EPIC.id]: "NEB-7" } }],
+      prepareDeps(),
+    );
+    expect(
+      items[0]!.fieldChanges.map(({ fieldId, from, to }) => ({
+        fieldId,
+        from,
+        to,
+      })),
+    ).toEqual([
+      { fieldId: POINTS.id, from: "3", to: "5" },
+      { fieldId: EPIC.id, from: "NEB-5", to: "NEB-7" },
+    ]);
+  });
+
   test("a field given by id is labelled with Jira's name for it", async () => {
     const { items } = await buildJiraMutationItems(
       config,
