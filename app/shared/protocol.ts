@@ -11,7 +11,11 @@ import type {
   TimelineCacheDescriptor,
 } from "./runtimeEvents.ts";
 import type { BuildInfo } from "./buildInfo.ts";
-import type { CoderProposal } from "./gatewayUi.ts";
+import type {
+  CoderFailureCode,
+  CoderProposal,
+  CoderWorkspaceStatus,
+} from "./gatewayUi.ts";
 import type {
   SpeechSynthesisSettings,
   SpeechSynthesisStatus,
@@ -456,6 +460,36 @@ export interface InstanceActivityReasons {
 export type CoderAppStatus = "working" | "idle";
 export type CoderReportFailure =
   "unavailable" | "timeout" | "rejected" | "invalid response";
+
+/** The Schedules page's current knowledge, not the gateway's persisted due. */
+export type ScheduleWakeStatus = (
+  | { state: "available" }
+  | {
+      state: "unavailable";
+      reason:
+        | "not_client_mode"
+        | "old_gateway"
+        | "gateway_unavailable"
+        | "client_revoked"
+        | "local_state"
+        | "not_configured"
+        | "not_connected"
+        | "reconnect"
+        | "vault_unavailable"
+        | "not_bound"
+        | "conflict"
+        | "rebind_needed"
+        | "state_write";
+      remembered: boolean;
+    }
+) & {
+  lastWake?: {
+    dueAtMs: number;
+    outcome: "failed" | "uncertain" | "missing";
+    code?: CoderFailureCode | "client_online" | "state_write";
+    workspaceStatus?: CoderWorkspaceStatus | "dormant";
+  };
+};
 
 export interface CoderActivityStatus {
   busy: boolean;
@@ -9018,6 +9052,8 @@ export type ClientMessage =
    * client shows in a visible, focused window (`docs/notifications.md`).
    */
   | { type: "clientPresence"; visible: boolean; focused: boolean }
+  /** Deliberate input on this socket. Connection and passive presence do not count. */
+  | { type: "userInteraction" }
   /** Resolve compact metadata for generic pa:// object links. */
   | { type: "resolveObjectLinks"; requestId: string; uris: string[] }
   | { type: "deleteSession"; id: string; requestId?: string }
@@ -10452,6 +10488,7 @@ export type ServerMessage =
    */
   | { type: "gatewayStatus"; state: GatewayStatusState }
   | { type: "coderActivity"; status: CoderActivityStatus }
+  | { type: "scheduleWake"; status: ScheduleWakeStatus | null }
   /** The install's first-run state changed (`pending` → `complete`, once). */
   | { type: "onboarding"; state: OnboardingState }
   /** Invalidate account cards/previews without raising a login alert. */

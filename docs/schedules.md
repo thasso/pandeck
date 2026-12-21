@@ -22,6 +22,8 @@ say what lands when. The motivating stories:
 - **Scheduled prompts**: the delivery lane that hands an occurrence to an
   existing session.
 - **Schedule clock**: the server timer that claims due occurrences.
+- **Schedule wake**: the gateway's best-effort start of a stopped Coder
+  workspace for its next due instant. It does not deliver the occurrence.
 
 Do not call an occurrence a run (Workflow Runs are another concept), a reminder
 (the `reminders` lane is the reply reminder) or a wake (a payload-free scheduler
@@ -559,6 +561,58 @@ compaction the session that wrote it may no longer know why ("check CI for PR
 - Occurrences notify nothing of their own; the Sessions inbox signals as for any
   turn.
 
+## Schedule wake
+
+On a Coder workspace in [gateway client mode](workers.md#client-mode), Pandeck
+publishes the next enabled Schedule's due instant or clears it when Pause all is
+on or nothing is due. It publishes after the local clock's boot tick, on a
+change to the next due and when the link reconnects. User and agent Schedules
+follow the same rules without an extra permission. Nothing about the prompt,
+target, recurrence or Watch travels with the instant. Watches never wake a
+stopped workspace automatically.
+
+The gateway aims to queue a start five minutes before that instant. It can try
+late after edge downtime. Neither the lead nor a queued build guarantees the
+workspace will be ready on time. Pandeck's local clock still owns
+[late and missed occurrences](#late-and-missed), including its normal grace
+window at boot. The gateway makes at most one attempt for the remembered
+instant, without retry on failure or replay after an ambiguous result. A vault
+locked at fire blocks that attempt. See
+[Coder setup and binding](coder-workspaces.md#schedule-wake-and-automatic-stop).
+
+A manual stop or removal of the app slug does not cancel a due already saved on
+the gateway. To clear it, use **Pause all** or disable/delete the last active
+Schedule while Pandeck and the link are up. The client must still have its app
+slug to publish the clear, so do this before removing it. Revoking the client on
+the gateway is the alternative if it cannot reconnect. Pause all still lets
+already claimed work finish.
+
+Check the Schedule wake line under the pause control. When unavailable it may
+say the gateway saved the current setting despite the problem, or that the
+setting isn't confirmed. A saved setting can be a due instant or a clear. An
+unconfirmed setting is not proof that the old due is gone. Last-wake failures or
+uncertainty appear there when known. When the enabled feature is working and has
+no last-wake problem, the page shows no wake warning. Check the edge log and
+Coder if a build's result is uncertain.
+
+Only an unattended scheduled start is eligible to stop. Pandeck waits until its
+due time has arrived, there are no claimed occurrences, and no enabled Schedule
+is due within ten minutes unless Pause all is on. Then it needs five continuous
+minutes without [instance activity](coder-activity.md#what-counts-as-work). The
+startup lead does not count. A turn, active background job, monitor or unexpired
+active Watch can reset or prevent the countdown. A failed activity read or lost
+release receipt also breaks it.
+
+A trusted pointer press (`pointerdown`) or key press (`keydown`) in Pandeck, or
+a run-starting command such as a prompt or approval, cancels automatic stop for
+that startup. Reconnect, restored navigation, merely reading and wheel scrolling
+do not do this by themselves. If real input arrives during the browser's resume
+check, Pandeck reports it before sending held navigation when the same socket
+answers. The input is not replayed on a replacement socket. If the socket is
+unavailable or the report fails to send, the next real input can still count.
+Pandeck does not look for SSH or IDE users. An interaction after the edge
+dispatches a stop cannot undo it.
+
 ## Sync and storage
 
 A new domain on state-change events from the start (`state-sync.md`): topic
@@ -573,6 +627,29 @@ through the registry: grace window (60 minutes), cardless limit (10), Pause all.
 Pause all is a registry field of the Schedules section, but the schedule store
 keeps its value: the settings file holds only the other two, and the section
 projects `paused` from the store.
+
+Schedule wake status is a separate `scheduleWake` message, replayed to new
+browser connections. It is not a `schedules` topic snapshot. The edge stores its
+binding, due and attempt state in
+[`schedule-wakes.json`](workers.md#schedule-wake-protocol).
+
+A Coder client keeps one boolean in the private file
+`DATA_DIR/schedule-wake-attendance.json`. On the first deliberate interaction it
+vetoes release for this process and marks the bit pending before notifying the
+gateway, even if the link is down or draining. An unreadable file counts as
+pending. A new process with a pending bit sends `scheduleWake.attended` before
+its first `scheduleWake.set`. A valid reply from the current connection clears
+only the saved bit: `applied: true` means the edge saved the veto;
+`applied: false` means there was no scheduled or in-flight start to mark. A
+missing or invalid reply leaves the bit pending. Storage errors are logged and
+do not block local Schedules; the current process still declines release.
+
+Once the edge has pinned the first post-start boot, no later Pandeck process can
+release that build. Before the pin, the local pending bit protects interaction
+across restart. A manual run that received input but shut down or drained before
+the gateway acknowledged it can therefore leave the next scheduled build to
+normal Coder policy. A valid acknowledgement never rearms automatic stop in the
+current process.
 
 The user's commands each carry a `requestId`. `updateSchedule` and
 `setScheduleEnabled` answer their own connection with ONE authoritative

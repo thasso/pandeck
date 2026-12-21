@@ -19,11 +19,13 @@ import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, test, vi } from "vitest";
+import { afterAll, afterEach, expect, test, vi } from "vitest";
 import type { EdgeTools } from "./gateway/edgeTools.ts";
 import type { RemoteCoderApproval } from "./remoteCoder.ts";
 import { BUILD, WS } from "./test/coderWriteFixture.ts";
 import { CODER_ORIGIN, CODER_OWNER } from "./test/coderFake.ts";
+import { deferred } from "./test/deferred.ts";
+import { createScheduleWakePublisher } from "./schedules/scheduleWakePublisher.ts";
 
 const home = mkdtempSync(join(tmpdir(), "gateway-client-home-"));
 process.env.HOME = home;
@@ -618,6 +620,342 @@ async function stubEdge(
   });
   return { socketPath, connections };
 }
+
+test("Schedule wake over the published 1.23 link uses strict probe, attendance and set codecs", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "wake-link-"));
+  open.push({ close: () => rmSync(dataDir, { recursive: true, force: true }) });
+  const file = join(dataDir, "schedule-wake-attendance.json");
+  const next = 1_900_000_000_000;
+  const messages: [string, unknown][] = [];
+  const firstAttended = deferred<void>();
+  let attendOk = false;
+  let latest:
+    | Parameters<
+        Parameters<typeof createScheduleWakePublisher>[0]["publish"]
+      >[0]
+    | undefined;
+  let due = next;
+  let touch = () => {};
+  let failSet = false;
+  let setAnswer: object = {
+    support: "unavailable",
+    reason: "state_write",
+    stored: false,
+    lastWake: { dueAtMs: next, outcome: "failed", code: "state_write" },
+  };
+  const stub = await stubEdge({
+    [CLIENT_METHODS.scheduleWakeAttended]: async ({ json }) => {
+      messages.push(["attended", json]);
+      if (!attendOk) {
+        firstAttended.resolve();
+        return { json: { applied: false, extra: true } };
+      }
+      return { json: { applied: false } };
+    },
+    [CLIENT_METHODS.scheduleWakeSet]: async ({ json }) => {
+      messages.push(["set", json]);
+      if (failSet)
+        throw new WorkerMethodError(
+          "state_write_failed",
+          "unexpected fixture text",
+        );
+      return { json: setAnswer };
+    },
+  });
+  const wake = createScheduleWakePublisher({
+    enabled: true,
+    clientMode: true,
+    dataDir,
+    store: {
+      paused: () => false,
+      earliestDueAtMs: () => due,
+      onWrite: (listener) => {
+        touch = listener;
+        return () => {};
+      },
+    },
+    onSettingsChange: () => () => {},
+    publish: (view) => {
+      latest = view;
+    },
+    log: () => {},
+  })!;
+  open.push({ close: wake.stop });
+  wake.noteDeliberateInteraction();
+  const link = startGatewayClientLink({
+    socketPath: stub.socketPath,
+    relayPort: 1,
+    scheduleWake: wake.link,
+    log: () => {},
+  });
+  open.push(link);
+  assert.equal(await link.ready, true);
+  await firstAttended.promise;
+  const peer = stub.connections[0]!;
+  await peer.request(CLIENT_METHODS.scheduleWakeProbe, encodeClientMessage({}));
+  await assert.rejects(
+    peer.request(
+      CLIENT_METHODS.scheduleWakeProbe,
+      encodeClientMessage({ extra: true }),
+    ),
+    { code: "invalid_params" },
+  );
+  assert.deepEqual(
+    messages.map(([method]) => method),
+    ["attended"],
+  );
+  assert.equal(readFileSync(file, "utf8").trim(), "true");
+  wake.start();
+  await vi.waitFor(() =>
+    assert.deepEqual(latest?.status, {
+      state: "unavailable",
+      reason: "state_write",
+      remembered: false,
+      lastWake: { dueAtMs: next, outcome: "failed", code: "state_write" },
+    }),
+  );
+  const bootId = latest?.bootId;
+  assert.match(bootId ?? "", /^[a-f0-9]{32}$/);
+  assert.deepEqual(messages, [
+    ["attended", { bootId }],
+    ["set", { dueAtMs: next, bootId }],
+  ]);
+  expect(latest?.connection?.scheduledStart).toBeUndefined();
+
+  attendOk = true;
+  peer.end("fake relay disconnected");
+  await vi.waitFor(() => assert.equal(messages.length, 4), { timeout: 5000 });
+  assert.deepEqual(messages.slice(2), messages.slice(0, 2));
+  assert.equal(readFileSync(file, "utf8").trim(), "false");
+  assert.equal(latest?.attendedThisBoot, true);
+
+  const lastWake = {
+    dueAtMs: next,
+    outcome: "failed",
+    code: "client_online",
+    workspaceStatus: "stopped",
+  };
+  for (const reason of [
+    "not_configured",
+    "not_connected",
+    "reconnect",
+    "vault_unavailable",
+    "not_bound",
+    "conflict",
+    "rebind_needed",
+  ]) {
+    const remembered = reason === "vault_unavailable";
+    setAnswer = {
+      support: "unavailable",
+      reason,
+      stored: remembered,
+      lastWake,
+    };
+    due++;
+    touch();
+    await vi.waitFor(() =>
+      assert.deepEqual(latest?.status, {
+        state: "unavailable",
+        reason,
+        remembered,
+        lastWake,
+      }),
+    );
+  }
+  const scheduledStart = { buildId: BUILD, dueAtMs: next, attended: true };
+  setAnswer = {
+    support: "available",
+    stored: true,
+    scheduledStart,
+    lastWake: { dueAtMs: next, outcome: "started" },
+  };
+  due++;
+  touch();
+  await vi.waitFor(() =>
+    assert.deepEqual(latest?.status, { state: "available" }),
+  );
+  assert.deepEqual(latest?.connection?.scheduledStart, scheduledStart);
+
+  failSet = true;
+  due++;
+  touch();
+  await vi.waitFor(() =>
+    assert.deepEqual(latest?.status, {
+      state: "unavailable",
+      reason: "state_write",
+      remembered: false,
+    }),
+  );
+  assert.equal(latest?.connection?.scheduledStart, undefined);
+});
+
+test("Schedule wake never sends set or pending attendance to a 1.22 gateway", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "wake-old-"));
+  open.push({ close: () => rmSync(dataDir, { recursive: true, force: true }) });
+  const handler = vi.fn<StubHandler>().mockResolvedValue({});
+  const old = await stubEdge(
+    {
+      [CLIENT_METHODS.scheduleWakeSet]: handler,
+      [CLIENT_METHODS.scheduleWakeAttended]: handler,
+      [CLIENT_METHODS.scheduleWakeRelease]: handler,
+    },
+    "gateway-client/1.22",
+  );
+  const publish =
+    vi.fn<Parameters<typeof createScheduleWakePublisher>[0]["publish"]>();
+  const wake = createScheduleWakePublisher({
+    enabled: true,
+    clientMode: true,
+    dataDir,
+    store: {
+      paused: () => false,
+      earliestDueAtMs: () => undefined,
+      onWrite: () => () => {},
+    },
+    onSettingsChange: () => () => {},
+    publish,
+    log: () => {},
+  })!;
+  open.push({ close: wake.stop });
+  wake.noteDeliberateInteraction();
+  wake.start();
+  const link = startGatewayClientLink({
+    socketPath: old.socketPath,
+    relayPort: 1,
+    scheduleWake: wake.link,
+    log: () => {},
+  });
+  open.push(link);
+  assert.equal(await link.ready, true);
+  assert.deepEqual(publish.mock.lastCall?.[0].status, {
+    state: "unavailable",
+    reason: "old_gateway",
+    remembered: false,
+  });
+  assert.equal(handler.mock.calls.length, 0);
+  assert.equal(
+    readFileSync(join(dataDir, "schedule-wake-attendance.json"), "utf8").trim(),
+    "true",
+  );
+});
+
+test.each(["valid", "malformed", "timeout", "drain"] as const)(
+  "Schedule release respects current receipt and connection and handles a %s response path",
+  async (scenario) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "wake-release-link-"));
+    open.push({
+      close: () => rmSync(dataDir, { recursive: true, force: true }),
+    });
+    const started = deferred<void>();
+    const cancelled = deferred<void>();
+    const lateAnswer = deferred<void>();
+    const dueAtMs = 1_800_000_000_000;
+    const receipt = { buildId: BUILD, dueAtMs, attended: false };
+    const onRelease = vi
+      .fn<StubHandler>()
+      .mockImplementation(async (_payload, signal) => {
+        signal.addEventListener("abort", () => cancelled.resolve(), {
+          once: true,
+        });
+        started.resolve();
+        if (scenario === "timeout" || scenario === "drain")
+          await lateAnswer.promise;
+        return {
+          json:
+            scenario === "malformed"
+              ? { released: true, extra: true }
+              : { released: true },
+        };
+      });
+    const stub = await stubEdge({
+      [CLIENT_METHODS.scheduleWakeSet]: async () => ({
+        json: {
+          stored: true,
+          support: "available",
+          scheduledStart: receipt,
+        },
+      }),
+      [CLIENT_METHODS.scheduleWakeRelease]: onRelease,
+    });
+    let nextDue = dueAtMs;
+    let touch = () => {};
+    const publish =
+      vi.fn<Parameters<typeof createScheduleWakePublisher>[0]["publish"]>();
+    const wake = createScheduleWakePublisher({
+      enabled: true,
+      clientMode: true,
+      dataDir,
+      store: {
+        paused: () => false,
+        earliestDueAtMs: () => nextDue,
+        onWrite(listener) {
+          touch = listener;
+          return () => {};
+        },
+      },
+      onSettingsChange: () => () => {},
+      publish,
+      log: () => {},
+    })!;
+    open.push({ close: wake.stop });
+    const link = startGatewayClientLink({
+      socketPath: stub.socketPath,
+      relayPort: 1,
+      scheduleWake: wake.link,
+      log: () => {},
+    });
+    open.push(link);
+    wake.start();
+    assert.equal(await link.ready, true);
+    const snapshot = () => publish.mock.lastCall?.[0];
+    await vi.waitFor(() =>
+      assert.deepEqual(snapshot()?.connection?.scheduledStart, receipt),
+    );
+    const first = snapshot()!.connection!;
+    assert.ok(first.scheduledStart);
+    nextDue++;
+    touch();
+    assert.equal(await first.release(), false); // stale even though the socket stays open
+    await vi.waitFor(() =>
+      assert.deepEqual(snapshot()?.connection?.scheduledStart, receipt),
+    );
+    assert.equal(first.generation, snapshot()?.connection?.generation);
+    if (scenario === "valid") {
+      stub.connections[0]!.end("synthetic reconnect");
+      await vi.waitFor(() => assert.equal(snapshot()?.connection, undefined));
+      assert.equal(await first.release(), false);
+      await vi.waitFor(
+        () => assert.deepEqual(snapshot()?.connection?.scheduledStart, receipt),
+        { timeout: 5000 },
+      );
+      assert.notEqual(snapshot()?.connection?.generation, first.generation);
+    }
+    const current = snapshot()!.connection!;
+    assert.ok(current.scheduledStart);
+    assert.equal(onRelease.mock.calls.length, 0);
+
+    if (scenario === "timeout")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const answer = current.release();
+      await started.promise;
+      if (scenario === "timeout") vi.advanceTimersByTime(50_000);
+      if (scenario === "drain") wake.stop();
+      assert.equal(await answer, scenario === "valid");
+      if (scenario === "timeout" || scenario === "drain")
+        await cancelled.promise;
+      assert.equal(onRelease.mock.calls.length, 1);
+      assert.deepEqual(onRelease.mock.lastCall?.[0].json, {
+        buildId: BUILD,
+        bootId: snapshot()?.bootId,
+      });
+    } finally {
+      lateAnswer.resolve();
+      vi.useRealTimers();
+    }
+  },
+  10_000,
+);
 
 test("Coder ports follow the live link and never replay a lost apply on reconnect", async () => {
   const seen: unknown[] = [];

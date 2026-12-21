@@ -41,6 +41,7 @@ import {
 } from "./accountHealth.ts";
 import { setGatewayStatusBroadcaster } from "./gatewayStatus.ts";
 import { setCoderActivityBroadcaster } from "./coder/coderActivityReporter.ts";
+import { setScheduleWakeBroadcaster } from "./schedules/scheduleWakeStatus.ts";
 import { setOnboardingBroadcaster } from "./onboarding.ts";
 import { setLoginHoldAnnouncer } from "./loginHolds.ts";
 import {
@@ -237,6 +238,7 @@ class SessionHub {
     setLoginHoldAnnouncer(announceAccountHealthChanged);
     setGatewayStatusBroadcaster((message) => this.broadcastAll(message));
     setCoderActivityBroadcaster((message) => this.broadcastAll(message));
+    setScheduleWakeBroadcaster((message) => this.broadcastAll(message));
     setOnboardingBroadcaster((message) => this.broadcastAll(message));
     // The usage cache never fetches headlessly, so it asks the hub whether any
     // browser is attached at all before doing background work.

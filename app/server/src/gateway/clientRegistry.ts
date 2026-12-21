@@ -1072,8 +1072,8 @@ export class ClientRegistry {
     );
   }
 
-  clients(): GatewayClient[] {
-    return this.load().clients.map((client) => ({ ...client }));
+  clients(requireFile = false): GatewayClient[] {
+    return this.load(requireFile).clients.map((client) => ({ ...client }));
   }
 
   /** Exact registry match, including revoked records. TLS verifies the peer. */

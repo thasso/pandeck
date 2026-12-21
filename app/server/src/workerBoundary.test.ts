@@ -664,6 +664,8 @@ const GATEWAY_EDGE = [
   // The client model port's request log and its credential classes (Task-1430).
   "requestCredential",
   "requestLog",
+  // The edge's authenticated Schedule wake bindings and attempts (Task-1696).
+  "scheduleWakes",
   // Each user's non-secret settings profile (Task-1652): opaque values.
   "settingsProfiles",
   // The user's pasted Slack user token: shape, record and `auth.test`

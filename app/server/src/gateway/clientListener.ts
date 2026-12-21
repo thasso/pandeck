@@ -88,6 +88,7 @@ import type { Payload } from "../workerProtocol/codec.ts";
 import {
   WorkerConnection,
   WorkerMethodError,
+  WorkerRequestError,
   type ConnectionLimits,
   type MethodContext,
   type MethodHandler,
@@ -102,6 +103,7 @@ import {
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
   LOGIN_CLEAR_MINOR,
+  SCHEDULE_WAKE_MINOR,
   SETTINGS_MINOR,
   SLACK_WATCH_MINOR,
   TOOL_CARD_PAYLOAD_MINOR,
@@ -118,6 +120,9 @@ import {
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
   decodeLoginClear,
+  decodeScheduleWakeAttended,
+  decodeScheduleWakeRelease,
+  decodeScheduleWakeSet,
   decodeSettingsItems,
   decodeSettingsSubscribe,
   decodeSettingsWrite,
@@ -175,7 +180,8 @@ import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
 import { githubCoverage } from "./githubCoverage.ts";
 import { createForgejoApi, type ForgejoApiLimits } from "./forgejoApi.ts";
-import { createCoderApi } from "./coderApi.ts";
+import { createCoderApi, WAKE_PROBE_TIMEOUT_MS } from "./coderApi.ts";
+import { openScheduleWakes } from "./scheduleWakes.ts";
 import {
   createPushTickets,
   gitPushRefusal,
@@ -503,6 +509,11 @@ interface ClientListenerDeps {
   forgejoApiEndpoint?: TokenEndpoint | undefined;
   /** Tests only: moves the connection, not the Coder origin. */
   coderEndpoint?: TokenEndpoint | undefined;
+  /** Tests only: drive the real Coder and probe abort signals. */
+  coderDeadline?: ((ms: number) => AbortSignal) | undefined;
+  /** Tests only: replace the Schedule wake timer, not the clock or deadlines. */
+  scheduleWakeTimer?:
+    ((callback: () => void, delay: number) => () => void) | undefined;
   /** Test seam: `forgejo.api`'s other bounds; no entry passes it. */
   forgejoApiLimits?: Partial<ForgejoApiLimits> | undefined;
   /**
@@ -899,6 +910,7 @@ export async function startClientListener(
   const connections = new Map<WorkerConnection, GatewayClient>();
 
   const revokeClient = (clientId: string): void => {
+    scheduleWakes.revoke(clientId);
     // Remove before cancellation: a driver's final event must not push again.
     for (const [connection, client] of connections) {
       if (client.id !== clientId) continue;
@@ -1104,8 +1116,77 @@ export async function startClientListener(
     endpoint: deps.coderEndpoint,
     vault: deps.vault,
     users: userOperations,
+    deadline: deps.coderDeadline,
     log,
   });
+
+  function registryClients() {
+    // Existing wake state implies a registry existed, even across a restart.
+    return registry
+      .clients(scheduleWakes.hasBindings())
+      .filter((client) => client.revokedAt === undefined);
+  }
+
+  const scheduleWakes = openScheduleWakes({
+    stateDir: deps.stateDir,
+    coder: coderApi,
+    now,
+    log,
+    timer: deps.scheduleWakeTimer,
+    active: ({ id, userId }) =>
+      registryClients().some(
+        (client) => client.id === id && client.userId === userId,
+      ),
+    connected: (id) =>
+      [...connections.values()].some((client) => client.id === id),
+    async probe(id, preWrite) {
+      const snapshot = [...connections]
+        .filter(([, client]) => client.id === id)
+        .map(([peer]) => peer);
+      if (snapshot.length === 0 || preWrite.aborted) return false;
+      const timeout =
+        deps.coderDeadline?.(WAKE_PROBE_TIMEOUT_MS) ??
+        AbortSignal.timeout(WAKE_PROBE_TIMEOUT_MS);
+      const signal = AbortSignal.any([preWrite, timeout]);
+      const pending = new Set(snapshot);
+      let answered = false;
+      let abort = () => {};
+      const expired = new Promise<void>((resolve) => {
+        abort = resolve;
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", abort, { once: true });
+      });
+      const settled = Promise.all(
+        snapshot.map(async (peer) => {
+          try {
+            await peer.request(
+              CLIENT_METHODS.scheduleWakeProbe,
+              encodeClientMessage({}),
+            );
+            answered = true;
+          } catch (error) {
+            // Even unknown-method is an answer from the box. A local close isn't.
+            if (error instanceof WorkerRequestError) answered = true;
+          } finally {
+            pending.delete(peer);
+          }
+        }),
+      );
+      await Promise.race([settled, expired]);
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted)
+        for (const peer of pending) peer.end("Schedule wake probe timed out");
+      return answered;
+    },
+  });
+
+  function requireScheduleWake(peerVersion: string | undefined) {
+    if (!gatewayClientSpeaks(peerVersion, SCHEDULE_WAKE_MINOR))
+      throw new WorkerMethodError(
+        "schedule_wake_outdated",
+        "Schedule wake requires gateway client 1.23.",
+      );
+  }
 
   /** A login refusal as the method error the client sees. */
   const loginCall = <T>(call: () => T): T => {
@@ -1134,6 +1215,7 @@ export async function startClientListener(
     uploads: UploadScope | undefined,
     /** The version the connection's handshake named. */
     peerVersion: string | undefined,
+    openedAt: number,
   ) => Payload | Promise<Payload>;
 
   /** The connection's upload scope, or the fixed refusal. */
@@ -1587,6 +1669,56 @@ export async function startClientListener(
       });
       return encodeCoderClientAnswer(answer);
     },
+    [CLIENT_METHODS.scheduleWakeSet]: async (
+      payload,
+      client,
+      signal,
+      _context,
+      _uploads,
+      peerVersion,
+      openedAt,
+    ) => {
+      requireScheduleWake(peerVersion);
+      return encodeClientMessage(
+        await scheduleWakes.set(
+          client,
+          decodeScheduleWakeSet(payload),
+          openedAt,
+          signal,
+        ),
+      );
+    },
+    [CLIENT_METHODS.scheduleWakeAttended]: (
+      payload,
+      client,
+      _signal,
+      _context,
+      _uploads,
+      peerVersion,
+    ) => {
+      requireScheduleWake(peerVersion);
+      decodeScheduleWakeAttended(payload);
+      return encodeClientMessage(scheduleWakes.attended(client));
+    },
+    [CLIENT_METHODS.scheduleWakeRelease]: async (
+      payload,
+      client,
+      signal,
+      _context,
+      _uploads,
+      peerVersion,
+      openedAt,
+    ) => {
+      requireScheduleWake(peerVersion);
+      return encodeClientMessage(
+        await scheduleWakes.release(
+          client,
+          decodeScheduleWakeRelease(payload),
+          openedAt,
+          signal,
+        ),
+      );
+    },
     // Only what the user's policy offers to Pandeck; a 1.13 client also
     // learns which of the tools it hosts itself are off (Task-1551).
     [CLIENT_METHODS.toolsList]: (
@@ -1824,6 +1956,7 @@ export async function startClientListener(
 
   const attachClient = (socket: tls.TLSSocket, client: GatewayClient): void => {
     const identity = peerIdentity(socket)!;
+    const openedAt = now();
     // One upload scope per connection: the connection's identity for the
     // store, never named on the wire (Task-1441 P8a).
     const uploads = deps.tools?.uploads?.scope(client.userId);
@@ -1867,6 +2000,7 @@ export async function startClientListener(
               context,
               uploads,
               connection.peerVersion,
+              openedAt,
             );
             if (!SELF_LOGGED_METHODS.has(method))
               log(`client ${client.id} ${method}: ok`);
@@ -2589,15 +2723,10 @@ export async function startClientListener(
   // or running logins but no current connection. A failed read gives no new
   // revocation evidence; preserve the last successfully observed state.
   let registryReadFailed = false;
-  const revocations = setInterval(() => {
+  const sweepRevocations = () => {
     let active: Set<string>;
     try {
-      active = new Set(
-        registry
-          .clients()
-          .filter((client) => client.revokedAt === undefined)
-          .map((client) => client.id),
-      );
+      active = new Set(registryClients().map((client) => client.id));
     } catch {
       if (!registryReadFailed)
         log("client revocation check deferred: client registry unavailable");
@@ -2605,6 +2734,7 @@ export async function startClientListener(
       return;
     }
     registryReadFailed = false;
+    scheduleWakes.prune(active);
     for (const record of leases.records())
       if (record.owner.clientId) knownClients.add(record.owner.clientId);
     for (const clientId of knownClients) {
@@ -2615,7 +2745,10 @@ export async function startClientListener(
         log("client revocation persistence failed");
       }
     }
-  }, 250);
+  };
+  if (scheduleWakes.hasBindings()) sweepRevocations();
+  scheduleWakes.start();
+  const revocations = setInterval(sweepRevocations, 250);
   revocations.unref();
 
   return {
@@ -2659,6 +2792,7 @@ export async function startClientListener(
     },
     async close() {
       clearInterval(revocations);
+      scheduleWakes.close();
       relayDedup.close();
       userOperations.close();
       for (const connection of [...connections.keys()])

@@ -14,7 +14,12 @@ import {
 } from "./coderProjection.ts";
 import type { Choice, CoderProposal } from "./coderProposal.ts";
 import type { CoderReads, Workspace } from "./coderReads.ts";
-import { CoderRefusal, type PrepareInput, refuse } from "./coderRequest.ts";
+import {
+  CoderRefusal,
+  type CoderFailure,
+  type PrepareInput,
+  refuse,
+} from "./coderRequest.ts";
 import { isCoderId } from "./coderToken.ts";
 
 type BuildResult = ReturnType<typeof projectBuildResult>;
@@ -79,6 +84,23 @@ function projectQueued(
   }
 }
 
+function startRefusal(workspace: Workspace): CoderFailure | undefined {
+  const latest = workspace.latestBuild;
+  if (
+    (latest.status === "failed" || latest.status === "canceled") &&
+    latest.transition === "start"
+  )
+    return "coder_start_needs_stop";
+  if (latest.status !== "stopped" || workspace.dormant)
+    return "coder_not_stopped";
+  if (
+    workspace.outdated &&
+    (workspace.automaticUpdates === "always" || workspace.requireActiveVersion)
+  )
+    return "coder_start_would_update";
+  return undefined;
+}
+
 export async function startWorkspace(
   reads: CoderReads,
   write: Write,
@@ -86,19 +108,8 @@ export async function startWorkspace(
   workspaceId: string,
 ): Promise<Outcome> {
   const workspace = await reads.workspace(workspaceId);
-  const latest = workspace.latestBuild;
-  if (
-    (latest.status === "failed" || latest.status === "canceled") &&
-    latest.transition === "start"
-  )
-    refuse("coder_start_needs_stop");
-  if (latest.status !== "stopped" || workspace.dormant)
-    refuse("coder_not_stopped");
-  if (
-    workspace.outdated &&
-    (workspace.automaticUpdates === "always" || workspace.requireActiveVersion)
-  )
-    refuse("coder_start_would_update");
+  const code = startRefusal(workspace);
+  if (code) refuse(code);
   return {
     outcome: "queued",
     workspaceId,
@@ -107,9 +118,83 @@ export async function startWorkspace(
       write,
       workspaceId,
       ownerId,
-      startBody(latest.versionId),
+      startBody(workspace.latestBuild.versionId),
     ),
   };
+}
+
+export async function wakeStart(
+  reads: CoderReads,
+  write: Write,
+  ownerId: string,
+  workspaceId: string,
+  probe: () => Promise<boolean>,
+  beforeWrite: (
+    probeAnswered: boolean,
+  ) => "cancelled" | "client_online" | undefined,
+) {
+  const workspace = await reads.workspace(workspaceId);
+  const latest = workspace.latestBuild;
+  const workspaceStatus = workspace.dormant
+    ? ("dormant" as const)
+    : latest.status;
+  if (
+    latest.transition === "start" &&
+    ["pending", "starting", "running"].includes(latest.status)
+  )
+    return { kind: "running" as const, workspaceStatus };
+  const code = startRefusal(workspace);
+  if (code)
+    return {
+      kind: "failed" as const,
+      code,
+      effects: "none" as const,
+      workspaceStatus,
+    };
+
+  const online = await probe();
+  // No await or queue between the final check and the synchronous POST dispatch.
+  const blocked = beforeWrite(online);
+  if (blocked === "cancelled") return { kind: "cancelled" as const };
+  if (blocked === "client_online")
+    return {
+      kind: "failed" as const,
+      code: "client_online" as const,
+      effects: "none" as const,
+      workspaceStatus,
+    };
+  const queued = await build(
+    write,
+    workspaceId,
+    ownerId,
+    startBody(latest.versionId),
+  );
+  if (queued.id === latest.id)
+    throw new CoderRefusal("coder_unexpected", "possible");
+  return { kind: "queued" as const, buildId: queued.id };
+}
+
+export async function scheduledStop(
+  reads: CoderReads,
+  write: Write,
+  ownerId: string,
+  workspaceId: string,
+  buildId: string,
+  beforeWrite: () => "attended" | "replaced" | undefined,
+) {
+  const { latestBuild } = await reads.workspace(workspaceId);
+  if (latestBuild.id !== buildId) return { refused: "replaced" as const };
+  if (latestBuild.transition !== "start" || latestBuild.status !== "running")
+    return { refused: "not_running" as const };
+  // Attendance can arrive while the fresh Coder read is in flight.
+  const refused = beforeWrite();
+  if (refused) return { refused };
+  const queued = await build(write, workspaceId, ownerId, {
+    transition: "stop",
+  });
+  if (queued.id === buildId)
+    throw new CoderRefusal("coder_unexpected", "possible");
+  return { stoppedBuildId: queued.id };
 }
 
 export async function extendWorkspace(

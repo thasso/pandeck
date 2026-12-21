@@ -31,6 +31,7 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { DATA_DIR } from "../config.ts";
+import { deferred } from "../test/deferred.ts";
 import {
   CLAUDE_PATH,
   modelRequest as loopbackRequest,
@@ -46,6 +47,7 @@ import {
 import {
   WorkerConnection,
   WorkerRequestError,
+  type MethodHandler,
 } from "../workerProtocol/connection.ts";
 import { createCompatUpstream } from "./compatUpstream.ts";
 import {
@@ -61,6 +63,10 @@ import {
   decodeFileAnswer,
   decodeIntegrationStatus,
   decodePrepareAnswer,
+  decodeScheduleWakeAttendedAnswer,
+  decodeScheduleWakeProbe,
+  decodeScheduleWakeReleaseAnswer,
+  decodeScheduleWakeSetAnswer,
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
@@ -135,19 +141,24 @@ import {
   CODER_ORIGIN,
   CODER_OWNER,
   CODER_TOKEN,
+  coderReply,
   startCoderFake,
 } from "../test/coderFake.ts";
 import {
   ACTIVE,
   BUILDS,
   EXTEND,
+  NEW_BUILD,
   PATH,
   SOURCE,
   WS,
   diagnostic,
   form,
   parameter,
+  queued,
   serveCoderWrites,
+  uuid,
+  workspace,
 } from "../test/coderWriteFixture.ts";
 import { encodeCoderTokenRecord } from "./coderToken.ts";
 import type { CoderClientRequest, CoderOp } from "../coderWire.ts";
@@ -271,8 +282,12 @@ function newKey() {
   };
 }
 
-async function enroll(gateway: Edge, userId = "u1"): Promise<Identity> {
-  const code = gateway.clients!.registry.createCode(userId, "test");
+async function enroll(
+  gateway: Edge,
+  userId = "u1",
+  label = "test",
+): Promise<Identity> {
+  const code = gateway.clients!.registry.createCode(userId, label);
   const { key, publicKeyPem } = newKey();
   const { status, json } = await postEnroll(gateway, { code, publicKeyPem });
   assert.equal(status, 200);
@@ -323,6 +338,7 @@ async function dialClient(
   pushes?: string[],
   payloads?: { method: string; json: unknown }[],
   protocol = GATEWAY_CLIENT_PROTOCOL,
+  probe?: MethodHandler,
 ): Promise<WorkerConnection> {
   const socket = tls.connect({
     host: "127.0.0.1",
@@ -338,21 +354,24 @@ async function dialClient(
   const connection = new WorkerConnection(socketEndpoint(socket), {
     handshake: { role: "worker", workerId: "test-client" },
     protocol,
-    handlers: Object.fromEntries(
-      [
-        CLIENT_METHODS.accountsChanged,
-        CLIENT_METHODS.loginEvent,
-        CLIENT_METHODS.toolsChanged,
-        CLIENT_METHODS.settingsEvents,
-      ].map((method) => [
-        method,
-        (payload: { json?: unknown }) => {
-          pushes?.push(method);
-          payloads?.push({ method, json: payload.json });
-          return Promise.resolve(encodeClientMessage({}));
-        },
-      ]),
-    ),
+    handlers: {
+      ...Object.fromEntries(
+        [
+          CLIENT_METHODS.accountsChanged,
+          CLIENT_METHODS.loginEvent,
+          CLIENT_METHODS.toolsChanged,
+          CLIENT_METHODS.settingsEvents,
+        ].map((method) => [
+          method,
+          (payload: { json?: unknown }) => {
+            pushes?.push(method);
+            payloads?.push({ method, json: payload.json });
+            return Promise.resolve(encodeClientMessage({}));
+          },
+        ]),
+      ),
+      ...(probe ? { [CLIENT_METHODS.scheduleWakeProbe]: probe } : {}),
+    },
   });
   open.push({ close: () => connection.end("test done") });
   return connection;
@@ -2166,14 +2185,24 @@ async function listenerWith(
   options: ClientListenerOptions = {},
   fileOutputMs?: number,
   logs?: string[],
-  endpoints?: Pick<
-    Parameters<typeof startClientListener>[0],
-    "forgejoApiEndpoint" | "apiKeyEndpoints" | "coderEndpoint"
+  endpoints?: Partial<
+    Pick<
+      Parameters<typeof startClientListener>[0],
+      | "forgejoApiEndpoint"
+      | "apiKeyEndpoints"
+      | "coderEndpoint"
+      | "coderDeadline"
+      | "scheduleWakeTimer"
+      | "now"
+      | "stateDir"
+    >
   >,
 ): Promise<Edge> {
   const clients = await startClientListener(
     {
-      stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+      stateDir:
+        endpoints?.stateDir ??
+        (await mkdtemp(join(DATA_DIR, "client-listener-"))),
       leases: new LeaseTable(),
       profiles: new ProfileRegistry(),
       compat: createCompatUpstream(),
@@ -2196,10 +2225,499 @@ async function listenerWith(
     options,
   );
   open.push(clients);
-  clients.registry.addUser("u1");
-  clients.registry.addUser("u2");
+  if (!endpoints?.stateDir) {
+    clients.registry.addUser("u1");
+    clients.registry.addUser("u2");
+  }
   return { clients };
 }
+
+const WAKE_DUE = 1_900_000_000_000;
+const WAKE_LEAD = 300_000;
+const WAKE_BOOT = "12".repeat(16);
+const WAKE_LABEL = "fixture-owner/old-box";
+const WAKE_LOOKUP = `/api/v2/users/${CODER_OWNER}/workspace/old-box?include_deleted=false`;
+
+async function wakeListener() {
+  const fake = await startCoderFake();
+  open.push(fake);
+  const vault = stubVault();
+  vault.stored.set(
+    "u1",
+    encodeCoderTokenRecord({
+      deploymentUrl: CODER_ORIGIN,
+      coderUserId: CODER_OWNER,
+      username: "fixture-owner",
+      token: CODER_TOKEN,
+      addedAt: 1,
+    }),
+  );
+  const row = workspace();
+  row.latest_build.status = "stopped";
+  row.latest_build.transition = "stop";
+  const logs: string[] = [];
+  const stateDir = await mkdtemp(join(DATA_DIR, "schedule-listener-"));
+  let now = WAKE_DUE - WAKE_LEAD - 10;
+  let wake: (() => void) | undefined;
+  const deadlines: { ms: number; at: number; controller: AbortController }[] =
+    [];
+  const replyTo = {
+    get: (send: () => void, _res: http.ServerResponse) => send(),
+    post: (send: () => void, _res: http.ServerResponse) => send(),
+  };
+  fake.respond((request, res) => {
+    const reply = (status: number, body: unknown) =>
+      coderReply(status, body)(request, res);
+    if (request.path === WAKE_LOOKUP) return reply(200, row);
+    if (request.path === PATH && request.method === "GET")
+      return replyTo.get(() => reply(200, row), res);
+    if (request.path === BUILDS && request.method === "POST") {
+      const { transition } = JSON.parse(request.body) as { transition: string };
+      const build = {
+        ...queued(transition),
+        ...(transition === "stop" ? { id: uuid(30) } : {}),
+      };
+      return replyTo.post(() => reply(201, build), res);
+    }
+    reply(404, {});
+  });
+  const reopen = () =>
+    listenerWith(
+      vault,
+      undefined,
+      undefined,
+      { coderDeploymentUrl: CODER_ORIGIN },
+      undefined,
+      logs,
+      {
+        stateDir,
+        coderEndpoint: fake.endpoint,
+        now: () => now,
+        coderDeadline(ms) {
+          const controller = new AbortController();
+          deadlines.push({ ms, at: now + ms, controller });
+          return controller.signal;
+        },
+        scheduleWakeTimer(callback) {
+          wake = callback;
+          return () => {
+            if (wake === callback) wake = undefined;
+          };
+        },
+      },
+    );
+  const edge = await reopen();
+  edge.clients!.registry.addUser("u1");
+  edge.clients!.registry.addUser("u2");
+  const identity = await enroll(edge, "u1", WAKE_LABEL);
+  function advance(ms: number) {
+    now += ms;
+    for (const limit of deadlines)
+      if (limit.at <= now) limit.controller.abort();
+  }
+  return {
+    edge,
+    identity,
+    reopen,
+    stateDir,
+    row,
+    logs,
+    deadlines,
+    advance,
+    replyTo,
+    fake,
+    posts: () =>
+      fake.seen
+        .filter((item) => item.method === "POST")
+        .map(({ path, body }) => [path, JSON.parse(body) as unknown]),
+    dial: (probe?: MethodHandler) =>
+      dialClient(
+        edge,
+        identity,
+        undefined,
+        undefined,
+        GATEWAY_CLIENT_PROTOCOL,
+        probe,
+      ),
+    fire() {
+      assert.ok(wake);
+      advance(Math.max(0, WAKE_DUE - WAKE_LEAD - now));
+      wake();
+    },
+    done: (status: string) =>
+      waitFor(() => logs.includes(`scheduleWake: wake ${status}`)),
+  };
+}
+
+const sendWakeSet = async (
+  client: WorkerConnection,
+  dueAtMs: number | null,
+  bootId = WAKE_BOOT,
+) =>
+  decodeScheduleWakeSetAnswer(
+    await client.request(
+      CLIENT_METHODS.scheduleWakeSet,
+      encodeClientMessage({ dueAtMs, bootId }),
+    ),
+  );
+const sendWakeRelease = async (client: WorkerConnection, bootId = WAKE_BOOT) =>
+  decodeScheduleWakeReleaseAnswer(
+    await client.request(
+      CLIENT_METHODS.scheduleWakeRelease,
+      encodeClientMessage({ buildId: NEW_BUILD, bootId }),
+    ),
+  );
+const readyClient = (peer: WorkerConnection) =>
+  peer.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+
+test("Schedule wake requires 1.23 and releases only to the same TLS client and first eligible boot", async () => {
+  // Exercise the attached request check before the sweep can close the socket.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const f = await wakeListener();
+  const old = await dialClient(f.edge, f.identity, undefined, undefined, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.22",
+  });
+  await readyClient(old);
+  await assert.rejects(sendWakeSet(old, WAKE_DUE), {
+    code: "schedule_wake_outdated",
+  });
+  await assert.rejects(sendWakeRelease(old), {
+    code: "schedule_wake_outdated",
+  });
+  await assert.rejects(
+    old.request(
+      CLIENT_METHODS.scheduleWakeAttended,
+      encodeClientMessage({ bootId: WAKE_BOOT }),
+    ),
+    { code: "schedule_wake_outdated" },
+  );
+  assert.deepEqual(f.fake.seen, []);
+  old.end("test: old client off");
+  const publisher = await f.dial();
+  assert.deepEqual(await sendWakeSet(publisher, WAKE_DUE), {
+    stored: true,
+    support: "available",
+  });
+  publisher.end("test: workspace off");
+  await waitFor(() =>
+    f.logs.some((line) =>
+      line.includes(`${f.identity.clientId} scheduleWake.set: ok`),
+    ),
+  );
+  f.replyTo.get = (send) => setImmediate(send);
+  f.fire();
+  await f.done("queued");
+  f.advance(1);
+  f.row.latest_build = { ...queued("start"), status: "running" };
+  const booted = await f.dial();
+  for (const user of ["u1", "u2"]) {
+    const wrong = await dialClient(
+      f.edge,
+      await enroll(f.edge, user, WAKE_LABEL),
+    );
+    assert.deepEqual(await sendWakeRelease(wrong), { refused: "not_owner" });
+    assert.deepEqual(
+      decodeScheduleWakeAttendedAnswer(
+        await wrong.request(
+          CLIENT_METHODS.scheduleWakeAttended,
+          encodeClientMessage({ bootId: WAKE_BOOT }),
+        ),
+      ),
+      { applied: false },
+    );
+  }
+  assert.deepEqual(await sendWakeRelease(booted), {
+    refused: "not_releasable",
+  });
+  assert.deepEqual((await sendWakeSet(booted, null)).scheduledStart, {
+    buildId: NEW_BUILD,
+    dueAtMs: WAKE_DUE,
+    attended: false,
+  });
+  const wrongBoot = "34".repeat(16);
+  assert.equal(
+    (await sendWakeSet(booted, null, wrongBoot)).scheduledStart,
+    undefined,
+  );
+  assert.deepEqual(await sendWakeRelease(booted, wrongBoot), {
+    refused: "not_releasable",
+  });
+  assert.deepEqual(await sendWakeRelease(booted), { released: true });
+  assert.deepEqual(await sendWakeRelease(booted), { refused: "used" });
+  assert.deepEqual(f.posts(), [
+    [BUILDS, { transition: "start", template_version_id: SOURCE }],
+    [BUILDS, { transition: "stop" }],
+  ]);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await assert.rejects(sendWakeSet(booted, WAKE_DUE), { code: CLIENT_REVOKED });
+});
+
+test("Schedule wake persistence fence reports the failed marker only to its TLS client", async () => {
+  // Exercise the attached request check before the sweep can close the socket.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const f = await wakeListener();
+  const owner = await f.dial();
+  const others = await Promise.all(
+    ["u1", "u2"].map(async (user) =>
+      dialClient(f.edge, await enroll(f.edge, user, WAKE_LABEL)),
+    ),
+  );
+  assert.deepEqual(await sendWakeSet(owner, WAKE_DUE), {
+    stored: true,
+    support: "available",
+  });
+  const file = join(f.stateDir, "schedule-wakes.json");
+  const persisted = await readFile(file, "utf8");
+  const reads = f.fake.seen.length;
+  await mkdir(`${file}.tmp`);
+  f.fire();
+  assert.ok(f.logs.includes("scheduleWake: state_write"));
+  // Removing the obstacle doesn't lift the in-process fence.
+  await rmdir(`${file}.tmp`);
+  const unavailable = {
+    stored: false,
+    support: "unavailable",
+    reason: "state_write",
+  };
+  assert.deepEqual(await sendWakeSet(owner, WAKE_DUE), {
+    ...unavailable,
+    lastWake: { dueAtMs: WAKE_DUE, outcome: "failed", code: "state_write" },
+  });
+  for (const other of others)
+    assert.deepEqual(await sendWakeSet(other, null), unavailable);
+  await assert.rejects(
+    owner.request(
+      CLIENT_METHODS.scheduleWakeAttended,
+      encodeClientMessage({ bootId: WAKE_BOOT }),
+    ),
+    { code: "state_write_failed" },
+  );
+  assert.deepEqual(await sendWakeRelease(owner), { refused: "failed" });
+  assert.equal(f.fake.seen.length, reads);
+  assert.deepEqual(f.posts(), []);
+  assert.equal(await readFile(file, "utf8"), persisted);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await assert.rejects(sendWakeSet(owner, WAKE_DUE), { code: CLIENT_REVOKED });
+});
+
+test("Schedule wake N1: a silent socket times out but a newer connection for that client fences the POST", async () => {
+  const f = await wakeListener();
+  const probing = deferred<void>();
+  const old = await f.dial(async (payload, signal) => {
+    decodeScheduleWakeProbe(payload);
+    probing.resolve();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return encodeClientMessage({});
+  });
+  await sendWakeSet(old, WAKE_DUE);
+  f.fire();
+  await probing.promise;
+  const recent = await f.dial();
+  await readyClient(recent);
+  f.advance(10_000);
+  await old.ended;
+  await f.done("client_online");
+  assert.equal(recent.isEnded, false);
+  await readyClient(recent);
+  assert.deepEqual(f.posts(), []);
+  assert.deepEqual((await sendWakeSet(recent, null)).lastWake, {
+    dueAtMs: WAKE_DUE,
+    outcome: "failed",
+    code: "client_online",
+    workspaceStatus: "stopped",
+  });
+});
+
+test("Schedule wake treats a valid unknown-method response as online", async () => {
+  const f = await wakeListener();
+  const old = await f.dial();
+  await sendWakeSet(old, WAKE_DUE);
+  f.fire();
+  await f.done("client_online");
+  assert.deepEqual(f.posts(), []);
+  assert.equal(old.isEnded, false);
+});
+
+test("Schedule wake N2: six seconds of reads plus one shared ten-second probe dispatch once; write deadline is separate", async () => {
+  const f = await wakeListener();
+  const probes: string[] = [];
+  const silent =
+    (id: string): MethodHandler =>
+    async (payload, signal) => {
+      decodeScheduleWakeProbe(payload);
+      probes.push(id);
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      return encodeClientMessage({});
+    };
+  const first = await f.dial(silent("first"));
+  const second = await f.dial(silent("second"));
+  const unrelated = await dialClient(
+    f.edge,
+    await enroll(f.edge, "u1", WAKE_LABEL),
+  );
+  await readyClient(unrelated);
+  await readyClient(second);
+  await sendWakeSet(first, WAKE_DUE);
+  const get = deferred<() => void>();
+  const post = deferred<() => void>();
+  f.replyTo.get = get.resolve;
+  f.replyTo.post = post.resolve;
+  f.deadlines.length = 0;
+  f.fire();
+  const finishGet = await get.promise;
+  assert.deepEqual(
+    f.deadlines.map(({ ms }) => ms),
+    [25_000],
+  );
+  f.advance(6_000);
+  finishGet();
+  await waitFor(() => probes.length === 2);
+  assert.deepEqual(new Set(probes), new Set(["first", "second"]));
+  assert.deepEqual(
+    f.deadlines.map(({ ms }) => ms),
+    [25_000, 10_000],
+  );
+  assert.deepEqual(
+    (
+      await first.request(
+        CLIENT_METHODS.coderApi,
+        encodeClientMessage({ op: "start", workspaceId: WS }),
+      )
+    ).json,
+    { ok: false, code: "coder_busy", effects: "none" },
+  );
+  f.advance(9_999);
+  assert.deepEqual(f.posts(), []);
+  f.advance(1);
+  const finishPost = await post.promise;
+  assert.deepEqual(f.posts(), [
+    [BUILDS, { transition: "start", template_version_id: SOURCE }],
+  ]);
+  assert.deepEqual(
+    f.deadlines.map(({ ms }) => ms),
+    [25_000, 10_000, 30_000],
+  );
+  await Promise.all([first.ended, second.ended]);
+  await readyClient(unrelated);
+  f.advance(10_000);
+  assert.equal(f.deadlines[0]!.controller.signal.aborted, true);
+  assert.equal(f.deadlines[2]!.controller.signal.aborted, false);
+  finishPost();
+  await f.done("queued");
+});
+
+test("Schedule wake N2: real pre-write and public read abort signals close held HTTPS reads", async () => {
+  const f = await wakeListener();
+  const publisher = await f.dial();
+  await sendWakeSet(publisher, WAKE_DUE);
+  for (const ms of [15_000, 25_000]) {
+    f.deadlines.length = 0;
+    const accepted = deferred<void>();
+    const closed = deferred<void>();
+    f.replyTo.get = (_send, res) => {
+      res.once("close", () => closed.resolve());
+      accepted.resolve();
+    };
+    if (ms === 15_000) {
+      const request = publisher.request(
+        CLIENT_METHODS.coderApi,
+        encodeClientMessage({ op: "get", workspaceId: WS }),
+      );
+      await accepted.promise;
+      assert.deepEqual(
+        f.deadlines.map((limit) => limit.ms),
+        [ms],
+      );
+      f.advance(ms);
+      await closed.promise;
+      assert.deepEqual((await request).json, {
+        ok: false,
+        code: "coder_unavailable",
+      });
+    } else {
+      // The lead is now past, as after an edge outage. The held workspace
+      // read itself must abort, without reaching the probe or a POST.
+      f.fire();
+      await accepted.promise;
+      assert.deepEqual(
+        f.deadlines.map((limit) => limit.ms),
+        [ms],
+      );
+      f.advance(ms);
+      await closed.promise;
+      await f.done("coder_unavailable");
+      assert.deepEqual(f.posts(), []);
+    }
+  }
+});
+
+test("Schedule wake N2: pre-write expiry during a probe still sends no POST", async () => {
+  const f = await wakeListener();
+  const probing = deferred<void>();
+  const peer = await f.dial(async (_payload, signal) => {
+    probing.resolve();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return encodeClientMessage({});
+  });
+  await sendWakeSet(peer, WAKE_DUE);
+  const get = deferred<() => void>();
+  f.replyTo.get = get.resolve;
+  f.deadlines.length = 0;
+  f.fire();
+  const finishGet = await get.promise;
+  f.advance(20_000);
+  finishGet();
+  await probing.promise;
+  f.advance(5_000);
+  await peer.ended;
+  await f.done("coder_unavailable");
+  assert.deepEqual(
+    f.deadlines.map(({ ms, controller }) => [ms, controller.signal.aborted]),
+    [
+      [25_000, true],
+      [10_000, false],
+    ],
+  );
+  assert.deepEqual(f.posts(), []);
+});
+
+test("Schedule wake startup prunes only after a successful registry read and keeps the attempt mark", async () => {
+  const f = await wakeListener();
+  const publisher = await f.dial();
+  await sendWakeSet(publisher, WAKE_DUE);
+  // The valid unknown-method response is a completed attempt with no write.
+  f.fire();
+  await f.done("client_online");
+  const wakesPath = join(f.stateDir, "schedule-wakes.json");
+  const registryPath = join(f.stateDir, "clients.json");
+  const original = await readFile(wakesPath, "utf8");
+  await f.edge.clients!.close();
+  await rename(registryPath, `${registryPath}.kept`);
+  const withoutRegistry = await f.reopen();
+  assert.ok(
+    f.logs.includes(
+      "client revocation check deferred: client registry unavailable",
+    ),
+  );
+  assert.equal(await readFile(wakesPath, "utf8"), original);
+  await withoutRegistry.clients!.close();
+  await rename(`${registryPath}.kept`, registryPath);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await f.reopen();
+  assert.deepEqual(JSON.parse(await readFile(wakesPath, "utf8")), {
+    version: 1,
+    clients: {},
+    attempts: { [WS]: WAKE_DUE },
+  });
+  assert.deepEqual(f.posts(), []);
+});
 
 test("coder.api is minor-gated and bound to the registry user, not the payload or tool host", async () => {
   const fake = await startCoderFake();
@@ -2304,6 +2822,39 @@ test("coder.api is minor-gated and bound to the registry user, not the payload o
 
   const writes = () =>
     fake.seen.filter((item) => item.path === BUILDS || item.path === EXTEND);
+  const configure = {
+    op: "prepare",
+    operation: "configure",
+    workspaceId: WS,
+    changes: { disk: "120" },
+  } as const;
+  const proposed = await call(configure);
+  assert.ok(proposed.ok);
+  state.evaluate = (version, inputs) =>
+    version === ACTIVE && inputs.disk === "120"
+      ? form(parameter("disk", "SECRET-CANARY", { diagnostics: [diagnostic] }))
+      : evaluate(version, inputs);
+  const refusal = { ok: false, code: "coder_form_error", effects: "none" };
+  const requests = [
+    configure,
+    { op: "apply", proposal: proposed.proposal },
+  ] as const;
+  const replies = await Promise.all(
+    requests.map((input) =>
+      owner.request(CLIENT_METHODS.coderApi, encodeClientMessage(input)),
+    ),
+  );
+  assert.deepEqual(
+    replies.map((reply) => reply.json),
+    [refusal, refusal],
+  );
+  assert.deepEqual(
+    requests.map((input, i) => decodeCoderClientAnswer(input, replies[i]!)),
+    [refusal, refusal],
+  );
+  assert.deepEqual(writes(), []);
+  state.evaluate = evaluate;
+
   const prepared = await call({
     op: "prepare",
     operation: "delete",
@@ -6518,7 +7069,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.22");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.23");
   assert.equal(fake.seen.length, 0);
 });
 

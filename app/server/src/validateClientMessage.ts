@@ -1685,6 +1685,9 @@ const REGISTRY = defineRegistry({
   loadArchivedSessions: fields({ requestId: STRING }),
   ping: fields({ id: STRING }),
   clientPresence: fields({ visible: BOOLEAN, focused: BOOLEAN }),
+  userInteraction: fields({}, {}, (msg) =>
+    Object.keys(msg).length === 1 ? null : "Unexpected interaction fields",
+  ),
   resolveObjectLinks: fields({ requestId: STRING, uris: STRING_ARRAY }),
   deleteSession: fields({ id: STRING }, { requestId: STRING }),
   archiveSession: fields(

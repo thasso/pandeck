@@ -104,6 +104,13 @@ failure, and explicit recovery reads.
   delete, an Initiative membership write and the knowledge link migration touch
   Tasks; each touch stamps the touched Tasks and the Initiatives holding them in
   one transaction.
+- `stateTopics.ts` has a read-only `onStateTopicCommitted` observer on the same
+  sink. It runs synchronously after a kernel report outside a transaction, not
+  for the open-transaction exception above. The Schedule release controller
+  samples background and Watch activity here so a short job cannot disappear
+  between debounced flushes. Observer failures are logged and do not change
+  reporting or prevent later observers. The observer publishes no events and
+  stamps no revisions.
 - A kernel publishes from reported ids only. A report adds its ids to the
   pending set and restarts a trailing debounce, even an empty report. The flush
   reads revisions for exactly the pending ids and walks them in first-report
