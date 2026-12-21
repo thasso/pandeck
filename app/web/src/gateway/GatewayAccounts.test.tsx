@@ -10,6 +10,13 @@
  * before the gateway answers, and never reaches the page's markup; each
  * refusal shows fixed text; an unconfirmed create closes the form, reloads
  * the list once and is never sent again. Every value is fake.
+ *
+ * Task-1617 PR2 W-T1..W-T5: a compatible row's Discover models posts its id
+ * with the CSRF header, says it is running, then shows the count with the
+ * chat caveat; each refusal shows its fixed text (keyless wording by the key
+ * state at request time); it is disabled without a base URL or while another
+ * discovery runs; every answer reloads the list once except
+ * `unknown_account`, which keeps the row.
  */
 import { act, StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -21,12 +28,14 @@ import {
   COMPAT_NETWORK_NOTE,
   COMPAT_SAVE_FAILED_TEXT,
 } from "./GatewayCompatDialog.tsx";
+import { DISCOVERY_FAILED_TEXT } from "./GatewayAccounts.tsx";
 import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 const KEY = "sk-fake-T1617-WEB-SENTINEL-0123456789";
 const REPLACEMENT_KEY = ["sk", "fake", "replacement", "222222"].join("-");
 const KEY_CLEARED_NOTICE = COMPAT_KEY_CLEARED_TEXT;
 const SAVE = "/api/accounts/compat/save";
+const DISCOVER = "/api/accounts/compat/test";
 
 const calls: { method: string; path: string; body?: unknown }[] = [];
 /** Each POST's path and its `x-gateway-ui` header. */
@@ -35,6 +44,9 @@ let accounts: unknown[] = [];
 /** How the next compatible save answers; by default it is accepted. */
 let saveAnswer: () => Promise<Response> = () =>
   Promise.resolve(json(200, { accountId: "openai-compatible-000000000009" }));
+/** How the next discovery answers; by default it finds two models. */
+let discoverAnswer: () => Promise<Response> = () =>
+  Promise.resolve(json(200, { models: 2 }));
 
 function json(status: number, body?: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -76,6 +88,8 @@ const fetchMock = vi.fn<typeof fetch>((input, init) => {
       return Promise.resolve(json(204));
     case SAVE:
       return saveAnswer();
+    case DISCOVER:
+      return discoverAnswer();
     default:
       return Promise.resolve(json(404));
   }
@@ -113,6 +127,7 @@ afterEach(() => {
   fetchMock.mockClear();
   saveAnswer = () =>
     Promise.resolve(json(200, { accountId: "openai-compatible-000000000009" }));
+  discoverAnswer = () => Promise.resolve(json(200, { models: 2 }));
   posts.length = 0;
   // V-W1 (e): no test left the key in the page's markup.
   if (document.body.innerHTML.includes(KEY))
@@ -291,9 +306,7 @@ test("V-W1 (a): compatible rows show the base URL, whether a key is stored and t
   expect(rows[1]).toContain("Key stored. 2 models.");
   expect(rows[2]).toContain("Loopback");
   expect(rows[2]).toContain("OpenAI-compatible, http://127.0.0.1:11434/v1");
-  expect(rows[2]).toContain(
-    "No key. No models yet: press Test in Pandeck Settings.",
-  );
+  expect(rows[2]).toContain("No key. No models yet: choose Discover models.");
   // Login rows keep their own actions; compatible rows offer Edit instead.
   expect(rows[0]).toContain("Reconnect");
   expect(rows[1]).toContain("Edit");
@@ -307,7 +320,11 @@ test("V-W1: the section and its Add are there with no accounts at all, and the f
   expect(document.body.textContent).toContain("No accounts yet");
   await openAdd();
   expect(dialog()?.textContent).toContain(COMPAT_NETWORK_NOTE);
-  expect(dialog()?.textContent).toContain("Press Test for it in Pandeck");
+  // W-T4: the new account's note names the page's own action.
+  expect(dialog()?.textContent).toContain(
+    "A new account has no models yet. Choose Discover models on its row to find them.",
+  );
+  expect(dialog()?.textContent).not.toContain("Pandeck Settings");
   act(() => view.root.unmount());
 });
 
@@ -688,5 +705,241 @@ test("V-W1 (g): an unconfirmed edit closes too and shows the fixed may-still-com
   expect(document.body.textContent).toContain(VAULT_WRITE_UNKNOWN_TEXT);
   expect(document.body.textContent).not.toContain("before adding it again");
   expect(saves()).toHaveLength(1);
+  act(() => view.root.unmount());
+});
+
+const discovers = () => calls.filter((c) => c.path === DISCOVER);
+const row = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>('[role="listitem"]')].find(
+    (node) => node.textContent?.startsWith(name),
+  );
+const menuItem = (label: string) =>
+  [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+    (node) => node.textContent === label,
+  );
+
+/** Opens the row's menu; returns its Discover models item. */
+async function discoverItem(name: string) {
+  await click(button(`More actions for ${name}`));
+  return menuItem("Discover models");
+}
+
+async function discoverOn(name: string) {
+  await click(await discoverItem(name));
+  for (let i = 0; i < 3; i++) await act(async () => {});
+}
+
+function held() {
+  let answer: (response: Response) => void = () => {};
+  discoverAnswer = () =>
+    new Promise<Response>((resolve) => {
+      answer = resolve;
+    });
+  return (response: Response) => answer(response);
+}
+
+test("W-T1: Discover models posts the id with the header, says it runs, then shows the count and reloads once", async () => {
+  accounts = [KEYED];
+  const view = await render();
+  const answer = held();
+  const before = listReads();
+  await discoverOn("Qwen");
+  expect(discovers()).toEqual([
+    { method: "POST", path: DISCOVER, body: { accountId: KEYED.id } },
+  ]);
+  expect(posts).toEqual([{ path: DISCOVER, csrf: "1" }]);
+  expect(row("Qwen")?.textContent).toContain("Discovering models…");
+  expect(row("Qwen")?.textContent).not.toContain("Key stored.");
+  expect(listReads()).toBe(before);
+  await act(async () => answer(json(200, { models: 3 })));
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  expect(row("Qwen")?.querySelector('[role="status"]')?.textContent).toBe(
+    "Discovered 3 models. This checks the model list, not a chat.",
+  );
+  expect(row("Qwen")?.textContent).not.toContain("Discovering models…");
+  expect(listReads()).toBe(before + 1);
+  expect(discovers()).toHaveLength(1);
+
+  // The singular form, and the next action on the row clears the result.
+  discoverAnswer = () => Promise.resolve(json(200, { models: 1 }));
+  await discoverOn("Qwen");
+  expect(row("Qwen")?.querySelector('[role="status"]')?.textContent).toBe(
+    "Discovered 1 model. This checks the model list, not a chat.",
+  );
+  expect(listReads()).toBe(before + 2);
+  await openEdit("Qwen");
+  expect(row("Qwen")?.querySelector('[role="status"]')).toBeNull();
+  act(() => view.root.unmount());
+});
+
+test("W-T2: each refusal shows its fixed text, never the gateway's; an unknown one the generic text", async () => {
+  const cases: Array<[number, string | undefined, string]> = [
+    [
+      502,
+      "compat_unreachable",
+      "The gateway's network cannot reach this endpoint (no DNS answer, no route or no connection). Check that the gateway host can reach it.",
+    ],
+    [
+      502,
+      "compat_tls",
+      "The gateway reached the endpoint but could not establish a trusted HTTPS connection.",
+    ],
+    [422, "compat_rejected", "The endpoint refused the API key."],
+    [
+      502,
+      "compat_not_found",
+      "The endpoint has no model list at this base URL. Check the path, usually ending in /v1.",
+    ],
+    [
+      502,
+      "compat_failed",
+      "The endpoint answered, but not with a usable model list.",
+    ],
+    [502, "compat_timeout", "The endpoint did not finish answering in time."],
+    [
+      422,
+      "compat_invalid_models",
+      "The endpoint's model list is too long or malformed, so the gateway kept nothing.",
+    ],
+    [
+      422,
+      "compat_credential_echo",
+      "The endpoint's answer contained the API key; the gateway kept nothing.",
+    ],
+    [
+      422,
+      "compat_key_missing",
+      "The gateway has no usable key for this account. Edit it and enter the key again.",
+    ],
+    [
+      400,
+      "compat_invalid_url",
+      "Add a base URL to this account before discovering models.",
+    ],
+    [
+      409,
+      "compat_stale",
+      "The account changed during discovery. Choose Discover models again.",
+    ],
+    [
+      503,
+      "vault_locked",
+      "The gateway's vault is locked, so it cannot read the key. Ask its operator to unlock it.",
+    ],
+    [503, "vault_unavailable", VAULT_WRITE_UNKNOWN_TEXT],
+    [
+      409,
+      "integration_busy",
+      "Another change to your OpenAI-compatible accounts is still running. Try again.",
+    ],
+    [
+      401,
+      "signed_out",
+      "Your session ended. Reload the page and sign in again.",
+    ],
+    [503, "unavailable", DISCOVERY_FAILED_TEXT],
+    [400, "bad_request", DISCOVERY_FAILED_TEXT],
+    [403, "forbidden", DISCOVERY_FAILED_TEXT],
+    [500, "constructor", DISCOVERY_FAILED_TEXT],
+    [500, "something_new", DISCOVERY_FAILED_TEXT],
+    [502, undefined, DISCOVERY_FAILED_TEXT],
+  ];
+  expect(DISCOVERY_FAILED_TEXT).toBe(
+    "Models could not be discovered. Try again.",
+  );
+  accounts = [KEYED];
+  const view = await render();
+  for (const [status, error, expected] of cases) {
+    discoverAnswer = () =>
+      Promise.resolve(
+        json(status, {
+          ...(error ? { error } : {}),
+          message: "GATEWAY-TEXT-T1617",
+        }),
+      );
+    await discoverOn("Qwen");
+    const note = row("Qwen")?.querySelector('[role="alert"]')?.textContent;
+    expect(note, String(error)).toBe(expected);
+    expect(row("Qwen")?.querySelector('[role="status"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("GATEWAY-TEXT-T1617");
+  }
+  expect(discovers()).toHaveLength(cases.length);
+  act(() => view.root.unmount());
+});
+
+test("W-T2: compat_rejected on a row keyless at request time shows the keyless text, even after the reload says keyed", async () => {
+  accounts = [KEYLESS];
+  const view = await render();
+  discoverAnswer = () => {
+    // The account gained a key while the discovery ran.
+    accounts = [
+      { ...KEYLESS, endpoint: { ...KEYLESS.endpoint, apiKeyConfigured: true } },
+    ];
+    return Promise.resolve(json(422, { error: "compat_rejected" }));
+  };
+  await discoverOn("Loopback");
+  expect(row("Loopback")?.textContent).toContain("Key stored.");
+  expect(row("Loopback")?.querySelector('[role="alert"]')?.textContent).toBe(
+    "The endpoint refused the request. If it needs an API key, edit the account to add one.",
+  );
+  act(() => view.root.unmount());
+});
+
+test("W-T3: Discover models is disabled without a base URL and while another discovery runs", async () => {
+  const noUrl = {
+    ...KEYLESS,
+    id: "openai-compatible-00000000000c",
+    name: "Draft",
+    endpoint: { ...KEYLESS.endpoint, baseUrl: "" },
+  };
+  accounts = [KEYED, KEYLESS, noUrl];
+  const view = await render();
+  const empty = await discoverItem("Draft");
+  expect(empty?.getAttribute("aria-disabled")).toBe("true");
+  await act(async () => empty!.click());
+  expect(discovers()).toHaveLength(0);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  });
+
+  const answer = held();
+  await discoverOn("Qwen");
+  expect(discovers()).toHaveLength(1);
+  for (const name of ["Loopback", "Qwen"]) {
+    const item = await discoverItem(name);
+    expect(item?.getAttribute("aria-disabled"), name).toBe("true");
+    await act(async () => item!.click());
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+  }
+  expect(discovers()).toHaveLength(1);
+  await act(async () => answer(json(200, { models: 2 })));
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  const after = await discoverItem("Loopback");
+  expect(after?.getAttribute("aria-disabled")).toBeNull();
+  act(() => view.root.unmount());
+});
+
+test("W-T5: unknown_account keeps the row with its text and reloads nothing; any other refusal reloads once", async () => {
+  accounts = [KEYED];
+  const view = await render();
+  discoverAnswer = () =>
+    Promise.resolve(json(404, { error: "unknown_account" }));
+  const before = listReads();
+  await discoverOn("Qwen");
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  expect(listReads()).toBe(before);
+  expect(row("Qwen")).toBeDefined();
+  expect(row("Qwen")?.querySelector('[role="alert"]')?.textContent).toBe(
+    "The gateway no longer has this account. Reload the page.",
+  );
+
+  discoverAnswer = () =>
+    Promise.resolve(json(502, { error: "compat_unreachable" }));
+  await discoverOn("Qwen");
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  expect(listReads()).toBe(before + 1);
+  expect(discovers()).toHaveLength(2);
   act(() => view.root.unmount());
 });

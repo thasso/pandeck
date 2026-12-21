@@ -50,6 +50,7 @@ import {
   revokeMcpConnection,
   describeMcpAuthorization,
   decideMcpAuthorization,
+  discoverCompatModels,
   lookupEnrollment,
   mintMcpToken,
   removeAccount,
@@ -65,6 +66,7 @@ import {
   startGithubConnect,
   startGoogleConnect,
   startSlackConnect,
+  GatewayApiError,
 } from "./gatewayApi.ts";
 import {
   GatewayEnrollApproval,
@@ -451,7 +453,9 @@ export function GatewayApp({
     reload: reloadClients,
   };
   // Every answer reloads the list once, a refusal or an unconfirmed save
-  // too: the page shows what the gateway holds, never a guess.
+  // too: the page shows what the gateway holds, never a guess. The one
+  // exception is a discovery refused as `unknown_account` (Task-1617 R7):
+  // that row stays, with its text, until the page or another action reloads.
   const remove = useCallback(
     (accountId: string) => removeAccount(accountId).finally(reloadAccounts),
     [reloadAccounts],
@@ -459,6 +463,22 @@ export function GatewayApp({
   const saveCompat = useCallback(
     (request: GatewayUiCompatSaveRequest) =>
       saveCompatAccount(request).finally(reloadAccounts),
+    [reloadAccounts],
+  );
+  const discoverCompat = useCallback(
+    (accountId: string) =>
+      discoverCompatModels(accountId).then(
+        (answer) => {
+          reloadAccounts();
+          return answer;
+        },
+        (err: unknown) => {
+          const gone =
+            err instanceof GatewayApiError && err.code === "unknown_account";
+          if (!gone) reloadAccounts();
+          throw err;
+        },
+      ),
     [reloadAccounts],
   );
 
@@ -514,7 +534,7 @@ export function GatewayApp({
         state={page}
         onSignOut={signOut}
         signingOut={signingOut}
-        accounts={{ accounts, login, remove, saveCompat }}
+        accounts={{ accounts, login, remove, saveCompat, discoverCompat }}
         atlassian={{
           status: atlassian,
           save: saveAtlassian,

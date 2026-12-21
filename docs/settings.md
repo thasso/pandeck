@@ -1254,14 +1254,15 @@ The gateway's own web page (Task-1617, `docs/workers.md` "The gateway's sign-in
 and UI") manages the same accounts for its signed-in user: add (name, base URL,
 optional key, thinking control), edit (base URL, replace or remove the key,
 thinking control) and remove, with the same rules. Those changes reach this
-server like any other gateway change. The page has no Test yet, so an account
-added there has no models until Test in these Settings discovers them. Either
-way the gateway, not this server, calls the endpoint: it must be reachable from
-the gateway's host, which may differ from this server's. The gateway reaches
-what its host reaches, and Pandeck adds no address restriction. A company LLM
-gateway reachable only from the company's devbox network, for example, works
-from a gateway on that network; a cloud gateway outside it needs DNS or a route
-to it first, an operator prerequisite outside Pandeck.
+server like any other gateway change. Its Discover models action has the gateway
+read the account's models for the page, as Test here does; either one stores
+them for every client. Either way the gateway, not this server, calls the
+endpoint: it must be reachable from the gateway's host, which may differ from
+this server's. The gateway reaches what its host reaches, and Pandeck adds no
+address restriction. A company LLM gateway reachable only from the company's
+devbox network, for example, works from a gateway on that network; a cloud
+gateway outside it needs DNS or a route to it first, an operator prerequisite
+outside Pandeck.
 
 When the server sees an edit, a discovery result or a rename, it updates the
 account's pi runtime, including one a running session or one-shot already holds.

@@ -277,8 +277,8 @@ export function GatewayCompatDialog({
           </Field>
           {editing ? null : (
             <p className="text-sm text-muted-foreground">
-              A new account has no models yet. Press Test for it in Pandeck
-              Settings to discover them.
+              A new account has no models yet. Choose Discover models on its row
+              to find them.
             </p>
           )}
           {error ? <ErrorNote message={error} /> : null}
