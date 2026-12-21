@@ -99,6 +99,13 @@ import {
   type GithubIssueTarget,
 } from "./githubIssueEvidence.ts";
 import {
+  GITHUB_ISSUE_COMMENTS,
+  collectGithubIssueComments,
+  githubIssueCommentRefuse,
+  type GithubIssueComment,
+  type GithubIssueCommentTarget,
+} from "./githubIssueCommentEvidence.ts";
+import {
   applyMarkReady,
   applyReviewThreadResolution,
   commentPullRequest,
@@ -3085,6 +3092,51 @@ export async function githubIssueState(
       githubIssueRefuse,
     ),
     target,
+  );
+}
+
+/**
+ * Every comment of one GitHub issue (`githubIssueCommentEvidence.ts`), on
+ * `config` with no fallback to another route, no other read and no tool
+ * tag: the repository read `GITHUB_ISSUE_COMMENTS` with exactly `owner`,
+ * `name`, `number` and `after`, one page after another (at most ten), each
+ * as {@link githubGraphqlEvidenceRead} sends it, so a failure, a refusal or
+ * a guard's throw leaves every later page unsent. Every page must prove
+ * that issue with exactly `target.nodeId`; a page with `errors` counts for
+ * nothing. `observe` gets the first page's proven issue once, before its
+ * comments are parsed (`collectGithubIssueComments`). A refusal is a
+ * `GithubIssueRefusal` or `GithubIssueCommentRefusal`, a provider failure
+ * THROWS as from `githubRequest`.
+ */
+export async function githubIssueComments(
+  config: GithubApiConfig,
+  target: GithubIssueCommentTarget,
+  options: GithubThreadReadOptions,
+  observe?: (issue: GithubIssueObservation) => void,
+): Promise<GithubIssueComment[]> {
+  return collectGithubIssueComments(
+    async (after) => {
+      const answer = await githubGraphqlEvidenceRead(
+        config,
+        GITHUB_ISSUE_COMMENTS,
+        {
+          owner: target.owner,
+          name: target.repo,
+          number: target.number,
+          after,
+        },
+        options,
+        githubIssueCommentRefuse,
+      );
+      return githubGraphqlDataOr(
+        answer.body,
+        answer.exhausted,
+        answer.retryAt,
+        githubIssueCommentRefuse,
+      );
+    },
+    target,
+    observe,
   );
 }
 
