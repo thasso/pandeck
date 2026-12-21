@@ -325,6 +325,7 @@ export const kbWriteTool = defineAgentTool<{
 }>({
   name: "kb_write",
   label: "KB: Write",
+  searchHint: "knowledge base kb write save create new file",
   description:
     "Create or replace one file in the KB (the user's Git-backed knowledge folder), committed to its Git history. Markdown is the default for knowledge: notes, briefs, plans, decisions, project context; frontmatter is optional (`title`, `tags`, `summary` are what search shows). A binary file goes in by copying a session attachment (sourceAttachmentId — the bytes never pass through your context) or as base64. Organize by folder (general, per project, per task) and reuse existing files found with kb_search instead of starting duplicates. Link other KB files as pa://knowledge/<path> and tasks, projects and sessions as pa://task/<id> etc.; titles resolve when shown. Never store secrets, credentials, or raw sensitive message bodies; say where a fact came from and mark uncertain facts as uncertain. A short atomic preference or fact from an explicit 'remember this' belongs in Memory, not here. Ask first when the target file is ambiguous, a new fact conflicts with an existing one, or the change rewrites broad content. A file the user has edited without committing is refused: ask them to commit or discard it first.",
   parameters: {
