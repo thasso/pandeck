@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdirSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import type { PullRequestInventoryItem } from "@assistant/shared";
+import {
+  listPullRequestFollows,
+  observePullRequestFollows,
+  pullRequestFollowsPathForTests,
+  resetPullRequestFollowsForTests,
+} from "./pullRequestFollows.ts";
 import {
   readPullRequestInventorySnapshot,
   resetPullRequestInventorySnapshotForTests,
@@ -387,7 +394,8 @@ test("the checkout answers at once and leaves the inventory rebuild running behi
   }
 });
 
-async function postRepliesSeen(
+async function postPullRequestAction(
+  action: "replies-seen" | "unfollow",
   body: unknown,
 ): Promise<{ status: number; body: unknown }> {
   const { Readable } = await import("node:stream");
@@ -413,11 +421,48 @@ async function postRepliesSeen(
   await handlePullRequestApi(
     req,
     res,
-    new URL("http://localhost/api/pull-requests/replies-seen"),
+    new URL(`http://localhost/api/pull-requests/${action}`),
     () => ({ "content-type": "application/json" }),
   );
   return { status, body: JSON.parse(text) as unknown };
 }
+
+test("unfollow answers an error when the follow file cannot be written", async () => {
+  resetPullRequestFollowsForTests();
+  const identity = {
+    projectId: "pa",
+    provider: "forgejo" as const,
+    repositoryKey: "acme/pa",
+    number: 7,
+  };
+  try {
+    const pull = { ...item(), mine: false, reviewRequested: true };
+    observePullRequestFollows([
+      { identity, repoWebUrl: pull.repoWebUrl, pull, viewer: undefined, at: 1 },
+    ]);
+    const before = listPullRequestFollows();
+    assert.equal(before.length, 1);
+    const tmp = `${pullRequestFollowsPathForTests()}.tmp`;
+    mkdirSync(tmp);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      assert.deepEqual(await postPullRequestAction("unfollow", identity), {
+        status: 500,
+        body: { error: "Could not save the unfollow; still following." },
+      });
+      assert.deepEqual(listPullRequestFollows(), before);
+      assert.equal(hoisted.provider.mock.calls.length, 0);
+    } finally {
+      rmSync(tmp, { recursive: true });
+      warn.mockRestore();
+    }
+  } finally {
+    resetPullRequestFollowsForTests();
+  }
+});
+
+const postRepliesSeen = (body: unknown) =>
+  postPullRequestAction("replies-seen", body);
 
 test("replies-seen validates the head and ids before recording anything", async () => {
   const identity = {

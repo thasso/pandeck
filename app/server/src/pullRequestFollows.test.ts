@@ -100,6 +100,33 @@ function cleanDir(): void {
     if (name.startsWith(basename(path))) rmSync(`${dir}/${name}`);
 }
 
+function withBlockedWrite(run: () => void): void {
+  // Fail the real writer before it can touch the last good file.
+  const tmp = `${path}.tmp`;
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  mkdirSync(tmp);
+  try {
+    run();
+  } finally {
+    rmSync(tmp, { recursive: true });
+    warn.mockRestore();
+  }
+}
+
+function seedUnfollow(number: number): void {
+  observe(number, { reviewRequested: true }, 1_000);
+  assert.equal(unfollowPullRequest(identity(number), "me", 1_500), true);
+}
+
+function followsOldRequest(number: number, at: number): boolean {
+  return followsPullRequest(
+    identity(number),
+    pull(number, { reviewRequested: true }),
+    "me",
+    at,
+  );
+}
+
 // The tests' read times are small numbers; a clock near them keeps the 90-day
 // unfollow retention from sweeping their tombstones as ancient.
 beforeEach(() => {
@@ -222,6 +249,134 @@ test("the unfollow survives a restart", () => {
   unloadPullRequestFollowsForTests();
   observe(12, { viewerReview: reviewed("R1") }, 2_000);
   assert.equal(listPullRequestFollows().length, 0);
+});
+
+test("a failed unfollow throws and leaves the follow active", () => {
+  observe(1, { reviewRequested: true });
+  const before = listPullRequestFollows();
+  withBlockedWrite(() => {
+    assert.throws(() => unfollowPullRequest(identity(1), "me", 1_500), {
+      message: "Could not save the unfollow; still following.",
+    });
+    assert.deepEqual(listPullRequestFollows(), before);
+    assert.equal(followsPullRequest(identity(1), pull(1), "me", 2_000), true);
+  });
+});
+
+test("a failed observation neither starts a follow nor updates an existing one", () => {
+  observe(1, { reviewRequested: true });
+  const before = listPullRequestFollows();
+  withBlockedWrite(() => {
+    observe(2, { reviewRequested: true });
+    observe(1, { title: "A newer title" }, 2_000);
+    assert.deepEqual(listPullRequestFollows(), before);
+  });
+});
+
+test("a failed retirement leaves the follow in place until retirement succeeds", () => {
+  observe(1, { reviewRequested: true });
+  const before = listPullRequestFollows();
+  const retirements = [{ identity: identity(1), readAt: 2_000 }];
+  withBlockedWrite(() => {
+    retirePullRequestFollows(retirements);
+    assert.deepEqual(listPullRequestFollows(), before);
+  });
+  retirePullRequestFollows(retirements);
+  unloadPullRequestFollowsForTests();
+  assert.deepEqual(listPullRequestFollows(), []);
+});
+
+test("a failed observation does not update the unfollow request flag or read time", () => {
+  seedUnfollow(1);
+  const probe = (at: number) => ({
+    oldRequest: followsOldRequest(1, at),
+    // This review was new as of a read between the unfollow and the failed
+    // observation. Advancing seenAt on failure would incorrectly suppress it.
+    newReview: followsPullRequest(
+      identity(1),
+      pull(1, { viewerReview: reviewed("R1", "me", 1_600) }),
+      "me",
+      1_800,
+    ),
+  });
+  const before = probe(1_900);
+  assert.deepEqual(before, { oldRequest: false, newReview: true });
+  let afterFailure: ReturnType<typeof probe> | undefined;
+  withBlockedWrite(() => {
+    observe(1, {}, 2_000);
+    afterFailure = probe(2_100);
+  });
+  observe(2, { reviewRequested: true }, 2_200);
+  unloadPullRequestFollowsForTests();
+  assert.deepEqual([afterFailure, probe(2_300)], [before, before]);
+});
+
+test("a failed follow restart leaves the unfollow in place", () => {
+  seedUnfollow(1);
+  withBlockedWrite(() => {
+    observe(1, { viewerReview: reviewed("R1", "me", 1_600) }, 2_000);
+    assert.equal(followsOldRequest(1, 2_100), false);
+    assert.deepEqual(listPullRequestFollows(), []);
+  });
+  observe(1, { viewerReview: reviewed("R1", "me", 1_600) }, 2_000);
+  assert.deepEqual(
+    listPullRequestFollows().map(({ number }) => number),
+    [1],
+  );
+});
+
+test("a failed retention sweep does not forget an expired unfollow", () => {
+  seedUnfollow(1);
+  vi.setSystemTime(1_500 + 90 * 24 * 60 * 60_000 + 1);
+  withBlockedWrite(() => {
+    observe(2, {}, 2_000); // Not eligible; only the sweep would write.
+    assert.equal(followsOldRequest(1, 2_100), false);
+  });
+});
+
+test("a failed retirement does not forget an unfollow, even after a later write", () => {
+  seedUnfollow(1);
+  let afterFailure: boolean | undefined;
+  withBlockedWrite(() => {
+    retirePullRequestFollows([{ identity: identity(1), readAt: 2_000 }]);
+    afterFailure = followsOldRequest(1, 2_100);
+  });
+  observe(2, { reviewRequested: true }, 2_200);
+  unloadPullRequestFollowsForTests();
+  assert.deepEqual([afterFailure, followsOldRequest(1, 2_300)], [false, false]);
+});
+
+test("a later write persists neither a failed unfollow nor a failed new follow", () => {
+  observe(1, { reviewRequested: true });
+  observe(2, { reviewRequested: true });
+  const before = readFileSync(path);
+  let failure: unknown;
+  withBlockedWrite(() => {
+    try {
+      unfollowPullRequest(identity(1), "me", 1_500);
+    } catch (error) {
+      failure = error;
+    }
+    observe(3, { reviewRequested: true }, 2_000);
+    assert.deepEqual(readFileSync(path), before);
+  });
+
+  // Do not reload before writing: leaked changes would go into the same file.
+  observe(4, { reviewRequested: true }, 2_200);
+  unloadPullRequestFollowsForTests();
+  assert.deepEqual(
+    listPullRequestFollows().map(({ number }) => number),
+    [1, 2, 4],
+  );
+  assert.ok(failure instanceof Error);
+});
+
+test("restarting after a failed write reads the last good file", () => {
+  observe(1, { reviewRequested: true });
+  const before = listPullRequestFollows();
+  withBlockedWrite(() => observe(2, { reviewRequested: true }, 2_000));
+  unloadPullRequestFollowsForTests();
+  assert.deepEqual(listPullRequestFollows(), before);
 });
 
 test("a follow of another account stays dormant, never shown to this one", () => {
@@ -368,6 +523,23 @@ test("a newer format is left untouched and the store goes read-only", () => {
   observe(16, { reviewRequested: true });
   // Memory follows it for this process; the file is not overwritten.
   assert.equal(listPullRequestFollows().length, 1);
+  assert.equal(readFileSync(path, "utf8"), newer);
+});
+
+test("a read-only store allows automatic retirement but refuses a user's unfollow", () => {
+  mkdirSync(dirname(path), { recursive: true });
+  const newer = JSON.stringify({ version: 3, follows: [], somethingNew: true });
+  writeFileSync(path, newer);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  observe(16, { reviewRequested: true });
+  const before = listPullRequestFollows();
+  assert.equal(unfollowPullRequest(identity(16), "other", 1_500), false);
+  assert.throws(() => unfollowPullRequest(identity(16), "me", 1_500), {
+    message: "Follow records are read-only; still following.",
+  });
+  assert.deepEqual(listPullRequestFollows(), before);
+  retirePullRequestFollows([{ identity: identity(16), readAt: 2_000 }]);
+  assert.deepEqual(listPullRequestFollows(), []);
   assert.equal(readFileSync(path, "utf8"), newer);
 });
 

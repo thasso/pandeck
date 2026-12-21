@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdirSync, rmSync } from "node:fs";
 import { afterEach, test, vi } from "vitest";
 import type { PullRequestInventoryItem } from "@assistant/shared";
 import {
@@ -21,6 +22,7 @@ import {
 import {
   listPullRequestFollows,
   observePullRequestFollows,
+  pullRequestFollowsPathForTests,
   resetPullRequestFollowsForTests,
 } from "./pullRequestFollows.ts";
 import {
@@ -775,6 +777,91 @@ test("unfollow drops the record and, without a provider read, the items only it 
   );
   stopPullRequestInventorySync();
   resetPullRequestFollowsForTests();
+});
+
+test("a failed unfollow leaves the snapshot alone and the in-flight build current", async () => {
+  resetPullRequestFollowsForTests();
+  const identity = {
+    projectId: "pa",
+    provider: "forgejo" as const,
+    repositoryKey: "acme/pa",
+    number: 7,
+  };
+  const followed: PullRequestInventoryItem = {
+    ...item("pa", 7),
+    mine: false,
+    followed: { since: 1, reasons: ["review-requested"], unlisted: true },
+  };
+  const stored: PullRequestInventorySnapshot = {
+    version: 1,
+    builtAt: 1,
+    projects: { pa: { items: [followed], fetchedAt: 1 } },
+  };
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const currents: Array<() => boolean> = [];
+  const write = vi.fn();
+  setPullRequestInventorySyncOperationsForTests({
+    async build(current) {
+      currents.push(current);
+      if (currents.length === 1) await gate;
+      return { items: [followed], projectIds: ["pa"], failedProjectIds: [] };
+    },
+    read: () => stored,
+    write,
+    now: () => 2,
+  });
+  const refresh = refreshPullRequestInventorySnapshot();
+  try {
+    await vi.waitFor(() => assert.equal(currents.length, 1));
+    assert.equal(currents[0]?.(), true);
+    observePullRequestFollows([
+      {
+        identity,
+        repoWebUrl: followed.repoWebUrl,
+        pull: { ...followed, reviewRequested: true },
+        viewer: undefined,
+        at: 1,
+      },
+    ]);
+    const before = listPullRequestFollows();
+    assert.equal(before.length, 1);
+    const tmp = `${pullRequestFollowsPathForTests()}.tmp`;
+    mkdirSync(tmp);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      assert.throws(
+        () => unfollowPullRequestInInventory(identity),
+        /still following/,
+      );
+      assert.equal(currents[0]?.(), true);
+      assert.equal(write.mock.calls.length, 0);
+      assert.deepEqual(listPullRequestFollows(), before);
+    } finally {
+      rmSync(tmp, { recursive: true });
+      warn.mockRestore();
+    }
+  } finally {
+    release();
+    try {
+      await refresh;
+    } finally {
+      resetPullRequestInventorySyncForTests();
+      resetPullRequestFollowsForTests();
+    }
+  }
+  assert.equal(currents.length, 1);
+  assert.deepEqual(write.mock.calls, [
+    [
+      {
+        version: 1,
+        builtAt: 2,
+        projects: { pa: { items: [followed], fetchedAt: 2 } },
+      },
+    ],
+  ]);
 });
 
 /* ------------------------- A2-fix-1 regressions ------------------------- */

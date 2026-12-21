@@ -169,8 +169,9 @@ export async function checkoutPullRequestFromView(
 
 /**
  * Stop following one pull request (`docs/pull-requests.md#follows`). Local to
- * the server — no provider is asked — and it answers with whether there was a
- * follow to drop; the inventory snapshot already reflects it.
+ * the server: no provider is asked. On success it answers whether there was a
+ * follow to drop, and the snapshot already reflects it. If the server cannot
+ * record the unfollow, this throws and the follow stays in place.
  */
 export async function unfollowPullRequestFromView(
   request: PullRequestUnfollowRequest,

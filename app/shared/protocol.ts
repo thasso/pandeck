@@ -6703,7 +6703,7 @@ export interface PullRequestViewCheckoutRequest {
 export type PullRequestUnfollowRequest = PullRequestViewCheckoutRequest;
 
 export interface PullRequestUnfollowResponse {
-  /** False when there was no follow to drop. */
+  /** False when there was no follow to drop. An unwritable unfollow answers an error instead. */
   unfollowed: boolean;
 }
 

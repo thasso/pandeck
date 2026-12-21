@@ -2150,7 +2150,9 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   the unfollow, and an older or the same review, prove nothing. The snapshot is
   rewritten at once with no provider read: an item only the follow kept
   (unlisted, or listed for nobody but your old review) leaves, any other loses
-  `followed`; then the epoch is bumped and a rebuild requested.
+  `followed`; then the epoch is bumped and a rebuild requested. If the server
+  cannot write the unfollow, it answers an error and leaves the follow, snapshot
+  and epoch unchanged.
 - **Account scope.** "You" on GitHub are the login `currentGithubViewerLogin`
   proves now — the source that binds your review evidence on every answer (see
   [Your own review](#your-own-review)). Records and unfollows are keyed by
@@ -2265,6 +2267,12 @@ Reading never crashes the build and never wipes data:
   `follows.json.corrupt-<ms>` first, the readable entries kept and rewritten; if
   the copy fails the store stays read-only;
 - a NEWER `version`: left untouched, read-only for this process.
+
+On a writable store, updates to follows and unfollow entries reach memory only
+once the file holds them. If a write fails, a later write does not carry the
+failed change. The next build derives observations and retirements again. On a
+read-only store, builds can still apply automatic changes in memory for this
+process, but nothing is written and user unfollows are refused.
 
 ### Your own review
 
