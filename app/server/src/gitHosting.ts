@@ -2649,6 +2649,9 @@ async function githubHostedPulls(
       : {}),
     ...(pull.isDraft === true ? { draft: true } : {}),
     ...updatedAtFragment(pull.updatedAt),
+    ...(Array.isArray(pull.latestOpinionatedReviews?.nodes)
+      ? { review: reviewFromGithubGraphql(pull) }
+      : {}),
     viewerReview: githubViewerReview(pull, login),
   }));
 }

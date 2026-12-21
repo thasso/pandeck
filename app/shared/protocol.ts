@@ -6066,6 +6066,8 @@ export interface HostedPullRequest {
   teamReviewRequests?: string[];
   draft?: boolean;
   updatedAt?: number;
+  /** GitHub aggregate review from the same node as {@link viewerReview}, if read with the list. */
+  review?: WorktreePullRequestReview;
   /**
    * The authenticated user's OWN reviews. Absent = no such evidence was read
    * (e.g. Forgejo does not read it for your own pull requests), which is
@@ -6273,21 +6275,23 @@ export interface PullRequestInventoryItem {
   baseBranch: string;
   author?: string;
   /**
-   * Opened by the authenticated user. False when the identity is unknown — and
-   * a merged/closed cleanup-queue entry is derived from the local branch rather
-   * than from the open-PR list, so it can no longer state this either.
+   * Opened by the authenticated user. On GitHub, false unless the open-list
+   * answer names the login proven now. Merged and closed rows have no witness.
    */
   mine: boolean;
   /**
-   * The authenticated user's review was requested DIRECTLY (open pull requests
-   * only). A request to one of your teams is {@link teamReviewRequests}.
+   * The authenticated user's review was requested directly. A request to one
+   * of your teams is {@link teamReviewRequests}. On GitHub, false unless the
+   * open-list answer names the login proven now, or the current account's
+   * follow record says it was requested on a last-known row.
    */
   reviewRequested: boolean;
-  /** You are an assignee (open pull requests only). */
+  /** You are an assignee. On GitHub, absent unless read as the proven current login. */
   assignedToMe?: boolean;
   /**
-   * Your teams whose review was requested (open pull requests only). Absent =
-   * unknown: team membership could not be read, which is not "no team".
+   * Your teams whose review was requested (open pull requests only). Absent
+   * means unknown, not "no team": membership could not be read, or on GitHub
+   * the open-list answer does not name the login proven now.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
@@ -6301,8 +6305,9 @@ export interface PullRequestInventoryItem {
   /** Combined CI status for the pull request's head commit. */
   ci?: WorktreeCiStatus;
   /**
-   * Review state, read only for an OPEN pull request. AGGREGATE: your own
-   * change request counts here too; {@link viewerReview} tells it apart.
+   * Aggregate review state for an open pull request. Your own change request
+   * counts here too; {@link viewerReview} tells it apart. On GitHub this comes
+   * from the same list answer as your review when available.
    */
   review?: WorktreePullRequestReview;
   /**

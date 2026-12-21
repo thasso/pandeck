@@ -22,7 +22,10 @@ import type {
 import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
 import { currentGithubViewerLogin } from "./githubSettings.ts";
-import { bindGithubViewerReviews } from "./githubViewerReview.ts";
+import {
+  bindGithubViewerReviews,
+  bindGithubViewerSelection,
+} from "./githubViewerReview.ts";
 import { currentForgejoViewerLogin } from "./forgejoSettings.ts";
 import { bindForgejoViewerReviews } from "./forgejoViewerReview.ts";
 import { bindFollowsToViewer } from "./pullRequestFollows.ts";
@@ -98,12 +101,10 @@ export function writePullRequestInventorySnapshot(
 
 /**
  * Flatten the per-project cache while retaining the oldest source timestamp.
- * Every answer the client sees passes here, so this is where your review
- * evidence, your follows and replies to you are bound to the identity
- * configured NOW (`bindGithubViewerReviews`, `bindForgejoViewerReviews`,
- * `bindFollowsToViewer`, `bindViewerReplies`): the file keeps what was read,
- * the answer drops what another identity read or follows, and marks the
- * replies you have read.
+ * Bind viewer-relative facts to the current identity on every answer. The
+ * file keeps what was read. Resolve follows and row membership using the raw
+ * flags first, then bind GitHub selection before review binding can drop the
+ * list's login witness.
  */
 export function pullRequestInventoryResponse(
   snapshot: PullRequestInventorySnapshot,
@@ -116,17 +117,16 @@ export function pullRequestInventoryResponse(
   ) => string | null = currentForgejoViewerLogin,
 ): Omit<Extract<PullRequestInventoryResponse, { status: "ready" }>, "sync"> {
   const projects = Object.values(snapshot.projects);
+  const followed = bindFollowsToViewer(
+    projects.flatMap((project) => project.items),
+    viewerLoginFor,
+  );
+  const selected = bindGithubViewerSelection(followed, viewerLoginFor);
   return {
     status: "ready",
     items: bindViewerReplies(
       bindForgejoViewerReviews(
-        bindGithubViewerReviews(
-          bindFollowsToViewer(
-            projects.flatMap((project) => project.items),
-            viewerLoginFor,
-          ),
-          viewerLoginFor,
-        ),
+        bindGithubViewerReviews(selected, viewerLoginFor),
         forgejoLoginFor,
       ),
       viewerLoginFor,

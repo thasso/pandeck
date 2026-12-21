@@ -2061,21 +2061,25 @@ the worktree surfaces, so an open worktree page and the background refresh
 coalesce rather than doubling them. Mergeability, the exact head and that head's
 CI live in neither, so they are read per LISTED pull request —
 `pullRequestDetail`, `ciStatus` for the head it reported, and
-`pullRequestReview` unless the worktree projection already answered it — with
-bounded concurrency. On GitHub the open list is ONE GraphQL query that also
-reads each pull request's mergeability, head, head CI and review, and those
-annotations answer the inventory directly (`openPullRequestAnnotation`) for two
-minutes or until any write through the provider drops them; the per-pull-request
-reads remain for Forgejo and for a GitHub pull request whose listed commit was
-not its head. Each of those reads has its OWN TTL cache (the sync period) with
-in-flight coalescing, so overlapping refresh requests are one provider
+`pullRequestReview` unless the list entry or worktree projection already
+answered it — with bounded concurrency. On GitHub the open list is ONE GraphQL
+query that also reads each pull request's mergeability, head, head CI and
+review. The list entry carries the aggregate review from the same GraphQL node
+as `viewerReview`. The inventory prefers that aggregate over the worktree
+projection and the shared annotation for both review attribution and CI review
+gates. The shared annotations (`openPullRequestAnnotation`) can come from a
+different read and last two minutes or until a provider write drops them.
+Without a paired aggregate, review still falls back to the projection, shared
+annotation or per-pull-request read in that order. Per-pull-request detail and
+CI reads remain for Forgejo and for a GitHub pull request whose listed commit
+was not its head. Each of those reads has its OWN TTL cache (the sync period)
+with in-flight coalescing, so overlapping refresh requests are one provider
 conversation, and only an ANSWER is ever cached: a CI outage neither pins an
 absent CI onto a pull request whose detail answered nor is retried before the
 detail is. A provider `null` where the seam documents it as "could not be
 determined" (detail, review) counts as a failed read; `ciStatus`'s `null` is the
-real answer "this head has no checks" and is cached as one. Skipping the review
-read because the worktree projection has one writes nothing, so a later build
-without that projection still performs it.
+real answer "this head has no checks" and is cached as one. Skipping a review
+read does not write to its cache.
 
 ### Follows
 
@@ -2168,11 +2172,13 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   account's (`unlisted` is the build's list fact), a last-known item is rebuilt
   from that record whole — title, request flag, review, head and
   `stale.observedAt`, keeping only the stale reason and local joins — and an
-  open item the build left unmarked is marked. So a snapshot kept through failed
-  refreshes never shows another account's follows, nor why another account
-  follows. Forgejo states no viewer, so its follows carry no account and apply
-  to any; its review EVIDENCE is bound instead, so a follow starts on it only
-  for the account proven now.
+  open item the build left unmarked is marked. This step uses the snapshot's raw
+  selection flags to decide whether a row would be listed without the follow.
+  Only after that decision does the inventory bind GitHub selection flags to the
+  current login. So a snapshot kept through failed refreshes never shows another
+  account's follows, nor why another account follows. Forgejo states no viewer,
+  so its follows carry no account and apply to any; its review EVIDENCE is bound
+  instead, so a follow starts on it only for the account proven now.
 - **Your stored review.** A record keeps `viewerReview` WHOLE — `latest`,
   `standing` and `incomplete` from one read. A read proving `latest` replaces
   it; one proving only a standing review replaces it unless the kept `latest` is
@@ -2362,6 +2368,14 @@ from a build that started under the old identity. A GitHub settings write (which
 a gateway coverage change also announces) additionally drops the project lists
 and rebuilds the inventory (`rereadPullRequestsForGithubIdentity`), so the new
 identity's evidence arrives at once rather than at the next cadence.
+
+The GitHub selection flags use the same `viewerReview.login` witness. With no
+matching proven login, the answer serves `mine` and `reviewRequested` as false
+and omits `assignedToMe` and `teamReviewRequests`. Merged and closed rows carry
+no witness. Last-known rows instead keep the request flag from the current
+account's follow record. This changes neither row membership nor the raw flags
+on disk. Once the login is proven, a snapshot read as that login can serve its
+flags again without a new build.
 
 Forgejo evidence is bound the same way (`bindForgejoViewerReviews`, in the same
 answer path) against `currentForgejoViewerLogin(repoWebUrl)`: the `/user` login
