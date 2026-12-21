@@ -1,17 +1,11 @@
 /** The edge owns Coder identity checks and deployment binding; the vault keeps an opaque record. */
+import { isCoderId } from "../coderWire.ts";
 import { credentialForms, credentialMatcher } from "../credentialEcho.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 import { coderJson, coderOrigin } from "./coderHttp.ts";
 import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
 
-export function isCoderId(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length === 36 &&
-    value !== "00000000-0000-0000-0000-000000000000" &&
-    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
-  );
-}
+export { isCoderId };
 
 export function isCoderToken(value: unknown): value is string {
   return (

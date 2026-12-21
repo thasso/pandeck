@@ -616,6 +616,22 @@ test("Task-1551: a tool A turned off for /mcp is gone from A's tools/list and re
   assert.equal(outbound.at(-1)!.url.host, A_SITE);
 });
 
+test("Coder workspace management is not listed or callable over edge /mcp", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const client = await mcpClient(a1.url, tokens.a1);
+  const tools = (await client.listTools()).tools;
+  assert.ok(tools.some(({ name }) => name === "jira_get_issue"));
+  assert.ok(tools.every(({ name }) => !name.startsWith("coder_")));
+  const readCount = e.seams.signals.length;
+  const refused = await client.callTool({
+    name: "coder_workspace_manage",
+    arguments: { operation: "delete" },
+  });
+  assert.equal(refused.isError, true);
+  assert.equal(e.seams.signals.length, readCount);
+  assert.equal(outbound.length, 0);
+});
+
 test("a userId in an integration payload is ignored: only the client's user is touched", async () => {
   const { linkA, linkB } = await twoUsers();
   await linkA.set({

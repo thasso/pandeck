@@ -57,6 +57,7 @@ import {
   PREPARE_ANSWER_MAX_BYTES,
   decodeAccounts,
   decodeApplyAnswer,
+  decodeCoderClientAnswer,
   decodeFileAnswer,
   decodeIntegrationStatus,
   decodePrepareAnswer,
@@ -130,6 +131,26 @@ import {
   type AtlassianToolDescriptor,
 } from "../gatewayTools/descriptor.ts";
 import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
+import {
+  CODER_ORIGIN,
+  CODER_OWNER,
+  CODER_TOKEN,
+  startCoderFake,
+} from "../test/coderFake.ts";
+import {
+  ACTIVE,
+  BUILDS,
+  EXTEND,
+  PATH,
+  SOURCE,
+  WS,
+  diagnostic,
+  form,
+  parameter,
+  serveCoderWrites,
+} from "../test/coderWriteFixture.ts";
+import { encodeCoderTokenRecord } from "./coderToken.ts";
+import type { CoderClientRequest, CoderOp } from "../coderWire.ts";
 import { forgejoJson, startForgejoFake } from "../test/forgejoFake.ts";
 import { fakeSlackWatchCredential } from "../test/slackWatchFixture.ts";
 import { encodeApiKeyRecord } from "./apiKeyRecord.ts";
@@ -2147,7 +2168,7 @@ async function listenerWith(
   logs?: string[],
   endpoints?: Pick<
     Parameters<typeof startClientListener>[0],
-    "forgejoApiEndpoint" | "apiKeyEndpoints"
+    "forgejoApiEndpoint" | "apiKeyEndpoints" | "coderEndpoint"
   >,
 ): Promise<Edge> {
   const clients = await startClientListener(
@@ -2179,6 +2200,198 @@ async function listenerWith(
   clients.registry.addUser("u2");
   return { clients };
 }
+
+test("coder.api is minor-gated and bound to the registry user, not the payload or tool host", async () => {
+  const fake = await startCoderFake();
+  open.push(fake);
+  const state = serveCoderWrites(fake);
+  const vault = stubVault();
+  vault.stored.set(
+    "u1",
+    encodeCoderTokenRecord({
+      deploymentUrl: CODER_ORIGIN,
+      coderUserId: CODER_OWNER,
+      username: "fixture-owner",
+      token: CODER_TOKEN,
+      addedAt: 1,
+    }),
+  );
+  const logs: string[] = [];
+  const edge = await listenerWith(
+    vault,
+    createEdgeTools({ log: () => {} }),
+    undefined,
+    { coderDeploymentUrl: CODER_ORIGIN },
+    undefined,
+    logs,
+    { coderEndpoint: fake.endpoint },
+  );
+  const identity = await enroll(edge);
+  const owner = await dialClient(edge, identity);
+  const other = await dialClient(edge, await enroll(edge, "u2"));
+  const old = await dialClient(edge, identity, undefined, undefined, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.21",
+  });
+  const raw = async (client: WorkerConnection, input: object) =>
+    (await client.request(CLIENT_METHODS.coderApi, encodeClientMessage(input)))
+      .json;
+  const call = async <K extends CoderOp>(input: CoderClientRequest<K>) => {
+    const reply = await owner.request(
+      CLIENT_METHODS.coderApi,
+      encodeClientMessage(input),
+    );
+    const answer = decodeCoderClientAnswer(input, reply);
+    assert.ok(answer, `unusable reply for ${input.op}`);
+    assert.doesNotMatch(
+      JSON.stringify(answer),
+      /SECRET-CANARY|fixture-coder-session-token/,
+    );
+    return answer;
+  };
+  await assert.rejects(raw(old, { op: "status" }), { code: "coder_outdated" });
+  await assert.rejects(
+    owner.request(CLIENT_METHODS.coderApi, {
+      json: { op: "status" },
+      text: { body: "unused" },
+    }),
+    { code: "invalid_params" },
+  );
+  for (const input of [
+    { op: "get", workspaceId: WS, userId: "u1" },
+    { op: "get", workspaceId: WS, deploymentUrl: CODER_ORIGIN },
+    { op: "start", workspaceId: WS, versionId: ACTIVE },
+    { op: "extend", workspaceId: WS, hours: 0 },
+    { op: "apply", proposal: { v: 1 }, expectedName: "old-box" },
+    { op: "request", path: PATH },
+  ])
+    assert.equal(
+      ((await raw(other, input)) as { code?: string }).code,
+      "invalid_params",
+    );
+  assert.deepEqual(vault.calls, []);
+  assert.deepEqual(fake.seen, []);
+  assert.deepEqual(await raw(other, { op: "get", workspaceId: WS }), {
+    ok: false,
+    code: "coder_not_connected",
+  });
+  assert.deepEqual(vault.calls, ["get u2"]);
+  assert.deepEqual(fake.seen, []);
+  assert.deepEqual(await call({ op: "status" }), {
+    ok: true,
+    op: "status",
+    status: { configured: true, username: "fixture-owner" },
+  });
+  assert.equal((await call({ op: "get", workspaceId: WS })).ok, true);
+  const config = await call({ op: "config", workspaceId: WS });
+  assert.ok(config.ok);
+  assert.equal(config.parameters.find((p) => p.name === "disk")?.value, "100");
+  const evaluate = state.evaluate;
+  state.evaluate = () =>
+    form(parameter("disk", "SECRET-CANARY", { diagnostics: [diagnostic] }));
+  const formError = await call({ op: "form", versionId: ACTIVE });
+  assert.ok(
+    !formError.ok &&
+      formError.code === "coder_form_error" &&
+      "parameters" in formError,
+  );
+  assert.equal(formError.parameters[0]?.name, "disk");
+  assert.equal(formError.parameters[0]?.value, undefined);
+  assert.deepEqual(formError.diagnostics, [
+    { severity: "error", parameter: "disk", code: "fixture.error" },
+  ]);
+  state.evaluate = evaluate;
+
+  const writes = () =>
+    fake.seen.filter((item) => item.path === BUILDS || item.path === EXTEND);
+  const prepared = await call({
+    op: "prepare",
+    operation: "delete",
+    workspaceId: WS,
+  });
+  assert.ok(prepared.ok);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(
+    await raw(owner, {
+      op: "apply",
+      proposal: prepared.proposal,
+      expectedName: "old-box",
+    }),
+    { ok: false, code: "invalid_params", effects: "none" },
+  );
+  const listed = await owner.request(
+    CLIENT_METHODS.toolsList,
+    encodeClientMessage({}),
+  );
+  assert.doesNotMatch(
+    JSON.stringify(listed.json),
+    /coder_workspace|coder\.api/,
+  );
+  const tool = await owner.request(
+    CLIENT_METHODS.toolsCall,
+    encodeClientMessage({
+      name: "coder_workspace_manage",
+      args: { operation: "delete", workspaceId: WS },
+    }),
+  );
+  assert.equal((tool.json as { ok?: boolean }).ok, false);
+  assert.deepEqual(writes(), []);
+  const applied = await call({ op: "apply", proposal: prepared.proposal });
+  assert.ok(applied.ok);
+  assert.equal(applied.outcome, "queued");
+  assert.equal(applied.build.transition, "delete");
+  assert.equal(
+    (await call({ op: "extend", workspaceId: WS, hours: 1 })).ok,
+    true,
+  );
+  state.row.latest_build.status = "stopped";
+  state.row.latest_build.transition = "stop";
+  assert.equal((await call({ op: "start", workspaceId: WS })).ok, true);
+  assert.deepEqual(
+    writes().map(({ path, body }) => [path, JSON.parse(body)]),
+    [
+      [BUILDS, { transition: "delete" }],
+      [EXTEND, { deadline: "2099-01-01T02:00:00.123Z" }],
+      [BUILDS, { transition: "start", template_version_id: SOURCE }],
+    ],
+  );
+  let accepted!: () => void;
+  let closed!: () => void;
+  const acceptedWrite = new Promise<void>((resolve) => {
+    accepted = resolve;
+  });
+  const writeClosed = new Promise<void>((resolve) => {
+    closed = resolve;
+  });
+  state.onWrite = (_request, res) => {
+    res.once("close", closed);
+    accepted();
+  };
+  const controller = new AbortController();
+  const cancelled = owner.request(
+    CLIENT_METHODS.coderApi,
+    encodeClientMessage({ op: "start", workspaceId: WS }),
+    controller.signal,
+  );
+  await within(acceptedWrite, 2_000, "Coder received one request");
+  controller.abort();
+  await within(writeClosed, 2_000, "client cancel closed Coder's response");
+  assert.deepEqual((await cancelled).json, {
+    ok: false,
+    code: "coder_unavailable",
+    effects: "possible",
+  });
+  assert.ok(vault.calls.slice(1).every((entry) => entry === "get u1"));
+  assert.doesNotMatch(
+    logs.join("\n"),
+    /SECRET-CANARY|fixture-coder-session-token|old-box/,
+  );
+  assert.equal(edge.clients!.registry.revoke(identity.clientId), true);
+  const reads = vault.calls.length;
+  await assert.rejects(raw(owner, { op: "start", workspaceId: WS }));
+  assert.equal(vault.calls.length, reads);
+  assert.equal(writes().length, 4);
+});
 
 const SET = {
   integration: "atlassian",
@@ -6305,7 +6518,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.21");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.22");
   assert.equal(fake.seen.length, 0);
 });
 

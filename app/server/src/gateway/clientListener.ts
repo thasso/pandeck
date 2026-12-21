@@ -97,6 +97,7 @@ import {
   ACCOUNT_ROUTING_MINOR,
   CLIENT_METHODS,
   CLIENT_REVOKED,
+  CODER_API_MINOR,
   COMPAT_ACCOUNTS_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
@@ -109,6 +110,7 @@ import {
   decodeAccountId,
   decodeAccountUpdate,
   decodeClientGrant,
+  decodeCoderClientInput,
   decodeCompatSave,
   decodeGitCredentialRequest,
   decodeGitPushTicketRequest,
@@ -135,6 +137,7 @@ import {
   decodeLoginInput,
   decodeLoginStart,
   encodeClientMessage,
+  encodeCoderClientAnswer,
   gatewayClientSpeaks,
   settingsFailure,
   shownClientVersion,
@@ -272,6 +275,7 @@ export const CLIENT_LIMITS: ConnectionLimits = {
 const SELF_LOGGED_METHODS: ReadonlySet<string> = new Set([
   CLIENT_METHODS.githubApi,
   CLIENT_METHODS.forgejoApi,
+  CLIENT_METHODS.coderApi,
 ]);
 /** The one method whose byte stream reaches its handler uncopied (F004a). */
 const UPLOAD_PUT_METHODS: ReadonlySet<string> = new Set([
@@ -534,7 +538,7 @@ export interface RunningClientListener {
    * and the gateway page both use.
    */
   readonly userOperations: UserOperations;
-  /** Internal Coder reads. No client protocol or edge tool dispatch here. */
+  /** Owner-bound Coder operations for the client and page, never the edge tool host. */
   readonly coderApi: ReturnType<typeof createCoderApi>;
   /** Adds or replaces a user's account and tells its clients. */
   putAccount(account: UserAccountRecord): void;
@@ -1559,6 +1563,29 @@ export async function startClientListener(
             : {}),
         }),
       );
+    },
+    [CLIENT_METHODS.coderApi]: async (
+      payload,
+      client,
+      signal,
+      context,
+      _uploads,
+      peerVersion,
+    ) => {
+      if (!gatewayClientSpeaks(peerVersion, CODER_API_MINOR))
+        throw new WorkerMethodError(
+          "coder_outdated",
+          "Coder requires gateway client 1.22.",
+        );
+      const input = decodeCoderClientInput(payload);
+      // Only a live registry client can reach this handler. Pandeck owns
+      // approval of apply; the edge owns identity, selection and replay checks.
+      const answer = await coderApi.call(client.userId, input, signal);
+      context?.onSettled(() => {}, {
+        ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+        reason: "a coder.api answer did not drain",
+      });
+      return encodeCoderClientAnswer(answer);
     },
     // Only what the user's policy offers to Pandeck; a 1.13 client also
     // learns which of the tools it hosts itself are off (Task-1551).

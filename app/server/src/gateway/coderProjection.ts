@@ -1,36 +1,27 @@
 /** Allowlisted projections of Coder v2.37.15 JSON. Never spread an upstream object into an answer. */
 import type { CoderParameter } from "../../../shared/gatewayUi.ts";
-import { isCoderId } from "./coderToken.ts";
+import {
+  coderFormTypes,
+  coderParameterTypes,
+  displayableValue,
+  isCoderDate,
+  isCoderId,
+  isParameterName,
+  isWorkspaceName,
+  PARAMETER_LIMIT,
+  VALUE_LIMIT,
+  workspaceStatuses,
+} from "../coderWire.ts";
 
-export const PARAMETER_LIMIT = 64;
-export const VALUE_LIMIT = 4 * 1024;
+export {
+  displayableValue,
+  isParameterName,
+  isWorkspaceName,
+  PARAMETER_LIMIT,
+  VALUE_LIMIT,
+};
 const NAME_LIMIT = 128;
 const PRESET_LIMIT = 100;
-export const workspaceStatuses = [
-  "pending",
-  "starting",
-  "running",
-  "stopping",
-  "stopped",
-  "failed",
-  "canceling",
-  "canceled",
-  "deleting",
-  "deleted",
-] as const;
-const parameterTypes = ["string", "number", "bool", "list(string)"] as const;
-const formTypes = [
-  "",
-  "radio",
-  "slider",
-  "input",
-  "dropdown",
-  "checkbox",
-  "switch",
-  "multi-select",
-  "tag-select",
-  "textarea",
-] as const;
 
 export function coderObject(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -72,14 +63,7 @@ export function coderInt(value: unknown): number {
 }
 
 function date(value: unknown): string {
-  if (
-    typeof value === "string" &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)(?![\s\S])/.test(
-      value,
-    ) &&
-    Number.isFinite(Date.parse(value))
-  )
-    return value;
+  if (isCoderDate(value)) return value;
   throw new Error("coder_unexpected");
 }
 
@@ -88,13 +72,6 @@ function optionalDate(value: unknown): string | undefined {
   return value == null || value === "0001-01-01T00:00:00Z"
     ? undefined
     : date(value);
-}
-
-export function isWorkspaceName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,30}[a-zA-Z0-9])?(?![\s\S])/.test(value)
-  );
 }
 
 export function projectBuildResult(
@@ -183,15 +160,6 @@ export function projectVersions(
   });
 }
 
-export function isParameterName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= NAME_LIMIT &&
-    !/\p{Cc}/u.test(value)
-  );
-}
-
 function parameterName(value: unknown): string {
   if (isParameterName(value)) return value;
   throw new Error("coder_unexpected");
@@ -237,10 +205,6 @@ function nullableValue(value: unknown): string | undefined {
   if (typeof field.valid !== "boolean" || typeof field.value !== "string")
     throw new Error("coder_unexpected");
   return field.valid && displayableValue(field.value) ? field.value : undefined;
-}
-
-export function displayableValue(value: string): boolean {
-  return Buffer.byteLength(value) <= VALUE_LIMIT && !/\p{Cc}/u.test(value);
 }
 
 type Diagnostic = {
@@ -352,8 +316,8 @@ export function projectForm(
         allDiagnostics.push({ severity: "error", parameter: name });
       return [];
     }
-    const type = oneOf(row.type, parameterTypes);
-    const formType = oneOf(row.form_type, formTypes);
+    const type = oneOf(row.type, coderParameterTypes);
+    const formType = oneOf(row.form_type, coderFormTypes);
     const ephemeral = bool(row.ephemeral);
     const masked = !unmaskedStyling(row.styling) || ephemeral || withhold(name);
     // A rendered control can be usable even though its value fails validation

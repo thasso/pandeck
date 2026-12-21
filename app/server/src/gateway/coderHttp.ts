@@ -3,12 +3,7 @@ import { isIP } from "node:net";
 import { checkServerIdentity } from "node:tls";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 
-export function coderOrigin(value: string): URL | undefined {
-  const url = URL.parse(value);
-  return url?.protocol === "https:" && url.origin === value && url.port !== "0"
-    ? url
-    : undefined;
-}
+export { coderOrigin } from "../coderWire.ts";
 
 /** A bounded JSON reply or a fixed failure. No redirect, retry, or error body. */
 type WireAnswer =

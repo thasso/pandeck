@@ -472,6 +472,8 @@ const GATEWAY_ALLOWED = new Set([
   "../../shared/openAiCompatibleModels.ts",
   // The Coder proposal/reply contract is an import-free shared leaf.
   "../../shared/gatewayUi.ts",
+  // Coder's closed client wire, importing only the shared display types.
+  "coderWire.ts",
   // Exact byte matching for credential echoes in collected answers.
   "credentialEcho.ts",
   "errors.ts",
@@ -1056,6 +1058,16 @@ test("only the server links and the error classifier import the gateway", () => 
       "gatewayLink.ts",
       "providerErrors.ts",
     ],
+  );
+});
+
+test("only the client link composes Coder approval and request ports", () => {
+  assert.deepEqual(
+    importersOf((target) => target === "remoteCoder.ts", "valueImports"),
+    ["gatewayClientLink.ts"],
+  );
+  assert.ok(
+    !scans.get("coderWire.ts")!.valueImports.has("../../shared/gatewayUi.ts"),
   );
 });
 

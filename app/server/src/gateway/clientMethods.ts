@@ -305,6 +305,14 @@
  * per user, in edge memory, one more per frame.
  */
 import { createHash } from "node:crypto";
+import {
+  CODER_ANSWER_BYTES,
+  CODER_REQUEST_BYTES,
+  coderAnswerMatches,
+  type CoderClientAnswer,
+  type CoderClientRequest,
+  type CoderOp,
+} from "../coderWire.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 import {
   isSlackWatchAnswer,
@@ -377,9 +385,11 @@ import type {
  * `priority`, listed and changed through `accounts.update`; 1.19
  * (Task-1652) the settings profile methods and `settings.events`; 1.20 adds
  * `slack.watch`, the server-only Slack thread read; 1.21 (Task-1687) adds
- * opt-in tool card payloads. Every 1.x peer connects.
+ * opt-in tool card payloads; 1.22 (Task-1695) adds the owner-bound `coder.api`.
+ * Every 1.x peer connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.21";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.22";
+export const CODER_API_MINOR = 22;
 export const TOOL_CARD_PAYLOAD_MINOR = 21;
 export const SLACK_WATCH_MINOR = 20;
 export const JIRA_API_MINOR = 10;
@@ -487,6 +497,7 @@ export const CLIENT_METHODS = {
   slackWatch: "slack.watch",
   keyedApi: "keyed.api",
   tempoApi: "tempo.api",
+  coderApi: "coder.api",
   /** 1.19 (Task-1652). */
   settingsSubscribe: "settings.subscribe",
   settingsItems: "settings.items",
@@ -771,6 +782,53 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 export function encodeClientMessage(value: object): Payload {
   return { json: { ...value } };
+}
+
+function coderJsonOnly(payload: Payload): Record<string, unknown> | undefined {
+  // The frame assembler materializes empty stream maps even for JSON-only messages.
+  if (
+    [payload.text, payload.bytes, payload.byteParts].some(
+      (streams) => streams && Object.keys(streams).length,
+    )
+  )
+    return undefined;
+  return record(payload.json);
+}
+
+/** `coder.api` is JSON-only; the edge Coder port decodes the closed op and its fields. */
+export function decodeCoderClientInput(
+  payload: Payload,
+): Record<string, unknown> {
+  return coderJsonOnly(payload) ?? invalid("Coder request");
+}
+
+export function encodeCoderClientRequest(
+  request: CoderClientRequest,
+): Payload | undefined {
+  if (Buffer.byteLength(JSON.stringify(request)) > CODER_REQUEST_BYTES)
+    return undefined;
+  return encodeClientMessage(request);
+}
+
+export function encodeCoderClientAnswer(answer: CoderClientAnswer): Payload {
+  if (Buffer.byteLength(JSON.stringify(answer)) <= CODER_ANSWER_BYTES)
+    return encodeClientMessage(answer);
+  return encodeClientMessage({
+    ok: false,
+    code: "coder_unexpected",
+    // Never certify that a refused projection reversed a write.
+    ...(answer.ok && "outcome" in answer ? { effects: "possible" } : {}),
+  });
+}
+
+export function decodeCoderClientAnswer<K extends CoderOp>(
+  request: CoderClientRequest<K>,
+  payload: Payload,
+): CoderClientAnswer<K> | undefined {
+  const row = coderJsonOnly(payload);
+  if (!row || Buffer.byteLength(JSON.stringify(row)) > CODER_ANSWER_BYTES)
+    return undefined;
+  return coderAnswerMatches(request, row) ? row : undefined;
 }
 
 export function decodeClientIdentity(payload: Payload): ClientIdentity {

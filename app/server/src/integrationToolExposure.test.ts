@@ -44,6 +44,7 @@ const ALL_OFF = {
   gatewaySlack: false,
   github: false,
   gatewayGithub: false,
+  gatewayCoder: false,
   forgejo: false,
   browserRawMcp: false,
   knowledgeBase: false,
