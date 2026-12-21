@@ -2123,7 +2123,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.21`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.22`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2137,13 +2137,13 @@ path above.
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
   profile methods and `settings.events`, Task-1652, 1.20 `slack.watch`, the
-  internal Slack Watch thread read, and 1.21 opt-in tool card payloads,
-  Task-1687. A peer of any 1.x connects). The edge and Pandeck's link speak
-  1.21. The relay's git credential helper (`relay/gitCredential.ts`)
-  deliberately announces 1.12: it makes one `github.credential` request and
-  answers no gateway request, so announcing 1.13 would invite `tools.changed`
-  pushes it never serves. 1.12 has the PAT minor it needs. On the worker
-  protocol's framing, `client.hello {}` answers
+  internal Slack Watch thread read, 1.21 opt-in tool card payloads, Task-1687,
+  and 1.22 the typed `coder.api`, Task-1695. A peer of any 1.x connects). The
+  edge and Pandeck's link speak 1.22. The relay's git credential helper
+  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
+  `github.credential` request and answers no gateway request, so announcing 1.13
+  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
+  needs. On the worker protocol's framing, `client.hello {}` answers
   `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
   Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
   trailing slash or API suffix), or `null` when the edge has no instance. Older
@@ -3710,7 +3710,9 @@ snapshot (Task-1551 B1, below), five Google read tools (Task-1574, below), and
 fourteen write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
 `google_gmail_archive` (Task-1576), plus eleven `/mcp`-only GitHub writes. These
 are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
-(Task-1629 B2) and the eight pull-request writes (Task-1630, below).
+(Task-1629 B2) and the eight pull-request writes (Task-1630, below). Coder has
+no edge-hosted tools: neither `tools.*` nor either gateway `/mcp` path exposes
+Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -6046,6 +6048,52 @@ Accepted residuals:
   download. Every edge code has a fixed text naming the gateway page; the edge's
   own text never shows.
 
+- **Coder workspace management** (`gateway-client/1.22`, Task-1695). `coder.api`
+  accepts a closed JSON request keyed by `op`: `status`, `list`, `get`,
+  `config`, `templates`, `versions`, `presets`, `form`, `start`, `extend`,
+  `prepare`, or `apply`. The edge takes the registry user from the admitted
+  client connection, not the payload. The same edge port serves the signed-in
+  gateway page. It reads the user's sealed Coder record for the configured
+  origin and checks ownership and immutable workspace/build identifiers. The
+  token goes only in `Coder-Session-Token` to that HTTPS origin, with normal TLS
+  verification and no redirects. Callers supply no URLs, upstream paths,
+  credentials or owner IDs. Answers are field-by-field projections or fixed
+  failures. `prepare` reads and `apply` re-derives and compares before at most
+  one write. Pandeck exposes ordinary requests to the tools, reserving `apply`
+  for the approval executor. The gateway does not verify the agent approval
+  click; see [the trust limit](coder-workspaces.md#trust-failures-and-recovery).
+
+  The edge's upstream allowlist is closed. Identifiers are checked before path
+  construction. Evaluate is read-only despite using POST, and always names the
+  bound owner.
+
+  | Method | Coder path                                                                       | Purpose                                            |
+  | ------ | -------------------------------------------------------------------------------- | -------------------------------------------------- |
+  | GET    | `/api/v2/users/me`                                                               | Token identity, including before create            |
+  | GET    | `/api/v2/workspaces?q=owner%3Ame&limit=100`                                      | Owned workspace list, checked again by owner ID    |
+  | GET    | `/api/v2/workspaces/{id}`                                                        | Workspace and latest build                         |
+  | GET    | `/api/v2/users/{owner}/workspace/{name}?include_deleted=false`                   | Check create name availability for the bound owner |
+  | GET    | `/api/v2/templates`, `/api/v2/templates/{id}`, `/api/v2/templates/{id}/versions` | Template discovery and active version              |
+  | GET    | `/api/v2/templateversions/{id}`, `/api/v2/templateversions/{id}/presets`         | Version's template and presets                     |
+  | GET    | `/api/v2/workspacebuilds/{id}/parameters`                                        | Previous inputs for the verified latest build      |
+  | POST   | `/api/v2/templateversions/{id}/dynamic-parameters/evaluate`                      | Owner-specific parameter form and revalidation     |
+  | POST   | `/api/v2/users/me/workspaces`                                                    | Approved create                                    |
+  | POST   | `/api/v2/workspaces/{id}/builds`                                                 | Direct start, approved stop, configure or delete   |
+  | PUT    | `/api/v2/workspaces/{id}/extend`                                                 | Direct deadline extension                          |
+
+  Pandeck sends nothing to a peer below minor 22. Its request JSON cap is
+  2,096,128 bytes, leaving 1 KiB for framing in the edge's 2 MiB message limit.
+  Answer JSON is capped at 4 MiB. The link allows eight outstanding Coder
+  requests per peer, without queuing. Each call uses the connection it captured.
+  On cancellation or the 60 s deadline it sends cancel and ignores the late
+  result; if the request has not retired in 5 s it ends that captured
+  connection, including other work on it, not any replacement. Neither side
+  retries or replays a write. Edge workspace calls allow up to 15 s for reads or
+  revalidation and another 30 s for the single write. A timeout is not proof
+  that a write did not happen. The edge admits one Coder mutation at a time per
+  user. Its Coder request log records only the operation, fixed result and
+  duration.
+
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the
   email and `JIRA_HOST` through `integrations.set`, a clear through
@@ -6212,7 +6260,13 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   Search API keys" below, `keyed.api` above); each is read once at edge start
   and needs a sealing vault. An optional top-level `"tempo": true` (Task-1608,
   likewise) offers Tempo by API token ("Tempo API token" below, `tempo.api`
-  above) and needs a sealing vault of `gateway-vault/1.11` or later. An optional
+  above) and needs a sealing vault of `gateway-vault/1.11` or later. Optional
+  top-level `"coderWorkspaces": {"url": "https://coder.example.org"}` enables
+  the Coder workspace page and `coder.api` at edge startup. The object takes
+  only `url`, an HTTPS origin with public TLS trust, no credentials, path, query
+  or fragment. This is independent of the enrollment `coder` section. Upgrade
+  the edge and sealing vault together (`gateway-vault/1.12` or later); see
+  [Coder setup](coder-workspaces.md#set-up-the-connection). An optional
   `"google": {"clientId": "<Google OAuth client id>", "clientSecret"?: "…", "scopes"?: […]}`
   (Task-1573) turns on "Connect Google" with `clientId` ("Google connection"
   below); without `clientId` nothing Google shows. It is a second, separate
@@ -6758,6 +6812,39 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     and a fixed text per problem and refusal. A Check's `rejected` stays on the
     row until the token changes.
 
+  - **Coder** (Task-1695). Without `coderWorkspaces.url`, the signed-in routes
+    under `/api/integrations/coder` and `/api/coder` return 404 before body
+    parsing or vault access. Both use the session user, and every POST needs the
+    page's `Origin` and `x-gateway-ui: 1`.
+
+    `GET /api/integrations/coder` projects the connection status without the
+    token. `POST /api/integrations/coder/set {token}` checks `/users/me` and
+    seals the `coder` record
+    `{kind: "coder-token", v: 1, deploymentUrl, coderUserId, username, token, addedAt}`.
+    `POST /api/integrations/coder/check` probes the stored token and compares
+    the user ID without rebinding. `POST /api/integrations/coder/clear` removes
+    the record and answers 204. Set, check and clear serialize per user. No
+    token is echoed or logged.
+
+    The workspace routes under `/api/coder` are:
+
+    | Method | Suffix                                                                                             | Body when used                  |
+    | ------ | -------------------------------------------------------------------------------------------------- | ------------------------------- |
+    | GET    | `/workspaces`, `/workspaces/:id`, `/templates`, `/templates/:id/versions`, `/versions/:id/presets` | None                            |
+    | POST   | `/workspaces/:id/config`                                                                           | `{versionId?, changes?}` (read) |
+    | POST   | `/versions/:id/form`                                                                               | `{presetId?, choices?}` (read)  |
+    | POST   | `/workspaces/:id/start`                                                                            | None                            |
+    | POST   | `/workspaces/:id/extend`                                                                           | `{hours}`                       |
+    | POST   | `/prepare`                                                                                         | `{operation, ...inputs}` (read) |
+    | POST   | `/apply`                                                                                           | `{proposal, expectedName?}`     |
+
+    The page applies the displayed proposal unchanged. Delete also requires
+    `expectedName` to match the proposal's name exactly before any upstream
+    call. The edge then checks the proposal against live state. `config`,
+    `form`, `prepare` and `apply` allow up to 2 MiB of request body; the other
+    workspace routes use 1 KiB. Closing the response cancels the caller's wait
+    and the edge request, never retries it.
+
   - **Context7 and Brave Search API keys** (Task-1609), each only with its UI
     config switch, top-level `context7: true` or `braveSearch: true` (booleans;
     absent is `false`; read once at edge start). Off, every route under
@@ -7020,13 +7107,12 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.11`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
+**`gateway-vault/1.12`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
 an edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub
 (1.3) or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for
 a vault without `github-pat` (1.4), `forgejo` (1.6), `slack-token` (1.10) or
-`tempo` (1.11, compared numerically, so a 1.9 vault is never asked for
-`slack-token`, a 1.10 one never for `tempo`) the edge sends nothing: a get
-answers `absent`, a put or clear `unavailable`; a vault without
+`tempo` (1.11) or `coder` (1.12), compared numerically, the edge sends nothing:
+a get answers `absent`, a put or clear `unavailable`; a vault without
 `openai-compatible` (1.7) is sent no compatible request: a put or clear answers
 `unavailable`, and before the handshake a compatible get answers `unavailable`,
 never `absent`, so a save cannot replace the user's other keys; a vault before
@@ -7057,16 +7143,19 @@ local gateway does.
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
   `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.7,
   `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), or, 1.9,
-  `context7` or `brave`, or, 1.10, `slack-token`, or, 1.11, `tempo`, at most 16
-  KiB, put, get and clear only (1.8 was reserved and is unused); an API token,
-  personal access token, pasted Slack token or compatible-keys record stays
-  opaque, an OAuth record answers its access view or `rejected`; a put for
-  `slack`, `github` or `google` is refused, since only a connect writes those
-  records, and a `github-pat`, `forgejo`, `context7`, `brave`, `slack-token` or
-  `tempo` put on a vault that does not seal is `vault_unsealed`), `github.token`
-  (1.3, `{userId, owner, repo}` and nothing else, answering a read installation
-  token, `denied`, `absent`, `rejected`, `locked` or `unavailable`), and
-  `integrations.connect` (1.1, `slack` 1.2, `github` 1.3, `google` 1.5:
+  `context7` or `brave`, or, 1.10, `slack-token`, or, 1.11, `tempo`, or, 1.12,
+  `coder`, at most 16 KiB for those records, put, get and clear only (1.8 was
+  reserved and is unused); an API token, personal access token, pasted Slack
+  token or compatible-keys record stays opaque, an OAuth record answers its
+  access view or `rejected`; a put for `slack`, `github` or `google` is refused,
+  since only a connect writes those records, and a `github-pat`, `forgejo`,
+  `context7`, `brave`, `slack-token`, `tempo` or `coder` put on a vault that
+  does not seal is `vault_unsealed`. `coder` is an opaque token record bound to
+  one deployment origin and Coder user ID; the vault neither connects nor
+  refreshes it), `github.token` (1.3, `{userId, owner, repo}` and nothing else,
+  answering a read installation token, `denied`, `absent`, `rejected`, `locked`
+  or `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3,
+  `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
   `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and

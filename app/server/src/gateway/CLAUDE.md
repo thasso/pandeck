@@ -6,14 +6,14 @@ ADR-0005; `docs/workers.md`: "Credentials", "Client mode".
 
 - `gateway/` imports only `node:`, itself and closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test` lists import it.
-- Only control/client connections grant leases, or the edge a machine lease to
-  its pool's pick of the client user's registry accounts; a grant binds provider
-  and the registry login's token file, never the request.
-- `stateDir` gets only, via `privateJsonFile.ts`: hashes (lease secrets,
-  enrollment codes), paths, request-log seen set, edge-owned compatible
-  endpoints, TLS keys (edge, vault link), each user's non-secret settings
-  profiles; no tokens or compatible key (vault/memory only). Leases reach only
-  their profile pair; client leases their client.
+- Only control/client connections grant leases, except edge machine leases to
+  the pool's pick of the client user's registry accounts. Bind provider and
+  registry login's token file, never the request.
+- `stateDir` via `privateJsonFile.ts` only: hashes (lease secrets, enrollment
+  codes), paths, request-log seen set, edge-owned compatible endpoints, edge and
+  vault-link TLS keys, users' non-secret settings profiles. Tokens and
+  compatible keys stay in vault/memory. Leases reach only their profile pair;
+  client leases their client.
 - Only renewal writes token files, in the profile's writer lane: Claude's under
   CLI locks, CAS, same-dir rename, no new dir; Codex's only via the pi port's
   lock-fenced atomic store. Exception: a login's ingest (`vaultLogins.ts`)
@@ -28,11 +28,10 @@ ADR-0005; `docs/workers.md`: "Credentials", "Client mode".
   Vault calls: bounded, typed. Installation tokens read one proven repo only.
   GitHub writes use the user's App token or R0-proven `github-pat` (git:
   C′-uncovered or PAT-only edge). Parse git framing, never packs.
-- Outside the page, only `approveAutomatically` decides enrollment, after a
-  devbox proof: a Google token for Coder's client the allow rule admits, still
-  before the `notAfter` fixed at token info under the registry lock, once per
-  token (hash kept 61 min). It finds or creates the user like sign-in, binds no
-  claim, uses the token once in memory.
+- Outside the page only `approveAutomatically` decides enrollment: under
+  registry lock, once per Google token for Coder's client that the allow rule
+  admits, before `notAfter` fixed at token info. Hash kept 61 min. Find/create
+  user like sign-in; bind no claim; use token once in memory.
 - With recipients, disk credentials stay sealed; plaintext only in tmpfs
   `accounts/`, populated by unlock. Writers seal in-lane; sweep skips missing
   plaintext. Sweep login temp dirs at startup only. Only
@@ -51,10 +50,11 @@ ADR-0005; `docs/workers.md`: "Credentials", "Client mode".
   56 MiB pre-enqueue; GitHub: shared mutations, `updateRefs` deletes only);
   `jira.api`/`keyed.api`/`tempo.api`, allowlist, bounded JSON (Tempo: one
   attempt, statuses answered); keyed `/compat` non-2xx ≤64 KiB/10 s (status
-  kept, notice no refusal) and page `/models` ≤4 MiB/15 s total (no redirect,
-  refuses any echo), or destroyed, never drained, client close cancels. Fixed
-  deadlines and cancel; slots held through flush/discard; end paused peers at
-  drain bound. Local failures: fixed codes, no (GitHub/Forgejo) status.
+  kept, notice no refusal), page `/models` ≤4 MiB/15 s total (no redirects or
+  echoes), else destroy, never drain; client close cancels. `coder.api`: closed
+  allowlist, pinned origin, no redirects, owner check, at most one write. Fixed
+  deadlines/cancel; hold slots through flush/discard; end paused peers at drain
+  bound. Local failures: fixed codes, no GitHub/Forgejo status.
 - `GATEWAY_REFUSAL_MARKER` marks only provider-shaped local refusals (provider,
   push routes): needs-login, never a dead login (`loginEnded`).
 - `verifiedEngines.json` changes only with engine contract test green and

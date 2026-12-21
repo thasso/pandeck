@@ -3,7 +3,9 @@
 A Pandeck instance can report its own activity to Coder so quiet work gets the
 same opportunity to keep a workspace awake as work that uses CPU. This is
 opt-in. Without the app slug there is no activity polling, socket access, status
-message or About card.
+message or About card. [Gateway workspace management](coder-workspaces.md) is
+separate. It uses a per-user Coder token and does not enable local activity
+reporting.
 
 ## Enable on one instance
 
