@@ -22,7 +22,8 @@ import type {
   GatewayUiCoderConnection,
 } from "../../shared/gatewayUi.ts";
 
-export const CODER_REQUEST_BYTES = 2 * 1024 * 1024;
+// Leave 1 KiB for worker framing inside the edge's 2 MiB message limit.
+export const CODER_REQUEST_BYTES = (2 * 1024 - 1) * 1024;
 export const CODER_ANSWER_BYTES = 4 * 1024 * 1024;
 export const PARAMETER_LIMIT = 64;
 export const VALUE_LIMIT = 4 * 1024;

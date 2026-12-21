@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import type { CoderProposal } from "@assistant/shared/gatewayUi";
-import { CODER_ANSWER_BYTES, type CoderClientRequest } from "./coderWire.ts";
+import {
+  CODER_ANSWER_BYTES,
+  CODER_REQUEST_BYTES,
+  type CoderClientRequest,
+} from "./coderWire.ts";
+import { CLIENT_LIMITS } from "./gateway/clientListener.ts";
 import {
   CLIENT_METHODS,
   CODER_API_MINOR,
@@ -72,6 +77,7 @@ async function pair(
   const server = new WorkerConnection(b, {
     handshake: { role: "server", admit: () => undefined },
     protocol: { ...GATEWAY_CLIENT_PROTOCOL, version },
+    limits: CLIENT_LIMITS,
     handlers: {
       sync: async () => ({ json: {} }),
       [CLIENT_METHODS.coderApi]: (payload, signal, context) => {
@@ -152,6 +158,59 @@ test("not sent on disconnected and old peers, local rejection, or a definitively
     code: "cancelled",
   });
   assert.deepEqual(modern.seen, [{ op: "start", workspaceId: WS }]);
+});
+
+function formRequestOfSize(bytes: number): CoderClientRequest<"form"> {
+  const request = {
+    op: "form",
+    versionId: ACTIVE,
+    choices: { x: "" },
+  } as const;
+  const padding = bytes - Buffer.byteLength(JSON.stringify(request));
+  return {
+    ...request,
+    choices: {
+      x: "é".repeat(Math.floor(padding / 2)) + "x".repeat(padding % 2),
+    },
+  };
+}
+
+test("the edge can assemble a Coder request at the sender's JSON cap", async () => {
+  // This exercises framing, not the Coder parameter limit.
+  const answer = { ok: false, code: "invalid_params", effects: "none" };
+  const peer = await pair(async () => ({ json: answer }));
+  const ports = createRemoteCoderPorts(() => peer.client, transport);
+  const request = formRequestOfSize(CODER_REQUEST_BYTES);
+  assert.equal(Buffer.byteLength(JSON.stringify(request)), CODER_REQUEST_BYTES);
+  const result = await ports.requests.call(request);
+  assert.deepEqual(
+    result,
+    { outcome: "answer", answer },
+    peer.server.isEnded ? await peer.server.ended : undefined,
+  );
+  assert.equal(peer.seen.length, 1);
+});
+
+test("oversized Coder requests are refused without sending on the shared connection", async () => {
+  const peer = await pair(async () => ({ json: {} }));
+  const send = vi.fn(transport.send);
+  const ports = createRemoteCoderPorts(() => peer.client, {
+    ...transport,
+    send,
+  });
+  for (const bytes of [2_097_142, CODER_REQUEST_BYTES + 1]) {
+    const request = formRequestOfSize(bytes);
+    assert.equal(Buffer.byteLength(JSON.stringify(request)), bytes);
+    const result = await ports.requests.call(request);
+    assert.deepEqual(
+      result,
+      { outcome: "notSent", code: "request_too_large" },
+      peer.server.isEnded ? await peer.server.ended : undefined,
+    );
+  }
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(peer.seen.length, 0);
+  assert.deepEqual((await peer.client.request("sync", {})).json, {});
 });
 
 test("only a valid edge answer can establish effects:none; errors and mismatched receipts cannot", async () => {
