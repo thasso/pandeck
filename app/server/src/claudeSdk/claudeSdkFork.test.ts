@@ -13,12 +13,14 @@
  *   pnpm --filter @assistant/server test src/claudeSdk/claudeSdkFork.test.ts
  */
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeEach, test, vi } from "vitest";
 import { enableClaudeSdkForTests } from "../test/claudeSdkEnabled.ts";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -76,11 +78,16 @@ installClaudeStateBuilder(claudeSdkStore);
 const { readClaudeSdkRecord, writeClaudeSdkRecord } =
   await import("./claudeSdkRecords.ts");
 const { CLAUDE_SDK_STORE_DIR } = await import("../sessionStorage.ts");
+const { SessionLogStore } = await import("../session/log/index.ts");
 const { sessionRuntime } = await import("../session/runtimeInstance.ts");
 const { claudeProfileSessionStore } = await import("./profileSessionStore.ts");
 const { DEFAULT_CLAUDE_PROFILE_ID, patchCredentialProfile } =
   await import("../credentialProfiles.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
+const { linkSessionToWorktree, insertWorktree, markWorktreeRemovedForTests } =
+  await import("../db/worktreeStore.ts");
+const { CheckoutEdgeChangedError } = await import("../worktrees/sessionCwd.ts");
+const { CWD } = await import("../config.ts");
 type ClaudeSdkMessage = import("./sdkSeam.ts").ClaudeSdkMessage;
 type ClaudeSdkSeam = import("./sdkSeam.ts").ClaudeSdkSeam;
 type ClaudeQueryParams = import("./sdkSeam.ts").ClaudeQueryParams;
@@ -347,6 +354,7 @@ const seamCalls = {
     options: { upToMessageId?: string; dir?: string; storeRoot?: string };
   }>,
   deletes: [] as Array<{ sessionId: string; storeRoot?: string }>,
+  deleteDirs: [] as Array<string | undefined>,
   nextTurn: () => turnMessages(),
   forkedProviderSessionId: "forked-provider-session",
   onFork: undefined as (() => void) | undefined,
@@ -356,6 +364,7 @@ function installSeam(): void {
   seamCalls.queries.length = 0;
   seamCalls.fork.length = 0;
   seamCalls.deletes.length = 0;
+  seamCalls.deleteDirs.length = 0;
   seamCalls.nextTurn = () => turnMessages();
   seamCalls.forkedProviderSessionId = "forked-provider-session";
   seamCalls.onFork = undefined;
@@ -388,6 +397,7 @@ function installSeam(): void {
         });
       },
       deleteSession: (sessionId, options) => {
+        seamCalls.deleteDirs.push(options.dir);
         const storeRootValue = (
           options.sessionStore as { root?: string } | undefined
         )?.root;
@@ -1297,6 +1307,135 @@ test("forking follows the worktree EDGE, not a stale persisted cwd", async () =>
     edgeCwd,
     "and the child executes there, without waiting for its own edge to be copied",
   );
+});
+
+function storedCut(id: string, cwd: string) {
+  installSeam();
+  seamCalls.forkedProviderSessionId = randomUUID();
+  const anchor = randomUUID();
+  const log = new SessionLogStore().open(id);
+  const entry = log.append({
+    type: "message",
+    role: "assistant",
+    content: [{ type: "text", text: "answer" }],
+    createdAt: new Date().toISOString(),
+    stopReason: "end",
+    providerMessageId: anchor,
+  });
+  sessionStore.upsert({ id, harness: "claude-sdk", agentType: "developer" });
+  writeClaudeSdkRecord(
+    CLAUDE_SDK_STORE_DIR,
+    {
+      id,
+      cwd,
+      providerSessionId: randomUUID(),
+      title: "Synthetic parent",
+      agentType: "developer",
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    log.clientTimeline(),
+    undefined,
+  );
+  return {
+    anchor,
+    keepThroughEntryId: entry.id,
+    forkOrigin: { harness: "claude-sdk" as const, parentSessionId: id },
+  };
+}
+
+const checkedEdge = "main:absent-test-project";
+test.each([
+  { name: "replaced", actual: checkedEdge, expected: "wt-wrong" },
+  { name: "new", actual: checkedEdge, expected: undefined },
+  { name: "lost", actual: undefined, expected: checkedEdge },
+])(
+  "the Claude store refuses a $name expected edge before any native cut",
+  async ({ name, actual, expected }) => {
+    const id = `claude-edge-${name}`;
+    const cut = storedCut(id, tmp);
+    if (actual) linkSessionToWorktree(id, actual);
+    const snapshot = () => ({
+      rows: sessionStore
+        .list({ scopes: "all", includeDeleted: true })
+        .map(({ id }) => id)
+        .sort(),
+      live: claudeSdkStore
+        .list()
+        .map(({ id }) => id)
+        .sort(),
+      records: readdirSync(CLAUDE_SDK_STORE_DIR).sort(),
+    });
+    const before = snapshot();
+    await assert.rejects(
+      claudeSdkStore.forkSession(id, { ...cut, expectedWorktreeId: expected }),
+      CheckoutEdgeChangedError,
+    );
+    assert.deepEqual(seamCalls.fork, []);
+    assert.deepEqual(seamCalls.queries, []);
+    assert.deepEqual(seamCalls.deletes, []);
+    assert.deepEqual(snapshot(), before);
+  },
+);
+
+test("the Claude store forks when the expected edge matches", async () => {
+  const id = "claude-edge-match";
+  const cut = storedCut(id, tmp);
+  linkSessionToWorktree(id, checkedEdge);
+  assert.ok(
+    await claudeSdkStore.forkSession(id, {
+      ...cut,
+      expectedWorktreeId: checkedEdge,
+    }),
+  );
+  assert.equal(seamCalls.fork.length, 1);
+});
+
+test("the Claude store uses app cwd for an unlinked cut and its compensation", async () => {
+  const id = "fork-removed-cwd";
+  const edge = "wt-removed-cwd";
+  const cwd = join(tmp, "dead-checkout");
+  const cut = storedCut(id, cwd);
+  insertWorktree({
+    id: edge,
+    projectId: "fixture",
+    mainRepoRoot: tmp,
+    path: cwd,
+    branch: edge,
+    baseBranch: "main",
+    baseCommit: "0".repeat(40),
+    status: "active",
+    mergeStateJson: null,
+    branchCleanupOid: null,
+    createdAt: 1,
+    updatedAt: 1,
+    removedAt: null,
+  });
+  linkSessionToWorktree(id, edge);
+  markWorktreeRemovedForTests(edge);
+  const fork = () =>
+    claudeSdkStore.forkSession(id, {
+      ...cut,
+      expectedWorktreeId: edge,
+      unlinked: true,
+    });
+  const child = await fork();
+  assert.equal(child.cwd, CWD);
+  assert.equal(seamCalls.fork[0]?.options.dir, CWD);
+  const failure = new Error("injected pre-registration failure");
+  seamCalls.forkedProviderSessionId = randomUUID();
+  const copy = vi
+    .spyOn(sessionRuntime, "forkLog")
+    .mockImplementationOnce(() => {
+      throw failure;
+    });
+  try {
+    await assert.rejects(fork(), failure);
+  } finally {
+    copy.mockRestore();
+  }
+  assert.equal(seamCalls.fork[1]?.options.dir, CWD);
+  assert.deepEqual(seamCalls.deleteDirs, [CWD]);
 });
 
 test("forking refuses a session that has never run", async () => {

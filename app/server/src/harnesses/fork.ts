@@ -15,14 +15,13 @@ import {
   linkSessionToWorktree,
   worktreeIdForSession,
 } from "../db/worktreeStore.ts";
-import {
-  admitWorktreeHolder,
-  WorktreeRetiredError,
-} from "../db/worktreeAdmission.ts";
+import { admitWorktreeHolder } from "../db/worktreeAdmission.ts";
 import type { LiveSession } from "../harness.ts";
 import { piStore } from "../piSdk/piStore.ts";
 import { sessionRuntime } from "../session/runtimeInstance.ts";
+import { beginWorktreeFork } from "../session/sessionRunLease.ts";
 import { piNativeFile } from "../sessionStorage.ts";
+import { isMainWorktreeId } from "../worktrees/worktreeResolve.ts";
 import { broadcastWorktreeEdgeChange } from "../worktrees/worktrees.ts";
 import { inheritCompactionWindow } from "./compactionWindow.ts";
 
@@ -48,6 +47,14 @@ interface ForkRequest {
 /** A fork refused before anything was written, or one ready to run. */
 type PreparedFork = { refusal: string } | { fork(): Promise<LiveSession> };
 
+interface ForkCheckout {
+  expectedWorktreeId: string | undefined;
+  unlinked: boolean;
+}
+
+type EngineFork =
+  { refusal: string } | { fork(checkout: ForkCheckout): Promise<LiveSession> };
+
 /**
  * Check that the engine can make the fork, then hand back the step that makes
  * it. A refusal comes before anything is written for the child.
@@ -69,40 +76,33 @@ export function prepareFork(
   if ("refusal" in prepared) return prepared;
   return {
     fork: async () => {
-      // The fork inherits the parent's worktree. A checkout being removed
-      // takes no new session: refuse before the native fork exists. The link
-      // below is the real gate (`admitWorktreeHolder`); this only spares
-      // creating a session that would be refused. A checkout ALREADY removed
-      // holds nothing any more, so the child starts unlinked in the app's
-      // directory, as a removed run's coordinator does.
-      const inherited = worktreeIdForSession(request.id);
-      if (inherited && getWorktree(inherited)?.status !== "removed")
-        admitWorktreeHolder(inherited, "execution");
-      const live = await prepared.fork();
-      await inheritCompactionWindow(request.id, live);
-      // Forks inherit the parent's execution context durably: copy the
-      // in_worktree edge so a later reopen resolves the same cwd.
-      const parentWorktreeId = worktreeIdForSession(request.id);
-      if (parentWorktreeId) {
-        try {
-          linkSessionToWorktree(live.sessionId, parentWorktreeId);
+      // Capture, admit and hold without yielding to removal. Main still links
+      // but is never held; a checkout that is already removed does neither.
+      const edge = worktreeIdForSession(request.id);
+      const spawned = edge !== undefined && !isMainWorktreeId(edge);
+      const removed = spawned && getWorktree(edge)?.status === "removed";
+      const linkTo = removed ? undefined : edge;
+      if (linkTo) admitWorktreeHolder(linkTo, "execution");
+      const release = linkTo && spawned ? beginWorktreeFork(linkTo) : undefined;
+      try {
+        const live = await prepared.fork({
+          expectedWorktreeId: edge,
+          unlinked: removed,
+        });
+        // Both stores checked the captured edge when picking the child's cwd.
+        // A later relink of the parent cannot retarget this child. The DB link
+        // still checks admission, under the same hold as the engine work.
+        if (linkTo) {
+          linkSessionToWorktree(live.sessionId, linkTo);
           broadcastWorktreeEdgeChange();
-        } catch (err) {
-          // Removed while the engine forked: unlinked, never bound to it.
-          if (!(err instanceof WorktreeRetiredError)) throw err;
         }
+        await inheritCompactionWindow(request.id, live);
+        return live;
+      } finally {
+        release?.();
       }
-      return live;
     },
   };
-}
-
-/** The session's worktree is ALREADY removed, so its fork starts unlinked. */
-function parentWorktreeRemoved(sessionId: string): boolean {
-  const worktreeId = worktreeIdForSession(sessionId);
-  return (
-    worktreeId !== undefined && getWorktree(worktreeId)?.status === "removed"
-  );
 }
 
 /**
@@ -152,7 +152,7 @@ function owningBinding(
 const NO_ANCHOR =
   "Failed to fork session: this message has no provider anchor to branch from.";
 
-const engines: Record<Harness, (request: ForkRequest) => PreparedFork> = {
+const engines: Record<Harness, (request: ForkRequest) => EngineFork> = {
   /**
    * The SDK slices its transcript INCLUSIVELY, so the two positions differ only
    * in where the cut lands: "at" keeps the chosen assistant turn, while
@@ -173,8 +173,9 @@ const engines: Record<Harness, (request: ForkRequest) => PreparedFork> = {
       };
     const { anchor, entryId: keepThroughEntryId } = cut;
     return {
-      fork: async () =>
+      fork: async (checkout) =>
         claudeSdkStore.forkSession(id, {
+          ...checkout,
           anchor,
           keepThroughEntryId,
           ...(binding ? { binding: await claudeBindingCut(id, binding) } : {}),
@@ -218,7 +219,7 @@ const engines: Record<Harness, (request: ForkRequest) => PreparedFork> = {
       };
     const { anchor, logCut } = cut;
     return {
-      fork: async () => {
+      fork: async (checkout) => {
         // `entryId` travels alongside the native anchor: the fork's recorded
         // lineage must carry OUR id, since the client resolves `parentEntryId`
         // against its own transcript and pi's ids name nothing there.
@@ -229,12 +230,10 @@ const engines: Record<Harness, (request: ForkRequest) => PreparedFork> = {
           position,
           entryId,
           {
+            ...checkout,
             ...(binding
               ? { credentialProfileId: binding.credentialProfileId }
               : {}),
-            // The child of a removed checkout starts unlinked (`prepareFork`);
-            // the engine is told so, and never reads app state for it.
-            ...(parentWorktreeRemoved(id) ? { unlinked: true } : {}),
           },
         );
         // Seed the child's durable transcript. pi branches its OWN session
