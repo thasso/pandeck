@@ -165,16 +165,23 @@ const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function isoDay(value: unknown): Date | null {
   const match = typeof value === "string" ? ISO_DAY.exec(value) : null;
-  return match
-    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
-    : null;
+  if (!match) return null;
+  const [year, month, day] = [match[1], match[2], match[3]].map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  const date = new Date(year, month - 1, day);
+  // `2027-02-31` would roll into March; only a real day is a range end.
+  return date.getMonth() === month - 1 && date.getDate() === day ? date : null;
 }
 
 /**
  * A date-range field value (Product Discovery stores intervals as the JSON
  * text `{"start":"2026-10-01","end":"2026-10-31"}`) as a person states it:
  * `Q1 2027`, `Oct 2026`, `Oct 2026 – Dec 2026` or `3 Oct 2026 – 9 Oct 2026`.
- * Null when the text is not such a range.
+ * Null when the text is anything else, an object with more keys included:
+ * every shape it returns names exactly one range, so nothing is hidden.
  */
 function dateRangeText(text: string): string | null {
   if (!text.startsWith("{")) return null;
@@ -184,7 +191,10 @@ function dateRangeText(text: string): string | null {
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object") return null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const keys = Object.keys(parsed).sort().join(",");
+  if (keys !== "end,start") return null;
   const { start: rawStart, end: rawEnd } = parsed as Record<string, unknown>;
   const start = isoDay(rawStart);
   const end = isoDay(rawEnd);
@@ -206,10 +216,35 @@ function dateRangeText(text: string): string | null {
   return `${DAY_MONTH_YEAR.format(start)} – ${DAY_MONTH_YEAR.format(end)}`;
 }
 
-/** A field value as the card shows it; an absent one is still a write. */
-function fieldValueText(value: string | null | undefined): string {
+/**
+ * A field value as the card shows it; an absent one is still a write. Only a
+ * custom field holds a date range: Summary, Description and the other system
+ * fields always show their text as written.
+ */
+function fieldValueText(
+  fieldId: string,
+  value: string | null | undefined,
+): string {
   if (!value) return EMPTY_VALUE;
+  if (!fieldId.startsWith("customfield_")) return value;
   return dateRangeText(value) ?? value;
+}
+
+/**
+ * Both sides of an edit. When the readable forms coincide although the raw
+ * values differ (`{"start": …}` respaced, say), both show raw, so a card never
+ * reads as a no-op while it writes something.
+ */
+function changeTexts(change: {
+  fieldId: string;
+  from?: string | null | undefined;
+  to?: string | null | undefined;
+}): { from: string; to: string } {
+  const from = fieldValueText(change.fieldId, change.from);
+  const to = fieldValueText(change.fieldId, change.to);
+  if (from === to && (change.from ?? "") !== (change.to ?? ""))
+    return { from: change.from || EMPTY_VALUE, to: change.to || EMPTY_VALUE };
+  return { from, to };
 }
 
 /**
@@ -253,7 +288,10 @@ function createFields(item: JiraItem): Array<{ label: string; value: string }> {
     rows.push({ label: "Parent", value: item.createParentIssue });
   for (const change of item.fieldChanges) {
     if (change.fieldId === "parent" && item.createParentIssue) continue;
-    rows.push({ label: change.label, value: fieldValueText(change.to) });
+    rows.push({
+      label: change.label,
+      value: fieldValueText(change.fieldId, change.to),
+    });
   }
   return rows;
 }
@@ -440,8 +478,7 @@ function EditItem({ item }: { item: JiraItem }) {
         rows={item.fieldChanges.map((change) => ({
           key: change.fieldId,
           label: change.label,
-          from: fieldValueText(change.from),
-          to: fieldValueText(change.to),
+          ...changeTexts(change),
         }))}
       />
       <LinkRows item={item} />
