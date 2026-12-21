@@ -16,7 +16,12 @@ import {
   type JiraIssueLinkChangeDisplay,
   type JiraIssueMutationFieldChangeDisplay,
   type JiraIssueMutationItemDisplay,
+  type JiraIssueMutationOperation,
 } from "@assistant/shared/jiraMutation";
+import {
+  stageJiraAttachmentUpload,
+  type JiraUploadPrepareDeps,
+} from "./jiraAttachments.ts";
 import {
   jiraBaseUrl,
   jiraGet,
@@ -45,7 +50,7 @@ import { resolveJiraFieldInputs } from "./jiraSearch.ts";
 import { buildJiraSprintItem, type JiraSprintItemInput } from "./jiraSprint.ts";
 
 /** What prepare needs besides the config and its input. */
-export interface JiraMutationDeps {
+export interface JiraMutationDeps extends JiraUploadPrepareDeps {
   /** Carried by every request; prepare stops before each item once it aborts, and never wraps the abort. */
   signal?: AbortSignal | undefined;
   fieldMap(): Promise<JiraFieldMap>;
@@ -70,8 +75,7 @@ export type JiraMutationParams = {
 type JiraMutationItemInput = JiraRankItemInput &
   JiraSprintItemInput & {
     clientId?: string;
-    /** edit (default) = mutate an existing issue; create = new issue; comment = add a comment; rank = reorder a backlog; sprint = edit a sprint. */
-    operation?: "edit" | "create" | "comment" | "rank" | "sprint";
+    operation?: JiraIssueMutationOperation;
     issue?: string;
     // create:
     projectKey?: string;
@@ -80,6 +84,10 @@ type JiraMutationItemInput = JiraRankItemInput &
     description?: string | null;
     // comment:
     commentBody?: string;
+    // uploadAttachment:
+    fileName?: string;
+    sourceAttachmentId?: string;
+    sourcePath?: string;
     transitionId?: string;
     transitionName?: string;
     targetStatus?: string;
@@ -462,6 +470,18 @@ export async function buildJiraMutationItems(
         commentBody: body,
         fieldChanges: [],
       });
+      continue;
+    }
+
+    if (operation === "uploadAttachment") {
+      const built = await stageJiraAttachmentUpload(
+        config,
+        clientId,
+        raw,
+        deps,
+      );
+      items.push(built.item);
+      if (built.warning !== undefined) warnings.push(built.warning);
       continue;
     }
 

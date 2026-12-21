@@ -3854,6 +3854,7 @@ export interface TempoWorklogMutationItemDisplay {
 }
 
 export type {
+  JiraAttachmentUploadDisplay,
   JiraIssueMutationFieldChangeDisplay,
   JiraIssueLinkChangeDisplay,
   JiraIssueMutationOperation,

@@ -228,6 +228,28 @@ describe("refuses", () => {
   });
 });
 
+test("the gateway refuses an upload even with no attachment key", () => {
+  expect(passes({ ...full(), operation: "uploadAttachment" })).toBe(false);
+});
+
+test("the gateway refuses an attachment key on another operation", () => {
+  for (const attachment of [
+    {
+      fileName: "report.bin",
+      mediaType: null,
+      size: 3,
+      source: "session attachment report.bin",
+      stagedAttachmentId: "fixture",
+      sha256: "a".repeat(64),
+    },
+    null,
+    undefined,
+    "fixture",
+  ]) {
+    expect(passes({ ...full(), attachment })).toBe(false);
+  }
+});
+
 test("a create carries exactly the empty key", () => {
   expect(
     passes(

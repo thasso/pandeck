@@ -101,6 +101,37 @@ test("a batch card needs every operation it mixes, once each", () => {
   ).toEqual(["jira:comment", "jira:edit"]);
 });
 
+test("a Jira upload has its own requestable grant and a mixed card needs both grants", () => {
+  const key = "jira:uploadAttachment";
+  expect(requestableUpFront(key)).toMatchObject({
+    key,
+    label: "Jira: upload attachments",
+    covers: "Attach files to issues.",
+    cardOnly: false,
+  });
+  expect(approvalGrantLabel(key)).toBe("Jira: upload attachments");
+  expect(grantableAheadOfTime(key)).toBe(true);
+  expect(
+    approvalGrantKeys({
+      kind: "jiraIssue",
+      items: [
+        {
+          clientId: "a",
+          issueKey: "PA-1",
+          operation: "uploadAttachment",
+          fieldChanges: [],
+        },
+        {
+          clientId: "b",
+          issueKey: "PA-1",
+          operation: "comment",
+          fieldChanges: [],
+        },
+      ],
+    }),
+  ).toEqual(["jira:comment", key]);
+});
+
 test("tag grants bind the exact checkout, destination, tag and commit", () => {
   const body = {
     kind: "gitTag" as const,

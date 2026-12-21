@@ -20,6 +20,10 @@ import {
 } from "@assistant/shared/jiraMutation";
 import { markdownToAdf } from "./atlassian/adfFromMarkdown.ts";
 import {
+  executeJiraAttachmentUpload,
+  type JiraUploadApplyDeps,
+} from "./jiraAttachments.ts";
+import {
   jiraDelete,
   jiraPost,
   jiraPut,
@@ -34,7 +38,7 @@ import { executeJiraSprintItem, jiraSprintResultText } from "./jiraSprint.ts";
 import type { ApplyHooks, WriteScope } from "./writeScope.ts";
 
 /** What apply needs besides the config and the approved items. */
-export interface JiraApplyDeps extends ApplyHooks {
+export interface JiraApplyDeps extends ApplyHooks, JiraUploadApplyDeps {
   /** Carried by every request; an abort propagates unwrapped and unrecorded. */
   signal?: AbortSignal | undefined;
   fieldMap(): Promise<JiraFieldMap>;
@@ -222,6 +226,11 @@ async function executeJiraMutationItem(
     // valid one still succeeded, it just offers nothing to start after.
     const commentId = postedCommentId(posted);
     if (commentId) item.resultCommentId = commentId;
+    return;
+  }
+
+  if (item.operation === "uploadAttachment") {
+    await executeJiraAttachmentUpload(config, item, deps);
     return;
   }
 
