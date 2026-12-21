@@ -375,6 +375,7 @@ const scans = new Map(
   [
     ...sourceModules(),
     resolve(SRC_ROOT, "../../shared/openAiCompatibleValidation.ts"),
+    resolve(SRC_ROOT, "../../shared/openAiCompatibleModels.ts"),
     resolve(SRC_ROOT, "../../shared/accountRanking.ts"),
     resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
   ].map((file) => [relative(SRC_ROOT, file), scanModule(file)]),
@@ -465,6 +466,9 @@ const GATEWAY_ALLOWED = new Set([
   // The Forgejo instance rule the page, the edge and Pandeck share (Task-1607).
   "../../shared/forgejoInstance.ts",
   "../../shared/openAiCompatibleValidation.ts",
+  // The `/models` entry mapper Pandeck's Test and the page's discovery share
+  // (Task-1617).
+  "../../shared/openAiCompatibleModels.ts",
   // Exact byte matching for credential echoes in collected answers.
   "credentialEcho.ts",
   "errors.ts",
@@ -521,6 +525,11 @@ test("the gateway reaches no server state", () => {
     [...scans.get("../../shared/accountRanking.ts")!.imports],
     [],
     "the shared account ranking imports nothing",
+  );
+  assert.deepEqual(
+    [...scans.get("../../shared/openAiCompatibleModels.ts")!.imports],
+    [],
+    "the shared /models mapper imports nothing",
   );
 });
 
@@ -580,6 +589,9 @@ const GATEWAY_EDGE = [
   "clientRegistry",
   // Edge-owned compatible accounts: lane, fences, vault key record (Task-1610).
   "compatAccounts",
+  // The page's bounded `/models` discovery, refused on a credential echo
+  // (Task-1617).
+  "compatDiscovery",
   "compatUpstream",
   "control",
   "controlMethods",

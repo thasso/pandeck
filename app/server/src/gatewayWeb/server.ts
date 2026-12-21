@@ -61,6 +61,7 @@ import {
   type GatewayUiAtlassianPreset,
   type GatewayUiClients,
   type GatewayUiCompatSave,
+  type GatewayUiCompatTest,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -83,6 +84,7 @@ import {
   type GatewayUiSlackConnectCode,
   decodeGatewayUiAccounts,
   decodeGatewayUiCompatSaveRequest,
+  decodeGatewayUiCompatTestRequest,
   decodeGatewayUiForgejo,
   decodeGatewayUiApiKey,
   decodeGatewayUiApiKeySetRequest,
@@ -203,6 +205,13 @@ const ATLASSIAN_SET_PATH = "/api/integrations/atlassian/set";
  */
 const MAX_COMPAT_BODY_BYTES = 24 * 1_024;
 const COMPAT_SAVE_PATH = "/api/accounts/compat/save";
+const COMPAT_TEST_PATH = "/api/accounts/compat/test";
+/**
+ * A discovery's page wait: its 15 s collector, a 20 s remote vault read and
+ * 5 s to answer (Task-1617 PR2).
+ */
+const COMPAT_TEST_WAIT_MS = 40_000;
+const COMPAT_TEST_IDLE_MS = 45_000;
 /** An account id a log line may name: the edge's profile id shape. */
 const LOGGED_ACCOUNT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SWEEP_MS = 60_000;
@@ -230,6 +239,16 @@ const ACCOUNTS_STATUS: Record<AccountsRefusalCode, number> = {
   integration_busy: 409,
   vault_locked: 503,
   vault_unavailable: 503,
+  // An endpoint's verdict is never 401 or 403, which mean the page's own.
+  compat_rejected: 422,
+  compat_invalid_models: 422,
+  compat_credential_echo: 422,
+  compat_key_missing: 422,
+  compat_unreachable: 502,
+  compat_tls: 502,
+  compat_not_found: 502,
+  compat_failed: 502,
+  compat_timeout: 502,
 };
 
 const INTEGRATION_STATUS: Record<IntegrationsRefusalCode, number> = {
@@ -359,13 +378,15 @@ export interface GatewayWebOptions {
   oidcTestOptions?: OidcTestOptions;
   /**
    * Tests only, as `oidcTestOptions`: shorter socket idle bounds, and `wait`
-   * for the page's wait on a vault-bound operation.
+   * for the page's wait on a vault-bound operation, `discover` for its
+   * wait on a model discovery.
    */
   testIdleMs?: {
     idle: number;
     integration: number;
     connect?: number;
     wait?: number;
+    discover?: number;
   };
 }
 
@@ -467,6 +488,7 @@ export async function startGatewayWeb(
     options.testIdleMs?.integration ?? INTEGRATION_IDLE_MS;
   const connectIdleMs = options.testIdleMs?.connect ?? CONNECT_IDLE_MS;
   const integrationWaitMs = options.testIdleMs?.wait ?? INTEGRATION_WAIT_MS;
+  const discoverWaitMs = options.testIdleMs?.discover ?? COMPAT_TEST_WAIT_MS;
   // Bound the page's wait outside the adapter. A timeout does not cancel a
   // vault request or exit the user operation that owns its mutation slot.
   const waitOnVault = async <T>(
@@ -532,6 +554,7 @@ export async function startGatewayWeb(
       | GatewayUiError
       | GatewayUiAccounts
       | GatewayUiCompatSave
+      | GatewayUiCompatTest
       | GatewayUiLoginStart
       | GatewayUiLogin
       | GatewayUiAtlassian
@@ -1039,6 +1062,73 @@ export async function startGatewayWeb(
         return json(res, ACCOUNTS_STATUS[err.code], { error: err.code });
       }
       log(`ui accounts: compat ${operation} failed${named} user=${userId}`);
+      return json(res, 503, { error: "unavailable" });
+    }
+  };
+
+  /**
+   * `POST /api/accounts/compat/test` (Task-1617 PR2), "Discover models", for
+   * the session's user only: exactly `{accountId}`, else `bad_request` with
+   * no call. Exactly one outcome per request, the first of: the port's
+   * answer; the page wait ending (`vault_unavailable`, unconfirmed: a
+   * queued save may still land), which then aborts the discovery; the
+   * response closing first, which aborts it and writes nothing. Whatever
+   * settles later writes and logs nothing. A log line names an account id,
+   * the user and a fixed outcome, never a URL, status, count or key.
+   */
+  const compatTest = async (
+    req: IncomingMessage,
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+  ): Promise<void> => {
+    const request = decodeGatewayUiCompatTestRequest(parseJson(body));
+    if (!request) return json(res, 400, { error: "bad_request" });
+    const named = LOGGED_ACCOUNT_ID.test(request.accountId)
+      ? ` account=${request.accountId}`
+      : "";
+    const line = (outcome: string): void =>
+      log(`ui accounts: compat discover ${outcome}${named} user=${userId}`);
+    const abort = new AbortController();
+    let decided = false;
+    const closed = (): void => {
+      if (decided) return;
+      decided = true;
+      abort.abort();
+      line("cancelled");
+    };
+    res.once("close", closed);
+    /** True for the first outcome only. */
+    const decide = (): boolean => {
+      if (decided) return false;
+      decided = true;
+      res.off("close", closed);
+      return true;
+    };
+    try {
+      const { models } = await waitOnVault(
+        req,
+        () => accounts.testCompat(userId, request.accountId, abort.signal),
+        COMPAT_TEST_IDLE_MS,
+        discoverWaitMs,
+      );
+      if (!decide()) return;
+      line("ok");
+      return json(res, 200, { models });
+    } catch (err) {
+      if (!decide()) return;
+      // The page's wait ended; a queued save may still land.
+      if (err instanceof IntegrationsRefusal) {
+        line("unanswered");
+        json(res, 503, { error: "vault_unavailable" });
+        abort.abort();
+        return;
+      }
+      if (err instanceof AccountsRefusal) {
+        line(`refused (${err.code})`);
+        return json(res, ACCOUNTS_STATUS[err.code], { error: err.code });
+      }
+      line("failed");
       return json(res, 503, { error: "unavailable" });
     }
   };
@@ -1795,6 +1885,8 @@ export async function startGatewayWeb(
       if (!session) return json(res, 401, { error: "signed_out" });
       if (method === "POST" && path === COMPAT_SAVE_PATH)
         return compatSave(req, body, session.userId, res);
+      if (method === "POST" && path === COMPAT_TEST_PATH)
+        return compatTest(req, body, session.userId, res);
       return accountsApi(method, path, url, body, session, res);
     }
     if (

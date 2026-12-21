@@ -43,6 +43,10 @@ import {
   compatSaveRefusal,
   decodeCompatSave,
 } from "./gateway/clientMethods.ts";
+import {
+  CompatDiscoveryCancelled,
+  CompatDiscoveryRefusal,
+} from "./gateway/compatDiscovery.ts";
 import { INVALID_PARAMS } from "./gateway/controlMethods.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
@@ -71,7 +75,9 @@ import type { IntegrationClients } from "./gateway/integrationClients.ts";
 import type { LoginDrivers } from "./gateway/vaultPort.ts";
 import { createEdgeTools } from "./gatewayTools/index.ts";
 import {
+  AccountsCancelled,
   AccountsRefusal,
+  type AccountsRefusalCode,
   type GatewayWebAccounts,
   type GatewayWebActor,
 } from "./gatewayWeb/accounts.ts";
@@ -213,6 +219,30 @@ function compatRefused(err: unknown): never {
   );
 }
 
+/** The save's codes a discovery answers as the page's same code. */
+const DISCOVERY_SAVE_CODES: ReadonlySet<string> = new Set([
+  "compat_stale",
+  "unknown_account",
+  "integration_busy",
+  "vault_locked",
+  "vault_unavailable",
+  "compat_invalid_url",
+]);
+
+/**
+ * A discovery's refusal as the page's same fixed code, its cancellation as
+ * the page's; anything else rethrown.
+ */
+function discoveryRefused(err: unknown): never {
+  if (err instanceof CompatDiscoveryRefusal)
+    throw new AccountsRefusal(err.code);
+  if (err instanceof CompatDiscoveryCancelled) throw new AccountsCancelled();
+  const code = compatSaveRefusal(err);
+  if (code !== undefined && DISCOVERY_SAVE_CODES.has(code))
+    throw new AccountsRefusal(code as AccountsRefusalCode);
+  throw err;
+}
+
 /**
  * The page's accounts over the edge's user-scoped operations. A compatible
  * account is listed with its endpoint's page fields only, and a save runs
@@ -261,6 +291,15 @@ export function webAccounts(operations: UserOperations): GatewayWebAccounts {
         return { accountId: await operations.saveCompat(userId, input) };
       } catch (err) {
         return compatRefused(err);
+      }
+    },
+    testCompat: async (userId, accountId, signal) => {
+      try {
+        return {
+          models: await operations.discoverCompat(userId, accountId, signal),
+        };
+      } catch (err) {
+        return discoveryRefused(err);
       }
     },
     start: (session, start) =>

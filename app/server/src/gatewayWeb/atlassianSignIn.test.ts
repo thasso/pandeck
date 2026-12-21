@@ -198,6 +198,7 @@ const NO_ACCOUNTS: GatewayWebAccounts = {
   cancel: () => {},
   read: () => ({ kind: "claude", state: "running", output: "", cursor: 0 }),
   saveCompat: () => Promise.reject(new Error("unused")),
+  testCompat: () => Promise.reject(new Error("unused")),
   endActor: () => {},
 };
 

@@ -32,6 +32,10 @@ import {
   type CompatFillOutcome,
 } from "./compatAccounts.ts";
 import {
+  createCompatDiscovery,
+  type CompatDiscoveryLimits,
+} from "./compatDiscovery.ts";
+import {
   ENROLLMENT_CODE_TTL_MS,
   EnrollmentLimitError,
   type AccountRouting,
@@ -465,6 +469,10 @@ interface UserOperationsDeps {
   removeAccount(profileId: string): void;
   /** The forwarding pairs, for edge-owned compatible accounts (Task-1610). */
   compat: CompatAccountsDeps["compat"];
+  /** Test seam: the CA a page discovery's https endpoint is checked against. */
+  compatCa?: string | string[] | undefined;
+  /** Test seam: a page discovery's shorter bounds; no entry passes it. */
+  compatDiscoveryLimits?: CompatDiscoveryLimits | undefined;
   /** A change to whether an account has a current login. */
   loginChanged?(): void;
   /** A login event for a client actor's connections. */
@@ -490,6 +498,16 @@ export interface UserOperations {
   saveCompat(userId: string, input: CompatSave): Promise<string>;
   /** Fills a compatible account's forwarding pair, fenced. */
   fillCompat(profileId: string): Promise<CompatFillOutcome>;
+  /**
+   * The gateway page's model discovery for the user's compatible account
+   * (`compatDiscovery.ts`): answers the saved model count, or throws its
+   * fixed refusal, or its cancellation after `signal` aborted.
+   */
+  discoverCompat(
+    userId: string,
+    accountId: string,
+    signal: AbortSignal,
+  ): Promise<number>;
   /** Sets the supplied metadata on an account the user owns. */
   updateAccount(userId: string, accountId: string, update: AccountUpdate): void;
   /**
@@ -730,6 +748,11 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     putAccount: (userId, profile) => deps.putAccount({ ...profile, userId }),
     compat: deps.compat,
     log: deps.log,
+  });
+  const compatDiscovery = createCompatDiscovery({
+    accounts: compatAccounts,
+    compatCa: deps.compatCa,
+    limits: deps.compatDiscoveryLimits,
   });
 
   /** The user's login account by id, or the unknown-account refusal. */
@@ -976,6 +999,8 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     ownedCompat: (userId, accountId) => compatAccounts.owned(userId, accountId),
     saveCompat: (userId, input) => compatAccounts.save(userId, input),
     fillCompat: (profileId) => compatAccounts.fill(profileId),
+    discoverCompat: (userId, accountId, signal) =>
+      compatDiscovery.discover(userId, accountId, signal),
     updateAccount(userId, accountId, { name, enabled, enterprise, priority }) {
       const profile =
         compatAccounts.owned(userId, accountId) ??

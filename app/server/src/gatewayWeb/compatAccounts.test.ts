@@ -11,15 +11,18 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import type http from "node:http";
+import http from "node:http";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
-import type {
-  GatewayUiAccount,
-  GatewayUiCompatSaveRequest,
+import {
+  decodeGatewayUiCompatTest,
+  type GatewayUiAccount,
+  type GatewayUiCompatSaveRequest,
 } from "@assistant/shared/gatewayUi";
+import type net from "node:net";
+import { credentialForms, credentialMatcher } from "../credentialEcho.ts";
 import { createCompatUpstream } from "../gateway/compatUpstream.ts";
 import { ProfileRegistry, type EndpointProfile } from "../gateway/profiles.ts";
 import {
@@ -40,7 +43,11 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "../test/gatewayUiIssuer.ts";
-import { AccountsRefusal, type GatewayWebAccounts } from "./accounts.ts";
+import {
+  AccountsCancelled,
+  AccountsRefusal,
+  type GatewayWebAccounts,
+} from "./accounts.ts";
 import type { GatewayWebClients } from "./clients.ts";
 import type { GatewayWebIntegrations } from "./integrations.ts";
 import { startGatewayWeb } from "./server.ts";
@@ -50,6 +57,7 @@ const NAME = "Name-T1617-MARK";
 const URL_MARK = "url-t1617-mark.test";
 const BASE_URL = `https://${URL_MARK}/v1`;
 const SAVE = "/api/accounts/compat/save";
+const DISCOVER = "/api/accounts/compat/test";
 /** The page's wait in these tests, in place of 27 s. */
 const WAIT_MS = 200;
 
@@ -198,7 +206,12 @@ async function startUi(accounts: GatewayWebAccounts) {
     requests: { since: () => ({ epoch: "", requests: [] }) },
     log: (line) => logs.push(line),
     oidcTestOptions: { allowInsecureRequests: true },
-    testIdleMs: { idle: 10_000, integration: 30_000, wait: WAIT_MS },
+    testIdleMs: {
+      idle: 10_000,
+      integration: 30_000,
+      wait: WAIT_MS,
+      discover: WAIT_MS,
+    },
   });
   open.push(web);
   return web.port;
@@ -265,6 +278,11 @@ function fakeAccounts() {
     Promise.resolve({
       accountId: request.accountId ?? "openai-compatible-new",
     });
+  let discover: (
+    accountId: string,
+    signal: AbortSignal,
+  ) => Promise<{ models: number }> = () => Promise.resolve({ models: 2 });
+  const signals: AbortSignal[] = [];
   const unused = () => {
     throw new Error("unused");
   };
@@ -280,6 +298,11 @@ function fakeAccounts() {
       calls.push({ op: "saveCompat", userId, args: [request] });
       return save(request);
     },
+    testCompat: (userId, accountId, signal) => {
+      calls.push({ op: "testCompat", userId, args: [accountId] });
+      signals.push(signal);
+      return discover(accountId, signal);
+    },
     start: unused,
     input: unused,
     cancel: unused,
@@ -289,8 +312,10 @@ function fakeAccounts() {
   return {
     accounts,
     calls,
+    signals,
     setRows: (next: unknown[]) => (rows = next),
     answer: (next: typeof save) => (save = next),
+    discovers: (next: typeof discover) => (discover = next),
   };
 }
 
@@ -518,6 +543,269 @@ test("V-S1 (j): an unknown member, a mistyped field or models is 400 without a c
     assert.deepEqual(json(answer), { error: "bad_request" });
   }
   assert.deepEqual(fake.calls, []);
+});
+
+// --- R-T: the discovery route over a fake port (Task-1617 PR2) -------------
+
+/** The discovery log lines since `from`. */
+const discoverLines = (from: number): string[] =>
+  logs
+    .slice(from)
+    .filter((line) => line.startsWith("ui accounts: compat discover"));
+
+test("R-T1: a discovery answers exactly {models} for the session's user and account", async () => {
+  const fake = fakeAccounts();
+  const port = await startUi(fake.accounts);
+  const session = await signIn(port);
+  const from = logs.length;
+  const answer = await post(port, DISCOVER, session, {
+    accountId: COMPAT_ROW.id,
+  });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(json(answer), { models: 2 });
+  assert.deepEqual(decodeGatewayUiCompatTest(json(answer)), { models: 2 });
+  assert.deepEqual(fake.calls, [
+    { op: "testCompat", userId: "u1", args: [COMPAT_ROW.id] },
+  ]);
+  assert.deepEqual(discoverLines(from), [
+    `ui accounts: compat discover ok account=${COMPAT_ROW.id} user=u1`,
+  ]);
+});
+
+test("R-T2: the gates, the session's user only, and an exact body", async () => {
+  const fake = fakeAccounts();
+  const port = await startUi(fake.accounts);
+  const session = await signIn(port);
+  const body = { accountId: COMPAT_ROW.id };
+  for (const headers of [
+    {},
+    { origin: PUBLIC_ORIGIN },
+    { "x-gateway-ui": "1" },
+    { origin: "https://evil.test", "x-gateway-ui": "1" },
+  ]) {
+    const answer = await post(port, DISCOVER, session, body, headers);
+    assert.equal(answer.status, 403);
+    assert.deepEqual(json(answer), { error: "forbidden" });
+  }
+  for (const cookie of [undefined, "__Host-pgw_session=forged"]) {
+    const answer = await post(port, DISCOVER, cookie, body);
+    assert.equal(answer.status, 401);
+    assert.deepEqual(json(answer), { error: "signed_out" });
+  }
+  for (const bad of [
+    { ...body, userId: "u2" },
+    { ...body, models: [] },
+    {},
+    { accountId: "" },
+    "not json",
+  ]) {
+    const answer = await post(port, DISCOVER, session, bad);
+    assert.equal(answer.status, 400, JSON.stringify(bad));
+    assert.deepEqual(json(answer), { error: "bad_request" });
+  }
+  assert.deepEqual(fake.calls, []);
+  const queried = await post(port, `${DISCOVER}?userId=u2`, session, body);
+  assert.equal(queried.status, 200);
+  fake.discovers(() => Promise.reject(new AccountsRefusal("unknown_account")));
+  const unknown = await post(port, DISCOVER, session, body);
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(json(unknown), { error: "unknown_account" });
+  assert.deepEqual(
+    fake.calls.map(({ userId }) => userId),
+    ["u1", "u1"],
+  );
+});
+
+test("R-T3: each code's status, exactly {error}, one fixed log line, never 401/403", async () => {
+  const fake = fakeAccounts();
+  const port = await startUi(fake.accounts);
+  const session = await signIn(port);
+  const cases: [Error, number, string, string][] = [
+    [
+      new AccountsRefusal("bad_request"),
+      400,
+      "bad_request",
+      "refused (bad_request)",
+    ],
+    [
+      new AccountsRefusal("compat_invalid_url"),
+      400,
+      "compat_invalid_url",
+      "refused (compat_invalid_url)",
+    ],
+    [
+      new AccountsRefusal("unknown_account"),
+      404,
+      "unknown_account",
+      "refused (unknown_account)",
+    ],
+    [
+      new AccountsRefusal("compat_stale"),
+      409,
+      "compat_stale",
+      "refused (compat_stale)",
+    ],
+    [
+      new AccountsRefusal("integration_busy"),
+      409,
+      "integration_busy",
+      "refused (integration_busy)",
+    ],
+    [
+      new AccountsRefusal("compat_rejected"),
+      422,
+      "compat_rejected",
+      "refused (compat_rejected)",
+    ],
+    [
+      new AccountsRefusal("compat_invalid_models"),
+      422,
+      "compat_invalid_models",
+      "refused (compat_invalid_models)",
+    ],
+    [
+      new AccountsRefusal("compat_credential_echo"),
+      422,
+      "compat_credential_echo",
+      "refused (compat_credential_echo)",
+    ],
+    [
+      new AccountsRefusal("compat_key_missing"),
+      422,
+      "compat_key_missing",
+      "refused (compat_key_missing)",
+    ],
+    [
+      new AccountsRefusal("compat_unreachable"),
+      502,
+      "compat_unreachable",
+      "refused (compat_unreachable)",
+    ],
+    [
+      new AccountsRefusal("compat_tls"),
+      502,
+      "compat_tls",
+      "refused (compat_tls)",
+    ],
+    [
+      new AccountsRefusal("compat_not_found"),
+      502,
+      "compat_not_found",
+      "refused (compat_not_found)",
+    ],
+    [
+      new AccountsRefusal("compat_failed"),
+      502,
+      "compat_failed",
+      "refused (compat_failed)",
+    ],
+    [
+      new AccountsRefusal("compat_timeout"),
+      502,
+      "compat_timeout",
+      "refused (compat_timeout)",
+    ],
+    [
+      new AccountsRefusal("vault_locked"),
+      503,
+      "vault_locked",
+      "refused (vault_locked)",
+    ],
+    [
+      new AccountsRefusal("vault_unavailable"),
+      503,
+      "vault_unavailable",
+      "refused (vault_unavailable)",
+    ],
+    [
+      new Error(`endpoint said ${KEY} at ${BASE_URL} for ${NAME}`),
+      503,
+      "unavailable",
+      "failed",
+    ],
+  ];
+  for (const [err, status, code, outcome] of cases) {
+    fake.discovers(() => Promise.reject(err));
+    const from = logs.length;
+    const answer = await post(port, DISCOVER, session, {
+      accountId: COMPAT_ROW.id,
+    });
+    assert.equal(answer.status, status, code);
+    assert.deepEqual(json(answer), { error: code });
+    assert.deepEqual(discoverLines(from), [
+      `ui accounts: compat discover ${outcome} account=${COMPAT_ROW.id} user=u1`,
+    ]);
+  }
+  // An account id outside the profile-id shape is not logged.
+  fake.discovers(() => Promise.resolve({ models: 1 }));
+  const from = logs.length;
+  await post(port, DISCOVER, session, { accountId: "not\nan id" });
+  assert.deepEqual(discoverLines(from), [
+    "ui accounts: compat discover ok user=u1",
+  ]);
+  for (const line of logs)
+    assert.ok(!line.includes("qwen") && !line.includes(URL_MARK), line);
+});
+
+test("R-T4: past the page wait it answers vault_unavailable and aborts; a later settle adds nothing", async () => {
+  const fake = fakeAccounts();
+  const port = await startUi(fake.accounts);
+  const session = await signIn(port);
+  let settle!: (err: Error) => void;
+  fake.discovers(
+    () => new Promise<never>((_resolve, reject) => (settle = reject)),
+  );
+  const from = logs.length;
+  const answer = await post(port, DISCOVER, session, {
+    accountId: COMPAT_ROW.id,
+  });
+  assert.equal(answer.status, 503);
+  assert.deepEqual(json(answer), { error: "vault_unavailable" });
+  assert.equal(fake.signals[0]!.aborted, true);
+  settle(new AccountsCancelled());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(discoverLines(from), [
+    `ui accounts: compat discover unanswered account=${COMPAT_ROW.id} user=u1`,
+  ]);
+});
+
+test("R-T4: a client that disconnects aborts the discovery; one cancelled line, nothing written", async () => {
+  const fake = fakeAccounts();
+  const port = await startUi(fake.accounts);
+  const session = await signIn(port);
+  let settle!: (err: Error) => void;
+  fake.discovers(
+    () => new Promise<never>((_resolve, reject) => (settle = reject)),
+  );
+  const from = logs.length;
+  const body = JSON.stringify({ accountId: COMPAT_ROW.id });
+  let answered = false;
+  const req = https.request({
+    host: "127.0.0.1",
+    port,
+    path: DISCOVER,
+    method: "POST",
+    headers: {
+      ...MUTATION,
+      cookie: session,
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body)),
+    },
+    ca: tls.caCertPem,
+    agent: false,
+  });
+  req.on("response", () => (answered = true));
+  req.on("error", () => {});
+  req.end(body);
+  await eventually(async () => assert.equal(fake.signals.length, 1));
+  req.destroy();
+  await eventually(async () => assert.equal(fake.signals[0]!.aborted, true));
+  settle(new AccountsCancelled());
+  await new Promise((resolve) => setTimeout(resolve, WAIT_MS + 50));
+  assert.equal(answered, false);
+  assert.deepEqual(discoverLines(from), [
+    `ui accounts: compat discover cancelled account=${COMPAT_ROW.id} user=u1`,
+  ]);
 });
 
 // --- V-S2: the edge adapter over the real operations ------------------------
@@ -835,4 +1123,61 @@ test("V-S2 (h): a save held past the page's wait answers vault_unavailable, then
     logs.includes("ui accounts: compat create unanswered user=u1"),
     "the unanswered save is logged",
   );
+});
+
+// --- R-T5: discovery end to end over the real operations -------------------
+
+test("R-T5: an endpoint echoing the key is refused end to end; a clean one is saved", async () => {
+  const M = credentialMatcher(credentialForms(KEY));
+  let ids = ["qwen"];
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: ids.map((id) => ({ id })) }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  open.push({
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  });
+  const base = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/v1`;
+  const page = await realPage();
+  const session = await signIn(page.port);
+  const from = logs.length;
+  const firstAnswer = answers.length;
+  const created = await post(page.port, SAVE, session, {
+    name: NAME,
+    baseUrl: base,
+    apiKey: KEY,
+  });
+  const { accountId } = json(created) as { accountId: string };
+  const [before] = await page.compatRows(session);
+  ids = [`m-${KEY}`];
+  const echoed = await post(page.port, DISCOVER, session, { accountId });
+  assert.equal(echoed.status, 422);
+  assert.deepEqual(json(echoed), { error: "compat_credential_echo" });
+  assert.deepEqual(await page.compatRows(session), [before]);
+  ids = ["qwen", "llama"];
+  const clean = await post(page.port, DISCOVER, session, { accountId });
+  assert.equal(clean.status, 200);
+  assert.deepEqual(json(clean), { models: 2 });
+  const [after] = await page.compatRows(session);
+  assert.ok(after?.provider === "openai-compatible");
+  assert.deepEqual(
+    after.endpoint.models.map((model) => model.id),
+    ["qwen", "llama"],
+  );
+  assert.ok(
+    before?.provider === "openai-compatible" &&
+      after.endpoint.revision === before.endpoint.revision + 1,
+  );
+  for (const answer of answers.slice(firstAnswer))
+    assert.equal(M.holds(answer.body), false);
+  for (const line of logs.slice(from)) assert.equal(M.holds(line), false, line);
+  assert.deepEqual(discoverLines(from), [
+    `ui accounts: compat discover refused (compat_credential_echo) account=${accountId} user=u1`,
+    `ui accounts: compat discover ok account=${accountId} user=u1`,
+  ]);
 });

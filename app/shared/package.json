@@ -18,6 +18,7 @@
     "./accountRanking": "./accountRanking.ts",
     "./accountHealth": "./accountHealth.ts",
     "./openAiCompatibleValidation": "./openAiCompatibleValidation.ts",
+    "./openAiCompatibleModels": "./openAiCompatibleModels.ts",
     "./forgejoInstance": "./forgejoInstance.ts",
     "./servedFiles": "./servedFiles.ts",
     "./documentTargets": "./documentTargets.ts",

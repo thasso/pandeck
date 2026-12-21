@@ -26,6 +26,10 @@ import {
   openAiCompatibleApiKeyError,
   openAiCompatibleBaseUrlError,
 } from "@assistant/shared/openAiCompatibleValidation";
+import {
+  modelsFromApiAnswer,
+  positiveInteger,
+} from "@assistant/shared/openAiCompatibleModels";
 import { join } from "node:path";
 import { credentialProfileRoot } from "./credentialProfilePaths.ts";
 import { errorText } from "./errors.ts";
@@ -491,71 +495,7 @@ async function discoverModels(
   } catch (err) {
     throw new Error(`${url} returned invalid JSON: ${String(err)}`);
   }
-  const data =
-    isRecord(parsed) && Array.isArray(parsed.data) ? parsed.data : [];
-  return data
-    .map(modelFromApi)
-    .filter((model): model is OpenAiCompatibleModelInfo => Boolean(model));
-}
-
-/**
- * One `/models` entry. Only `id` is standard; the rest are optional server
- * extensions read when present: llama.cpp's `meta` (context size, parameter
- * count, file size) and `status`, and `architecture.input_modalities` as
- * OpenRouter-style servers report it.
- */
-function modelFromApi(raw: unknown): OpenAiCompatibleModelInfo | undefined {
-  if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id.trim())
-    return undefined;
-  const architecture = isRecord(raw.architecture)
-    ? raw.architecture
-    : undefined;
-  const meta = isRecord(raw.meta) ? raw.meta : undefined;
-  const status =
-    isRecord(raw.status) && typeof raw.status.value === "string"
-      ? raw.status.value
-      : undefined;
-  const input = inputModalities(architecture?.input_modalities);
-  const contextWindow =
-    positiveInteger(meta?.n_ctx) ??
-    positiveInteger(meta?.n_ctx_train) ??
-    128_000;
-  const id = raw.id.trim();
-  return {
-    id,
-    name: id,
-    input,
-    contextWindow,
-    maxTokens: Math.min(contextWindow, 16_384),
-    // Recomputed from the thinking format on normalization.
-    reasoning: false,
-    ...(typeof raw.owned_by === "string" && raw.owned_by
-      ? { ownedBy: raw.owned_by }
-      : {}),
-    ...(status ? { status } : {}),
-    ...(positiveInteger(meta?.n_params)
-      ? { parameterCount: positiveInteger(meta?.n_params)! }
-      : {}),
-    ...(positiveInteger(meta?.size)
-      ? { sizeBytes: positiveInteger(meta?.size)! }
-      : {}),
-  };
-}
-
-function inputModalities(value: unknown): Array<"text" | "image"> {
-  if (!Array.isArray(value)) return ["text"];
-  const mapped = value
-    .map((item) => (typeof item === "string" ? item.toLowerCase() : ""))
-    .filter(
-      (item): item is "text" | "image" => item === "text" || item === "image",
-    );
-  return mapped.length > 0 ? [...new Set(mapped)] : ["text"];
-}
-
-function positiveInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? Math.floor(value)
-    : undefined;
+  return modelsFromApiAnswer(parsed);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
