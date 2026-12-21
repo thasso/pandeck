@@ -918,6 +918,7 @@ interface PageProps {
   state: LoadState<WorktreeCleanupReport>;
   stale?: boolean;
   advisory?: string | undefined;
+  inventoryStatus?: ReactNode;
   onReload: () => void;
   navigate: Navigate;
   removal?: (report: Report, disabled: boolean) => ReactNode;
@@ -930,6 +931,7 @@ export function WorktreeCleanupReportPage({
   state,
   stale = false,
   advisory,
+  inventoryStatus,
   onReload,
   navigate,
   removal,
@@ -984,6 +986,7 @@ export function WorktreeCleanupReportPage({
               </Button>
             </div>
           </div>
+          {inventoryStatus}
           {error ? <ErrorNote message={error} onRetry={onReload} /> : null}
           {pending && !answer ? <Skeleton className="h-28" /> : null}
           {answer?.status === "unavailable" ? (

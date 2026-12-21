@@ -288,6 +288,7 @@ import {
   type SessionActionInputs,
 } from "./components/objectInspectors.tsx";
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
+import { PullRequestInventoryStatus } from "./components/pullRequest/PullRequestInventoryStatus.tsx";
 import { PullRequestReviewPreparationNote } from "./components/pullRequest/PullRequestReviewPreparationNote.tsx";
 import { usePullRequestReviewPreparation } from "./components/pullRequest/usePullRequestReviewPreparation.ts";
 import {
@@ -8497,6 +8498,25 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           key={cleanupReportId}
                           back={screenBack}
                           worktreeId={cleanupReportId}
+                          inventoryStatus={
+                            !focusedShell &&
+                            sidebarPanelOpen &&
+                            sidebarSection === "pull-requests" ? null : (
+                              <PullRequestInventoryStatus
+                                refresh={{
+                                  notice: pullRequestInventory.notice,
+                                  refreshing: pullRequestInventory.refreshing,
+                                  onRefresh: refreshPullRequests,
+                                }}
+                                hasSnapshot={
+                                  dataOf(pullRequestInventory.state) !==
+                                  undefined
+                                }
+                                readError={errorOf(pullRequestInventory.state)}
+                                onReload={pullRequestInventory.reload}
+                              />
+                            )
+                          }
                           advisory={
                             queueReportRow
                               ? cleanupStateLabel(queueReportRow.state)

@@ -561,7 +561,6 @@ export function listRuns(filter: ListRunsFilter = {}): WorkflowRunRow[] {
   return rows.map(toRun);
 }
 
-/** The runs boot reconciliation must decide about. */
 /** Run identities for a cleanup report; no recipe config, events or messages. */
 export function cleanupWorkflows(worktreeId: string) {
   const db = getDb();
@@ -584,6 +583,7 @@ export function cleanupWorkflows(worktreeId: string) {
   return { count, sample, open };
 }
 
+/** The runs boot reconciliation must decide about. */
 export function listOpenRuns(): WorkflowRunRow[] {
   return listRuns({ lifecycles: ["active", "paused"] });
 }
