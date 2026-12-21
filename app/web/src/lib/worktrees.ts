@@ -232,9 +232,24 @@ export async function fetchWorktreeCleanupReport(
   worktreeId: string,
   signal: AbortSignal,
 ) {
-  // Count the whole browser request, including transit and parsing, against
-  // the server's budget. Its wall-clock timestamp is for display, not expiry.
-  const deadline = performance.now() + CLEANUP_REPORT_MAX_AGE_MS;
+  // Start before network work. The server's timestamp is for display, not
+  // expiry. Some browsers stop their monotonic clock during system sleep.
+  let tick = performance.now();
+  let wall = Date.now();
+  let remaining = CLEANUP_REPORT_MAX_AGE_MS;
+  const remainingMs = () => {
+    const nextTick = performance.now();
+    const nextWall = Date.now();
+    // Charge the larger elapsed interval. Forward wall jumps count as sleep;
+    // a backward jump cannot refund time we have already charged.
+    remaining = Math.max(
+      0,
+      remaining - Math.max(0, nextTick - tick, nextWall - wall),
+    );
+    tick = nextTick;
+    wall = nextWall;
+    return remaining;
+  };
   const report = await getJson<WorktreeCleanupReport>(
     `/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup-report`,
     signal,
@@ -244,7 +259,7 @@ export async function fetchWorktreeCleanupReport(
     !["unavailable", "changed", "inspected"].includes(report.status)
   )
     throw new Error("This reply did not contain the requested cleanup report.");
-  return { report, deadline, expiredOnReceipt: performance.now() >= deadline };
+  return { report, remainingMs, expiredOnReceipt: remainingMs() === 0 };
 }
 
 /** Create a pull request for the worktree branch against its base. */

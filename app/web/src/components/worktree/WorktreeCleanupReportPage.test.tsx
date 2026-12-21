@@ -54,6 +54,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -85,6 +86,29 @@ function button(text: string, element: ParentNode = host) {
   );
   if (!found) throw new Error(`Missing button ${text}`);
   return found;
+}
+
+function removalDialog() {
+  return document.querySelector<HTMLElement>(
+    '[role="alertdialog"], [role="dialog"]',
+  );
+}
+
+function fakeClocks() {
+  vi.useFakeTimers({
+    toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+  });
+}
+
+// Move only the wall clock. Neither timers nor performance.now() get a turn.
+function sleep(ms = 3_600_000) {
+  vi.setSystemTime(Date.now() + ms);
+}
+
+function expectExpired() {
+  expect(host.textContent).toContain("Showing earlier evidence");
+  expect(button("Remove worktree…").disabled).toBe(true);
+  expect(host.textContent).not.toContain("Ask AI to assess");
 }
 
 const assessment: CleanupAssessmentResponse = {
@@ -520,9 +544,7 @@ it("rejects mismatched and delayed answers after the checkout changes", async ()
 it.each([-90_000, 0, 90_000])(
   "counts report latency without comparing server and browser clocks (server offset %i ms)",
   async (serverOffset) => {
-    vi.useFakeTimers({
-      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
-    });
+    fakeClocks();
     const checkedAt = Date.now() + serverOffset;
     await show();
     await act(async () => vi.advanceTimersByTime(10_000));
@@ -547,9 +569,7 @@ it.each([-90_000, 0, 90_000])(
 );
 
 it("does not offer stale actions when the browser request takes its entire budget", async () => {
-  vi.useFakeTimers({
-    toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
-  });
+  fakeClocks();
   const checkedAt = Date.now() + 90_000;
   await show();
   await act(async () => vi.advanceTimersByTime(60_000));
@@ -560,16 +580,14 @@ it("does not offer stale actions when the browser request takes its entire budge
 });
 
 it.each(["before", "after"] as const)(
-  "handles assessment receipt just %s expiry even if the device wall clock jumps",
+  "handles assessment receipt just %s expiry after a backward wall clock jump",
   async (receipt) => {
-    vi.useFakeTimers({
-      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
-    });
+    fakeClocks();
     await show();
     await answer(0, report());
     await runAssessment();
     await act(async () => vi.advanceTimersByTime(59_999));
-    vi.setSystemTime(Date.now() + (receipt === "before" ? 90_000 : -90_000));
+    vi.setSystemTime(Date.now() - 90_000);
     // Force the late-response path before the expiry timer gets its next turn.
     const clock =
       receipt === "after"
@@ -590,6 +608,201 @@ it.each(["before", "after"] as const)(
     expect(button("Remove worktree…").disabled).toBe(true);
   },
 );
+
+it.each(["focus", "visibilitychange", "pageshow", "resume"] as const)(
+  "expires on %s after sleep and keeps received advice as outdated",
+  async (event) => {
+    fakeClocks();
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    await show();
+    await answer(0, report());
+    await runAssessment();
+    await answer(1, assessment);
+    sleep();
+    const target =
+      event === "focus" || event === "pageshow" ? window : document;
+    await act(async () => target.dispatchEvent(new Event(event)));
+    expectExpired();
+    expect(host.textContent).toContain("Outdated assessment");
+    expect(host.textContent).toContain(assessment.nextStep);
+    expect(requests).toHaveLength(2);
+  },
+);
+
+it("keeps the original deadline after ordinary backgrounding", async () => {
+  fakeClocks();
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  await show();
+  await answer(0, report());
+  visibility.mockReturnValue("hidden");
+  await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+  await act(async () => vi.advanceTimersByTime(8_000));
+  visibility.mockReturnValue("visible");
+  await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+  await act(async () => vi.advanceTimersByTime(51_999));
+  expect(button("Remove worktree…").disabled).toBe(false);
+  await act(async () => vi.advanceTimersByTime(1));
+  expectExpired();
+  expect(requests).toHaveLength(1);
+});
+
+it.each([false, true])(
+  "charges partial sleep to the remaining timer (backward jump: %s)",
+  async (backward) => {
+    fakeClocks();
+    await show();
+    await answer(0, report());
+    await act(async () => vi.advanceTimersByTime(10_000));
+    sleep(20_000);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => vi.advanceTimersByTime(10_000));
+    if (backward) {
+      vi.setSystemTime(Date.now() - 90_000);
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
+    await act(async () => vi.advanceTimersByTime(19_999));
+    expect(button("Remove worktree…").disabled).toBe(false);
+    await act(async () => vi.advanceTimersByTime(1));
+    expectExpired();
+    expect(requests).toHaveLength(1);
+  },
+);
+
+it("charges sleep in transit even when the server clock is behind", async () => {
+  fakeClocks();
+  const checkedAt = Date.now() - 90_000;
+  await show();
+  await act(async () => vi.advanceTimersByTime(20_000));
+  sleep(40_000);
+  await answer(0, { ...report(), checkedAt });
+  expectExpired();
+  expect(requests).toHaveLength(1);
+});
+
+it("fails closed on a forward clock jump before opening removal, and only Recheck restores actions", async () => {
+  fakeClocks();
+  await show();
+  await answer(0, report());
+  sleep(90_000);
+  await act(async () => button("Remove worktree…").click());
+  expectExpired();
+  expect(removalDialog()).toBeNull();
+  expect(requests).toHaveLength(1);
+  vi.setSystemTime(Date.now() - 90_000);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expectExpired();
+  await act(async () => button("Recheck").click());
+  await answer(1, { ...report(), evidenceId: "next-check" });
+  expect(button("Remove worktree…").disabled).toBe(false);
+  expect(button("Ask AI to assess").disabled).toBe(false);
+});
+
+it.each(["first attempt", "transport retry", "force retry"] as const)(
+  "checks the clock on removal confirmation after sleep: %s",
+  async (attempt) => {
+    fakeClocks();
+    await show();
+    await answer(0, report());
+    await act(async () => button("Remove worktree…").click());
+    const dialog = removalDialog()!;
+    if (attempt !== "first attempt") {
+      await act(async () => button("Remove worktree", dialog).click());
+      if (attempt === "transport retry") {
+        await answer(1, { error: "Connection lost." }, 503);
+        expect(dialog.textContent).toContain("Connection lost.");
+      } else {
+        await answer(1, {
+          status: "refused",
+          refusalKind: "delivery",
+          refusal: "The branch could not be verified.",
+        });
+        expect(button("Remove worktree", dialog).disabled).toBe(true);
+        const consent = [...dialog.querySelectorAll("label")]
+          .find((label) => label.textContent?.includes("I understand"))!
+          .querySelector("input")!;
+        await act(async () => consent.click());
+      }
+    }
+    const confirm = button("Remove worktree", dialog);
+    expect(confirm.disabled).toBe(false);
+    sleep();
+    await act(async () => confirm.click());
+    expect(requests).toHaveLength(attempt === "first attempt" ? 1 : 2);
+    expectExpired();
+    expect(removalDialog()).toBeNull();
+  },
+);
+
+it.each([
+  "Ask AI to assess",
+  "Edit question",
+  "Run assessment",
+  "Retry assessment",
+] as const)(
+  "checks the clock before %s without a lifecycle event",
+  async (action) => {
+    fakeClocks();
+    await show();
+    await answer(0, report());
+    if (action === "Run assessment") {
+      await act(async () => button("Ask AI to assess").click());
+    } else if (action !== "Ask AI to assess") {
+      await runAssessment();
+      if (action === "Edit question") await answer(1, assessment);
+      else await answer(1, { error: "Try again later." }, 503);
+    }
+    const before = requests.length;
+    sleep();
+    await act(async () => button(action).click());
+    expect(requests).toHaveLength(before);
+    expectExpired();
+    expect(host.querySelector("textarea")).toBeNull();
+    if (action === "Edit question") {
+      expect(host.textContent).toContain("Outdated assessment");
+      expect(host.textContent).toContain(assessment.nextStep);
+    }
+  },
+);
+
+it.each(["resume", "receipt"] as const)(
+  "drops an in-flight assessment after sleep on %s",
+  async (event) => {
+    fakeClocks();
+    await show();
+    await answer(0, report());
+    await runAssessment();
+    sleep();
+    if (event === "resume") {
+      await act(async () => document.dispatchEvent(new Event("resume")));
+      expect(requests[1]!.init?.signal?.aborted).toBe(true);
+    }
+    await answer(1, assessment);
+    expectExpired();
+    expect(host.textContent).not.toContain(assessment.nextStep);
+    expect(requests).toHaveLength(2);
+  },
+);
+
+it("retires an old clock on Recheck, even if a callback from it runs late", async () => {
+  fakeClocks();
+  const listeners = vi.spyOn(window, "addEventListener");
+  const removed = vi.spyOn(window, "removeEventListener");
+  await show();
+  await answer(0, report());
+  const focus = listeners.mock.calls.find(([event]) => event === "focus")?.[1];
+  if (typeof focus !== "function") throw new Error("Missing focus listener");
+  await act(async () => vi.advanceTimersByTime(40_000));
+  await act(async () => button("Recheck").click());
+  await answer(1, { ...report(), evidenceId: "next-check" });
+  expect(removed).toHaveBeenCalledWith("focus", focus);
+  await act(async () => vi.advanceTimersByTime(20_000));
+  expect(button("Remove worktree…").disabled).toBe(false);
+  await act(async () => vi.advanceTimersByTime(40_000));
+  expectExpired();
+  await act(async () => focus(new Event("focus")));
+  expectExpired();
+  expect(requests).toHaveLength(2);
+});
 
 it("expires the report without polling and does not reopen removal until rechecked", async () => {
   vi.useFakeTimers();
@@ -612,9 +825,7 @@ it("opens the existing verification dialog without treating the report as force 
   await answer(0, report());
   await act(async () => button("Remove worktree…").click());
   expect(requests).toHaveLength(1);
-  const dialog =
-    document.querySelector<HTMLElement>('[role="alertdialog"]') ??
-    document.querySelector<HTMLElement>('[role="dialog"]');
+  const dialog = removalDialog();
   expect(dialog?.textContent).toContain("Also delete the branch");
   expect(dialog?.textContent).toContain("verifies this branch is delivered");
   await act(async () => button("Remove worktree", dialog!).click());

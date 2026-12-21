@@ -392,12 +392,15 @@ without running the model. The authenticated
 current in-memory report for one active spawned checkout. The latest read
 replaces it, even on failure. The server expires reports 60 seconds after the
 check started; at most 24 evidence entries live in the process. The browser
-counts the same budget from the start of its request, using elapsed time so
-network latency counts and skew between clocks does not. The server timestamp
-still names the check. Expiry stops runs and removal on that check. The app
-drops late answers and keeps an answer received while valid only as clearly
-marked outdated advice. Recheck, navigation, removal, or a known change in the
-checkout or tip discards it.
+counts the same budget from the start of its request. It uses local elapsed and
+wall-clock intervals so network latency and sleep count without comparing with
+the server clock. A forward local clock jump can expire the report early; a
+backward jump does not restore time. The server timestamp still names the check.
+The browser rechecks freshness on wake and before report actions, including
+removal confirmation. Expiry stops new runs and removal on that check, without
+changing server verification. The app drops late answers and marks advice
+received while valid as outdated. Recheck, navigation, removal, or a known
+change in the checkout or tip discards it.
 
 The configured PR helper receives a bounded projection of recovery and blocker
 facts, counts, sampled PR facts, up to six linked Task titles and statuses, and

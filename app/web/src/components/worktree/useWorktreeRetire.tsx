@@ -110,6 +110,7 @@ export function useWorktreeRetire({
   sessions,
   sessionsFresh,
   merged,
+  canRemove,
   onRetired,
   onDismiss,
 }: {
@@ -121,6 +122,8 @@ export function useWorktreeRetire({
   sessionsFresh: boolean;
   /** The pull request for this branch was merged upstream, when that is known. */
   merged: boolean;
+  /** The report host checks freshness again before opening and submitting. */
+  canRemove?: () => boolean;
   /** Removal succeeded while this host was still mounted. */
   onRetired?: (() => void) | undefined;
   /** The dialog closed, cancelled or after a removal that succeeded. */
@@ -171,13 +174,13 @@ export function useWorktreeRetire({
   );
 
   const open = useCallback(() => {
-    if (!id) return;
+    if (!id || canRemove?.() === false) return;
     setState((current) =>
       current.id === id
         ? { ...current, open: true }
         : { id, open: true, busy: false, escalatable: false },
     );
-  }, [id]);
+  }, [id, canRemove]);
 
   const close = useCallback(() => {
     if (!id) return;
@@ -192,7 +195,7 @@ export function useWorktreeRetire({
 
   const runRetire = useCallback(
     async (options: { deleteBranch: boolean; force: boolean }) => {
-      if (!id) return;
+      if (!id || canRemove?.() === false) return;
       unread.current = undefined;
       setState({ id, open: true, busy: true, escalatable: false });
       try {
@@ -247,7 +250,7 @@ export function useWorktreeRetire({
         );
       }
     },
-    [id, branch, onRetired, onDismiss, failed],
+    [id, branch, canRemove, onRetired, onDismiss, failed],
   );
 
   return {
