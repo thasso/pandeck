@@ -110,7 +110,9 @@ details. Correct or remove the rejected inputs before proposing again.
   for ephemeral parameters on later builds. Create refuses a required hidden or
   ephemeral field if the evaluated inputs do not supply a valid value. Presets
   are creation-only, and you cannot explicitly set a parameter the selected
-  preset already supplies.
+  preset already supplies. You can still list, inspect, start, extend, stop and
+  delete owned workspaces whose templates use masked or ephemeral fields,
+  subject to the usual checks and approvals.
 - A carried value, including an empty string, needs a usable unmasked definition
   in the target render with previous inputs, the target render with final inputs
   and, if the version changes, the source render with previous inputs. This also
