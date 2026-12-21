@@ -44,15 +44,17 @@
  * `--no-write-fetch-head` and reads `FETCH_HEAD` never. See
  * {@link backgroundFetchArgs}.
  */
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { checkoutFilesOn } from "../checkoutFileAccess.ts";
+import { checkoutFailureOf, checkoutFilesOn } from "../checkoutFileAccess.ts";
 import { BACKGROUND_FETCH_ENABLED } from "../config.ts";
 import { checkoutGitOn } from "../gitExec.ts";
 import { getSettings } from "../settings.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
+import {
+  inspectLocalRemoteStorage,
+  localRemotePath,
+} from "./localRemoteStorage.ts";
 import { baseBranchRemote, remoteNames } from "./worktreeRemote.ts";
 
 const MINUTE_MS = 60_000;
@@ -84,10 +86,55 @@ const FETCH_ENV = {
     "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10",
 };
 
-/** Classify local Git addresses without exposing URLs in preservation evidence. */
-export function localRemotePath(url: string, root: string): string | undefined {
-  if (url.startsWith("file://")) return fileURLToPath(url);
-  return url.includes(":") ? undefined : resolve(root, url);
+function removalRemoteUrl(row: WorktreeRow, cwd: string, remote: string) {
+  return async () => {
+    const answer = await checkoutGitOn(
+      checkoutSideOf(row),
+    ).gitReadOnlyOptionalExit(["ls-remote", "--get-url", "--", remote], cwd);
+    return answer.code === 0 ? answer.stdout.replace(/\n$/, "") : "";
+  };
+}
+
+async function storageOutsideCheckout(
+  row: WorktreeRow,
+  cwd: string,
+  path: string,
+  signal: AbortSignal,
+) {
+  try {
+    return (
+      (await inspectLocalRemoteStorage(row, cwd, path, signal)).state ===
+      "outside"
+    );
+  } catch (error) {
+    // A Worker outage/malformed response is a rejected operation, not a local
+    // remote that we can treat as missing and ignore.
+    if (checkoutFailureOf(error) !== "filesystem") throw error;
+    return false;
+  }
+}
+
+/** A base refresh may feed deletion only if its source survives the removal. */
+export async function removalBaseRemoteCheck(
+  row: WorktreeRow,
+  cwd: string,
+  remote: string,
+) {
+  const readUrl = removalRemoteUrl(row, cwd, remote);
+  const url = await readUrl();
+  if (!url) return undefined;
+  const path = await localRemotePath(row, cwd, url);
+  if (path === null) return undefined;
+  const outside = () =>
+    !path ||
+    storageOutsideCheckout(
+      row,
+      cwd,
+      path,
+      AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    );
+  if (!(await outside())) return undefined;
+  return async () => (await readUrl()) === url && (await outside());
 }
 
 /**
@@ -101,31 +148,37 @@ export async function remoteDeliveryHeads(row: WorktreeRow): Promise<string[]> {
   const ownKey = await repoLockKey(context.path);
   const heads = new Set<string>();
   for (const remote of await remoteNames(context)) {
-    const url = (
-      await gitOptional(["remote", "get-url", remote], context.path)
-    ).stdout.trim();
-    let localPath: string | undefined;
-    try {
-      localPath = localRemotePath(url, context.path);
-    } catch {
-      continue;
-    }
-    // A remote that points back into this common object store cannot back up
-    // the ref we are about to delete, including linked-worktree aliases. A
-    // local remote is read on the checkout's side.
+    const readUrl = removalRemoteUrl(row, context.path, remote);
+    const url = await readUrl();
+    if (!url) continue;
+    const localPath = await localRemotePath(row, context.path, url);
+    if (localPath === null) continue;
+    const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
     if (
       localPath &&
-      (await checkoutFilesOn(side).pathExists(row.mainRepoRoot, localPath)) &&
-      (await repoLockKey(localPath)) === ownKey
-    )
-      continue;
+      (await checkoutFilesOn(side).pathExists(row.mainRepoRoot, localPath))
+    ) {
+      // A linked alias to our own repo and a repo that would go away with the
+      // checkout are not second copies of the ref we plan to delete.
+      if (
+        (await repoLockKey(localPath)) === ownKey ||
+        !(await storageOutsideCheckout(row, context.path, localPath, signal))
+      )
+        continue;
+    }
     const advertised = await gitOptional(
       ["ls-remote", "--heads", "--", remote],
       context.path,
-      AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal,
       FETCH_ENV,
     );
-    if (advertised.code !== 0) continue;
+    if (advertised.code !== 0 || !advertised.stdout) continue;
+    if (
+      localPath &&
+      ((await readUrl()) !== url ||
+        !(await storageOutsideCheckout(row, context.path, localPath, signal)))
+    )
+      continue;
     for (const line of advertised.stdout.split("\n")) {
       const [oid, ref] = line.split("\t");
       if (
@@ -153,6 +206,8 @@ export async function refreshRemovalBase(
   if (!remote) return undefined;
   const names = await gitOptional(["remote"], context.path);
   if (!names.stdout.split("\n").includes(remote)) return undefined;
+  const stillSurvives = await removalBaseRemoteCheck(row, context.path, remote);
+  if (!stillSurvives) return undefined;
   const ref = `refs/remotes/${remote}/${row.baseBranch}`;
   const fetched = await gitOptional(
     [
@@ -167,7 +222,7 @@ export async function refreshRemovalBase(
     AbortSignal.timeout(FETCH_TIMEOUT_MS),
     FETCH_ENV,
   );
-  if (fetched.code !== 0) return undefined;
+  if (fetched.code !== 0 || !(await stillSurvives())) return undefined;
   const target = await gitOptional(
     ["rev-parse", "--verify", `${ref}^{commit}`],
     context.path,

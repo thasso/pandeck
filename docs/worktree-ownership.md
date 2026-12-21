@@ -333,8 +333,9 @@ A submodule's own history is not verified. Local review sets and thread roots
 are counted separately from main checkout threads that name this branch.
 Deleting the checkout purges its notes; main branch notes are purged only on
 verified branch deletion (or separately when the owning merge finishes).
-Sessions retain their conversation history and links. Tasks, workflows, pull
-requests and remote refs survive this removal.
+Sessions retain their conversation history and links. Tasks, workflows and pull
+requests survive. Removing the folder also removes any local Git storage inside
+it, including an ignored backup.
 
 The checkout and common repository are verified on the checkout's Worker side.
 The report reads the real HEAD and the managed ref, rechecks identities and tips
@@ -349,9 +350,13 @@ changes.
   both refs and tips. An advanced remote only proves ancestry when the object is
   readable locally. File remotes into the same common repository or with shared
   object stores are excluded, and an independent file remote is labelled local.
-  A deleted ref or a cached tracking branch gives no proof; a remote can move or
-  disappear immediately after the check. The report does not scan push-only
-  URLs, tags or unconfigured remotes.
+  When a file remote's repository, Git directory or object storage is inside the
+  checkout, it cannot prove the branch survives removal. The check resolves
+  paths and dependencies on the Worker, including aliases. The report names the
+  remote, not its URL, and explains that removing the folder removes the
+  backup's storage. A deleted ref or a cached tracking branch gives no proof; a
+  remote can move or disappear immediately after the check. The report does not
+  scan push-only URLs, tags or unconfigured remotes.
 - **Delivered** means an identity-bound merged card's provider-observed head
   matches the exact tip and a fresh provider detail read confirms that head
   merged into the recorded base. This covers squash merges without claiming that
@@ -382,13 +387,19 @@ removal (C1b) builds on.
 The report's **Remove worktree…** opens the same verified dialog and consent
 ladder (`useWorktreeRetire`) as the worktree and session surfaces. The first
 confirmation from the report asks for verification, never force based on the
-report or queue. It runs the unchanged `retireWorktree` flow: refresh the base,
-re-prove containment unless forced, refuse a running, queued or waiting linked
-session, then remove under the repository lock with the I1 scan and the I3 last
-look. An unforced removal refuses uncommitted files, an unpushed tip and
-unaccounted content. Like main, it still deletes the root checkout's ignored
-files (a `.env`); the queue names them on the row as "Removal deletes …" under
-Needs inspection, so the user sees them before choosing Remove.
+report or queue. It runs `retireWorktree`: refresh the base, re-prove
+containment for unforced branch deletion, refuse a running, queued or waiting
+linked session, then remove under the repository lock with the I1 scan and the
+I3 last look. Neither a fresh remote head nor a fetched base counts for branch
+deletion if the file remote depends on this checkout's storage. Retire and its
+preflight apply this rule before passing a refreshed base OID to Remove. Keeping
+the branch still skips the delivery guard and keeps the local ref, not the
+backup inside the folder. The queue's cached evidence stays advisory. An
+unforced removal refuses uncommitted files and unaccounted content; branch
+deletion also refuses an unpreserved tip. Like main, removal still deletes the
+root checkout's ignored files (a
+`.env`); the queue names them on the row as "Removal deletes …" under Needs
+inspection, so the user sees them before choosing Remove.
 
 From the removal hold until the removal returns, the worktree's removal gate is
 closed (`enterWorktreeRemoval`, `db/worktreeAdmission.ts`): new or revived
