@@ -12,6 +12,7 @@ import {
   googleGetJson,
 } from "./googleApi.ts";
 import { isIanaTimeZone } from "./googleAnswerShapes.ts";
+import { htmlToText } from "./googleAttachmentRead.ts";
 import {
   CALENDAR_CARD_MAX_BYTES,
   CALENDAR_CORE_TARGET_BYTES,
@@ -931,7 +932,7 @@ function normalizeEvent(
       : null,
     location: event.location ?? null,
     ...(includeDescriptions
-      ? { description: truncateText(stripHtml(event.description ?? ""), 4000) }
+      ? { description: htmlToText(event.description ?? "", 4000) }
       : {}),
     start: start.dateTime ?? start.date ?? null,
     end: end.dateTime ?? end.date ?? null,
@@ -1171,15 +1172,6 @@ function normalizeMeetCode(value: string | null | undefined): string | null {
   return match ? match[0].toLowerCase() : value;
 }
 
-function stripHtml(value: string): string {
-  return decodeHtml(
-    value
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/p>/gi, "\n")
-      .replace(/<[^>]+>/g, ""),
-  ).trim();
-}
-
 function decodeHtml(value: string): string {
   return value
     .replace(/&nbsp;/g, " ")
@@ -1188,11 +1180,6 @@ function decodeHtml(value: string): string {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'");
-}
-
-function truncateText(value: string, maxLength: number): string {
-  if (value.length <= maxLength) return value;
-  return `${value.slice(0, maxLength)}…`;
 }
 
 function clampMax(value: number | undefined): number {

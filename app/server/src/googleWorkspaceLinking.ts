@@ -3,6 +3,7 @@ import {
   type MeetArtifact,
 } from "./googleMeetArtifacts.ts";
 import { type GoogleReadContext, googleGetJson } from "./googleApi.ts";
+import { htmlToText } from "./googleAttachmentRead.ts";
 import {
   formatLocalDateTime,
   localDateOf,
@@ -475,7 +476,7 @@ function normalizeCalendarMatch(
       ? markdownLink(event.summary ?? "(untitled)", event.htmlLink)
       : null,
     description: includeDescription
-      ? truncateText(stripHtml(event.description ?? ""), 2000)
+      ? htmlToText(event.description ?? "", 2000)
       : null,
     start,
     end,
@@ -662,25 +663,6 @@ function formatDuration(seconds: number | null): string | null {
   if (h > 0 && m > 0) return `${h}h ${m}m`;
   if (h > 0) return `${h}h`;
   return `${m}m`;
-}
-
-function stripHtml(value: string): string {
-  return value
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .trim();
-}
-
-function truncateText(value: string, maxLength: number): string {
-  if (value.length <= maxLength) return value;
-  return `${value.slice(0, maxLength)}…`;
 }
 
 function escapeFilterString(value: string): string {

@@ -201,6 +201,23 @@ function checkTuples(
   );
 }
 
+it("converts card descriptions with the shared scanner at 4,000 units", async () => {
+  calendarRangeFake({
+    rows: [
+      timedCalendarRow("markup", { description: "A<b>B</b>C" }),
+      timedCalendarRow("long", { description: "x".repeat(4001) }),
+    ],
+  }).install();
+  const page = await read();
+  const events = Object.fromEntries(
+    page.card.events.map((event) => [event.id, event]),
+  );
+  for (const event of Object.values(events))
+    expect(event).not.toHaveProperty("descriptionShortened");
+  expect(events.markup?.description).toBe("A B C");
+  expect(events.long?.description).toBe(`${"x".repeat(4000)}…`);
+});
+
 describe("two-sided paging", () => {
   it.each([undefined, 37])(
     "walks all 150 events across raw pages of %s, starting at offset 0",

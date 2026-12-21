@@ -48,6 +48,15 @@ Google page without requesting Meet data to verify that a rejected candidate is
 the last eligible event. If the full page then fits without continuation fields,
 the answer is complete.
 
+## Event descriptions
+
+Calendar event descriptions and Meet calendar-match descriptions are plain text
+from the shared HTML scanner in `googleAttachmentRead.ts`, the one Gmail uses.
+They are at most 4,000 and 2,000 UTF-16 units; a decoded character entity can
+end one unit past that. `…` is appended when the text is cut or markup is left
+unterminated. The whole description is scanned. The Calendar byte fitter may
+shorten a description further (`descriptionShortened`).
+
 ## Calendar card mode
 
 With `render: true`, one call returns a Calendar card and a separate model

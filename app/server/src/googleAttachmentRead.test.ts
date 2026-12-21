@@ -3,6 +3,7 @@ import { createInflateRaw } from "node:zlib";
 import { test, vi } from "vitest";
 import {
   AttachmentExtractionTooLarge,
+  htmlToText,
   readDocxText,
   readHtmlText,
   ATTACHMENT_EXTRACTION_LIMITS,
@@ -180,4 +181,85 @@ test("cancellation is observed before extraction and during cooperative scanning
   );
   setImmediate(() => active.abort(new Error("deadline")));
   await assert.rejects(pending, /deadline/);
+});
+
+// Task-1650 PR2: Calendar descriptions. Old = the removed regex stripHtml plus
+// slice; new = the shared scanner. Expected strings are hand-traced (plan v02).
+const descriptionRows: [string, string, string][] = [
+  ["D1a whitespace runs collapse", "a  \t b\r\nc", "a b \nc"],
+  ["D1b &nbsp; collapses", "a&nbsp;&nbsp;b", "a b"],
+  ["D1c 3+ newlines become two", "a\n\n\n\nb", "a\n\nb"],
+  ["D2 numeric entities decode", "&#8364; &#x41;", "€ A"],
+  [
+    "D3 script/style content dropped",
+    "a<script>x()</script>b<style>p{}</style>c",
+    "a b c",
+  ],
+  ["D4 </div> is a newline", "<div>One</div><div>Two</div>", "One\nTwo"],
+  ["D5 unterminated < drops the rest", "Price < 5", "Price…"],
+  ["D6 other tags become a space", "A<b>B</b>C", "A B C"],
+  ["D7 <br> with attributes", 'A<br class="x">B', "A\nB"],
+  ["D8 entities decode once", "&amp;lt;", "&lt;"],
+  [
+    "D9 exact fill then trimmed newline",
+    `<p>${"x".repeat(4000)}</p>`,
+    `${"x".repeat(4000)}…`,
+  ],
+  [
+    "D10 decoded supplementary entity at the cap",
+    `${"a".repeat(3999)}&#128512;`,
+    `${"a".repeat(3999)}😀`,
+  ],
+  ["parity paragraphs", "<p>One</p><p>Two</p>", "One\nTwo"],
+  [
+    "parity named entities",
+    "Tom &amp; Jerry &quot;x&quot; &#39;y&#39; &lt;b&gt;",
+    "Tom & Jerry \"x\" 'y' <b>",
+  ],
+  ["parity <br/>", "A<br/>B", "A\nB"],
+  ["parity <br />", "A<br />B", "A\nB"],
+  ["parity empty", "", ""],
+  ["parity exact cap", "x".repeat(4000), "x".repeat(4000)],
+  ["parity one past the cap", "x".repeat(4001), `${"x".repeat(4000)}…`],
+  [
+    "parity raw surrogate pair split at the cap",
+    `a${"😀".repeat(2000)}`,
+    `a${"😀".repeat(1999)}\uD83D…`,
+  ],
+];
+test.each(descriptionRows)(
+  "htmlToText %s gives the exact output",
+  (_name, input, expected) => {
+    assert.equal(htmlToText(input, 4000), expected);
+  },
+);
+test("D10 output ends one unit past the cap without an ellipsis", () => {
+  assert.equal(htmlToText(`${"a".repeat(3999)}&#128512;`, 4000).length, 4001);
+});
+test.each(descriptionRows)(
+  "htmlToText %s matches the async scanner",
+  async (_name, input) => {
+    const { text, truncated } = await readHtmlText(
+      Buffer.from(input),
+      { maxEntryBytes: 1 << 22, maxTotalBytes: 1 << 22, maxEntries: 256 },
+      4000,
+    );
+    assert.equal(htmlToText(input, 4000), truncated ? `${text}…` : text);
+  },
+);
+test("htmlToText scans the whole input with no input ceiling", () => {
+  const input = `Head${"<span></span>".repeat(23_631)}Tail words`;
+  assert.equal(input.length, 307_217);
+  assert.equal(htmlToText(input, 4000), "Head Tail words");
+});
+test("htmlToText bounds a 1 MiB unterminated tag", () => {
+  const input = `Lead words ${"<a".repeat(524_288)}`;
+  assert.equal(input.length, 1_048_587);
+  const output = htmlToText(input, 4000);
+  assert.equal(output, "Lead words…");
+  assert.ok(output.length <= 4001);
+});
+test("htmlToText caps at maxChars and appends … only when cut", () => {
+  assert.equal(htmlToText("x".repeat(2001), 2000), `${"x".repeat(2000)}…`);
+  assert.equal(htmlToText("x".repeat(2000), 2000), "x".repeat(2000));
 });

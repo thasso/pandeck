@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import {
   canonicalMeetCode,
+  findCalendarMatchesForMeet,
   findMeetRecordsForCalendarEvent,
   meetLookupCode,
   normalizeMeetCode,
@@ -41,6 +42,29 @@ test("meetLookupCode is null exactly when the Meet lookup sends no request", asy
   await findMeetRecordsForCalendarEvent({ ctx: testContext(), event: meet });
   assert.deepEqual(fake.meetLookups, ["meet"]);
   assert.equal(fake.requestsByPath.get("/v2/conferenceRecords"), 1);
+});
+
+test("Meet calendar matches convert descriptions with the shared scanner at 2,000 units", async () => {
+  const code = "abc-defg-hij";
+  const conferenceData = { conferenceId: code };
+  calendarRangeFake({
+    rows: [
+      timedCalendarRow("markup", { conferenceData, description: "A<b>B</b>C" }),
+      timedCalendarRow("long", {
+        conferenceData,
+        description: "x".repeat(2001),
+      }),
+    ],
+  }).install();
+  const matches = await findCalendarMatchesForMeet({
+    ctx: testContext(),
+    meetingCode: code,
+    startTime: "2026-07-06T08:00:00Z",
+  });
+  assert.deepEqual(
+    Object.fromEntries(matches.map((match) => [match.id, match.description])),
+    { markup: "A B C", long: `${"x".repeat(2000)}…` },
+  );
 });
 
 test("participantPresence unions a participant's sessions (a rejoin is not double time)", () => {
