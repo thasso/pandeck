@@ -315,6 +315,22 @@ describe("injected seams (AC3, AC8)", () => {
   });
 });
 
+describe("advanced field labels", () => {
+  test("a field given by id is labelled with Jira's name for it", async () => {
+    const { items } = await buildJiraMutationItems(
+      config,
+      [{ issue: "NEB-1", fields: { [POINTS.id]: 5, "Epic Link": "NEB-7" } }],
+      prepareDeps(),
+    );
+    expect(
+      items[0]!.fieldChanges.map(({ fieldId, label }) => ({ fieldId, label })),
+    ).toEqual([
+      { fieldId: POINTS.id, label: "Story Points" },
+      { fieldId: EPIC.id, label: "Epic Link" },
+    ]);
+  });
+});
+
 describe("typed errors (AC4a)", () => {
   test("a rejected write is a JiraWriteHttpError and the row shows today's text", async () => {
     const message =

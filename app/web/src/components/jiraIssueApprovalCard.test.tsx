@@ -245,6 +245,45 @@ test("an executed comment or edit says what it did, not 'created'", () => {
   expect(html).toContain("High");
 });
 
+test("an edit states a date-range field the way a person would", () => {
+  const range = (start: string, end: string) => JSON.stringify({ start, end });
+  const html = renderToStaticMarkup(
+    <ApprovalCard
+      approval={card({
+        body: {
+          kind: "jiraIssue",
+          items: [
+            {
+              clientId: "e1",
+              issueKey: "PROD-270",
+              operation: "edit",
+              fieldChanges: [
+                {
+                  fieldId: "customfield_12938",
+                  label: "Target end",
+                  from: range("2026-10-01", "2026-10-31"),
+                  to: range("2027-01-01", "2027-03-31"),
+                },
+                {
+                  fieldId: "customfield_12939",
+                  label: "Window",
+                  from: null,
+                  to: range("2027-04-03", "2027-04-09"),
+                },
+              ],
+            },
+          ],
+        },
+      })}
+    />,
+  );
+  expect(html).toContain("Target end");
+  expect(html).toContain("Q1 2027");
+  expect(html).toContain("2026");
+  expect(html).not.toContain("&quot;start&quot;");
+  expect(html).not.toContain("{");
+});
+
 const rankItem: JiraIssueApprovalBody["items"][number] = {
   clientId: "r1",
   issueKey: "PA-12",

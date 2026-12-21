@@ -887,10 +887,8 @@ async function addAdvancedFieldChanges(
 ): Promise<void> {
   const rawFieldNames = Object.keys(fields ?? {});
   if (rawFieldNames.length === 0) return;
-  const resolution = resolveJiraFieldInputs(
-    await deps.fieldMap(),
-    rawFieldNames,
-  );
+  const fieldMap = await deps.fieldMap();
+  const resolution = resolveJiraFieldInputs(fieldMap, rawFieldNames);
   if (resolution.unresolved.length > 0)
     throw new JiraMutationError(
       `Could not resolve Jira field(s): ${resolution.unresolved.join(", ")}`,
@@ -905,7 +903,8 @@ async function addAdvancedFieldChanges(
     const rawValue = fields?.[rawFieldNames[fieldIndex]!];
     changes.push({
       fieldId,
-      label: requested,
+      // Jira's own name, so a card never shows `customfield_12942`.
+      label: fieldMap.byId.get(fieldId)?.name ?? requested,
       from: valueToText(currentFields[fieldId]) ?? null,
       to: valueToText(rawValue) ?? null,
       operation: "set",
