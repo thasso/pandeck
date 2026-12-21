@@ -16,7 +16,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
+import type {
+  CleanupAssessmentResponse,
+  WorktreeCleanupReport,
+} from "@assistant/shared";
+import { deferred } from "../test/fakeLoginHoldLink.ts";
+
+vi.mock("../harnesses/oneShot.ts", async (original) => ({
+  ...(await original<typeof import("../harnesses/oneShot.ts")>()),
+  runOneShot: vi.fn(),
+}));
 
 const tmp = mkdtempSync(join(tmpdir(), "worktree-http-test-"));
 process.env.ASSISTANT_CWD = tmp;
@@ -24,7 +34,20 @@ process.env.ASSISTANT_CWD = tmp;
 const { handleWorktreeApi } = await import("./worktreeHttp.ts");
 const { mainWorktreeId } = await import("./worktreeResolve.ts");
 const { projectStore } = await import("../db/projectStore.ts");
-const { insertWorktree } = await import("../db/worktreeStore.ts");
+const {
+  insertWorktree,
+  linkSessionToWorktree,
+  linkTaskToWorktree,
+  recordWorktreeCreator,
+  markWorktreeRemovedForTests,
+} = await import("../db/worktreeStore.ts");
+const { sessionStore } = await import("../db/sessionStore.ts");
+const { taskStore } = await import("../db/taskStore.ts");
+const { getDb } = await import("../db/index.ts");
+const { runOneShot, NoHelperModelError } =
+  await import("../harnesses/oneShot.ts");
+const { EnterpriseAccountRequiredError } =
+  await import("../settingsModelSlots.ts");
 
 function sh(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -105,6 +128,7 @@ async function postJson(
   const handlers = new Map<string, (arg?: unknown) => void>();
   const req = {
     method: "POST",
+    headers: { "content-type": "application/json" },
     on(event: string, cb: (arg?: unknown) => void) {
       handlers.set(event, cb);
       if (event === "end") {
@@ -171,6 +195,250 @@ test("cleanup report uses only its spawned registry id, with no-store evidence",
     (await call("/api/worktrees/%E0%A4%A/cleanup-report")).status,
     400,
   );
+});
+
+function assessmentCheckout(id: string) {
+  const path = join(tmp, id);
+  sh(repoPath, "worktree", "add", "-b", id, path);
+  insertWorktree({
+    id,
+    path,
+    branch: id,
+    projectId: "http-proj",
+    mainRepoRoot: repoPath,
+    baseBranch: "main",
+    baseCommit: sh(repoPath, "rev-parse", "HEAD").trim(),
+    status: "active",
+    createdAt: 1,
+    updatedAt: 1,
+    removedAt: null,
+    mergeStateJson: null,
+  });
+  const api = `/api/worktrees/${id}`;
+  return {
+    id,
+    path,
+    report: `${api}/cleanup-report`,
+    assess: `${api}/cleanup-assessment`,
+  };
+}
+
+function sessionCount(): number {
+  return (
+    getDb().prepare("SELECT count(*) AS count FROM session_index").get() as {
+      count: number;
+    }
+  ).count;
+}
+
+async function getEvidence(path: string) {
+  const { status, body } = await call(path);
+  assert.equal(status, 200);
+  const report = body as WorktreeCleanupReport;
+  assert.equal(report.status, "inspected");
+  assert.ok(report.evidenceId);
+  return {
+    report,
+    request: {
+      evidenceId: report.evidenceId,
+      question: "Can I clean up this work?",
+    },
+  };
+}
+
+const removeChoice = {
+  text: '{"recommendation":"remove","focus":"check-removal"}',
+  usage: {},
+};
+
+test("assessment binds one bounded, validated JSON POST to a current report", async () => {
+  const f = assessmentCheckout("assess-validation");
+  const model = vi.mocked(runOneShot).mockReset();
+  assert.equal((await call(f.assess)).status, 405);
+  const { request } = await getEvidence(f.report);
+  for (const invalid of [
+    null,
+    [],
+    {},
+    { ...request, question: "  " },
+    { ...request, question: "a".repeat(801) },
+    { ...request, question: "a".repeat(4200) },
+    { ...request, evidenceId: "not-a-token" },
+    { ...request, path: f.path },
+    { ...request, sourceSessionIds: [] },
+    { ...request, model: "custom" },
+    { ...request, facts: {} },
+  ]) {
+    assert.equal((await postJson(f.assess, invalid)).status, 400);
+  }
+  assert.equal((await postJson(`${f.assess}?id=forged`, request)).status, 400);
+  const other = assessmentCheckout("assess-other");
+  await getEvidence(other.report);
+  assert.equal((await postJson(other.assess, request)).status, 409);
+  for (const id of ["unknown", "knowledge", "main%3Ahttp-proj"]) {
+    assert.equal(
+      (await postJson(`/api/worktrees/${id}/cleanup-assessment`, request))
+        .status,
+      409,
+    );
+  }
+  const next = await getEvidence(f.report);
+  assert.notEqual(next.request.evidenceId, request.evidenceId);
+  assert.equal((await postJson(f.assess, request)).status, 409);
+  const clock = vi
+    .spyOn(Date, "now")
+    .mockReturnValue(next.report.checkedAt + 60_000);
+  try {
+    assert.equal((await postJson(f.assess, next.request)).status, 409);
+  } finally {
+    clock.mockRestore();
+  }
+  assert.equal(model.mock.calls.length, 0);
+});
+
+test("assessment shares only bounded evidence and never downgrades an omitted enterprise session", async () => {
+  const f = assessmentCheckout("assess-context");
+  const model = vi.mocked(runOneShot).mockReset();
+  const task = taskStore.create({
+    title: "Check the retry",
+    description: "PRIVATE Task description",
+  });
+  linkTaskToWorktree(String(task.id), f.id);
+  const fixtureToken = "ghp_" + "0".repeat(32);
+  for (let n = 0; n < 13; n++) {
+    const id = `${f.id}-${String(n).padStart(2, "0")}`;
+    sessionStore.upsert({
+      id,
+      title:
+        n === 0
+          ? `Investigate retry https://alice:fixture@remote.invalid/repo ${fixtureToken}`
+          : `Session ${n}`,
+      harness: "pi",
+      agentType: "developer",
+      requiresEnterprise: n === 12,
+    });
+    if (n === 0) {
+      recordWorktreeCreator(id, f.id);
+      sessionStore.recordSessionOutcome(id, "completed");
+    }
+    linkSessionToWorktree(id, f.id);
+    sessionStore.setArchived(id, true);
+  }
+  writeFileSync(join(f.path, "local-note.txt"), "PRIVATE local file contents");
+  const { report, request } = await getEvidence(f.report);
+  assert.equal(report.details.sessions.count, 13);
+  assert.ok(
+    !report.details.sessions.sample.some(({ id }) => id.endsWith("-12")),
+  );
+  const before = sessionCount();
+  model.mockRejectedValueOnce(
+    new EnterpriseAccountRequiredError("private account message"),
+  );
+  const unavailable = await postJson(f.assess, request);
+  assert.equal(unavailable.status, 503);
+  assert.match(JSON.stringify(unavailable.body), /enterprise model/);
+  assert.doesNotMatch(JSON.stringify(unavailable.body), /private account/);
+  model.mockResolvedValueOnce({
+    ...removeChoice,
+    failure: "partial private answer",
+  });
+  assert.equal((await postJson(f.assess, request)).status, 502);
+  model.mockResolvedValueOnce({
+    ...removeChoice,
+    text: '{"recommendation":"remove","focus":"[link](https://bad.invalid/)"}',
+  });
+  assert.equal((await postJson(f.assess, request)).status, 502);
+  model.mockResolvedValueOnce(removeChoice);
+  const response = await postJson(f.assess, request);
+  assert.equal(response.status, 200);
+  const result = response.body as CleanupAssessmentResponse;
+  assert.equal(result.recommendation, "keep");
+  assert.equal(result.evidenceId, request.evidenceId);
+  assert.match(result.reasons.join(" "), /checkout-only files or notes/);
+  assert.match(result.missingEvidence.join(" "), /session or workflow/);
+  assert.match(result.nextStep, /Save checkout-only files and notes/);
+  assert.equal(sessionCount(), before);
+  assert.equal(
+    readFileSync(join(f.path, "local-note.txt"), "utf8"),
+    "PRIVATE local file contents",
+  );
+  const modelRequest = model.mock.calls.at(-1)![0];
+  assert.equal(modelRequest.requiresEnterprise, true);
+  assert.deepEqual(modelRequest.tools, []);
+  assert.equal(modelRequest.modelFallback, "none");
+  assert.equal(modelRequest.record, undefined);
+  assert.ok(Buffer.byteLength(modelRequest.prompt) <= 16_384);
+  assert.doesNotMatch(
+    modelRequest.prompt,
+    /PRIVATE|remote\.invalid|fixture@|ghp_|local-note\.txt|assess-context-12/,
+  );
+  const context = JSON.parse(modelRequest.prompt).evidence;
+  assert.equal(context.sessions.sample.length, 6);
+  assert.equal(context.sessions.sample[0].lastOutcome, "completed");
+  assert.equal(context.sessions.omitted, true);
+  assert.deepEqual(context.tasks.sample, [
+    { id: String(task.id), status: "todo" },
+  ]);
+  assert.equal(context.files.untracked.count, 1);
+  assert.equal(context.reviewNotes.threads.count, 0);
+});
+
+test("pending assessments are bounded and discarded on recheck, checkout changes or removal", async () => {
+  const model = vi.mocked(runOneShot).mockReset();
+  const fixtures = [
+    assessmentCheckout("assess-race-a"),
+    assessmentCheckout("assess-race-b"),
+    assessmentCheckout("assess-race-c"),
+  ];
+  const a = await getEvidence(fixtures[0]!.report);
+  const b = await getEvidence(fixtures[1]!.report);
+  const c = await getEvidence(fixtures[2]!.report);
+  const startedA = deferred<void>();
+  const startedB = deferred<void>();
+  const doneA = deferred<typeof removeChoice>();
+  const doneB = deferred<typeof removeChoice>();
+  model.mockImplementationOnce(() => {
+    startedA.resolve();
+    return doneA.promise;
+  });
+  const pendingA = postJson(fixtures[0]!.assess, a.request);
+  await startedA.promise;
+  model.mockImplementationOnce(() => {
+    startedB.resolve();
+    return doneB.promise;
+  });
+  const pendingB = postJson(fixtures[1]!.assess, b.request);
+  await startedB.promise;
+  assert.equal((await postJson(fixtures[0]!.assess, a.request)).status, 429);
+  assert.equal((await postJson(fixtures[2]!.assess, c.request)).status, 429);
+  await getEvidence(fixtures[0]!.report);
+  writeFileSync(
+    join(fixtures[1]!.path, "new-after-report.txt"),
+    "new local work",
+  );
+  doneA.resolve(removeChoice);
+  doneB.resolve(removeChoice);
+  assert.equal((await pendingA).status, 409);
+  assert.equal((await pendingB).status, 409);
+  markWorktreeRemovedForTests(fixtures[2]!.id);
+  assert.equal((await postJson(fixtures[2]!.assess, c.request)).status, 409);
+  assert.equal(model.mock.calls.length, 2);
+});
+
+test("a missing assessment model leaves an incomplete but usable factual report", async () => {
+  const f = assessmentCheckout("assess-no-model");
+  const model = vi.mocked(runOneShot).mockReset();
+  model.mockRejectedValueOnce(new NoHelperModelError("private model details"));
+  const { request } = await getEvidence(f.report);
+  assert.equal((await postJson(f.assess, request)).status, 503);
+  model.mockResolvedValueOnce(removeChoice);
+  const result = await postJson(f.assess, request);
+  assert.equal(result.status, 200);
+  assert.equal(
+    (result.body as CleanupAssessmentResponse).recommendation,
+    "investigate",
+  );
+  assert.equal((await call(f.report)).status, 200);
 });
 
 test("malformed percent-encoding is a controlled 400, not a crash", async () => {

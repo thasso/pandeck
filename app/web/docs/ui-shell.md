@@ -836,7 +836,9 @@ nothing is running, the list and the detail page offer Refresh in place. The
 detail page owns the notice when both panes are visible. On a phone, the
 expanded dock owns it while it covers the page. An incomplete refresh keeps the
 rows already on screen and does not claim that a missing PR is gone. The
-separate cleanup list stays visible.
+separate cleanup list stays visible. On a cleanup report the Pull Requests
+browser owns the notice when visible; otherwise the report shows it, separate
+from the report's own evidence and Recheck.
 
 By turn, the groups answer "whose move is it", in this order:
 
@@ -851,8 +853,8 @@ By turn, the groups answer "whose move is it", in this order:
 5. **Other** — team-only requests, drafts, stale follows and anything the
    evidence cannot decide. It starts folded and is never counted as yours.
 6. **Needs cleanup** — merged or closed, with a local worktree still holding the
-   head branch. The checkout is what is left to deal with, and it is what keeps
-   a finished pull request visible until it is gone.
+   head branch and not covered by an available cleanup row. A failed cleanup
+   read leaves the PR row available, even if the cached cleanup rows still show.
 
 The exact rules are the classifier's (`docs/pull-requests.md`).
 
@@ -861,12 +863,20 @@ remembered for the tab. The same band divides Tasks Focus and the Backlog
 grouped by project, so a sidebar list is sectioned one way everywhere.
 
 Under them, **Worktree cleanup** lists every spawned worktree as Ready, Blocked
-or Needs inspection, each with the fact that decided it
-(`docs/worktree-ownership.md`, The cleanup queue). Clicking or using Enter on a
-row opens `/pull-requests/cleanup/:id`, a report for the spawned checkout, not
-its worktree page or a pull request. The row is selected when the report is
-open. The report is an object screen on a phone, with Back to the Pull Requests
-index; browser history and reload preserve the checkout id.
+or Needs inspection, each with the cached fact that decided it
+(`docs/worktree-ownership.md`, The cleanup queue). The section stays below the
+PR groups in turn, project and date views; the toolbar's project and Cleanup
+reason filters apply to it. A covered terminal PR is folded by checkout id
+before PR counts are computed. An active PR is never folded. The report links to
+full PR identities in its evidence and to any additional terminal PRs from the
+shared inbox snapshot.
+
+Clicking, using Enter on the focusable row, or choosing **Inspect** opens
+`/pull-requests/cleanup/:id`, a report for the spawned checkout. ArrowUp and
+ArrowDown move across visible PR and cleanup rows from the row or its action.
+The row is selected while the report is open. The report is an object screen on
+a phone, with Back to the Pull Requests index; browser history and reload
+preserve the checkout id.
 
 The report leads with **What would be lost?** and **Where is the work
 preserved?**, followed by use and blockers before the detailed evidence. A clean
@@ -880,6 +890,11 @@ secondary. **Remove worktree…** is on the report, by the list of consequences,
 and uses the existing verified worktree removal dialog. Stale or failed evidence
 cannot offer removal from the report until rechecked. The queue row has no
 destructive action. There is no bulk action.
+
+**Ask AI to assess** sits below the factual lead and opens the optional
+question. The user edits it and runs it explicitly; the answer stays there, not
+in the verdict or removal dialog. Obsolete evidence drops the answer. A provider
+or model failure does not replace the report or its evidence.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,

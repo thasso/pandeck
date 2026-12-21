@@ -17,7 +17,10 @@ function ReportStory({
   unverified?: boolean;
 }) {
   const noop = () => {};
-  const fixture = unverified ? cleanUnverifiedFixture : cleanupReportFixture;
+  const fixture = {
+    ...(unverified ? cleanUnverifiedFixture : cleanupReportFixture),
+    evidenceId: "18d72155-7954-4e1f-b52b-ce0d2fda3d2c",
+  };
   return (
     <div
       className="mx-auto h-screen w-full bg-background"
@@ -34,6 +37,26 @@ function ReportStory({
         advisory={unverified ? "Needs inspection" : "Blocked"}
         onReload={noop}
         navigate={noop}
+        onAssess={async (worktreeId, request) => ({
+          worktreeId,
+          evidenceId: request.evidenceId,
+          recommendation: unverified ? "investigate" : "keep",
+          reasons: unverified
+            ? []
+            : [
+                "Removing the folder risks checkout-only files or notes. Keeping the branch does not save them.",
+                "Deleting the branch also risks notes attached to it in the main checkout.",
+                "A session and a pull request are still active.",
+              ],
+          nextStep: unverified
+            ? "Check which independent ref, if any, contains this branch tip. Keep the local branch if its history is not verified elsewhere."
+            : "Save checkout-only files and notes before removing the folder. Keep the local branch if you need its branch notes or unverified history.",
+          missingEvidence: [
+            unverified
+              ? "The exact branch history wasn't verified on a remote host."
+              : "The archive remote was unreachable at the last check.",
+          ],
+        })}
         removal={(_report, disabled) => (
           <Button variant="destructive" disabled={disabled}>
             Remove worktree…

@@ -2,6 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type {
+  CleanupAssessmentResponse,
+  PullRequestInventoryItem,
+} from "@assistant/shared";
 import {
   cleanUnverifiedFixture,
   cleanupReportFixture as sample,
@@ -12,6 +16,7 @@ import {
   worktreeCleanupPath,
 } from "../../hooks/useSessionRouting.ts";
 import { WorktreeCleanupReportScreen } from "./WorktreeCleanupReportPage.tsx";
+import { PullRequestInventoryStatus } from "../pullRequest/PullRequestInventoryStatus.tsx";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -52,8 +57,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const report = () => ({ ...sample, checkedAt: Date.now() });
-const show = (worktreeId = firstId) =>
+const evidenceId = "8e1c2a8b-65c7-4616-bccc-00e4a77d0f42";
+const report = () => ({ ...sample, checkedAt: Date.now(), evidenceId });
+const show = (
+  worktreeId = firstId,
+  extra: Partial<Parameters<typeof WorktreeCleanupReportScreen>[0]> = {},
+) =>
   act(async () =>
     root.render(
       <WorktreeCleanupReportScreen
@@ -63,6 +72,7 @@ const show = (worktreeId = firstId) =>
         sessionsFresh
         navigate={noop}
         advisory="Blocked"
+        {...extra}
       />,
     ),
   );
@@ -76,6 +86,162 @@ function button(text: string, element: ParentNode = host) {
   if (!found) throw new Error(`Missing button ${text}`);
   return found;
 }
+
+const assessment: CleanupAssessmentResponse = {
+  worktreeId: firstId,
+  evidenceId,
+  recommendation: "keep",
+  reasons: ["The report found checkout-only files and local notes."],
+  nextStep: "Back up the edited files before you remove the folder.",
+  missingEvidence: ["One configured remote was unreachable."],
+};
+
+async function runAssessment() {
+  await act(async () => button("Ask AI to assess").click());
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")?.value).toContain(
+    "Does the work look finished?",
+  );
+  await act(async () => button("Run assessment").click());
+}
+
+it("runs only on confirmation, sends the edited question and evidence identity, and leaves removal independent", async () => {
+  await show();
+  await answer(0, report());
+  expect(requests).toHaveLength(1);
+  await act(async () => button("Ask AI to assess").click());
+  expect(requests).toHaveLength(1);
+  const question = host.querySelector<HTMLTextAreaElement>("textarea")!;
+  expect(question.value).toContain("should I keep its local branch?");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )!.set!.call(question, "Did the retry work finish?");
+    question.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    button("Run assessment").click();
+    button("Run assessment").click();
+  });
+  expect(requests).toHaveLength(2);
+  expect(requests[1]!.url).toContain(
+    `/api/worktrees/${firstId}/cleanup-assessment`,
+  );
+  expect(requests[1]!.init?.method).toBe("POST");
+  expect(JSON.parse(String(requests[1]!.init?.body))).toEqual({
+    evidenceId,
+    question: "Did the retry work finish?",
+  });
+  expect(host.textContent).toContain("Assessing this report");
+  expect(button("Remove worktree…").disabled).toBe(false);
+  await answer(1, {
+    ...assessment,
+    nextStep: "<img src=https://bad.invalid/pixel>",
+  });
+  expect(host.textContent).toContain("AI assessment: Keep the checkout");
+  expect(host.textContent).toContain("One configured remote was unreachable.");
+  expect(host.querySelector('img[src*="bad.invalid"]')).toBeNull();
+  expect(button("Remove worktree…").disabled).toBe(false);
+  expect(requests).toHaveLength(2);
+});
+
+it("keeps the report after a missing model, retries, and requires a recheck on an obsolete answer", async () => {
+  await show();
+  await answer(0, report());
+  await runAssessment();
+  await answer(1, { error: "No model is available for assessment." }, 503);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+    "No model is available",
+  );
+  expect(host.textContent).toContain("Exact commit history on a remote");
+  expect(button("Remove worktree…").disabled).toBe(false);
+  await act(async () => button("Retry assessment").click());
+  await answer(2, { error: "Recheck before running it again." }, 409);
+  expect(button("Run assessment").disabled).toBe(true);
+  expect(host.textContent).not.toContain("AI assessment: Keep");
+});
+
+it.each([
+  "recheck",
+  "expiry",
+  "new head",
+  "navigation",
+  "registry removal",
+] as const)("discards a late assessment after %s", async (event) => {
+  if (event === "expiry") vi.useFakeTimers();
+  await show();
+  const viewed = report();
+  await answer(0, viewed);
+  await runAssessment();
+  const pending = requests[1]!;
+  if (event === "recheck") await act(async () => button("Recheck").click());
+  if (event === "expiry") await act(async () => vi.advanceTimersByTime(60_000));
+  if (event === "new head")
+    await show(firstId, {
+      observedHead: "e".repeat(40),
+      observedHeadAt: viewed.checkedAt + 1,
+    });
+  if (event === "navigation") await show(otherId);
+  if (event === "registry removal")
+    await show(firstId, { registryMarker: "absent" });
+  expect(pending.init?.signal?.aborted).toBe(true);
+  await answer(1, assessment);
+  if (event === "recheck")
+    await answer(2, { error: "Report failed to refresh" }, 500);
+  if (event === "registry removal")
+    await answer(2, {
+      status: "unavailable",
+      worktreeId: firstId,
+      checkedAt: Date.now(),
+    });
+  expect(host.textContent).not.toContain("AI assessment: Keep");
+  expect(host.textContent).not.toContain("Back up the edited files");
+});
+
+it("keeps provider recovery and full saved PR links alongside independent report evidence", async () => {
+  const onRefresh = vi.fn();
+  const item: PullRequestInventoryItem = {
+    projectId: sample.details.projectId,
+    provider: "github",
+    repositoryKey: "example/fork",
+    number: 213,
+    title: "A different repository's PR",
+    repoWebUrl: "https://example.invalid/example/fork",
+    url: "https://example.invalid/example/fork/pull/213",
+    headBranch: "fix/reconnect-timeout",
+    baseBranch: "main",
+    mine: true,
+    reviewRequested: false,
+    state: "merged",
+    sessionIds: [],
+    taskIds: [],
+    worktreeId: firstId,
+  };
+  const extra = (notice: "disabled" | "failed") => ({
+    inventoryLinks: [item],
+    inventoryStatus: (
+      <PullRequestInventoryStatus
+        refresh={{ notice, refreshing: false, onRefresh }}
+        hasSnapshot={notice === "failed"}
+        readError={undefined}
+        onReload={noop}
+      />
+    ),
+  });
+  await show(firstId, extra("disabled"));
+  expect(host.textContent).toContain("Automatic pull request refresh is off");
+  await act(async () => button("Refresh").click());
+  expect(onRefresh).toHaveBeenCalledOnce();
+  await answer(0, report());
+  await show(firstId, extra("failed"));
+  expect(host.textContent).toContain("Showing the saved results");
+  expect(host.textContent).toContain("example/pandeck #213");
+  const link = [...host.querySelectorAll("a")].find((a) =>
+    a.textContent?.includes("A different repository's PR"),
+  );
+  expect(link?.getAttribute("href")).toBe(pullRequestPath(item));
+  expect(requests).toHaveLength(1);
+});
 
 it("retains known losses and verified refs while a Recheck fails, without offering removal on old evidence", async () => {
   await show();

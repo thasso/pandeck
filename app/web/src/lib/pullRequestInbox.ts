@@ -930,7 +930,7 @@ function formatAge(ms: number): string {
  * This is also the React key and the `data-list-row-id`, so a restore cannot
  * drift onto another repository's row.
  */
-export function pullRequestRowId(item: PullRequestInventoryItem): string {
+export function pullRequestRowId(item: PullRequestTarget): string {
   return `${item.projectId}#${item.provider}#${item.repositoryKey}#${item.number}`;
 }
 

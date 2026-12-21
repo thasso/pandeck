@@ -7176,6 +7176,8 @@ export type WorktreeCleanupReport = {
   | { status: "changed" }
   | {
       status: "inspected";
+      /** Ephemeral evidence identity for Ask AI, never for a removal request. */
+      evidenceId?: string;
       details: CleanupReportDetails;
       checkout: "on-branch" | "off-branch" | "missing" | "unknown";
       head?: string;
@@ -7203,6 +7205,25 @@ export type WorktreeCleanupReport = {
       outsideCheckedRefs?: number;
     }
 );
+
+export const CLEANUP_ASSESSMENT_QUESTION_MAX = 800;
+export const CLEANUP_REPORT_MAX_AGE_MS = 60_000;
+
+/** POST /api/worktrees/:id/cleanup-assessment. Facts and settings are server-owned. */
+export interface CleanupAssessmentRequest {
+  evidenceId: string;
+  question: string;
+}
+
+export interface CleanupAssessmentResponse {
+  worktreeId: string;
+  evidenceId: string;
+  recommendation: "keep" | "investigate" | "remove";
+  /** Application-written reasons; the helper cannot supply links or prose. */
+  reasons: string[];
+  nextStep: string;
+  missingEvidence: string[];
+}
 
 /** POST /api/worktrees/:id/create-pr body. */
 export interface WorktreeCreatePrRequest {

@@ -1,10 +1,17 @@
+import { createHash } from "node:crypto";
 import {
   KNOWLEDGE_WORKTREE_ID,
   type WorktreeCleanupReport,
 } from "@assistant/shared";
+import { assertWorktreeNotBeingRemoved } from "../db/worktreeAdmission.ts";
+import { sourceRequiresEnterprise } from "../sessionEnterprise.ts";
 import { getWorktree, type WorktreeRow } from "../db/worktreeStore.ts";
 import { hostingProviderForRepo } from "../gitHosting.ts";
-import { cleanupReportGit, REPORT_GIT_ENV } from "./cleanupReportGit.ts";
+import {
+  cleanupReportGit,
+  REPORT_GIT_ENV,
+  type ReportCheckout,
+} from "./cleanupReportGit.ts";
 import {
   cleanupReportRelations,
   inspectCleanupPullRequests,
@@ -27,6 +34,91 @@ const sameRow = (a: WorktreeRow, b: WorktreeRow) =>
   a.createdAt === b.createdAt;
 
 type Inspected = Extract<WorktreeCleanupReport, { status: "inspected" }>;
+type AssessmentCapture = (
+  report: Inspected,
+  requiresEnterprise: boolean,
+  verify: (signal: AbortSignal) => Promise<boolean>,
+) => string | undefined;
+
+function relationWitness(inputs: ReturnType<typeof cleanupReportRelations>) {
+  const { inventoryObservedAt: _observedAt, ...details } = inputs.details;
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        details,
+        inputs.sourceSessionIds,
+        inputs.count,
+        inputs.partial,
+        inputs.candidates.map(({ result }) =>
+          result.source === "inventory"
+            ? { ...result, observedAt: undefined }
+            : result,
+        ),
+      ]),
+    )
+    .digest("hex");
+}
+
+/** Confirm local facts only. Advertisements and PR detail remain timed observations. */
+function evidenceVerifier(
+  row: WorktreeRow,
+  before: ReportCheckout,
+  content: Inspected["content"],
+  baseTip: string | undefined,
+  witness: string,
+  requiresEnterprise: boolean,
+) {
+  const git = cleanupReportGit(row);
+  return async (signal: AbortSignal) => {
+    const cap = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    function stillActive() {
+      assertWorktreeNotBeingRemoved(row.id);
+      const current = getWorktree(row.id);
+      return current?.status === "active" && sameRow(row, current)
+        ? current
+        : undefined;
+    }
+    function relationsMatch(current: WorktreeRow) {
+      const inputs = cleanupReportRelations(current);
+      return (
+        relationWitness(inputs) === witness &&
+        sourceRequiresEnterprise(inputs.sourceSessionIds) === requiresEnterprise
+      );
+    }
+    try {
+      const current = stillActive();
+      if (!current || !relationsMatch(current)) return false;
+      const [currentContent, base] = await Promise.all([
+        content
+          ? inspectCleanupContent(
+              checkoutSideOf(row),
+              row.path,
+              cap,
+              REPORT_GIT_ENV,
+            )
+          : undefined,
+        baseTip && before.branchTip
+          ? git.baseRef(before.branchTip, cap)
+          : undefined,
+      ]);
+      if (
+        base?.tip !== baseTip ||
+        JSON.stringify(currentContent) !== JSON.stringify(content)
+      )
+        return false;
+      const checkout = await git.checkout(cap);
+      const last = stillActive();
+      return (
+        !!last &&
+        !cap.aborted &&
+        JSON.stringify(checkout) === JSON.stringify(before) &&
+        relationsMatch(last)
+      );
+    } catch {
+      return false;
+    }
+  };
+}
 
 /**
  * A fresh report for one spawned checkout. It never uses the queue's git
@@ -36,6 +128,7 @@ export async function inspectWorktreeCleanup(
   worktreeId: string,
   clientSignal?: AbortSignal,
   providerFor = hostingProviderForRepo,
+  capture?: AssessmentCapture,
 ): Promise<WorktreeCleanupReport> {
   const checkedAt = Date.now();
   const envelope = { worktreeId, checkedAt };
@@ -53,6 +146,7 @@ export async function inspectWorktreeCleanup(
       : AbortSignal.timeout(ms);
   try {
     const inputs = cleanupReportRelations(row);
+    const witness = capture ? relationWitness(inputs) : undefined;
     const git = cleanupReportGit(row);
     const before = await git.checkout(cap(3000)).catch(() => undefined);
     // When the folder is missing, inspect the surviving managed branch from
@@ -162,7 +256,7 @@ export async function inspectWorktreeCleanup(
                 ? "unknown"
                 : "unverified-copy";
 
-    return {
+    const report: Inspected = {
       ...envelope,
       status: "inspected",
       details: { ...inputs.details, pullRequests },
@@ -177,6 +271,37 @@ export async function inspectWorktreeCleanup(
       ...(commits ? { commits } : {}),
       ...(outsideCheckedRefs !== undefined ? { outsideCheckedRefs } : {}),
     };
+    if (
+      capture &&
+      witness &&
+      before &&
+      before.state !== "unknown" &&
+      !clientSignal?.aborted
+    ) {
+      // All originators count, even if a session fell outside the report sample.
+      // A failure in the optional helper must not fail the factual report.
+      try {
+        const requiresEnterprise = sourceRequiresEnterprise(
+          inputs.sourceSessionIds,
+        );
+        const evidenceId = capture(
+          report,
+          requiresEnterprise,
+          evidenceVerifier(
+            row,
+            before,
+            content,
+            sampledBase?.tip,
+            witness,
+            requiresEnterprise,
+          ),
+        );
+        if (evidenceId) return { ...report, evidenceId };
+      } catch {
+        // No routable evidence for this assessment. The report still stands.
+      }
+    }
+    return report;
   } finally {
     activeReports -= 1;
   }

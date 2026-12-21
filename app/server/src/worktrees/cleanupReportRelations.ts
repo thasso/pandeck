@@ -267,6 +267,7 @@ export function cleanupReportRelations(row: WorktreeRow) {
   };
   return {
     details,
+    sourceSessionIds: sessionIds,
     candidates,
     count: cardCount + cached.length + Number(Boolean(purposeOnly)),
     partial: owners.length > 6,

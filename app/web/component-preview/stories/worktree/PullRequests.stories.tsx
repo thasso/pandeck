@@ -86,6 +86,7 @@ type BrowserState =
   | "following"
   | "turns"
   | "replies"
+  | "replies-cleanup"
   | "real"
   | "loading"
   | "empty"
@@ -205,6 +206,21 @@ function inventoryState(
       return ready(turnInventory);
     case "replies":
       return ready(repliesInventory);
+    case "replies-cleanup": {
+      const finished = cleanupQueue[0]!.worktree;
+      return ready([
+        ...repliesInventory.slice(0, 3),
+        {
+          ...pandeck121,
+          number: 312,
+          projectId: finished.projectId,
+          url: `${pandeck121.repoWebUrl}/pull/312`,
+          worktreeId: finished.id,
+          headBranch: finished.branch,
+          title: "Align compact inbox row density",
+        },
+      ]);
+    }
     case "real":
       return ready(localInventory?.items ?? pullRequestInventory);
     case "loading":
@@ -373,7 +389,7 @@ export function PullRequestStory({
       : [worktreeProject];
   return (
     <div className="h-screen bg-background p-2">
-      <div className="h-full" style={{ width: frameWidth }}>
+      <div className="h-full max-w-full" style={{ width: frameWidth }}>
         {surface === "browser" ? (
           <PullRequestBrowser
             inventory={inventory}
@@ -385,9 +401,15 @@ export function PullRequestStory({
             reviewing={browserState === "turns" ? TURNS_REVIEWING : null}
             density="comfortable"
             cleanup={
-              browserState === "populated" || browserState === "turns"
+              browserState === "populated" ||
+              browserState === "turns" ||
+              browserState === "replies-cleanup"
                 ? {
-                    state: ready(cleanupQueue),
+                    state: ready(
+                      browserState === "replies-cleanup"
+                        ? [cleanupQueue[0]!, cleanupQueue[3]!, cleanupQueue[7]!]
+                        : cleanupQueue,
+                    ),
                     fetchedAt: NOW,
                     onReload: () => {},
                     onOpenReport: () => {},
@@ -468,6 +490,7 @@ const meta = {
         "following",
         "turns",
         "replies",
+        "replies-cleanup",
         "real",
         "loading",
         "empty",
@@ -563,6 +586,13 @@ export const BrowserReplies: Story = {
 };
 export const BrowserRepliesPhone: Story = {
   args: { frameWidth: 390, browserState: "replies" },
+  ...phone,
+};
+export const BrowserRepliesAndCleanup: Story = {
+  args: { frameWidth: 410, browserState: "replies-cleanup" },
+};
+export const BrowserRepliesAndCleanupPhone: Story = {
+  args: { frameWidth: 390, browserState: "replies-cleanup" },
   ...phone,
 };
 /**

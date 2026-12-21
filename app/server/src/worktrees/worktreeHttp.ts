@@ -24,6 +24,8 @@ import type {
   WorktreeRetireRequest,
 } from "@assistant/shared";
 import { errorText } from "../errors.ts";
+import { readJsonBody as readBoundedJson } from "../httpJson.ts";
+import { deadlineSignal, raceAbort } from "../httpRetry.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { listWorktreeRows } from "./worktrees.ts";
 import {
@@ -34,6 +36,12 @@ import {
   CleanupReportBusyError,
   inspectWorktreeCleanup,
 } from "./worktreeCleanupReport.ts";
+import {
+  CleanupAssessmentError,
+  assessCleanup,
+  beginCleanupAssessmentEvidence,
+  parseCleanupAssessmentRequest,
+} from "./worktreeCleanupAssessment.ts";
 import { resolveReadableWorktreeRow } from "./knowledgeCheckout.ts";
 import { resolveWorktreeRow } from "./worktreeResolve.ts";
 import { computeWorktreeStatus } from "./worktreeStatus.ts";
@@ -64,6 +72,7 @@ type Headers = Record<string, string>;
 const POST_VERBS = new Set([
   "commit",
   "auto-commit",
+  "cleanup-assessment",
   "clean",
   "push",
   "pull-rebase",
@@ -183,9 +192,9 @@ export async function handleWorktreeApi(
     return;
   }
 
-  if (verb === "cleanup-report") {
-    // Registry-only read: never resolve synthetic main or consult checkout
-    // paths/refs supplied by the request, and never cache the evidence.
+  if (verb === "cleanup-report" || verb === "cleanup-assessment") {
+    // Registry-only evidence. Never resolve a checkout from caller-supplied
+    // paths or refs; neither the report nor an assessment can authorize removal.
     headers["Cache-Control"] = "no-store";
     if (!isWorktreeId(worktreeId)) {
       respond(400, { error: "Invalid worktree id" });
@@ -195,11 +204,54 @@ export async function handleWorktreeApi(
     const onClose = () => closed.abort();
     res.once?.("close", onClose);
     try {
-      const report = await inspectWorktreeCleanup(worktreeId, closed.signal);
+      if (verb === "cleanup-assessment") {
+        const bodyDeadline = deadlineSignal(5_000, closed.signal);
+        let request;
+        try {
+          if (
+            url.search ||
+            !/^application\/json(?:\s*;|$)/i.test(
+              req.headers["content-type"] ?? "",
+            )
+          )
+            throw new Error("Expected a JSON body without query parameters");
+          request = parseCleanupAssessmentRequest(
+            await raceAbort(readBoundedJson(req, 4096), bodyDeadline),
+          );
+        } catch {
+          if (!closed.signal.aborted && !res.destroyed)
+            respond(400, {
+              error:
+                "Send only a report evidence id and a question of 1 to 800 characters.",
+            });
+          return;
+        }
+        const answer = await assessCleanup(
+          worktreeId,
+          request,
+          deadlineSignal(38_000, closed.signal),
+        );
+        if (!closed.signal.aborted) respond(200, answer);
+        return;
+      }
+      const capture = beginCleanupAssessmentEvidence(worktreeId);
+      const report = await inspectWorktreeCleanup(
+        worktreeId,
+        closed.signal,
+        undefined,
+        capture,
+      );
       if (!closed.signal.aborted) respond(200, report);
     } catch (error) {
       if (closed.signal.aborted) return;
-      if (error instanceof CleanupReportBusyError)
+      if (error instanceof CleanupAssessmentError)
+        respond(error.status, { error: error.message });
+      else if (verb === "cleanup-assessment")
+        respond(500, {
+          error:
+            "Could not assess this checkout. The report is still available.",
+        });
+      else if (error instanceof CleanupReportBusyError)
         respond(429, {
           error: "Other cleanup reports are checking. Try again shortly.",
         });

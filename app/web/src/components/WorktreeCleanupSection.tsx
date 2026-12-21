@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import {
+  ArrowRight,
   Brush,
   CircleCheck,
   FolderKanban,
@@ -15,6 +16,7 @@ import { ErrorNote, RefreshIndicator, Skeleton } from "./common/load.tsx";
 import { ListRow } from "./common/ListRow.tsx";
 import { ListGroupSection } from "./ListGroupSection.tsx";
 import { SessionDeliveryMark } from "./SessionDeliveryMark.tsx";
+import { Button } from "./ui/button.tsx";
 import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group.tsx";
 import {
   dataOf,
@@ -62,6 +64,7 @@ const CleanupRow = memo(function CleanupRow({
   now,
   density,
   onOpen,
+  onFocusSibling,
   active,
 }: {
   item: WorktreeCleanupItem;
@@ -69,6 +72,7 @@ const CleanupRow = memo(function CleanupRow({
   now: number;
   density: RowDensity;
   onOpen: (id: string) => void;
+  onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
   active: boolean;
 }) {
   const { worktree, state } = item;
@@ -77,6 +81,9 @@ const CleanupRow = memo(function CleanupRow({
   const stateLabel = cleanupStateLabel(state);
   return (
     <ListRow
+      interaction="content"
+      role="group"
+      tabIndex={0}
       rowProps={{
         "data-cleanup-row": "",
         "data-cleanup-state": state,
@@ -84,9 +91,10 @@ const CleanupRow = memo(function CleanupRow({
       }}
       active={active}
       aria-current={active ? "page" : undefined}
-      ariaLabel={`Worktree ${worktree.branch} — ${stateLabel}: ${summary}, quiet ${quietFor}`}
+      ariaLabel={`Worktree ${worktree.branch}, ${state === "ready" ? "ready to inspect" : stateLabel}: ${summary}, quiet ${quietFor}`}
       density={density}
       onOpen={() => onOpen(worktree.id)}
+      onFocusSibling={onFocusSibling}
       context={
         <>
           {project ? (
@@ -157,6 +165,28 @@ const CleanupRow = memo(function CleanupRow({
           ) : null}
         </>
       }
+      trailing={
+        <Button
+          variant="outline"
+          size="xs"
+          aria-label={`Inspect ${worktree.branch}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpen(worktree.id);
+          }}
+          onKeyDown={(event) => {
+            if (
+              !onFocusSibling ||
+              (event.key !== "ArrowUp" && event.key !== "ArrowDown")
+            )
+              return;
+            event.preventDefault();
+            onFocusSibling(event.key === "ArrowDown" ? 1 : -1);
+          }}
+        >
+          <ArrowRight /> Inspect
+        </Button>
+      }
     />
   );
 });
@@ -178,6 +208,7 @@ export function WorktreeCleanupSection({
   density,
   onReload,
   onOpenReport,
+  onFocusSibling,
   selectedId,
 }: {
   cleanup: LoadState<WorktreeCleanupItem[]>;
@@ -189,6 +220,7 @@ export function WorktreeCleanupSection({
   density: RowDensity;
   onReload: () => void;
   onOpenReport: (id: string) => void;
+  onFocusSibling?: ((delta: 1 | -1) => void) | undefined;
   selectedId?: string | undefined;
 }) {
   const data = dataOf(cleanup);
@@ -226,7 +258,8 @@ export function WorktreeCleanupSection({
     <ListGroupSection
       id="worktree-cleanup"
       title="Worktree cleanup"
-      count={data.length}
+      count={rows.length}
+      containsSelected={rows.some(({ worktree }) => worktree.id === selectedId)}
       icon={<Brush size={14} className="shrink-0" aria-hidden />}
       actions={
         isPending(cleanup) ? (
@@ -264,9 +297,18 @@ export function WorktreeCleanupSection({
           ))}
         </ToggleGroup>
       </div>
+      <p className="px-2 py-1 text-xs text-muted-foreground">
+        Cached shortlist. Ready means ready to inspect, not ready to remove.
+      </p>
       {rows.length === 0 ? (
         <p className="px-2 py-2 text-xs text-muted-foreground">
-          No worktrees are {cleanupFilterLabel(filter).toLowerCase()}.
+          {query.trim()
+            ? "No worktrees match your search."
+            : filter === "ready"
+              ? "No worktrees are marked Ready."
+              : filter === "inspect"
+                ? "No worktrees are marked Needs inspection."
+                : "No worktrees are marked Blocked."}
         </p>
       ) : null}
       {rows.map((item) => (
@@ -277,6 +319,7 @@ export function WorktreeCleanupSection({
           now={now}
           density={density}
           onOpen={onOpenReport}
+          onFocusSibling={onFocusSibling}
           active={item.worktree.id === selectedId}
         />
       ))}

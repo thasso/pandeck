@@ -5,6 +5,8 @@
  * `worktreeId:updatedAt` so a watcher push naturally invalidates it.
  */
 import type {
+  CleanupAssessmentRequest,
+  CleanupAssessmentResponse,
   WorktreeAutoCommitRequest,
   WorktreeAutoCommitResponse,
   WorktreeChangeFile,
@@ -51,17 +53,75 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   return body;
 }
 
-async function postJson<T>(path: string, payload: unknown): Promise<T> {
+async function postJson<T>(
+  path: string,
+  payload: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(`${serverHttpOrigin()}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...authHeaders() },
     body: JSON.stringify(payload ?? {}),
+    ...(signal ? { signal } : {}),
   });
   const body = (await res.json().catch(() => null)) as
     (T & { error?: string }) | null;
   if (!res.ok || !body)
-    throw new Error(body?.error || `Request failed (${res.status})`);
+    throw new WorktreePostError(
+      res.status,
+      body?.error || `Request failed (${res.status})`,
+    );
   return body;
+}
+
+class WorktreePostError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class CleanupAssessmentObsolete extends Error {}
+
+export async function fetchCleanupAssessment(
+  worktreeId: string,
+  request: CleanupAssessmentRequest,
+  signal: AbortSignal,
+): Promise<CleanupAssessmentResponse> {
+  try {
+    const result = await postJson<CleanupAssessmentResponse>(
+      `/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup-assessment`,
+      request,
+      signal,
+    );
+    if (
+      result.worktreeId !== worktreeId ||
+      result.evidenceId !== request.evidenceId
+    ) {
+      throw new CleanupAssessmentObsolete(
+        "Recheck before running the assessment again.",
+      );
+    }
+    if (
+      !(["keep", "investigate", "remove"] as const).includes(
+        result.recommendation,
+      ) ||
+      typeof result.nextStep !== "string" ||
+      !Array.isArray(result.reasons) ||
+      !result.reasons.every((text) => typeof text === "string") ||
+      !Array.isArray(result.missingEvidence) ||
+      !result.missingEvidence.every((text) => typeof text === "string")
+    ) {
+      throw new Error("Could not read the assessment. Try again.");
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof WorktreePostError && error.status === 409)
+      throw new CleanupAssessmentObsolete(error.message);
+    throw error;
+  }
 }
 
 function scopeParams(scope: WorktreeDiffScope): URLSearchParams {

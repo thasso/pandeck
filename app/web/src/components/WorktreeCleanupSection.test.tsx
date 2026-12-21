@@ -163,12 +163,17 @@ describe("WorktreeCleanupSection", () => {
     expect(rows).toHaveLength(MIXED.length);
     for (const [index, row] of rows.entries()) {
       expect(row.tabIndex).toBe(0);
-      expect(row.getAttribute("role")).toBe("button");
-      expect(row.querySelector("button")).toBeNull();
+      expect(row.getAttribute("role")).toBe("group");
+      const action = row.querySelector("button")!;
+      expect(action.textContent?.trim()).toBe("Inspect");
+      const count = open.mock.calls.length;
       act(() => row.click());
+      expect(open).toHaveBeenCalledTimes(count + 1);
+      act(() => action.click());
+      expect(open).toHaveBeenCalledTimes(count + 2);
       expect(open).toHaveBeenLastCalledWith(MIXED[index]!.worktree.id);
     }
-    expect(open).toHaveBeenCalledTimes(MIXED.length);
+    expect(open).toHaveBeenCalledTimes(MIXED.length * 2);
     expect(el.textContent).not.toContain("Remove worktree");
   });
 

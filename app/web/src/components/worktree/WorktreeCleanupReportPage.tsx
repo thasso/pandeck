@@ -7,15 +7,18 @@ import type {
   CleanupReportRef,
   CleanupReportRemote,
   CleanupReportReviewNote,
+  PullRequestInventoryItem,
   SessionListItem,
   WorktreeCleanupReport,
 } from "@assistant/shared";
+import { CLEANUP_REPORT_MAX_AGE_MS } from "@assistant/shared";
 import {
   pullRequestPath,
   taskPath,
   worktreePath,
 } from "../../hooks/useSessionRouting.ts";
 import { useFetchState } from "../../hooks/useFetchState.ts";
+import { pullRequestRowId } from "../../lib/pullRequestInbox.ts";
 import {
   dataOf,
   errorOf,
@@ -24,15 +27,21 @@ import {
 } from "../../lib/loadState.ts";
 import { sessionPath } from "../../lib/sessionRoutes.ts";
 import { workflowRunPath } from "../../lib/workflowRunRoutes.ts";
-import { fetchWorktreeCleanupReport } from "../../lib/worktrees.ts";
+import {
+  fetchCleanupAssessment,
+  fetchWorktreeCleanupReport,
+} from "../../lib/worktrees.ts";
 import { ErrorNote, Skeleton } from "../common/load.tsx";
 import { PageHeader, type PageHeaderBack } from "../PageHeader.tsx";
 import { Button } from "../ui/button.tsx";
+import {
+  CleanupAssessment,
+  type RunCleanupAssessment,
+} from "./CleanupAssessment.tsx";
 import { useWorktreeRetire } from "./useWorktreeRetire.tsx";
 
 type Report = Extract<WorktreeCleanupReport, { status: "inspected" }>;
 type Navigate = (path: string) => void;
-const MAX_AGE_MS = 60_000;
 
 const clock = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -912,6 +921,50 @@ function RemovalConsequences({ report }: { report: Report }) {
   );
 }
 
+function ExtraInventoryLinks({
+  items,
+  report,
+  navigate,
+}: {
+  items: readonly PullRequestInventoryItem[];
+  report: Report | undefined;
+  navigate: Navigate;
+}) {
+  const represented = new Set(
+    report?.details.pullRequests.sample.flatMap((pr) =>
+      pr.provider && pr.repositoryKey && pr.number
+        ? [
+            pullRequestRowId({
+              ...pr,
+              projectId: report.details.projectId,
+              provider: pr.provider,
+              repositoryKey: pr.repositoryKey,
+              number: pr.number,
+            }),
+          ]
+        : [],
+    ),
+  );
+  const extra = items.filter(
+    (item) => !represented.has(pullRequestRowId(item)),
+  );
+  if (!extra.length) return null;
+  return (
+    <div className="space-y-1">
+      <h3 className="font-semibold">Pull requests in the saved inbox</h3>
+      <ul className="space-y-1">
+        {extra.map((item) => (
+          <li key={pullRequestRowId(item)}>
+            <ReportLink href={pullRequestPath(item)} navigate={navigate}>
+              {item.repositoryKey} #{item.number}: {item.title}
+            </ReportLink>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 interface PageProps {
   back?: PageHeaderBack | undefined;
   worktreeId: string;
@@ -919,6 +972,9 @@ interface PageProps {
   stale?: boolean;
   advisory?: string | undefined;
   inventoryStatus?: ReactNode;
+  inventoryLinks?: readonly PullRequestInventoryItem[] | undefined;
+  onAssess?: RunCleanupAssessment;
+  assessmentObsolete?: boolean;
   onReload: () => void;
   navigate: Navigate;
   removal?: (report: Report, disabled: boolean) => ReactNode;
@@ -932,6 +988,9 @@ export function WorktreeCleanupReportPage({
   stale = false,
   advisory,
   inventoryStatus,
+  inventoryLinks,
+  onAssess,
+  assessmentObsolete = false,
   onReload,
   navigate,
   removal,
@@ -1012,6 +1071,19 @@ export function WorktreeCleanupReportPage({
                     : ""}
                 </p>
               </div>
+              {onAssess ? (
+                <CleanupAssessment
+                  key={`${worktreeId}:${report.evidenceId ?? report.checkedAt}:${disabled || assessmentObsolete}`}
+                  worktreeId={worktreeId}
+                  evidenceId={
+                    disabled || assessmentObsolete
+                      ? undefined
+                      : report.evidenceId
+                  }
+                  onRun={onAssess}
+                  onRecheck={onReload}
+                />
+              ) : null}
               <LocalEvidence report={report} navigate={navigate} />
               <Preservation report={report} />
               <Activity
@@ -1019,21 +1091,30 @@ export function WorktreeCleanupReportPage({
                 advisory={advisory}
                 navigate={navigate}
               />
-              <section
-                aria-labelledby="cleanup-removal"
-                className="space-y-3 border-t border-border pt-4"
-              >
-                <h2 id="cleanup-removal" className="text-lg font-semibold">
-                  Remove worktree
-                </h2>
-                <RemovalConsequences report={report} />
-                <p>
-                  The report does not authorize removal. The confirmation checks
-                  the worktree again.
-                </p>
-                {removal?.(report, disabled)}
-              </section>
             </>
+          ) : null}
+          {inventoryLinks?.length ? (
+            <ExtraInventoryLinks
+              items={inventoryLinks}
+              report={report}
+              navigate={navigate}
+            />
+          ) : null}
+          {report ? (
+            <section
+              aria-labelledby="cleanup-removal"
+              className="space-y-3 border-t border-border pt-4"
+            >
+              <h2 id="cleanup-removal" className="text-lg font-semibold">
+                Remove worktree
+              </h2>
+              <RemovalConsequences report={report} />
+              <p>
+                The report does not authorize removal. The confirmation checks
+                the worktree again.
+              </p>
+              {removal?.(report, disabled)}
+            </section>
           ) : null}
         </article>
       </div>
@@ -1043,15 +1124,19 @@ export function WorktreeCleanupReportPage({
 
 interface ScreenProps extends Omit<
   PageProps,
-  "state" | "stale" | "onReload" | "removal"
+  "state" | "stale" | "onReload" | "removal" | "onAssess" | "assessmentObsolete"
 > {
   registryMarker: string;
+  observedHead?: string | undefined;
+  observedHeadAt?: number | undefined;
   sessions: SessionListItem[];
   sessionsFresh: boolean;
 }
 
 export function WorktreeCleanupReportScreen({
   registryMarker,
+  observedHead,
+  observedHeadAt,
   sessions,
   sessionsFresh,
   ...props
@@ -1063,6 +1148,18 @@ export function WorktreeCleanupReportScreen({
   const data = dataOf(state);
   const checkedAt = data?.checkedAt;
   const [expired, setExpired] = useState<number>();
+  const [obsoleteEvidence, setObsoleteEvidence] = useState<string>();
+  const evidenceId = data?.status === "inspected" ? data.evidenceId : undefined;
+  const changedHead =
+    data?.status === "inspected" &&
+    !!data.head &&
+    !!observedHead &&
+    observedHead !== data.head &&
+    observedHeadAt !== undefined &&
+    observedHeadAt > data.checkedAt;
+  useEffect(() => {
+    if (changedHead && evidenceId) setObsoleteEvidence(evidenceId);
+  }, [changedHead, evidenceId]);
   const registry = useRef(registryMarker);
   const invalidated = registry.current !== registryMarker;
   useEffect(() => {
@@ -1074,7 +1171,10 @@ export function WorktreeCleanupReportScreen({
     if (checkedAt === undefined) return;
     const timer = setTimeout(
       () => setExpired(checkedAt),
-      Math.min(MAX_AGE_MS, Math.max(0, checkedAt + MAX_AGE_MS - Date.now())),
+      Math.min(
+        CLEANUP_REPORT_MAX_AGE_MS,
+        Math.max(0, checkedAt + CLEANUP_REPORT_MAX_AGE_MS - Date.now()),
+      ),
     );
     return () => clearTimeout(timer);
   }, [checkedAt]);
@@ -1084,6 +1184,11 @@ export function WorktreeCleanupReportScreen({
       state={state}
       stale={invalidated || (expired !== undefined && expired === checkedAt)}
       onReload={reload}
+      onAssess={fetchCleanupAssessment}
+      assessmentObsolete={
+        changedHead ||
+        (evidenceId !== undefined && evidenceId === obsoleteEvidence)
+      }
       removal={(report, disabled) =>
         disabled ? (
           <Button variant="destructive" disabled>

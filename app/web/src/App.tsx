@@ -1753,6 +1753,16 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     route.name === "pullRequests" ||
     (sidebarPanelOpen && sidebarSection === "pull-requests");
   const pullRequestInventory = usePullRequestInventory(pullRequestsActive);
+  const cleanupInventoryLinks = useMemo(
+    () =>
+      cleanupReportId
+        ? dataOf(pullRequestInventory.state)?.filter(
+            (item) =>
+              item.worktreeId === cleanupReportId && item.state !== "open",
+          )
+        : undefined,
+    [cleanupReportId, pullRequestInventory.state],
+  );
   // A worktree created or removed changes what the inventory joins (a merged
   // pull request leaves Needs cleanup with its checkout), and the server
   // already pruned its snapshot — so ask again now, not at the next poll.
@@ -8498,6 +8508,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           key={cleanupReportId}
                           back={screenBack}
                           worktreeId={cleanupReportId}
+                          inventoryLinks={cleanupInventoryLinks}
+                          observedHead={queueReportRow?.facts.head}
+                          observedHeadAt={worktreeCleanupQueue.fetchedAt}
                           inventoryStatus={
                             !focusedShell &&
                             sidebarPanelOpen &&

@@ -178,13 +178,13 @@ explicitly said to throw that work away.
 
 ## The cleanup queue
 
-The Pull Requests view's **Needs cleanup** group lists a merged or closed pull
-request whose checkout is still here. Under it, **Worktree cleanup** lists EVERY
-spawned worktree, keyed by its checkout id, each classified **Ready**,
-**Blocked** or **Needs inspection** from facts the user can read
-(`GET /api/worktrees/cleanup`, `worktrees/worktreeCleanup.ts`). A checkout a
-pull-request row covers is listed here too. The row opens the checkout's cleanup
-report. Only single-item removal is available.
+**Worktree cleanup** lists active spawned worktrees by checkout id, each
+classified **Ready**, **Blocked** or **Needs inspection** from cached facts
+(`GET /api/worktrees/cleanup`, `worktrees/worktreeCleanup.ts`). A merged or
+closed pull request with a covered checkout appears through that checkout's
+report instead of a duplicate Needs cleanup row. If the cleanup read fails or
+does not cover that id, the PR keeps its own row. The row opens the checkout's
+cleanup report. Only single-item removal is available.
 
 ### Purpose
 
@@ -376,6 +376,39 @@ identities are read, and only a bounded set of advertised heads are compared.
 The response names limits and preserves the evidence it gathered when another
 source failed. A capped sample does not count as a comprehensive backup scan.
 
+### Optional AI assessment
+
+**Ask AI to assess** opens an editable question. Only **Run assessment** sends
+it. The authenticated `POST /api/worktrees/:id/cleanup-assessment` accepts just
+`evidenceId` and `question` (800 characters; a 4 KiB JSON body cap). The id
+belongs to the current in-memory report for that active spawned checkout. The
+latest read replaces it, even on failure. Reports expire 60 seconds after the
+check started; at most 24 evidence entries live in the process. The app drops
+obsolete answers on recheck, expiry, an observed tip change, removal or
+navigation. The server checks registry identity, checkout and local evidence,
+plus related storage records before and after the model. Remote advertisements
+and provider reads remain timed observations, not live guarantees.
+
+The configured pull request helper receives a limited projection: recovery and
+blocker facts, counts, sampled linked Task statuses and PR facts, and session
+titles and recorded outcome kinds from storage. Missing and omitted records are
+marked. It receives no file contents or names, remote URLs, raw logs, review
+bodies or chat transcripts. Existing status cards are excluded because they
+don't retain the provenance of every session they summarized. All originating
+holders, the creator and coordinator ancestors count toward enterprise routing,
+even outside the sample. Missing provenance requires enterprise; a missing
+eligible model fails without a downgrade.
+
+At most two assessments run at once, one per checkout, with a request deadline
+and bounded model attempts. A disconnected request cannot attach its result to a
+later report. The helper has no tools and creates no user session, stored
+assessment or delegated job. It picks a recommendation and a next check from
+structured options. The server supplies the displayed reasons, limits the
+recommendation to what the evidence supports, and never renders arbitrary model
+text. Known local loss or use requires Keep; incomplete evidence cannot yield
+Remove. Keeping the branch preserves its ref, not checkout-only files or notes.
+The original report and removal checks remain usable without AI.
+
 ### Preflight and removal
 
 `POST /api/worktrees/cleanup/preflight` classifies the named ids NOW — a forced,
@@ -420,13 +453,15 @@ under the repository lock.
 
 The server orders rows Ready, then Needs inspection, then Blocked, most idle
 first. The section filters them by state (All, Ready, Inspect, Blocked, with
-counts; the Pull Requests page has no search box, so the section's text filter
-in `lib/worktreeCleanup.ts` receives none there). Click or press Enter on the
-row to open `/pull-requests/cleanup/:id`; **Open worktree** remains available
-from that report. The row has no Remove action. When removal finishes, the queue
-reloads with the worktree inventory. The section is its own read and still shows
-while the pull-request inventory is loading or has failed. Nothing is ever
-removed automatically.
+counts within the selected project). The toolbar's Cleanup reason includes this
+section in every PR grouping. Ready means ready to inspect, not ready to remove.
+Click the row, press Enter, or choose **Inspect** to open
+`/pull-requests/cleanup/:id`. Arrow keys move between visible PR and cleanup
+rows from the row or its action. **Open worktree** remains available from the
+report. The row has no Remove action. When removal finishes, the queue reloads
+with the worktree inventory. The section is its own read and still shows while
+the pull-request inventory is loading or has failed. Nothing is ever removed
+automatically.
 
 ## The creator backfill
 
