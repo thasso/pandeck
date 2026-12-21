@@ -91,6 +91,10 @@ const assessment: CleanupAssessmentResponse = {
   worktreeId: firstId,
   evidenceId,
   recommendation: "keep",
+  completion: {
+    state: "unknown",
+    reasons: ["The related session has no recorded outcome here."],
+  },
   reasons: ["The report found checkout-only files and local notes."],
   nextStep: "Back up the edited files before you remove the folder.",
   missingEvidence: ["One configured remote was unreachable."],
@@ -136,14 +140,96 @@ it("runs only on confirmation, sends the edited question and evidence identity, 
   expect(button("Remove worktree…").disabled).toBe(false);
   await answer(1, {
     ...assessment,
-    nextStep: "<img src=https://bad.invalid/pixel>",
+    completion: {
+      state: "unknown",
+      reasons: ["<img src=https://bad.invalid/pixel>"],
+    },
   });
   expect(host.textContent).toContain("AI assessment: Keep the checkout");
   expect(host.textContent).toContain("One configured remote was unreachable.");
+  expect(host.textContent).toContain("Completion is unclear");
+  expect(host.textContent).toContain("Did the retry work finish?");
+  expect(host.textContent).toContain("<img src=https://bad.invalid/pixel>");
   expect(host.querySelector('img[src*="bad.invalid"]')).toBeNull();
+  expect(host.querySelector('a[href*="bad.invalid"]')).toBeNull();
   expect(button("Remove worktree…").disabled).toBe(false);
   expect(requests).toHaveLength(2);
 });
+
+it("opens Edit outside the submit form, keeps the question and focuses it before another explicit run", async () => {
+  await show();
+  await answer(0, report());
+  await runAssessment();
+  await answer(1, assessment);
+  const edit = button("Edit question");
+  expect(edit.form).toBeNull();
+  await act(async () => edit.click());
+  const question = host.querySelector<HTMLTextAreaElement>("textarea")!;
+  expect(document.activeElement).toBe(question);
+  expect(question.value).toContain("Does the work look finished?");
+  expect(requests).toHaveLength(2);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )!.set!.call(question, "Was the retry released?");
+    question.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(requests).toHaveLength(2);
+  await act(async () => button("Run assessment").click());
+  expect(requests).toHaveLength(3);
+  expect(JSON.parse(String(requests[2]?.init?.body))).toEqual({
+    evidenceId,
+    question: "Was the retry released?",
+  });
+});
+
+it.each([
+  "recheck failure",
+  "new head",
+  "navigation",
+  "registry removal",
+] as const)(
+  "keeps a received answer on expiry but discards it on %s",
+  async (event) => {
+    vi.useFakeTimers();
+    await show();
+    const viewed = report();
+    await answer(0, viewed);
+    await runAssessment();
+    await act(async () => vi.advanceTimersByTime(40_000));
+    await answer(1, assessment);
+    expect(host.textContent).toContain("AI assessment: Keep the checkout");
+    await act(async () => vi.advanceTimersByTime(20_000));
+    const advice = host.querySelector('[aria-label="Optional assessment"]');
+    expect(advice?.textContent).toContain("AI assessment: Keep the checkout");
+    expect(advice?.textContent).toContain("Outdated assessment");
+    expect(button("Remove worktree…").disabled).toBe(true);
+    expect(advice?.querySelector("form")).toBeNull();
+    if (event === "recheck failure") {
+      await act(async () => button("Recheck").click());
+      expect(host.textContent).not.toContain("AI assessment: Keep");
+      await answer(2, { error: "Report failed to refresh" }, 500);
+    }
+    if (event === "new head")
+      await show(firstId, {
+        observedHead: "e".repeat(40),
+        observedHeadAt: viewed.checkedAt + 1,
+      });
+    if (event === "navigation") await show(otherId);
+    if (event === "registry removal") {
+      await show(firstId, { registryMarker: "absent" });
+      expect(host.textContent).not.toContain("AI assessment: Keep");
+      await answer(2, {
+        status: "unavailable",
+        worktreeId: firstId,
+        checkedAt: Date.now(),
+      });
+    }
+    expect(host.textContent).not.toContain("AI assessment: Keep");
+    expect(host.textContent).not.toContain("Outdated assessment");
+  },
+);
 
 it("keeps the report after a missing model, retries, and requires a recheck on an obsolete answer", async () => {
   await show();

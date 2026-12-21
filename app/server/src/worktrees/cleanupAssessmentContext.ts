@@ -34,32 +34,61 @@ function summary<T>(entry: CleanupEvidenceSample<T>) {
 
 type SessionActivity = Pick<
   CleanupReportSession,
-  "title" | "role" | "state" | "creator"
+  "role" | "state" | "creator" | "updatedAt"
 > & {
-  titleOmitted?: true;
+  ref: string;
+  title?: string;
+  titleLimited?: true;
   lastOutcome?: SessionOutcomeKind | "not-recorded";
   interrupted?: boolean;
 };
 
-/** The entire storage extension: no transcripts, run errors, or derived status cards with unknown origin. */
-export function assessmentActivity(report: InspectedReport) {
-  const { sessions, tasks } = report.details;
+/** Labels only. Scrub the entire stored value before applying the prompt cap. */
+function titleFact(
+  title: string | undefined,
+  forms: readonly string[],
+): { title?: string; titleLimited?: true } {
+  if (!title) return { titleLimited: true };
+  const clean = assessmentText(title, forms).trim();
+  if (
+    !clean ||
+    /[<>`\n\r]|\][([]|\*\*|__|\p{C}|^\s*(?:[#>*]|[-+] )/u.test(clean)
+  )
+    return { titleLimited: true };
   return {
+    title: clean.slice(0, 180),
+    ...(clean !== title || clean.length > 180 ? { titleLimited: true } : {}),
+  };
+}
+
+/** No transcripts, run errors, descriptions, or status cards with unknown origins. */
+export function assessmentActivity(
+  report: InspectedReport,
+  forms: readonly string[],
+) {
+  const { sessions, tasks } = report.details;
+  const taskSourceIds = new Set<string>();
+  let taskSourcesIncomplete = false;
+  const activity = {
     sessions: {
       ...summary(sessions),
       sample: sessions.sample
         .slice(0, SAMPLE_LIMIT)
-        .map<SessionActivity>(({ id, title, role, state, creator }) => {
+        .map<SessionActivity>(({ id, title, role, state, creator }, index) => {
+          const ref = `session-${index + 1}`;
           const meta = sessionStore.get(id);
           if (!meta || meta.scope !== "user")
-            return { role, creator, state: "unknown" };
+            return { ref, role, creator, state: "unknown", titleLimited: true };
           return {
-            // Do not share a pre-truncated title: its end might contain only
-            // part of a credential, which could evade ordinary redaction.
-            ...(meta.title === title ? { title } : { titleOmitted: true }),
+            ref,
+            ...titleFact(
+              meta.title.slice(0, 160) === title ? meta.title : undefined,
+              forms,
+            ),
             role,
             state,
             creator,
+            updatedAt: meta.updatedAt,
             lastOutcome: meta.outcomeAttention?.kind ?? "not-recorded",
             interrupted: meta.interruptedRunAt !== undefined,
           };
@@ -67,16 +96,34 @@ export function assessmentActivity(report: InspectedReport) {
     },
     tasks: {
       ...summary(tasks),
-      sample: tasks.sample.slice(0, SAMPLE_LIMIT).map((id) => {
-        const numeric = /^\d{1,15}$/.test(id);
-        const task = numeric ? taskStore.get(Number(id)) : undefined;
+      sample: tasks.sample.slice(0, SAMPLE_LIMIT).map((id, index) => {
+        const task = /^\d{1,15}$/.test(id)
+          ? taskStore.get(Number(id))
+          : undefined;
+        for (const source of task ? taskStore.sessionsFor(task.id) : [])
+          taskSourceIds.add(source);
+        if (task?.sourceSessionId) taskSourceIds.add(task.sourceSessionId);
+        const knownOrigin =
+          task?.createdBy === "user" || !!task?.sourceSessionId;
+        if (task && !knownOrigin) taskSourcesIncomplete = true;
         return {
-          ...(numeric ? { id } : {}),
-          status: task?.status ?? "unknown",
+          ref: `task-${index + 1}`,
+          // The Task API can already have cut a credential at its storage cap.
+          ...titleFact(
+            knownOrigin && task?.title.length !== 200 ? task?.title : undefined,
+            forms,
+          ),
+          status: task?.status ?? ("unknown" as const),
+          updatedAt: task?.updatedAt,
           ...(task?.archivedAt ? { archived: true } : {}),
         };
       }),
     },
+  };
+  return {
+    activity,
+    taskSourceIds: [...taskSourceIds].sort(),
+    taskSourcesIncomplete,
   };
 }
 
@@ -103,7 +150,7 @@ type Focus = keyof typeof ASSESSMENT_NEXT_STEP;
 
 export function assessmentContext(
   report: InspectedReport,
-  activity: ReturnType<typeof assessmentActivity>,
+  activity: ReturnType<typeof assessmentActivity>["activity"],
   secretForms: readonly string[],
 ) {
   const { details, checkout, preservation, content, localBase, remotes } =
@@ -241,6 +288,16 @@ export function assessmentContext(
   ) {
     gap("Some session or workflow records were missing or not included.");
   }
+  if (activity.tasks.sample.some(({ titleLimited }) => titleLimited)) {
+    gap("Some linked Task titles were unavailable, shortened or redacted.");
+  }
+  if (
+    activity.sessions.sample.some(
+      ({ lastOutcome }) => lastOutcome === "not-recorded",
+    )
+  ) {
+    gap("Some related sessions have no recorded outcome.");
+  }
   if (missingEvidence.length) flags.push("check-evidence");
   if (activity.sessions.count > 0 && !flags.includes("review-sessions"))
     flags.push("review-sessions");
@@ -260,8 +317,6 @@ export function assessmentContext(
       checkedAt: report.checkedAt,
       purpose: details.purpose,
       purposeRecorded: details.purposeRecorded,
-      branch: clean(details.branch),
-      baseBranch: clean(details.baseBranch),
       checkout,
       preservation,
       independentHistory: !!independentHistory,
@@ -281,13 +336,7 @@ export function assessmentContext(
           )
         : "unknown",
       blockers: details.blockers.slice(0, SAMPLE_LIMIT).map(clean),
-      sessions: {
-        ...activity.sessions,
-        sample: activity.sessions.sample.map((session) => ({
-          ...session,
-          title: clean(session.title),
-        })),
-      },
+      sessions: activity.sessions,
       tasks: activity.tasks,
       workflows: {
         ...summary(details.workflows),
@@ -307,7 +356,6 @@ export function assessmentContext(
             observedAt: pr.observedAt,
             current: pr.current?.state ?? "unknown",
             currentCheckedAt: pr.current?.at,
-            base: clean(pr.current?.baseBranch ?? pr.baseBranch),
             delivered: pr.delivered ?? "not-proven",
           })),
       },

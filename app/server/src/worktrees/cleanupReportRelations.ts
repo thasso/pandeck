@@ -145,6 +145,8 @@ export function cleanupReportRelations(row: WorktreeRow) {
 
   const cards = pullRequestCardStore.forCleanupReport(row.id, 12, false);
   const owners = cleanupReceiptOwners(row);
+  const sourceSessionIds = new Set([...sessionIds, ...cards.sourceSessionIds]);
+  let sourcesIncomplete = cards.sourcesIncomplete || owners.length > 6;
   let cardCount = cards.count;
   const candidates = cards.rows.map((card) =>
     fromCard(card, row.branch, false),
@@ -152,6 +154,8 @@ export function cleanupReportRelations(row: WorktreeRow) {
   for (const owner of owners.slice(0, 6)) {
     const cards = pullRequestCardStore.forCleanupReport(owner, 2, true);
     cardCount += cards.count;
+    for (const id of cards.sourceSessionIds) sourceSessionIds.add(id);
+    sourcesIncomplete ||= cards.sourcesIncomplete;
     candidates.push(
       ...cards.rows.map((card) => fromCard(card, row.baseBranch, true)),
     );
@@ -167,6 +171,10 @@ export function cleanupReportRelations(row: WorktreeRow) {
     snapshot?.items.filter(
       (item) => item.worktreeId === row.id || known.has(prKey(item)),
     ) ?? [];
+  // Inventory joins a PR to all origin cards, including cards on other
+  // worktrees. Related rows can affect counts/open-state even outside the sample.
+  for (const item of cached)
+    for (const id of item.sessionIds) sourceSessionIds.add(id);
   for (const item of cached.slice(0, 10)) {
     const url = webLink(item.url, item.number);
     candidates.push({
@@ -267,7 +275,8 @@ export function cleanupReportRelations(row: WorktreeRow) {
   };
   return {
     details,
-    sourceSessionIds: sessionIds,
+    sourceSessionIds: [...sourceSessionIds].sort(),
+    sourcesIncomplete,
     candidates,
     count: cardCount + cached.length + Number(Boolean(purposeOnly)),
     partial: owners.length > 6,

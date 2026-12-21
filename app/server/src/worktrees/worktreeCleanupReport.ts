@@ -47,6 +47,7 @@ function relationWitness(inputs: ReturnType<typeof cleanupReportRelations>) {
       JSON.stringify([
         details,
         inputs.sourceSessionIds,
+        inputs.sourcesIncomplete,
         inputs.count,
         inputs.partial,
         inputs.candidates.map(({ result }) =>
@@ -57,6 +58,15 @@ function relationWitness(inputs: ReturnType<typeof cleanupReportRelations>) {
       ]),
     )
     .digest("hex");
+}
+
+function assessmentRequiresEnterprise(
+  inputs: ReturnType<typeof cleanupReportRelations>,
+) {
+  return sourceRequiresEnterprise(
+    inputs.sourceSessionIds,
+    inputs.sourcesIncomplete,
+  );
 }
 
 /** Confirm local facts only. Advertisements and PR detail remain timed observations. */
@@ -82,7 +92,7 @@ function evidenceVerifier(
       const inputs = cleanupReportRelations(current);
       return (
         relationWitness(inputs) === witness &&
-        sourceRequiresEnterprise(inputs.sourceSessionIds) === requiresEnterprise
+        assessmentRequiresEnterprise(inputs) === requiresEnterprise
       );
     }
     try {
@@ -147,6 +157,14 @@ export async function inspectWorktreeCleanup(
   try {
     const inputs = cleanupReportRelations(row);
     const witness = capture ? relationWitness(inputs) : undefined;
+    let requiresEnterprise: boolean | undefined;
+    if (capture) {
+      try {
+        requiresEnterprise = assessmentRequiresEnterprise(inputs);
+      } catch {
+        // Factual inspection does not depend on helper routing.
+      }
+    }
     const git = cleanupReportGit(row);
     const before = await git.checkout(cap(3000)).catch(() => undefined);
     // When the folder is missing, inspect the surviving managed branch from
@@ -274,6 +292,7 @@ export async function inspectWorktreeCleanup(
     if (
       capture &&
       witness &&
+      requiresEnterprise !== undefined &&
       before &&
       before.state !== "unknown" &&
       !clientSignal?.aborted
@@ -281,9 +300,12 @@ export async function inspectWorktreeCleanup(
       // All originators count, even if a session fell outside the report sample.
       // A failure in the optional helper must not fail the factual report.
       try {
-        const requiresEnterprise = sourceRequiresEnterprise(
-          inputs.sourceSessionIds,
-        );
+        const latest = cleanupReportRelations(current);
+        if (
+          relationWitness(latest) !== witness ||
+          assessmentRequiresEnterprise(latest) !== requiresEnterprise
+        )
+          return report;
         const evidenceId = capture(
           report,
           requiresEnterprise,

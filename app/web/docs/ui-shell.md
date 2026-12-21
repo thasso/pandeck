@@ -891,10 +891,14 @@ and uses the existing verified worktree removal dialog. Stale or failed evidence
 cannot offer removal from the report until rechecked. The queue row has no
 destructive action. There is no bulk action.
 
-**Ask AI to assess** sits below the factual lead and opens the optional
-question. The user edits it and runs it explicitly; the answer stays there, not
-in the verdict or removal dialog. Obsolete evidence drops the answer. A provider
-or model failure does not replace the report or its evidence.
+**Ask AI to assess** sits below the factual lead. **Edit question** focuses the
+editor without submitting; only **Run assessment** or **Retry assessment** sends
+it. The answer shows the question, what the stored records support about work
+completion, and the checkout check's separate limits. It never enters the
+factual verdict or removal dialog. When only the clock expires, an answer
+already received stays readable with an outdated warning and no rerun. A late
+answer, recheck, navigation, removal or a known change in the checkout or tip
+clears the advice. A provider or model failure does not replace the report.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,

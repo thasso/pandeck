@@ -108,6 +108,16 @@ export async function fetchCleanupAssessment(
       !(["keep", "investigate", "remove"] as const).includes(
         result.recommendation,
       ) ||
+      !result.completion ||
+      !(["appears-finished", "unfinished", "unknown"] as const).includes(
+        result.completion.state,
+      ) ||
+      !Array.isArray(result.completion.reasons) ||
+      result.completion.reasons.length < 1 ||
+      result.completion.reasons.length > 2 ||
+      !result.completion.reasons.every(
+        (text) => typeof text === "string" && text.length <= 350,
+      ) ||
       typeof result.nextStep !== "string" ||
       !Array.isArray(result.reasons) ||
       !result.reasons.every((text) => typeof text === "string") ||

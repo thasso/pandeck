@@ -378,36 +378,51 @@ source failed. A capped sample does not count as a comprehensive backup scan.
 
 ### Optional AI assessment
 
-**Ask AI to assess** opens an editable question. Only **Run assessment** sends
-it. The authenticated `POST /api/worktrees/:id/cleanup-assessment` accepts just
-`evidenceId` and `question` (800 characters; a 4 KiB JSON body cap). The id
-belongs to the current in-memory report for that active spawned checkout. The
-latest read replaces it, even on failure. Reports expire 60 seconds after the
-check started; at most 24 evidence entries live in the process. The app drops
-obsolete answers on recheck, expiry, an observed tip change, removal or
-navigation. The server checks registry identity, checkout and local evidence,
-plus related storage records before and after the model. Remote advertisements
-and provider reads remain timed observations, not live guarantees.
+**Ask AI to assess** opens an editable question. Only **Run assessment** or
+**Retry assessment** sends it. **Edit question** returns focus to the editor
+without running the model. The authenticated
+`POST /api/worktrees/:id/cleanup-assessment` accepts only `evidenceId` and
+`question` (800 characters; a 4 KiB JSON body cap). The id belongs to the
+current in-memory report for one active spawned checkout. The latest read
+replaces it, even on failure. Reports expire 60 seconds after the check started;
+at most 24 evidence entries live in the process. The clock stops runs and
+removal on that check. The app drops late answers and keeps an answer received
+while valid only as clearly marked outdated advice. Recheck, navigation,
+removal, or a known change in the checkout or tip discards it.
 
-The configured pull request helper receives a limited projection: recovery and
-blocker facts, counts, sampled linked Task statuses and PR facts, and session
-titles and recorded outcome kinds from storage. Missing and omitted records are
-marked. It receives no file contents or names, remote URLs, raw logs, review
-bodies or chat transcripts. Existing status cards are excluded because they
-don't retain the provenance of every session they summarized. All originating
-holders, the creator and coordinator ancestors count toward enterprise routing,
-even outside the sample. Missing provenance requires enterprise; a missing
-eligible model fails without a downgrade.
+The configured PR helper receives a bounded projection of recovery and blocker
+facts, counts, sampled PR facts, up to six linked Task titles and statuses, and
+up to six session titles and recorded outcome kinds. Task and session metadata
+carry their recorded update times. Labels are redacted before truncation;
+missing, limited and omitted records are marked. The helper gets no file
+contents or names, remote addresses, raw logs, descriptions, PR or review
+bodies, or chat transcripts. It does not get status cards, which don't retain
+provenance for every session they summarize. A Task title with no known user or
+session origin is omitted.
+
+Enterprise routing includes all linked holders, the creator and coordinator
+ancestors, origins of direct and prior-owner receipt cards, joined inventory
+sources, and sessions of the sampled Tasks. A display cap never relaxes routing.
+Unknown or capped provenance requires enterprise; a missing eligible model fails
+without a downgrade. Card and Task source IDs remain server-side. The server
+checks source policy and related records, registry identity and local evidence
+before and after the run. It compares the projection actually sent as well.
+Remote advertisements and PR reads remain timed observations.
 
 At most two assessments run at once, one per checkout, with a request deadline
-and bounded model attempts. A disconnected request cannot attach its result to a
-later report. The helper has no tools and creates no user session, stored
-assessment or delegated job. It picks a recommendation and a next check from
-structured options. The server supplies the displayed reasons, limits the
-recommendation to what the evidence supports, and never renders arbitrary model
-text. Known local loss or use requires Keep; incomplete evidence cannot yield
-Remove. Keeping the branch preserves its ref, not checkout-only files or notes.
-The original report and removal checks remain usable without AI.
+and bounded model attempts. The helper has no tools and creates no user session,
+stored assessment or delegated job. It assesses completion for the question and
+selects up to two evidence references. A recorded Task status can support an
+apparent completion judgment; a Git copy or successful session turn alone
+cannot. The server validates the references against the shared records. It
+writes the short reasons and displays them as plain text, never arbitrary model
+prose. Where the records don't establish completion, the answer says so.
+
+The app's recommendation is separate from the completion judgment. Known local
+loss or use requires Keep; incomplete evidence or uncertain completion cannot
+yield Remove. Keeping the branch preserves its ref, not checkout-only files or
+notes. No advice authorizes removal, and the report and its removal checks
+continue to work without AI.
 
 ### Preflight and removal
 

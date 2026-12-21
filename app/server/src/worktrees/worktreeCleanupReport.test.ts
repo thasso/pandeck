@@ -495,6 +495,78 @@ test("squash delivery needs an identity-bound merged receipt for the provider-ob
   );
 });
 
+test.each(["personal", "enterprise", "deleted enterprise", "missing"])(
+  "routes a base receipt and its derived delivery using the %s origin outside the checkout tree",
+  async (kind) => {
+    const f = fixture(`receipt-policy-${kind.replaceAll(" ", "-")}`);
+    const owner = {
+      ...f,
+      id: `${f.id}-base-owner`,
+      branch: "main",
+      path: `${f.path}-former`,
+    };
+    insertWorktree(owner);
+    markWorktreeRemovedForTests(owner.id);
+    const source = `${owner.id}-creator`;
+    if (kind !== "missing") {
+      sessionStore.upsert({
+        id: source,
+        title: "Origin session",
+        harness: "pi",
+        agentType: "developer",
+        requiresEnterprise: kind !== "personal",
+      });
+      if (kind === "deleted enterprise") sessionStore.markDeleted(source);
+    }
+    card(owner, f.tip);
+    const capture = vi.fn<
+      NonNullable<Parameters<typeof inspectWorktreeCleanup>[3]>
+    >(() => "fixture-token");
+    const answer = await inspectWorktreeCleanup(
+      f.id,
+      undefined,
+      provider(f.tip).resolve,
+      capture,
+    );
+    assert.equal(answer.status, "inspected");
+    assert.equal(answer.preservation, "delivered");
+    assert.equal(answer.details.sessions.count, 0);
+    assert.equal(answer.details.pullRequests.sample[0]?.viaBaseCheckout, true);
+    assert.doesNotMatch(JSON.stringify(answer), new RegExp(source));
+    assert.equal(capture.mock.lastCall?.[1], kind !== "personal");
+  },
+);
+
+test("withholds the assessment token when a card origin's policy changes during a report read", async () => {
+  const f = fixture("routing-during-read");
+  card(f, f.tip);
+  const source = `${f.id}-creator`;
+  sessionStore.upsert({
+    id: source,
+    title: "Origin session",
+    harness: "pi",
+    agentType: "developer",
+  });
+  const capture = vi.fn(() => "fixture-token");
+  const report = await inspectWorktreeCleanup(
+    f.id,
+    undefined,
+    async () => {
+      getDb()
+        .prepare(
+          "UPDATE session_index SET requires_enterprise = 1 WHERE id = ?",
+        )
+        .run(source);
+      return provider(f.tip).resolve();
+    },
+    capture,
+  );
+  assert.equal(report.status, "inspected");
+  assert.equal(report.preservation, "delivered");
+  assert.equal(report.evidenceId, undefined);
+  assert.equal(capture.mock.calls.length, 0);
+});
+
 test("reports off-branch, missing folder and retired ids without borrowing sibling evidence", async () => {
   const f = fixture("off-branch");
   const sibling = join(tmp, "sibling-checkout");

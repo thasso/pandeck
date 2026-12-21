@@ -7219,7 +7219,12 @@ export interface CleanupAssessmentResponse {
   worktreeId: string;
   evidenceId: string;
   recommendation: "keep" | "investigate" | "remove";
-  /** Application-written reasons; the helper cannot supply links or prose. */
+  /** Advisory judgment with plain-text reasons resolved from checked evidence. */
+  completion: {
+    state: "appears-finished" | "unfinished" | "unknown";
+    reasons: string[];
+  };
+  /** Application-written facts and limits, independent of the model's judgment. */
   reasons: string[];
   nextStep: string;
   missingEvidence: string[];

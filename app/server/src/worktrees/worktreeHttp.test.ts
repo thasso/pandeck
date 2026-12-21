@@ -43,6 +43,9 @@ const {
 } = await import("../db/worktreeStore.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
 const { taskStore } = await import("../db/taskStore.ts");
+const { pullRequestCardStore } = await import("../db/pullRequestCardStore.ts");
+const { beginCleanupAssessmentEvidence } =
+  await import("./worktreeCleanupAssessment.ts");
 const { getDb } = await import("../db/index.ts");
 const { runOneShot, NoHelperModelError } =
   await import("../harnesses/oneShot.ts");
@@ -197,7 +200,7 @@ test("cleanup report uses only its spawned registry id, with no-store evidence",
   );
 });
 
-function assessmentCheckout(id: string) {
+function assessmentCheckout(id: string, baseBranch = "main") {
   const path = join(tmp, id);
   sh(repoPath, "worktree", "add", "-b", id, path);
   insertWorktree({
@@ -206,7 +209,7 @@ function assessmentCheckout(id: string) {
     branch: id,
     projectId: "http-proj",
     mainRepoRoot: repoPath,
-    baseBranch: "main",
+    baseBranch,
     baseCommit: sh(repoPath, "rev-parse", "HEAD").trim(),
     status: "active",
     createdAt: 1,
@@ -246,8 +249,8 @@ async function getEvidence(path: string) {
   };
 }
 
-const removeChoice = {
-  text: '{"recommendation":"remove","focus":"check-removal"}',
+const unknownChoice = {
+  text: '{"completion":"unknown","evidence":[]}',
   usage: {},
 };
 
@@ -302,6 +305,7 @@ test("assessment shares only bounded evidence and never downgrades an omitted en
   const task = taskStore.create({
     title: "Check the retry",
     description: "PRIVATE Task description",
+    createdBy: "user",
   });
   linkTaskToWorktree(String(task.id), f.id);
   const fixtureToken = "ghp_" + "0".repeat(32);
@@ -339,16 +343,19 @@ test("assessment shares only bounded evidence and never downgrades an omitted en
   assert.match(JSON.stringify(unavailable.body), /enterprise model/);
   assert.doesNotMatch(JSON.stringify(unavailable.body), /private account/);
   model.mockResolvedValueOnce({
-    ...removeChoice,
+    ...unknownChoice,
     failure: "partial private answer",
   });
   assert.equal((await postJson(f.assess, request)).status, 502);
   model.mockResolvedValueOnce({
-    ...removeChoice,
-    text: '{"recommendation":"remove","focus":"[link](https://bad.invalid/)"}',
+    ...unknownChoice,
+    text: '{"completion":"unknown","evidence":["[link](https://bad.invalid/)"]}',
   });
   assert.equal((await postJson(f.assess, request)).status, 502);
-  model.mockResolvedValueOnce(removeChoice);
+  model.mockResolvedValueOnce({
+    text: '{"completion":"unfinished","evidence":["task-1"]}',
+    usage: {},
+  });
   const response = await postJson(f.assess, request);
   assert.equal(response.status, 200);
   const result = response.body as CleanupAssessmentResponse;
@@ -376,11 +383,205 @@ test("assessment shares only bounded evidence and never downgrades an omitted en
   assert.equal(context.sessions.sample.length, 6);
   assert.equal(context.sessions.sample[0].lastOutcome, "completed");
   assert.equal(context.sessions.omitted, true);
-  assert.deepEqual(context.tasks.sample, [
-    { id: String(task.id), status: "todo" },
-  ]);
+  assert.equal(context.tasks.sample[0].title, "Check the retry");
+  assert.equal(context.tasks.sample[0].status, "todo");
+  assert.deepEqual(result.completion, {
+    state: "unfinished",
+    reasons: ['The linked Task "Check the retry" is recorded as to do.'],
+  });
   assert.equal(context.files.untracked.count, 1);
   assert.equal(context.reviewNotes.threads.count, 0);
+});
+
+test.each([
+  ["todo", "unfinished", "keep"],
+  ["done", "unknown", "investigate"],
+  ["done", "appears-finished", "remove"],
+] as const)(
+  "answers an edited question with bounded evidence (%s, %s)",
+  async (status, completion, recommendation) => {
+    const f = assessmentCheckout(`assess-goal-${completion}`);
+    const model = vi.mocked(runOneShot).mockReset();
+    const task = taskStore.create({
+      title: "Add jitter to reconnect retry",
+      createdBy: "user",
+      status,
+    });
+    linkTaskToWorktree(String(task.id), f.id);
+    const { report } = await getEvidence(f.report);
+    assert.ok(report.branchTip);
+    // Substitute a verified network observation without network IO. The other
+    // HTTP tests exercise the real on-disk checkout witness end to end.
+    const issue = beginCleanupAssessmentEvidence(f.id);
+    const evidenceId = issue(
+      {
+        ...report,
+        preservation: "remote-history",
+        remotes: {
+          count: 1,
+          sample: [
+            {
+              name: "origin",
+              state: "checked",
+              checkedAt: report.checkedAt,
+              refs: [
+                {
+                  ref: "refs/heads/main",
+                  relation: "contains",
+                  tip: report.branchTip,
+                },
+              ],
+            },
+          ],
+        },
+        details: { ...report.details, inventoryObservedAt: report.checkedAt },
+      },
+      false,
+      async () => true,
+    );
+    assert.ok(evidenceId);
+    const question =
+      completion === "unknown"
+        ? "Was the retry released to customers?"
+        : "Did reconnect jitter get added?";
+    const request = { evidenceId, question };
+    const incompatible = status === "done" ? "unfinished" : "appears-finished";
+    for (const text of [
+      JSON.stringify({ completion: incompatible, evidence: ["task-1"] }),
+      '{"completion":"appears-finished","evidence":[]}',
+      '{"completion":"unknown","evidence":["task-99"]}',
+      '{"completion":"unknown","evidence":[],"reason":"<img src=bad>"}',
+    ]) {
+      model.mockResolvedValueOnce({ text, usage: {} });
+      assert.equal((await postJson(f.assess, request)).status, 502);
+    }
+    model.mockResolvedValueOnce({
+      text: JSON.stringify({
+        completion,
+        evidence: completion === "unknown" ? [] : ["task-1"],
+      }),
+      usage: {},
+    });
+    const response = await postJson(f.assess, request);
+    assert.equal(response.status, 200);
+    const result = response.body as CleanupAssessmentResponse;
+    assert.equal(result.recommendation, recommendation);
+    assert.equal(result.completion.state, completion);
+    assert.equal(result.missingEvidence.length, 0);
+    assert.match(
+      result.completion.reasons.join(" "),
+      completion === "unknown"
+        ? /don't identify a goal and outcome/
+        : /Add jitter to reconnect retry/,
+    );
+    const supplied = JSON.parse(model.mock.lastCall![0].prompt);
+    assert.equal(supplied.question, question);
+    assert.equal(supplied.evidence.tasks.sample[0].title, task.title);
+    assert.equal(model.mock.lastCall![0].requiresEnterprise, false);
+  },
+);
+
+test("rechecks the policy of a prior owner's unsampled receipt during inference", async () => {
+  const id = "assess-receipt-race";
+  const baseBranch = `${id}-base`;
+  sh(repoPath, "branch", baseBranch);
+  const f = assessmentCheckout(id, baseBranch);
+  const ownerId = `${id}-former-owner`;
+  insertWorktree({
+    id: ownerId,
+    path: join(tmp, ownerId),
+    branch: baseBranch,
+    baseBranch: "main",
+    mainRepoRoot: repoPath,
+    projectId: "http-proj",
+    baseCommit: sh(repoPath, "rev-parse", "HEAD").trim(),
+    createdAt: 1,
+    updatedAt: 2,
+    status: "active",
+    removedAt: null,
+    mergeStateJson: null,
+  });
+  markWorktreeRemovedForTests(ownerId);
+  const former = `${id}-former-origin`;
+  const newer = `${id}-newer-origin`;
+  for (const session of [former, newer])
+    sessionStore.upsert({
+      id: session,
+      title: "Receipt source",
+      harness: "pi",
+      agentType: "developer",
+    });
+  for (const [index, sessionId] of [former, newer, newer].entries()) {
+    pullRequestCardStore.insert({
+      card: {
+        renderKind: "pullRequest",
+        id: `${ownerId}-${index}`,
+        worktreeId: ownerId,
+        sessionId,
+        status: "merged",
+        title: "Receipt",
+        headBranch: baseBranch,
+        baseBranch: "main",
+        createdAt: 3,
+        updatedAt: 4,
+        warnings: [],
+      },
+      context: {},
+    });
+  }
+  const { request, report } = await getEvidence(f.report);
+  assert.equal(report.details.pullRequests.count, 3);
+  assert.equal(report.details.pullRequests.sample.length, 2);
+  const model = vi.mocked(runOneShot).mockReset();
+  model.mockImplementationOnce(async ({ requiresEnterprise }) => {
+    assert.equal(requiresEnterprise, false);
+    getDb()
+      .prepare("UPDATE session_index SET requires_enterprise = 1 WHERE id = ?")
+      .run(former);
+    return unknownChoice;
+  });
+  assert.equal((await postJson(f.assess, request)).status, 409);
+  assert.equal((await postJson(f.assess, request)).status, 409);
+  const next = await getEvidence(f.report);
+  model.mockResolvedValueOnce(unknownChoice);
+  assert.equal((await postJson(f.assess, next.request)).status, 200);
+  assert.equal(model.mock.lastCall![0].requiresEnterprise, true);
+  assert.doesNotMatch(model.mock.lastCall![0].prompt, new RegExp(former));
+});
+
+test("routes linked Task context and discards an outcome if the shared title changes mid-run", async () => {
+  const f = assessmentCheckout("assess-task-race");
+  const model = vi.mocked(runOneShot).mockReset();
+  const source = `${f.id}-external`;
+  sessionStore.upsert({
+    id: source,
+    title: "Task origin",
+    harness: "pi",
+    agentType: "developer",
+    requiresEnterprise: true,
+  });
+  const token = "ghp_" + "8".repeat(32);
+  const task = taskStore.create({
+    title: `Repair the retry ${"a".repeat(154)} ${token} trailing text`,
+    description: "PRIVATE Task details",
+    sourceSessionId: source,
+  });
+  linkTaskToWorktree(String(task.id), f.id);
+  const { request, report } = await getEvidence(f.report);
+  assert.equal(report.details.sessions.count, 0);
+  model.mockImplementationOnce(async ({ requiresEnterprise, prompt }) => {
+    assert.equal(requiresEnterprise, true);
+    assert.doesNotMatch(prompt, /PRIVATE|ghp_|assess-task-race-external/);
+    const shared = JSON.parse(prompt).evidence.tasks.sample[0];
+    assert.match(shared.title, /^Repair the retry/);
+    assert.equal(shared.title.length, 180);
+    assert.equal(shared.titleLimited, true);
+    taskStore.update(task.id, { title: "Retry for slow Workers" });
+    return unknownChoice;
+  });
+  assert.equal((await postJson(f.assess, request)).status, 409);
+  assert.equal(model.mock.calls.length, 1);
+  assert.equal((await postJson(f.assess, request)).status, 409);
 });
 
 test("pending assessments are bounded and discarded on recheck, checkout changes or removal", async () => {
@@ -395,8 +596,8 @@ test("pending assessments are bounded and discarded on recheck, checkout changes
   const c = await getEvidence(fixtures[2]!.report);
   const startedA = deferred<void>();
   const startedB = deferred<void>();
-  const doneA = deferred<typeof removeChoice>();
-  const doneB = deferred<typeof removeChoice>();
+  const doneA = deferred<typeof unknownChoice>();
+  const doneB = deferred<typeof unknownChoice>();
   model.mockImplementationOnce(() => {
     startedA.resolve();
     return doneA.promise;
@@ -416,8 +617,8 @@ test("pending assessments are bounded and discarded on recheck, checkout changes
     join(fixtures[1]!.path, "new-after-report.txt"),
     "new local work",
   );
-  doneA.resolve(removeChoice);
-  doneB.resolve(removeChoice);
+  doneA.resolve(unknownChoice);
+  doneB.resolve(unknownChoice);
   assert.equal((await pendingA).status, 409);
   assert.equal((await pendingB).status, 409);
   markWorktreeRemovedForTests(fixtures[2]!.id);
@@ -431,12 +632,16 @@ test("a missing assessment model leaves an incomplete but usable factual report"
   model.mockRejectedValueOnce(new NoHelperModelError("private model details"));
   const { request } = await getEvidence(f.report);
   assert.equal((await postJson(f.assess, request)).status, 503);
-  model.mockResolvedValueOnce(removeChoice);
+  model.mockResolvedValueOnce(unknownChoice);
   const result = await postJson(f.assess, request);
   assert.equal(result.status, 200);
   assert.equal(
     (result.body as CleanupAssessmentResponse).recommendation,
     "investigate",
+  );
+  assert.match(
+    JSON.stringify((result.body as CleanupAssessmentResponse).completion) ?? "",
+    /unknown/,
   );
   assert.equal((await call(f.report)).status, 200);
 });

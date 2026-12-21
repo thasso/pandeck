@@ -970,6 +970,8 @@ interface PageProps {
   worktreeId: string;
   state: LoadState<WorktreeCleanupReport>;
   stale?: boolean;
+  expiresAt?: number | undefined;
+  clockExpired?: boolean;
   advisory?: string | undefined;
   inventoryStatus?: ReactNode;
   inventoryLinks?: readonly PullRequestInventoryItem[] | undefined;
@@ -986,6 +988,8 @@ export function WorktreeCleanupReportPage({
   worktreeId,
   state,
   stale = false,
+  expiresAt,
+  clockExpired = false,
   advisory,
   inventoryStatus,
   inventoryLinks,
@@ -1000,7 +1004,9 @@ export function WorktreeCleanupReportPage({
   const report = answer?.status === "inspected" ? answer : undefined;
   const error = errorOf(state);
   const pending = isPending(state);
-  const disabled = pending || stale || !!error;
+  const invalid = pending || stale || !!error;
+  const disabled = invalid || clockExpired;
+  const assessmentInvalid = invalid || assessmentObsolete;
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       <PageHeader
@@ -1073,13 +1079,11 @@ export function WorktreeCleanupReportPage({
               </div>
               {onAssess ? (
                 <CleanupAssessment
-                  key={`${worktreeId}:${report.evidenceId ?? report.checkedAt}:${disabled || assessmentObsolete}`}
+                  key={`${worktreeId}:${report.evidenceId ?? report.checkedAt}:${assessmentInvalid}`}
                   worktreeId={worktreeId}
-                  evidenceId={
-                    disabled || assessmentObsolete
-                      ? undefined
-                      : report.evidenceId
-                  }
+                  evidenceId={assessmentInvalid ? undefined : report.evidenceId}
+                  expiresAt={expiresAt}
+                  expired={!assessmentInvalid && clockExpired}
                   onRun={onAssess}
                   onRecheck={onReload}
                 />
@@ -1124,7 +1128,14 @@ export function WorktreeCleanupReportPage({
 
 interface ScreenProps extends Omit<
   PageProps,
-  "state" | "stale" | "onReload" | "removal" | "onAssess" | "assessmentObsolete"
+  | "state"
+  | "stale"
+  | "expiresAt"
+  | "clockExpired"
+  | "onReload"
+  | "removal"
+  | "onAssess"
+  | "assessmentObsolete"
 > {
   registryMarker: string;
   observedHead?: string | undefined;
@@ -1147,7 +1158,9 @@ export function WorktreeCleanupReportScreen({
   );
   const data = dataOf(state);
   const checkedAt = data?.checkedAt;
-  const [expired, setExpired] = useState<number>();
+  const [expiredAt, markExpiry] = useState<number>();
+  const expiresAt =
+    checkedAt === undefined ? undefined : checkedAt + CLEANUP_REPORT_MAX_AGE_MS;
   const [obsoleteEvidence, setObsoleteEvidence] = useState<string>();
   const evidenceId = data?.status === "inspected" ? data.evidenceId : undefined;
   const changedHead =
@@ -1168,22 +1181,25 @@ export function WorktreeCleanupReportScreen({
     if (registryMarker !== "loading") reload();
   }, [registryMarker, reload]);
   useEffect(() => {
-    if (checkedAt === undefined) return;
+    if (expiresAt === undefined) return;
     const timer = setTimeout(
-      () => setExpired(checkedAt),
-      Math.min(
-        CLEANUP_REPORT_MAX_AGE_MS,
-        Math.max(0, checkedAt + CLEANUP_REPORT_MAX_AGE_MS - Date.now()),
-      ),
+      () => markExpiry(expiresAt),
+      Math.min(CLEANUP_REPORT_MAX_AGE_MS, Math.max(0, expiresAt - Date.now())),
     );
     return () => clearTimeout(timer);
-  }, [checkedAt]);
+  }, [expiresAt]);
+  const recheck = () => {
+    if (evidenceId) setObsoleteEvidence(evidenceId);
+    reload();
+  };
   return (
     <WorktreeCleanupReportPage
       {...props}
       state={state}
-      stale={invalidated || (expired !== undefined && expired === checkedAt)}
-      onReload={reload}
+      stale={invalidated}
+      expiresAt={expiresAt}
+      clockExpired={expiredAt !== undefined && expiredAt === expiresAt}
+      onReload={recheck}
       onAssess={fetchCleanupAssessment}
       assessmentObsolete={
         changedHead ||
@@ -1200,7 +1216,7 @@ export function WorktreeCleanupReportScreen({
             report={report}
             sessions={sessions}
             sessionsFresh={sessionsFresh}
-            onRetired={reload}
+            onRetired={recheck}
           />
         )
       }

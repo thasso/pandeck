@@ -238,7 +238,21 @@ export const pullRequestCardStore = {
       remote: string | null;
       observedHead: string | null;
     }[];
-    return { count, rows };
+    // Even cards outside the display sample can affect counts, tasks and
+    // correlated inventory facts. Track their origins separately from rows.
+    const sourceLimit = 64;
+    const origins = getDb()
+      .prepare(
+        `SELECT DISTINCT session_id AS id FROM pull_request_cards ${where}
+         ORDER BY session_id LIMIT ?`,
+      )
+      .all(worktreeId, sourceLimit + 1) as { id: string }[];
+    return {
+      count,
+      rows,
+      sourceSessionIds: origins.slice(0, sourceLimit).map(({ id }) => id),
+      sourcesIncomplete: origins.length > sourceLimit,
+    };
   },
 
   sessionsWithStatus(status: PullRequestCard["status"]): Set<string> {
