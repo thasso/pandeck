@@ -2071,7 +2071,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.12");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -2778,8 +2778,7 @@ test("a 1.10 edge links to a 1.9 vault: no slack-token request is sent; get answ
   assert.ok(remote.connected(), "the link stays up");
 });
 
-test("a 1.11 edge links to a 1.10 vault: no tempo request is sent; get answers absent, put and clear unavailable; slack-token and context7 still asked", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+test("against a 1.10 vault no tempo request is sent; get answers absent, puts and clears unavailable; older integrations still asked", async () => {
   const old = await vault12(
     {
       version: "gateway-vault/1.10",
@@ -2823,6 +2822,124 @@ test("a 1.11 edge links to a 1.10 vault: no tempo request is sent; get answers a
     `${VAULT_METHODS.integrationGet} context7`,
   ]);
   assert.ok(remote.connected(), "the link stays up");
+});
+
+const CODER_RECORD_FIXTURE = JSON.stringify({
+  kind: "coder-token",
+  v: 1,
+  deploymentUrl: "https://coder.example.test",
+  coderUserId: "11111111-1111-4111-8111-111111111111",
+  username: "fixture-owner",
+  token: "fake-coder-vault-sentinel",
+  addedAt: 1_900_000_000_000,
+});
+
+test("F003 token-only and compatible records cannot dispatch an OAuth connect on the vault wire", async () => {
+  const { dir } = sealingDir();
+  const v = await githubVault(dir);
+  await unlock(v.control);
+  const raw = await rawCodeLink(v.port);
+  const before = accountsSnapshot(dir);
+  const sent = atl.seen.length + github.seen.length + slack.seen.length;
+  for (const integration of [
+    "github-pat",
+    "forgejo",
+    "context7",
+    "brave",
+    "tempo",
+    "slack-token",
+    "openai-compatible",
+    "coder",
+  ]) {
+    assert.equal(
+      await raw(VAULT_METHODS.integrationConnect, {
+        userId: "u1",
+        integration,
+        code: FAKE_CODE,
+        redirectUri: FAKE_REDIRECT,
+      }),
+      VAULT_INVALID_PARAMS,
+      integration,
+    );
+    assert.equal(
+      atl.seen.length + github.seen.length + slack.seen.length,
+      sent,
+      "no exchange",
+    );
+    assert.equal(accountsSnapshot(dir), before, "no record written");
+  }
+});
+
+test("Coder records require a sealing vault, stay per user and clear the sealed copy", async () => {
+  const plainDir = mkdtempSync(join(root, "vault-plain-"));
+  const plainVault = await vault(plainDir);
+  const plain = await link(plainVault.port);
+  assert.deepEqual(
+    await plain.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: false, unsealed: true },
+  );
+  const recordId = integrationDirId("u1", "coder");
+  assert.equal(existsSync(join(plainDir, "accounts", recordId)), false);
+
+  const { dir } = sealingDir();
+  const sealedVault = await githubVault(dir);
+  const remote = await link(sealedVault.port);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: false, locked: true },
+  );
+  await unlock(sealedVault.control);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: true },
+  );
+  const path = join(dir, "sealed", recordId, `${INTEGRATION_FILE}.sealed`);
+  assert.ok(existsSync(path));
+  assert.ok(!readFileSync(path, "utf8").includes("fake-coder-vault-sentinel"));
+  assert.deepEqual(await remote.integrationGet("u1", "coder"), {
+    ok: true,
+    credential: CODER_RECORD_FIXTURE,
+  });
+  assert.deepEqual(await remote.integrationGet("u2", "coder"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "coder"), { ok: true });
+  assert.equal(existsSync(path), false);
+  assert.deepEqual(await remote.integrationGet("u1", "coder"), {
+    ok: false,
+    absent: true,
+  });
+  for (const line of [...plainVault.lines, ...sealedVault.lines])
+    assert.ok(!line.includes("fake-coder-vault-sentinel"));
+});
+
+test("a 1.12 edge does not ask a 1.11 vault about Coder records", async () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.12");
+  const old = await vault12(
+    {
+      version: "gateway-vault/1.11",
+      compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+    },
+    ["tempo"],
+  );
+  const remote = await link(old.port);
+  assert.deepEqual(await remote.integrationGet("u1", "coder"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: false, unavailable: true },
+  );
+  assert.deepEqual(await remote.integrationClear("u1", "coder"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(old.asked, []);
+  await remote.integrationGet("u1", "tempo");
+  assert.deepEqual(old.asked, [`${VAULT_METHODS.integrationGet} tempo`]);
+  assert.ok(remote.connected());
 });
 
 // --- version skew: gateway-vault/1.3 is additive (Task-1444 AC7, F14) ------
