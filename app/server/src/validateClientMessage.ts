@@ -55,8 +55,10 @@ import {
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubIssueWatchStartAllowed,
   githubWatchStartAllowed,
   isGithubThreadPullNumber,
+  isGithubIssueWatchNumber,
   isGithubThreadResolutionPullNumber,
   isGithubWatchLogin,
   isGithubWatchNumber,
@@ -350,6 +352,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const thread = command.source === "githubReviewThreadReply";
   const resolution = command.source === "githubReviewThreadResolved";
   const comment = command.source === "githubPullRequestComment";
+  const issue = command.source === "githubIssueState";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -360,6 +363,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !thread &&
     !resolution &&
     !comment &&
+    !issue &&
     !mergedBuild
   )
     return false;
@@ -371,7 +375,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         ? GITHUB_THREAD_REPLY_CREATE_KEYS
         : ci
           ? GITHUB_CI_CREATE_KEYS
-          : github || review
+          : github || review || issue
             ? GITHUB_CREATE_KEYS
             : slack
               ? SLACK_CREATE_KEYS
@@ -419,6 +423,13 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         : (command.authors === "all" || command.authors === "bots") &&
           !("authorLogin" in command)) &&
       command.start === "now"
+    );
+  // includeCurrent only for closed: a reopen needs a closed issue seen first.
+  if (issue)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubIssueWatchNumber(command.number) &&
+      githubIssueWatchStartAllowed(command.event, command.start)
     );
   if (resolution)
     return (

@@ -13,6 +13,7 @@ import {
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
+  isGithubIssueWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
   isGithubSourceWatch,
@@ -65,6 +66,7 @@ import {
   publicPullRequestCommentSource,
   savedPullRequestCommentState,
 } from "./watchGithubPullRequestComments.ts";
+import { publicIssueSource, savedIssueState } from "./watchGithubIssueState.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -94,8 +96,8 @@ function snapshot(
   row?: WatchRecord,
   now = Date.now(),
 ): WatchChangeSnapshot {
-  // A review discussion, discussion resolution or pull request comment
-  // Watch's card shows only rebuilt scalars: a damaged restore never puts a
+  // A review discussion, discussion resolution, pull request comment or
+  // issue Watch's card shows only rebuilt scalars: a damaged restore never puts a
   // stored object, pin or foreign key on it. A comment Watch's username is
   // the one entered, never the account ID it was resolved to.
   const { name, source, prompt, frequency, expiresAtMs } =
@@ -114,10 +116,15 @@ function snapshot(
               ...publicThreadReplySettings(definition),
               source: publicPullRequestCommentSource(definition.source),
             }
-          : { ...definition, prompt: definition.reaction.prompt };
+          : definition.source.kind === "githubIssueState"
+            ? {
+                ...publicThreadReplySettings(definition),
+                source: publicIssueSource(definition.source),
+              }
+            : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
-  // A damaged discussion resolution or pull request comment Watch owes
-  // nothing it could deliver.
+  // A damaged discussion resolution, pull request comment or issue Watch
+  // owes nothing it could deliver.
   const progress = row && usableProgress(row);
   return {
     name,
@@ -197,12 +204,13 @@ export async function proposeWatchChange(
     const current = snapshot(stored.definition, stored, now);
     assertLiveOperation(operation, current.state);
     // An edit card would show rebuilt stand-ins as the settings to save. A
-    // pull request comment Watch's resume card is refused here too, as
-    // nothing could ever approve it; other kinds' resume cards are refused
-    // at execution, before their account proof.
+    // damaged pull request comment or issue Watch's resume card is refused
+    // here too, as nothing could ever approve it; other kinds' resume cards
+    // are refused at execution, before their account proof.
     if (
       operation === "update" ||
-      (operation === "resume" && isGithubPullRequestCommentWatch(stored))
+      (operation === "resume" &&
+        (isGithubPullRequestCommentWatch(stored) || isGithubIssueWatch(stored)))
     )
       assertUsableWatch(operation, stored);
     if (input.operation === "update") {
@@ -263,9 +271,9 @@ function assertTarget(
  * whole saved state usable, progress included, at the proposal and again at
  * execution. Its resume may be proposed, but execution refuses it before
  * the account proof, and checks a healthy one again after that proof. A
- * pull request comment Watch is held the same way, except that its resume
- * is also refused at the proposal, and its resume proves only the account:
- * its username is never looked up again.
+ * pull request comment or issue Watch is held the same way, except that its
+ * resume is also refused at the proposal, and its resume proves only the
+ * account: neither a username nor the issue is read again.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
@@ -281,7 +289,10 @@ function assertUsableWatch(
       "error" in savedThreadResolutionState(row)) ||
     (isGithubPullRequestCommentWatch(row) &&
       (operation === "update" || operation === "resume") &&
-      "error" in savedPullRequestCommentState(row))
+      "error" in savedPullRequestCommentState(row)) ||
+    (isGithubIssueWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedIssueState(row))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -313,9 +324,15 @@ function assertReviewedWatch(
 
 /**
  * The Watch's own saved account must still be the connected one. Returns the
- * synchronous check the resume repeats right before its write.
+ * synchronous check the resume repeats right before its write. A GitHub
+ * proof runs `beforeDispatch` at each actual send (after a gateway queue
+ * wait, before every busy retry); its throw leaves the proof unsent and
+ * reaches the caller unchanged.
  */
-async function assertResumeConnection(row: WatchRecord): Promise<() => void> {
+async function assertResumeConnection(
+  row: WatchRecord,
+  beforeDispatch?: () => void,
+): Promise<() => void> {
   // A review Watch restored without its exact source and pins proves
   // nothing: an unbound proof would resume it under today's account. A
   // review discussion Watch's whole saved state was checked with the row.
@@ -330,9 +347,21 @@ async function assertResumeConnection(row: WatchRecord): Promise<() => void> {
           ? error.message
           : "Couldn't check the Watch's GitHub connection. Try again.",
       );
+    let refused: { error: unknown } | undefined;
+    const guard = beforeDispatch && {
+      beforeDispatch: () => {
+        try {
+          beforeDispatch();
+        } catch (error) {
+          refused = { error };
+          throw error;
+        }
+      },
+    };
     try {
       const github = await watchGithubBatch({
         signal: AbortSignal.timeout(45_000),
+        ...guard,
       }).connect({ owner, repo }, authority);
       github.assertCurrent();
       // The proven connection, kept to the write: a disable or new token
@@ -345,6 +374,7 @@ async function assertResumeConnection(row: WatchRecord): Promise<() => void> {
         }
       };
     } catch (error) {
+      if (refused?.error === error) throw error;
       throw reason(error);
     }
   }
@@ -395,11 +425,15 @@ async function executeWatchChange(
   )
     throw new Error("Invalid Watch approval.");
   const { operation, settings } = body;
+  // An issue Watch's resume, like a create, runs only while its card is still
+  // the executing one: rechecked at every send of its account proof too.
+  const issueResume =
+    operation === "resume" && settings.source.kind === "githubIssueState";
   const assertAllowed = () => {
     assertAuthorized();
     if (
-      operation === "create" &&
-      settings.source.kind !== "jiraComment" &&
+      ((operation === "create" && settings.source.kind !== "jiraComment") ||
+        issueResume) &&
       approvalForId(card.id)?.status !== "executing"
     )
       throw new Error("This Watch approval is no longer executing.");
@@ -479,27 +513,36 @@ async function executeWatchChange(
                     event: source.event,
                     start: source.start.kind,
                   }
-                : source.kind === "slackThreadReply"
+                : source.kind === "githubIssueState"
                   ? {
                       ...common,
                       source: source.kind,
-                      channelId: source.channelId,
-                      threadTs: source.threadTs,
-                      ...(source.actorUserId
-                        ? { actorUserId: source.actorUserId }
-                        : {}),
+                      repo: source.repo,
+                      number: source.number,
+                      event: source.event,
                       start: source.start.kind,
                     }
-                  : {
-                      ...common,
-                      issueKey: source.issueKey,
-                      ...(source.authorAccountId
-                        ? { authorAccountId: source.authorAccountId }
-                        : {}),
-                      ...(source.start.kind === "afterComment"
-                        ? { afterCommentId: source.start.commentId }
-                        : {}),
-                    },
+                  : source.kind === "slackThreadReply"
+                    ? {
+                        ...common,
+                        source: source.kind,
+                        channelId: source.channelId,
+                        threadTs: source.threadTs,
+                        ...(source.actorUserId
+                          ? { actorUserId: source.actorUserId }
+                          : {}),
+                        start: source.start.kind,
+                      }
+                    : {
+                        ...common,
+                        issueKey: source.issueKey,
+                        ...(source.authorAccountId
+                          ? { authorAccountId: source.authorAccountId }
+                          : {}),
+                        ...(source.start.kind === "afterComment"
+                          ? { afterCommentId: source.start.commentId }
+                          : {}),
+                      },
       assertAllowed,
       binding,
     );
@@ -507,7 +550,15 @@ async function executeWatchChange(
     let row = assertReviewedWatch(body, context);
     if (operation === "resume") {
       // Starting checks/delivery must not approve resuming under a replacement identity.
-      const assertConnection = await assertResumeConnection(row);
+      const assertConnection = await assertResumeConnection(
+        row,
+        issueResume
+          ? () => {
+              assertAllowed();
+              assertReviewedWatch(body, context);
+            }
+          : undefined,
+      );
       assertAllowed();
       row = assertReviewedWatch(body, context);
       assertConnection();
