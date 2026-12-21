@@ -91,6 +91,7 @@ import {
 import { processStartTime } from "./gateway/processIdentity.ts";
 import { parseProfile, type GatewayProfile } from "./gateway/profiles.ts";
 import type { RevokeReason } from "./gateway/refusals.ts";
+import type { RemoteCoderRequests } from "./remoteCoder.ts";
 import type { Payload } from "./workerProtocol/codec.ts";
 import type { EngineGatewayAccess } from "./workerProtocol/engineMethods.ts";
 import {
@@ -206,6 +207,8 @@ export interface GatewayLink {
   ): () => void;
   /** The gateway this link started, once it has. Tests and the probe read it. */
   readonly gateway: RunningGateway | undefined;
+  /** Client-mode Coder requests, excluding apply. */
+  readonly coder?: RemoteCoderRequests;
   /**
    * Where engines spend their leases: the started gateway's loopback port, or
    * in client mode the relay's. Undefined until known.

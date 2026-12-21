@@ -29,6 +29,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `sessionRuntime`          | `session_control` `set_runtime` changing a child's model to one its definition does not list, or a definition-less child's model or effort | none: never granted                                                                                                               |
 | `scheduleChange`          | not raised yet; `schedule_manage` (`docs/schedules.md`, "Who may change what")                                                             | `schedule`, only when every row is a grant row                                                                                    |
 | `watchChange`             | `watch_manage` ([Watches](watches.md#agent-tools))                                                                                         | `watch:create`, `watch:update`, `watch:pause`, `watch:resume` or `watch:delete`; only for a Watch targeting the proposing session |
+| `coderWorkspace`          | `coder_workspace_manage` ([Coder workspaces](coder-workspaces.md))                                                                         | none: never granted                                                                                                               |
 
 `github_resolve_review_thread` also raises a `githubPullRequest` card, with
 operation `resolveThread`. Resolving and reopening both use `github:comment`,
@@ -59,6 +60,15 @@ no card once its caller can't, and a damaged comment or issue Watch's resume is
 refused at proposal. An issue create's card says whether an issue already closed
 at execution prompts the session right away; only a Closed create can ask for
 that. `watch:delete` may be granted on a card, not from the inspector's picker.
+
+A `coderWorkspace` card records one exact create, configure, stop or delete
+proposal. Each requires a fresh click on its pending card, with no edits. A
+delete card names one immutable target and warns of permanent disk loss. The
+executor sends the stored proposal through the typed Coder approval port; it
+does not rebuild choices or replay an interrupted execution. The gateway
+rechecks the proposal against live Coder state but trusts the Pandeck server to
+enforce the click. See
+[trust and recovery](coder-workspaces.md#trust-failures-and-recovery).
 
 A `managedPullRequestMerge` card that confirmed a GitHub merge into the default
 branch offers [Watch the resulting build](watches.md#watch-the-resulting-build)
@@ -288,9 +298,9 @@ both described in `messaging.md` ("The agent is blocked on the user"):
 it performs as a grant for that session. A grant is an operation, never a
 target: `jira:comment` covers a comment on any issue. Keys and labels come from
 `approvalGrantKeys`/`approvalGrantLabel` in `app/shared/approvalGrants.ts`.
-Every card kind with a grant key offers the button; `settingsInput` and
-`managedCommitOverride` have none, so their cards never do, and the server
-ignores a for-session decision on such a card.
+Every card kind with a grant key offers the button. Keyless kinds such as
+`settingsInput`, `managedCommitOverride` and `coderWorkspace` never do. The
+server ignores the grant part of a for-session decision on such a card.
 
 - **Scope.** Every grant has one (`ApprovalGrant.inheritable`). "This session
   only" (false) covers the holder's own cards. "This session and the sessions it
@@ -379,8 +389,8 @@ shown on the card.
   (`requestableUpFront`), card-only ones included: the user decided that a
   long-running session may ask for a default-branch merge this way. Tag keys,
   the keyless kinds (`settingsInput`, `managedCommitOverride`,
-  `approvalGrantsRequest`) and unknown keys throw, and nothing is created. A
-  grant never adds a tool an agent definition denies.
+  `approvalGrantsRequest`, `coderWorkspace`) and unknown keys throw, and nothing
+  is created. A grant never adds a tool an agent definition denies.
 - **No card for what is held.** A key is dropped when its effective scope is at
   least the requested one. `effectiveGrantScope` reads it live and takes the
   strongest over the chain, not the nearest holder's: the session's own

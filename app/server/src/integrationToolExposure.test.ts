@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
 import {
+  agentToolsFor,
   assistantIntegrationToolUniverse,
+  eagerToolNamesFor,
   integrationGatedActiveToolNames,
   integrationToolsForGates,
+  modeGatedActiveToolNames,
   toolGroupsFor,
 } from "./tools/catalog.ts";
 import {
@@ -44,6 +47,7 @@ const ALL_OFF = {
   gatewaySlack: false,
   github: false,
   gatewayGithub: false,
+  gatewayCoder: false,
   forgejo: false,
   browserRawMcp: false,
   knowledgeBase: false,
@@ -61,6 +65,50 @@ describe("integration tool exposure", () => {
     assert.ok(!names.has("github_list_notifications"));
     assert.ok(names.has("current_time"));
     assert.ok(!names.has("kb_search"));
+  });
+
+  test("Coder is a deferred Pandeck-hosted group with only its reads in Plan", () => {
+    const reads = ["coder_workspaces_read", "coder_templates_read"];
+    const writes = [
+      "coder_workspace_start",
+      "coder_workspace_extend",
+      "coder_workspace_manage",
+    ];
+    const coderNames = [...reads, ...writes];
+    const enabled = { ...ALL_OFF, gatewayCoder: true };
+    for (const select of [namesFor, codingNamesFor]) {
+      assert.deepEqual(
+        [...select(ALL_OFF)].filter((name) => name.startsWith("coder_")),
+        [],
+      );
+      assert.deepEqual(
+        [...select(enabled)].filter((name) => name.startsWith("coder_")),
+        coderNames,
+      );
+    }
+    for (const persona of [
+      "assistant",
+      "personal-assistant",
+      "workshop",
+      "developer",
+    ] as const) {
+      const group = toolGroupsFor(persona).find(({ id }) => id === "coder");
+      assert.equal(group?.loading, "deferred");
+      assert.equal(group.family, "integration");
+      assert.equal(group.gate, "gatewayCoder");
+      const tools = agentToolsFor(persona);
+      const names = new Set(tools.map(({ name }) => name));
+      const plan = modeGatedActiveToolNames("plan", tools, names);
+      const eager = eagerToolNamesFor(persona);
+      assert.deepEqual(
+        coderNames.filter((name) => eager.has(name)),
+        [],
+      );
+      assert.deepEqual(
+        coderNames.filter((name) => plan.has(name)),
+        reads,
+      );
+    }
   });
 
   test("the Knowledge Base setting switches every kb_* tool", () => {

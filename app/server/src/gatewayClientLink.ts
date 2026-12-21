@@ -89,6 +89,7 @@ import {
   ACCOUNT_UPDATE_MINOR,
   CLIENT_METHODS,
   CLIENT_REVOKED,
+  CODER_API_MINOR,
   FORGEJO_API_MINOR,
   FORGEJO_KEYED_STATUS_MINOR,
   COMPAT_ACCOUNTS_MINOR,
@@ -113,6 +114,7 @@ import {
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
+  decodeCoderClientAnswer,
   decodeCompatSaved,
   decodeFileAnswer,
   decodeForgejoApiAnswer,
@@ -141,6 +143,7 @@ import {
   decodeUploadReleaseAnswer,
   gatewayClientSpeaks,
   encodeClientMessage,
+  encodeCoderClientRequest,
   isCompatFailure,
   shownClientVersion,
   UNKNOWN_ACCOUNT,
@@ -178,6 +181,10 @@ import {
 import { installRemoteJiraPort } from "./remoteJira.ts";
 import { installSlackWatchPort } from "./watches/slackWatchPort.ts";
 import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
+import {
+  createRemoteCoderPorts,
+  type RemoteCoderApproval,
+} from "./remoteCoder.ts";
 import { installRemoteTempoPort } from "./remoteTempo.ts";
 import {
   installRemoteForgejo,
@@ -344,6 +351,8 @@ export interface GatewayClientLinkOptions {
   /** The relay's loopback model port. */
   relayPort: number;
   log?: (line: string) => void;
+  /** Boot composition only: pass the sealed apply capability to the approval executor. */
+  installCoderApproval?: (approval: RemoteCoderApproval) => void;
 }
 
 function failure(err: unknown): string {
@@ -1822,8 +1831,19 @@ export function startGatewayClientLink(
     },
     uploads,
   });
+  const coder = createRemoteCoderPorts(
+    () => (closing ? undefined : connection),
+    {
+      supports: (version) => gatewayClientSpeaks(version, CODER_API_MINOR),
+      encode: encodeCoderClientRequest,
+      decode: decodeCoderClientAnswer,
+      send: (peer, payload, signal) =>
+        peer.request(CLIENT_METHODS.coderApi, payload, signal),
+    },
+  );
   let uninstall: () => void = () => {};
   const link: GatewayLink = {
+    coder: coder.requests,
     get ready() {
       return ready;
     },
@@ -1923,6 +1943,7 @@ export function startGatewayClientLink(
       mirrorRemoteCredentialProfiles(undefined);
     },
   };
+  options.installCoderApproval?.(coder.approval);
   uninstall = installGatewayLink(link);
   void connect();
   return link;

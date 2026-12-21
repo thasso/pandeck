@@ -11,6 +11,7 @@ import type {
   TimelineCacheDescriptor,
 } from "./runtimeEvents.ts";
 import type { BuildInfo } from "./buildInfo.ts";
+import type { CoderProposal } from "./gatewayUi.ts";
 import type {
   SpeechSynthesisSettings,
   SpeechSynthesisStatus,
@@ -3911,6 +3912,7 @@ export type ApprovalKind =
   | "jiraIssue"
   | "confluencePage"
   | "tempoWorklog"
+  | "coderWorkspace"
   | "gmailArchive"
   | "commit"
   | "sessionSpawn"
@@ -4553,6 +4555,11 @@ export interface WatchChangeApprovalBody {
   settings: WatchChangeSnapshot;
 }
 
+/** The exact edge-prepared proposal. Resolution cannot edit it. */
+export type CoderWorkspaceApprovalBody = {
+  kind: "coderWorkspace";
+} & CoderProposal;
+
 export type ApprovalBody =
   | GithubPullRequestApprovalBody
   | GithubIssueApprovalBody
@@ -4563,6 +4570,7 @@ export type ApprovalBody =
   | JiraIssueApprovalBody
   | ConfluencePageApprovalBody
   | TempoWorklogApprovalBody
+  | CoderWorkspaceApprovalBody
   | GmailArchiveApprovalBody
   | CommitApprovalBody
   | SessionSpawnApprovalBody

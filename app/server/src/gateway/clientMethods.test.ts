@@ -139,7 +139,7 @@ describe("tool card payloads (1.21)", () => {
 
 describe("the version", () => {
   test("is 1.21; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.21");
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.22");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);

@@ -38,8 +38,9 @@
  *   Task-1607), the Context7 and Brave Search API keys (`context7`, `brave`,
  *   Task-1609) and the pasted Slack user token (`slack-token`, Task-1620, a
  *   `slack-user-token` record the edge checked with `auth.test`) are kept
- *   alike. A `slack-token` record is never refreshed: Slack does not rotate
- *   it, and the vault makes no Slack call for it.
+ *   alike, as are Tempo (`tempo`, Task-1608) and the edge's identity- and
+ *   deployment-bound Coder record (`coder`, Task-1695). No token-only record
+ *   is refreshed.
  * - OpenAI-compatible keys (`openai-compatible`, Task-1610): put by the
  *   edge, kept opaque and answered verbatim, never refreshed or connected.
  *   A sealing vault seals it (`written`); one without recipients keeps it
@@ -246,8 +247,8 @@ const PROVIDERS: Record<
 /**
  * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607,
  * `context7` and `brave` Task-1609, `slack-token` Task-1620, `tempo`
- * Task-1608): no OAuth
- * record, no refresh, and kept only by a sealing vault.
+ * Task-1608, `coder` Task-1695): no OAuth record, no refresh, and kept
+ * only by a sealing vault.
  */
 const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
   "github-pat",
@@ -256,12 +257,18 @@ const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
   "brave",
   "slack-token",
   "tempo",
+  "coder",
 ]);
 const isTokenOnly = (
   integration: Integration,
 ): integration is
-  "github-pat" | "forgejo" | "context7" | "brave" | "slack-token" | "tempo" =>
-  TOKEN_ONLY.has(integration);
+  | "github-pat"
+  | "forgejo"
+  | "context7"
+  | "brave"
+  | "slack-token"
+  | "tempo"
+  | "coder" => TOKEN_ONLY.has(integration);
 /**
  * A user's OpenAI-compatible keys (Task-1610): no OAuth record, no refresh;
  * sealed by a sealing vault, else a 0600 file like a token file.

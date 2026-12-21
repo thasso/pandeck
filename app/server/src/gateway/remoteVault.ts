@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.11` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.12` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -29,6 +29,7 @@ import type { LeaseProvider, LoginBinding } from "./leases.ts";
 import { LoginNotRun, LoginOutcomeUnknown } from "./logins.ts";
 import type { GatewayProfile } from "./profiles.ts";
 import {
+  CODER_RECORD_MINOR,
   COMPAT_RECORD_MINOR,
   GATEWAY_VAULT_PROTOCOL,
   OUTSIDE_ACCOUNTS,
@@ -96,6 +97,7 @@ const TOKEN_ONLY_SINCE: Partial<Record<Integration, number>> = {
   brave: 9,
   "slack-token": 10,
   tempo: 11,
+  coder: CODER_RECORD_MINOR,
 };
 
 const UNAVAILABLE: VaultCredential = {
@@ -586,7 +588,7 @@ export function createRemoteVault(
   /**
    * The linked vault answered a version older than the one that added this
    * token-only record (`github-pat` 1.4, `forgejo` 1.6, `context7` and
-   * `brave` 1.9, `slack-token` 1.10, `tempo` 1.11), so it keeps none.
+   * `brave` 1.9, `slack-token` 1.10, `tempo` 1.11, `coder` 1.12), so it keeps none.
    * Without a link (or before its handshake) this is false and the call
    * answers `unavailable` as any other.
    */
@@ -604,9 +606,13 @@ export function createRemoteVault(
    * absent.
    */
   const keepsNo = (integration: Integration): boolean => {
-    if (integration !== "openai-compatible") return oldVault(integration);
-    // Unlike `github-pat`, never sent before the handshake named 1.7.
-    return !vaultSpeaks(connection?.peerVersion, COMPAT_RECORD_MINOR);
+    if (integration === "openai-compatible")
+      return !vaultSpeaks(connection?.peerVersion, COMPAT_RECORD_MINOR);
+    // A Coder token also waits for the handshake to name its minor.
+    return (
+      (integration === "coder" && connection?.peerVersion === undefined) ||
+      oldVault(integration)
+    );
   };
   /** Each integration's connect over the link. */
   const connects: {
@@ -765,9 +771,9 @@ export function createRemoteVault(
       return unsealed ? { ok: false, unsealed: true } : outcome;
     },
     integrationGet: (userId, integration, { signal } = {}) =>
-      // Before the handshake the vault's version is unknown: a compatible
-      // record read as absent would let a save replace the user's other keys.
-      integration === "openai-compatible" &&
+      // Before the handshake the vault's version is unknown. Don't report a
+      // compatible or Coder record as absent before we can ask.
+      (integration === "openai-compatible" || integration === "coder") &&
       connection?.peerVersion === undefined
         ? Promise.resolve({ ok: false, unavailable: true })
         : keepsNo(integration)

@@ -2841,6 +2841,6 @@ test("comment Watch: the username read reaches GitHub byte for byte on the user 
   }
 });
 
-test("github.api needs no vault change of its own (V7): the vault protocol is gateway-vault/1.11, raised for the github-pat record (1.4, Task-1566), Google (1.5, Task-1573), the forgejo record (1.6, Task-1607), the openai-compatible record (1.7, Task-1610), the context7 and brave records (1.9, Task-1609), the slack-token record (1.10, Task-1620) and the tempo record (1.11, Task-1608)", () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+test("github.api needs no vault change of its own (V7); the current vault minor is 1.12 for the bound Coder record", () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.12");
 });

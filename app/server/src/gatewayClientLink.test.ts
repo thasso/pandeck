@@ -21,6 +21,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
 import type { EdgeTools } from "./gateway/edgeTools.ts";
+import type { RemoteCoderApproval } from "./remoteCoder.ts";
+import { BUILD, WS } from "./test/coderWriteFixture.ts";
+import { CODER_ORIGIN, CODER_OWNER } from "./test/coderFake.ts";
 
 const home = mkdtempSync(join(tmpdir(), "gateway-client-home-"));
 process.env.HOME = home;
@@ -615,6 +618,94 @@ async function stubEdge(
   });
   return { socketPath, connections };
 }
+
+test("Coder ports follow the live link and never replay a lost apply on reconnect", async () => {
+  const seen: unknown[] = [];
+  const old = await stubEdge(
+    {
+      [CLIENT_METHODS.coderApi]: async (request) => {
+        seen.push(request.json);
+        return {};
+      },
+    },
+    "gateway-client/1.21",
+  );
+  const oldLink = linkTo(old.socketPath);
+  assert.equal(await oldLink.ready, true);
+  assert.deepEqual(await oldLink.coder!.call({ op: "status" }), {
+    outcome: "notSent",
+    code: "coder_outdated",
+  });
+  assert.equal(seen.length, 0);
+  await oldLink.close();
+  let cut = () => {};
+  const current = await stubEdge({
+    [CLIENT_METHODS.coderApi]: async (request) => {
+      seen.push(request.json);
+      if ((request.json as { op: string }).op === "apply") cut();
+      return {
+        json: { ok: true, op: "status", status: { configured: false } },
+      };
+    },
+  });
+  let approval: RemoteCoderApproval | undefined;
+  const link = startGatewayClientLink({
+    socketPath: current.socketPath,
+    relayPort: 1,
+    log: () => {},
+    installCoderApproval: (port) => {
+      approval = port;
+    },
+  });
+  open.push(link);
+  const requests = link.coder!;
+  assert.ok(approval);
+  assert.ok(!("apply" in requests) && !("coderApproval" in link));
+  assert.deepEqual(await requests.call({ op: "status" }), {
+    outcome: "notSent",
+    code: "gateway_unavailable",
+  });
+  assert.equal(await link.ready, true);
+  assert.deepEqual(await requests.call({ op: "status" }), {
+    outcome: "answer",
+    answer: { ok: true, op: "status", status: { configured: false } },
+  });
+  cut = () => current.connections[0]!.end("fixture lost its reply");
+  const proposal = {
+    v: 1,
+    operation: "delete",
+    impact: "delete",
+    deploymentUrl: CODER_ORIGIN,
+    coderUserId: CODER_OWNER,
+    coderUsername: "fixture-owner",
+    workspaceId: WS,
+    workspaceName: "old-box",
+    latestBuildId: BUILD,
+    status: "stopped",
+    templateName: "fixture",
+  } as const;
+  assert.deepEqual(await approval.apply(proposal), { outcome: "lost" });
+  assert.deepEqual(await approval.apply(proposal), {
+    outcome: "notSent",
+    code: "gateway_unavailable",
+  });
+  await vi.waitFor(() => assert.equal(link.connectionState(), "connected"), {
+    timeout: 6_000,
+  });
+  assert.equal(current.connections.length, 2);
+  assert.deepEqual(seen, [{ op: "status" }, { op: "apply", proposal }]);
+  assert.equal((await requests.call({ op: "status" })).outcome, "answer");
+  await link.close();
+  assert.deepEqual(await approval.apply(proposal), {
+    outcome: "notSent",
+    code: "gateway_unavailable",
+  });
+  assert.deepEqual(seen, [
+    { op: "status" },
+    { op: "apply", proposal },
+    { op: "status" },
+  ]);
+});
 
 const STUB_TOOL = {
   name: "jira_stub_read",
