@@ -649,11 +649,14 @@ function cleanupItem(
 }
 
 describe("PullRequestBrowser worktree cleanup", () => {
-  it("shows the cleanup queue even when the pull-request inventory failed", () => {
+  it("keeps cleanup visible and retries a failed local inventory read", () => {
+    const onReload = vi.fn();
+    const onRefresh = vi.fn();
     const el = render(
       <PullRequestBrowser
         inventory={failed("inventory read failed")}
-        onReload={NOOP}
+        providerRefresh={{ notice: "disabled", onRefresh, refreshing: false }}
+        onReload={onReload}
         projects={PROJECTS}
         onOpen={NOOP}
         density="tight"
@@ -671,6 +674,11 @@ describe("PullRequestBrowser worktree cleanup", () => {
     expect(el.textContent).toContain("inventory read failed");
     expect(el.textContent).toContain("Worktree cleanup1");
     expect(el.textContent).toContain("wt-branch");
+    const retry = el.querySelector<HTMLButtonElement>('[role="alert"] button');
+    expect(retry?.textContent).toBe("Retry");
+    act(() => retry!.click());
+    expect(onReload).toHaveBeenCalledOnce();
+    expect(onRefresh).not.toHaveBeenCalled();
   });
 
   it("keeps cleanup mounted through a disabled cold start and an incomplete refresh", () => {

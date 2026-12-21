@@ -259,7 +259,6 @@ export interface ErrorNoteProps {
   /** Renders the retry affordance; omit it where there is nothing to retry. */
   onRetry?: (() => void) | undefined;
   retryLabel?: string;
-  retryBusy?: boolean;
   className?: string;
 }
 
@@ -273,7 +272,6 @@ export function ErrorNote({
   message,
   onRetry,
   retryLabel = "Retry",
-  retryBusy = false,
   className,
 }: ErrorNoteProps) {
   return (
@@ -282,12 +280,7 @@ export function ErrorNote({
       <AlertDescription>{message}</AlertDescription>
       {onRetry ? (
         <AlertAction>
-          <Button
-            size="xs"
-            variant="outline"
-            busy={retryBusy}
-            onClick={onRetry}
-          >
+          <Button size="xs" variant="outline" onClick={onRetry}>
             {retryLabel}
           </Button>
         </AlertAction>
