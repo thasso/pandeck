@@ -28,6 +28,8 @@ import {
   watchEnded,
   type GithubCiWatchCreate,
   type GithubCiWatchSource,
+  type GithubIssueCommentWatchCreate,
+  type GithubIssueCommentWatchSource,
   type GithubIssueWatchCreate,
   type GithubIssueWatchSource,
   type GithubMergedBuildWatchCreate,
@@ -54,12 +56,15 @@ import {
   effectiveWatchState,
   hasPending,
   isGithubSourceWatch,
+  issueCommentsDamaged,
   isSlackWatch,
   WATCH_INTERVAL_MS,
   watchStore,
   watchStoredUnreadably,
   type GithubCiWatchCursor,
   type GithubCiWatchDefinition,
+  type GithubIssueCommentWatchCursor,
+  type GithubIssueCommentWatchDefinition,
   type GithubIssueWatchCursor,
   type GithubIssueWatchDefinition,
   type GithubPullRequestCommentWatchCursor,
@@ -105,6 +110,7 @@ import {
 import { githubChangeBaseline } from "./watchGithubChanges.ts";
 import { githubCiMatchRef } from "./watchGithubCi.ts";
 import { githubIssueCurrentMatch } from "./watchGithubIssueState.ts";
+import { githubIssueCommentBaseline } from "./watchGithubIssueComments.ts";
 import { githubPullRequestCommentBaseline } from "./watchGithubPullRequestComments.ts";
 import { githubReviewBaseline } from "./watchGithubReviews.ts";
 import { githubThreadReplyBaseline } from "./watchGithubThreadReplies.ts";
@@ -230,6 +236,19 @@ interface GithubIssueCreatePlan {
   observed?: GithubIssueWatchCursor;
 }
 
+interface GithubIssueCommentCreatePlan {
+  /**
+   * With the issue's node ID and, for a named filter, the named account's
+   * ID: the approval binds the issue and account it reviewed.
+   */
+  definition: GithubIssueCommentWatchDefinition;
+  /**
+   * Every comment ID an execution's complete list showed: absent from a
+   * preview, which reads no comment and pins no baseline.
+   */
+  seen?: GithubIssueCommentWatchCursor;
+}
+
 type WatchCreatePlan =
   | JiraCreatePlan
   | SlackCreatePlan
@@ -239,7 +258,8 @@ type WatchCreatePlan =
   | GithubThreadReplyCreatePlan
   | GithubThreadResolutionCreatePlan
   | GithubPullRequestCommentCreatePlan
-  | GithubIssueCreatePlan;
+  | GithubIssueCreatePlan
+  | GithubIssueCommentCreatePlan;
 
 /** What an approval card shows for a create: a preview's definition. */
 export type WatchCreatePreview = WatchCreatePlan["definition"];
@@ -295,12 +315,26 @@ export type WatchCreateBinding =
       source: GithubIssueWatchSource;
       authority: GithubIssueWatchDefinition["authority"];
       issueNodeId: string;
+    }
+  | {
+      /** Never a comment the preview saw: it reads none. */
+      source: GithubIssueCommentWatchSource;
+      authority: GithubIssueCommentWatchDefinition["authority"];
+      issueNodeId: string;
+      /** Only for a named filter: the account the reviewed username named. */
+      authorAccountId?: number;
     };
 
 function isGithubIssuePlan(
   plan: WatchCreatePlan,
 ): plan is GithubIssueCreatePlan {
   return plan.definition.source.kind === "githubIssueState";
+}
+
+function isGithubIssueCommentPlan(
+  plan: WatchCreatePlan,
+): plan is GithubIssueCommentCreatePlan {
+  return plan.definition.source.kind === "githubIssueComment";
 }
 
 function isGithubPullRequestCommentPlan(
@@ -335,6 +369,15 @@ function isGithubReviewPlan(
  * or an outcome.
  */
 export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if (isGithubIssueCommentPlan(plan)) {
+    const { source, authority, issueNodeId, authorAccountId } = plan.definition;
+    return {
+      source,
+      authority,
+      issueNodeId,
+      ...(authorAccountId === undefined ? {} : { authorAccountId }),
+    };
+  }
   if (isGithubIssuePlan(plan)) {
     const { source, authority, issueNodeId } = plan.definition;
     return { source, authority, issueNodeId };
@@ -585,6 +628,10 @@ type GithubIssueCreateBinding = Extract<
   WatchCreateBinding,
   { source: { kind: "githubIssueState" } }
 >;
+type GithubIssueCommentCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubIssueComment" } }
+>;
 type JiraCreateBinding = Exclude<
   WatchCreateBinding,
   | SlackCreateBinding
@@ -595,6 +642,7 @@ type JiraCreateBinding = Exclude<
   | GithubThreadResolutionCreateBinding
   | GithubPullRequestCommentCreateBinding
   | GithubIssueCreateBinding
+  | GithubIssueCommentCreateBinding
 >;
 
 function isSlackBinding(
@@ -643,6 +691,12 @@ function isGithubIssueBinding(
   binding: WatchCreateBinding,
 ): binding is GithubIssueCreateBinding {
   return binding.source.kind === "githubIssueState";
+}
+
+function isGithubIssueCommentBinding(
+  binding: WatchCreateBinding,
+): binding is GithubIssueCommentCreateBinding {
+  return binding.source.kind === "githubIssueComment";
 }
 
 /**
@@ -2036,6 +2090,213 @@ async function resolveGithubIssueCreate(
   }
 }
 
+/**
+ * Exact keys, settings, locator, author filter and the one start, refused
+ * rather than corrected, like a pull request comment Watch's
+ * ({@link githubPullRequestCommentCreateSource}): an issue number GraphQL
+ * reads as an `Int`, an explicit filter never broadened, a bare username
+ * only with, and always with, one user's comments. Nothing is read for a
+ * refused request.
+ */
+function githubIssueCommentCreateSource(
+  command: GithubIssueCommentWatchCreate,
+): GithubIssueCommentWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    // The same keys as a pull request comment create.
+    Object.keys(fields).some(
+      (key) => !GITHUB_PULL_REQUEST_COMMENT_CREATE_KEYS.includes(key),
+    )
+  )
+    throw new WatchCommandError(
+      "An issue comment Watch takes only its repository, issue number, comment authors and start.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubIssueComment" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const { repo, number } = command;
+  if (!githubWatchRepo(repo))
+    throw new WatchCommandError(
+      "Enter the repository as owner/repo, like octo-org/web.",
+    );
+  if (!isGithubIssueWatchNumber(number))
+    throw new WatchCommandError("Enter the issue number (at most 2147483647).");
+  const { authors } = fields;
+  if (authors !== "all" && authors !== "bots" && authors !== "user")
+    throw new WatchCommandError(
+      "Choose whose comments count: everyone's, bots' or one user's.",
+    );
+  if (authors !== "user" && "authorLogin" in fields)
+    throw new WatchCommandError(
+      "A username applies only when one user's comments count.",
+    );
+  if (authors === "user" && !isGithubWatchLogin(fields.authorLogin))
+    throw new WatchCommandError(
+      "Enter the GitHub username without @, like octocat.",
+    );
+  if (fields.start !== "now")
+    throw new WatchCommandError(
+      "An issue comment Watch only counts comments posted after it starts.",
+    );
+  const locator = {
+    kind: "githubIssueComment" as const,
+    repo,
+    number,
+    start: { kind: "now" as const },
+  };
+  return authors === "user"
+    ? { ...locator, authors, authorLogin: fields.authorLogin as string }
+    : { ...locator, authors };
+}
+
+/**
+ * Prove the GitHub route's account and that the number names an issue,
+ * open or closed, never a pull request, and for a named filter look up the
+ * account the username names now, through the very issue that read proved
+ * (`userAccountId`): never the checking account, which fails as
+ * `userSelf`. A preview stops there and reads no comment. An `execution`, a
+ * manual create or an approved one, then reads the issue's complete comment
+ * list as the baseline, every comment whoever wrote it; the issue's state
+ * is never confirmed, as a closed issue is watched too. With a reviewed
+ * binding, only that route, account, issue node and (named only) author
+ * account are accepted: the pins are checked before any read, and a
+ * username that names another account now (renamed or reassigned since the
+ * review) fails before the comment list. Authority, target and expiry are
+ * checked synchronously right before every request leaves
+ * (`beforeDispatch`), after each await and after the last read, so the
+ * first barred send stops the create unsent; a preview runs its proposer's
+ * `previewAllowed` the same way. One deadline and one create slot cover
+ * every read. The username is never looked up again after creation.
+ */
+async function resolveGithubIssueCommentCreate(
+  command: GithubIssueCommentWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubIssueCommentCreateBinding;
+    assertAllowed: () => void;
+  },
+  previewAllowed?: () => void,
+) {
+  const requestedAtMs = Date.now();
+  const source = githubIssueCommentCreateSource(command);
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  const named = source.authors === "user";
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !==
+      (named
+        ? "authorAccountId,authority,issueNodeId,source"
+        : "authority,issueNodeId,source") ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The issue comment Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed issue: without its pin it would
+  // adopt whatever the number names now.
+  if (binding && !isGithubThreadId(binding.issueNodeId))
+    throw new WatchCommandError(
+      "The reviewed issue is missing. Ask for the Watch again.",
+    );
+  // Nor would a named filter without the account it reviewed.
+  if (
+    binding &&
+    named &&
+    (!isGithubWatchNumber(binding.authorAccountId) ||
+      binding.authorAccountId === binding.authority.accountId)
+  )
+    throw new WatchCommandError(
+      "The reviewed GitHub user is missing. Ask for the Watch again.",
+    );
+  // The executing or proposing authority's own refusal passes through as is.
+  let refusal: unknown;
+  const assertAllowed = execution ? execution.assertAllowed : previewAllowed;
+  const allowed = () => {
+    if (!assertAllowed) return;
+    try {
+      assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(assertAllowed ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    // The very object this read returns is the username lookup's subject.
+    const issue = await github.issue(source.number, binding?.issueNodeId);
+    github.assertCurrent();
+    let authorAccountId: number | undefined;
+    if (source.authors === "user") {
+      allowed();
+      authorAccountId = await github.userAccountId(issue, source.authorLogin);
+      github.assertCurrent();
+      if (binding && authorAccountId !== binding.authorAccountId)
+        throw new WatchCommandError(
+          "This GitHub username now names a different account than the one reviewed. Ask for the Watch again.",
+        );
+    }
+    let seen: GithubIssueCommentCreatePlan["seen"];
+    if (execution) {
+      allowed();
+      // The observation boundary: every comment this list shows is seen.
+      const comments = await github.issueComments(source.number, issue.nodeId);
+      allowed();
+      github.assertCurrent();
+      seen = githubIssueCommentBaseline(comments);
+      if (!seen) throw new WatchGithubError("issueCommentLimit");
+    }
+    // After the last read: nothing is planned for an authority lost in it.
+    allowed();
+    const plan: GithubIssueCommentCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...github.binding },
+        issueNodeId: issue.nodeId,
+        ...(authorAccountId === undefined ? {} : { authorAccountId }),
+      },
+      ...(seen ? { seen } : {}),
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
 /** Exact IDs only, refused rather than corrected: no link, name or rounding. */
 function slackCreateSource(command: SlackWatchCreate): SlackThreadWatchSource {
   const channelId = command.channelId.trim();
@@ -2198,9 +2459,10 @@ function waitForSlackCooldown(ms: number, signal: AbortSignal): Promise<void> {
 
 /**
  * Resolve what the approval will show without writing a Watch. A pull
- * request comment or issue preview also runs `previewAllowed` at each send
- * and after its last read (`resolveGithubPullRequestCommentCreate`,
- * `resolveGithubIssueCreate`).
+ * request comment, issue or issue comment preview also runs
+ * `previewAllowed` at each send and after its last read
+ * (`resolveGithubPullRequestCommentCreate`, `resolveGithubIssueCreate`,
+ * `resolveGithubIssueCommentCreate`).
  */
 export async function previewWatchCreate(
   command: WatchCreate,
@@ -2221,6 +2483,15 @@ export async function previewWatchCreate(
   if (command.source === "githubIssueState")
     return (
       await resolveGithubIssueCreate(command, signal, undefined, previewAllowed)
+    ).plan;
+  if (command.source === "githubIssueComment")
+    return (
+      await resolveGithubIssueCommentCreate(
+        command,
+        signal,
+        undefined,
+        previewAllowed,
+      )
     ).plan;
   if (command.source === "githubPullRequestComment")
     return (
@@ -2498,6 +2769,33 @@ export async function saveWatchCreate(
       wakeSessionDelivery(command.sessionId);
     return id;
   }
+  if (command.source === "githubIssueComment") {
+    if (binding && !isGithubIssueCommentBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubIssueCommentCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.seen)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The baseline holds every comment seen, whoever wrote it, so none
+    // matches now, and nothing is owed.
+    return watchStore.createGithub(
+      command.sessionId,
+      plan.definition,
+      plan.seen,
+      now,
+      now + GITHUB_WATCH_INTERVAL_MS,
+    );
+  }
   if (command.source === "slackThreadReply") {
     if (binding && !isSlackBinding(binding))
       throw new WatchCommandError("The reviewed Watch source doesn't match.");
@@ -2528,7 +2826,8 @@ export async function saveWatchCreate(
       isGithubThreadReplyBinding(binding) ||
       isGithubThreadResolutionBinding(binding) ||
       isGithubPullRequestCommentBinding(binding) ||
-      isGithubIssueBinding(binding))
+      isGithubIssueBinding(binding) ||
+      isGithubIssueCommentBinding(binding))
   )
     throw new WatchCommandError("The reviewed Watch source doesn't match.");
   const { plan, jira } = await resolveJiraCreate(command, undefined, binding);
@@ -2546,6 +2845,21 @@ export async function saveWatchCreate(
 }
 
 /**
+ * A record with damaged issue comment evidence (`issueCommentsDamaged`): an
+ * issue comment Watch, or a stand-in for one, whose saved state isn't
+ * exactly what its kind writes, or one whose own seen set survives under
+ * another kind. Its checks and delivery refuse it, so the user may pause or
+ * remove it but neither edit nor resume it. An edit would save settings over
+ * the damage, and could even repair it into an owed match that delivers; a
+ * resume would wake it. An issue Watch without that marker keeps its own
+ * rules.
+ */
+function assertUsableIssueComments(row: WatchRecord): void {
+  if (issueCommentsDamaged(row))
+    throw new WatchCommandError(new WatchGithubError("progress").message);
+}
+
+/**
  * Validate and project a Watch edit. Source, author and start can't change: those make a
  * different Watch. The caller names the version it edited, so a stale form
  * can't overwrite a newer edit, and a match owed under the current prompt is
@@ -2559,6 +2873,7 @@ export function editedWatchDefinition(
 ): WatchDefinition {
   if (watchStoredUnreadably(row))
     throw new WatchCommandError(new WatchGithubError("progress").message);
+  assertUsableIssueComments(row);
   if (row.version !== version)
     throw new WatchCommandError(
       "This Watch was changed elsewhere. Review the current settings and save again.",
@@ -2611,6 +2926,8 @@ function update(
 }
 
 function setPaused(row: WatchRecord, paused: boolean, now: number): void {
+  // Checked before anything is written or woken.
+  if (!paused) assertUsableIssueComments(row);
   if (watchEnded({ state: effectiveWatchState(row, now) }))
     throw new WatchCommandError("This Watch has ended.");
   const state = paused ? "paused" : "active";

@@ -5,9 +5,11 @@
  * rules are `watchGithubChanges.ts`, the review rules
  * `watchGithubReviews.ts`, the reply rules `watchGithubThreadReplies.ts`,
  * the resolution rules `watchGithubThreadResolution.ts`, the comment rules
- * `watchGithubPullRequestComments.ts`), and issue Watches (the issue rules
- * `watchGithubIssueState.ts`): the shared dispatch budget and the poll arm. A check reads only through `watchGithub.ts`, which proves the Watch's
- * own route and account first.
+ * `watchGithubPullRequestComments.ts`), and issue and issue comment Watches
+ * (the issue rules `watchGithubIssueState.ts`, the issue comment rules
+ * `watchGithubIssueComments.ts`): the shared dispatch budget and the poll
+ * arm. A check reads only through `watchGithub.ts`, which proves the
+ * Watch's own route and account first.
  */
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -20,6 +22,7 @@ import {
 import {
   isGithubCiWatch,
   githubLifecycleMerged,
+  isGithubIssueCommentWatch,
   isGithubIssueWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
@@ -31,6 +34,7 @@ import {
   watchStore,
   type GithubCiWatchCursor,
   type GithubCiWatchRecord,
+  type GithubIssueCommentWatchRecord,
   type GithubIssueWatchRecord,
   type GithubPullRequestCommentWatchRecord,
   type GithubReviewWatchRecord,
@@ -64,6 +68,11 @@ import {
 } from "./watchGithubPullRequestComments.ts";
 import { githubIssueStep, savedIssueState } from "./watchGithubIssueState.ts";
 import {
+  githubIssueCommentStep,
+  savedIssueCommentState,
+} from "./watchGithubIssueComments.ts";
+import type { GithubIssueComment } from "../githubIssueCommentEvidence.ts";
+import {
   githubThreadReplyStep,
   savedThreadReplyState,
 } from "./watchGithubThreadReplies.ts";
@@ -74,7 +83,7 @@ import {
 
 /**
  * Any kind of GitHub Watch: lifecycle, CI, review, review discussion,
- * discussion resolution or pull request comment.
+ * discussion resolution, pull request comment, issue or issue comment.
  */
 type GithubSourceRecord =
   | GithubWatchRecord
@@ -83,7 +92,8 @@ type GithubSourceRecord =
   | GithubThreadReplyWatchRecord
   | GithubThreadResolutionWatchRecord
   | GithubPullRequestCommentWatchRecord
-  | GithubIssueWatchRecord;
+  | GithubIssueWatchRecord
+  | GithubIssueCommentWatchRecord;
 type WatchGithubCheck = Awaited<
   ReturnType<ReturnType<typeof watchGithubBatch>["connect"]>
 >;
@@ -776,38 +786,184 @@ function saveGithubIssueCheck(
 }
 
 /**
- * Read and commit one issue's state for a group's still-current issue
- * Watches, whatever event, start or frequency each has and whichever session
- * it wakes: one pinned read per issue group, never a pull request read. Each
- * send needs a Watch of the group still current (`demand`); with none left
- * nothing is read and nothing fails. A read error is thrown to the caller,
- * which fails only these Watches, their cursors kept.
+ * Commit one complete comment list of an issue comment Watch's pinned issue
+ * (`githubIssueCommentStep`): the grown set of seen comment IDs, a match
+ * pending in the same revision, before any wake. Whatever state the issue
+ * is in: closing or reopening it never ends the Watch. A corrupt cursor or
+ * an overfull set fails only this Watch and keeps its cursor; a state
+ * damaged since the check began is never rewritten.
  */
-async function checkGithubIssueRows(
-  github: WatchGithubCheck,
-  rows: readonly GithubIssueWatchRecord[],
-  now: () => number,
-  demand: () => void,
-): Promise<void> {
-  const head = rows[0];
-  if (!head || !rows.some((row) => issueStillWanted(row, now()))) return;
-  const { source, issueNodeId } = head.definition;
-  const issue = await github.issue(source.number, issueNodeId, { demand });
-  // Synchronous from here to every save.
-  github.assertCurrent();
-  const at = now();
-  for (const row of rows)
-    if (issueStillWanted(row, at)) saveGithubIssueCheck(row, issue.state, at);
+function saveGithubIssueCommentCheck(
+  row: GithubIssueCommentWatchRecord,
+  comments: readonly GithubIssueComment[],
+  now: number,
+): void {
+  const step = githubIssueCommentStep(
+    row.definition,
+    row.progress.cursor,
+    comments,
+  );
+  if ("error" in step) {
+    failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
+    return;
+  }
+  if (
+    watchExpired(row, now) ||
+    targetState(row.sessionId) === "missing" ||
+    !stillUsable(row)
+  )
+    return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const next: GithubIssueCommentWatchRecord = {
+    ...row,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: { ...progress, cursor: step.cursor, lastCheckedAtMs: now },
+  };
+  if (step.match) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      ...step.match,
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+  }
+  if (
+    watchStore.save(row, next) &&
+    step.match &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
+}
+
+/** No issue comment Watch of the group still needs the list. */
+class GithubIssueCommentDemandGone extends Error {}
+
+/** How an issue group's reads report a failure of some of its Watches. */
+interface IssueGroupControl {
+  /** The poll was cancelled: nothing more is recorded. */
+  cancelled: () => boolean;
+  /** The tick's deadline passed or a cooldown began: nothing more leaves. */
+  stopped: () => boolean;
+  fail: (rows: readonly GithubSourceRecord[], error: unknown) => void;
 }
 
 /**
- * An issue Watch still current whose target session still exists: a Watch
- * that survives the removal of its session until the next tick removes it
- * is no reason to send, retry, fail, hold or save anything for it. An
- * archived target still counts.
+ * Read and commit one issue group's Watches, whatever event, filter, start
+ * or frequency each has and whichever session it wakes. Only a Watch still
+ * wanted counts ({@link issueStillWanted}), each at every send and before
+ * each save.
+ *
+ * With an issue comment Watch still wanted, one complete comment list is
+ * read for all of them, never a pull request: every page needs such a Watch
+ * (`demand`), so an issue Watch alone never keeps the list going, and once
+ * none is left no further page leaves and nothing fails. The issue state
+ * the list's first page proved (`observe`) is committed for the issue
+ * Watches at once, without waiting for later pages, and stands whatever the
+ * rest of the list brings: a state, never a comment match. Only when no
+ * such state reached them, the list stopped or failed before it, do still
+ * wanted issue Watches get their own single state read, under the same
+ * guards and cooldown (a throttle the list met holds it unsent), and never
+ * after the tick stopped. Without a comment Watch still wanted, the issue
+ * Watches take that one state read alone.
+ *
+ * A failure of the list fails only the comment Watches, and of the state,
+ * only the issue Watches; their cursors are kept.
+ */
+async function checkGithubIssueRows(
+  github: WatchGithubCheck,
+  states: readonly GithubIssueWatchRecord[],
+  comments: readonly GithubIssueCommentWatchRecord[],
+  now: () => number,
+  control: IssueGroupControl,
+): Promise<void> {
+  const head = states[0] ?? comments[0];
+  if (!head) return;
+  const { source, issueNodeId } = head.definition;
+  const stateWanted = () => states.some((row) => issueStillWanted(row, now()));
+  const commentWanted = () =>
+    comments.some((row) => issueStillWanted(row, now()));
+  let stateSeen = false;
+  let stateFailure: { error: unknown } | undefined;
+  // Synchronous from the proof to every save of the issue Watches.
+  const commitState = (state: "open" | "closed") => {
+    stateSeen = true;
+    github.assertCurrent();
+    const at = now();
+    for (const row of states)
+      if (issueStillWanted(row, at)) saveGithubIssueCheck(row, state, at);
+  };
+  let listFailure: { error: unknown } | undefined;
+  if (commentWanted()) {
+    try {
+      const list = await github.issueComments(source.number, issueNodeId, {
+        demand: () => {
+          if (!commentWanted()) throw new GithubIssueCommentDemandGone();
+        },
+        // Never throws: a throw would end the list for the comment Watches.
+        observe: (issue) => {
+          if (!states.length) return;
+          try {
+            commitState(issue.state);
+          } catch (error) {
+            stateFailure = { error };
+          }
+        },
+      });
+      // Synchronous from here to every save of the comment Watches.
+      github.assertCurrent();
+      const at = now();
+      for (const row of comments)
+        if (issueStillWanted(row, at))
+          saveGithubIssueCommentCheck(row, list, at);
+    } catch (error) {
+      if (!(error instanceof GithubIssueCommentDemandGone))
+        listFailure = { error };
+    }
+  }
+  if (control.cancelled()) return;
+  if (listFailure) {
+    // Learned before the state read below, so a throttle holds it unsent.
+    noteGithubWatchThrottle(listFailure.error, now());
+    control.fail(comments, listFailure.error);
+  }
+  if (
+    !stateSeen &&
+    !stateFailure &&
+    states.length &&
+    stateWanted() &&
+    !control.stopped()
+  ) {
+    try {
+      const issue = await github.issue(source.number, issueNodeId, {
+        demand: () => {
+          if (!stateWanted()) throw new GithubIssueCommentDemandGone();
+        },
+      });
+      commitState(issue.state);
+    } catch (error) {
+      if (!(error instanceof GithubIssueCommentDemandGone))
+        stateFailure = { error };
+    }
+  }
+  if (stateFailure && !control.cancelled())
+    control.fail(states, stateFailure.error);
+}
+
+/**
+ * An issue or issue comment Watch still current, still usable and whose
+ * target session still exists: a Watch that survives the removal of its
+ * session until the next tick removes it is no reason to send, retry, fail,
+ * hold or save anything for it. An archived target still counts. Its stored
+ * row is read again each time: damage written without a new revision, such
+ * as a lost pin or progress that no longer parses, makes it no reason
+ * either, as it would be at the next tick (`stillUsable`).
  */
 function issueStillWanted(row: GithubSourceRecord, now: number): boolean {
-  return stillCurrent(row, now) && targetState(row.sessionId) !== "missing";
+  return (
+    stillCurrent(row, now) &&
+    stillUsable(row) &&
+    targetState(row.sessionId) !== "missing"
+  );
 }
 
 /** No resolution Watch of one thread still needs its read. */
@@ -963,6 +1119,9 @@ function liveSuccessor(
       "error" in savedPullRequestCommentState(latest)) ||
     (isGithubIssueWatch(latest) &&
       ("error" in savedIssueState(latest) ||
+        targetState(latest.sessionId) === "missing")) ||
+    (isGithubIssueCommentWatch(latest) &&
+      ("error" in savedIssueCommentState(latest) ||
         targetState(latest.sessionId) === "missing"))
   )
     return undefined;
@@ -1047,9 +1206,10 @@ export function resetGithubWatchCooldown(): void {
 }
 
 /**
- * A discussion resolution, pull request comment or issue Watch whose saved
- * state isn't exactly what its kind writes (`savedThreadResolutionState`,
- * `savedPullRequestCommentState`, `savedIssueState`) is checked again only after the longest
+ * A discussion resolution, pull request comment, issue or issue comment
+ * Watch whose saved state isn't exactly what its kind writes
+ * (`savedThreadResolutionState`, `savedPullRequestCommentState`,
+ * `savedIssueState`, `savedIssueCommentState`) is checked again only after the longest
  * backoff, and nothing else of it is written: no failure count,
  * check time or reason that could rewrite the damage into a state a check
  * or delivery would accept. Its summary shows the fixed reason instead.
@@ -1058,17 +1218,18 @@ function deferDamagedCheck(
   row:
     | GithubThreadResolutionWatchRecord
     | GithubPullRequestCommentWatchRecord
-    | GithubIssueWatchRecord,
+    | GithubIssueWatchRecord
+    | GithubIssueCommentWatchRecord,
   now: number,
 ): void {
   watchStore.save(row, { ...row, nextCheckAtMs: now + MAX_BACKOFF_MS });
 }
 
 /**
- * Whether a discussion resolution or pull request comment Watch's stored
- * state, read again after a read's await, is still one its kind writes: a
- * save from the checked snapshot would otherwise overwrite damage that
- * appeared meanwhile.
+ * Whether a discussion resolution, pull request comment, issue or issue
+ * comment Watch's stored state, read again after a read's await, is still
+ * one its kind writes: a save from the checked snapshot would otherwise
+ * overwrite damage that appeared meanwhile.
  */
 function stillUsable(row: GithubSourceRecord): boolean {
   if (isGithubThreadResolutionWatch(row)) {
@@ -1095,6 +1256,14 @@ function stillUsable(row: GithubSourceRecord): boolean {
       !("error" in savedIssueState(latest))
     );
   }
+  if (isGithubIssueCommentWatch(row)) {
+    const latest = watchStore.get(row.id);
+    return (
+      !!latest &&
+      isGithubIssueCommentWatch(latest) &&
+      !("error" in savedIssueCommentState(latest))
+    );
+  }
   return true;
 }
 
@@ -1108,7 +1277,8 @@ function failGithubCheck(
   if (
     watchExpired(row, now) ||
     !stillUsable(row) ||
-    (isGithubIssueWatch(row) && targetState(row.sessionId) === "missing")
+    ((isGithubIssueWatch(row) || isGithubIssueCommentWatch(row)) &&
+      targetState(row.sessionId) === "missing")
   )
     return;
   if (error instanceof GithubWatchHold) {
@@ -1154,8 +1324,9 @@ function settledByMerge(row: GithubWatchRecord): boolean {
  * review, discussion, comment and followed-head CI Watches share one route, account, repository
  * (ignoring case), number and node ID; a pinned commit's CI Watches share the route,
  * account, repository and commit instead, and never read a pull request. An
- * issue's Watches share the route, account, repository, number and issue
- * node ID, never a pull request's group, whatever their event or start.
+ * issue's state and comment Watches share the route, account, repository,
+ * number and issue node ID, never a pull request's group, whatever their
+ * event, filter or start.
  */
 function githubGroupKey(row: GithubSourceRecord): string {
   const { source, authority } = row.definition;
@@ -1164,7 +1335,7 @@ function githubGroupKey(row: GithubSourceRecord): string {
     authority.accountId,
     source.repo.toLowerCase(),
   ];
-  if (isGithubIssueWatch(row))
+  if (isGithubIssueWatch(row) || isGithubIssueCommentWatch(row))
     return JSON.stringify([
       "issue",
       ...lane,
@@ -1299,7 +1470,9 @@ function selectThreads(rows: GithubSourceRecord[]): GithubSourceRecord[] {
  * six threads per group, and one general comment list per pull request
  * group with a due comment Watch, shared by every author filter and session
  * and never counted against the thread cap. An issue group reads only its
- * one issue, once, for every event and session.
+ * one issue: one comment list for every comment Watch, whose first page
+ * also serves every issue Watch, or one state read when only issue Watches
+ * are still wanted ({@link checkGithubIssueRows}).
  */
 export async function checkGithubWatches(
   due: readonly GithubSourceRecord[],
@@ -1346,6 +1519,13 @@ export async function checkGithubWatches(
       deferDamagedCheck(row, tickAt);
       continue;
     }
+    if (
+      isGithubIssueCommentWatch(row) &&
+      "error" in savedIssueCommentState(row)
+    ) {
+      deferDamagedCheck(row, tickAt);
+      continue;
+    }
     const key = githubGroupKey(row);
     const group = groups.get(key);
     if (group) group.push(row);
@@ -1367,7 +1547,9 @@ export async function checkGithubWatches(
         if (bounded.aborted || githubWatchCoolingDown(now())) return;
         const head = rows[0]!;
         // An issue group's Watches need their target session too.
-        const live = isGithubIssueWatch(head) ? issueStillWanted : stillCurrent;
+        const issueGroup =
+          isGithubIssueWatch(head) || isGithubIssueCommentWatch(head);
+        const live = issueGroup ? issueStillWanted : stillCurrent;
         const wanted = () => rows.some((row) => live(row, now()));
         if (!wanted()) continue;
         // Checked at every send of the group's proof and first pull request
@@ -1380,6 +1562,7 @@ export async function checkGithubWatches(
         const { source, authority } = head.definition;
         const [owner, repo] = source.repo.split("/") as [string, string];
         const issues = rows.filter(isGithubIssueWatch);
+        const issueComments = rows.filter(isGithubIssueCommentWatch);
         const lifecycle = rows.filter(isGithubWatch);
         const ci = rows.filter(isGithubCiWatch);
         const reviews = rows.filter(isGithubReviewWatch);
@@ -1404,11 +1587,15 @@ export async function checkGithubWatches(
           });
           if (!wanted()) continue;
           // An issue group reads its one issue, never a pull request.
-          if (issues.length) {
-            await checkGithubIssueRows(github, issues, now, demand);
+          if (issueGroup) {
+            await checkGithubIssueRows(github, issues, issueComments, now, {
+              cancelled: () => signal.aborted,
+              stopped: () => bounded.aborted || githubWatchCoolingDown(now()),
+              fail,
+            });
             continue;
           }
-          if (isGithubIssueWatch(head) || source.number === undefined) {
+          if (source.number === undefined) {
             await checkGithubCiRows(github, ci, undefined, now);
             continue;
           }
