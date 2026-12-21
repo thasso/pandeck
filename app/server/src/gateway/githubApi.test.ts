@@ -20,6 +20,7 @@ import {
 import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
 import { PULL_REQUEST_COMMENTS } from "../githubPullRequestCommentEvidence.ts";
 import { GITHUB_ISSUE_STATE } from "../githubIssueEvidence.ts";
+import { GITHUB_ISSUE_COMMENTS } from "../githubIssueCommentEvidence.ts";
 import {
   githubJson,
   startGithubFake,
@@ -608,6 +609,18 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
   ...[1, 26_242, 2_147_483_647].map((number): [string, Request] => [
     "graphql.query",
     gql(GITHUB_ISSUE_STATE, { owner: OWNER, name: REPO, number }),
+  ]),
+  // Issue comment Watches: one issue's comment pages are an ordinary
+  // repository read, as `githubIssueComments` sends them; no new id.
+  ...(
+    [
+      [1, null],
+      [26_242, "Y3Vyc29yOnYyOpK5"],
+      [2_147_483_647, "c".repeat(512)],
+    ] as const
+  ).map(([number, after]): [string, Request] => [
+    "graphql.query",
+    gql(GITHUB_ISSUE_COMMENTS, { owner: OWNER, name: REPO, number, after }),
   ]),
 ];
 

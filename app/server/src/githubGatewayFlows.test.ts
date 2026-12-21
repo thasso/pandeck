@@ -26,6 +26,7 @@ import {
 import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
+  githubIssueComments,
   githubIssueState,
   githubPullRequestComments,
   githubPullRequestReviewComments,
@@ -46,6 +47,7 @@ import {
   GITHUB_ISSUE_STATE,
   GithubIssueRefusal,
 } from "./githubIssueEvidence.ts";
+import { GITHUB_ISSUE_COMMENTS } from "./githubIssueCommentEvidence.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
   githubConfigForRepo,
@@ -261,8 +263,30 @@ function issueState(variables: Record<string, unknown>) {
   };
 }
 
+/**
+ * An issue comment Watch's list page: number 8 is a pull request (only its
+ * type comes back), any other number a closed issue of the repository asked
+ * for with the general comment pages' 101 comments.
+ */
+function issueComments(variables: Record<string, unknown>) {
+  const answer = issueState(variables);
+  const node = answer.data.repository.issueOrPullRequest;
+  if (node.__typename !== "Issue") return answer;
+  const comments =
+    generalComments(variables).data.repository.pullRequest.comments;
+  return {
+    data: {
+      repository: {
+        ...answer.data.repository,
+        issueOrPullRequest: { ...node, comments },
+      },
+    },
+  };
+}
+
 function graphqlQuery(query: string, variables: Record<string, unknown>) {
   if (query === PULL_REQUEST_COMMENTS) return generalComments(variables);
+  if (query === GITHUB_ISSUE_COMMENTS) return issueComments(variables);
   if (query === GITHUB_ISSUE_STATE) return issueState(variables);
   if (query.includes("reviewThreads"))
     return {
@@ -1288,6 +1312,56 @@ test("issue Watch: the issue state read passes the real edge on the App user rou
       { id: "graphql.query", path: "/graphql", pat },
       { id: "graphql.query", path: "/graphql", pat },
     ]),
+  );
+});
+
+test("issue comment Watch: the issue comment pages pass the real edge on the App user route and the PAT-request route, exactly as sent, each proving the closed issue; a pull request number is refused on the first page, never read", async () => {
+  sent.length = 0;
+  const reads = hits.get("graphql.query") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    const observed: unknown[] = [];
+    const comments = await githubIssueComments(
+      config,
+      { owner, repo, number: 26_242, nodeId: "I_26242" },
+      options,
+      (issue) => observed.push(issue),
+    );
+    expect(comments).toHaveLength(101);
+    expect(comments.slice(0, 3).map((comment) => comment.author)).toEqual([
+      { kind: "user", accountId: 500 },
+      { kind: "bot" },
+      { kind: "other" },
+    ]);
+    expect(observed).toEqual([
+      { number: 26_242, nodeId: "I_26242", state: "closed" },
+    ]);
+    const pull = await githubIssueComments(
+      config,
+      { owner, repo, number: 8, nodeId: "I_8" },
+      options,
+    ).catch((err: unknown) => err);
+    expect(pull).toBeInstanceOf(GithubIssueRefusal);
+    expect((pull as GithubIssueRefusal).kind).toBe("pullRequest");
+  }
+  // Two list pages and one refused first page on each route, nothing else.
+  expect(hits.get("graphql.query")).toBe(reads + 6);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) =>
+      Array.from({ length: 3 }, () => ({
+        id: "graphql.query",
+        path: "/graphql",
+        pat,
+      })),
+    ),
   );
 });
 

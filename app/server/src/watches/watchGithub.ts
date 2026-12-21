@@ -48,6 +48,16 @@
  * exactly that number in exactly that repository, and, with a pin, only by
  * that same issue node. A number naming a pull request is refused as such;
  * no pull request is read for it and nothing is shared or kept.
+ *
+ * An issue's comments (`issueComments`) are read the same way by the
+ * validated number and the exact pinned issue node, every page proving that
+ * issue again: no pull request, no separate issue read. The first page's
+ * proven state may be handed to the caller once, after that page's whole
+ * envelope, its account, the batch's currency and the pin are proven,
+ * without waiting for later pages and kept whatever they bring. An issue
+ * this batch proved (`issue`) is also what authorizes a username read
+ * (`userAccountId`) for an issue Watch's creation, as a proven pull request
+ * does for a pull request Watch.
  */
 import {
   GITHUB_API_BASE,
@@ -62,6 +72,7 @@ import {
 } from "../githubClient.ts";
 import {
   githubCommitCiEvidence,
+  githubIssueComments,
   githubIssueState,
   githubPullRequestComments,
   githubPullRequestLifecycle,
@@ -76,6 +87,10 @@ import {
   GithubIssueRefusal,
   type GithubIssueObservation,
 } from "../githubIssueEvidence.ts";
+import {
+  GithubIssueCommentRefusal,
+  type GithubIssueComment,
+} from "../githubIssueCommentEvidence.ts";
 import {
   GithubReviewRefusal,
   type GithubReview,
@@ -210,6 +225,12 @@ const MESSAGES = {
     "This number is a pull request, not an issue. Watch it as a pull request instead.",
   issueReplaced:
     "This issue number no longer names the issue the Watch was created for. Create a new Watch.",
+  issueCommentEvidence:
+    "GitHub returned an incomplete or inconsistent list of this issue's comments.",
+  issueCommentLimit:
+    "This issue has more comments than a Watch can check (at most 1,000).",
+  issueCommentTracked:
+    "This issue has had more comments than a Watch can track (at most 1,000). Create a new Watch.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -368,8 +389,11 @@ interface WatchGithub {
   ): Promise<GithubPullRequestComment[]>;
   /**
    * The numeric account ID of the GitHub user `login` (`WATCH_USER_LOGIN`,
-   * `invalidUser` otherwise, before any send), for a Watch on `pull`
-   * (proven as for {@link reviewThreadOf}): one exact username read
+   * `invalidUser` otherwise, before any send), for a Watch on `subject`:
+   * a pull request proven as for {@link reviewThreadOf}, or an issue this
+   * batch's {@link issue} returned on the same route and account for this
+   * repository, by that very object (`invalid` otherwise, before any send;
+   * a copy or a caller's edit proves nothing new). One exact username read
    * (`githubUserAccountId`) guarded at its send, never cached. No such user
    * fails as `userNotFound`, this binding's own account as `userSelf`, any
    * other answer that is not that login (ignoring ASCII case) with a
@@ -378,7 +402,7 @@ interface WatchGithub {
    * synchronously before any effect.
    */
   userAccountId(
-    pull: GithubPullRequestLifecycle,
+    subject: GithubPullRequestLifecycle | GithubIssueObservation,
     login: string,
     options?: WatchGithubThreadOptions,
   ): Promise<number>;
@@ -391,14 +415,59 @@ interface WatchGithub {
    * number or pin is `invalidIssue` before any send. A pull request of that
    * number fails as `issuePullRequest`, any answer that does not prove that
    * issue's state (missing, not visible, moved, malformed, GraphQL errors)
-   * as `issueEvidence`: never closed by default. A fresh copy, never shown;
-   * current when it resolves, assert again synchronously before any effect.
+   * as `issueEvidence`: never closed by default. A fresh copy, never shown,
+   * that {@link userAccountId} accepts for this repository; current when it
+   * resolves, assert again synchronously before any effect.
    */
   issue(
     number: number,
     nodeId?: string,
     options?: WatchGithubReadOptions,
   ): Promise<GithubIssueObservation>;
+  /**
+   * Every comment of issue `number` (a GraphQL `Int`) of this repository,
+   * whose node ID must be exactly `nodeId` (the gateway's node ID grammar,
+   * from an earlier proof of this issue): at most 1,000 in ten pages of
+   * `GITHUB_ISSUE_COMMENTS` (`githubIssueComments`), each page guarded at
+   * its send with the GraphQL budget and `demand`, each answer checked
+   * against the proven login and proving that issue again. A malformed
+   * number or pin is `invalidIssue` before any send. A pull request of that
+   * number fails as `issuePullRequest`, another node as `issueReplaced`, a
+   * page that does not prove the issue as `issueEvidence`, a longer list as
+   * `issueCommentLimit`, contradictory, partial or malformed pages as
+   * `issueCommentEvidence`. Only the whole list, never part of one; read
+   * anew on every call, nothing shared or kept. Never shown; current when it
+   * resolves, assert again synchronously before any effect.
+   */
+  issueComments(
+    number: number,
+    nodeId: string,
+    options?: WatchGithubIssueCommentOptions,
+  ): Promise<GithubIssueComment[]>;
+}
+
+/** How one issue comment list is guarded and what it reports on the way. */
+interface WatchGithubIssueCommentOptions {
+  /**
+   * Runs synchronously before the first page and right before each page
+   * actually leaves (after a gateway queue wait, before every busy retry),
+   * after the currency check and before `beforeDispatch`. A throw leaves
+   * that page and every later one unsent and reaches the caller unchanged:
+   * the place to stop once no Watch still needs the list.
+   */
+  demand?: () => void;
+  /**
+   * Gets the issue the first page proved (number, pinned node ID, state), a
+   * fresh copy, synchronously and at most once: after that page's whole
+   * GraphQL envelope (no `errors`), its account, the batch's currency
+   * (cancellation, route, login) and the pin are proven, before its
+   * comments are parsed and without waiting for any later page. Whatever
+   * the list then brings, its own failure or size included, this state was
+   * proven. Never called for a page that proves less, so never from partial
+   * data. Not a handle for {@link WatchGithub.userAccountId}. A throw leaves
+   * every later page unsent and reaches the caller unchanged.
+   */
+  observe?: (issue: GithubIssueObservation) => void;
 }
 
 /** How an automatic pull request or issue read or account proof is guarded. */
@@ -485,6 +554,14 @@ interface Proof {
     GithubPullRequestLifecycle,
     { repo: string; number: number; nodeId: string }
   >;
+  /**
+   * Each issue observation this route's `issue` reads returned, with its
+   * repository (`owner/repo`, lowercase), number and node ID as proven.
+   */
+  issues: WeakMap<
+    GithubIssueObservation,
+    { repo: string; number: number; nodeId: string }
+  >;
 }
 
 function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
@@ -524,7 +601,8 @@ type WatchGithubRead =
   | "thread"
   | "prComments"
   | "user"
-  | "issue";
+  | "issue"
+  | "issueComments";
 
 /** The GraphQL reads; every other read is REST core. */
 const isGraphqlRead = (what: WatchGithubRead): boolean =>
@@ -532,7 +610,8 @@ const isGraphqlRead = (what: WatchGithubRead): boolean =>
   what === "thread" ||
   what === "prComments" ||
   what === "user" ||
-  what === "issue";
+  what === "issue" ||
+  what === "issueComments";
 
 function classify(
   err: unknown,
@@ -606,6 +685,19 @@ function classify(
           what === "user" ? "userEvidence" : "prCommentEvidence",
         );
     }
+  if (err instanceof GithubIssueCommentRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "size":
+        return new WatchGithubError("issueCommentLimit");
+      case "replaced":
+        return new WatchGithubError("issueReplaced");
+      default:
+        return new WatchGithubError("issueCommentEvidence");
+    }
   if (err instanceof GithubIssueRefusal)
     switch (err.kind) {
       case "throttled":
@@ -641,7 +733,9 @@ function classify(
                   ? "userEvidence"
                   : what === "issue"
                     ? "issueEvidence"
-                    : "identity",
+                    : what === "issueComments"
+                      ? "issueCommentEvidence"
+                      : "identity",
     );
   if (err instanceof GithubHttpError) {
     if (
@@ -680,6 +774,7 @@ export function watchGithubBatch(
    * caller unchanged and the request stays unsent. An answer that arrives
    * once the batch is cancelled is refused. A guard is not rerun on the
    * answer: a cooldown that starts while it is in flight does not discard it.
+   * A throw `own` claims (the caller's own callback's) also arrives unchanged.
    */
   const dispatch = async <T>(
     config: GithubApiConfig,
@@ -687,6 +782,7 @@ export function watchGithubBatch(
     what: WatchGithubRead,
     send: (guard: () => void) => Promise<T>,
     demand?: () => void,
+    own?: (error: unknown) => boolean,
   ): Promise<T> => {
     let refused: { error: unknown } | undefined;
     const guard = () => {
@@ -705,7 +801,7 @@ export function watchGithubBatch(
     try {
       result = await send(guard);
     } catch (err) {
-      if (refused && err === refused.error) throw err;
+      if ((refused && err === refused.error) || own?.(err)) throw err;
       const error = classify(err, config, signal, what);
       // A failure of a check that is no longer current reports why it is not.
       if (error.kind !== "account" && error.kind !== "aborted") assertCurrent();
@@ -762,6 +858,7 @@ export function watchGithubBatch(
       loginChanged: false,
       ci: new Map(),
       pulls: new WeakMap(),
+      issues: new WeakMap(),
     };
     const routeCurrent = routeFence(owner, repo, config);
     // Needed while any waiting connect needs it. Once none does, it leaves
@@ -932,7 +1029,7 @@ export function watchGithubBatch(
        */
       const provenThreadRead = async <T>(
         pull: GithubPullRequestLifecycle,
-        what: "threads" | "thread" | "prComments" | "user",
+        what: "threads" | "thread" | "prComments",
         valid: boolean,
         read: (
           proven: { number: number; nodeId: string },
@@ -947,7 +1044,23 @@ export function watchGithubBatch(
           !isGithubGraphqlNumber(proven.number)
         )
           throw new WatchGithubError("invalid");
-        const { demand } = threadOptions;
+        return guardedRead(
+          what,
+          (guard) => read(proven, guard),
+          threadOptions.demand,
+        );
+      };
+      /**
+       * One GraphQL read of this route, refused before any send once the
+       * batch is not current or `demand` throws, guarded at each send and
+       * current when it resolves; another account's answer ends the proof.
+       */
+      const guardedRead = async <T>(
+        what: "threads" | "thread" | "prComments" | "user" | "issueComments",
+        read: (guard: () => void) => Promise<T>,
+        demand: (() => void) | undefined,
+        own?: (error: unknown) => boolean,
+      ): Promise<T> => {
         assertCurrent();
         demand?.();
         try {
@@ -955,8 +1068,9 @@ export function watchGithubBatch(
             pinned,
             assertCurrent,
             what,
-            (guard) => read(proven, guard),
+            read,
             demand,
+            own,
           );
           assertCurrent();
           return result;
@@ -1109,27 +1223,31 @@ export function watchGithubBatch(
               ),
             commentOptions,
           ),
-        userAccountId: async (pull, login, userOptions) => {
+        userAccountId: async (subject, login, userOptions = {}) => {
+          // A pull request or an issue this route's checks proved, by the
+          // very object they returned: never a copy or a caller's fields.
+          const proven =
+            proof.pulls.get(subject as GithubPullRequestLifecycle) ??
+            proof.issues.get(subject as GithubIssueObservation);
           // A malformed name is the caller's, refused before any send; a
-          // pull request this batch did not prove stays `invalid`.
-          const proven = proof.pulls.get(pull);
+          // subject this batch did not prove stays `invalid`.
           if (
             proven?.repo === repoKey &&
             (typeof login !== "string" || !WATCH_USER_LOGIN.test(login))
           )
             throw new WatchGithubError("invalidUser");
-          return provenThreadRead(
-            pull,
+          if (proven?.repo !== repoKey || !isGithubGraphqlNumber(proven.number))
+            throw new WatchGithubError("invalid");
+          return guardedRead(
             "user",
-            true,
-            (_proven, guard) =>
+            (guard) =>
               githubUserAccountId(
                 pinned,
                 login,
                 binding.accountId,
                 threadReadOptions(guard),
               ),
-            userOptions,
+            userOptions.demand,
           );
         },
         async issue(number, nodeId, readOptions = {}) {
@@ -1164,11 +1282,55 @@ export function watchGithubBatch(
           assertCurrent();
           if (nodeId !== undefined && observed.nodeId !== nodeId)
             throw new WatchGithubError("issueReplaced");
-          return {
+          const issue: GithubIssueObservation = {
             number: observed.number,
             nodeId: observed.nodeId,
             state: observed.state,
           };
+          proof.issues.set(issue, {
+            repo: repoKey,
+            number: issue.number,
+            nodeId: issue.nodeId,
+          });
+          return issue;
+        },
+        async issueComments(number, nodeId, listOptions = {}) {
+          if (!isGithubGraphqlNumber(number) || !isGithubThreadId(nodeId))
+            throw new WatchGithubError("invalidIssue");
+          const { demand, observe } = listOptions;
+          let observed = false;
+          let observerThrew: { error: unknown } | undefined;
+          // The collector calls this once, for the first page, after its
+          // envelope, account and pin are proven; the batch must still be
+          // current before the caller hears of it.
+          const onFirstIssue = (issue: GithubIssueObservation) => {
+            assertCurrent();
+            if (!observe || observed) return;
+            observed = true;
+            try {
+              observe({
+                number: issue.number,
+                nodeId: issue.nodeId,
+                state: issue.state,
+              });
+            } catch (error) {
+              observerThrew = { error };
+              throw error;
+            }
+          };
+          return guardedRead(
+            "issueComments",
+            (guard) =>
+              githubIssueComments(
+                pinned,
+                { owner, repo, number, nodeId },
+                threadReadOptions(guard),
+                onFirstIssue,
+              ),
+            demand,
+            (error) =>
+              observerThrew !== undefined && error === observerThrew.error,
+          );
         },
       };
     },

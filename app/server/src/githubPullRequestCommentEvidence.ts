@@ -15,7 +15,9 @@
  * be unique. More than 1,000 comments refuse the list on the first page.
  * The pages are separate reads, not one snapshot: a comment created, deleted
  * or hidden between two of them makes the pages disagree and refuses the
- * list, or is simply seen or not seen by this walk.
+ * list, or is simply seen or not seen by this walk. An issue's comment list
+ * (`githubIssueCommentEvidence.ts`) walks its connection by the same rules
+ * (`collectGithubCommentConnection`), with its own owner checks and refusals.
  *
  * Only GitHub's own `Bot` type makes an author a bot, never a login pattern;
  * a User's automation is a User. A missing author (a deleted account) or a
@@ -38,8 +40,8 @@ import {
   type GithubThreadTarget,
 } from "./githubThreadResolutionEvidence.ts";
 
-/** At most this many general comments are read. */
-const GITHUB_PULL_REQUEST_COMMENTS_MAX = 1_000;
+/** At most this many comments of one list are read. */
+const GITHUB_COMMENTS_MAX = 1_000;
 const COMMENT_PAGE_SIZE = 100;
 /** The cursor length a continuation may carry; longer is not GitHub's. */
 const CURSOR_MAX_CHARS = 512;
@@ -147,40 +149,52 @@ function commentIdOf(value: unknown): number | undefined {
  * The author of a comment node, which must carry `author` explicitly: null
  * is `other`; an actor needs a type name, and a User its selected
  * `databaseId`, a positive safe integer or null (`other`). Only a User has
- * that field: another type carrying it contradicts the query.
+ * that field: another type carrying it contradicts the query. Anything else
+ * is `refuse("evidence")`.
  */
-function authorOf(node: Record<string, unknown>): GithubCommentAuthor {
-  if (!Object.hasOwn(node, "author"))
-    throw new GithubCommentRefusal("evidence");
+function authorOf(
+  node: Record<string, unknown>,
+  refuse: GithubCommentListRefuse,
+): GithubCommentAuthor {
+  if (!Object.hasOwn(node, "author")) throw refuse("evidence");
   if (node.author === null) return { kind: "other" };
   const author = record(node.author);
   const type = author?.__typename;
   if (!author || typeof type !== "string" || !TYPE_NAME.test(type))
-    throw new GithubCommentRefusal("evidence");
+    throw refuse("evidence");
   const hasId = Object.hasOwn(author, "databaseId");
   if (type !== "User") {
-    if (hasId) throw new GithubCommentRefusal("evidence");
+    if (hasId) throw refuse("evidence");
     return type === "Bot" ? { kind: "bot" } : { kind: "other" };
   }
-  if (!hasId) throw new GithubCommentRefusal("evidence");
+  if (!hasId) throw refuse("evidence");
   if (author.databaseId === null) return { kind: "other" };
-  if (!positiveSafe(author.databaseId))
-    throw new GithubCommentRefusal("evidence");
+  if (!positiveSafe(author.databaseId)) throw refuse("evidence");
   return { kind: "user", accountId: author.databaseId };
 }
 
-function commentOf(value: unknown): GithubPullRequestComment {
+function commentOf(
+  value: unknown,
+  refuse: GithubCommentListRefuse,
+): GithubPullRequestComment {
   const node = record(value);
-  if (!node) throw new GithubCommentRefusal("evidence");
+  if (!node) throw refuse("evidence");
   const id = commentIdOf(node.fullDatabaseId);
   const createdAt =
     typeof node.createdAt === "string"
       ? githubTimestampMs(node.createdAt)
       : NaN;
   if (id === undefined || !Number.isSafeInteger(createdAt) || createdAt < 0)
-    throw new GithubCommentRefusal("evidence");
-  return { id, createdAt, author: authorOf(node) };
+    throw refuse("evidence");
+  return { id, createdAt, author: authorOf(node, refuse) };
 }
+
+/**
+ * Who refuses a comment list's own evidence: a page that does not prove the
+ * list (`evidence`) or a list longer than a read takes (`size`). Each list
+ * refuses with its own error type.
+ */
+export type GithubCommentListRefuse = (kind: "evidence" | "size") => Error;
 
 /** One page of the list, as `readPage` returns its `data`. */
 interface CommentPage {
@@ -190,34 +204,22 @@ interface CommentPage {
   nodes: unknown[];
 }
 
-function pageOf(
-  data: Record<string, unknown>,
-  target: GithubThreadTarget,
+/** One `comments` connection, its owner already proven by the caller. */
+function connectionPageOf(
+  connection: unknown,
+  refuse: GithubCommentListRefuse,
 ): CommentPage {
-  const refuse = () => new GithubCommentRefusal("evidence");
-  const repository = record(data.repository);
-  if (
-    !repository ||
-    typeof repository.nameWithOwner !== "string" ||
-    repository.nameWithOwner.toLowerCase() !==
-      `${target.owner}/${target.repo}`.toLowerCase()
-  )
-    throw refuse();
-  const pull = record(repository.pullRequest);
-  if (!pull || pull.id !== target.nodeId || pull.number !== target.number)
-    throw refuse();
-  const list = record(pull.comments);
+  const list = record(connection);
   const info = list ? record(list.pageInfo) : undefined;
-  if (!list || !info) throw refuse();
+  if (!list || !info) throw refuse("evidence");
   const total = list.totalCount;
   if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0)
-    throw refuse();
+    throw refuse("evidence");
   // Over the bound: refuse before reading anything of it.
-  if (total > GITHUB_PULL_REQUEST_COMMENTS_MAX)
-    throw new GithubCommentRefusal("size");
+  if (total > GITHUB_COMMENTS_MAX) throw refuse("size");
   if (typeof info.hasNextPage !== "boolean" || !Array.isArray(list.nodes))
-    throw refuse();
-  if (list.nodes.length > COMMENT_PAGE_SIZE) throw refuse();
+    throw refuse("evidence");
+  if (list.nodes.length > COMMENT_PAGE_SIZE) throw refuse("evidence");
   return {
     total,
     hasNextPage: info.hasNextPage,
@@ -227,44 +229,47 @@ function pageOf(
 }
 
 /**
- * Every general comment of `target`, in GitHub's order, read with
- * `readPage` (its `after`: null, then each page's end cursor) one page at a
- * time, at most ten. A failure, refusal or throw of `readPage` leaves every
- * later page unsent and reaches the caller unchanged. Each page must name
- * the repository (ignoring case), pull request number and node ID of
- * `target`, the first page's total, exactly as many comments as that total
- * leaves (at most 100), a `hasNextPage` that says whether any are left, and
- * for a continuation a nonblank cursor of at most 512 characters not seen
- * before; a duplicate or malformed comment refuses it (`evidence`), as does
- * any other page. More than 1,000 comments refuse it on the first page
- * (`size`). The list ends where the total does, a multiple of 100 included,
- * so no eleventh page is ever read.
+ * Every comment of one `comments(first: 100, after: $after)` connection, in
+ * GitHub's order, read with `readPage` (its `after`: null, then each page's
+ * end cursor) one page at a time, at most ten. `connectionOf` proves each
+ * page's owner (its repository, number and node) and returns the page's
+ * connection, or throws: its throw, like a failure, refusal or throw of
+ * `readPage`, leaves every later page unsent and reaches the caller
+ * unchanged. Each page must carry the first page's total, exactly as many
+ * comments as that total leaves (at most 100), a `hasNextPage` that says
+ * whether any are left, and for a continuation a nonblank cursor of at most
+ * 512 characters not seen before; a duplicate or malformed comment refuses
+ * the list (`refuse("evidence")`), as does any other page. More than 1,000
+ * comments refuse it on the first page (`refuse("size")`). The list ends
+ * where the total does, a multiple of 100 included, so no eleventh page is
+ * ever read.
  */
-export async function collectGithubPullRequestComments(
+export async function collectGithubCommentConnection(
   readPage: (after: string | null) => Promise<Record<string, unknown>>,
-  target: GithubThreadTarget,
+  connectionOf: (data: Record<string, unknown>) => unknown,
+  refuse: GithubCommentListRefuse,
 ): Promise<GithubPullRequestComment[]> {
-  const refuse = () => new GithubCommentRefusal("evidence");
   const comments: GithubPullRequestComment[] = [];
   const ids = new Set<number>();
   const cursors = new Set<string>();
   let total: number | undefined;
   let after: string | null = null;
-  const pagesMax = GITHUB_PULL_REQUEST_COMMENTS_MAX / COMMENT_PAGE_SIZE;
+  const pagesMax = GITHUB_COMMENTS_MAX / COMMENT_PAGE_SIZE;
   for (let read = 0; read < pagesMax; read++) {
-    const page = pageOf(await readPage(after), target);
-    if (total !== undefined && page.total !== total) throw refuse();
+    const page = connectionPageOf(connectionOf(await readPage(after)), refuse);
+    if (total !== undefined && page.total !== total) throw refuse("evidence");
     total = page.total;
     const left = total - comments.length;
-    if (page.nodes.length !== Math.min(COMMENT_PAGE_SIZE, left)) throw refuse();
+    if (page.nodes.length !== Math.min(COMMENT_PAGE_SIZE, left))
+      throw refuse("evidence");
     for (const node of page.nodes) {
-      const comment = commentOf(node);
-      if (ids.has(comment.id)) throw refuse();
+      const comment = commentOf(node, refuse);
+      if (ids.has(comment.id)) throw refuse("evidence");
       ids.add(comment.id);
       comments.push(comment);
     }
     const more = comments.length < total;
-    if (page.hasNextPage !== more) throw refuse();
+    if (page.hasNextPage !== more) throw refuse("evidence");
     if (!more) return comments;
     const cursor = page.endCursor;
     if (
@@ -273,13 +278,47 @@ export async function collectGithubPullRequestComments(
       cursor.length > CURSOR_MAX_CHARS ||
       cursors.has(cursor)
     )
-      throw refuse();
+      throw refuse("evidence");
     cursors.add(cursor);
     after = cursor;
   }
   // Ten full pages already cover the bound; a list still going on is no
   // list a total of at most 1,000 allows.
-  throw refuse();
+  throw refuse("evidence");
+}
+
+const pullRequestListRefuse: GithubCommentListRefuse = (kind) =>
+  new GithubCommentRefusal(kind);
+
+/**
+ * Every general comment of `target`, read and checked as
+ * {@link collectGithubCommentConnection} reads one connection. Each page
+ * must also name the repository (ignoring case), pull request number and
+ * node ID of `target`; any other page refuses the list (`evidence`).
+ */
+export async function collectGithubPullRequestComments(
+  readPage: (after: string | null) => Promise<Record<string, unknown>>,
+  target: GithubThreadTarget,
+): Promise<GithubPullRequestComment[]> {
+  return collectGithubCommentConnection(
+    readPage,
+    (data) => {
+      const refuse = () => new GithubCommentRefusal("evidence");
+      const repository = record(data.repository);
+      if (
+        !repository ||
+        typeof repository.nameWithOwner !== "string" ||
+        repository.nameWithOwner.toLowerCase() !==
+          `${target.owner}/${target.repo}`.toLowerCase()
+      )
+        throw refuse();
+      const pull = record(repository.pullRequest);
+      if (!pull || pull.id !== target.nodeId || pull.number !== target.number)
+        throw refuse();
+      return pull.comments;
+    },
+    pullRequestListRefuse,
+  );
 }
 
 /**

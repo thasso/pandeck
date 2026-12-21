@@ -273,7 +273,27 @@ asking only the type, node ID, number, state and repository. It adds no route,
 gateway policy or forwarded header. A number that names a pull request is
 refused from the type alone, never read as one. An issue Watch
 ([GitHub issue state](watches.md#github-issue-state)) reads only this and
-`GET /user`, and never writes to GitHub.
+`GET /user`, and never writes to GitHub. The issue comment read
+(`githubIssueComments` in `gitHosting.ts`) is one more `graphql.query`
+repository read on the same lane: the same `issueOrPullRequest` by number and
+issue proof fields, plus `comments(first:100, after:…)` asking per comment only
+its numeric ID, creation time and author type, and a User's numeric account ID.
+No text, title, login, URL or timeline. It reads by the validated number and the
+issue's exact node ID from an earlier proof, at most ten pages of 100, and
+counts only a whole list: every page must prove that same open or closed issue
+node, with one total, exact page lengths, fresh cursors and unique IDs. More
+than 1,000 comments are refused on the first page; a pull request number, a
+moved issue, another node or any answer with GraphQL errors, partial data
+included, proves nothing. Only GitHub's `Bot` type is a bot; a missing author or
+another actor type is neither a User nor a Bot. The first page's proven state is
+handed to the caller once, so one list can also serve an issue state check; a
+later page's failure does not take it back. A username lookup for an issue uses
+the issue a setup read proved, through the same `graphql.watchUser` document. It
+adds no route, gateway policy or forwarded header, and never writes to GitHub.
+An issue comment Watch
+([GitHub issue comments](watches.md#github-issue-comments)) reads only these,
+`GET /user` and the issue state read, looks a username up only while it is
+proposed and created, and never writes to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
