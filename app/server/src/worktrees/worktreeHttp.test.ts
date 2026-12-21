@@ -47,6 +47,10 @@ const { pullRequestCardStore } = await import("../db/pullRequestCardStore.ts");
 const { beginCleanupAssessmentEvidence } =
   await import("./worktreeCleanupAssessment.ts");
 const { getDb } = await import("../db/index.ts");
+const { raceAbort } = await import("../httpRetry.ts");
+const { scriptWorkerAnswersForTests } =
+  await import("../test/workerAnswers.ts");
+const { FILE_METHODS } = await import("../workerProtocol/fileMethods.ts");
 const { runOneShot, NoHelperModelError } =
   await import("../harnesses/oneShot.ts");
 const { EnterpriseAccountRequiredError } =
@@ -583,6 +587,70 @@ test("routes linked Task context and discards an outcome if the shared title cha
   assert.equal(model.mock.calls.length, 1);
   assert.equal((await postJson(f.assess, request)).status, 409);
 });
+
+test.each(["before", "after"] as const)(
+  "a verification timeout %s the model frees this checkout's slot before the Worker replies",
+  async (phase) => {
+    const f = assessmentCheckout(`assess-verification-${phase}`);
+    const { request } = await getEvidence(f.report);
+    const model = vi.mocked(runOneShot).mockReset();
+    const gate = { open: phase === "before" };
+    if (phase === "after")
+      model.mockImplementationOnce(async () => {
+        gate.open = true;
+        return unknownChoice;
+      });
+    const reached = deferred<void>();
+    const release = deferred<void>();
+    const answered = deferred<void>();
+    const deadline = new AbortController();
+    const actual = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms) =>
+        ms === 3000 && gate.open ? deadline.signal : actual(ms),
+      );
+    const script = scriptWorkerAnswersForTests(FILE_METHODS.realpath, [
+      {
+        gate,
+        match: ({ path }) => path === join(repoPath, ".git"),
+        times: 1,
+        action: {
+          answer: async () => {
+            reached.resolve();
+            await release.promise;
+            answered.resolve();
+            throw new Error("Synthetic late verifier failure");
+          },
+        },
+      },
+    ]);
+    let replied = false;
+    void answered.promise.then(() => {
+      replied = true;
+    });
+    const pending = postJson(f.assess, request);
+    try {
+      await raceAbort(reached.promise, actual(1500));
+      deadline.abort();
+      const result = await raceAbort(pending, actual(1000));
+      assert.equal(result.status, 409);
+      assert.equal(replied, false);
+      assert.equal(model.mock.calls.length, phase === "after" ? 1 : 0);
+      timeout.mockRestore();
+      assert.equal((await postJson(f.assess, request)).status, 409);
+      const refreshed = await getEvidence(f.report);
+      model.mockResolvedValueOnce(unknownChoice);
+      assert.equal((await postJson(f.assess, refreshed.request)).status, 200);
+      assert.equal(replied, false);
+    } finally {
+      release.resolve();
+      timeout.mockRestore();
+      script.disarm();
+      await pending;
+    }
+  },
+);
 
 test("pending assessments are bounded and discarded on recheck, checkout changes or removal", async () => {
   const model = vi.mocked(runOneShot).mockReset();

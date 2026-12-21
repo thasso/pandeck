@@ -517,6 +517,80 @@ it("rejects mismatched and delayed answers after the checkout changes", async ()
   expect(host.textContent).not.toContain("Remove worktree…");
 });
 
+it.each([-90_000, 0, 90_000])(
+  "counts report latency without comparing server and browser clocks (server offset %i ms)",
+  async (serverOffset) => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+    });
+    const checkedAt = Date.now() + serverOffset;
+    await show();
+    await act(async () => vi.advanceTimersByTime(10_000));
+    await answer(0, { ...report(), checkedAt });
+    await act(async () => vi.advanceTimersByTime(0));
+    expect(button("Remove worktree…").disabled).toBe(false);
+    expect(button("Ask AI to assess").disabled).toBe(false);
+    await act(async () => vi.advanceTimersByTime(49_999));
+    expect(button("Remove worktree…").disabled).toBe(false);
+    await act(async () => vi.advanceTimersByTime(1));
+    expect(button("Remove worktree…").disabled).toBe(true);
+    expect(requests).toHaveLength(1);
+    await act(async () => button("Recheck").click());
+    await answer(1, {
+      ...report(),
+      checkedAt: Date.now() + serverOffset,
+      evidenceId: "next-check",
+    });
+    await act(async () => vi.advanceTimersByTime(0));
+    expect(button("Remove worktree…").disabled).toBe(false);
+  },
+);
+
+it("does not offer stale actions when the browser request takes its entire budget", async () => {
+  vi.useFakeTimers({
+    toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+  });
+  const checkedAt = Date.now() + 90_000;
+  await show();
+  await act(async () => vi.advanceTimersByTime(60_000));
+  await answer(0, { ...report(), checkedAt });
+  expect(host.textContent).toContain("Showing earlier evidence");
+  expect(button("Remove worktree…").disabled).toBe(true);
+  expect(host.textContent).not.toContain("Ask AI to assess");
+});
+
+it.each(["before", "after"] as const)(
+  "handles assessment receipt just %s expiry even if the device wall clock jumps",
+  async (receipt) => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+    });
+    await show();
+    await answer(0, report());
+    await runAssessment();
+    await act(async () => vi.advanceTimersByTime(59_999));
+    vi.setSystemTime(Date.now() + (receipt === "before" ? 90_000 : -90_000));
+    // Force the late-response path before the expiry timer gets its next turn.
+    const clock =
+      receipt === "after"
+        ? vi.spyOn(performance, "now").mockReturnValue(60_001)
+        : undefined;
+    try {
+      await answer(1, assessment);
+    } finally {
+      clock?.mockRestore();
+    }
+    expect(host.textContent?.includes("AI assessment: Keep the checkout")).toBe(
+      receipt === "before",
+    );
+    await act(async () => vi.advanceTimersByTime(1));
+    expect(host.textContent?.includes("Outdated assessment")).toBe(
+      receipt === "before",
+    );
+    expect(button("Remove worktree…").disabled).toBe(true);
+  },
+);
+
 it("expires the report without polling and does not reopen removal until rechecked", async () => {
   vi.useFakeTimers();
   await show();

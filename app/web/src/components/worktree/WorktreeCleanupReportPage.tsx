@@ -11,7 +11,6 @@ import type {
   SessionListItem,
   WorktreeCleanupReport,
 } from "@assistant/shared";
-import { CLEANUP_REPORT_MAX_AGE_MS } from "@assistant/shared";
 import {
   pullRequestPath,
   taskPath,
@@ -23,6 +22,7 @@ import {
   dataOf,
   errorOf,
   isPending,
+  mapData,
   type LoadState,
 } from "../../lib/loadState.ts";
 import { sessionPath } from "../../lib/sessionRoutes.ts";
@@ -970,7 +970,7 @@ interface PageProps {
   worktreeId: string;
   state: LoadState<WorktreeCleanupReport>;
   stale?: boolean;
-  expiresAt?: number | undefined;
+  deadline?: number | undefined;
   clockExpired?: boolean;
   advisory?: string | undefined;
   inventoryStatus?: ReactNode;
@@ -988,7 +988,7 @@ export function WorktreeCleanupReportPage({
   worktreeId,
   state,
   stale = false,
-  expiresAt,
+  deadline,
   clockExpired = false,
   advisory,
   inventoryStatus,
@@ -1082,7 +1082,7 @@ export function WorktreeCleanupReportPage({
                   key={`${worktreeId}:${report.evidenceId ?? report.checkedAt}:${assessmentInvalid}`}
                   worktreeId={worktreeId}
                   evidenceId={assessmentInvalid ? undefined : report.evidenceId}
-                  expiresAt={expiresAt}
+                  deadline={deadline}
                   expired={!assessmentInvalid && clockExpired}
                   onRun={onAssess}
                   onRecheck={onReload}
@@ -1130,7 +1130,7 @@ interface ScreenProps extends Omit<
   PageProps,
   | "state"
   | "stale"
-  | "expiresAt"
+  | "deadline"
   | "clockExpired"
   | "onReload"
   | "removal"
@@ -1156,11 +1156,9 @@ export function WorktreeCleanupReportScreen({
     props.worktreeId,
     fetchWorktreeCleanupReport,
   );
-  const data = dataOf(state);
-  const checkedAt = data?.checkedAt;
-  const [expiredAt, markExpiry] = useState<number>();
-  const expiresAt =
-    checkedAt === undefined ? undefined : checkedAt + CLEANUP_REPORT_MAX_AGE_MS;
+  const loaded = dataOf(state);
+  const data = loaded?.report;
+  const [expiredReport, markExpiry] = useState<typeof loaded>();
   const [obsoleteEvidence, setObsoleteEvidence] = useState<string>();
   const evidenceId = data?.status === "inspected" ? data.evidenceId : undefined;
   const changedHead =
@@ -1181,13 +1179,13 @@ export function WorktreeCleanupReportScreen({
     if (registryMarker !== "loading") reload();
   }, [registryMarker, reload]);
   useEffect(() => {
-    if (expiresAt === undefined) return;
+    if (!loaded || loaded.expiredOnReceipt) return;
     const timer = setTimeout(
-      () => markExpiry(expiresAt),
-      Math.min(CLEANUP_REPORT_MAX_AGE_MS, Math.max(0, expiresAt - Date.now())),
+      () => markExpiry(loaded),
+      Math.max(0, Math.ceil(loaded.deadline - performance.now())),
     );
     return () => clearTimeout(timer);
-  }, [expiresAt]);
+  }, [loaded]);
   const recheck = () => {
     if (evidenceId) setObsoleteEvidence(evidenceId);
     reload();
@@ -1195,10 +1193,12 @@ export function WorktreeCleanupReportScreen({
   return (
     <WorktreeCleanupReportPage
       {...props}
-      state={state}
+      state={mapData(state, ({ report }) => report)}
       stale={invalidated}
-      expiresAt={expiresAt}
-      clockExpired={expiredAt !== undefined && expiredAt === expiresAt}
+      deadline={loaded?.deadline}
+      clockExpired={
+        !!loaded && (loaded.expiredOnReceipt || expiredReport === loaded)
+      }
       onReload={recheck}
       onAssess={fetchCleanupAssessment}
       assessmentObsolete={

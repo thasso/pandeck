@@ -25,6 +25,7 @@ process.env.ASSISTANT_BACKGROUND_FETCH = "0";
 const { inspectWorktreeCleanup, CleanupReportBusyError } =
   await import("./worktreeCleanupReport.ts");
 const { preflightWorktreeCleanup } = await import("./worktreeCleanup.ts");
+const { CleanupReadScope } = await import("./cleanupReadScope.ts");
 const {
   insertWorktree,
   linkSessionToWorktree,
@@ -39,7 +40,7 @@ const {
   writePullRequestInventorySnapshot,
   resetPullRequestInventorySnapshotForTests,
 } = await import("../pullRequestInventorySnapshot.ts");
-const { scriptWorkerAnswersForTests } =
+const { recordServedForTests, scriptWorkerAnswersForTests } =
   await import("../test/workerAnswers.ts");
 const { FILE_METHODS } = await import("../workerProtocol/fileMethods.ts");
 
@@ -675,6 +676,354 @@ test("does not publish earlier evidence after HEAD moves during a provider read"
   ]);
   assert.equal((await inspect(f)).branchTip, next);
 });
+
+async function waitForReportTest<T>(
+  pending: Promise<T>,
+  ms: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                "Cleanup report did not settle with Worker replies held",
+              ),
+            ),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test.each(["cancelled", "deadline"] as const)(
+  "releases report slots while two checkout identity probes are still held (%s)",
+  async (ending) => {
+    const stalled = [fixture(`${ending}-alpha`), fixture(`${ending}-beta`)];
+    const healthy = fixture(`${ending}-healthy`);
+    const release = deferred<void>();
+    const reached = deferred<void>();
+    const handled = deferred<void>();
+    let entered = 0;
+    let completed = 0;
+    const blocker = new AbortController();
+    const origin = vi.fn(async () => null);
+    const capture = vi.fn(() => "must-not-capture");
+    const script = scriptWorkerAnswersForTests(FILE_METHODS.realpath, [
+      {
+        match: ({ path }) => stalled.some((f) => path === join(f.root, ".git")),
+        times: 2,
+        action: {
+          answer: async (payload, signal, real) => {
+            const index = ++entered;
+            if (index === 2) reached.resolve();
+            await release.promise;
+            try {
+              if (index === 2) throw new Error("Synthetic late Worker failure");
+              return await real(payload, signal);
+            } finally {
+              if (++completed === 2) handled.resolve();
+            }
+          },
+        },
+      },
+    ]);
+    const outcomes = Promise.allSettled(
+      stalled.map((f) =>
+        inspectWorktreeCleanup(f.id, blocker.signal, origin, capture),
+      ),
+    );
+    try {
+      await waitForReportTest(reached.promise, 1500);
+      if (ending === "cancelled") blocker.abort();
+      const completedReports = await waitForReportTest(
+        outcomes,
+        ending === "cancelled" ? 400 : 4000,
+      );
+      assert.equal(completed, 0);
+      for (const result of completedReports) {
+        if (ending === "cancelled") assert.equal(result.status, "rejected");
+        else {
+          assert.equal(result.status, "fulfilled");
+          assert.equal(result.value.status, "inspected");
+          assert.equal(result.value.checkout, "unknown");
+          assert.equal(result.value.preservation, "unknown");
+          assert.equal(result.value.content, undefined);
+        }
+      }
+      assert.equal(capture.mock.calls.length, 0);
+      assert.equal((await inspect(healthy)).checkout, "on-branch");
+      assert.equal(completed, 0);
+    } finally {
+      release.resolve();
+      script.disarm();
+      if (entered === 2) await handled.promise;
+      await outcomes;
+    }
+  },
+  7500,
+);
+
+test("abandoned cleanup probes occupy their separate budget until their real replies", async () => {
+  const held = deferred<void>();
+  const scope = new CleanupReadScope();
+  const read = vi.fn(() => held.promise);
+  try {
+    for (let i = 0; i < 32; i += 1) {
+      const client = new AbortController();
+      const pending = scope.wait(client.signal, read);
+      client.abort();
+      await assert.rejects(pending);
+    }
+    const next = new CleanupReadScope();
+    const live = new AbortController();
+    await assert.rejects(next.wait(live.signal, read), /probes are busy/);
+    assert.equal(next.incomplete, true);
+    assert.equal(read.mock.calls.length, 32);
+    held.resolve();
+    await held.promise;
+    await next.wait(live.signal, read);
+    assert.equal(read.mock.calls.length, 33);
+  } finally {
+    held.resolve();
+    await held.promise;
+  }
+});
+
+function controlReportDeadline(ms: number, skip = 0) {
+  const deadline = new AbortController();
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  const timeout = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((duration) =>
+      duration === ms && skip-- === 0 ? deadline.signal : real(duration),
+    );
+  return {
+    expire: () => deadline.abort(),
+    restore: () => timeout.mockRestore(),
+  };
+}
+
+test("an incomplete final identity check discards earlier Git proof but keeps the PR observation", async () => {
+  const f = fixture("final-identity-stall");
+  card(f, f.tip);
+  const reached = deferred<void>();
+  const release = deferred<void>();
+  const deadline = controlReportDeadline(3000, 1);
+  const script = scriptWorkerAnswersForTests(FILE_METHODS.realpath, [
+    {
+      match: ({ path }) => path === join(f.root, ".git"),
+      // Initial checkout: the main and linked checkout agree on the common path.
+      skip: 2,
+      times: 1,
+      action: {
+        answer: async (payload, signal, real) => {
+          reached.resolve();
+          await release.promise;
+          return real(payload, signal);
+        },
+      },
+    },
+  ]);
+  const capture = vi.fn(() => "must-not-capture");
+  const pending = inspectWorktreeCleanup(
+    f.id,
+    undefined,
+    provider(f.tip).resolve,
+    capture,
+  );
+  try {
+    await waitForReportTest(reached.promise, 1500);
+    deadline.expire();
+    const result = await waitForReportTest(pending, 1000);
+    assert.equal(result.status, "inspected");
+    assert.equal(result.checkout, "unknown");
+    assert.equal(result.preservation, "unknown");
+    assert.equal(result.content, undefined);
+    assert.equal(
+      result.details.pullRequests.sample[0]?.current?.state,
+      "merged",
+    );
+    assert.equal(result.details.pullRequests.sample[0]?.delivered, undefined);
+    assert.equal(capture.mock.calls.length, 0);
+  } finally {
+    release.resolve();
+    script.disarm();
+    deadline.restore();
+    await pending;
+  }
+});
+
+test("a held nested directory read preserves verified checkout identity without reporting clean files", async () => {
+  const f = fixture("nested-content-stall");
+  const sub = join(f.path, "vendor");
+  git(f.path, "update-index", "--add", "--cacheinfo", `160000,${f.tip},vendor`);
+  mkdirSync(sub);
+  writeFileSync(join(sub, "scratch.txt"), "not accounted for by Git\n");
+  const reached = deferred<void>();
+  const release = deferred<void>();
+  const deadline = controlReportDeadline(6500);
+  const script = scriptWorkerAnswersForTests(FILE_METHODS.readdir, [
+    {
+      match: ({ path }) => path === sub,
+      times: 1,
+      action: {
+        answer: async (payload, signal, real) => {
+          reached.resolve();
+          await release.promise;
+          return real(payload, signal);
+        },
+      },
+    },
+  ]);
+  const capture = vi.fn(() => "must-not-capture");
+  const pending = inspectWorktreeCleanup(
+    f.id,
+    undefined,
+    async () => null,
+    capture,
+  );
+  try {
+    await waitForReportTest(reached.promise, 1500);
+    deadline.expire();
+    const result = await waitForReportTest(pending, 1000);
+    assert.equal(result.status, "inspected");
+    assert.equal(result.checkout, "on-branch");
+    assert.equal(result.content?.unaccounted.partial, true);
+    assert.equal(result.content?.ignored.partial, true);
+    assert.equal(capture.mock.calls.length, 0);
+  } finally {
+    release.resolve();
+    script.disarm();
+    deadline.restore();
+    await pending;
+  }
+});
+
+test("an alternate storage open after timeout closes its handle without reading bytes", async () => {
+  const f = fixture("late-alternate-open");
+  const remote = bareRemote(f);
+  const alternate = join(remote, "objects/info/alternates");
+  writeFileSync(alternate, `${join(f.root, ".git/objects")}\n`);
+  const release = deferred<void>();
+  const reached = deferred<void>();
+  const deadline = controlReportDeadline(4500);
+  const script = scriptWorkerAnswersForTests(FILE_METHODS.open, [
+    {
+      match: ({ path }) => path === alternate,
+      times: 1,
+      action: {
+        answer: async (payload, signal, real) => {
+          reached.resolve();
+          await release.promise;
+          return real(payload, signal);
+        },
+      },
+    },
+  ]);
+  const capture = vi.fn(() => "must-not-capture");
+  const pending = inspectWorktreeCleanup(
+    f.id,
+    undefined,
+    async () => null,
+    capture,
+  );
+  try {
+    await waitForReportTest(reached.promise, 1500);
+    deadline.expire();
+    const result = await waitForReportTest(pending, 1000);
+    assert.equal(result.status, "inspected");
+    assert.equal(result.checkout, "on-branch");
+    assert.equal(result.remotes?.sample[0]?.state, "unreachable");
+    assert.equal(capture.mock.calls.length, 0);
+    const served = recordServedForTests([FILE_METHODS.read]);
+    const closed = deferred<void>();
+    const onClose = scriptWorkerAnswersForTests(FILE_METHODS.close, [
+      {
+        match: () => true,
+        times: 1,
+        action: {
+          answer: async (payload, signal, real) => {
+            try {
+              return await real(payload, signal);
+            } finally {
+              closed.resolve();
+            }
+          },
+        },
+      },
+    ]);
+    try {
+      release.resolve();
+      await waitForReportTest(closed.promise, 1000);
+      assert.deepEqual(served.pathsOf(FILE_METHODS.read), []);
+    } finally {
+      onClose.disarm();
+      served.stop();
+    }
+  } finally {
+    release.resolve();
+    script.disarm();
+    deadline.restore();
+    await pending;
+  }
+});
+
+test.each(["resolver", "detail"] as const)(
+  "preserves the prior PR observation when its %s times out, ignoring the late reply",
+  async (phase) => {
+    const f = fixture(`provider-stall-${phase}`);
+    card(f, f.tip);
+    const reached = deferred<void>();
+    const release = deferred<void>();
+    const finished = deferred<void>();
+    const deadline = controlReportDeadline(4500);
+    const pr = provider(f.tip);
+    const original = pr.read.getMockImplementation()!;
+    if (phase === "detail")
+      pr.read.mockImplementationOnce(async () => {
+        reached.resolve();
+        await release.promise;
+        const answer = await original();
+        finished.resolve();
+        return answer;
+      });
+    const pending = inspectWorktreeCleanup(f.id, undefined, async () => {
+      if (phase === "resolver") {
+        reached.resolve();
+        await release.promise;
+        finished.resolve();
+      }
+      return pr.resolve();
+    });
+    try {
+      await waitForReportTest(reached.promise, 1500);
+      deadline.expire();
+      const result = await waitForReportTest(pending, 1000);
+      assert.equal(result.status, "inspected");
+      assert.equal(result.checkout, "on-branch");
+      const prior = result.details.pullRequests.sample[0];
+      assert.equal(prior?.state, "merged");
+      assert.equal(prior?.currentUnavailable, true);
+      const serialized = JSON.stringify(result);
+      release.resolve();
+      await finished.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(JSON.stringify(result), serialized);
+      assert.equal(pr.read.mock.calls.length, phase === "detail" ? 1 : 0);
+    } finally {
+      release.resolve();
+      deadline.restore();
+      await pending;
+    }
+  },
+);
 
 test("bounds overlapping reads and withholds an answer when removed mid-check", async () => {
   const f = fixture("removed-race");

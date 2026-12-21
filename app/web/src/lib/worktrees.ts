@@ -39,6 +39,7 @@ import type {
   SessionListItem,
   TaskSummary,
 } from "@assistant/shared";
+import { CLEANUP_REPORT_MAX_AGE_MS } from "@assistant/shared";
 import { authHeaders, serverHttpOrigin, withToken } from "./serverOrigin.ts";
 
 async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -230,7 +231,10 @@ export function fetchWorktreeCleanup(): Promise<WorktreeCleanupResponse> {
 export async function fetchWorktreeCleanupReport(
   worktreeId: string,
   signal: AbortSignal,
-): Promise<WorktreeCleanupReport> {
+) {
+  // Count the whole browser request, including transit and parsing, against
+  // the server's budget. Its wall-clock timestamp is for display, not expiry.
+  const deadline = performance.now() + CLEANUP_REPORT_MAX_AGE_MS;
   const report = await getJson<WorktreeCleanupReport>(
     `/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup-report`,
     signal,
@@ -240,7 +244,7 @@ export async function fetchWorktreeCleanupReport(
     !["unavailable", "changed", "inspected"].includes(report.status)
   )
     throw new Error("This reply did not contain the requested cleanup report.");
-  return report;
+  return { report, deadline, expiredOnReceipt: performance.now() >= deadline };
 }
 
 /** Create a pull request for the worktree branch against its base. */

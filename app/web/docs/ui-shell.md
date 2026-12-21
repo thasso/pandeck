@@ -895,10 +895,13 @@ destructive action. There is no bulk action.
 editor without submitting; only **Run assessment** or **Retry assessment** sends
 it. The answer shows the question, what the stored records support about work
 completion, and the checkout check's separate limits. It never enters the
-factual verdict or removal dialog. When only the clock expires, an answer
-already received stays readable with an outdated warning and no rerun. A late
-answer, recheck, navigation, removal or a known change in the checkout or tip
-clears the advice. A provider or model failure does not replace the report.
+factual verdict or removal dialog. The browser counts freshness from the start
+of the report request with its elapsed-time clock. Waiting for the report uses
+part of the budget; the server's displayed timestamp doesn't drive expiry. When
+only the clock expires, an answer already received stays readable with an
+outdated warning and no rerun. A late answer, recheck, navigation, removal or a
+known change in the checkout or tip clears the advice. A provider or model
+failure does not replace the report.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,

@@ -7,6 +7,7 @@ import { assertWorktreeNotBeingRemoved } from "../db/worktreeAdmission.ts";
 import { sourceRequiresEnterprise } from "../sessionEnterprise.ts";
 import { getWorktree, type WorktreeRow } from "../db/worktreeStore.ts";
 import { hostingProviderForRepo } from "../gitHosting.ts";
+import { CleanupReadScope } from "./cleanupReadScope.ts";
 import {
   cleanupReportGit,
   REPORT_GIT_ENV,
@@ -78,8 +79,9 @@ function evidenceVerifier(
   witness: string,
   requiresEnterprise: boolean,
 ) {
-  const git = cleanupReportGit(row);
   return async (signal: AbortSignal) => {
+    const scope = new CleanupReadScope();
+    const git = cleanupReportGit(row, scope);
     const cap = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
     function stillActive() {
       assertWorktreeNotBeingRemoved(row.id);
@@ -105,6 +107,7 @@ function evidenceVerifier(
               row.path,
               cap,
               REPORT_GIT_ENV,
+              scope,
             )
           : undefined,
         baseTip && before.branchTip
@@ -121,6 +124,7 @@ function evidenceVerifier(
       return (
         !!last &&
         !cap.aborted &&
+        !scope.incomplete &&
         JSON.stringify(checkout) === JSON.stringify(before) &&
         relationsMatch(last)
       );
@@ -140,6 +144,7 @@ export async function inspectWorktreeCleanup(
   providerFor = hostingProviderForRepo,
   capture?: AssessmentCapture,
 ): Promise<WorktreeCleanupReport> {
+  clientSignal?.throwIfAborted();
   const checkedAt = Date.now();
   const envelope = { worktreeId, checkedAt };
   const row =
@@ -165,8 +170,10 @@ export async function inspectWorktreeCleanup(
         // Factual inspection does not depend on helper routing.
       }
     }
-    const git = cleanupReportGit(row);
+    const scope = new CleanupReadScope();
+    const git = cleanupReportGit(row, scope);
     const before = await git.checkout(cap(3000)).catch(() => undefined);
+    clientSignal?.throwIfAborted();
     // When the folder is missing, inspect the surviving managed branch from
     // its common repository. Off-branch HEAD is displayed but not certified.
     const tip =
@@ -176,7 +183,15 @@ export async function inspectWorktreeCleanup(
     const reads = cap(6500);
     const [pullRequests, localBase, remotes, content, fullHistory] =
       await Promise.all([
-        inspectCleanupPullRequests(row, inputs, git, tip, reads, providerFor),
+        inspectCleanupPullRequests(
+          row,
+          inputs,
+          git,
+          tip,
+          reads,
+          scope,
+          providerFor,
+        ),
         tip ? git.baseRef(tip, reads).catch(() => undefined) : undefined,
         tip && before
           ? git.remotes(tip, before.common, reads).catch(() => undefined)
@@ -187,10 +202,12 @@ export async function inspectWorktreeCleanup(
               row.path,
               reads,
               REPORT_GIT_ENV,
+              scope,
             ).catch(() => undefined)
           : undefined,
         tip ? git.isFullHistory(reads).catch(() => false) : false,
       ]);
+    clientSignal?.throwIfAborted();
     const candidates = remotes?.sample.flatMap((remote) => remote.refs) ?? [];
     const comparedHeads = [
       ...new Set(
@@ -211,13 +228,17 @@ export async function inspectWorktreeCleanup(
       ]);
     }
 
+    clientSignal?.throwIfAborted();
     const verify = cap(3000);
     const [after, recheckedBase] = await Promise.all([
-      before ? git.checkout(verify).catch(() => undefined) : undefined,
+      before && before.state !== "unknown"
+        ? git.checkout(verify).catch(() => undefined)
+        : undefined,
       tip && baseTip
         ? git.baseRef(tip, verify).catch(() => undefined)
         : undefined,
     ]);
+    clientSignal?.throwIfAborted();
     const current = getWorktree(worktreeId);
     if (!current || current.status !== "active")
       return { ...envelope, status: "unavailable" };
@@ -295,6 +316,7 @@ export async function inspectWorktreeCleanup(
       requiresEnterprise !== undefined &&
       before &&
       before.state !== "unknown" &&
+      !scope.incomplete &&
       !clientSignal?.aborted
     ) {
       // All originators count, even if a session fell outside the report sample.

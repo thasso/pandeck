@@ -4,9 +4,10 @@ import type {
   CleanupReportRef,
   CleanupReportRemote,
 } from "@assistant/shared";
-import { checkoutFailureOf, checkoutFilesOn } from "../checkoutFileAccess.ts";
+import { checkoutFailureOf } from "../checkoutFileAccess.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { checkoutGitOn } from "../gitExec.ts";
+import type { CleanupReadScope } from "./cleanupReadScope.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
 import { checkWorktreeCheckout } from "./sessionCwd.ts";
 import {
@@ -40,15 +41,16 @@ export interface ReportCheckout {
 }
 
 /** Git probes for one registry-resolved checkout. File reads stay on its side. */
-export function cleanupReportGit(row: WorktreeRow) {
+export function cleanupReportGit(row: WorktreeRow, scope: CleanupReadScope) {
   const side = checkoutSideOf(row);
   const { gitReadOnlyOptionalExit, gitBoundedStdout } = checkoutGitOn(side);
-  const files = checkoutFilesOn(side);
   const root = row.mainRepoRoot;
   const branch = `refs/heads/${row.branch}`;
   const base = `refs/heads/${row.baseBranch}`;
   const run = (args: string[], signal: AbortSignal, cwd = root) =>
-    gitReadOnlyOptionalExit(args, cwd, signal, REPORT_GIT_ENV);
+    scope.wait(signal, () =>
+      gitReadOnlyOptionalExit(args, cwd, signal, REPORT_GIT_ENV),
+    );
 
   const gitDir = async (
     cwd: string,
@@ -62,10 +64,12 @@ export function cleanupReportGit(row: WorktreeRow) {
     );
     if (answer.code !== 0 || !answer.stdout.trim())
       throw new Error("Git directory unavailable");
-    return files.realpath(root, answer.stdout.trim());
+    return scope.files(side, signal).realpath(root, answer.stdout.trim());
   };
-  const identity = async (path: string) => {
-    const stat = await files.inspect(root, path, { follow: true });
+  const identity = async (path: string, signal: AbortSignal) => {
+    const stat = await scope
+      .files(side, signal)
+      .inspect(root, path, { follow: true });
     if (stat.kind !== "directory")
       throw new Error("Invalid checkout directory");
     return `${path}\0${stat.dev}:${stat.ino}`;
@@ -88,6 +92,7 @@ export function cleanupReportGit(row: WorktreeRow) {
   };
 
   async function checkout(signal: AbortSignal): Promise<ReportCheckout> {
+    const files = scope.files(side, signal);
     const common = await gitDir(root, "--git-common-dir", signal);
     const top = await run(["rev-parse", "--show-toplevel"], signal);
     if (
@@ -96,7 +101,7 @@ export function cleanupReportGit(row: WorktreeRow) {
         (await files.realpath(root, root))
     )
       throw new Error("Main repository identity unavailable");
-    const rootIdentity = await identity(common);
+    const rootIdentity = await identity(common, signal);
     const branchAlias = await run(["symbolic-ref", "--quiet", branch], signal);
     const branchTip =
       branchAlias.code === 1 ? await ref(branch, signal) : undefined;
@@ -107,7 +112,9 @@ export function cleanupReportGit(row: WorktreeRow) {
       ...(branchTip ? { branchTip } : {}),
     };
     try {
-      const checked = await checkWorktreeCheckout(row.id);
+      const checked = await scope.wait(signal, () =>
+        checkWorktreeCheckout(row.id, signal),
+      );
       if (checked.verdict === "missing-absent") {
         // A lossy exists() answer alone is not proof of absence (permissions).
         try {
@@ -124,7 +131,7 @@ export function cleanupReportGit(row: WorktreeRow) {
       if (checked.verdict !== "live" || checked.path !== row.path)
         return result;
       const physical = await files.realpath(root, row.path);
-      const checkoutIdentity = await identity(physical);
+      const checkoutIdentity = await identity(physical, signal);
       const cwdTop = await run(
         ["rev-parse", "--show-toplevel"],
         signal,
@@ -162,7 +169,7 @@ export function cleanupReportGit(row: WorktreeRow) {
         ...result,
         state:
           headRef === branch && branchTip === head ? "on-branch" : "off-branch",
-        checkoutIdentity: `${checkoutIdentity}\0${await identity(admin)}`,
+        checkoutIdentity: `${checkoutIdentity}\0${await identity(admin, signal)}`,
         head,
         ...(headRef ? { headRef } : {}),
       };
@@ -237,6 +244,7 @@ export function cleanupReportGit(row: WorktreeRow) {
       path,
       signal,
       REPORT_GIT_ENV,
+      scope,
     );
     if (storage.state !== "unresolved" && storage.common === common)
       return "self";
@@ -244,7 +252,10 @@ export function cleanupReportGit(row: WorktreeRow) {
     if (storage.state === "unresolved") return "unreachable";
     if (
       storage.alternates ||
-      storage.objects === (await files.realpath(root, join(common, "objects")))
+      storage.objects ===
+        (await scope
+          .files(side, signal)
+          .realpath(root, join(common, "objects")))
     )
       return "shared-objects";
     return undefined;
@@ -299,12 +310,8 @@ export function cleanupReportGit(row: WorktreeRow) {
           const url = await readUrl();
           const address = url.stdout.replace(/\n$/, "");
           if (url.code !== 0 || !address) return receipt;
-          const local = await localRemotePath(
-            row,
-            root,
-            address,
-            remoteSignal,
-            REPORT_GIT_ENV,
+          const local = await scope.wait(remoteSignal, () =>
+            localRemotePath(row, root, address, remoteSignal, REPORT_GIT_ENV),
           );
           if (local === null) return { ...receipt, local: true };
           if (local) {
@@ -312,12 +319,14 @@ export function cleanupReportGit(row: WorktreeRow) {
             const shared = await localIndependence(local, common, remoteSignal);
             if (shared) return { ...receipt, state: shared };
           }
-          const heads = await gitBoundedStdout(
-            ["ls-remote", "--heads", "--", name],
-            root,
-            128 * 1024,
-            remoteSignal,
-            { env: REPORT_GIT_ENV, stopWhenTruncated: true },
+          const heads = await scope.wait(remoteSignal, () =>
+            gitBoundedStdout(
+              ["ls-remote", "--heads", "--", name],
+              root,
+              128 * 1024,
+              remoteSignal,
+              { env: REPORT_GIT_ENV, stopWhenTruncated: true },
+            ),
           );
           const after = await readUrl();
           if (after.code !== 0 || after.stdout.replace(/\n$/, "") !== address)

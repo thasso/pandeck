@@ -2,6 +2,7 @@ import { dirname, isAbsolute, relative, sep } from "node:path";
 import { checkoutFailureOf, checkoutFilesOn } from "../checkoutFileAccess.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { checkoutGitOn } from "../gitExec.ts";
+import type { CleanupReadScope } from "./cleanupReadScope.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
 
 /** A local path, a network address (undefined), or an unresolved file path (null). */
@@ -74,12 +75,16 @@ export async function inspectLocalRemoteStorage(
   path: string,
   signal?: AbortSignal,
   env?: NodeJS.ProcessEnv,
+  scope?: CleanupReadScope,
 ): Promise<Storage> {
   const side = checkoutSideOf(row);
-  const files = checkoutFilesOn(side);
+  const files =
+    scope && signal ? scope.files(side, signal) : checkoutFilesOn(side);
   const { gitReadOnlyOptionalExit } = checkoutGitOn(side);
-  const run = (args: string[]) =>
-    gitReadOnlyOptionalExit(args, cwd, signal, env);
+  const run = (args: string[]) => {
+    const probe = () => gitReadOnlyOptionalExit(args, cwd, signal, env);
+    return scope && signal ? scope.wait(signal, probe) : probe();
+  };
   const real = (path: string) => files.realpath(cwd, path);
   const root = await real(row.path).catch(async (error: unknown) => {
     if (!missing(error)) throw error;

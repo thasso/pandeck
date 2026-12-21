@@ -32,6 +32,7 @@ import type {
 import { checkoutFailureOf, checkoutFilesOn } from "../checkoutFileAccess.ts";
 import { checkoutGitOn } from "../gitExec.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
+import type { CleanupReadScope } from "./cleanupReadScope.ts";
 
 /**
  * Directory names whose contents a build or install recreates. Only a WHOLE
@@ -128,10 +129,25 @@ interface GitlinkWalk {
 async function walkGitlinks(
   side: CheckoutSide,
   root: string,
-  report?: { signal: AbortSignal; env: NodeJS.ProcessEnv; walk: GitlinkWalk },
+  report?: {
+    signal: AbortSignal;
+    env: NodeJS.ProcessEnv;
+    walk: GitlinkWalk;
+    scope: CleanupReadScope;
+  },
 ): Promise<GitlinkWalk> {
   const { gitOptionalExit, gitReadOnlyOptionalExit } = checkoutGitOn(side);
-  const files = checkoutFilesOn(side);
+  const files = report
+    ? report.scope.files(side, report.signal)
+    : checkoutFilesOn(side);
+  const reportGit = (
+    args: string[],
+    path: string,
+    context: NonNullable<typeof report>,
+  ) =>
+    context.scope.wait(context.signal, () =>
+      gitReadOnlyOptionalExit(args, path, context.signal, context.env),
+    );
   const walk: GitlinkWalk = report?.walk ?? { populated: [], unaccounted: [] };
   const pending = [root];
   const visited = new Set([root]);
@@ -140,7 +156,7 @@ async function walkGitlinks(
     // `-z` so a path Git would otherwise quote still resolves on disk.
     const args = ["ls-files", "--stage", "-z"];
     const staged = report
-      ? await gitReadOnlyOptionalExit(args, dir, report.signal, report.env)
+      ? await reportGit(args, dir, report)
       : await gitOptionalExit(args, dir);
     if (staged.code !== 0 || (report && staged.stderr))
       throw new CheckoutContentUnverifiableError(
@@ -165,11 +181,10 @@ async function walkGitlinks(
           const physical = await files.realpath(root, path);
           const relativePath = relative(root, path);
           const expected = join(await files.realpath(root, root), relativePath);
-          const top = await gitReadOnlyOptionalExit(
+          const top = await reportGit(
             ["rev-parse", "--show-toplevel"],
             path,
-            report.signal,
-            report.env,
+            report,
           );
           if (
             physical !== expected ||
@@ -281,7 +296,7 @@ async function indexFlagged(
   side: CheckoutSide,
   root: string,
   listed: string,
-  signal?: AbortSignal,
+  report?: { signal: AbortSignal; scope: CleanupReadScope },
 ): Promise<string[]> {
   const flagged: string[] = [];
   let probes = 0;
@@ -290,12 +305,14 @@ async function indexFlagged(
     const tag = entry[0]!;
     const file = entry.slice(2);
     if (tag === "S" || tag === "s") {
-      if (signal && (signal.aborted || ++probes > 64))
+      if (report && ++probes > 64)
         throw new CheckoutContentUnverifiableError(
           "",
           "index flag scan limit reached",
         );
-      if (await skipWorktreeEntryPresent(side, root, join(root, file)))
+      const probe = () =>
+        skipWorktreeEntryPresent(side, root, join(root, file));
+      if (await (report ? report.scope.wait(report.signal, probe) : probe()))
         flagged.push(`${file} (skip-worktree)`);
     } else if (tag !== tag.toUpperCase())
       flagged.push(`${file} (assume-unchanged)`);
@@ -388,6 +405,7 @@ export async function inspectCleanupContent(
   path: string,
   signal: AbortSignal,
   env: NodeJS.ProcessEnv,
+  scope: CleanupReadScope,
 ): Promise<
   NonNullable<
     Extract<WorktreeCleanupReport, { status: "inspected" }>["content"]
@@ -397,7 +415,7 @@ export async function inspectCleanupContent(
   const walk: GitlinkWalk = { populated: [], unaccounted: [] };
   let partial = false;
   try {
-    await walkGitlinks(side, path, { signal, env, walk });
+    await walkGitlinks(side, path, { signal, env, walk, scope });
   } catch {
     partial = true;
   }
@@ -424,7 +442,9 @@ export async function inspectCleanupContent(
   for (const root of [path, ...walk.populated]) {
     const prefix = root === path ? "" : `${relative(path, root)}/`;
     const read = async (args: string[]) => {
-      const answer = await gitReadOnlyOptionalExit(args, root, signal, env);
+      const answer = await scope.wait(signal, () =>
+        gitReadOnlyOptionalExit(args, root, signal, env),
+      );
       if (answer.code !== 0 || answer.stderr)
         throw new Error("Incomplete git read");
       return answer.stdout;
@@ -456,7 +476,7 @@ export async function inspectCleanupContent(
         side,
         root,
         await read(["ls-files", "-v", "-z"]),
-        signal,
+        { signal, scope },
       ))
         add(content.unaccounted, `${prefix}${entry}`);
     } catch {

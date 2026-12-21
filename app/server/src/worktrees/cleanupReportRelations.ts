@@ -22,6 +22,7 @@ import {
   pullRequestIdentityThrough,
   repositoryKeyFromUrl,
 } from "../pullRequestIdentity.ts";
+import type { CleanupReadScope } from "./cleanupReadScope.ts";
 import { isCommitId, type cleanupReportGit } from "./cleanupReportGit.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
 import { mergeActive, purposeFact } from "./worktreeCleanup.ts";
@@ -305,6 +306,7 @@ export async function inspectCleanupPullRequests(
   git: ReturnType<typeof cleanupReportGit>,
   tip: string | undefined,
   signal: AbortSignal,
+  scope: CleanupReadScope,
   providerFor = hostingProviderForRepo,
 ): Promise<CleanupReportDetails["pullRequests"]> {
   const { candidates, count, partial, details, cachedOpen } = relations;
@@ -332,11 +334,8 @@ export async function inspectCleanupPullRequests(
     targets.map(async ({ result, remote, receipt }) => {
       const cap = AbortSignal.any([signal, AbortSignal.timeout(4500)]);
       try {
-        const provider = await providerFor(
-          checkoutSideOf(row),
-          row.mainRepoRoot,
-          remote,
-          cap,
+        const provider = await scope.wait(cap, () =>
+          providerFor(checkoutSideOf(row), row.mainRepoRoot, remote, cap),
         );
         if (
           !provider ||
@@ -350,7 +349,9 @@ export async function inspectCleanupPullRequests(
           result.currentUnavailable = true;
           return;
         }
-        const current = await provider.pullRequestDetail(result.number!);
+        const current = await scope.wait(cap, () =>
+          provider.pullRequestDetail(result.number!),
+        );
         if (
           !current ||
           current.number !== result.number ||

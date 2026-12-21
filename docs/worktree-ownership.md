@@ -370,11 +370,17 @@ changes.
   advertised refs checked here. Partial and unknown results do not prove
   anything is absent elsewhere.
 
-Only two report reads at a time are admitted. Git, network and provider reads
-have deadlines and output caps; up to four named remotes and four associated PR
-identities are read, and only a bounded set of advertised heads are compared.
-The response names limits and preserves the evidence it gathered when another
-source failed. A capped sample does not count as a comprehensive backup scan.
+Only two report reads at a time are admitted. Checkout identity and its final
+recheck each have 3 seconds. The intervening read stage has 6.5 seconds, with up
+to 4.5 seconds per remote or provider read. The report stops waiting on probe
+deadlines or client cancellation even if a Worker has not replied. A separate
+limit of 32 outstanding report and assessment verification probes includes
+abandoned waits until the underlying operation actually settles. The limit does
+not cancel other Worker traffic or let one missing reply claim a report slot. An
+incomplete read is not proof of absence. The report retains independent
+observations but drops Git and delivery proof if checkout identity cannot be
+rechecked. At most four named remotes and four associated PRs are read, and the
+number of advertised heads compared is capped.
 
 ### Optional AI assessment
 
@@ -384,11 +390,14 @@ without running the model. The authenticated
 `POST /api/worktrees/:id/cleanup-assessment` accepts only `evidenceId` and
 `question` (800 characters; a 4 KiB JSON body cap). The id belongs to the
 current in-memory report for one active spawned checkout. The latest read
-replaces it, even on failure. Reports expire 60 seconds after the check started;
-at most 24 evidence entries live in the process. The clock stops runs and
-removal on that check. The app drops late answers and keeps an answer received
-while valid only as clearly marked outdated advice. Recheck, navigation,
-removal, or a known change in the checkout or tip discards it.
+replaces it, even on failure. The server expires reports 60 seconds after the
+check started; at most 24 evidence entries live in the process. The browser
+counts the same budget from the start of its request, using elapsed time so
+network latency counts and skew between clocks does not. The server timestamp
+still names the check. Expiry stops runs and removal on that check. The app
+drops late answers and keeps an answer received while valid only as clearly
+marked outdated advice. Recheck, navigation, removal, or a known change in the
+checkout or tip discards it.
 
 The configured PR helper receives a bounded projection of recovery and blocker
 facts, counts, sampled PR facts, up to six linked Task titles and statuses, and
@@ -410,13 +419,16 @@ before and after the run. It compares the projection actually sent as well.
 Remote advertisements and PR reads remain timed observations.
 
 At most two assessments run at once, one per checkout, with a request deadline
-and bounded model attempts. The helper has no tools and creates no user session,
-stored assessment or delegated job. It assesses completion for the question and
-selects up to two evidence references. A recorded Task status can support an
-apparent completion judgment; a Git copy or successful session turn alone
-cannot. The server validates the references against the shared records. It
-writes the short reasons and displays them as plain text, never arbitrary model
-prose. Where the records don't establish completion, the answer says so.
+and bounded model attempts. Each before/after verification has 3 seconds and
+shares the report's probe budget. A timed-out verifier cannot leave the
+assessment slot held, but a model attempt still holds its slot until it settles.
+The helper has no tools and creates no user session, stored assessment or
+delegated job. It assesses completion for the question and selects up to two
+evidence references. A recorded Task status can support an apparent completion
+judgment; a Git copy or successful session turn alone cannot. The server
+validates the references against the shared records. It writes the short reasons
+and displays them as plain text, never arbitrary model prose. Where the records
+don't establish completion, the answer says so.
 
 The app's recommendation is separate from the completion judgment. Known local
 loss or use requires Keep; incomplete evidence or uncertain completion cannot

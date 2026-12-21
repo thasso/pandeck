@@ -41,14 +41,14 @@ export type RunCleanupAssessment = (
 export function CleanupAssessment({
   worktreeId,
   evidenceId,
-  expiresAt,
+  deadline,
   expired,
   onRun,
   onRecheck,
 }: {
   worktreeId: string;
   evidenceId: string | undefined;
-  expiresAt: number | undefined;
+  deadline: number | undefined;
   expired: boolean;
   onRun: RunCleanupAssessment;
   onRecheck: () => void;
@@ -81,7 +81,7 @@ export function CleanupAssessment({
 
   async function run() {
     const pastDeadline = () =>
-      expiresAt !== undefined && Date.now() >= expiresAt;
+      deadline !== undefined && performance.now() >= deadline;
     if (
       !evidenceId ||
       !question.trim() ||
