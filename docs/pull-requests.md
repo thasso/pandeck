@@ -2481,8 +2481,10 @@ one more deadline) instead of running beside it. Repeated whole-build failures
 back off to fifteen and then thirty minutes. A completed partial build keeps the
 normal cadence so one failed project cannot slow healthy ones. The production
 service is the single timer owner (`ASSISTANT_BACKGROUND_PR_SYNC=1`); previews
-cannot multiply provider traffic, while the ordinary development server enables
-the loop by default.
+cannot multiply provider traffic. The dev supervisor defaults the flag to `1`
+for the server child reached by `pnpm run dev`, `dev:server`, and `dev:sandbox`,
+including with `NODE_ENV` unset. Explicit `0` and `1` win. Other entrypoints do
+not infer ownership from `NODE_ENV`. Automatic `git fetch` has its own flag.
 
 A completed build is merged per project into the versioned, private cache file
 `DATA_DIR/cache/pull-requests/inventory.json`, written by tmp+rename. This is
@@ -2501,10 +2503,14 @@ that started before the removal cannot write the checkout back. Without this a
 cleaned-up pull request stayed in Needs cleanup until the next five-minute
 build.
 
-`GET /api/pull-requests` reads only this local snapshot. With a cold cache it
-answers `status: "cold"`; the client keeps the surface in its loading state
-until one provider-backed build lands rather than rendering an error or claiming
-the inventory is empty.
+`GET /api/pull-requests` reads the local snapshot and process-local `sync`
+state; it never starts a build. A cold response has no snapshot, even when
+`items` is empty. `sync.automatic` says whether the server is configured to
+refresh automatically, `sync.refreshing` means a refresh is in flight, and
+`sync.failed` reflects the last completed attempt, including a partial build,
+whole-build failure or timeout. These flags are not stored in the cache. A cold
+all-provider failure leaves the cache cold. A later successful build clears the
+failure flag and may establish a ready empty snapshot.
 
 Every key in this projection is a REPOSITORY and a number, never a number alone
 (`pullRequestIdentity.ts`: `<provider>#<owner>/<repo>#<number>`, derived from
@@ -2729,13 +2735,23 @@ open-list annotations and the per-pull-request reads — marks an in-flight buil
 obsolete because it may already have read them, joins the one coalesced refresh
 and answers with the snapshot it wrote (the `GET` body). It runs regardless of
 `ASSISTANT_BACKGROUND_PR_SYNC`, which decides who owns the timer; one explicit
-request cannot multiply provider traffic. The client then refetches through the
-same keyed read as the poll, also reloads the worktree cleanup queue, and an
-open detail page re-reads its conversation with `fresh=1`: a new comment need
-not change anything the inventory carries. While it runs the rows stay under the
-bar's refresh indicator and the action is busy; a failure is an error toast and
-the shown inventory stays. The action's hint is the shown answer's age
-(`fetchedAt`), which is what decides whether to press it.
+request cannot multiply provider traffic. Concurrent explicit requests share the
+same cache invalidation and refresh. The client then refetches through the same
+keyed read as the poll, also reloads the worktree cleanup queue, and an open
+detail page re-reads its conversation with `fresh=1`: a new comment need not
+change anything the inventory carries.
+
+The list and direct detail routes offer inline **Refresh** when the inventory is
+cold and idle, automatic refresh is off, or a refresh failed. A local GET retry
+remains separate. Only a pending read or active first refresh shows a loading
+placeholder; while that first provider refresh runs the client checks local
+status more frequently. A failed refresh keeps any saved rows without presenting
+an incomplete result as empty or missing. A whole POST failure returns a generic
+error, never a provider diagnostic. The active surface owns the failure note; a
+requested refresh that fails after leaving the section uses a toast instead. The
+action stays busy while its POST runs. The toolbar's hint is the shown
+snapshot's age (`fetchedAt`). Cleanup has its own read and stays visible
+independently of the PR inventory.
 
 **Grouping, ordering and the row vocabulary are pure**
 (`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By turn

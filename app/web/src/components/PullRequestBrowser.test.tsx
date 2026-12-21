@@ -13,7 +13,7 @@ import {
   DEFAULT_PULL_REQUEST_VIEW,
   type PullRequestTarget,
 } from "../lib/pullRequestInbox.ts";
-import { failed, loading, ready, refreshing } from "../lib/loadState.ts";
+import { failed, idle, loading, ready, refreshing } from "../lib/loadState.ts";
 
 /**
  * What the browser DRAWS for each of the five states, and in what order.
@@ -670,6 +670,73 @@ describe("PullRequestBrowser worktree cleanup", () => {
     );
     expect(el.textContent).toContain("inventory read failed");
     expect(el.textContent).toContain("Worktree cleanup1");
+    expect(el.textContent).toContain("wt-branch");
+  });
+
+  it("keeps cleanup mounted through a disabled cold start and an incomplete refresh", () => {
+    const onRefresh = vi.fn();
+    const item = pr({ number: 17 });
+    const selected = {
+      projectId: item.projectId,
+      provider: item.provider,
+      repositoryKey: item.repositoryKey,
+      number: item.number,
+    };
+    function view(
+      inventory = idle<PullRequestInventoryItem[]>(),
+      notice: "disabled" | "failed" = "disabled",
+      showInventoryStatus = true,
+    ) {
+      return (
+        <PullRequestBrowser
+          inventory={inventory}
+          providerRefresh={{ notice, onRefresh, refreshing: false }}
+          showInventoryStatus={showInventoryStatus}
+          onReload={NOOP}
+          projects={PROJECTS}
+          onOpen={NOOP}
+          selected={selected}
+          density="tight"
+          cleanup={{
+            state: ready([cleanupItem("wt", "blocked", "Still in use.")]),
+            fetchedAt: 86_400_000,
+            onReload: NOOP,
+            onOpenWorktree: NOOP,
+          }}
+        />
+      );
+    }
+    const el = render(view());
+    const heading = [...el.querySelectorAll("h2")].find(
+      (node) => node.textContent === "Worktree cleanup1",
+    );
+    expect(heading).toBeDefined();
+    expect(el.textContent).toContain("Automatic pull request refresh is off");
+    expect(el.textContent).not.toContain("No pull requests need you");
+    act(() =>
+      [...el.querySelectorAll("button")]
+        .find((button) => button.textContent === "Refresh")!
+        .click(),
+    );
+    expect(onRefresh).toHaveBeenCalledOnce();
+
+    render(view(ready([item]), "failed"));
+    expect(el.querySelector("[role=alert]")?.textContent).toContain(
+      "saved results",
+    );
+    expect(
+      el
+        .querySelector("[data-pull-request-row]")
+        ?.getAttribute("data-pull-request-row-active"),
+    ).toBe("true");
+    render(view(ready([item]), "failed", false));
+    expect(el.querySelector("[role=alert]")).toBeNull();
+    expect(
+      el
+        .querySelector("[data-pull-request-row]")
+        ?.getAttribute("data-pull-request-row-active"),
+    ).toBe("true");
+    expect(heading?.isConnected).toBe(true);
     expect(el.textContent).toContain("wt-branch");
   });
 });

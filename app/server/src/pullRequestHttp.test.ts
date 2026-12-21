@@ -3,11 +3,16 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import type { PullRequestInventoryItem } from "@assistant/shared";
 import {
+  readPullRequestInventorySnapshot,
   resetPullRequestInventorySnapshotForTests,
   writePullRequestInventorySnapshot,
 } from "./pullRequestInventorySnapshot.ts";
 
-const hoisted = vi.hoisted(() => ({ provider: vi.fn(), checkout: vi.fn() }));
+const hoisted = vi.hoisted(() => ({
+  provider: vi.fn(),
+  checkout: vi.fn(),
+  automatic: true,
+}));
 vi.mock("./gitHosting.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./gitHosting.ts")>();
   return { ...actual, hostingProviderForRepo: hoisted.provider };
@@ -16,7 +21,9 @@ vi.mock("./gitHosting.ts", async (importOriginal) => {
 // has to be ON here, as it is on the dev server.
 vi.mock("./config.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./config.ts")>()),
-  BACKGROUND_PR_SYNC_ENABLED: true,
+  get BACKGROUND_PR_SYNC_ENABLED() {
+    return hoisted.automatic;
+  },
 }));
 vi.mock("./pullRequestViewCheckout.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./pullRequestViewCheckout.ts")>()),
@@ -52,6 +59,7 @@ beforeEach(() => {
   resetPullRequestInventorySnapshotForTests();
   hoisted.provider.mockReset();
   hoisted.checkout.mockReset();
+  hoisted.automatic = true;
 });
 afterEach(() => {
   resetPullRequestInventorySnapshotForTests();
@@ -81,11 +89,20 @@ async function getInventory(): Promise<{ status: number; body: unknown }> {
   return { status, body: JSON.parse(body) as unknown };
 }
 
-test("a cold inventory is a successful loading answer with no provider call", async () => {
-  assert.deepEqual(await getInventory(), {
+const IDLE_SYNC = { automatic: true, refreshing: false, failed: false };
+const DISABLED_SYNC = { ...IDLE_SYNC, automatic: false };
+
+function coldAnswer(sync = IDLE_SYNC) {
+  return {
     status: 200,
-    body: { status: "cold", items: [], fetchedAt: null },
-  });
+    body: { status: "cold", items: [], fetchedAt: null, sync },
+  };
+}
+
+test("GET on a cold inventory reports idle or disabled without provider calls", async () => {
+  assert.deepEqual(await getInventory(), coldAnswer());
+  hoisted.automatic = false;
+  assert.deepEqual(await getInventory(), coldAnswer(DISABLED_SYNC));
   assert.equal(hoisted.provider.mock.calls.length, 0);
 });
 
@@ -98,7 +115,7 @@ test("GET serves the persisted snapshot without a provider call", async () => {
 
   assert.deepEqual(await getInventory(), {
     status: 200,
-    body: { status: "ready", items: [item()], fetchedAt: 123 },
+    body: { status: "ready", items: [item()], fetchedAt: 123, sync: IDLE_SYNC },
   });
   assert.equal(hoisted.provider.mock.calls.length, 0);
 });
@@ -127,30 +144,45 @@ async function callRefresh(
   return { status, body: JSON.parse(body) as unknown };
 }
 
-test("POST refresh rebuilds from the providers and answers the written snapshot", async () => {
-  let written: unknown;
+test("POST refresh builds once with automatic sync off; GET only observes progress and success", async () => {
+  hoisted.automatic = false;
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const build = vi.fn(async () => {
+    await gate;
+    return { items: [item()], projectIds: ["pa"], failedProjectIds: [] };
+  });
   setPullRequestInventorySyncOperationsForTests({
-    build: async () => ({
-      items: [item()],
-      projectIds: ["pa"],
-      failedProjectIds: [],
-    }),
-    read: () => null,
-    write: (snapshot) => {
-      written = snapshot;
-    },
+    build,
+    read: readPullRequestInventorySnapshot,
+    write: writePullRequestInventorySnapshot,
     now: () => 456,
   });
 
-  assert.deepEqual(await callRefresh("POST"), {
+  assert.deepEqual(await getInventory(), coldAnswer(DISABLED_SYNC));
+  assert.equal(build.mock.calls.length, 0);
+  const post = callRefresh("POST");
+  assert.deepEqual(
+    await getInventory(),
+    coldAnswer({ ...DISABLED_SYNC, refreshing: true }),
+  );
+  assert.equal(build.mock.calls.length, 1);
+  release();
+
+  const answer = {
     status: 200,
-    body: { status: "ready", items: [item()], fetchedAt: 456 },
-  });
-  assert.deepEqual(written, {
-    version: 1,
-    builtAt: 456,
-    projects: { pa: { items: [item()], fetchedAt: 456 } },
-  });
+    body: {
+      status: "ready",
+      items: [item()],
+      fetchedAt: 456,
+      sync: DISABLED_SYNC,
+    },
+  };
+  assert.deepEqual(await post, answer);
+  assert.deepEqual(await getInventory(), answer);
+  assert.equal(build.mock.calls.length, 1);
 });
 
 test("a refresh no provider answered is a failure, not an empty inventory", async () => {
@@ -168,11 +200,43 @@ test("a refresh no provider answered is a failure, not an empty inventory", asyn
   });
 
   const answer = await callRefresh("POST");
-  assert.equal(answer.status, 500);
-  assert.match(
-    (answer.body as { error: string }).error,
-    /No pull request provider answered/,
+  assert.deepEqual(answer, {
+    status: 500,
+    body: { error: "Could not refresh pull requests." },
+  });
+  assert.deepEqual(
+    await getInventory(),
+    coldAnswer({ ...IDLE_SYNC, failed: true }),
   );
+});
+
+test("whole refresh failure does not expose provider details or erase previous rows", async () => {
+  writePullRequestInventorySnapshot({
+    version: 1,
+    builtAt: 200,
+    projects: { pa: { fetchedAt: 123, items: [item()] } },
+  });
+  setPullRequestInventorySyncOperationsForTests({
+    build: async () => {
+      throw new Error("private provider diagnostic");
+    },
+    read: readPullRequestInventorySnapshot,
+    write: writePullRequestInventorySnapshot,
+    now: () => 456,
+  });
+  assert.deepEqual(await callRefresh("POST"), {
+    status: 500,
+    body: { error: "Could not refresh pull requests." },
+  });
+  assert.deepEqual(await getInventory(), {
+    status: 200,
+    body: {
+      status: "ready",
+      items: [item()],
+      fetchedAt: 123,
+      sync: { ...IDLE_SYNC, failed: true },
+    },
+  });
 });
 
 test("refresh is POST only", async () => {

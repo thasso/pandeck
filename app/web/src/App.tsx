@@ -7370,6 +7370,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onReloadPullRequests={pullRequestInventory.reload}
           pullRequestsFetchedAt={pullRequestInventory.fetchedAt}
           pullRequestsRefreshing={pullRequestInventory.refreshing}
+          pullRequestInventoryNotice={pullRequestInventory.notice}
           onRefreshPullRequests={refreshPullRequests}
           worktreeCleanup={worktreeCleanupProps}
           selectedPullRequest={pullRequestTarget}
@@ -7637,6 +7638,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       )}
     </TaskInspector>
   );
+  // The expanded mobile dock covers the PR page. Only the visible surface
+  // announces inventory failures and offers the inline retry.
+  const pullRequestStatusInDock =
+    mobileLayout &&
+    inspectorOpen &&
+    !dockSuppressed &&
+    !composerOwnsBottomEdge &&
+    !focusedShell;
   const rightPanelContent =
     route.name === "tasks" && route.id ? (
       taskInspectorFor(inspectedTask, {
@@ -7782,6 +7791,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onReload={pullRequestInventory.reload}
           onRefresh={refreshPullRequests}
           refreshing={pullRequestInventory.refreshing}
+          inventoryNotice={pullRequestInventory.notice}
+          showInventoryStatus={pullRequestStatusInDock}
         />
       ) : (
         <Inspector relations={[]} actions={[]} />
@@ -8475,6 +8486,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                             target={pullRequestTarget}
                             state={pullRequestDetail}
                             onReload={pullRequestInventory.reload}
+                            showInventoryStatus={!pullRequestStatusInDock}
+                            providerRefresh={{
+                              notice: pullRequestInventory.notice,
+                              refreshing: pullRequestInventory.refreshing,
+                              onRefresh: refreshPullRequests,
+                            }}
                             refreshCount={pullRequestInventory.refreshCount}
                             projects={projects}
                             // ONE mapping, in a tested pure function: the lists AND what is

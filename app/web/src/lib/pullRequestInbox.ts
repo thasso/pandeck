@@ -1407,7 +1407,7 @@ export function pullRequestDetailState(
   inventory: LoadState<PullRequestInventoryItem[]>,
   target: PullRequestTarget | null,
 ): LoadState<PullRequestInventoryItem | null> {
-  if (!target) return idle();
+  if (!target || inventory.status === "idle") return idle();
   const items = dataOf(inventory);
   if (items === undefined)
     return inventory.status === "error" ? failed(inventory.error) : loading();

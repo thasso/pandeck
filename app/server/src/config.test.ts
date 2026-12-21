@@ -13,6 +13,26 @@ describe("DATA_DIR child paths", () => {
   });
 });
 
+describe("PR inventory timer ownership", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it.each([undefined, "test", "development", "production"])(
+    "does not infer ownership from NODE_ENV=%s outside the dev supervisor",
+    async (nodeEnv) => {
+      vi.stubEnv("NODE_ENV", nodeEnv);
+      vi.stubEnv("ASSISTANT_BACKGROUND_PR_SYNC", undefined);
+      vi.resetModules();
+      assert.equal(
+        (await import("./config.ts")).BACKGROUND_PR_SYNC_ENABLED,
+        false,
+      );
+    },
+  );
+});
+
 describe("Coder workspace activity", () => {
   async function loadCoderConfig(slug?: string, socketPath?: string) {
     vi.stubEnv("ASSISTANT_CODER_APP_SLUG", slug);

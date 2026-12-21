@@ -21,7 +21,6 @@ import {
   GIT_HOSTING_PROVIDER_KINDS,
   PULL_REQUEST_MERGE_METHODS,
   type GitHostingProviderKind,
-  type PullRequestInventoryResponse,
   type PullRequestMergeMethod,
   type PullRequestRepliesSeenRequest,
   type PullRequestRepliesSeenResponse,
@@ -38,11 +37,9 @@ import {
   sendJson as json,
   type HeaderFactory,
 } from "./httpJson.ts";
+import { readPullRequestInventorySnapshot } from "./pullRequestInventorySnapshot.ts";
 import {
-  pullRequestInventoryResponse,
-  readPullRequestInventorySnapshot,
-} from "./pullRequestInventorySnapshot.ts";
-import {
+  readPullRequestInventory,
   refreshPullRequestInventoryNow,
   refreshPullRequestInventorySnapshot,
   unfollowPullRequestInInventory,
@@ -119,24 +116,7 @@ export async function handlePullRequestApi(
     return;
   }
   try {
-    const snapshot = readPullRequestInventorySnapshot();
-    if (!snapshot) {
-      json(req, res, headers, 200, {
-        status: "cold",
-        items: [],
-        fetchedAt: null,
-      } satisfies PullRequestInventoryResponse);
-      return;
-    }
-    json(
-      req,
-      res,
-      headers,
-      200,
-      pullRequestInventoryResponse(
-        snapshot,
-      ) satisfies PullRequestInventoryResponse,
-    );
+    json(req, res, headers, 200, readPullRequestInventory());
   } catch (err) {
     json(req, res, headers, 500, { error: errorText(err) });
   }
@@ -412,7 +392,15 @@ async function handleRefresh(
     json(req, res, headers, 405, { error: "Method not allowed" });
     return;
   }
-  await answer(req, res, headers, refreshPullRequestInventoryNow);
+  try {
+    json(req, res, headers, 200, await refreshPullRequestInventoryNow());
+  } catch (err) {
+    console.warn(
+      "[pull-requests] requested inventory refresh failed:",
+      errorText(err),
+    );
+    json(req, res, headers, 500, { error: "Could not refresh pull requests." });
+  }
 }
 
 async function handleConversation(

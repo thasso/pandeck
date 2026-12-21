@@ -8,7 +8,14 @@ import {
   fetchPullRequestInventory,
   refreshPullRequestInventory,
 } from "../lib/pullRequestsApi.ts";
-import { failed, loading, mapData, type LoadState } from "../lib/loadState.ts";
+import {
+  dataOf,
+  failed,
+  idle,
+  loading,
+  mapData,
+  type LoadState,
+} from "../lib/loadState.ts";
 import { showToast, TOAST_DWELL_MS } from "../lib/toast.ts";
 
 /**
@@ -17,13 +24,19 @@ import { showToast, TOAST_DWELL_MS } from "../lib/toast.ts";
  * the browser poll scoped to a visible surface still avoids useless HTTP work.
  */
 const INVENTORY_POLL_MS = 60_000;
+/** Follow the first server refresh without waiting a minute for it to finish. */
+const COLD_REFRESH_POLL_MS = 2_000;
 
 /** One inventory, fetched once for the whole app. */
 const INVENTORY_KEY = "pull-requests";
 
+export type PullRequestInventoryNotice = "idle" | "disabled" | "failed";
+
 export interface PullRequestInventory {
   /** The listed pull requests, in the five-state model. */
   state: LoadState<PullRequestInventoryItem[]>;
+  /** A provider-side condition the visible surface can act on. */
+  notice: PullRequestInventoryNotice | undefined;
   /** Oldest project refresh represented. Absent until a snapshot lands. */
   fetchedAt: number | undefined;
   /** Refetch now, keeping what is on screen (R2) — the retry behind an `ErrorNote`. */
@@ -68,36 +81,72 @@ export function usePullRequestInventory(active: boolean): PullRequestInventory {
     { enabled: active },
   );
 
-  // Polling is a REFRESH of the same key, never a new one: the rows stay on
-  // screen under a `RefreshIndicator` instead of flashing back to skeletons
-  // every minute (R2).
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(reload, INVENTORY_POLL_MS);
-    return () => clearInterval(timer);
-  }, [active, reload]);
-
-  // Projected once per state change rather than per render: this travels into
-  // memoized rows and into `useMemo` dependency lists, and a fresh array every
-  // render would defeat both.
-  const items = useMemo(() => {
-    if (
-      (state.status === "ready" || state.status === "refreshing") &&
-      state.data.status === "cold"
-    )
-      return loading<PullRequestInventoryItem[]>();
-    if (state.status === "error" && state.data?.status === "cold")
-      return failed<PullRequestInventoryItem[]>(state.error);
-    return mapData(state, (response) => response.items);
-  }, [state]);
-  const fetchedAt =
-    (state.status === "ready" || state.status === "refreshing") &&
-    state.data.status === "ready"
-      ? state.data.fetchedAt
-      : undefined;
-
+  const response = dataOf(state);
+  const fetchedAt = response?.fetchedAt ?? undefined;
   const [refreshing, setRefreshing] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
+  // A POST can go unanswered even if GET still works. Keep that action's
+  // failure beside the snapshot it tried to refresh, until retry or newer data.
+  const [requestFailure, setRequestFailure] = useState<{
+    fetchedAt: number | undefined;
+  }>();
+  const view = useRef({ active, fetchedAt });
+  useEffect(() => {
+    view.current = { active, fetchedAt };
+    if (!active) setRequestFailure(undefined);
+    return () => {
+      view.current.active = false;
+    };
+  }, [active, fetchedAt]);
+  const cold = response?.status === "cold";
+  const coldRefreshing = cold && response.sync.refreshing;
+  const refreshFailed =
+    response?.sync.failed ||
+    (requestFailure && requestFailure.fetchedAt === fetchedAt);
+  const notice = !active
+    ? undefined
+    : refreshFailed
+      ? "failed"
+      : coldRefreshing
+        ? undefined
+        : response && !response.sync.automatic
+          ? "disabled"
+          : cold
+            ? "idle"
+            : undefined;
+
+  // Only watch closely when a cold response actually reports work. Wait for
+  // each GET to answer before scheduling another, so a slow local read is not
+  // continually aborted. A manual POST always schedules a GET when it settles.
+  useEffect(() => {
+    if (
+      !active ||
+      refreshing ||
+      state.status === "loading" ||
+      state.status === "refreshing"
+    )
+      return;
+    const timer = setTimeout(
+      reload,
+      coldRefreshing && state.status !== "error"
+        ? COLD_REFRESH_POLL_MS
+        : INVENTORY_POLL_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [active, coldRefreshing, refreshing, reload, state]);
+
+  const items = useMemo(() => {
+    if (cold) {
+      if (state.status === "error")
+        return failed<PullRequestInventoryItem[]>(state.error);
+      // A cold answer is never a collection. Only an in-flight build can give
+      // it a loading placeholder; notices cover the other cold outcomes.
+      return coldRefreshing && !notice
+        ? loading<PullRequestInventoryItem[]>()
+        : idle<PullRequestInventoryItem[]>();
+    }
+    return mapData(state, (response) => response.items);
+  }, [cold, coldRefreshing, notice, state]);
   // The guard is a ref: two presses inside one render would both read a
   // stale `refreshing`.
   const refreshingRef = useRef(false);
@@ -106,27 +155,32 @@ export function usePullRequestInventory(active: boolean): PullRequestInventory {
     refreshingRef.current = true;
     setRefreshing(true);
     setRefreshCount((count) => count + 1);
+    const reportFailure = () => {
+      if (view.current.active)
+        setRequestFailure({ fetchedAt: view.current.fetchedAt });
+      else
+        showToast("Could not refresh pull requests.", {
+          tone: "error",
+          durationMs: TOAST_DWELL_MS,
+        });
+    };
     void refreshPullRequestInventory()
-      .then(
-        // The answer IS the new snapshot, but it reaches the screen through
-        // the one keyed read, so the poll and this cannot disagree.
-        () => reload(),
-        (err: unknown) => {
-          showToast(
-            `Pull requests could not be refreshed: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-            { tone: "error", durationMs: TOAST_DWELL_MS },
-          );
-        },
-      )
+      .then((response) => {
+        // A partial refresh has a usable snapshot but may still be missing rows.
+        if (response.sync.failed && !view.current.active) reportFailure();
+        else setRequestFailure(undefined);
+      }, reportFailure)
       .finally(() => {
+        // Read after success AND failure. GET can see a retained snapshot, the
+        // new failure state, or an even newer snapshot than the POST returned.
+        reload();
         refreshingRef.current = false;
         setRefreshing(false);
       });
   }, [reload]);
   return {
     state: items,
+    notice,
     fetchedAt,
     reload,
     refresh,

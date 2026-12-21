@@ -91,6 +91,10 @@ import { usePullRequestConversation } from "../../hooks/usePullRequestConversati
 import { reviewStatusOf } from "../../lib/pullRequestConversation.ts";
 import { usePullRequestActions } from "./PullRequestActions.tsx";
 import { PullRequestReviewJobNote } from "./PullRequestReviewJobNote.tsx";
+import {
+  PullRequestInventoryStatus,
+  type PullRequestRefreshProps,
+} from "./PullRequestInventoryStatus.tsx";
 import { SpawnedSessionLedgeRow } from "../SpawnedSessionsLedge.tsx";
 import { useElapsedNow } from "../useElapsedNow.ts";
 import {
@@ -132,6 +136,8 @@ interface Props {
    * not having answered, and the two must never render alike (R1).
    */
   state: LoadState<PullRequestInventoryItem | null>;
+  providerRefresh?: PullRequestRefreshProps | undefined;
+  showInventoryStatus?: boolean;
   onReload: () => void;
   projects: ProjectRecord[];
   /**
@@ -616,6 +622,8 @@ export function PullRequestDetailPage({
   back,
   target,
   state,
+  providerRefresh,
+  showInventoryStatus = true,
   onReload,
   projects,
   joins,
@@ -627,12 +635,19 @@ export function PullRequestDetailPage({
   onOpenTask,
 }: Props) {
   const item = dataOf(state) ?? null;
-  const error = errorOf(state);
   const acts = usePullRequestActions(item);
+  const inventoryStatus = showInventoryStatus ? (
+    <PullRequestInventoryStatus
+      refresh={providerRefresh}
+      hasSnapshot={dataOf(state) !== undefined}
+      readError={errorOf(state)}
+      onReload={onReload}
+    />
+  ) : null;
 
   // R1/R4: nothing has answered yet, so reserve the page rather than claiming
   // this pull request does not exist.
-  if (item === null && state.status === "loading") {
+  if (item === null && state.status === "loading" && showInventoryStatus) {
     return (
       <Shell back={back} title={`Pull request #${target.number}`}>
         {/* One announcement for the whole page, on the region that reserves
@@ -652,8 +667,11 @@ export function PullRequestDetailPage({
   if (item === null) {
     return (
       <Shell back={back} title={`Pull request #${target.number}`}>
-        {error ? <ErrorNote message={error} onRetry={onReload} /> : null}
-        {!error ? (
+        {inventoryStatus}
+        {showInventoryStatus &&
+        dataOf(state) === null &&
+        !errorOf(state) &&
+        providerRefresh?.notice !== "failed" ? (
           <EmptyBox>
             This pull request is not in your inventory. It is listed while you
             opened it, are assigned, or are asked to review it (yourself or
@@ -792,8 +810,7 @@ export function PullRequestDetailPage({
         </>
       }
     >
-      {/* R2: a refresh that failed keeps everything below and adds this. */}
-      {error ? <ErrorNote message={error} onRetry={onReload} /> : null}
+      {inventoryStatus}
 
       {/* Identity, as the Task page has it: the full title, then ONE line of
           essentials — where it stands, where it lives, whether CI is green,
