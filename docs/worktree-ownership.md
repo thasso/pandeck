@@ -397,9 +397,9 @@ the branch still skips the delivery guard and keeps the local ref, not the
 backup inside the folder. The queue's cached evidence stays advisory. An
 unforced removal refuses uncommitted files and unaccounted content; branch
 deletion also refuses an unpreserved tip. Like main, removal still deletes the
-root checkout's ignored files (a
-`.env`); the queue names them on the row as "Removal deletes …" under Needs
-inspection, so the user sees them before choosing Remove.
+root checkout's ignored files (a `.env`); the queue names them on the row as
+"Removal deletes …" under Needs inspection, so the user sees them before
+choosing Remove.
 
 From the removal hold until the removal returns, the worktree's removal gate is
 closed (`enterWorktreeRemoval`, `db/worktreeAdmission.ts`): new or revived
