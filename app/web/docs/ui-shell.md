@@ -862,9 +862,21 @@ grouped by project, so a sidebar list is sectioned one way everywhere.
 
 Under them, **Worktree cleanup** lists every spawned worktree as Ready, Blocked
 or Needs inspection, each with the fact that decided it
-(`docs/worktree-ownership.md`, The cleanup queue). A row opens the worktree; its
-one action, **Remove worktree…** (marked out on Ready rows), opens the same
-verified removal dialog as the worktree page. There is no bulk act yet.
+(`docs/worktree-ownership.md`, The cleanup queue). Clicking or using Enter on a
+row opens `/pull-requests/cleanup/:id`, a report for the spawned checkout, not
+its worktree page or a pull request. The row is selected when the report is
+open. The report is an object screen on a phone, with Back to the Pull Requests
+index; browser history and reload preserve the checkout id.
+
+The report leads with **What would be lost?** and **Where is the work
+preserved?**. File and note risks remain visible above preservation evidence,
+and the queue's advisory state is separate from both. The page labels the check
+time and offers **Recheck**; a same-checkout refresh retains earlier evidence
+with a warning and a different id gets a placeholder. **Open worktree** is
+secondary. **Remove worktree…** is on the report, by the list of consequences,
+and uses the existing verified worktree removal dialog. Stale or failed evidence
+cannot offer removal from the report until rechecked. The queue row has no
+destructive action. There is no bulk action.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,

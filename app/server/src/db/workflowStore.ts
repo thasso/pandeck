@@ -562,6 +562,28 @@ export function listRuns(filter: ListRunsFilter = {}): WorkflowRunRow[] {
 }
 
 /** The runs boot reconciliation must decide about. */
+/** Run identities for a cleanup report; no recipe config, events or messages. */
+export function cleanupWorkflows(worktreeId: string) {
+  const db = getDb();
+  const { count, open } = db
+    .prepare(
+      `SELECT COUNT(*) AS count,
+    COUNT(CASE WHEN lifecycle IN ('active', 'paused') THEN 1 END) AS open
+    FROM workflow_runs WHERE worktree_id = ?`,
+    )
+    .get(worktreeId) as { count: number; open: number };
+  const sample = db
+    .prepare(
+      `SELECT id, task_id AS taskId, substr(recipe_id, 1, 128) AS recipe,
+    lifecycle AS state FROM workflow_runs WHERE worktree_id = ?
+    ORDER BY CASE WHEN lifecycle IN ('active', 'paused') THEN 0 ELSE 1 END, id DESC LIMIT 10`,
+    )
+    .all(worktreeId) as unknown as NonNullable<
+    import("@assistant/shared").CleanupReportDetails["workflows"]["sample"]
+  >;
+  return { count, sample, open };
+}
+
 export function listOpenRuns(): WorkflowRunRow[] {
   return listRuns({ lifecycles: ["active", "paused"] });
 }

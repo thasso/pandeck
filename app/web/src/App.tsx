@@ -162,6 +162,7 @@ import {
   PERMANENT_ASSISTANT_PATH,
   projectPath,
   pullRequestPath,
+  worktreeCleanupPath,
   routeInspectsSession,
   settingsPath,
   taskPath,
@@ -246,6 +247,7 @@ import { rowWorktreeStatus } from "./lib/worktreeRowStatuses.ts";
 import { taskRowsHaveMeta } from "./lib/taskRowMeta.ts";
 import { useWorktreeHosting } from "./hooks/useWorktreeHosting.ts";
 import { useWorktreeCleanup } from "./hooks/useWorktreeCleanup.ts";
+import { cleanupStateLabel } from "./lib/worktreeCleanup.ts";
 import { usePullRequestInventory } from "./hooks/usePullRequestInventory.ts";
 import {
   pullRequestDetailState,
@@ -624,6 +626,11 @@ const SessionArtifactViewer = lazy(() =>
 const PullRequestDetailPage = lazy(() =>
   import("./components/pullRequest/PullRequestDetailPage.tsx").then(
     (module) => ({ default: module.PullRequestDetailRoute }),
+  ),
+);
+const WorktreeCleanupReportScreen = lazy(() =>
+  import("./components/worktree/WorktreeCleanupReportPage.tsx").then(
+    (module) => ({ default: module.WorktreeCleanupReportScreen }),
   ),
 );
 const WorktreeDetailPage = lazy(
@@ -1734,6 +1741,13 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         : null,
     [route],
   );
+  const cleanupReportId =
+    route.name === "pullRequests" ? route.cleanupId : undefined;
+  const cleanupRegistryEntry = cleanupReportId
+    ? state.worktrees?.find(
+        (row) => row.id === cleanupReportId && row.status === "active",
+      )
+    : undefined;
   const pullRequestsActive =
     route.name === "pullRequests" ||
     (sidebarPanelOpen && sidebarSection === "pull-requests");
@@ -1759,7 +1773,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     if (seenWorktreeKey.current === activeWorktreeKey) return;
     seenWorktreeKey.current = activeWorktreeKey;
     if (!pullRequestsActive) return;
-    // A removal from a cleanup row lands here too: its row leaves now.
+    // A removal from a cleanup report lands here too: its row leaves now.
     reloadInventoryOnWorktreeChange();
     reloadCleanupOnWorktreeChange();
   }, [
@@ -1985,12 +1999,13 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // followed content link returns to the browser the user left. ONE definition,
   // rendered either in the dock's action row or — on the screens that have no
   // dock — in the surface's own header (`screenBack`).
+  const backSection = cleanupReportId ? "pull-requests" : sidebarSection;
   const backToSection = useMemo(
     () => ({
-      label: PRIMARY_NAV_SLOTS[sidebarSection].label,
-      onClick: () => navigate(sectionIndexPath(sidebarSection)),
+      label: PRIMARY_NAV_SLOTS[backSection].label,
+      onClick: () => navigate(sectionIndexPath(backSection)),
     }),
-    [sidebarSection, navigate],
+    [backSection, navigate],
   );
   const screenBack: PageHeaderBack | undefined =
     mobileLayout && !dockCarriesBack ? backToSection : undefined;
@@ -2007,7 +2022,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const backHref = backEntryHref();
   const backIsObjectScreen =
     backHref !== undefined && !isSectionIndexRoute(parseRoute(backHref));
-  const sectionPath = sectionIndexPath(sidebarSection);
+  const sectionPath = sectionIndexPath(backSection);
   const documentClose = documentNavigation?.close;
   const edgeSwipe = useMemo(
     () =>
@@ -4515,23 +4530,29 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     });
   }, []);
 
-  // One stable object for the memoized sidebar. A row's Remove opens the
-  // same removal dialog as the worktree's own page; the queue refetches when
-  // the worktree list changes.
+  const openCleanupReport = useCallback(
+    (id: string) => navigate(worktreeCleanupPath(id)),
+    [navigate],
+  );
+  const queueReportRow = cleanupReportId
+    ? dataOf(worktreeCleanupQueue.state)?.find(
+        (item) => item.worktree.id === cleanupReportId,
+      )
+    : undefined;
   const worktreeCleanupProps = useMemo(
     () => ({
       state: worktreeCleanupQueue.state,
       fetchedAt: worktreeCleanupQueue.fetchedAt,
       onReload: reloadWorktreeCleanup,
-      onOpenWorktree: openWorktree,
-      onRemoveWorktree: requestRemoveWorktree,
+      onOpenReport: openCleanupReport,
+      selectedId: cleanupReportId,
     }),
     [
       worktreeCleanupQueue.state,
       worktreeCleanupQueue.fetchedAt,
       reloadWorktreeCleanup,
-      openWorktree,
-      requestRemoveWorktree,
+      openCleanupReport,
+      cleanupReportId,
     ],
   );
 
@@ -8471,7 +8492,32 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         <LazySurfaceFallback label="Opening Pull Requests…" />
                       }
                     >
-                      {pullRequestTarget ? (
+                      {cleanupReportId ? (
+                        <WorktreeCleanupReportScreen
+                          key={cleanupReportId}
+                          back={screenBack}
+                          worktreeId={cleanupReportId}
+                          advisory={
+                            queueReportRow
+                              ? cleanupStateLabel(queueReportRow.state)
+                              : undefined
+                          }
+                          registryMarker={
+                            cleanupRegistryEntry
+                              ? JSON.stringify([
+                                  cleanupRegistryEntry.path,
+                                  cleanupRegistryEntry.branch,
+                                  cleanupRegistryEntry.baseBranch,
+                                ])
+                              : state.worktrees === null
+                                ? "loading"
+                                : "absent"
+                          }
+                          sessions={state.sessions}
+                          sessionsFresh={state.sessionListFresh}
+                          navigate={navigate}
+                        />
+                      ) : pullRequestTarget ? (
                         // The page lists sessions with the inspector's rows,
                         // which read their worktree and account from here.
                         <SessionRowDetailsContext.Provider

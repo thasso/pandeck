@@ -10,6 +10,7 @@ import type {
   WorktreeChangeFile,
   WorktreeChangesResponse,
   WorktreeCleanResponse,
+  WorktreeCleanupReport,
   WorktreeCleanupResponse,
   WorktreeCommitRequest,
   WorktreeCommitResponse,
@@ -38,9 +39,10 @@ import type {
 } from "@assistant/shared";
 import { authHeaders, serverHttpOrigin, withToken } from "./serverOrigin.ts";
 
-async function getJson<T>(path: string): Promise<T> {
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${serverHttpOrigin()}${path}`, {
     headers: { ...authHeaders() },
+    ...(signal ? { signal } : {}),
   });
   const body = (await res.json().catch(() => null)) as
     (T & { error?: string }) | null;
@@ -153,6 +155,22 @@ export function fetchWorktreeHostingAll(): Promise<WorktreeHostingListResponse> 
  */
 export function fetchWorktreeCleanup(): Promise<WorktreeCleanupResponse> {
   return getJson(`/api/worktrees/cleanup`);
+}
+
+export async function fetchWorktreeCleanupReport(
+  worktreeId: string,
+  signal: AbortSignal,
+): Promise<WorktreeCleanupReport> {
+  const report = await getJson<WorktreeCleanupReport>(
+    `/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup-report`,
+    signal,
+  );
+  if (
+    report.worktreeId !== worktreeId ||
+    !["unavailable", "changed", "inspected"].includes(report.status)
+  )
+    throw new Error("This reply did not contain the requested cleanup report.");
+  return report;
 }
 
 /** Create a pull request for the worktree branch against its base. */

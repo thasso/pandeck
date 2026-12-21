@@ -649,9 +649,10 @@ function cleanupItem(
 }
 
 describe("PullRequestBrowser worktree cleanup", () => {
-  it("keeps cleanup visible and retries a failed local inventory read", () => {
+  it("opens the selected cleanup report and retries a failed inventory read independently", async () => {
     const onReload = vi.fn();
     const onRefresh = vi.fn();
+    const open = vi.fn();
     const el = render(
       <PullRequestBrowser
         inventory={failed("inventory read failed")}
@@ -666,14 +667,26 @@ describe("PullRequestBrowser worktree cleanup", () => {
           ]),
           fetchedAt: 86_400_000,
           onReload: NOOP,
-          onOpenWorktree: NOOP,
-          onRemoveWorktree: NOOP,
+          onOpenReport: open,
+          selectedId: "wt",
         }}
       />,
     );
     expect(el.textContent).toContain("inventory read failed");
     expect(el.textContent).toContain("Worktree cleanup1");
     expect(el.textContent).toContain("wt-branch");
+    const row = el.querySelector<HTMLElement>("[data-cleanup-row]")!;
+    expect(row.getAttribute("aria-current")).toBe("page");
+    expect(row.tabIndex).toBe(0);
+    expect(row.querySelector("button")).toBeNull();
+    act(() => row.click());
+    await act(async () =>
+      row.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      ),
+    );
+    expect(open.mock.calls).toEqual([["wt"], ["wt"]]);
+    expect(el.textContent).not.toContain("Remove worktree");
     const retry = el.querySelector<HTMLButtonElement>('[role="alert"] button');
     expect(retry?.textContent).toBe("Retry");
     act(() => retry!.click());
@@ -709,7 +722,7 @@ describe("PullRequestBrowser worktree cleanup", () => {
             state: ready([cleanupItem("wt", "blocked", "Still in use.")]),
             fetchedAt: 86_400_000,
             onReload: NOOP,
-            onOpenWorktree: NOOP,
+            onOpenReport: NOOP,
           }}
         />
       );

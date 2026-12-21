@@ -442,9 +442,8 @@ export interface WorktreeCleanupProps {
   /** When the server built that answer; the rows' ages count from it. */
   fetchedAt: number | undefined;
   onReload: () => void;
-  onOpenWorktree: (id: string) => void;
-  /** Open one worktree's removal dialog (the app's removal overlay). */
-  onRemoveWorktree?: ((id: string) => void) | undefined;
+  onOpenReport: (id: string) => void;
+  selectedId?: string | undefined;
 }
 
 /**
@@ -550,8 +549,8 @@ export function PullRequestBrowser({
       query=""
       density={density}
       onReload={cleanup.onReload}
-      onOpenWorktree={cleanup.onOpenWorktree}
-      onRemoveWorktree={cleanup.onRemoveWorktree}
+      onOpenReport={cleanup.onOpenReport}
+      selectedId={cleanup.selectedId}
     />
   ) : null;
 

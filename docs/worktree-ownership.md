@@ -183,8 +183,8 @@ request whose checkout is still here. Under it, **Worktree cleanup** lists EVERY
 spawned worktree, keyed by its checkout id, each classified **Ready**,
 **Blocked** or **Needs inspection** from facts the user can read
 (`GET /api/worktrees/cleanup`, `worktrees/worktreeCleanup.ts`). A checkout a
-pull-request row covers is listed here too. Each row is removed on its own,
-through the single-item Remove; removing many at once is deferred (below).
+pull-request row covers is listed here too. The row opens the checkout's cleanup
+report. Only single-item removal is available.
 
 ### Purpose
 
@@ -314,6 +314,63 @@ single-flight and cached for 30 seconds and may serve a cached git status; any
 retirement drops the cache and the computation in flight. The pull-request facts
 come from the inventory snapshot, so they can lag the provider by one poll.
 
+### Cleanup report
+
+`GET /api/worktrees/:id/cleanup-report` reads one active spawned checkout on
+demand. The route takes only the registry id. A missing, removed or synthetic id
+has no report; a missing folder on an active record is different and can still
+have a managed branch to check. The queue keeps its cheap local reads, cache and
+live-use short circuit. A report checks the folder and branch even when a live
+session, coordinator, run or pull request blocks the queue. It reads session
+metadata and local records without loading a harness or sending session or
+review bodies. PR card and inventory observations have their own provenance and
+times; the inventory need not be available.
+
+The report separates checkout-only files and local review notes from Git
+history. File evidence uses the removal scan's flags, cache exclusions and
+submodule walk, with bounded path samples and lower bounds on incomplete reads.
+A submodule's own history is not verified. Local review sets and thread roots
+are counted separately from main checkout threads that name this branch.
+Deleting the checkout purges its notes; main branch notes are purged only on
+verified branch deletion (or separately when the owning merge finishes).
+Sessions retain their conversation history and links. Tasks, workflows, pull
+requests and remote refs survive this removal.
+
+The checkout and common repository are verified on the checkout's Worker side.
+The report reads the real HEAD and the managed ref, rechecks identities and tips
+before returning them, and withholds proof off-branch or if identity changes.
+Unreadable sources and missing objects stay unknown. No checkout, index, ref,
+`FETCH_HEAD`, background fetch interest or inventory cache is changed. The
+checks are observations, not a simultaneous snapshot or a hold on worktree
+changes.
+
+- **Exact history on a remote** means the tip was reachable from a named ref
+  freshly advertised by a named fetch remote. The report says when and names
+  both refs and tips. An advanced remote only proves ancestry when the object is
+  readable locally. File remotes into the same common repository or with shared
+  object stores are excluded, and an independent file remote is labelled local.
+  A deleted ref or a cached tracking branch gives no proof; a remote can move or
+  disappear immediately after the check. The report does not scan push-only
+  URLs, tags or unconfigured remotes.
+- **Delivered** means an identity-bound merged card's provider-observed head
+  matches the exact tip and a fresh provider detail read confirms that head
+  merged into the recorded base. This covers squash merges without claiming that
+  the original commits survived. A receipt reachable from a later tip covers
+  only the earlier delivery; a card status, accepted creation SHA or unrelated
+  patch match is not a receipt. Do not equate this narrower read-only report
+  with removal's separate, semantic base containment check.
+- **Local base** means the exact history is reachable from another local branch.
+  It is not upstream. When known, the commit count and sample are relative to
+  that local base; a second count compares those commits with the readable
+  advertised refs checked here. Partial and unknown results do not prove
+  anything is absent elsewhere.
+
+Only two report reads at a time are admitted. Git, network and provider reads
+have deadlines and output caps; up to four named remotes and four associated PR
+identities are read, and only a bounded set of advertised heads are compared.
+The response names limits and preserves the evidence it gathered when another
+source failed. A capped sample does not count as a comprehensive backup scan.
+
 ### Preflight and removal
 
 `POST /api/worktrees/cleanup/preflight` classifies the named ids NOW — a forced,
@@ -322,15 +379,16 @@ authoritative git status — and returns each with its facts and its full tip
 `unavailable`. The browser does not call it today; it is the check a later bulk
 removal (C1b) builds on.
 
-A row's Remove opens the worktree's own **Remove worktree…** dialog
-(`RemoveWorktreeOverlay`, `useWorktreeRetire`), the same one the worktree page
-and a session header offer. It runs `retireWorktree` with its consent ladder:
-refresh the base, re-prove containment unless forced, refuse a running, queued
-or waiting linked session, then remove under the repository lock with the I1
-scan and the I3 last look. An unforced removal refuses uncommitted files, an
-unpushed tip and unaccounted content. Like main, it still deletes the root
-checkout's ignored files (a `.env`); the queue names them on the row as "Removal
-deletes …" under Needs inspection, so the user sees them before choosing Remove.
+The report's **Remove worktree…** opens the same verified dialog and consent
+ladder (`useWorktreeRetire`) as the worktree and session surfaces. The first
+confirmation from the report asks for verification, never force based on the
+report or queue. It runs the unchanged `retireWorktree` flow: refresh the base,
+re-prove containment unless forced, refuse a running, queued or waiting linked
+session, then remove under the repository lock with the I1 scan and the I3 last
+look. An unforced removal refuses uncommitted files, an unpushed tip and
+unaccounted content. Like main, it still deletes the root checkout's ignored
+files (a `.env`); the queue names them on the row as "Removal deletes …" under
+Needs inspection, so the user sees them before choosing Remove.
 
 From the removal hold until the removal returns, the worktree's removal gate is
 closed (`enterWorktreeRemoval`, `db/worktreeAdmission.ts`): new or revived
@@ -352,13 +410,12 @@ under the repository lock.
 The server orders rows Ready, then Needs inspection, then Blocked, most idle
 first. The section filters them by state (All, Ready, Inspect, Blocked, with
 counts; the Pull Requests page has no search box, so the section's text filter
-in `lib/worktreeCleanup.ts` receives none there). Every row carries one action,
-**Remove worktree…**, marked out on Ready rows; it opens the single-item dialog
-above, which explains and refuses what is not safe and offers the consent ladder
-for the rest. The row itself opens the worktree. When a removal finishes the
-queue reloads with the worktree inventory. The section is its own read, so it
-shows even while the pull-request inventory is loading or has failed. Nothing is
-ever removed automatically.
+in `lib/worktreeCleanup.ts` receives none there). Click or press Enter on the
+row to open `/pull-requests/cleanup/:id`; **Open worktree** remains available
+from that report. The row has no Remove action. When removal finishes, the queue
+reloads with the worktree inventory. The section is its own read and still shows
+while the pull-request inventory is loading or has failed. Nothing is ever
+removed automatically.
 
 ## The creator backfill
 

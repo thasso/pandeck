@@ -390,8 +390,7 @@ export function PullRequestStory({
                     state: ready(cleanupQueue),
                     fetchedAt: NOW,
                     onReload: () => {},
-                    onOpenWorktree: () => {},
-                    onRemoveWorktree: () => {},
+                    onOpenReport: () => {},
                   }
                 : undefined
             }

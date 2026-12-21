@@ -1,0 +1,540 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, vi } from "vitest";
+import type {
+  PullRequestCardStatus,
+  PullRequestDetail,
+} from "@assistant/shared";
+import type { GitHostingProvider } from "../gitHosting.ts";
+import { deferred } from "../test/fakeLoginHoldLink.ts";
+
+const tmp = mkdtempSync(join(tmpdir(), "cleanup-report-"));
+process.env.ASSISTANT_CWD = tmp;
+process.env.ASSISTANT_BACKGROUND_FETCH = "0";
+const { inspectWorktreeCleanup, CleanupReportBusyError } =
+  await import("./worktreeCleanupReport.ts");
+const { preflightWorktreeCleanup } = await import("./worktreeCleanup.ts");
+const {
+  insertWorktree,
+  linkSessionToWorktree,
+  recordWorktreeCreator,
+  markWorktreeRemovedForTests,
+} = await import("../db/worktreeStore.ts");
+const { pullRequestCardStore } = await import("../db/pullRequestCardStore.ts");
+const { sessionStore } = await import("../db/sessionStore.ts");
+const { attachRunWorktree, createRun } = await import("../db/workflowStore.ts");
+const { getDb } = await import("../db/index.ts");
+const { scriptWorkerAnswersForTests } =
+  await import("../test/workerAnswers.ts");
+const { FILE_METHODS } = await import("../workerProtocol/fileMethods.ts");
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Report Fixture",
+      "-c",
+      "user.email=report@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ],
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  ).trim();
+}
+
+function commit(path: string, file: string) {
+  writeFileSync(join(path, file), `${file}\n`);
+  git(path, "add", file);
+  git(path, "commit", "-m", `Add ${file}`);
+  return git(path, "rev-parse", "HEAD");
+}
+
+function fixture(id: string) {
+  const root = join(tmp, `${id}-root`);
+  const path = join(tmp, `${id}-checkout`);
+  mkdirSync(root);
+  git(root, "init", "-b", "main");
+  writeFileSync(join(root, ".gitignore"), ".env\nnode_modules/\n");
+  git(root, "add", ".gitignore");
+  const baseCommit = commit(root, "README.md");
+  git(root, "worktree", "add", "-b", id, path);
+  const tip = commit(path, "feature.ts");
+  const row = {
+    id,
+    path,
+    branch: id,
+    projectId: "fixture-project",
+    mainRepoRoot: root,
+    baseBranch: "main",
+    baseCommit,
+    status: "active",
+    mergeStateJson: null,
+    removedAt: null,
+    createdAt: 1,
+    updatedAt: 2,
+  } as const;
+  insertWorktree(row);
+  return { ...row, root, tip };
+}
+
+type Fixture = ReturnType<typeof fixture>;
+
+function bareRemote(f: Fixture) {
+  const remote = join(tmp, `${f.id}.git`);
+  git(tmp, "init", "--bare", remote);
+  git(f.root, "remote", "add", "origin", remote);
+  git(f.root, "push", "origin", "main");
+  return remote;
+}
+
+async function inspect(
+  f: Fixture,
+  provider?: Parameters<typeof inspectWorktreeCleanup>[2],
+) {
+  const result = await inspectWorktreeCleanup(
+    f.id,
+    undefined,
+    provider ?? (async () => null),
+  );
+  assert.equal(result.status, "inspected");
+  return result;
+}
+
+function card(
+  f: Fixture,
+  observedHead: string | undefined,
+  status: PullRequestCardStatus = "merged",
+) {
+  pullRequestCardStore.insert({
+    card: {
+      renderKind: "pullRequest",
+      id: `${f.id}-pr`,
+      worktreeId: f.id,
+      sessionId: `${f.id}-creator`,
+      status,
+      title: "Deliver feature",
+      headBranch: f.branch,
+      baseBranch: "main",
+      number: 7,
+      provider: "github",
+      url: "https://github.com/acme/ui/pull/7",
+      createdAt: 3,
+      updatedAt: 4,
+      warnings: [],
+    },
+    context: {
+      repoRoot: f.root,
+      remote: "origin",
+      acceptedHeadSha: f.tip,
+      observedHeadSha: observedHead,
+    },
+  });
+}
+
+function provider(
+  headSha: string,
+  merged = true,
+  repo = "https://github.com/acme/ui",
+) {
+  const read = vi.fn(
+    async () =>
+      ({
+        number: 7,
+        merged,
+        headSha,
+        state: merged ? "closed" : "open",
+        baseBranch: "main",
+      }) as PullRequestDetail,
+  );
+  const resolve = vi.fn(
+    async () =>
+      ({
+        kind: "github",
+        repoWebUrl: repo,
+        pullRequestDetail: read,
+      }) as unknown as GitHostingProvider,
+  );
+  return { resolve, read };
+}
+
+test("inspects dirty and ignored files and notes even with live holders, a run and an open PR", async () => {
+  const f = fixture("blocked-branch");
+  const remote = bareRemote(f);
+  git(f.path, "push", "-u", "origin", f.branch);
+  git(f.root, "remote", "add", "archive", remote);
+  writeFileSync(join(f.path, "feature.ts"), "not committed\n");
+  writeFileSync(join(f.path, "scratch.txt"), "other local changes\n");
+  writeFileSync(join(f.path, ".env"), "not sent to the browser\n");
+  mkdirSync(join(f.path, "node_modules"));
+  writeFileSync(join(f.path, "node_modules", "cache"), "not reported\n");
+  git(f.path, "update-index", "--assume-unchanged", "README.md");
+  const id = (role: string) => `${f.id}-${role}`;
+  for (const role of ["creator", "coord", "settled", "archived"]) {
+    sessionStore.upsert({
+      id: id(role),
+      title: role,
+      harness: "pi",
+      agentType: "developer",
+      updatedAt: 55,
+    });
+  }
+  sessionStore.linkSpawned(id("coord"), id("creator"));
+  recordWorktreeCreator(id("creator"), f.id);
+  sessionStore.setSettled(id("settled"), true);
+  linkSessionToWorktree(id("settled"), f.id);
+  linkSessionToWorktree(id("archived"), f.id);
+  sessionStore.setArchived(id("archived"), true);
+  const actor = { kind: "user" } as const;
+  const run = createRun({
+    taskId: 96,
+    recipeId: "code-delivery",
+    recipeVersion: 1,
+    maxIterations: 1,
+    maxReviewPasses: 1,
+    actor,
+  });
+  attachRunWorktree(run.id, { worktreeId: f.id, branch: f.branch }, actor);
+  const db = getDb();
+  db.prepare(
+    "INSERT INTO worktree_comments (id, worktree_id, author_kind, body, anchor_path, anchor_line, owner_worktree_id, created_at_ms, updated_at_ms) VALUES (?, ?, 'user', 'private note body', 'feature.ts', 3, ?, 0, 0)",
+  ).run("own-note", f.id, null);
+  db.prepare(
+    "INSERT INTO worktree_comments (id, worktree_id, author_kind, body, owner_worktree_id, created_at_ms, updated_at_ms) VALUES (?, ?, 'user', 'private main note', ?, 0, 0)",
+  ).run("main-note", `main:${f.projectId}`, f.id);
+  db.prepare(
+    "INSERT INTO worktree_review_sets (id, worktree_id, author_session_id, blind, created_at_ms, updated_at_ms) VALUES ('set-a', ?, ?, 0, 0, 0)",
+  ).run(f.id, id("creator"));
+  card(f, f.tip, "open");
+  const pr = provider(f.tip, false);
+  const before = git(f.root, "show-ref");
+  const queue = await preflightWorktreeCleanup([f.id]);
+  assert.equal(queue.items[0]?.state, "blocked");
+  assert.ok(
+    queue.items[0] &&
+      "facts" in queue.items[0] &&
+      queue.items[0].facts.checkout === undefined,
+  );
+  assert.equal(pr.read.mock.calls.length, 0);
+  const answer = await inspect(f, pr.resolve);
+  assert.equal(answer.checkout, "on-branch");
+  assert.equal(answer.head, f.tip);
+  assert.equal(answer.preservation, "remote-history");
+  assert.deepEqual(answer.content?.tracked, {
+    count: 1,
+    sample: ["feature.ts"],
+  });
+  assert.deepEqual(answer.content?.untracked, {
+    count: 1,
+    sample: ["scratch.txt"],
+  });
+  assert.deepEqual(answer.content?.ignored, { count: 1, sample: [".env"] });
+  assert.deepEqual(answer.content?.unaccounted.sample, [
+    "README.md (assume-unchanged)",
+  ]);
+  assert.equal(answer.details.sessions.count, 4);
+  assert.deepEqual(
+    answer.details.sessions.sample.map(({ state }) => state).sort(),
+    ["archived", "live", "live", "settled"],
+  );
+  assert.equal(answer.details.tasks.count, 1);
+  assert.equal(answer.details.workflows.sample[0]?.id, run.id);
+  assert.equal(answer.details.pullRequests.sample[0]?.current?.state, "open");
+  assert.match(
+    answer.details.blockers.join(" "),
+    /coordinator.*workflow.*pull request/i,
+  );
+  assert.equal(answer.details.notes?.threads.sample[0]?.path, "feature.ts");
+  assert.equal(answer.details.notes?.reviewSets.count, 1);
+  assert.equal(answer.details.notes?.mainThreads.count, 1);
+  assert.doesNotMatch(
+    JSON.stringify(answer),
+    /private .*note|not sent to the browser|node_modules/,
+  );
+  assert.equal(git(f.root, "show-ref"), before);
+});
+
+test("verifies a named remote base advanced beyond the local tip", async () => {
+  const f = fixture("advanced");
+  const remote = bareRemote(f);
+  git(f.root, "merge", "--ff-only", f.branch);
+  const base = commit(f.root, "after-merge.md");
+  git(f.root, "push", "origin", "main");
+  const answer = await inspect(f);
+  assert.equal(answer.preservation, "remote-history");
+  assert.ok(
+    answer.remotes?.sample.some(
+      ({ baseRef, refs }) =>
+        baseRef === "refs/heads/main" &&
+        refs.some(
+          ({ ref, tip, relation }) =>
+            ref === baseRef && tip === base && relation === "contains",
+        ),
+    ),
+  );
+  assert.equal(git(remote, "rev-parse", "refs/heads/main"), base);
+});
+
+test("ignores tracking refs after upstream deletion and a remote alias into this checkout", async () => {
+  const f = fixture("deleted-remote-head");
+  const remote = bareRemote(f);
+  git(f.path, "push", "-u", "origin", f.branch);
+  git(remote, "update-ref", "-d", `refs/heads/${f.branch}`);
+  git(f.root, "remote", "add", "self", `file://${f.path}`);
+  assert.equal(
+    git(f.root, "rev-parse", `refs/remotes/origin/${f.branch}`),
+    f.tip,
+  );
+  const answer = await inspect(f);
+  assert.equal(answer.preservation, "unverified-copy");
+  assert.ok(
+    answer.remotes?.sample.some(
+      ({ name, state }) => name === "self" && state === "self",
+    ),
+  );
+  assert.ok(
+    answer.remotes?.sample.some(
+      ({ name, refs }) =>
+        name === "origin" &&
+        refs.some(
+          ({ ref, relation }) =>
+            ref === `refs/heads/${f.branch}` && relation === "absent",
+        ),
+    ),
+  );
+  assert.equal(
+    git(f.root, "rev-parse", `refs/remotes/origin/${f.branch}`),
+    f.tip,
+  );
+  renameSync(remote, `${remote}-offline`);
+  const offline = await inspect(f);
+  assert.equal(offline.preservation, "unknown");
+  assert.ok(
+    offline.remotes?.sample.some(
+      ({ name, state }) => name === "origin" && state === "unreachable",
+    ),
+  );
+});
+
+test("does not call an alternate object store an independent remote copy", async () => {
+  const f = fixture("shared-objects");
+  const shared = join(tmp, "shared-store.git");
+  git(tmp, "clone", "--bare", "--shared", f.root, shared);
+  git(f.root, "remote", "add", "shared", shared);
+  assert.equal(git(shared, "rev-parse", `refs/heads/${f.branch}`), f.tip);
+  const answer = await inspect(f);
+  assert.equal(answer.preservation, "unknown");
+  assert.equal(answer.remotes?.sample[0]?.state, "shared-objects");
+});
+
+test("does not fetch an advertised commit whose object is absent", async () => {
+  const f = fixture("unreadable-objects");
+  const remote = bareRemote(f);
+  git(f.path, "push", "origin", f.branch);
+  const clone = join(tmp, "other-clone");
+  git(tmp, "clone", "--branch", f.branch, remote, clone);
+  const advanced = commit(clone, "upstream-only.md");
+  git(clone, "push", "origin", f.branch);
+  const read = await inspect(f);
+  assert.equal(read.preservation, "unknown");
+  assert.ok(
+    read.remotes?.sample[0]?.refs.some(
+      ({ tip, relation }) => tip === advanced && relation === "unreadable",
+    ),
+  );
+  assert.throws(() => git(f.root, "cat-file", "-e", advanced));
+});
+
+test("separates local base preservation from remote history and finds partial remote history", async () => {
+  const f = fixture("local-base-only");
+  bareRemote(f);
+  git(f.root, "merge", "--ff-only", f.branch);
+  const local = await inspect(f);
+  assert.equal(local.localBase?.tip, f.tip);
+  assert.equal(local.preservation, "local-base");
+  const p = fixture("partial-history");
+  bareRemote(p);
+  git(p.path, "push", "origin", "HEAD:refs/heads/saved-prefix");
+  const later = commit(p.path, "local-only.md");
+  const partial = await inspect(p);
+  assert.equal(partial.preservation, "partial");
+  assert.equal(partial.commits?.count, 2);
+  assert.equal(partial.commits?.sample[0], later);
+  assert.equal(partial.outsideCheckedRefs, 1);
+});
+
+test("squash delivery needs an identity-bound merged receipt for the provider-observed head", async () => {
+  const f = fixture("squash-branch");
+  bareRemote(f);
+  git(f.root, "merge", "--squash", f.branch);
+  git(f.root, "commit", "-m", "Squash feature");
+  git(f.root, "push", "origin", "main");
+  assert.equal((await inspect(f)).preservation, "unverified-copy");
+  card(f, f.tip);
+  const pr = provider(f.tip);
+  const answer = await inspect(f, pr.resolve);
+  assert.equal(answer.preservation, "delivered");
+  assert.equal(answer.details.pullRequests.sample[0]?.delivered, "exact");
+  assert.equal(pr.read.mock.calls.length, 1);
+  const otherRepo = provider(f.tip, true, "https://github.com/acme/other");
+  assert.equal(
+    (await inspect(f, otherRepo.resolve)).preservation,
+    "unverified-copy",
+  );
+  assert.equal(otherRepo.read.mock.calls.length, 0);
+  const after = commit(f.path, "after-squash.md");
+  const partial = await inspect(f, pr.resolve);
+  assert.equal(partial.branchTip, after);
+  assert.equal(partial.preservation, "partial");
+  assert.equal(partial.details.pullRequests.sample[0]?.delivered, "earlier");
+  const creationOnly = fixture("creation-only");
+  card(creationOnly, undefined);
+  assert.notEqual(
+    (await inspect(creationOnly, provider(creationOnly.tip).resolve))
+      .preservation,
+    "delivered",
+  );
+});
+
+test("reports off-branch, missing folder and retired ids without borrowing sibling evidence", async () => {
+  const f = fixture("off-branch");
+  const sibling = join(tmp, "sibling-checkout");
+  git(f.root, "worktree", "add", "-b", "sibling", sibling);
+  git(f.path, "checkout", "--detach", "HEAD^");
+  const detached = await inspect(f);
+  assert.equal(detached.checkout, "off-branch");
+  assert.equal(detached.head, f.baseCommit);
+  assert.equal(detached.branchTip, f.tip);
+  assert.equal(detached.preservation, "unknown");
+  renameSync(f.path, `${f.path}-gone`);
+  assert.equal((await inspect(f)).checkout, "missing");
+  writeFileSync(join(sibling, "only-sibling.md"), "private sibling data\n");
+  renameSync(sibling, f.path);
+  const replaced = await inspect(f);
+  assert.equal(replaced.checkout, "unknown");
+  assert.equal(replaced.content, undefined);
+  markWorktreeRemovedForTests(f.id);
+  assert.equal((await inspectWorktreeCleanup(f.id)).status, "unavailable");
+  assert.equal(
+    (await inspectWorktreeCleanup("main:fixture-project")).status,
+    "unavailable",
+  );
+  assert.equal((await inspectWorktreeCleanup("bogus")).status, "unavailable");
+});
+
+test("does not publish earlier evidence after HEAD moves during a provider read", async () => {
+  const f = fixture("head-race");
+  card(f, f.tip);
+  const { promise: entered, resolve: enter } = deferred<void>();
+  const { promise: released, resolve: release } = deferred<void>();
+  const first = inspectWorktreeCleanup(f.id, undefined, async () => {
+    enter();
+    await released;
+    return provider(f.tip).resolve();
+  });
+  await entered;
+  const next = commit(f.path, "changed-during-review.md");
+  release();
+  const changed = await first;
+  assert.equal(changed.status, "changed");
+  assert.deepEqual(Object.keys(changed).sort(), [
+    "checkedAt",
+    "status",
+    "worktreeId",
+  ]);
+  assert.equal((await inspect(f)).branchTip, next);
+});
+
+test("bounds overlapping reads and withholds an answer when removed mid-check", async () => {
+  const f = fixture("removed-race");
+  card(f, f.tip);
+  const { promise: entered, resolve: enter } = deferred<void>();
+  const { promise: released, resolve: release } = deferred<void>();
+  let projecting = 0;
+  const fake = async () => {
+    projecting++;
+    if (projecting === 2) enter();
+    await released;
+    return provider(f.tip).resolve();
+  };
+  const first = inspectWorktreeCleanup(f.id, undefined, fake);
+  const second = inspectWorktreeCleanup(f.id, undefined, fake);
+  await entered;
+  try {
+    await assert.rejects(
+      inspectWorktreeCleanup(f.id, undefined, fake),
+      CleanupReportBusyError,
+    );
+    markWorktreeRemovedForTests(f.id);
+  } finally {
+    release();
+  }
+  assert.deepEqual(
+    (await Promise.all([first, second])).map(({ status }) => status),
+    ["unavailable", "unavailable"],
+  );
+});
+
+test("reports tracked and ignored files inside a populated submodule", async () => {
+  const f = fixture("populated-submodule");
+  const origin = join(tmp, "submodule-origin");
+  mkdirSync(origin);
+  git(origin, "init", "-b", "main");
+  writeFileSync(join(origin, ".gitignore"), ".env\n");
+  git(origin, "add", ".gitignore");
+  commit(origin, "module.ts");
+  git(
+    f.path,
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    origin,
+    "deps/module",
+  );
+  git(f.path, "commit", "-m", "Add module");
+  git(f.path, "config", "submodule.deps/module.ignore", "all");
+  writeFileSync(join(f.path, "deps/module/module.ts"), "not committed\n");
+  writeFileSync(join(f.path, "deps/module/.env"), "not sent\n");
+  const report = await inspect(f);
+  assert.deepEqual(report.content?.submodules, {
+    count: 1,
+    sample: ["deps/module"],
+  });
+  assert.ok(report.content?.tracked.sample.includes("deps/module/module.ts"));
+  assert.deepEqual(report.content?.ignored, {
+    count: 1,
+    sample: ["deps/module/.env"],
+  });
+});
+
+test("a partial submodule read keeps known checkout and Git evidence", async () => {
+  const f = fixture("partial-files");
+  bareRemote(f);
+  git(f.path, "push", "origin", f.branch);
+  const sub = join(f.path, "vendor");
+  git(f.path, "update-index", "--add", "--cacheinfo", `160000,${f.tip},vendor`);
+  mkdirSync(sub);
+  writeFileSync(join(sub, "scratch.bin"), "unaccounted\n");
+  const before = await inspect(f);
+  assert.ok(before.content?.unaccounted.sample.includes("vendor/"));
+  const script = scriptWorkerAnswersForTests(FILE_METHODS.readdir, [
+    { match: (request) => request.path === sub, action: "fail" },
+  ]);
+  try {
+    const partial = await inspect(f);
+    assert.ok(script.seen.some((request) => request.action === "fail"));
+    assert.equal(partial.content?.unaccounted.partial, true);
+    assert.equal(partial.preservation, "remote-history");
+    assert.doesNotMatch(
+      JSON.stringify(partial),
+      /Scripted Worker failure|scratch.bin/,
+    );
+  } finally {
+    script.disarm();
+  }
+});

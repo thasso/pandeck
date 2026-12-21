@@ -57,6 +57,7 @@ import type {
 import type {
   ReviewFinding,
   WorkflowCeilingRaise,
+  WorkflowRunLifecycle,
   WorkflowRunLimits,
   WorkflowRunSummary,
 } from "./workflow.ts";
@@ -7063,6 +7064,139 @@ export interface WorktreeCleanupPreflightResponse {
   >;
   checkedAt: number;
 }
+
+/** A bounded sample. A partial read is a lower bound, never an empty answer. */
+export interface CleanupEvidenceSample<T> {
+  count: number;
+  sample: T[];
+  partial?: boolean;
+}
+
+export interface CleanupReportRef {
+  ref: string;
+  tip?: string;
+  relation: "contains" | "behind" | "diverged" | "unreadable" | "absent";
+}
+
+export interface CleanupReportRemote {
+  name: string;
+  state: "checked" | "unreachable" | "self" | "shared-objects" | "limited";
+  /** A file remote on the checkout's side, not an off-machine backup. */
+  local?: boolean;
+  checkedAt: number;
+  /** Remote ref selected for the configured/default base, when on this remote. */
+  baseRef?: string;
+  /** Configured base/upstream and managed branch, plus useful other advertised refs. */
+  refs: CleanupReportRef[];
+  /** Additional advertised heads not expanded in refs, not necessarily unverified. */
+  otherHeads?: number;
+  unreadableHeads?: number;
+}
+
+export interface CleanupReportPullRequest {
+  provider?: GitHostingProviderKind;
+  number?: number;
+  repositoryKey?: string;
+  url?: string;
+  source: "card" | "inventory" | "purpose";
+  state: PullRequestCardStatus | "unknown";
+  observedAt?: number;
+  observedHead?: string;
+  baseBranch?: string;
+  /** Fresh identity-bound provider read, not the inventory/card observation. */
+  current?: {
+    state: "open" | "closed" | "merged";
+    at: number;
+    head: string;
+    baseBranch?: string;
+  };
+  currentUnavailable?: boolean;
+  /** A verified merged card covers this exact checkout tip or its history. */
+  delivered?: "exact" | "earlier";
+  viaBaseCheckout?: boolean;
+}
+
+export interface CleanupReportSession {
+  id: string;
+  title?: string;
+  creator: boolean;
+  role: "holder" | "coordinator";
+  state: "live" | "settled" | "archived" | "unknown";
+  updatedAt?: number;
+}
+
+export interface CleanupReportReviewNote {
+  id: string;
+  path?: string;
+  line?: number;
+}
+
+export interface CleanupReportDetails {
+  projectId: string;
+  path: string;
+  branch: string;
+  baseBranch: string;
+  purpose: WorktreeCleanupFacts["purpose"];
+  purposeRecorded: boolean;
+  purposeSource?: WorktreePurposeSource;
+  creatorId?: string;
+  createdAt: number;
+  lastActivityAt: number;
+  mergePhase?: WorktreeMergePhase;
+  blockers: string[];
+  sessions: CleanupEvidenceSample<CleanupReportSession>;
+  tasks: CleanupEvidenceSample<string>;
+  workflows: CleanupEvidenceSample<{
+    id: number;
+    taskId: number;
+    recipe: string;
+    state: WorkflowRunLifecycle;
+  }>;
+  pullRequests: CleanupEvidenceSample<CleanupReportPullRequest>;
+  inventoryObservedAt?: number;
+  notes?: {
+    threads: CleanupEvidenceSample<CleanupReportReviewNote>;
+    reviewSets: CleanupEvidenceSample<CleanupReportReviewNote>;
+    mainThreads: CleanupEvidenceSample<CleanupReportReviewNote>;
+  };
+}
+
+/** GET /api/worktrees/:id/cleanup-report. Advisory evidence, never removal consent. */
+export type WorktreeCleanupReport = {
+  worktreeId: string;
+  checkedAt: number;
+} & (
+  | { status: "unavailable" }
+  | { status: "changed" }
+  | {
+      status: "inspected";
+      details: CleanupReportDetails;
+      checkout: "on-branch" | "off-branch" | "missing" | "unknown";
+      head?: string;
+      headRef?: string;
+      branchTip?: string;
+      content?: {
+        tracked: CleanupEvidenceSample<string>;
+        untracked: CleanupEvidenceSample<string>;
+        ignored: CleanupEvidenceSample<string>;
+        unaccounted: CleanupEvidenceSample<string>;
+        submodules: CleanupEvidenceSample<string>;
+      };
+      preservation:
+        | "remote-history"
+        | "delivered"
+        | "local-base"
+        | "partial"
+        | "unverified-copy"
+        | "unknown";
+      localBase?: CleanupReportRef;
+      remotes?: CleanupEvidenceSample<CleanupReportRemote>;
+      /** Exact commits outside the local base; a missing count is not zero. */
+      commits?: CleanupEvidenceSample<string>;
+      /** Comparison with readable advertised refs only, scoped to commits outside the local base. */
+      outsideCheckedRefs?: number;
+    }
+);
 
 /** POST /api/worktrees/:id/create-pr body. */
 export interface WorktreeCreatePrRequest {

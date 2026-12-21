@@ -84,7 +84,7 @@ const NOOP = () => {};
 
 function render(
   state: Parameters<typeof WorktreeCleanupSection>[0]["cleanup"],
-  onRemoveWorktree?: (id: string) => void,
+  onOpenReport = NOOP as (id: string) => void,
 ) {
   act(() =>
     root!.render(
@@ -94,8 +94,7 @@ function render(
         projects={PROJECTS}
         density="tight"
         onReload={NOOP}
-        onOpenWorktree={NOOP}
-        onRemoveWorktree={onRemoveWorktree}
+        onOpenReport={onOpenReport}
       />,
     ),
   );
@@ -157,31 +156,20 @@ describe("WorktreeCleanupSection", () => {
     expect(row?.textContent).toContain("config/local.json (skip-worktree)");
   });
 
-  it("offers each row its own Remove, which opens the single removal by id", () => {
-    const onRemoveWorktree = vi.fn();
-    const el = render(ready(MIXED), onRemoveWorktree);
-    const removes = [
-      ...el.querySelectorAll<HTMLButtonElement>(
-        'button[aria-label^="Remove worktree "]',
-      ),
-    ];
-    expect(removes.map((entry) => entry.getAttribute("aria-label"))).toEqual(
-      MIXED.map((entry) => `Remove worktree ${entry.worktree.branch}…`),
-    );
-    // Only a Ready row's Remove is marked out as the row's ask.
-    expect(
-      removes.map((entry) => entry.classList.contains("text-destructive")),
-    ).toEqual(MIXED.map((entry) => entry.state === "ready"));
-    act(() => removes[4]!.click()); // branch-d, a Blocked row
-    expect(onRemoveWorktree).toHaveBeenCalledWith("d");
-    expect(onRemoveWorktree).toHaveBeenCalledTimes(1);
-  });
-
-  it("offers no Remove when the host cannot remove", () => {
-    const el = render(ready(MIXED));
-    expect(
-      el.querySelectorAll('button[aria-label^="Remove worktree "]'),
-    ).toHaveLength(0);
+  it("opens the one checkout report from every queue state with no row removal", () => {
+    const open = vi.fn();
+    const el = render(ready(MIXED), open);
+    const rows = [...el.querySelectorAll<HTMLElement>("[data-cleanup-row]")];
+    expect(rows).toHaveLength(MIXED.length);
+    for (const [index, row] of rows.entries()) {
+      expect(row.tabIndex).toBe(0);
+      expect(row.getAttribute("role")).toBe("button");
+      expect(row.querySelector("button")).toBeNull();
+      act(() => row.click());
+      expect(open).toHaveBeenLastCalledWith(MIXED[index]!.worktree.id);
+    }
+    expect(open).toHaveBeenCalledTimes(MIXED.length);
+    expect(el.textContent).not.toContain("Remove worktree");
   });
 
   it("marks a refresh over retained rows", () => {

@@ -6,7 +6,6 @@ import {
   HardDrive,
   Lock,
   ScanSearch,
-  Trash2,
 } from "lucide-react";
 import type {
   WorktreeCleanupItem,
@@ -14,10 +13,8 @@ import type {
 } from "@assistant/shared";
 import { ErrorNote, RefreshIndicator, Skeleton } from "./common/load.tsx";
 import { ListRow } from "./common/ListRow.tsx";
-import { ListRowActions } from "./common/ListRowActions.tsx";
 import { ListGroupSection } from "./ListGroupSection.tsx";
 import { SessionDeliveryMark } from "./SessionDeliveryMark.tsx";
-import { Button } from "./ui/button.tsx";
 import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group.tsx";
 import {
   dataOf,
@@ -65,15 +62,14 @@ const CleanupRow = memo(function CleanupRow({
   now,
   density,
   onOpen,
-  onRemove,
+  active,
 }: {
   item: WorktreeCleanupItem;
   project?: CleanupRowProject | undefined;
   now: number;
   density: RowDensity;
   onOpen: (id: string) => void;
-  /** Opens the worktree's own removal dialog (`useWorktreeRetire`). */
-  onRemove?: ((id: string) => void) | undefined;
+  active: boolean;
 }) {
   const { worktree, state } = item;
   const summary = cleanupSummary(item);
@@ -86,9 +82,8 @@ const CleanupRow = memo(function CleanupRow({
         "data-cleanup-state": state,
         "data-list-row-id": `worktree-cleanup:${worktree.id}`,
       }}
-      // The Remove action is a real control, so the frame is not an ARIA
-      // button; the branch name is the row's open button.
-      interaction="content"
+      active={active}
+      aria-current={active ? "page" : undefined}
       ariaLabel={`Worktree ${worktree.branch} — ${stateLabel}: ${summary}, quiet ${quietFor}`}
       density={density}
       onOpen={() => onOpen(worktree.id)}
@@ -142,18 +137,7 @@ const CleanupRow = memo(function CleanupRow({
           />
         )
       }
-      title={
-        <Button
-          variant="link"
-          className="h-auto min-w-0 max-w-full justify-start truncate p-0 text-left text-sm font-medium text-foreground"
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpen(worktree.id);
-          }}
-        >
-          {worktree.branch}
-        </Button>
-      }
+      title={worktree.branch}
       signals={
         <>
           <span
@@ -173,26 +157,6 @@ const CleanupRow = memo(function CleanupRow({
           ) : null}
         </>
       }
-      actions={
-        onRemove ? (
-          <ListRowActions
-            actions={[
-              {
-                id: "remove",
-                label: "Remove worktree…",
-                accessibleLabel: `Remove worktree ${worktree.branch}…`,
-                icon: <Trash2 />,
-                // Marked out only where removal is what the row asks for
-                // (nothing is lost); elsewhere the dialog explains or refuses.
-                ...(state === "ready"
-                  ? { variant: "destructive" as const, highlighted: true }
-                  : {}),
-                onSelect: () => onRemove(worktree.id),
-              },
-            ]}
-          />
-        ) : undefined
-      }
     />
   );
 });
@@ -203,10 +167,8 @@ const CleanupRow = memo(function CleanupRow({
  *   worktree, Ready, Blocked or Needs inspection with the reasons the server
  *   gave (`docs/worktree-ownership.md`, The cleanup queue).
  * @useWhen Under the pull-request groups of `PullRequestBrowser`.
- * @intent Nothing is removed without the user, one worktree at a time: each
- *   row's Remove opens that worktree's own removal dialog and consent ladder,
- *   the same as its page's Remove. Bulk removal is deferred (C1b). Hidden while
- *   the source has answered with nothing.
+ * @intent Each row opens the decision report for this checkout, never a
+ *   destructive action. Hidden after an answered empty queue.
  */
 export function WorktreeCleanupSection({
   cleanup,
@@ -215,8 +177,8 @@ export function WorktreeCleanupSection({
   query = "",
   density,
   onReload,
-  onOpenWorktree,
-  onRemoveWorktree,
+  onOpenReport,
+  selectedId,
 }: {
   cleanup: LoadState<WorktreeCleanupItem[]>;
   /** When the server built that answer: the rows' clock. */
@@ -226,9 +188,8 @@ export function WorktreeCleanupSection({
   projects: ReadonlyMap<string, CleanupRowProject>;
   density: RowDensity;
   onReload: () => void;
-  onOpenWorktree: (id: string) => void;
-  /** Opens one worktree's removal dialog; absent, rows offer no Remove. */
-  onRemoveWorktree?: ((id: string) => void) | undefined;
+  onOpenReport: (id: string) => void;
+  selectedId?: string | undefined;
 }) {
   const data = dataOf(cleanup);
   const now = fetchedAt ?? 0;
@@ -315,8 +276,8 @@ export function WorktreeCleanupSection({
           project={projects.get(item.worktree.projectId)}
           now={now}
           density={density}
-          onOpen={onOpenWorktree}
-          onRemove={onRemoveWorktree}
+          onOpen={onOpenReport}
+          active={item.worktree.id === selectedId}
         />
       ))}
     </ListGroupSection>

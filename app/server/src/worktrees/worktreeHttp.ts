@@ -30,6 +30,10 @@ import {
   preflightWorktreeCleanup,
   worktreeCleanupQueue,
 } from "./worktreeCleanup.ts";
+import {
+  CleanupReportBusyError,
+  inspectWorktreeCleanup,
+} from "./worktreeCleanupReport.ts";
 import { resolveReadableWorktreeRow } from "./knowledgeCheckout.ts";
 import { resolveWorktreeRow } from "./worktreeResolve.ts";
 import { computeWorktreeStatus } from "./worktreeStatus.ts";
@@ -146,7 +150,10 @@ export async function handleWorktreeApi(
 
   // The cleanup queue (`worktreeCleanup.ts`): collection-level, so dispatched
   // before the `/:id/<verb>` pattern below, which would read "cleanup" as an id.
-  if (url.pathname.startsWith("/api/worktrees/cleanup")) {
+  if (
+    url.pathname === "/api/worktrees/cleanup" ||
+    url.pathname === "/api/worktrees/cleanup/preflight"
+  ) {
     await handleCleanup(req, url.pathname, respond);
     return;
   }
@@ -173,6 +180,33 @@ export async function handleWorktreeApi(
     worktreeId = decodeURIComponent(encodedId!); // malformed %-encoding → 400, not a crash
   } catch {
     respond(400, { error: "Invalid worktree id" });
+    return;
+  }
+
+  if (verb === "cleanup-report") {
+    // Registry-only read: never resolve synthetic main or consult checkout
+    // paths/refs supplied by the request, and never cache the evidence.
+    headers["Cache-Control"] = "no-store";
+    if (!isWorktreeId(worktreeId)) {
+      respond(400, { error: "Invalid worktree id" });
+      return;
+    }
+    const closed = new AbortController();
+    const onClose = () => closed.abort();
+    res.once?.("close", onClose);
+    try {
+      const report = await inspectWorktreeCleanup(worktreeId, closed.signal);
+      if (!closed.signal.aborted) respond(200, report);
+    } catch (error) {
+      if (closed.signal.aborted) return;
+      if (error instanceof CleanupReportBusyError)
+        respond(429, {
+          error: "Other cleanup reports are checking. Try again shortly.",
+        });
+      else respond(500, { error: "Could not inspect this worktree." });
+    } finally {
+      res.off?.("close", onClose);
+    }
     return;
   }
 

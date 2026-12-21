@@ -92,7 +92,7 @@ function announceLost(branch: string | undefined, error: string): void {
  * yields no number and the dialog says it generically instead.
  */
 function liveSessionCount(
-  worktree: WorktreeRecord,
+  worktree: Pick<WorktreeRecord, "id">,
   sessions: SessionListItem[],
   sessionsFresh: boolean,
 ): number | undefined {
@@ -113,14 +113,15 @@ export function useWorktreeRetire({
   onRetired,
   onDismiss,
 }: {
-  worktree: WorktreeRecord | undefined;
+  worktree:
+    Pick<WorktreeRecord, "id" | "branch" | "baseBranch" | "path"> | undefined;
   status?: WorktreeGitStatus | undefined;
   sessions: SessionListItem[];
   /** The session list answered in the CURRENT socket episode (`sessionListFresh`). */
   sessionsFresh: boolean;
   /** The pull request for this branch was merged upstream, when that is known. */
   merged: boolean;
-  /** Something changed on the server — refetch what shows it. */
+  /** Removal succeeded while this host was still mounted. */
   onRetired?: (() => void) | undefined;
   /** The dialog closed, cancelled or after a removal that succeeded. */
   onDismiss?: (() => void) | undefined;
@@ -217,7 +218,10 @@ export function useWorktreeRetire({
         // Only a host still mounted is the surface this dialog belongs to: a
         // success arriving after the row's removal unmounted it must not
         // dismiss whatever the parent shows NOW (a New worktree dialog, say).
-        if (mounted.current) onDismiss?.();
+        if (mounted.current) {
+          onDismiss?.();
+          onRetired?.();
+        }
         // The success toast, and the sanctioned reason for it: this worktree's
         // own surfaces are going away with the checkout, so the outcome has no
         // object left to sit on and the message NAMES what it happened to. The
@@ -241,8 +245,6 @@ export function useWorktreeRetire({
           },
           branch,
         );
-      } finally {
-        onRetired?.();
       }
     },
     [id, branch, onRetired, onDismiss, failed],

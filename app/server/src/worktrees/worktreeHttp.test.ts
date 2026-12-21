@@ -24,6 +24,7 @@ process.env.ASSISTANT_CWD = tmp;
 const { handleWorktreeApi } = await import("./worktreeHttp.ts");
 const { mainWorktreeId } = await import("./worktreeResolve.ts");
 const { projectStore } = await import("../db/projectStore.ts");
+const { insertWorktree } = await import("../db/worktreeStore.ts");
 
 function sh(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -127,6 +128,49 @@ test("serves a percent-encoded main:<projectId> status route", async () => {
   );
   assert.equal(status, 200);
   assert.equal((body as { worktreeId: string }).worktreeId, id);
+});
+
+test("cleanup report uses only its spawned registry id, with no-store evidence", async () => {
+  const id = "cleanup%fixture";
+  const path = join(tmp, "report-checkout");
+  sh(repoPath, "worktree", "add", "-b", "report-checkout", path);
+  const tip = sh(repoPath, "rev-parse", "HEAD").trim();
+  insertWorktree({
+    id,
+    path,
+    branch: "report-checkout",
+    status: "active",
+    mainRepoRoot: repoPath,
+    projectId: "http-proj",
+    baseBranch: "main",
+    baseCommit: tip,
+    createdAt: 0,
+    updatedAt: 0,
+    removedAt: null,
+    mergeStateJson: null,
+  });
+  const endpoint = `/api/worktrees/${encodeURIComponent(id)}/cleanup-report`;
+  const { status, raw, headers } = await callRaw(
+    `${endpoint}?path=/some/other/checkout&branch=other`,
+  );
+  assert.equal(status, 200);
+  assert.equal(headers["Cache-Control"], "no-store");
+  const report = JSON.parse(raw.toString("utf8"));
+  assert.equal(report.worktreeId, id);
+  assert.equal(report.checkout, "on-branch");
+  assert.equal(report.branchTip, tip);
+  assert.equal(report.details.path, path);
+  assert.equal((await postJson(endpoint, {})).status, 405);
+  for (const id of ["unknown", mainWorktreeId("http-proj"), "knowledge"]) {
+    const { body } = await call(
+      `/api/worktrees/${encodeURIComponent(id)}/cleanup-report`,
+    );
+    assert.equal((body as { status: string }).status, "unavailable");
+  }
+  assert.equal(
+    (await call("/api/worktrees/%E0%A4%A/cleanup-report")).status,
+    400,
+  );
 });
 
 test("malformed percent-encoding is a controlled 400, not a crash", async () => {

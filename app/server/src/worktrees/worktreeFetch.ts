@@ -84,6 +84,12 @@ const FETCH_ENV = {
     "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10",
 };
 
+/** Classify local Git addresses without exposing URLs in preservation evidence. */
+export function localRemotePath(url: string, root: string): string | undefined {
+  if (url.startsWith("file://")) return fileURLToPath(url);
+  return url.includes(":") ? undefined : resolve(root, url);
+}
+
 /**
  * Current remote preservation receipts. Call outside the repo lock; an
  * unreachable remote or a head whose object is absent locally proves nothing.
@@ -99,14 +105,10 @@ export async function remoteDeliveryHeads(row: WorktreeRow): Promise<string[]> {
       await gitOptional(["remote", "get-url", remote], context.path)
     ).stdout.trim();
     let localPath: string | undefined;
-    if (url.startsWith("file://")) {
-      try {
-        localPath = fileURLToPath(url);
-      } catch {
-        continue;
-      }
-    } else if (!url.includes(":")) {
-      localPath = resolve(context.path, url);
+    try {
+      localPath = localRemotePath(url, context.path);
+    } catch {
+      continue;
     }
     // A remote that points back into this common object store cannot back up
     // the ref we are about to delete, including linked-worktree aliases. A
