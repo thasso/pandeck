@@ -254,8 +254,10 @@ only binding rules; everything else lives here.
 - `worktree-ownership.md` — which sessions a managed worktree belongs to: the
   `in_worktree` and `created_worktree` edges, the spawn-tree ownership rule
   shared by server and browser, the `worktree_status` tree read, a tree's pull
-  requests, the idle-worktree half of the cleanup queue, and the one-time
-  creator backfill from session logs.
+  requests, a session settling itself and removing its own worktree at turn end,
+  the cleanup queue (creation purpose, Ready/Blocked/Needs-inspection
+  classification, preflight, per-row removal; bulk removal deferred), and the
+  one-time creator backfill from session logs.
 - `approvals.md` — the approval cards every agent-proposed mutation goes
   through, which tool raises which card, and "Approve for session" grants:
   operation-level keys, full-coverage rule, idle-edge execution, revocation,
@@ -283,6 +285,8 @@ only binding rules; everything else lives here.
   heap snapshots), the NixOS service's lifecycle and PATH/environment, the
   one-server-per-DATA_DIR lock, its host dependencies, and the PR-preview
   instances.
+- `coder-activity.md` — opt-in workspace activity reporting over Coder's local
+  agent socket, what counts as work, and how to read the About card.
 - `desktop-local-mode.md` — the macOS app running Pandeck itself: the bundled
   Darwin Bun package, how the shell starts, readies and stops its server child,
   the loopback-only Host rule, choosing local or remote, building it, and what

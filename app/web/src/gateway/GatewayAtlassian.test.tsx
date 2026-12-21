@@ -193,13 +193,30 @@ test("Remove asks first", async () => {
   expect(p.clear).toHaveBeenCalledOnce();
 });
 
+test("Remove with no vault answer says it may still complete and to reload", async () => {
+  const p = props({
+    status: CONNECTED,
+    clear: () => Promise.reject(new GatewayApiError(503, "vault_unavailable")),
+  });
+  mount(<GatewayAtlassian {...p} />);
+  await choose("Remove credential");
+  await act(async () => dialogButton("Remove")!.click());
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    "It may still complete. Reload the page to see the result.",
+  );
+  expect(text()).toContain("Connected");
+});
+
 test("each refusal shows its fixed text and keeps the token to retry", async () => {
   const cases: [string, string][] = [
     ["integration_invalid", "The site, email or API token is not valid."],
     ["integration_rejected", "Atlassian rejected this email and API token."],
     ["integration_unreachable", "Atlassian could not be reached"],
     ["vault_locked", "The gateway's vault is locked."],
-    ["vault_unavailable", "The gateway's vault did not answer."],
+    [
+      "vault_unavailable",
+      "It may still complete. Reload the page to see the result.",
+    ],
     ["tools_unavailable", "This gateway does not run the Jira tools."],
     [
       "integration_busy",

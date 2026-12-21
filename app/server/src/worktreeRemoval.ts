@@ -67,10 +67,12 @@ import {
 } from "./sessionActivity.ts";
 import { reserveWorktreeForRemoval } from "./session/sessionRunLease.ts";
 import {
+  assertWorktreeRemovable,
   removeWorktree,
   hasUnmergedCommits,
   WorktreeBranchCleanupError,
   WorktreeDirectoryResidueError,
+  WorktreeNoLongerIdleError,
   WorktreeRemovalBlockedError,
   WorktreeUndeletableError,
   type RemoveWorktreeOptions,
@@ -79,10 +81,7 @@ import {
   isMainWorktreeId,
   resolveWorktreeRow,
 } from "./worktrees/worktreeResolve.ts";
-import {
-  invalidateIdleWorktrees,
-  worktreeIdleRefusal,
-} from "./worktrees/idleWorktrees.ts";
+import { invalidateWorktreeCleanup } from "./worktrees/worktreeCleanup.ts";
 import { baseBranchTarget } from "./worktrees/worktreeSync.ts";
 import { forgetWorktreeInPullRequestInventory } from "./pullRequestInventorySync.ts";
 
@@ -163,6 +162,14 @@ export interface WorktreeRetireOperations {
   resolveWorktree(worktreeId: string): Promise<WorktreeRow | undefined>;
   refreshBase(row: WorktreeRow): Promise<string>;
   branchContained(row: WorktreeRow, baseTarget: string): Promise<boolean>;
+  /**
+   * The local git guards removal asks first; throws `WorktreeRemovalBlockedError`.
+   * Only a preflight asks it separately — removal asks it itself.
+   */
+  assertRemovable?(
+    row: WorktreeRow,
+    options: RemoveWorktreeOptions,
+  ): Promise<unknown>;
   blockedReason(worktreeId: string): Promise<string | undefined>;
   reserveForRemoval(
     worktreeId: string,
@@ -193,6 +200,7 @@ const defaultRetireOperations: WorktreeRetireOperations = {
   },
   branchContained: async (row, baseTarget) =>
     !(await hasUnmergedCommits(row, baseTarget)),
+  assertRemovable: assertWorktreeRemovable,
   async blockedReason(worktreeId) {
     const blocked = await worktreeSettleBlockedReason(worktreeId);
     return blocked ? removalRefusal(blocked) : undefined;
@@ -276,6 +284,10 @@ async function guardedRemoveWorktree(
         ...(stopTrackedWork
           ? { stopTrackedWork: () => stopTrackedWork(worktreeId) }
           : {}),
+        // I3: the same blockers, asked once more inside the repo lock right
+        // before the checkout is deleted, so nothing that slipped past the
+        // hold is settled or deleted by it.
+        verifyIdle: () => operations.blockedReason(worktreeId),
       });
     } catch (err) {
       if (
@@ -283,6 +295,9 @@ async function guardedRemoveWorktree(
         err instanceof WorktreeDirectoryResidueError
       ) {
         durableFailure = err;
+      } else if (err instanceof WorktreeNoLongerIdleError) {
+        // The blocker's own sentence already says nothing was removed.
+        return { status: "refused", refusal: err.message, kind: "sessions" };
       } else if (
         config.blockersAreRefusals &&
         err instanceof WorktreeRemovalBlockedError
@@ -317,11 +332,6 @@ async function guardedRemoveWorktree(
   }
 }
 
-export interface RetireWorktreeOptions extends RemoveWorktreeOptions {
-  /** Refuse unless the worktree is still idle (`worktrees/idleWorktrees.ts`). */
-  requireIdle?: boolean;
-}
-
 /**
  * Refresh the exact base target, verify delivery, then remove the worktree and
  * settle its sessions. Session, containment and typed git refusals are data so
@@ -330,22 +340,9 @@ export interface RetireWorktreeOptions extends RemoveWorktreeOptions {
  */
 export async function retireWorktree(
   worktreeId: string,
-  retireOptions: RetireWorktreeOptions = {},
-  retireOperations: WorktreeRetireOperations = defaultRetireOperations,
+  options: RemoveWorktreeOptions = {},
+  operations: WorktreeRetireOperations = defaultRetireOperations,
 ): Promise<WorktreeRetireResponse> {
-  const { requireIdle, ...options } = retireOptions;
-  // A bulk cleanup acts on a snapshot that may be minutes old: with
-  // `requireIdle`, the idle rule is asked again wherever the session blockers
-  // are — before the base refresh AND under the removal hold — so a session
-  // that started working there since refuses the removal instead of being
-  // settled by it.
-  const operations: WorktreeRetireOperations = requireIdle
-    ? {
-        ...retireOperations,
-        blockedReason: async (id) =>
-          (await retireOperations.blockedReason(id)) ?? worktreeIdleRefusal(id),
-      }
-    : retireOperations;
   const row = await operations.resolveWorktree(worktreeId);
   if (!row) throw new Error("That worktree is no longer available.");
   if (isMainWorktreeId(row.id))
@@ -372,7 +369,7 @@ export async function retireWorktree(
     if (cleanup.status === "refused")
       return refused(cleanup.refusal, cleanup.kind);
     operations.inventoryChanged?.(row.id);
-    invalidateIdleWorktrees();
+    invalidateWorktreeCleanup();
     return {
       worktreeId: row.id,
       status: "retired",
@@ -390,46 +387,9 @@ export async function retireWorktree(
     };
   }
 
-  const blocked = await operations.blockedReason(row.id);
-  if (blocked) return refused(blocked, "sessions");
-
-  // Refresh the exact merge target instead of assuming the Project's main
-  // checkout is also this worktree's base. Stacked workflows deliberately use
-  // another local branch as their base, and that branch may be checked out in a
-  // different worktree whose local ref is still behind the remote merge.
-  //
-  // A base that cannot be refreshed AT ALL — deleted after a stacked base
-  // landed, renamed upstream, never local — proves nothing either way, so it is
-  // fatal only to the one decision it was needed for: deleting the branch
-  // unconsented. Throwing instead made such a worktree unretirable by any
-  // answer the dialog could give, force included.
-  let baseTarget: string | undefined;
-  try {
-    baseTarget = await operations.refreshBase(row);
-  } catch (err) {
-    if (options.deleteBranch && !options.force)
-      return refused(
-        `${row.baseBranch} could not be refreshed, so delivery of ${row.branch} cannot be verified: ${err instanceof Error ? err.message : String(err)} Nothing was removed — keep the branch, or explicitly confirm discarding it.`,
-        "delivery",
-      );
-  }
-  // Delivery is verified for what this retirement would DISCARD. Keeping the
-  // branch discards nothing — the commits stay reachable on its ref — so a
-  // checkout-only retirement asks nothing of the user, and the exact target is
-  // still carried into removal for the guards that do apply.
-  //
-  // Whether that question was ANSWERED is the outcome's to report: only a
-  // containment check that ran and passed proves delivery, and a surface must
-  // not describe a forced or checkout-only retirement as verified.
-  let deliveryVerified = false;
-  if (baseTarget !== undefined && options.deleteBranch && !options.force) {
-    if (!(await operations.branchContained(row, baseTarget)))
-      return refused(
-        `${row.branch} is not contained in the refreshed ${row.baseBranch}. Nothing was removed — check the branch, keep it, or explicitly confirm discarding it.`,
-        "delivery",
-      );
-    deliveryVerified = true;
-  }
+  const verified = await verifyRetirement(row, options, operations);
+  if ("refusal" in verified) return refused(verified.refusal, verified.kind);
+  const { baseTarget, deliveryVerified } = verified;
 
   const removal = await guardedRemoveWorktree(
     row.id,
@@ -449,7 +409,7 @@ export async function retireWorktree(
   if (removal.status === "refused")
     return refused(removal.refusal, removal.kind);
   operations.inventoryChanged?.(row.id);
-  invalidateIdleWorktrees();
+  invalidateWorktreeCleanup();
   return {
     worktreeId: row.id,
     status: "retired",
@@ -459,6 +419,99 @@ export async function retireWorktree(
     settledSessions: removal.settledSessions,
     deliveryVerified,
   };
+}
+
+type RetirementVerdict =
+  | { refusal: string; kind: WorktreeRetireRefusalKind }
+  | { baseTarget: string | undefined; deliveryVerified: boolean };
+
+/**
+ * Everything a retirement asks before its guarded removal: the session gate,
+ * the base refresh and, for an unforced branch deletion, containment. Nothing
+ * here mutates the worktree, so a deferred removal can ask it up front too.
+ */
+async function verifyRetirement(
+  row: WorktreeRow,
+  options: RemoveWorktreeOptions,
+  operations: Pick<
+    WorktreeRetireOperations,
+    "blockedReason" | "refreshBase" | "branchContained"
+  >,
+): Promise<RetirementVerdict> {
+  const blocked = await operations.blockedReason(row.id);
+  if (blocked) return { refusal: blocked, kind: "sessions" };
+
+  // Refresh the exact merge target instead of assuming the Project's main
+  // checkout is also this worktree's base. Stacked workflows deliberately use
+  // another local branch as their base, and that branch may be checked out in a
+  // different worktree whose local ref is still behind the remote merge.
+  //
+  // A base that cannot be refreshed AT ALL — deleted after a stacked base
+  // landed, renamed upstream, never local — proves nothing either way, so it is
+  // fatal only to the one decision it was needed for: deleting the branch
+  // unconsented. Throwing instead made such a worktree unretirable by any
+  // answer the dialog could give, force included.
+  let baseTarget: string | undefined;
+  try {
+    baseTarget = await operations.refreshBase(row);
+  } catch (err) {
+    if (options.deleteBranch && !options.force)
+      return {
+        refusal: `${row.baseBranch} could not be refreshed, so delivery of ${row.branch} cannot be verified: ${err instanceof Error ? err.message : String(err)} Nothing was removed — keep the branch, or explicitly confirm discarding it.`,
+        kind: "delivery",
+      };
+  }
+  // Delivery is verified for what this retirement would DISCARD. Keeping the
+  // branch discards nothing — the commits stay reachable on its ref — so a
+  // checkout-only retirement asks nothing of the user, and the exact target is
+  // still carried into removal for the guards that do apply.
+  //
+  // Whether that question was ANSWERED is the outcome's to report: only a
+  // containment check that ran and passed proves delivery, and a surface must
+  // not describe a forced or checkout-only retirement as verified.
+  let deliveryVerified = false;
+  if (baseTarget !== undefined && options.deleteBranch && !options.force) {
+    if (!(await operations.branchContained(row, baseTarget)))
+      return {
+        refusal: `${row.branch} is not contained in the refreshed ${row.baseBranch}. Nothing was removed — check the branch, keep it, or explicitly confirm discarding it.`,
+        kind: "delivery",
+      };
+    deliveryVerified = true;
+  }
+  return { baseTarget, deliveryVerified };
+}
+
+/**
+ * Ask everything {@link retireWorktree} would ask — the session gate, base
+ * refresh, containment and the local git guards — without removing anything.
+ * Answers the refusal sentence a retirement would give right now, or
+ * `undefined`.
+ *
+ * `blockedReason` replaces the session gate: a session asking to remove its
+ * OWN worktree once its turn ends is running while it asks, so it passes a
+ * gate that leaves itself out (`sessionSelfSettle.ts`).
+ */
+export async function preflightRetireWorktree(
+  worktreeId: string,
+  options: RemoveWorktreeOptions,
+  blockedReason: (worktreeId: string) => Promise<string | undefined>,
+  retireOperations: WorktreeRetireOperations = defaultRetireOperations,
+): Promise<string | undefined> {
+  const row = await retireOperations.resolveWorktree(worktreeId);
+  if (!row || row.status === "removed")
+    return "That worktree is no longer available.";
+  if (isMainWorktreeId(row.id)) return "The main checkout cannot be removed.";
+  try {
+    await retireOperations.assertRemovable?.(row, options);
+  } catch (err) {
+    if (err instanceof WorktreeRemovalBlockedError) return err.message;
+    throw err;
+  }
+  const verdict = await verifyRetirement(row, options, {
+    ...retireOperations,
+    blockedReason,
+  });
+  return "refusal" in verdict ? verdict.refusal : undefined;
 }
 
 /**

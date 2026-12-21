@@ -55,6 +55,10 @@ import {
 import { addLink } from "./links.ts";
 import { touchSessionRows } from "./sessionListChanges.ts";
 import { withChangeSet } from "./changeSet.ts";
+import {
+  admitLiveSessionTree,
+  WorktreeBeingRemovedError,
+} from "./worktreeAdmission.ts";
 
 /**
  * Receives the ids of sessions whose LIVENESS may have changed: archived or
@@ -876,14 +880,20 @@ function getReadAt(id: string): number {
 
 function setArchived(id: string, archived: boolean, ts = Date.now()): void {
   try {
-    getDb()
-      .prepare(
-        "UPDATE session_index SET archived_at_ms = ? WHERE id = ? AND deleted_at_ms IS NULL",
-      )
-      .run(archived ? ts : null, id);
+    // Restoring makes it live again: refused (thrown, not swallowed) while a
+    // worktree it holds is being removed.
+    inDbTransaction(() => {
+      if (!archived) admitLiveSessionTree(id);
+      getDb()
+        .prepare(
+          "UPDATE session_index SET archived_at_ms = ? WHERE id = ? AND deleted_at_ms IS NULL",
+        )
+        .run(archived ? ts : null, id);
+    });
     if (archived) markReadThrough(id);
     noteLiveness([id]);
-  } catch {
+  } catch (err) {
+    if (err instanceof WorktreeBeingRemovedError) throw err;
     // best-effort mirror
   }
 }
@@ -1023,12 +1033,19 @@ function setSettled(
   try {
     const db = getDb();
     if (!settled) {
-      const unsettled =
-        db
-          .prepare(
-            "UPDATE session_index SET settled_at_ms = NULL WHERE id = ? AND deleted_at_ms IS NULL",
-          )
-          .run(id).changes > 0;
+      // Refused (false, nothing written) while a worktree it holds is being
+      // removed: a session live again after the removal's idle check would
+      // lose its checkout.
+      const unsettled = inDbTransaction(() => {
+        admitLiveSessionTree(id);
+        return (
+          db
+            .prepare(
+              "UPDATE session_index SET settled_at_ms = NULL WHERE id = ? AND deleted_at_ms IS NULL",
+            )
+            .run(id).changes > 0
+        );
+      });
       if (unsettled) noteLiveness([id]);
       return unsettled;
     }
@@ -1464,6 +1481,7 @@ function restoreForScheduledDelivery(id: string): boolean {
     const flags = archiveFlags(id);
     if (!flags) throw new Error(`Session not found: ${id}`);
     if (flags.archivedAtMs === null && flags.settledAtMs === null) return false;
+    admitLiveSessionTree(id);
     const changed = getDb()
       .prepare(
         "UPDATE session_index SET archived_at_ms = NULL, settled_at_ms = NULL WHERE id = ? AND deleted_at_ms IS NULL",
@@ -2080,39 +2098,44 @@ function linkSpawned(
   ownership: SettableSpawnOwnership = "coordinator",
   options: { inheritGrants?: boolean } = {},
 ): void {
-  const existing = getDb()
-    .prepare(
-      `SELECT parent_session_id, child_session_id
-         FROM session_links
-        WHERE child_session_id = ? AND relation_type = 'spawned'`,
-    )
-    .all(childSessionId) as unknown as DbSessionLinkRow[];
-  const other = existing.find(
-    (row) => row.parent_session_id !== parentSessionId,
-  );
-  if (other)
-    throw new Error(
-      `Session ${childSessionId} was already spawned by ${other.parent_session_id}.`,
+  // One transaction: the admission check and the edge it admits.
+  inDbTransaction(() => {
+    const existing = getDb()
+      .prepare(
+        `SELECT parent_session_id, child_session_id
+           FROM session_links
+          WHERE child_session_id = ? AND relation_type = 'spawned'`,
+      )
+      .all(childSessionId) as unknown as DbSessionLinkRow[];
+    const other = existing.find(
+      (row) => row.parent_session_id !== parentSessionId,
     );
-  getDb()
-    .prepare(
-      `INSERT INTO session_links (
-         parent_session_id, child_session_id, relation_type, created_at_ms, metadata_json
-       ) VALUES (?, ?, 'spawned', ?, ?)
-       ON CONFLICT(parent_session_id, child_session_id, relation_type) DO NOTHING`,
-    )
-    .run(
-      parentSessionId,
-      childSessionId,
-      createdAt,
-      JSON.stringify({
-        ...(ownership === "taken-over"
-          ? { ownership, takenOverAt: createdAt }
-          : { ownership }),
-        ...(options.inheritGrants === false ? { inheritGrants: false } : {}),
-      }),
-    );
-  touchSessionRows([childSessionId, parentSessionId]);
+    if (other)
+      throw new Error(
+        `Session ${childSessionId} was already spawned by ${other.parent_session_id}.`,
+      );
+    // The parent becomes the coordinator of everything the child's tree holds.
+    if (existing.length === 0) admitLiveSessionTree(childSessionId);
+    getDb()
+      .prepare(
+        `INSERT INTO session_links (
+           parent_session_id, child_session_id, relation_type, created_at_ms, metadata_json
+         ) VALUES (?, ?, 'spawned', ?, ?)
+         ON CONFLICT(parent_session_id, child_session_id, relation_type) DO NOTHING`,
+      )
+      .run(
+        parentSessionId,
+        childSessionId,
+        createdAt,
+        JSON.stringify({
+          ...(ownership === "taken-over"
+            ? { ownership, takenOverAt: createdAt }
+            : { ownership }),
+          ...(options.inheritGrants === false ? { inheritGrants: false } : {}),
+        }),
+      );
+    touchSessionRows([childSessionId, parentSessionId]);
+  });
 }
 
 /**

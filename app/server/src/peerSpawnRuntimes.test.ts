@@ -90,7 +90,7 @@ const {
 } = await import("./peerSpawnRuntimes.ts");
 const inspection = await import("./tools/sessions/sessionInspection.ts");
 const { peerPromptStore } = await import("./db/peerPromptStore.ts");
-const { validateClientMessage } = await import("./validateClientMessage.ts");
+const { appSettingsPatchError } = await import("./validateClientMessage.ts");
 
 /** A prompt this coordinator has sent a child, in the status a real send leaves. */
 function queuePromptTo(
@@ -278,9 +278,7 @@ test("a legacy unknown level survives an edit to the rest of its row", () => {
       },
     ],
   };
-  expect(validateClientMessage({ type: "updateSettings", patch }).ok).toBe(
-    true,
-  );
+  expect(appSettingsPatchError(patch)).toBeNull();
   updateSettings(patch as never);
 
   const [stored] = getSettings().peerSpawnRuntimes;
@@ -336,12 +334,8 @@ test.each([
     // error — it would silently delete every approval the user granted.
     approve([runtimeRow()]);
 
-    const verdict = validateClientMessage({
-      type: "updateSettings",
-      patch: { peerSpawnRuntimes },
-    });
-
-    expect(verdict.ok).toBe(false);
+    // Every settings save's patch passes this check before it is written.
+    expect(appSettingsPatchError({ peerSpawnRuntimes })).not.toBeNull();
     expect(getSettings().peerSpawnRuntimes).toHaveLength(1);
   },
 );
@@ -365,12 +359,7 @@ test("a well-formed roster patch passes validation, including the empty one", ()
     // A half-written row is retained rather than dropped, so it must validate.
     [{ id: "pr_b", modelId: "gpt-5.6-terra" }],
   ])
-    expect(
-      validateClientMessage({
-        type: "updateSettings",
-        patch: { peerSpawnRuntimes },
-      }).ok,
-    ).toBe(true);
+    expect(appSettingsPatchError({ peerSpawnRuntimes })).toBeNull();
 });
 
 test("a non-array patch never replaces the persisted roster", () => {
@@ -475,12 +464,7 @@ test("an approved row resolves to exactly what was approved", async () => {
 test("Automatic rows round-trip without a pin and route the exact model and effort", async () => {
   const automatic = runtimeRow();
   delete automatic.credentialProfileId;
-  expect(
-    validateClientMessage({
-      type: "updateSettings",
-      patch: { peerSpawnRuntimes: [automatic] },
-    }).ok,
-  ).toBe(true);
+  expect(appSettingsPatchError({ peerSpawnRuntimes: [automatic] })).toBeNull();
   approve([automatic]);
   expect(getSettings().peerSpawnRuntimes[0]).not.toHaveProperty(
     "credentialProfileId",

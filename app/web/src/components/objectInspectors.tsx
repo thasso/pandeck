@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Eye,
   FolderKanban,
+  FolderX,
   GitBranch,
   GitBranchPlus,
   GitFork,
@@ -1398,6 +1399,12 @@ export interface SessionActionInputs {
    */
   onOpenWorktreeChanges?: (() => void) | undefined;
   /**
+   * Open the verified "Remove worktree…" dialog for the session's own
+   * worktree, which also settles the sessions working in it. The host passes
+   * it only for a managed worktree, never the main checkout.
+   */
+  onRemoveWorktree?: (() => void) | undefined;
+  /**
    * Start a NEW session staged to code-review this session's work (the
    * /review handoff). The host passes it only when there is work to review
    * and the session is not streaming — this must not be the one unguarded
@@ -1428,6 +1435,7 @@ export function sessionInspectorActions({
   onArchive,
   onDelete,
   onOpenWorktreeChanges,
+  onRemoveWorktree,
   onReviewWork,
   onSetSpawnOwnership,
 }: SessionActionInputs): InspectorAction[] {
@@ -1473,6 +1481,18 @@ export function sessionInspectorActions({
             icon: <GitBranch size={14} />,
             label: "View worktree changes",
             onRun: onOpenWorktreeChanges,
+          },
+        ]
+      : []),
+    // The same dialog as the worktree page's Remove: finishing with a session
+    // and its checkout should not need a detour through the worktree.
+    ...(onRemoveWorktree
+      ? [
+          {
+            key: "remove-worktree",
+            icon: <FolderX size={14} />,
+            label: "Remove worktree…",
+            onRun: onRemoveWorktree,
           },
         ]
       : []),
@@ -2651,8 +2671,12 @@ export function pullRequestInspectorActions(
   item: PullRequestInventoryItem,
   handlers: {
     onStartSession: (worktreeId: string) => void;
+    /** Customize…: the Review draft. */
     onReview: () => void;
     reviewBusy?: boolean;
+    /** Start review: the one-click job with the saved defaults. */
+    onStartReview: () => void;
+    startReviewBusy?: boolean;
     onCheckout: () => void;
     checkoutBusy?: boolean;
     onMerge: () => void;
@@ -2691,9 +2715,19 @@ export function pullRequestInspectorActions(
     ...(open
       ? [
           {
-            key: "review",
+            key: "start-review",
             icon: <Eye size={14} />,
-            label: "Review in a session",
+            label: "Start review",
+            busy: handlers.startReviewBusy ?? false,
+            // The job runs on the server; its state shows on the pull
+            // request, so the panel stays where it is.
+            keepOpen: true,
+            onRun: handlers.onStartReview,
+          },
+          {
+            key: "review",
+            icon: <SlidersHorizontal size={14} />,
+            label: "Customize review…",
             busy: handlers.reviewBusy ?? false,
             // Its outcome is a NAVIGATION, which closes the dock itself; a
             // collapse on act would unmount the hook mid-flight and turn the
@@ -2820,6 +2854,8 @@ export function PullRequestInspector({
           onStartSession,
           onReview: acts.review.start,
           reviewBusy: acts.review.busy,
+          onStartReview: acts.startReview.start,
+          startReviewBusy: acts.startReview.busy,
           onCheckout: acts.checkout.start,
           checkoutBusy: acts.checkout.busy,
           onMerge: acts.merge.open,

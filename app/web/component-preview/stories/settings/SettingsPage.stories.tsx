@@ -40,7 +40,6 @@ const baseArgs = {
     maxUtteranceSeconds: 120,
   },
   modelsRefreshing: false,
-  onUpdate: noop,
   onWrite: noop,
   onUpdatePrefs: noop,
   onToggleSkill: noop,
@@ -111,9 +110,6 @@ function SettingsPreview(args: React.ComponentProps<typeof SettingsPage>) {
           {...args}
           settings={settings}
           prefs={prefs}
-          onUpdate={(patch: Partial<AppSettings>) =>
-            setSettings((current) => applyPatch(current, patch))
-          }
           onWrite={(writes: SettingsWrite[]) =>
             setSettings((current) => {
               const patch: Record<string, unknown> = {};

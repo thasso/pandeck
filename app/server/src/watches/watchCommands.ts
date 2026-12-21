@@ -6,21 +6,38 @@ import {
 } from "@assistant/shared/jiraMutation";
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubCiEventHolds,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
+  isGithubPullRequestChangeEvent,
+  isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   jiraSiteOf,
+  mergedBuildWatchTarget,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
   watchEnded,
   type GithubCiWatchCreate,
   type GithubCiWatchSource,
+  type GithubMergedBuildWatchCreate,
+  type GithubPullRequestCommentWatchCreate,
+  type GithubPullRequestCommentWatchSource,
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchSource,
+  type GithubReviewThreadReplyWatchCreate,
+  type GithubReviewThreadReplyWatchSource,
+  type GithubReviewThreadResolvedWatchCreate,
+  type GithubReviewThreadResolvedWatchSource,
+  type GithubReviewWatchCreate,
+  type GithubReviewWatchSource,
   type JiraWatchCreate,
+  type MergedBuildWatchTarget,
   type SlackThreadWatchSource,
   type SlackWatchCreate,
   type WatchCommand,
@@ -37,6 +54,14 @@ import {
   watchStore,
   type GithubCiWatchCursor,
   type GithubCiWatchDefinition,
+  type GithubPullRequestCommentWatchCursor,
+  type GithubPullRequestCommentWatchDefinition,
+  type GithubReviewWatchCursor,
+  type GithubReviewWatchDefinition,
+  type GithubThreadReplyWatchCursor,
+  type GithubThreadReplyWatchDefinition,
+  type GithubThreadResolutionWatchCursor,
+  type GithubThreadResolutionWatchDefinition,
   type GithubWatchCursor,
   type GithubWatchDefinition,
   type JiraWatchCursor,
@@ -46,6 +71,7 @@ import {
   type WatchRecord,
 } from "../db/watchStore.ts";
 import { wakeSessionDelivery } from "../deliveryWake.ts";
+import { baseKeyOf, isGithubNodeId } from "../githubPullRequestLifecycle.ts";
 import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
@@ -67,7 +93,11 @@ import {
   WatchGithubError,
   watchGithubBatch,
 } from "./watchGithub.ts";
+import { githubChangeBaseline } from "./watchGithubChanges.ts";
 import { githubCiMatchRef } from "./watchGithubCi.ts";
+import { githubPullRequestCommentBaseline } from "./watchGithubPullRequestComments.ts";
+import { githubReviewBaseline } from "./watchGithubReviews.ts";
+import { githubThreadReplyBaseline } from "./watchGithubThreadReplies.ts";
 import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
 import { connectSlackWatch, type SlackWatchConnection } from "./watchSlack.ts";
 import { SlackWatchCooldown } from "./watchSlackBackoff.ts";
@@ -122,8 +152,11 @@ interface SlackCreatePlan {
 
 interface GithubCreatePlan {
   definition: GithubWatchDefinition;
-  /** The state proven while resolving: a preview's is shown, never kept. */
-  observed: GithubWatchCursor["prState"];
+  /**
+   * The baseline proven while resolving: the state, and a head change or
+   * conflict Watch's evidence. A preview's is shown, never kept.
+   */
+  observed: GithubWatchCursor;
 }
 
 interface GithubCiCreatePlan {
@@ -132,8 +165,63 @@ interface GithubCiCreatePlan {
   observedCi: GithubCiWatchCursor;
 }
 
+interface GithubReviewCreatePlan {
+  definition: GithubReviewWatchDefinition;
+  /**
+   * The submitted reviews an execution proved: absent from a preview, which
+   * proves only the account and the open pull request and pins no baseline.
+   */
+  reviewed?: GithubReviewWatchCursor;
+}
+
+interface GithubThreadReplyCreatePlan {
+  definition: GithubThreadReplyWatchDefinition;
+  /**
+   * The direct replies an execution proved under the original comment it
+   * found: absent from a preview, which proves only the account and the
+   * open pull request, never the comment, and pins no baseline.
+   */
+  answered?: GithubThreadReplyWatchCursor;
+}
+
+interface GithubThreadResolutionCreatePlan {
+  /**
+   * Without the thread pin: a preview proves only the account and the open
+   * pull request, never the discussion.
+   */
+  definition: Omit<GithubThreadResolutionWatchDefinition, "threadId">;
+  /**
+   * The thread an execution found for the original comment and the state it
+   * read there: absent from a preview, which pins no thread or baseline.
+   */
+  baseline?: { threadId: string; cursor: GithubThreadResolutionWatchCursor };
+}
+
+interface GithubPullRequestCommentCreatePlan {
+  /**
+   * With the named account's ID for a named filter: a preview resolves the
+   * username, so the approval binds the account it reviewed.
+   */
+  definition: GithubPullRequestCommentWatchDefinition;
+  /**
+   * Every comment ID an execution's complete list showed: absent from a
+   * preview, which reads no comment and pins no baseline.
+   */
+  seen?: GithubPullRequestCommentWatchCursor;
+}
+
 type WatchCreatePlan =
-  JiraCreatePlan | SlackCreatePlan | GithubCreatePlan | GithubCiCreatePlan;
+  | JiraCreatePlan
+  | SlackCreatePlan
+  | GithubCreatePlan
+  | GithubCiCreatePlan
+  | GithubReviewCreatePlan
+  | GithubThreadReplyCreatePlan
+  | GithubThreadResolutionCreatePlan
+  | GithubPullRequestCommentCreatePlan;
+
+/** What an approval card shows for a create: a preview's definition. */
+export type WatchCreatePreview = WatchCreatePlan["definition"];
 
 /**
  * What an approval pins between proposal and execution, kept server-side:
@@ -157,7 +245,54 @@ export type WatchCreateBinding =
       repositoryId: number;
       /** Only for a followed pull request; its head is never pinned. */
       pullRequestNodeId?: string;
+    }
+  | {
+      source: GithubReviewWatchSource;
+      authority: GithubReviewWatchDefinition["authority"];
+      pullRequestNodeId: string;
+    }
+  | {
+      source: GithubReviewThreadReplyWatchSource;
+      authority: GithubThreadReplyWatchDefinition["authority"];
+      pullRequestNodeId: string;
+    }
+  | {
+      /** Never the thread: a preview doesn't look it up. */
+      source: GithubReviewThreadResolvedWatchSource;
+      authority: GithubThreadResolutionWatchDefinition["authority"];
+      pullRequestNodeId: string;
+    }
+  | {
+      source: GithubPullRequestCommentWatchSource;
+      authority: GithubPullRequestCommentWatchDefinition["authority"];
+      pullRequestNodeId: string;
+      /** Only for a named filter: the account the reviewed username named. */
+      authorAccountId?: number;
     };
+
+function isGithubPullRequestCommentPlan(
+  plan: WatchCreatePlan,
+): plan is GithubPullRequestCommentCreatePlan {
+  return plan.definition.source.kind === "githubPullRequestComment";
+}
+
+function isGithubThreadResolutionPlan(
+  plan: WatchCreatePlan,
+): plan is GithubThreadResolutionCreatePlan {
+  return plan.definition.source.kind === "githubReviewThreadResolved";
+}
+
+function isGithubThreadReplyPlan(
+  plan: WatchCreatePlan,
+): plan is GithubThreadReplyCreatePlan {
+  return plan.definition.source.kind === "githubReviewThreadReply";
+}
+
+function isGithubReviewPlan(
+  plan: WatchCreatePlan,
+): plan is GithubReviewCreatePlan {
+  return plan.definition.source.kind === "githubPullRequestReview";
+}
 
 /**
  * A start-now cursor is chosen at execution; a reviewed comment anchor is
@@ -167,6 +302,28 @@ export type WatchCreateBinding =
  * or an outcome.
  */
 export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if (isGithubPullRequestCommentPlan(plan)) {
+    const { source, authority, pullRequestNodeId, authorAccountId } =
+      plan.definition;
+    return {
+      source,
+      authority,
+      pullRequestNodeId,
+      ...(authorAccountId === undefined ? {} : { authorAccountId }),
+    };
+  }
+  if (isGithubThreadResolutionPlan(plan)) {
+    const { source, authority, pullRequestNodeId } = plan.definition;
+    return { source, authority, pullRequestNodeId };
+  }
+  if (isGithubThreadReplyPlan(plan)) {
+    const { source, authority, pullRequestNodeId } = plan.definition;
+    return { source, authority, pullRequestNodeId };
+  }
+  if (isGithubReviewPlan(plan)) {
+    const { source, authority, pullRequestNodeId } = plan.definition;
+    return { source, authority, pullRequestNodeId };
+  }
   if ("observedCi" in plan) {
     const { source, authority, repositoryId, pullRequestNodeId } =
       plan.definition;
@@ -371,9 +528,31 @@ type GithubCiCreateBinding = Extract<
   WatchCreateBinding,
   { source: { kind: "githubCi" } }
 >;
+type GithubReviewCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubPullRequestReview" } }
+>;
+type GithubThreadReplyCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubReviewThreadReply" } }
+>;
+type GithubThreadResolutionCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubReviewThreadResolved" } }
+>;
+type GithubPullRequestCommentCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubPullRequestComment" } }
+>;
 type JiraCreateBinding = Exclude<
   WatchCreateBinding,
-  SlackCreateBinding | GithubCreateBinding | GithubCiCreateBinding
+  | SlackCreateBinding
+  | GithubCreateBinding
+  | GithubCiCreateBinding
+  | GithubReviewCreateBinding
+  | GithubThreadReplyCreateBinding
+  | GithubThreadResolutionCreateBinding
+  | GithubPullRequestCommentCreateBinding
 >;
 
 function isSlackBinding(
@@ -392,6 +571,30 @@ function isGithubCiBinding(
   binding: WatchCreateBinding,
 ): binding is GithubCiCreateBinding {
   return binding.source.kind === "githubCi";
+}
+
+function isGithubReviewBinding(
+  binding: WatchCreateBinding,
+): binding is GithubReviewCreateBinding {
+  return binding.source.kind === "githubPullRequestReview";
+}
+
+function isGithubThreadReplyBinding(
+  binding: WatchCreateBinding,
+): binding is GithubThreadReplyCreateBinding {
+  return binding.source.kind === "githubReviewThreadReply";
+}
+
+function isGithubThreadResolutionBinding(
+  binding: WatchCreateBinding,
+): binding is GithubThreadResolutionCreateBinding {
+  return binding.source.kind === "githubReviewThreadResolved";
+}
+
+function isGithubPullRequestCommentBinding(
+  binding: WatchCreateBinding,
+): binding is GithubPullRequestCommentCreateBinding {
+  return binding.source.kind === "githubPullRequestComment";
 }
 
 /**
@@ -546,6 +749,150 @@ async function resolveGithubCiCreate(
   }
 }
 
+const MERGED_BUILD_CARD_GONE =
+  "This session has no confirmed GitHub merge to watch the build of.";
+
+/**
+ * The confirmed merge the create names, read from this session's own
+ * approval card, never from the request: the same rule as the card's button
+ * ({@link mergedBuildWatchTarget}). The request's repository and number
+ * must be the card's; they only show the form agreed.
+ */
+function mergedBuildCard(
+  command: GithubMergedBuildWatchCreate,
+): MergedBuildWatchTarget {
+  const target = mergedBuildWatchTarget(approvalForId(command.approvalId));
+  // The card found must be the one asked for, by its own ID too: a restored
+  // row holding another card's record is not this approval.
+  if (
+    !target ||
+    target.approvalId !== command.approvalId ||
+    target.sessionId !== command.sessionId
+  )
+    throw new WatchCommandError(MERGED_BUILD_CARD_GONE);
+  if (target.repo !== command.repo || target.number !== command.number)
+    throw new WatchCommandError(
+      "The Watch's pull request must be the merged one. Open the merge card again.",
+    );
+  return target;
+}
+
+/** Fixed texts for a merged pull request whose landed commit isn't proven. */
+const MERGED_BUILD_UNPROVEN = {
+  notMerged:
+    "GitHub doesn't show this pull request as merged yet. Try again in a minute.",
+  noResult:
+    "GitHub didn't name the commit this merge landed. Try again in a minute.",
+  head: "GitHub's merged pull request has another head than the one approved, so its build isn't the approved merge's. Nothing was created.",
+  base: "GitHub's merged pull request has another base branch than the approved one. Nothing was created.",
+  repository:
+    "GitHub named another repository for the landed commit than the merged pull request's. Nothing was created.",
+} as const;
+
+/**
+ * **Watch the resulting build** (`docs/watches.md`): from this session's own
+ * confirmed GitHub merge card, ask GitHub once which commit landed, then
+ * create an ordinary first-failure CI Watch pinned to that commit, including
+ * a failure already showing. One creation slot and one deadline cover the
+ * whole operation. `assertAllowed` (viewer, session, card) runs before every
+ * request leaves, after every answer and right before the insert; any drift
+ * saves nothing and never adopts another target.
+ */
+async function saveMergedBuildCreate(
+  command: GithubMergedBuildWatchCreate,
+  canSave: () => boolean,
+): Promise<string> {
+  const requestedAtMs = Date.now();
+  const { sessionId, frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const target = mergedBuildCard(command);
+  const assertAllowed = () => {
+    if (!canSave())
+      throw new WatchCommandError(
+        "Open this session again to create its Watch.",
+      );
+    assertWatchTarget(sessionId);
+    if (!isDeepStrictEqual(mergedBuildCard(command), target))
+      throw new WatchCommandError(MERGED_BUILD_CARD_GONE);
+    if (expiresAtMs !== undefined && expiresAtMs <= Date.now())
+      throw new WatchCommandError(
+        "The expiry has passed. Choose a later time.",
+      );
+  };
+  const finish = startCreate();
+  try {
+    let plan: GithubCiCreatePlan;
+    try {
+      const { owner, repo } = githubWatchRepo(target.repo)!;
+      const github = await watchGithubBatch({
+        signal: createSignal(),
+        beforeDispatch: () => assertAllowed(),
+      }).connect({ owner, repo });
+      assertAllowed();
+      const pull = await github.pullRequest(target.number);
+      github.assertCurrent();
+      assertAllowed();
+      if (pull.state !== "merged")
+        throw new WatchCommandError(MERGED_BUILD_UNPROVEN.notMerged);
+      const result = pull.mergedResult;
+      if (!result) throw new WatchCommandError(MERGED_BUILD_UNPROVEN.noResult);
+      if (result.headSha !== target.headSha)
+        throw new WatchCommandError(MERGED_BUILD_UNPROVEN.head);
+      if (result.baseKey !== baseKeyOf(target.baseBranch))
+        throw new WatchCommandError(MERGED_BUILD_UNPROVEN.base);
+      let evidence;
+      try {
+        evidence = await github.commitChecks(
+          result.commitSha,
+          result.baseRepositoryId,
+        );
+      } catch (error) {
+        if (error instanceof WatchGithubError && error.kind === "repository")
+          throw new WatchCommandError(MERGED_BUILD_UNPROVEN.repository);
+        throw error;
+      }
+      if (evidence.sha !== result.commitSha)
+        throw new WatchGithubError("ciEvidence");
+      const source: GithubCiWatchSource = {
+        kind: "githubCi",
+        repo: target.repo,
+        sha: result.commitSha,
+        event: "failed",
+        start: { kind: "includeCurrent" },
+      };
+      plan = {
+        definition: {
+          name,
+          source,
+          reaction: { kind: "promptSession", prompt },
+          frequency,
+          ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+          authority: { ...github.binding },
+          repositoryId: evidence.repositoryId,
+        },
+        observedCi: { sha: evidence.sha, outcome: evidence.outcome },
+      };
+      // Synchronous from here to the insert.
+      github.assertCurrent();
+    } catch (error) {
+      if (error instanceof WatchCommandError) throw error;
+      throw new WatchCommandError(
+        error instanceof WatchGithubError
+          ? error.message
+          : "Couldn't read GitHub. Check the connection and try again.",
+      );
+    }
+    // Local from here: the store's own refusal (the Watch limit) or failure
+    // reaches the connection as the manual creates' does, never as GitHub's.
+    assertAllowed();
+    return insertGithubCi(sessionId, plan, Date.now());
+  } finally {
+    finish();
+  }
+}
+
 /** Exact locator, event and start only, refused rather than corrected. */
 function githubCreateSource(
   command: GithubPullRequestWatchCreate,
@@ -560,13 +907,15 @@ function githubCreateSource(
   const event = GITHUB_WATCH_EVENTS.find((item) => item === command.event);
   if (!event)
     throw new WatchCommandError(
-      "Choose merged, closed without merging or reopened.",
+      "Choose merged, closed without merging, reopened, head changed or merge conflict.",
     );
   if (command.start !== "now" && command.start !== "includeCurrent")
     throw new WatchCommandError("Choose where the Watch starts.");
-  if (event === "reopened" && command.start === "includeCurrent")
+  if (!githubWatchStartAllowed(event, command.start))
     throw new WatchCommandError(
-      "A reopen only counts once the Watch has seen the pull request closed. Start from now.",
+      event === "reopened"
+        ? "A reopen only counts once the Watch has seen the pull request closed. Start from now."
+        : "A head change or conflict only counts once a later check sees it. Start from now.",
     );
   return {
     kind: "githubPullRequestState",
@@ -578,8 +927,10 @@ function githubCreateSource(
 }
 
 /**
- * Prove the GitHub route's account and the pull request's state. With a
- * reviewed binding, only that route, account and pull request are accepted.
+ * Prove the GitHub route's account and the pull request's state, and for a
+ * head change or conflict Watch its baseline on the open pull request. With
+ * a reviewed binding, only that route, account and pull request are
+ * accepted, checked before any read.
  */
 async function resolveGithubCreate(
   command: GithubPullRequestWatchCreate,
@@ -597,13 +948,13 @@ async function resolveGithubCreate(
     throw new WatchCommandError(
       "The pull request Watch changed. Ask for the Watch again.",
     );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
   // An approval executes only the reviewed pull request: without its pin it
   // would adopt whatever the number names now.
-  if (
-    binding &&
-    (typeof binding.pullRequestNodeId !== "string" ||
-      !binding.pullRequestNodeId)
-  )
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
     throw new WatchCommandError(
       "The reviewed pull request is missing. Ask for the Watch again.",
     );
@@ -627,6 +978,25 @@ async function resolveGithubCreate(
       throw new WatchCommandError(
         "This pull request has already merged, so its state can't change again.",
       );
+    let observed: GithubWatchCursor = { prState: pull.state };
+    if (isGithubPullRequestChangeEvent(source.event)) {
+      if (pull.state !== "open")
+        throw new WatchCommandError(
+          "This pull request is closed, so its head and conflicts can't change. Watch for it to reopen instead.",
+        );
+      const baseline = githubChangeBaseline(source.event, pull);
+      if (baseline === "computing")
+        throw new WatchCommandError(
+          "GitHub is still checking this pull request for conflicts. Try again in a minute.",
+        );
+      if (baseline === "evidence")
+        throw new WatchGithubError(
+          source.event === "conflict" && pull.headSha !== undefined
+            ? "conflictEvidence"
+            : "evidence",
+        );
+      observed = baseline;
+    }
     const plan: GithubCreatePlan = {
       definition: {
         name,
@@ -637,11 +1007,811 @@ async function resolveGithubCreate(
         authority: { ...github.binding },
         pullRequestNodeId: pull.nodeId,
       },
-      observed: pull.state,
+      observed,
     };
     return { plan, github };
   } catch (error) {
     if (error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
+/** Every key a review create may carry; all but the expiry are required. */
+const GITHUB_REVIEW_CREATE_KEYS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+  "source",
+  "repo",
+  "number",
+  "event",
+  "start",
+];
+
+/**
+ * Exact keys, settings, locator, event and the one start, refused rather
+ * than corrected: a direct caller is held to the client's and the tool's
+ * shape, so no foreign or mixed field reaches a read.
+ */
+function githubReviewCreateSource(
+  command: GithubReviewWatchCreate,
+): GithubReviewWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    Object.keys(fields).some((key) => !GITHUB_REVIEW_CREATE_KEYS.includes(key))
+  )
+    throw new WatchCommandError(
+      "A review Watch takes only its repository, pull request, event and start.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubPullRequestReview" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const { repo } = command;
+  if (!githubWatchRepo(repo))
+    throw new WatchCommandError(
+      "Enter the repository as owner/repo, like octo-org/web.",
+    );
+  if (!isGithubWatchNumber(command.number))
+    throw new WatchCommandError("Enter the pull request number.");
+  const event = GITHUB_REVIEW_WATCH_EVENTS.find(
+    (item) => item === command.event,
+  );
+  if (!event)
+    throw new WatchCommandError(
+      "Choose review submitted, approval received or changes requested.",
+    );
+  if (command.start !== "now")
+    throw new WatchCommandError(
+      "A review Watch only counts reviews submitted after it starts.",
+    );
+  return {
+    kind: "githubPullRequestReview",
+    repo,
+    number: command.number,
+    event,
+    start: { kind: "now" },
+  };
+}
+
+/**
+ * Prove the GitHub route's account and that the pull request is open. A
+ * preview stops there and pins no reviews. An `execution`, a manual create
+ * or an approved one, then reads the complete review list, each full page
+ * confirmed, and reads the pull request again: it must be the same one and
+ * still open, else creation is refused. Its authority, target and expiry are
+ * checked synchronously right before every request leaves (`beforeDispatch`),
+ * so the first barred send stops the create unsent. With a reviewed binding,
+ * only that route, account and pull request are accepted, checked before any
+ * read. One deadline and one create slot cover every read.
+ */
+async function resolveGithubReviewCreate(
+  command: GithubReviewWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubReviewCreateBinding;
+    assertAllowed: () => void;
+  },
+) {
+  const requestedAtMs = Date.now();
+  const source = githubReviewCreateSource(command);
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !==
+      "authority,pullRequestNodeId,source" ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The review Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed pull request: without its pin it
+  // would adopt whatever the number names now.
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
+    throw new WatchCommandError(
+      "The reviewed pull request is missing. Ask for the Watch again.",
+    );
+  // The executing authority's own refusal (a revoked grant, a connection
+  // that left the session, say) passes through as is.
+  let refusal: unknown;
+  const allowed = () => {
+    if (!execution) return;
+    try {
+      execution.assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    // An execution checks its authority, target and expiry right before each
+    // request leaves, so none is sent once the caller lost it; a preview has
+    // only its cancellation.
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(execution ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    const pull = await github.pullRequest(
+      source.number,
+      binding?.pullRequestNodeId,
+    );
+    github.assertCurrent();
+    const closed = () =>
+      new WatchCommandError(
+        "This pull request isn't open, so it can't get new reviews to watch.",
+      );
+    if (pull.state !== "open") throw closed();
+    let reviewed: GithubReviewWatchCursor | undefined;
+    if (execution) {
+      const reviews = await github.reviews(pull, { confirm: true });
+      allowed();
+      const confirmed = await github.pullRequest(source.number, pull.nodeId);
+      github.assertCurrent();
+      if (confirmed.state !== "open") throw closed();
+      reviewed = githubReviewBaseline(reviews);
+    }
+    const plan: GithubReviewCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...github.binding },
+        pullRequestNodeId: pull.nodeId,
+      },
+      ...(reviewed ? { reviewed } : {}),
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
+/**
+ * Every key a review discussion or discussion resolution create may carry;
+ * all but the expiry are required.
+ */
+const GITHUB_THREAD_REPLY_CREATE_KEYS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+  "source",
+  "repo",
+  "number",
+  "rootCommentId",
+  "start",
+];
+
+/**
+ * Exact keys, settings, locator, original comment ID and the one start,
+ * refused rather than corrected: a direct caller is held to the client's
+ * and the tool's shape, so no foreign or mixed field reaches a read.
+ */
+function githubThreadReplyCreateSource(
+  command: GithubReviewThreadReplyWatchCreate,
+): GithubReviewThreadReplyWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    Object.keys(fields).some(
+      (key) => !GITHUB_THREAD_REPLY_CREATE_KEYS.includes(key),
+    )
+  )
+    throw new WatchCommandError(
+      "A review discussion Watch takes only its repository, pull request, original comment and start.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubReviewThreadReply" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const { repo } = command;
+  if (!githubWatchRepo(repo))
+    throw new WatchCommandError(
+      "Enter the repository as owner/repo, like octo-org/web.",
+    );
+  if (!isGithubThreadPullNumber(command.number))
+    throw new WatchCommandError(
+      "Enter the pull request number (at most 12 digits).",
+    );
+  if (!isGithubWatchNumber(command.rootCommentId))
+    throw new WatchCommandError(
+      "Enter the original comment's ID from its link (#discussion_r…).",
+    );
+  if (command.start !== "now")
+    throw new WatchCommandError(
+      "A review discussion Watch only counts replies first seen after it starts.",
+    );
+  return {
+    kind: "githubReviewThreadReply",
+    repo,
+    number: command.number,
+    rootCommentId: command.rootCommentId,
+    start: { kind: "now" },
+  };
+}
+
+const THREAD_ROOT_REFUSAL = {
+  rootMissing:
+    "GitHub doesn't show that comment on this pull request. Use the link of the discussion's original inline comment.",
+  notRoot:
+    "That comment is a reply. Use the link of the discussion's original inline comment instead.",
+  replyLimit:
+    "This discussion has more replies than a Watch can track (at most 999).",
+} as const;
+
+/**
+ * Prove the GitHub route's account and that the pull request is open. A
+ * preview stops there: it never reads the comments, so the original comment
+ * it shows is only requested. An `execution`, a manual create or an
+ * approved one, then reads the complete inline comment list, each full
+ * page confirmed, requires the requested comment on it as a top-level
+ * comment (never adopting a reply's parent), takes its direct replies as
+ * the baseline and reads the pull request again: it must be the same one
+ * and still open. Authority, target and expiry are checked synchronously
+ * right before every request leaves (`beforeDispatch`), so the first barred
+ * send stops the create unsent. With a reviewed binding, only that route,
+ * account and pull request are accepted, checked before any read. One
+ * deadline and one create slot cover every read.
+ */
+async function resolveGithubThreadReplyCreate(
+  command: GithubReviewThreadReplyWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubThreadReplyCreateBinding;
+    assertAllowed: () => void;
+  },
+) {
+  const requestedAtMs = Date.now();
+  const source = githubThreadReplyCreateSource(command);
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !==
+      "authority,pullRequestNodeId,source" ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The review discussion Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed pull request: without its pin it
+  // would adopt whatever the number names now.
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
+    throw new WatchCommandError(
+      "The reviewed pull request is missing. Ask for the Watch again.",
+    );
+  // The executing authority's own refusal (a revoked grant, a connection
+  // that left the session, say) passes through as is.
+  let refusal: unknown;
+  const allowed = () => {
+    if (!execution) return;
+    try {
+      execution.assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    // An execution checks its authority, target and expiry right before each
+    // request leaves, so none is sent once the caller lost it; a preview has
+    // only its cancellation.
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(execution ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    const pull = await github.pullRequest(
+      source.number,
+      binding?.pullRequestNodeId,
+    );
+    github.assertCurrent();
+    const closed = () =>
+      new WatchCommandError(
+        "This pull request isn't open, so its discussions can't get new replies to watch.",
+      );
+    if (pull.state !== "open") throw closed();
+    let answered: GithubThreadReplyWatchCursor | undefined;
+    if (execution) {
+      const comments = await github.reviewComments(pull, { confirm: true });
+      allowed();
+      github.assertCurrent();
+      const baseline = githubThreadReplyBaseline(
+        source.rootCommentId,
+        comments,
+      );
+      if ("error" in baseline)
+        throw new WatchCommandError(THREAD_ROOT_REFUSAL[baseline.error]);
+      const confirmed = await github.pullRequest(source.number, pull.nodeId);
+      github.assertCurrent();
+      if (confirmed.state !== "open") throw closed();
+      answered = baseline.cursor;
+    }
+    const plan: GithubThreadReplyCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...github.binding },
+        pullRequestNodeId: pull.nodeId,
+      },
+      ...(answered ? { answered } : {}),
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
+/**
+ * Exact keys, settings, locator, original comment ID and the one start,
+ * refused rather than corrected, like a review discussion Watch's
+ * ({@link githubThreadReplyCreateSource}); the pull request number must also
+ * be a GraphQL `Int`. No event, filter, thread ID or `includeCurrent`.
+ */
+function githubThreadResolutionCreateSource(
+  command: GithubReviewThreadResolvedWatchCreate,
+): GithubReviewThreadResolvedWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    Object.keys(fields).some(
+      (key) => !GITHUB_THREAD_REPLY_CREATE_KEYS.includes(key),
+    )
+  )
+    throw new WatchCommandError(
+      "A discussion resolution Watch takes only its repository, pull request, original comment and start.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubReviewThreadResolved" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const { repo } = command;
+  if (!githubWatchRepo(repo))
+    throw new WatchCommandError(
+      "Enter the repository as owner/repo, like octo-org/web.",
+    );
+  if (!isGithubThreadResolutionPullNumber(command.number))
+    throw new WatchCommandError(
+      "Enter the pull request number (at most 2147483647).",
+    );
+  if (!isGithubWatchNumber(command.rootCommentId))
+    throw new WatchCommandError(
+      "Enter the original comment's ID from its link (#discussion_r…).",
+    );
+  if (command.start !== "now")
+    throw new WatchCommandError(
+      "A discussion resolution Watch only counts a resolution it sees after it starts.",
+    );
+  return {
+    kind: "githubReviewThreadResolved",
+    repo,
+    number: command.number,
+    rootCommentId: command.rootCommentId,
+    start: { kind: "now" },
+  };
+}
+
+/**
+ * Prove the GitHub route's account and that the pull request is open. A
+ * preview stops there: it never looks up the discussion, so the original
+ * comment it shows is only requested. An `execution`, a manual create or an
+ * approved one, then finds the review thread the original comment opens
+ * (every thread listed, at most 1,000; never a reply's thread), reads that
+ * thread's state as the baseline and reads the pull request again: it must
+ * be the same one and still open. A discussion already resolved is the
+ * baseline and never matches. Authority, target and expiry are checked
+ * synchronously right before every request leaves (`beforeDispatch`), so the
+ * first barred send stops the create unsent. With a reviewed binding, only
+ * that route, account and pull request are accepted, checked before any
+ * read. One deadline and one create slot cover every read.
+ */
+async function resolveGithubThreadResolutionCreate(
+  command: GithubReviewThreadResolvedWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubThreadResolutionCreateBinding;
+    assertAllowed: () => void;
+  },
+) {
+  const requestedAtMs = Date.now();
+  const source = githubThreadResolutionCreateSource(command);
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !==
+      "authority,pullRequestNodeId,source" ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The discussion resolution Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed pull request: without its pin it
+  // would adopt whatever the number names now.
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
+    throw new WatchCommandError(
+      "The reviewed pull request is missing. Ask for the Watch again.",
+    );
+  // The executing authority's own refusal passes through as is.
+  let refusal: unknown;
+  const allowed = () => {
+    if (!execution) return;
+    try {
+      execution.assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(execution ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    const pull = await github.pullRequest(
+      source.number,
+      binding?.pullRequestNodeId,
+    );
+    github.assertCurrent();
+    const closed = () =>
+      new WatchCommandError(
+        "This pull request isn't open, so its discussions can't be watched for resolution.",
+      );
+    if (pull.state !== "open") throw closed();
+    let baseline: GithubThreadResolutionCreatePlan["baseline"];
+    if (execution) {
+      const threadId = await github.reviewThreadOf(pull, source.rootCommentId);
+      allowed();
+      github.assertCurrent();
+      // The observation boundary: this read's state is the baseline.
+      const resolved = await github.reviewThreadResolved(pull, threadId);
+      allowed();
+      github.assertCurrent();
+      const confirmed = await github.pullRequest(source.number, pull.nodeId);
+      github.assertCurrent();
+      if (confirmed.state !== "open") throw closed();
+      baseline = {
+        threadId,
+        cursor: { rootCommentId: source.rootCommentId, threadId, resolved },
+      };
+    }
+    const plan: GithubThreadResolutionCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...github.binding },
+        pullRequestNodeId: pull.nodeId,
+      },
+      ...(baseline ? { baseline } : {}),
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
+/**
+ * Every key a pull request comment create may carry; all but the expiry and
+ * a named filter's username are required.
+ */
+const GITHUB_PULL_REQUEST_COMMENT_CREATE_KEYS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+  "source",
+  "repo",
+  "number",
+  "authors",
+  "authorLogin",
+  "start",
+];
+
+/**
+ * Exact keys, settings, locator, author filter and the one start, refused
+ * rather than corrected, like a discussion resolution Watch's
+ * ({@link githubThreadResolutionCreateSource}). The filter is required and
+ * never broadened: `all`, `bots`, or `user` with a bare GitHub username
+ * (no `@`, no link), and a username with no other filter.
+ */
+function githubPullRequestCommentCreateSource(
+  command: GithubPullRequestCommentWatchCreate,
+): GithubPullRequestCommentWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    Object.keys(fields).some(
+      (key) => !GITHUB_PULL_REQUEST_COMMENT_CREATE_KEYS.includes(key),
+    )
+  )
+    throw new WatchCommandError(
+      "A pull request comment Watch takes only its repository, pull request, comment authors and start.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubPullRequestComment" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const { repo } = command;
+  if (!githubWatchRepo(repo))
+    throw new WatchCommandError(
+      "Enter the repository as owner/repo, like octo-org/web.",
+    );
+  if (!isGithubThreadResolutionPullNumber(command.number))
+    throw new WatchCommandError(
+      "Enter the pull request number (at most 2147483647).",
+    );
+  const { authors } = fields;
+  if (authors !== "all" && authors !== "bots" && authors !== "user")
+    throw new WatchCommandError(
+      "Choose whose comments count: everyone's, bots' or one user's.",
+    );
+  if (authors !== "user" && "authorLogin" in fields)
+    throw new WatchCommandError(
+      "A username applies only when one user's comments count.",
+    );
+  if (authors === "user" && !isGithubWatchLogin(fields.authorLogin))
+    throw new WatchCommandError(
+      "Enter the GitHub username without @, like octocat.",
+    );
+  if (command.start !== "now")
+    throw new WatchCommandError(
+      "A pull request comment Watch only counts comments posted after it starts.",
+    );
+  const locator = {
+    kind: "githubPullRequestComment" as const,
+    repo,
+    number: command.number,
+    start: { kind: "now" as const },
+  };
+  return authors === "user"
+    ? { ...locator, authors, authorLogin: fields.authorLogin as string }
+    : { ...locator, authors };
+}
+
+/**
+ * Prove the GitHub route's account and that the pull request is open, and
+ * for a named filter look up the account the username names now: never the
+ * checking account, which fails as `userSelf`. A preview stops there and
+ * reads no comment. An `execution`, a manual create or an approved one,
+ * then reads the pull request's complete comment list as the baseline, every
+ * comment whoever wrote it, and reads the pull request again: it must be the
+ * same one and still open. With a reviewed binding, only that route,
+ * account, pull request and (named only) author account are accepted: the
+ * pins are checked before any read, and a username that names another
+ * account now (renamed or reassigned since the review) fails before the
+ * comment list. Authority, target and expiry are checked synchronously
+ * right before every request leaves (`beforeDispatch`), so the first barred
+ * send stops the create unsent. A preview has no execution, but runs its
+ * proposer's `previewAllowed` (caller, target, cancellation) and the expiry
+ * check the same way at each of its sends and after its last read, so a
+ * proposal its caller can no longer make reads nothing more and yields no
+ * card. One deadline and one create slot cover every read. The username is
+ * never looked up again after creation.
+ */
+async function resolveGithubPullRequestCommentCreate(
+  command: GithubPullRequestCommentWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubPullRequestCommentCreateBinding;
+    assertAllowed: () => void;
+  },
+  previewAllowed?: () => void,
+) {
+  const requestedAtMs = Date.now();
+  const source = githubPullRequestCommentCreateSource(command);
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  const named = source.authors === "user";
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !==
+      (named
+        ? "authorAccountId,authority,pullRequestNodeId,source"
+        : "authority,pullRequestNodeId,source") ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The pull request comment Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed pull request: without its pin it
+  // would adopt whatever the number names now.
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
+    throw new WatchCommandError(
+      "The reviewed pull request is missing. Ask for the Watch again.",
+    );
+  // Nor would a named filter without the account it reviewed.
+  if (
+    binding &&
+    named &&
+    (!isGithubWatchNumber(binding.authorAccountId) ||
+      binding.authorAccountId === binding.authority.accountId)
+  )
+    throw new WatchCommandError(
+      "The reviewed GitHub user is missing. Ask for the Watch again.",
+    );
+  // The executing or proposing authority's own refusal passes through as is.
+  let refusal: unknown;
+  const assertAllowed = execution ? execution.assertAllowed : previewAllowed;
+  const allowed = () => {
+    if (!assertAllowed) return;
+    try {
+      assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(assertAllowed ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    const pull = await github.pullRequest(
+      source.number,
+      binding?.pullRequestNodeId,
+    );
+    github.assertCurrent();
+    const closed = () =>
+      new WatchCommandError(
+        "This pull request isn't open, so its comments can't be watched.",
+      );
+    if (pull.state !== "open") throw closed();
+    let authorAccountId: number | undefined;
+    if (source.authors === "user") {
+      allowed();
+      authorAccountId = await github.userAccountId(pull, source.authorLogin);
+      github.assertCurrent();
+      if (binding && authorAccountId !== binding.authorAccountId)
+        throw new WatchCommandError(
+          "This GitHub username now names a different account than the one reviewed. Ask for the Watch again.",
+        );
+    }
+    let seen: GithubPullRequestCommentCreatePlan["seen"];
+    if (execution) {
+      allowed();
+      // The observation boundary: every comment this list shows is seen.
+      const comments = await github.pullRequestComments(pull);
+      allowed();
+      github.assertCurrent();
+      seen = githubPullRequestCommentBaseline(comments);
+      if (!seen) throw new WatchGithubError("prCommentLimit");
+      const confirmed = await github.pullRequest(source.number, pull.nodeId);
+      github.assertCurrent();
+      if (confirmed.state !== "open") throw closed();
+    }
+    // After the last read: nothing is planned for an authority lost in it.
+    allowed();
+    const plan: GithubPullRequestCommentCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...github.binding },
+        pullRequestNodeId: pull.nodeId,
+        ...(authorAccountId === undefined ? {} : { authorAccountId }),
+      },
+      ...(seen ? { seen } : {}),
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
     throw new WatchCommandError(
       error instanceof WatchGithubError
         ? error.message
@@ -812,16 +1982,36 @@ function waitForSlackCooldown(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Resolve what the approval will show without writing a Watch. */
+/**
+ * Resolve what the approval will show without writing a Watch. A pull
+ * request comment preview also runs `previewAllowed` at each send and after
+ * its last read (`resolveGithubPullRequestCommentCreate`).
+ */
 export async function previewWatchCreate(
   command: WatchCreate,
   signal?: AbortSignal,
+  previewAllowed?: () => void,
 ): Promise<WatchCreatePlan> {
   assertWatchTarget(command.sessionId);
   if (command.source === "githubPullRequestState")
     return (await resolveGithubCreate(command, signal)).plan;
   if (command.source === "githubCi")
     return (await resolveGithubCiCreate(command, signal)).plan;
+  if (command.source === "githubPullRequestReview")
+    return (await resolveGithubReviewCreate(command, signal)).plan;
+  if (command.source === "githubReviewThreadReply")
+    return (await resolveGithubThreadReplyCreate(command, signal)).plan;
+  if (command.source === "githubReviewThreadResolved")
+    return (await resolveGithubThreadResolutionCreate(command, signal)).plan;
+  if (command.source === "githubPullRequestComment")
+    return (
+      await resolveGithubPullRequestCommentCreate(
+        command,
+        signal,
+        undefined,
+        previewAllowed,
+      )
+    ).plan;
   return command.source === "slackThreadReply"
     ? (await resolveSlackCreate(command, signal)).plan
     : (await resolveJiraCreate(command, signal)).plan;
@@ -831,6 +2021,41 @@ function assertCreateEdge(command: WatchCreate, now: number): void {
   assertWatchTarget(command.sessionId);
   if (command.expiresAtMs !== undefined && command.expiresAtMs <= now)
     throw new WatchCommandError("The expiry has passed. Choose a later time.");
+}
+
+/**
+ * Insert a proven CI Watch with its baseline, and the match an explicit
+ * includeCurrent owes now. Synchronous: callers recheck everything first.
+ */
+function insertGithubCi(
+  sessionId: string,
+  plan: GithubCiCreatePlan,
+  now: number,
+): string {
+  const { definition, observedCi } = plan;
+  const { source } = definition;
+  // Only an explicit includeCurrent lets the outcome found now match.
+  const matchesNow =
+    source.start.kind === "includeCurrent" &&
+    githubCiEventHolds(source.event, observedCi.outcome);
+  const id = watchStore.createGithub(
+    sessionId,
+    definition,
+    observedCi,
+    now,
+    now + GITHUB_WATCH_INTERVAL_MS,
+    matchesNow
+      ? {
+          id: randomUUID(),
+          matchedAtMs: now,
+          count: 1,
+          ci: githubCiMatchRef(source, observedCi, true),
+        }
+      : undefined,
+  );
+  if (matchesNow && targetState(sessionId) === "open")
+    wakeSessionDelivery(sessionId);
+  return id;
 }
 
 /**
@@ -861,14 +2086,19 @@ export async function saveWatchCreate(
       );
     const { definition, observed } = plan;
     const { source } = definition;
-    // Only an explicit includeCurrent lets the state found now match.
-    const matchesNow =
+    // Only an explicit includeCurrent lets the state found now match; a head
+    // change or conflict never matches at creation.
+    const currentEvent =
+      (source.event === "merged" || source.event === "closed") &&
       source.start.kind === "includeCurrent" &&
-      observed === (source.event === "merged" ? "merged" : "closed");
+      observed.prState === source.event
+        ? source.event
+        : undefined;
+    const matchesNow = currentEvent !== undefined;
     const id = watchStore.createGithub(
       command.sessionId,
       definition,
-      { prState: observed },
+      observed,
       now,
       now + GITHUB_WATCH_INTERVAL_MS,
       matchesNow
@@ -880,7 +2110,7 @@ export async function saveWatchCreate(
               kind: source.kind,
               repo: source.repo,
               number: source.number,
-              event: source.event,
+              event: currentEvent,
               current: true,
             },
           }
@@ -906,30 +2136,113 @@ export async function saveWatchCreate(
       throw new WatchCommandError(
         "The GitHub connection changed during setup.",
       );
-    const { definition, observedCi } = plan;
-    const { source } = definition;
-    // Only an explicit includeCurrent lets the outcome found now match.
-    const matchesNow =
-      source.start.kind === "includeCurrent" &&
-      githubCiEventHolds(source.event, observedCi.outcome);
-    const id = watchStore.createGithub(
+    return insertGithubCi(command.sessionId, plan, now);
+  }
+  if (command.source === "githubPullRequestReview") {
+    if (binding && !isGithubReviewBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubReviewCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.reviewed)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The baseline holds every submitted review seen, so none matches now.
+    return watchStore.createGithub(
       command.sessionId,
-      definition,
-      observedCi,
+      plan.definition,
+      plan.reviewed,
       now,
       now + GITHUB_WATCH_INTERVAL_MS,
-      matchesNow
-        ? {
-            id: randomUUID(),
-            matchedAtMs: now,
-            count: 1,
-            ci: githubCiMatchRef(source, observedCi, true),
-          }
-        : undefined,
     );
-    if (matchesNow && targetState(command.sessionId) === "open")
-      wakeSessionDelivery(command.sessionId);
-    return id;
+  }
+  if (command.source === "githubReviewThreadReply") {
+    if (binding && !isGithubThreadReplyBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubThreadReplyCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.answered)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The baseline holds every direct reply seen, so none matches now.
+    return watchStore.createGithub(
+      command.sessionId,
+      plan.definition,
+      plan.answered,
+      now,
+      now + GITHUB_WATCH_INTERVAL_MS,
+    );
+  }
+  if (command.source === "githubReviewThreadResolved") {
+    if (binding && !isGithubThreadResolutionBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubThreadResolutionCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.baseline)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The baseline is the state the selected thread read showed, resolved
+    // or not, so nothing matches now.
+    return watchStore.createGithub(
+      command.sessionId,
+      { ...plan.definition, threadId: plan.baseline.threadId },
+      plan.baseline.cursor,
+      now,
+      now + GITHUB_WATCH_INTERVAL_MS,
+    );
+  }
+  if (command.source === "githubPullRequestComment") {
+    if (binding && !isGithubPullRequestCommentBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubPullRequestCommentCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.seen)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The baseline holds every comment seen, whoever wrote it, so none
+    // matches now.
+    return watchStore.createGithub(
+      command.sessionId,
+      plan.definition,
+      plan.seen,
+      now,
+      now + GITHUB_WATCH_INTERVAL_MS,
+    );
   }
   if (command.source === "slackThreadReply") {
     if (binding && !isSlackBinding(binding))
@@ -956,7 +2269,11 @@ export async function saveWatchCreate(
     binding &&
     (isSlackBinding(binding) ||
       isGithubBinding(binding) ||
-      isGithubCiBinding(binding))
+      isGithubCiBinding(binding) ||
+      isGithubReviewBinding(binding) ||
+      isGithubThreadReplyBinding(binding) ||
+      isGithubThreadResolutionBinding(binding) ||
+      isGithubPullRequestCommentBinding(binding))
   )
     throw new WatchCommandError("The reviewed Watch source doesn't match.");
   const { plan, jira } = await resolveJiraCreate(command, undefined, binding);
@@ -1041,11 +2358,15 @@ function setPaused(row: WatchRecord, paused: boolean, now: number): void {
     throw new WatchCommandError("This Watch has ended.");
   const state = paused ? "paused" : "active";
   if (state !== row.state) {
-    const { deliveryRetryAtMs: _retry, ...jiraProgress } = row.progress;
     // Do not drop a Slack or GitHub retry deadline after a restart or a
-    // manual pause.
+    // manual pause. A GitHub Watch's progress is kept as stored, whatever a
+    // restore left in it: a damaged one stays damaged.
     const github = isGithubSourceWatch(row);
-    const progress = isSlackWatch(row) || github ? row.progress : jiraProgress;
+    let progress = row.progress;
+    if (!github && !isSlackWatch(row)) {
+      const { deliveryRetryAtMs: _retry, ...jiraProgress } = row.progress;
+      progress = jiraProgress;
+    }
     if (
       !watchStore.save(row, {
         ...row,
@@ -1056,7 +2377,7 @@ function setPaused(row: WatchRecord, paused: boolean, now: number): void {
         nextCheckAtMs: Math.max(
           now,
           row.nextCheckAtMs -
-            (progress.checkError || github ? 0 : WATCH_INTERVAL_MS),
+            (github || progress.checkError ? 0 : WATCH_INTERVAL_MS),
         ),
       })
     )
@@ -1089,6 +2410,10 @@ export async function changeWatch(
     if (!canSave())
       throw new WatchCommandError("Open the session to add a Watch.");
     assertWatchTarget(command.sessionId);
+    if (command.source === "githubMergedBuild") {
+      await saveMergedBuildCreate(command, canSave);
+      return;
+    }
     await saveWatchCreate(command, () => {
       if (!canSave())
         throw new WatchCommandError(

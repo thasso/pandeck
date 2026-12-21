@@ -6,21 +6,47 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import type { WatchCommand } from "@assistant/shared/watches";
+import {
+  GITHUB_COMMENT_AUTHORS,
+  GITHUB_REVIEW_WATCH_EVENTS,
+  GITHUB_WATCH_EVENTS,
+  githubWatchStartAllowed,
+  type WatchCommand,
+} from "@assistant/shared/watches";
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
   GITHUB_CI_EVENT_LABEL,
+  GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_COMMENT_AUTHORS_LABEL,
+  GITHUB_PULL_REQUEST_COMMENT_RULES,
+  GITHUB_REVIEW_EVENT_HELP,
+  GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
+  githubPullRequestCommentWatchFields,
+  githubReviewWatchFields,
+  GITHUB_THREAD_REPLY_RULES,
+  GITHUB_THREAD_RESOLUTION_RULES,
+  githubThreadReplyWatchFields,
+  githubThreadResolutionWatchFields,
   githubWatchFields,
+  localDateTimeValue,
+  MERGED_BUILD_EXPIRY_MS,
   slackWatchFields,
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
   type GithubCiWatchDraft,
+  type GithubPullRequestCommentWatchDraft,
+  type GithubReviewWatchDraft,
+  type GithubThreadReplyWatchDraft,
+  type GithubThreadResolutionWatchDraft,
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
+  type WatchMergedBuildSeed,
   type WatchReplySeed,
+  type WatchShortcutSeed,
 } from "../../lib/watches.ts";
 import {
   DialogAction,
@@ -55,20 +81,35 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack" | "github" | "ci";
+type SourceKind =
+  | "jira"
+  | "slack"
+  | "github"
+  | "ci"
+  | "review"
+  | "thread"
+  | "resolution"
+  | "comments";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
+type ReviewField = "repo" | "number";
+type CommentField = "repo" | "number" | "authors" | "authorLogin";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
- * shown. The CI form's fields are controlled state, kept the same way.
+ * shown. The CI, review and review discussion forms' fields are controlled
+ * state, kept the same way.
  */
 const SOURCE_FIELDS = {
   jira: ["issue", "anchor"],
   slack: ["channel", "thread", "actor"],
   github: ["repo", "number"],
   ci: [],
+  review: [],
+  thread: [],
+  resolution: [],
+  comments: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -98,6 +139,16 @@ const GITHUB_START_HELP = {
   includeCurrent:
     "If the pull request is already in this state, the Watch prompts the session right away.",
 } as const;
+
+const GITHUB_EVENT_HELP: Record<GithubWatchDraft["event"], string> = {
+  merged: "A merge ends the Watch, whichever event it waits for.",
+  closed: "A merge ends the Watch, whichever event it waits for.",
+  reopened: "Counts only after a check has seen the pull request closed.",
+  headChanged:
+    "Prompts when a check sees a different head commit than the check before, after a push or force-push. Several pushes between checks count once, and who pushed isn't known. The pull request must be open; a merge or close ends the Watch.",
+  conflict:
+    "Prompts when two checks in a row see a merge conflict on the same head and base branch, so expect it about five to ten minutes late. A conflict already showing must clear first. The pull request must be open; a merge or close ends the Watch.",
+};
 
 const SLACK_START_HELP: Record<SlackWatchDraft["start"], string> = {
   now: "Only replies posted after you start the Watch count.",
@@ -176,6 +227,43 @@ export function WatchCreateDialog({
     start: "now",
   });
   const [ciError, setCiError] = useState<{ field: CiField; error: string }>();
+  const [review, setReview] = useState<GithubReviewWatchDraft>({
+    repo: "",
+    number: "",
+    event: "submitted",
+  });
+  const [reviewError, setReviewError] = useState<{
+    field: ReviewField;
+    error: string;
+  }>();
+  const [thread, setThread] = useState<GithubThreadReplyWatchDraft>({
+    link: "",
+  });
+  const [threadError, setThreadError] = useState<string>();
+  const [resolution, setResolution] =
+    useState<GithubThreadResolutionWatchDraft>({ link: "" });
+  const [resolutionError, setResolutionError] = useState<string>();
+  // No author filter is assumed: the user picks one of the three.
+  const [comments, setComments] = useState<GithubPullRequestCommentWatchDraft>({
+    repo: "",
+    number: "",
+    authors: "",
+    authorLogin: "",
+  });
+  const [commentsError, setCommentsError] = useState<{
+    field: CommentField;
+    error: string;
+  }>();
+  const editComments = (
+    change: Partial<GithubPullRequestCommentWatchDraft>,
+  ) => {
+    setComments((draft) => ({ ...draft, ...change }));
+    setCommentsError(undefined);
+  };
+  const editReview = (change: Partial<GithubReviewWatchDraft>) => {
+    setReview((draft) => ({ ...draft, ...change }));
+    setReviewError(undefined);
+  };
   const editCi = (change: Partial<GithubCiWatchDraft>) => {
     setCi((draft) => ({ ...draft, ...change }));
     setCiError(undefined);
@@ -199,6 +287,50 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "comments") {
+      const fieldsComments = githubPullRequestCommentWatchFields(comments);
+      if ("error" in fieldsComments) {
+        setCommentsError(fieldsComments);
+        return;
+      }
+      setCommentsError(undefined);
+      setSentFor("comments");
+      onCreate({ ...settings, ...fieldsComments });
+      return;
+    }
+    if (source === "resolution") {
+      const fieldsResolution = githubThreadResolutionWatchFields(resolution);
+      if ("error" in fieldsResolution) {
+        setResolutionError(fieldsResolution.error);
+        return;
+      }
+      setResolutionError(undefined);
+      setSentFor("resolution");
+      onCreate({ ...settings, ...fieldsResolution });
+      return;
+    }
+    if (source === "thread") {
+      const fieldsThread = githubThreadReplyWatchFields(thread);
+      if ("error" in fieldsThread) {
+        setThreadError(fieldsThread.error);
+        return;
+      }
+      setThreadError(undefined);
+      setSentFor("thread");
+      onCreate({ ...settings, ...fieldsThread });
+      return;
+    }
+    if (source === "review") {
+      const fieldsReview = githubReviewWatchFields(review);
+      if ("error" in fieldsReview) {
+        setReviewError(fieldsReview);
+        return;
+      }
+      setReviewError(undefined);
+      setSentFor("review");
+      onCreate({ ...settings, ...fieldsReview });
+      return;
+    }
     if (source === "ci") {
       const fieldsCi = githubCiWatchFields(ci);
       if ("error" in fieldsCi) {
@@ -294,6 +426,34 @@ export function WatchCreateDialog({
           "aria-describedby": `${id}-ci-${name}-error`,
         }
       : {};
+  const reviewInvalid = (name: ReviewField) =>
+    reviewError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": `${id}-rv-${name}-error`,
+        }
+      : {};
+  const reviewFieldError = (name: ReviewField) =>
+    reviewError?.field === name ? (
+      <FieldError id={`${id}-rv-${name}-error`}>{reviewError.error}</FieldError>
+    ) : null;
+  const commentsInvalid = (name: CommentField, help?: string) =>
+    commentsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-pc-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const commentsFieldError = (name: CommentField) =>
+    commentsError?.field === name ? (
+      <FieldError id={`${id}-pc-${name}-error`}>
+        {commentsError.error}
+      </FieldError>
+    ) : null;
   const ciFieldError = (name: CiField) =>
     ciError?.field === name ? (
       <FieldError id={`${id}-ci-${name}-error`}>{ciError.error}</FieldError>
@@ -353,7 +513,13 @@ export function WatchCreateDialog({
                     setDrafts(draft);
                     const next = event.target.value;
                     setKind(
-                      next === "slack" || next === "github" || next === "ci"
+                      next === "slack" ||
+                        next === "github" ||
+                        next === "ci" ||
+                        next === "review" ||
+                        next === "thread" ||
+                        next === "resolution" ||
+                        next === "comments"
                         ? next
                         : "jira",
                     );
@@ -361,6 +527,10 @@ export function WatchCreateDialog({
                     setSlackError(undefined);
                     setGithubError(undefined);
                     setCiError(undefined);
+                    setReviewError(undefined);
+                    setThreadError(undefined);
+                    setResolutionError(undefined);
+                    setCommentsError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -376,6 +546,18 @@ export function WatchCreateDialog({
                   <NativeSelectOption value="ci">
                     GitHub CI outcome
                   </NativeSelectOption>
+                  <NativeSelectOption value="review">
+                    GitHub pull request reviews
+                  </NativeSelectOption>
+                  <NativeSelectOption value="thread">
+                    GitHub review discussion replies
+                  </NativeSelectOption>
+                  <NativeSelectOption value="resolution">
+                    GitHub review discussion resolution
+                  </NativeSelectOption>
+                  <NativeSelectOption value="comments">
+                    GitHub pull request comments
+                  </NativeSelectOption>
                 </NativeSelect>
               </Field>
             )}
@@ -390,7 +572,270 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {source === "ci" ? (
+            {source === "thread" ? (
+              <Fragment key="thread">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-th-link`}>
+                    Original comment link
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-th-link`}
+                    value={thread.link}
+                    onChange={(event) => {
+                      setThread({ link: event.target.value });
+                      setThreadError(undefined);
+                    }}
+                    placeholder="https://github.com/octo-org/web/pull/7#discussion_r51"
+                    required
+                    maxLength={300}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={
+                      threadError
+                        ? `${id}-th-link-help ${id}-th-link-error`
+                        : `${id}-th-link-help`
+                    }
+                    {...(threadError ? { "aria-invalid": true as const } : {})}
+                  />
+                  <FieldDescription id={`${id}-th-link-help`}>
+                    The link of the discussion’s first inline comment on an open
+                    GitHub.com pull request, not a reply’s. Creating the Watch
+                    checks that it is.
+                  </FieldDescription>
+                  {threadError ? (
+                    <FieldError id={`${id}-th-link-error`}>
+                      {threadError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_THREAD_REPLY_RULES}
+                </p>
+              </Fragment>
+            ) : source === "resolution" ? (
+              <Fragment key="resolution">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rs-link`}>
+                    Original comment link
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-rs-link`}
+                    value={resolution.link}
+                    onChange={(event) => {
+                      setResolution({ link: event.target.value });
+                      setResolutionError(undefined);
+                    }}
+                    placeholder="https://github.com/octo-org/web/pull/7#discussion_r51"
+                    required
+                    maxLength={300}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={
+                      resolutionError
+                        ? `${id}-rs-link-help ${id}-rs-link-error`
+                        : `${id}-rs-link-help`
+                    }
+                    {...(resolutionError
+                      ? { "aria-invalid": true as const }
+                      : {})}
+                  />
+                  <FieldDescription id={`${id}-rs-link-help`}>
+                    The link of the discussion’s first inline comment on an open
+                    GitHub.com pull request, not a reply’s. Creating the Watch
+                    checks that it is and reads whether it is resolved now.
+                  </FieldDescription>
+                  {resolutionError ? (
+                    <FieldError id={`${id}-rs-link-error`}>
+                      {resolutionError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_THREAD_RESOLUTION_RULES}
+                </p>
+              </Fragment>
+            ) : source === "comments" ? (
+              <Fragment key="comments">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-pc-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-pc-repo`}
+                    value={comments.repo}
+                    onChange={(event) =>
+                      editComments({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...commentsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {commentsFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-pc-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-pc-number`}
+                    value={comments.number}
+                    onChange={(event) =>
+                      editComments({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={10}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...commentsInvalid("number")}
+                  />
+                  <FieldDescription>
+                    The pull request must be open.
+                  </FieldDescription>
+                  {commentsFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-pc-authors`}>
+                    Whose comments count
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-pc-authors`}
+                    value={comments.authors}
+                    required
+                    onChange={(event) =>
+                      editComments({
+                        authors:
+                          GITHUB_COMMENT_AUTHORS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "",
+                      })
+                    }
+                    {...commentsInvalid("authors", `${id}-pc-authors-help`)}
+                  >
+                    <NativeSelectOption value="" disabled>
+                      Choose…
+                    </NativeSelectOption>
+                    {GITHUB_COMMENT_AUTHORS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_COMMENT_AUTHORS_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-pc-authors-help`}>
+                    {comments.authors
+                      ? `${GITHUB_COMMENT_AUTHORS_HELP[comments.authors]} `
+                      : "Everyone, bots, or one GitHub user. "}
+                    {GITHUB_PULL_REQUEST_COMMENT_RULES}
+                  </FieldDescription>
+                  {commentsFieldError("authors")}
+                </Field>
+                {comments.authors === "user" ? (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-pc-login`}>
+                      GitHub username
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-pc-login`}
+                      value={comments.authorLogin}
+                      onChange={(event) =>
+                        editComments({ authorLogin: event.target.value })
+                      }
+                      placeholder="octocat"
+                      required
+                      maxLength={40}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      {...commentsInvalid("authorLogin")}
+                    />
+                    <FieldDescription>
+                      Not your own account. Looked up once, when the Watch is
+                      created.
+                    </FieldDescription>
+                    {commentsFieldError("authorLogin")}
+                  </Field>
+                ) : null}
+              </Fragment>
+            ) : source === "review" ? (
+              <Fragment key="review">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rv-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-rv-repo`}
+                    value={review.repo}
+                    onChange={(event) =>
+                      editReview({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...reviewInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {reviewFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rv-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-rv-number`}
+                    value={review.number}
+                    onChange={(event) =>
+                      editReview({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={16}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...reviewInvalid("number")}
+                  />
+                  <FieldDescription>
+                    The pull request must be open.
+                  </FieldDescription>
+                  {reviewFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-rv-event`}>Event</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-rv-event`}
+                    value={review.event}
+                    aria-describedby={`${id}-rv-event-help`}
+                    onChange={(event) =>
+                      editReview({
+                        event:
+                          GITHUB_REVIEW_WATCH_EVENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "submitted",
+                      })
+                    }
+                  >
+                    {GITHUB_REVIEW_WATCH_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_REVIEW_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-rv-event-help`}>
+                    {GITHUB_REVIEW_EVENT_HELP[review.event]}{" "}
+                    {GITHUB_REVIEW_RULES}
+                  </FieldDescription>
+                </Field>
+              </Fragment>
+            ) : source === "ci" ? (
               <Fragment key="ci">
                 <Field>
                   <FieldLabel htmlFor={`${id}-ci-repo`}>Repository</FieldLabel>
@@ -572,28 +1017,25 @@ export function WatchCreateDialog({
                     value={githubEvent}
                     aria-describedby={`${id}-event-help`}
                     onChange={(event) => {
-                      const next = event.target.value;
-                      setGithubEvent(
-                        next === "closed" || next === "reopened"
-                          ? next
-                          : "merged",
-                      );
-                      if (next === "reopened") setGithubStart("now");
+                      const next =
+                        GITHUB_WATCH_EVENTS.find(
+                          (value) => value === event.target.value,
+                        ) ?? "merged";
+                      setGithubEvent(next);
+                      // A start this event can't take never stays chosen.
+                      if (!githubWatchStartAllowed(next, githubStart))
+                        setGithubStart("now");
                       setGithubError(undefined);
                     }}
                   >
-                    {(["merged", "closed", "reopened"] as const).map(
-                      (value) => (
-                        <NativeSelectOption key={value} value={value}>
-                          {GITHUB_WATCH_EVENT_LABEL[value]}
-                        </NativeSelectOption>
-                      ),
-                    )}
+                    {GITHUB_WATCH_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_WATCH_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
                   </NativeSelect>
                   <FieldDescription id={`${id}-event-help`}>
-                    {githubEvent === "reopened"
-                      ? "Counts only after a check has seen the pull request closed."
-                      : "A merge ends the Watch, whichever event it waits for."}
+                    {GITHUB_EVENT_HELP[githubEvent]}
                   </FieldDescription>
                 </Field>
                 <Field className="min-w-0">
@@ -615,11 +1057,11 @@ export function WatchCreateDialog({
                     <NativeSelectOption value="now">
                       Changes from now
                     </NativeSelectOption>
-                    {githubEvent === "reopened" ? null : (
+                    {githubWatchStartAllowed(githubEvent, "includeCurrent") ? (
                       <NativeSelectOption value="includeCurrent">
                         Include its current state
                       </NativeSelectOption>
-                    )}
+                    ) : null}
                   </NativeSelect>
                   <FieldDescription id={`${id}-gh-start-help`}>
                     {GITHUB_START_HELP[githubStart]}
@@ -784,6 +1226,32 @@ export function WatchCreateDialog({
                   {WATCH_FREQUENCY_LABEL.continuous}
                 </NativeSelectOption>
               </NativeSelect>
+              {source === "review" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new review.
+                  On new matches prompts once per check with every new review it
+                  found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "thread" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new reply.
+                  On new matches prompts once per check with every new reply it
+                  found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "comments" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new comment.
+                  On new matches prompts once per check with every new comment
+                  it found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "resolution" ? (
+                <FieldDescription>
+                  On the first match prompts once, then ends. On new matches
+                  prompts each time a check sees the discussion resolved again
+                  after seeing it reopened, until the final check after a merge
+                  or close.
+                </FieldDescription>
+              ) : null}
             </Field>
             <Field>
               <FieldLabel htmlFor={`${id}-expiry`}>
@@ -824,10 +1292,166 @@ export function WatchCreateDialog({
   );
 }
 
+/** The prompt a merged-build Watch starts with; the user may change it. */
+const MERGED_BUILD_PROMPT =
+  "Investigate the failed build and report back here.";
+
+/**
+ * @component MergedBuildWatchDialog
+ * @purpose The create form a confirmed GitHub merge card's **Watch the
+ *   resulting build** opens: a first-failure CI Watch on the commit the
+ *   merge landed (`docs/watches.md`).
+ * @intent The pull request is fixed and no commit is shown: **Start Watch**
+ *   asks GitHub which commit landed. Name, prompt, run and expiry are the
+ *   user's; the expiry starts a day out so a green build doesn't poll
+ *   forever. Nothing is created until **Start Watch**.
+ */
+function MergedBuildWatchDialog({
+  seed,
+  busy,
+  disabled,
+  error,
+  onCreate,
+  onClose,
+}: {
+  seed: WatchMergedBuildSeed;
+  busy: boolean;
+  disabled: boolean;
+  error: string | undefined;
+  onCreate: (command: WatchCreateFields) => void;
+  onClose: () => void;
+}) {
+  const id = useId();
+  const [openedAt] = useState(() => Date.now());
+  const close = () => {
+    if (!busy) onClose();
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (disabled || busy) return;
+    const fields = new FormData(event.currentTarget);
+    const field = (name: string) => String(fields.get(name) ?? "").trim();
+    const expires = field("expiry");
+    onCreate({
+      kind: "create",
+      source: "githubMergedBuild",
+      approvalId: seed.approvalId,
+      repo: seed.repo,
+      number: seed.number,
+      name: field("name"),
+      prompt: field("prompt"),
+      frequency: field("frequency") === "continuous" ? "continuous" : "once",
+      ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
+    });
+  };
+  return (
+    <DialogOverlay onClose={close}>
+      <DialogHeader title="Watch the resulting build" onClose={close} />
+      <form
+        className="grid max-h-80 gap-3 overflow-y-auto p-1 sm:max-h-96"
+        onSubmit={submit}
+      >
+        {/* Locked while the create is pending, as the other create forms. */}
+        <FieldSet disabled={busy} className="min-w-0">
+          <FieldGroup className="gap-3">
+            <div className="flex flex-col gap-1 rounded-md border border-border px-3 py-2 text-sm">
+              <p>
+                <span className="text-muted-foreground">Pull request </span>
+                <span className="font-mono text-foreground">
+                  {seed.repo}#{seed.number}
+                </span>
+              </p>
+              <p>
+                <span className="text-muted-foreground">Watches </span>
+                the commit this merge landed, for its first failed check
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Start Watch asks GitHub which commit that is. A failure already
+                showing counts.
+              </p>
+            </div>
+            <Field>
+              <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
+              <Input
+                id={`${id}-name`}
+                name="name"
+                required
+                maxLength={120}
+                defaultValue={`Build after #${seed.number}`}
+              />
+            </Field>
+            <Field className="min-w-0">
+              <FieldLabel htmlFor={`${id}-frequency`}>Run</FieldLabel>
+              <NativeSelect
+                id={`${id}-frequency`}
+                name="frequency"
+                defaultValue="once"
+              >
+                <NativeSelectOption value="once">
+                  {WATCH_FREQUENCY_LABEL.once}
+                </NativeSelectOption>
+                <NativeSelectOption value="continuous">
+                  {WATCH_FREQUENCY_LABEL.continuous}
+                </NativeSelectOption>
+              </NativeSelect>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-expiry`}>
+                Expiry (optional)
+              </FieldLabel>
+              <Input
+                id={`${id}-expiry`}
+                name="expiry"
+                type="datetime-local"
+                defaultValue={localDateTimeValue(
+                  openedAt + MERGED_BUILD_EXPIRY_MS,
+                )}
+                aria-describedby={`${id}-expiry-help`}
+              />
+              <FieldDescription id={`${id}-expiry-help`}>
+                A passing build doesn’t end this Watch: it keeps checking for a
+                failure until it expires. A match not yet delivered by then is
+                dropped.
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-prompt`}>
+                Prompt for this session
+              </FieldLabel>
+              <Textarea
+                id={`${id}-prompt`}
+                name="prompt"
+                required
+                maxLength={8000}
+                defaultValue={MERGED_BUILD_PROMPT}
+              />
+            </Field>
+          </FieldGroup>
+        </FieldSet>
+        {error ? <ErrorNote message={error} /> : null}
+        <DialogFooter className="mx-0 mb-0">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={close}
+          >
+            Cancel
+          </Button>
+          <DialogAction submit busy={busy} disabled={disabled}>
+            Start Watch
+          </DialogAction>
+        </DialogFooter>
+      </form>
+    </DialogOverlay>
+  );
+}
+
 /**
  * @component WatchReplyDialog
- * @purpose The create form a Jira card's **Watch for replies** opens, sent
- *   on the chat's own connection for the session the card belongs to.
+ * @purpose The create form a card's Watch shortcut opens (a Jira card's
+ *   **Watch for replies**, a merge card's **Watch the resulting build**),
+ *   sent on the chat's own connection for the session the card belongs to.
  * @intent Claims its create's refusal while open, like the inspector's form;
  *   it closes once that create is acknowledged.
  */
@@ -839,7 +1463,7 @@ export function WatchReplyDialog({
   onClose,
   searchPeople,
 }: {
-  seed: WatchReplySeed;
+  seed: WatchShortcutSeed;
   connected: boolean;
   mutations: UIState["watchMutations"];
   actions: WatchControlActions;
@@ -859,21 +1483,25 @@ export function WatchReplyDialog({
   useEffect(() => {
     if (saved) onClose();
   }, [saved, onClose]);
-  return (
+  const form = {
+    busy: controls.busy(createKey),
+    disabled: !connected,
+    error:
+      requestId && mutations[createKey]?.requestId === requestId
+        ? controls.errorFor(createKey)
+        : undefined,
+    onClose,
+    onCreate: (fields: WatchCreateFields) => {
+      const sent = controls.send({ ...fields, sessionId: seed.sessionId });
+      if (sent) setRequestId(sent);
+    },
+  };
+  return "kind" in seed ? (
+    <MergedBuildWatchDialog seed={seed} {...form} />
+  ) : (
     <WatchCreateDialog
-      busy={controls.busy(createKey)}
-      disabled={!connected}
-      error={
-        requestId && mutations[createKey]?.requestId === requestId
-          ? controls.errorFor(createKey)
-          : undefined
-      }
       origin={seed}
-      onClose={onClose}
-      onCreate={(fields) => {
-        const sent = controls.send({ ...fields, sessionId: seed.sessionId });
-        if (sent) setRequestId(sent);
-      }}
+      {...form}
       {...(searchPeople ? { searchPeople } : {})}
     />
   );

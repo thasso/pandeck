@@ -9,6 +9,7 @@ import { setStateChangeSink } from "./db/changeSet.ts";
 import { dbIsOpen, getDb } from "./db/index.ts";
 import { initiativeStateTopic } from "./initiatives.ts";
 import { projectStateTopic } from "./projectRegistry.ts";
+import { pullRequestReviewJobStateTopic } from "./pullRequestReviewJobTopic.ts";
 import { scheduleStateTopic } from "./schedules/scheduleTopic.ts";
 import { sessionsStateTopic } from "./sessionsTopic.ts";
 import { createStateTopic, type StateTopic } from "./stateTopicKernel.ts";
@@ -24,6 +25,7 @@ const tasks = createStateTopic(taskStateTopic);
 const initiatives = createStateTopic(initiativeStateTopic);
 const schedules = createStateTopic(scheduleStateTopic);
 const watches = createStateTopic(watchStateTopic);
+const reviewJobs = createStateTopic(pullRequestReviewJobStateTopic);
 
 const topics = new Map<
   BroadcastTopic,
@@ -36,6 +38,7 @@ const topics = new Map<
   ["initiatives", initiatives],
   ["schedules", schedules],
   ["watches", watches],
+  ["pullRequestReviewJobs", reviewJobs],
 ]);
 
 /** The kernel answering `topic`, when that topic runs on one. */
@@ -60,6 +63,7 @@ export function attachStateTopics(
   initiatives.attach(broadcast);
   schedules.attach(broadcast);
   watches.attach(broadcast);
+  reviewJobs.attach(broadcast);
   setStateChangeSink((topic, ids) => topics.get(topic)?.report(ids));
 }
 

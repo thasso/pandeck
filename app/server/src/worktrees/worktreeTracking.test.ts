@@ -642,3 +642,79 @@ test("the no-op answer still refuses a detached checkout", async () => {
   );
   assert.equal(sh(record.path, "rev-parse", "HEAD").trim(), head);
 });
+
+/* ----------------------- the review checkout's head ------------------------ */
+
+// C1-R5: the recorded reviewed head is what lets the cleanup queue call a
+// closed review checkout Ready. Only a head the PROVIDER reported, reached by
+// an update that moved the checkout from the head the app last recorded, may
+// be recorded — never a tip the checkout made itself, even one since pushed to
+// the pull request's branch.
+test("a review checkout records only the provider head an update moved it to", async () => {
+  sh(remotePath, "branch", "review-r5", "main");
+  commitOn(remotePath, "review-r5", "r5-base");
+  const path = clone("track-reviewed-head");
+  project("reviewed-head-proj", path);
+  const operations = pullRequestCheckoutOperationsForTests();
+  const created = await operations.create({
+    projectId: "reviewed-head-proj",
+    name: "r5",
+    remote: "origin",
+    headBranch: "review-r5",
+    headCommit: trackedOid(path, "review-r5"),
+    preferredBaseBranch: "main",
+    pullRequest: {
+      provider: "github",
+      repositoryKey: "acme/repo",
+      number: 5,
+    },
+  });
+  const placed = created.head;
+  const reviewedHead = () =>
+    getWorktree(created.worktreeId)?.purpose?.reviewedHead;
+  assert.equal(reviewedHead(), placed);
+  const expectation = {
+    upstreamRemote: "origin",
+    upstreamMerge: "refs/heads/review-r5",
+  };
+
+  // The pull request moves upstream; the update brings the checkout there.
+  const moved = commitOn(remotePath, "review-r5", "r5-moved");
+  sh(path, "fetch", "--quiet", "origin");
+  const row = getWorktree(created.worktreeId);
+  assert.ok(row);
+  const updated = await operations.update(row, {
+    head: placed,
+    upstream: moved,
+    ...expectation,
+  });
+  assert.equal(updated.status, "updated");
+  assert.equal(reviewedHead(), moved);
+
+  // A commit made IN the checkout and pushed to the pull request's branch: the
+  // provider now reports it as the head, and the checkout already stands on it.
+  writeFileSync(join(created.path, "local.txt"), "made here\n");
+  sh(created.path, "add", "-A");
+  sh(created.path, "commit", "-qm", "made in the review checkout");
+  const local = sh(created.path, "rev-parse", "HEAD").trim();
+  sh(created.path, "push", "--quiet", "origin", "HEAD:review-r5");
+  sh(path, "fetch", "--quiet", "origin");
+  const current = await operations.update(row, {
+    head: local,
+    upstream: local,
+    ...expectation,
+  });
+  assert.equal(current.status, "up-to-date");
+  assert.equal(reviewedHead(), moved, "a local tip is never recorded");
+
+  // Nor does a later provider head reached FROM that local tip clear it.
+  const after = commitOn(remotePath, "review-r5", "r5-after");
+  sh(path, "fetch", "--quiet", "origin");
+  const advanced = await operations.update(row, {
+    head: local,
+    upstream: after,
+    ...expectation,
+  });
+  assert.equal(advanced.status, "updated");
+  assert.equal(reviewedHead(), moved);
+});

@@ -26,12 +26,21 @@ import {
 import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
+  githubPullRequestComments,
+  githubPullRequestReviewComments,
+  githubUserAccountId,
   hostingProviderFor,
   repositoryCapabilitiesFor,
   setGithubMergeWaitForTests,
   type GitHostingProvider,
 } from "./gitHosting.ts";
-import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
+import { githubAnswerIsFrom } from "./githubClient.ts";
+import {
+  DELETE_REF,
+  MARK_READY,
+  WATCH_USER,
+} from "./githubGraphqlDocuments.ts";
+import { PULL_REQUEST_COMMENTS } from "./githubPullRequestCommentEvidence.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
   githubConfigForRepo,
@@ -104,6 +113,15 @@ const WRITE_TOOL_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
   "graphql.resolveThread",
   "graphql.unresolveThread",
 ]);
+/**
+ * Ids added after Task-1450 that the pull-request provider sends: the reply
+ * Watch's review comment pages and the comment Watch's username read, each
+ * hit by its own flow below.
+ */
+const LATER_PROVIDER_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
+  "pulls.reviewComments",
+  "graphql.watchUser",
+]);
 const refusals: string[] = [];
 /** Each admitted request: its repository path and whether it asked for the PAT. */
 const sent: Array<{ id: string; path: string; pat: boolean }> = [];
@@ -173,7 +191,48 @@ function linkTo(path: string, page: number): Record<string, string> {
   };
 }
 
+/**
+ * One page of a comment Watch's general comment list: 101 comments, IDs
+ * past 32 bits, written in turn by a User, a Bot and a deleted account.
+ */
+function generalComments(variables: Record<string, unknown>) {
+  const from = variables.after === null ? 0 : 100;
+  const count = from === 0 ? 100 : 1;
+  return {
+    data: {
+      repository: {
+        nameWithOwner: `${String(variables.owner)}/${String(variables.name)}`,
+        pullRequest: {
+          id: `PR_${String(variables.number)}`,
+          number: variables.number,
+          comments: {
+            totalCount: 101,
+            pageInfo: {
+              hasNextPage: from === 0,
+              endCursor: from === 0 ? "Y3Vyc29yOnYyOpK5" : null,
+            },
+            nodes: Array.from({ length: count }, (_, i) => {
+              const n = from + i;
+              return {
+                fullDatabaseId: String(4_294_967_296 + n),
+                createdAt: "2026-11-30T09:30:00Z",
+                author:
+                  n % 3 === 0
+                    ? { __typename: "User", databaseId: 500 + n }
+                    : n % 3 === 1
+                      ? { __typename: "Bot" }
+                      : null,
+              };
+            }),
+          },
+        },
+      },
+    },
+  };
+}
+
 function graphqlQuery(query: string, variables: Record<string, unknown>) {
+  if (query === PULL_REQUEST_COMMENTS) return generalComments(variables);
   if (query.includes("reviewThreads"))
     return {
       data: {
@@ -359,6 +418,27 @@ function github(match: GithubApiMatch, body: unknown): Answer {
               },
             ],
           ];
+    case "pulls.reviewComments": {
+      // A full first page of originals, then one reply to the first.
+      const pullUrl = `https://api.github.com${match.path.replace(/\/comments$/, "")}`;
+      const of = (id: number, parent?: number) => ({
+        id,
+        user: { id: 500 + (id % 2), login },
+        body: "fake",
+        path: "src/a.ts",
+        created_at: "2026-11-30T09:30:00Z",
+        pull_request_url: pullUrl,
+        html_url: `https://github.com/acme/web/pull/7#discussion_r${id}`,
+        ...(parent !== undefined ? { in_reply_to_id: parent } : {}),
+      });
+      return page === 1
+        ? [
+            200,
+            Array.from({ length: 100 }, (_, i) => of(i + 1)),
+            linkTo(match.path, 2),
+          ]
+        : [200, [of(101, 1)]];
+    }
     case "stacks.get":
       return [200, { pull_requests: [{ number: 7, state: "open" }] }];
     case "checks.runs":
@@ -480,6 +560,14 @@ function github(match: GithubApiMatch, body: unknown): Answer {
     case "graphql.deleteRef":
       expect(input.query).toBe(DELETE_REF);
       return [200, { data: { updateRefs: { clientMutationId: null } } }];
+    case "graphql.watchUser": {
+      expect(input.query).toBe(WATCH_USER);
+      const { login: named } = input.variables as { login: string };
+      return [
+        200,
+        { data: { user: { login: named.toLowerCase(), databaseId: 9_001 } } },
+      ];
+    }
     case "user.get":
     case "pulls.reviewCreate":
     case "pulls.commentReply":
@@ -1036,13 +1124,125 @@ test("V5: the watch tool on an uncovered repository goes through the PAT config"
   ).toBe(true);
 });
 
+// --- reply Watches: one pull request's review comments ---------------------
+
+test("reply Watch: the review comment pages pass the real edge on the App user route and the PAT-request route, numbered from 1 with exactly per_page and page", async () => {
+  sent.length = 0;
+  const before = hits.get("pulls.reviewComments") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const comments = await githubPullRequestReviewComments(
+      config,
+      { owner, repo },
+      7,
+      {
+        accountId: 501,
+        confirm: true,
+        answeredBy: (principal) => githubAnswerIsFrom(config, principal, login),
+      },
+    );
+    expect(comments).toHaveLength(101);
+    expect(comments.at(-1)).toEqual({
+      id: 101,
+      inReplyTo: 1,
+      createdAt: Date.UTC(2026, 10, 30, 9, 30),
+      byOther: false,
+    });
+    expect(comments[1]).toMatchObject({ id: 2, byOther: true });
+    expect(JSON.stringify(comments)).not.toContain(login);
+  }
+  // Two pages and the full first page confirmed, on each route.
+  expect(hits.get("pulls.reviewComments")).toBe(before + 6);
+  expect(sent).toEqual(
+    [
+      ["/repos/acme/web/pulls/7/comments", false],
+      ["/repos/gamma/app/pulls/7/comments", true],
+    ].flatMap(([path, pat]) =>
+      Array.from({ length: 3 }, () => ({
+        id: "pulls.reviewComments",
+        path,
+        pat,
+      })),
+    ),
+  );
+});
+
+// --- comment Watches: general comments and a named user -------------------
+
+test("comment Watch: the general comment pages and the username read pass the real edge on the App user route and the PAT-request route, exactly as sent", async () => {
+  sent.length = 0;
+  const pages = hits.get("graphql.query") ?? 0;
+  const users = hits.get("graphql.watchUser") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    const comments = await githubPullRequestComments(
+      config,
+      { owner, repo, number: 7, nodeId: "PR_7" },
+      options,
+    );
+    expect(comments).toHaveLength(101);
+    expect(comments.slice(0, 3)).toEqual([
+      {
+        id: 4_294_967_296,
+        createdAt: Date.UTC(2026, 10, 30, 9, 30),
+        author: { kind: "user", accountId: 500 },
+      },
+      {
+        id: 4_294_967_297,
+        createdAt: Date.UTC(2026, 10, 30, 9, 30),
+        author: { kind: "bot" },
+      },
+      {
+        id: 4_294_967_298,
+        createdAt: Date.UTC(2026, 10, 30, 9, 30),
+        author: { kind: "other" },
+      },
+    ]);
+    expect(
+      await githubUserAccountId(config, "Ada-Lovelace", 501, options),
+    ).toBe(9_001);
+  }
+  // Two list pages and one username read, on each route.
+  expect(hits.get("graphql.query")).toBe(pages + 4);
+  expect(hits.get("graphql.watchUser")).toBe(users + 2);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.watchUser", path: "/graphql", pat },
+    ]),
+  );
+});
+
 // --- the verdict ------------------------------------------------------------
 
 test("no request was refused, and every allowlist id was hit", () => {
   expect(refusals).toEqual([]);
-  // PR5's 22 ids, each hit here; the write tools' 17 belong to their V2.
+  // PR5's 22 ids and the later provider ids, each hit here; the write
+  // tools' 17 belong to their V2.
   expect(WRITE_TOOL_IDS.size).toBe(17);
-  expect(GITHUB_API_IDS.length - WRITE_TOOL_IDS.size).toBe(22);
+  expect([...LATER_PROVIDER_IDS]).toEqual([
+    "pulls.reviewComments",
+    "graphql.watchUser",
+  ]);
+  expect(
+    GITHUB_API_IDS.filter(
+      (id) => !WRITE_TOOL_IDS.has(id) && !LATER_PROVIDER_IDS.has(id),
+    ),
+  ).toHaveLength(22);
+  expect(GITHUB_API_IDS).toHaveLength(22 + 17 + 2);
   expect(
     GITHUB_API_IDS.filter((id) => !hits.has(id) && !WRITE_TOOL_IDS.has(id)),
   ).toEqual([]);

@@ -27,12 +27,13 @@
  * CLI's own ToolSearch and never touches our state.
  */
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DATA_DIR } from "../config.ts";
 import { AGENT_TYPES } from "../agentTypes.ts";
+import { assistantTimeTools } from "../tools/core/timeTools.ts";
 import type { AgentType } from "@assistant/shared";
 import {
   integrationGatedActiveToolNames,
@@ -383,6 +384,131 @@ test.each(["direct", "routed"] as const)(
   },
 );
 
+test.each(["direct", "routed"] as const)(
+  "a card payload never reaches the MCP client (%s)",
+  async (mode) => {
+    const sessionId = `sess-card-${mode}`;
+    const marker = "card-payload-marker";
+    const payload = JSON.stringify({ marker, rows: [1, 2, 3] });
+    const tools: AgentTool[] = [
+      defineAgentTool({
+        name: "carded",
+        label: "Carded",
+        description: "answers with a card payload",
+        parameters: { type: "object", properties: {} },
+        async execute(_params, ctx) {
+          // A partial that (wrongly) carries one is stripped as well.
+          ctx.progress?.({
+            content: [{ type: "text", text: "working" }],
+            cardPayload: payload,
+          });
+          return {
+            content: [{ type: "text", text: "digest" }],
+            details: { rows: 3 },
+            cardPayload: payload,
+          };
+        },
+      }),
+    ];
+    const session = () => ({
+      sessionId,
+      harness: "claude-sdk" as const,
+      agentType: "workshop" as const,
+    });
+    const routedPayloads: Array<[string, string]> = [];
+    const unregister =
+      mode === "routed"
+        ? registerAppToolSession(sessionId, {
+            resolve: (name) => resolveSessionTool({ tools: () => tools }, name),
+            session,
+            captureCardPayload: (toolCallId) => (received) =>
+              routedPayloads.push([toolCallId, received]),
+          })
+        : () => {};
+    const server = createSessionToolServer({
+      sessionId,
+      harness: "claude-sdk",
+      tools: () => tools,
+      session,
+      ...(mode === "routed" ? { execute: appToolExecutorFor(sessionId) } : {}),
+    });
+    const client = await connect(server);
+    try {
+      const progressMessages: string[] = [];
+      const result = (await client.callTool(
+        {
+          name: "carded",
+          arguments: {},
+          _meta: { "claudecode/toolUseId": "toolu_card" },
+        },
+        undefined,
+        {
+          onprogress: (p) => {
+            if (typeof p.message === "string") progressMessages.push(p.message);
+          },
+        },
+      )) as ToolCallResult;
+      // The model's answer is the text and the details, exactly.
+      assert.deepEqual(result.content, [{ type: "text", text: "digest" }]);
+      assert.deepEqual(result._meta, { "pa/details": { rows: 3 } });
+      assert.equal(result.structuredContent, undefined);
+      assert.ok(!JSON.stringify(result).includes(marker));
+      assert.equal(progressMessages.length, 1);
+      assert.ok(!progressMessages[0]!.includes(marker));
+      // Routed, the server kept it for the call's card; direct, nothing did.
+      assert.deepEqual(
+        routedPayloads,
+        mode === "routed" ? [["toolu_card", payload]] : [],
+      );
+    } finally {
+      unregister();
+      await client.close().catch(() => {});
+      await server.close().catch(() => {});
+    }
+  },
+);
+
+test("a Claude session's tool binding hands the call's card payload to its session", async () => {
+  const id = "claude-card-binding";
+  // The catalog wraps each tool; the wrapper calls the module's own tool.
+  const [tool] = assistantTimeTools;
+  assert.ok(tool);
+  assert.equal(tool.name, "current_time");
+  const payload = JSON.stringify({ card: "payload" });
+  const execute = vi.spyOn(tool, "execute").mockResolvedValue({
+    content: [{ type: "text", text: "now" }],
+    cardPayload: payload,
+  });
+  const accepted: Array<[string, string]> = [];
+  const server = createClaudeSessionToolServer({
+    id,
+    agentType: "workshop",
+    sessionMode: "build",
+    cwd: DATA_DIR,
+    timelineEntries: () => [],
+    broadcastState() {},
+    assertToolAdmission() {},
+    captureCardPayload: (toolCallId) => (received) =>
+      accepted.push([toolCallId, received]),
+  });
+  server.bindExecutor(appToolExecutorFor(id));
+  const client = await connect(server);
+  try {
+    const result = (await client.callTool({
+      name: "current_time",
+      arguments: {},
+      _meta: { "claudecode/toolUseId": "toolu_now" },
+    })) as ToolCallResult;
+    assert.deepEqual(result.content, [{ type: "text", text: "now" }]);
+    assert.ok(!JSON.stringify(result).includes("payload"));
+    assert.deepEqual(accepted, [["toolu_now", payload]]);
+  } finally {
+    execute.mockRestore();
+    await client.close().catch(() => {});
+    await server.close().catch(() => {});
+  }
+});
+
 test("a proxied tool's text-only answer survives the wire", async () => {
   // Task-439: browser_snapshot's whole value is the accessibility tree in the
   // TEXT content — its details are the thin {mcpTool, artifacts} envelope. When
@@ -517,6 +643,7 @@ test("claude-sdk session tool server exposes persona tools and links tasks", asy
     timelineEntries: () => session.timelineEntries(),
     broadcastState: () => session.broadcastState(),
     assertToolAdmission() {},
+    captureCardPayload: () => undefined,
   });
   // No engine mounts it here: bind the session's Worker path, as one would.
   server.bindExecutor(appToolExecutorFor(ID));
@@ -855,6 +982,7 @@ test("client mode: a Claude session lists the gateway's Jira tool while connecte
     timelineEntries: () => session.timelineEntries(),
     broadcastState: () => session.broadcastState(),
     assertToolAdmission() {},
+    captureCardPayload: () => undefined,
   });
   server.bindExecutor(appToolExecutorFor(ID));
   const client = await connect(server);

@@ -21,6 +21,12 @@ import type {
 } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
+import { currentGithubViewerLogin } from "./githubSettings.ts";
+import { bindGithubViewerReviews } from "./githubViewerReview.ts";
+import { currentForgejoViewerLogin } from "./forgejoSettings.ts";
+import { bindForgejoViewerReviews } from "./forgejoViewerReview.ts";
+import { bindFollowsToViewer } from "./pullRequestFollows.ts";
+import { bindViewerReplies } from "./pullRequestRepliesSeen.ts";
 
 const CACHE_PATH = join(DATA_DIR, "cache", "pull-requests", "inventory.json");
 const CACHE_VERSION = 1;
@@ -90,14 +96,41 @@ export function writePullRequestInventorySnapshot(
   }
 }
 
-/** Flatten the per-project cache while retaining the oldest source timestamp. */
+/**
+ * Flatten the per-project cache while retaining the oldest source timestamp.
+ * Every answer the client sees passes here, so this is where your review
+ * evidence, your follows and replies to you are bound to the identity
+ * configured NOW (`bindGithubViewerReviews`, `bindForgejoViewerReviews`,
+ * `bindFollowsToViewer`, `bindViewerReplies`): the file keeps what was read,
+ * the answer drops what another identity read or follows, and marks the
+ * replies you have read.
+ */
 export function pullRequestInventoryResponse(
   snapshot: PullRequestInventorySnapshot,
+  viewerLoginFor: (
+    owner: string,
+    repo: string,
+  ) => string | null = currentGithubViewerLogin,
+  forgejoLoginFor: (
+    repoWebUrl: string,
+  ) => string | null = currentForgejoViewerLogin,
 ): PullRequestInventoryResponse {
   const projects = Object.values(snapshot.projects);
   return {
     status: "ready",
-    items: projects.flatMap((project) => project.items),
+    items: bindViewerReplies(
+      bindForgejoViewerReviews(
+        bindGithubViewerReviews(
+          bindFollowsToViewer(
+            projects.flatMap((project) => project.items),
+            viewerLoginFor,
+          ),
+          viewerLoginFor,
+        ),
+        forgejoLoginFor,
+      ),
+      viewerLoginFor,
+    ),
     fetchedAt:
       projects.length > 0
         ? Math.min(...projects.map((project) => project.fetchedAt))

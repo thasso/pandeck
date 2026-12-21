@@ -28,6 +28,18 @@ export const gatewayUiAccounts: GatewayUiAccount[] = [
     name: "OpenAI",
     needsLogin: true,
   },
+  {
+    id: "openai-compatible-0a1b2c3d4e5f",
+    provider: "openai-compatible",
+    name: "Local LLM",
+    endpoint: {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      apiKeyConfigured: false,
+      thinkingFormat: "none",
+      models: [],
+      revision: 1,
+    },
+  },
 ];
 
 /** `GET /api/integrations/atlassian` with nothing stored. */

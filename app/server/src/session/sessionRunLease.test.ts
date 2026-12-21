@@ -14,6 +14,7 @@ import {
   resetSessionRunLeasesForTests,
   setSessionWorktreeResolverForTests,
 } from "./sessionRunLease.ts";
+import { assertWorktreeNotBeingRemoved } from "../db/worktreeAdmission.ts";
 import {
   promptRuntimeSessionWithRuntime,
   type RuntimePromptDriver,
@@ -58,6 +59,25 @@ test("a session linked after the hold is refused by it too", () => {
 
   release!();
   beginPromptRun("s-new")();
+});
+
+test("a removal hold also closes the worktree to new links; a mutation hold does not", () => {
+  const release = reserveWorktreeForRemoval("wt-1", "being removed.");
+  assert.ok(release);
+  // The guarded writers (session links, review comments and sets) refuse.
+  assert.throws(
+    () => assertWorktreeNotBeingRemoved("wt-1"),
+    /being removed right now/,
+  );
+  assertWorktreeNotBeingRemoved("wt-2");
+  release();
+  assertWorktreeNotBeingRemoved("wt-1");
+
+  const mutation = reserveWorktreeForMutation("wt-1", "s1", "delivering.");
+  assert.ok(mutation);
+  // Delivery changes the checkout but never deletes it.
+  assertWorktreeNotBeingRemoved("wt-1");
+  mutation();
 });
 
 test("a run in flight refuses a removal of its worktree, which must then stop", () => {

@@ -7,6 +7,7 @@ import {
   DEFAULT_SPEECH_SYNTHESIS_SETTINGS,
   KOKORO_ENGLISH_VOICES,
   type AppSettings,
+  type SettingsWrite,
 } from "@assistant/shared";
 import { VoiceSettings } from "./VoiceSettings.tsx";
 import {
@@ -31,7 +32,7 @@ const status = {
     availableVoices: KOKORO_ENGLISH_VOICES.map((voice) => voice.name),
   },
 };
-const onUpdate = vi.fn();
+const onWrite = vi.fn<(writes: SettingsWrite[]) => void>();
 beforeEach(() => {
   (
     globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -46,7 +47,7 @@ beforeEach(() => {
   root = createRoot(container);
   act(() =>
     root.render(
-      <VoiceSettings settings={settings} status={status} onUpdate={onUpdate} />,
+      <VoiceSettings settings={settings} status={status} onWrite={onWrite} />,
     ),
   );
 });
@@ -89,13 +90,11 @@ it("previews local voice/speed choices before the settings echo and cleans up on
     )!.set!.call(input, "1.3");
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  expect(onUpdate).toHaveBeenLastCalledWith({
-    speechSynthesis: {
-      ...settings.speechSynthesis,
-      voice: "bm_lewis",
-      speed: 1.3,
-    },
-  });
+  // Each control writes its own leaf, never the other's draft (Task-1661).
+  expect(onWrite.mock.calls).toEqual([
+    [[{ path: "speechSynthesis.voice", value: "bm_lewis" }]],
+    [[{ path: "speechSynthesis.speed", value: 1.3 }]],
+  ]);
   const button = container.querySelector<HTMLButtonElement>(
     "button:not([role=switch])",
   )!;
@@ -126,7 +125,7 @@ it("shows a host unavailability reason and never fetches when disabled", () => {
             reason: "Kokoro is not installed",
           },
         }}
-        onUpdate={onUpdate}
+        onWrite={onWrite}
       />,
     ),
   );
@@ -136,4 +135,59 @@ it("shows a host unavailability reason and never fetches when disabled", () => {
       .disabled,
   ).toBe(true);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("a synthesis switch save carries no voice or speed draft (Task-1661)", () => {
+  const voice = container.querySelector<HTMLSelectElement>("#synthesis-voice")!;
+  act(() => {
+    voice.value = "bm_lewis";
+    voice.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  onWrite.mockClear();
+  const toggle =
+    container.querySelector<HTMLButtonElement>("#synthesis-enabled")!;
+  act(() => toggle.click());
+  expect(onWrite.mock.calls).toEqual([
+    [
+      [
+        {
+          path: "speechSynthesis.enabled",
+          value: !settings.speechSynthesis.enabled,
+        },
+      ],
+    ],
+  ]);
+});
+
+it("a conversation field writes only its own leaf from a stale copy (Task-1661)", () => {
+  // This window still shows an older model and thread count.
+  act(() =>
+    root.render(
+      <VoiceSettings
+        settings={{
+          ...settings,
+          speechConversation: {
+            ...settings.speechConversation,
+            modelId: "stale-model",
+            numThreads: 1,
+          },
+        }}
+        status={status}
+        onWrite={onWrite}
+      />,
+    ),
+  );
+  const silence = container.querySelector<HTMLInputElement>(
+    "#conversation-silence",
+  )!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(silence, "2");
+    silence.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(onWrite.mock.calls).toEqual([
+    [[{ path: "speechConversation.endpointSilenceSeconds", value: 2 }]],
+  ]);
 });

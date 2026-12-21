@@ -40,10 +40,10 @@ test("a requestId-carrying mutation is answered exactly once, to its own request
   // Success: exactly one settle, carrying the same id.
   sent.length = 0;
   await connection.handle({
-    type: "updateSettings",
-    patch: {},
+    type: "writeSettings",
+    writes: [{ path: "models.hidden", value: [] }],
     requestId: "req-2",
-  } as ClientMessage);
+  });
   const settled = sent.filter((message) => message.type === "mutationSettled");
   assert.equal(settled.length, 1);
   const only = settled[0];

@@ -92,7 +92,7 @@ describe("parseRoute", () => {
     },
   );
 
-  it("parses Initiative routes, whose browse home is the Projects section", () => {
+  it("parses Initiative routes without changing their Projects sidebar section", () => {
     expect(parseRoute(INITIATIVES_PATH)).toEqual({ name: "initiatives" });
     expect(parseRoute("/initiatives/")).toEqual({ name: "initiatives" });
     expect(parseRoute(initiativePath("12"))).toEqual({

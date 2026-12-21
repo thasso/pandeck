@@ -52,17 +52,17 @@ self.addEventListener("fetch", (event) => {
   if (isDynamicPath(url.pathname)) return;
 
   if (request.mode === "navigate") {
-    event.respondWith(networkFirst(request, SHELL_CACHE, "/index.html"));
+    respondWithCache(event, networkFirst(request));
     return;
   }
 
   if (url.pathname.startsWith("/assets/")) {
-    event.respondWith(cacheFirst(request, ASSET_CACHE));
+    respondWithCache(event, cacheFirst(request));
     return;
   }
 
   if (isShellAsset(url.pathname)) {
-    event.respondWith(staleWhileRevalidate(event, request, SHELL_CACHE));
+    respondWithCache(event, staleWhileRevalidate(request));
   }
 });
 
@@ -79,56 +79,78 @@ function isShellAsset(pathname) {
   return SHELL_URLS.includes(pathname) || pathname === "/sw.js";
 }
 
-async function networkFirst(request, cacheName, fallbackUrl) {
-  const cache = await caches.open(cacheName);
+function respondWithCache(event, result) {
+  // Extend the event during dispatch, before any async cache lookup or refresh.
+  event.waitUntil(
+    result.then(
+      ({ completion }) => completion,
+      () => undefined,
+    ),
+  );
+  event.respondWith(result.then(({ response }) => response));
+}
+
+async function openCache(name) {
   try {
-    const response = await fetch(request);
-    if (response.ok) await cache.put(request, response.clone());
-    return response;
+    return await caches.open(name);
   } catch {
-    return (
-      (await cache.match(request)) ||
-      (fallbackUrl ? await cache.match(fallbackUrl) : undefined) ||
-      new Response("Offline", {
-        status: 503,
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      })
-    );
+    return undefined;
   }
 }
 
-async function cacheFirst(request, cacheName) {
-  const cache = await caches.open(cacheName);
-  const cached = await cache.match(request);
-  if (cached) return cached;
-  const response = await fetch(request);
-  if (response.ok) await cache.put(request, response.clone());
-  return response;
+async function matchCache(cache, key) {
+  try {
+    return await cache?.match(key);
+  } catch {
+    return undefined;
+  }
 }
 
-async function staleWhileRevalidate(event, request, cacheName, fallbackUrl) {
-  const cache = await caches.open(cacheName);
-  const cached =
-    (await cache.match(request)) ||
-    (fallbackUrl ? await cache.match(fallbackUrl) : undefined);
-  const network = fetch(request)
-    .then(async (response) => {
-      if (response.ok) await cache.put(request, response.clone());
-      return response;
+function fetchAndCache(request, cache) {
+  const response = Promise.resolve().then(() => fetch(request));
+  const completion = response
+    .then(async (fresh) => {
+      if (!fresh.ok || !cache) return;
+      // Clone before yielding so the caller can consume the original body.
+      const copy = fresh.clone();
+      await (await cache)?.put(request, copy);
     })
     .catch(() => undefined);
+  return { response, completion };
+}
 
-  if (cached) {
-    event.waitUntil(network.catch(() => undefined));
-    return cached;
-  }
+function offline() {
+  return new Response("Offline", {
+    status: 503,
+    headers: { "content-type": "text/plain; charset=utf-8" },
+  });
+}
 
-  const response = await network;
-  return (
-    response ||
-    new Response("Offline", {
-      status: 503,
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    })
-  );
+async function networkFirst(request) {
+  const cache = openCache(SHELL_CACHE);
+  const { response, completion } = fetchAndCache(request, cache);
+  return {
+    response: response.catch(async () => {
+      const available = await cache;
+      return (
+        (await matchCache(available, request)) ||
+        (await matchCache(available, "/index.html")) ||
+        offline()
+      );
+    }),
+    completion,
+  };
+}
+
+async function cacheFirst(request) {
+  const cache = await openCache(ASSET_CACHE);
+  const cached = await matchCache(cache, request);
+  return cached ? { response: cached } : fetchAndCache(request, cache);
+}
+
+async function staleWhileRevalidate(request) {
+  const cache = await openCache(SHELL_CACHE);
+  const cached = await matchCache(cache, request);
+  const { response, completion } = fetchAndCache(request, cache);
+  return { response: cached || response.catch(offline), completion };
 }

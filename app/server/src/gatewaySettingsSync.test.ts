@@ -21,7 +21,11 @@ import {
   vi,
   type MockInstance,
 } from "vitest";
-import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
+import {
+  CLAUDE_SDK_PROVIDER,
+  peerRuntimeUnavailableReason,
+  type AccountModelOption,
+} from "@assistant/shared";
 import {
   settingDescriptor,
   settingOverrideUnit,
@@ -2895,4 +2899,396 @@ describe("Task-1657 a stale window's path-addressed save in gateway client mode"
         /can only be changed in the Settings UI\./,
       );
     });
+
+  for (const fallback of [false, true])
+    test(`a queued Settings UI write out of range saves clamped${fallback ? " after resolution goes inactive" : ""} (Task-1661 D2)`, async () => {
+      const port = fakePort();
+      install(port.port);
+      await drain();
+      const release = await holdQueue();
+      const pending = send(
+        [{ path: "speechSynthesis.speed", value: 99 }],
+        "clamp",
+      );
+      if (fallback) port.set({ entries: new Map() });
+      await release();
+      assert.deepEqual(await pending, settled("clamp"));
+      await drain();
+      assert.equal(getSettings().speechSynthesis.speed, 2);
+      if (fallback) {
+        assert.equal(
+          JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).speechSynthesis
+            .speed,
+          2,
+        );
+        assert.deepEqual(port.writes, []);
+      } else
+        assert.deepEqual(port.writes, [
+          [{ id: "speechSynthesis.speed", value: 2 }],
+        ]);
+      // The same write with default options, as an agent's, is refused.
+      assert.throws(
+        () =>
+          settingsPatchForWrites([
+            { path: "speechSynthesis.speed", value: 99 },
+          ]),
+        /speechSynthesis\.speed must be between 0\.5 and 2/,
+      );
+    });
+
+  test("a wrong-kind Settings UI write is refused and writes nothing (Task-1661 D2)", async () => {
+    const port = fakePort();
+    install(port.port);
+    await drain();
+    // Refused while its patch is built, before it reaches the queue: one
+    // stamped error and no settle.
+    const answered = await send(
+      [{ path: "memory.maxCards", value: "x" }],
+      "kind",
+    );
+    assert.equal(answered.length, 1);
+    assert.equal(answered[0]?.type, "error");
+    assert.equal(answered[0]?.requestId, "kind");
+    assert.match(String(answered[0]?.message), /memory\.maxCards/);
+    await drain();
+    assert.deepEqual(port.writes, []);
+    assert.equal(existsSync(APP_SETTINGS_PATH), false);
+  });
+
+  /**
+   * Task-1661: every converted Settings section saves by path. Another box
+   * (B) changes one leaf at the gateway; this box's window (A), whose copy
+   * still shows the old value, saves a different leaf of the same section.
+   * Each destination is read back from disk: the reopened gateway store, this
+   * box's `app.json` or its `box-overrides.json`.
+   */
+  describe("Task-1661 settings sections", () => {
+    const SHARED: {
+      section: string;
+      initial: Record<string, unknown>;
+      b: Record<string, unknown>;
+      a: Write[];
+    }[] = [
+      {
+        section: "appearance",
+        initial: {
+          "appearance.separatorAtTurnEnd": true,
+          "appearance.turnStatsRow": true,
+        },
+        b: { "appearance.separatorAtTurnEnd": false },
+        a: [{ path: "appearance.turnStatsRow", value: false }],
+      },
+      {
+        section: "accountRouting",
+        initial: {
+          "accountRouting.fiveHourUsedThreshold": 90,
+          "accountRouting.weeklyUsedThreshold": 95,
+        },
+        b: { "accountRouting.fiveHourUsedThreshold": 60 },
+        a: [{ path: "accountRouting.weeklyUsedThreshold", value: 70 }],
+      },
+      {
+        section: "speechSynthesis",
+        initial: { "speechSynthesis.voice": "af_heart" },
+        b: { "speechSynthesis.voice": "bm_lewis" },
+        a: [{ path: "speechSynthesis.speed", value: 1.3 }],
+      },
+      {
+        section: "memory and its processor slot",
+        initial: { "memory.maxCards": 12 },
+        b: { "memory.maxCards": 7 },
+        a: [
+          { path: "memory.processor.provider", value: "claude-sdk" },
+          { path: "memory.processor.modelId", value: "t1661-memory" },
+          { path: "memory.processor.credentialProfileId", value: "" },
+          { path: "memory.processor.thinkingLevel", value: "low" },
+        ],
+      },
+      {
+        section: "peer-prompt limits",
+        initial: { sessionPeerPromptMaxHops: 50 },
+        b: { sessionPeerPromptMaxHops: 11 },
+        a: [{ path: "sessionPeerPromptReminderLimit", value: 4 }],
+      },
+    ];
+
+    /** The writes A's save sent to the gateway, pin removals as `""`. */
+    const sentBy = (store: { port: { writes: Upsert[][] } }) =>
+      Object.fromEntries(store.port.writes.flat().map((u) => [u.id, u.value]));
+
+    for (const { section, initial, b, a } of SHARED)
+      test(`${section}: a stale window's shared leaf keeps another box's newer one (gateway store)`, async () => {
+        const store = await realStore(
+          `t1661-${section.split(" ")[0]}`,
+          initial,
+        );
+        store.foreign(b);
+        assert.deepEqual(await send(a, "a"), settled("a"));
+        await drain();
+        const after = store.stored();
+        for (const [path, value] of Object.entries(b))
+          assert.deepEqual(after[path], value, path);
+        const sent = sentBy(store);
+        for (const write of a) {
+          if (write.path.endsWith(".credentialProfileId")) continue;
+          assert.deepEqual(after[write.path], write.value, write.path);
+        }
+        // Only A's own leaves travel, never B's.
+        for (const path of Object.keys(b))
+          assert.equal(path in sent, false, `${path} was sent by A`);
+      });
+
+    test("a box leaf of a mixed section lands in app.json and keeps another box's shared leaf", async () => {
+      const store = await realStore("t1661-box-leaf", {
+        "speechToText.enabled": true,
+      });
+      store.foreign({ "speechToText.enabled": false });
+      assert.deepEqual(
+        await send(
+          [{ path: "speechToText.modelId", value: "t1661-parakeet" }],
+          "box",
+        ),
+        settled("box"),
+      );
+      await drain();
+      assert.equal(store.stored()["speechToText.enabled"], false);
+      assert.equal(
+        JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).speechToText
+          .modelId,
+        "t1661-parakeet",
+      );
+      assert.deepEqual(store.port.writes, [], "a box leaf never travels");
+      assert.equal(getSettings().speechToText.enabled, false);
+      assert.equal(getSettings().speechToText.modelId, "t1661-parakeet");
+    });
+
+    test("an overridden slot change lands in box-overrides.json and keeps another box's enabled switch", async () => {
+      const slotStart = {
+        "sessionNaming.provider": "claude",
+        "sessionNaming.modelId": "t1661-before",
+        "sessionNaming.thinkingLevel": "off",
+      };
+      const store = await realStore(
+        "t1661-override",
+        { ...slotStart, "sessionNaming.enabled": true },
+        slotStart,
+      );
+      store.foreign({ "sessionNaming.enabled": false });
+      assert.deepEqual(
+        await send(
+          [
+            { path: "sessionNaming.provider", value: "openai-codex" },
+            { path: "sessionNaming.modelId", value: "t1661-after" },
+            { path: "sessionNaming.credentialProfileId", value: "" },
+          ],
+          "slot",
+        ),
+        settled("slot"),
+      );
+      await drain();
+      const overrides = storedOverrides()!;
+      assert.equal(overrides["sessionNaming.provider"], "openai-codex");
+      assert.equal(overrides["sessionNaming.modelId"], "t1661-after");
+      // The omitted level keeps the box's value.
+      assert.equal(overrides["sessionNaming.thinkingLevel"], "off");
+      assert.equal("sessionNaming.enabled" in overrides, false);
+      const shared = store.stored();
+      assert.equal(shared["sessionNaming.enabled"], false);
+      assert.equal(shared["sessionNaming.modelId"], "t1661-before");
+      assert.deepEqual(store.port.writes, [], "an overridden unit stays here");
+      assert.equal(getSettings().sessionNaming.enabled, false);
+      assert.equal(getSettings().sessionNaming.modelId, "t1661-after");
+    });
+
+    test("a save that waits in the queue keeps the leaf another box saved meanwhile", async () => {
+      const store = await realStore("t1661-queued", {
+        "pdfConversion.fallbackEnabled": true,
+        "pdfConversion.timeoutMs": 120_000,
+      });
+      const release = await holdQueue();
+      const pending = send(
+        [{ path: "pdfConversion.timeoutMs", value: 45_000 }],
+        "queued",
+      );
+      // B lands while A's save waits.
+      store.foreign({ "pdfConversion.fallbackEnabled": false });
+      await release();
+      assert.deepEqual(await pending, settled("queued"));
+      await drain();
+      const after = store.stored();
+      assert.equal(after["pdfConversion.fallbackEnabled"], false);
+      assert.equal(after["pdfConversion.timeoutMs"], 45_000);
+      assert.deepEqual(sentBy(store), { "pdfConversion.timeoutMs": 45_000 });
+    });
+  });
+
+  /**
+   * Task-1661 PR-B: a skill toggle writes one entry of `skills`, a box
+   * setting kept in this box's `app.json`; a peer roster edit writes one row
+   * by id (D1) of the shared roster, read back from the reopened gateway
+   * store. A's save waits in the settings queue while B's lands, so it is
+   * rebuilt against B's result when it runs.
+   */
+  describe("Task-1661 skills entries and peer rows", () => {
+    const PEERS = "peerSpawnRuntimes";
+    const row = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      relativeCost: "low",
+      provider: CLAUDE_SDK_PROVIDER,
+      modelId: `t1661-${id}`,
+      thinkingLevel: "high",
+      enabled: true,
+      ...extra,
+    });
+    const peer = (key: string, value: unknown): Write => ({
+      path: PEERS,
+      key,
+      value,
+    });
+
+    test("two windows turning different skills on or off both land in app.json", async () => {
+      const store = await realStore("t1661-skills", {});
+      await saveSettings({ skills: { "t1661-a": "on", "t1661-c": "off" } });
+      const release = await holdQueue();
+      // B turns b on; A, still showing only a and c, turns a off.
+      const b = send([{ path: "skills", key: "t1661-b", value: "on" }], "b");
+      const a = send([{ path: "skills", key: "t1661-a", value: "off" }], "a");
+      await release();
+      assert.deepEqual(await b, settled("b"));
+      assert.deepEqual(await a, settled("a"));
+      await drain();
+      assert.deepEqual(
+        JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).skills,
+        { "t1661-a": "off", "t1661-c": "off", "t1661-b": "on" },
+      );
+      assert.deepEqual(store.port.writes, [], "a box setting never travels");
+    });
+
+    /** Another box (B) lands while A's row write waits in the queue. */
+    async function queuedAgainstForeign(
+      name: string,
+      initial: unknown[],
+      a: Write[],
+      foreign: unknown[],
+    ) {
+      const store = await realStore(`t1661-peers-${name}`, {
+        [PEERS]: initial,
+      });
+      const release = await holdQueue();
+      const pending = send(a, "a");
+      store.foreign({ [PEERS]: foreign });
+      await release();
+      assert.deepEqual(await pending, settled("a"));
+      await drain();
+      return store;
+    }
+
+    test("(i) a queued stale field edit keeps a row another box added", async () => {
+      const store = await queuedAgainstForeign(
+        "added",
+        [row("x")],
+        [peer("x", { description: "A's note" })],
+        [row("x"), row("y")],
+      );
+      const expected = [row("x", { description: "A's note" }), row("y")];
+      assert.deepEqual(store.stored()[PEERS], expected);
+      assert.deepEqual(getSettings().peerSpawnRuntimes, expected);
+    });
+
+    test("(ii) a queued stale field edit of a row deleted elsewhere changes nothing", async () => {
+      const store = await queuedAgainstForeign(
+        "deleted",
+        [row("x"), row("y")],
+        [peer("y", { description: "A's note" })],
+        [row("x")],
+      );
+      assert.deepEqual(store.stored()[PEERS], [row("x")]);
+      assert.deepEqual(getSettings().peerSpawnRuntimes, [row("x")]);
+    });
+
+    test("(iii) a queued stale field edit keeps another box's switch of the same row", async () => {
+      const store = await queuedAgainstForeign(
+        "switched",
+        [row("x")],
+        [peer("x", { description: "A's note" })],
+        [row("x", { enabled: false })],
+      );
+      assert.deepEqual(store.stored()[PEERS], [
+        row("x", { enabled: false, description: "A's note" }),
+      ]);
+    });
+
+    test("(iv) a queued stale model change writes the level its window shows, never another box's repair (exact pair)", async () => {
+      const unknown = row("x", { thinkingLevel: "future-level" });
+      // A's window shows X with the level this build does not know, and picks
+      // model Y without a level: the tuple carries A's level verbatim.
+      const store = await queuedAgainstForeign(
+        "repaired",
+        [unknown],
+        [
+          peer("x", {
+            provider: CLAUDE_SDK_PROVIDER,
+            modelId: "t1661-y",
+            credentialProfileId: "",
+            thinkingLevel: unknown.thinkingLevel,
+          }),
+        ],
+        // B repairs X's level at the gateway meanwhile.
+        [row("x")],
+      );
+      const expected = row("x", {
+        modelId: "t1661-y",
+        thinkingLevel: "future-level",
+      });
+      const [stored] = getSettings().peerSpawnRuntimes;
+      assert.deepEqual(stored, expected);
+      const reopened = (store.stored()[PEERS] as Record<string, unknown>[])[0]!;
+      assert.equal(reopened.modelId, "t1661-y");
+      assert.equal(reopened.thinkingLevel, "future-level");
+      const options: AccountModelOption[] = [
+        {
+          provider: CLAUDE_SDK_PROVIDER,
+          id: "t1661-y",
+          name: "Y",
+          reasoning: true,
+          contextWindow: 200_000,
+          credentialProfileId: "cp_t1661",
+          accountName: "Personal",
+        },
+      ];
+      // Never runnable on a pair nobody chose: {Y, high} would be.
+      assert.match(
+        String(peerRuntimeUnavailableReason(stored!, options)),
+        /future-level/,
+      );
+      assert.equal(
+        peerRuntimeUnavailableReason(
+          { ...stored!, thinkingLevel: "high" },
+          options,
+        ),
+        undefined,
+      );
+    });
+
+    test("(v) a queued row write replays its key and value whole after this box's earlier one", async () => {
+      const store = await realStore("t1661-peers-replay", {
+        [PEERS]: [row("x"), row("z")],
+      });
+      // Both windows of this box wait in the queue; A's was built first.
+      const release = await holdQueue();
+      const b = send([peer("y", row("y"))], "b");
+      const a = send(
+        [peer("z", null), peer("x", row("x", { name: "A's X" }))],
+        "a",
+      );
+      await release();
+      assert.deepEqual(await b, settled("b"));
+      assert.deepEqual(await a, settled("a"));
+      await drain();
+      const expected = [row("x", { name: "A's X" }), row("y")];
+      assert.deepEqual(store.stored()[PEERS], expected);
+      assert.deepEqual(getSettings().peerSpawnRuntimes, expected);
+      assert.equal(existsSync(APP_SETTINGS_PATH), false, "shared, not boxed");
+    });
+  });
 });

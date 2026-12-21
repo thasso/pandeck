@@ -25,6 +25,169 @@ export interface SessionTimelineCacheRecord {
   savedAt: number;
 }
 
+type MemorySlot = {
+  record: SessionTimelineCacheRecord;
+  recent: boolean;
+  invalidated: boolean;
+};
+
+// A hook keeps eight reusable ranges (including its viewed/retained session).
+// Up to eight unanswered offers may keep otherwise retired ranges alive. The
+// wire echoes an accepted or rejected base. An unmarked window or error does
+// not identify which request it answered. Never trade a promise for another
+// optional descriptor.
+const OFFER_LIMIT = 8;
+
+export class SessionTimelineMemoryCache {
+  private readonly slots = new Map<number, MemorySlot>();
+  private readonly commandOffers: number[] = [];
+  private nextSlot = 0;
+  private startupOffer: number | undefined;
+  private viewedId: string | null = null;
+
+  has(sessionId: string): boolean {
+    return this.touch(sessionId) !== undefined;
+  }
+
+  set(record: SessionTimelineCacheRecord): void {
+    const key = this.touch(record.sessionId);
+    if (key !== undefined) {
+      const slot = this.slots.get(key)!;
+      if (
+        slot.record.timeline === record.timeline &&
+        sameDescriptor(slot.record.descriptor, record.descriptor)
+      )
+        return;
+      slot.recent = false;
+    }
+    this.slots.set(this.nextSlot++, {
+      record,
+      recent: true,
+      invalidated: false,
+    });
+    this.prune();
+  }
+
+  setView(sessionId: string | null): void {
+    this.viewedId = sessionId;
+  }
+
+  clearView(sessionId: string): void {
+    if (this.viewedId === sessionId) this.viewedId = null;
+  }
+
+  invalidate(sessionId: string): void {
+    for (const slot of this.slots.values()) {
+      if (slot.record.sessionId !== sessionId) continue;
+      slot.recent = false;
+      // A response already on its way still needs the range to render, but
+      // that response must not make an invalidated base reusable again.
+      slot.invalidated = true;
+    }
+    this.prune();
+  }
+
+  offer(
+    sessionId: string,
+    via: "url" | "command",
+  ): TimelineCacheDescriptor | undefined {
+    const key = this.touch(sessionId);
+    if (key === undefined) return undefined;
+    const descriptor = this.slots.get(key)!.record.descriptor;
+    // An empty command descriptor forces a window; it promises no base.
+    if (!descriptor.entryCount)
+      return via === "command" ? descriptor : undefined;
+    if (
+      descriptor.lastEntryId === null ||
+      descriptor.lastEntrySeq === null ||
+      this.commandOffers.length + Number(this.startupOffer !== undefined) >=
+        OFFER_LIMIT
+    )
+      return undefined;
+    if (via === "url") this.startupOffer = key;
+    else this.commandOffers.push(key);
+    return descriptor;
+  }
+
+  takeBase(
+    sessionId: string,
+    descriptor: TimelineCacheDescriptor,
+  ): MemorySlot | undefined {
+    const offered = this.finishOffer(sessionId, descriptor);
+    if (offered) return offered;
+    const key = this.touch(sessionId);
+    return key === undefined ? undefined : this.slots.get(key);
+  }
+
+  /** One exact echo ends one offer. The URL reply precedes command replies. */
+  finishOffer(
+    sessionId: string,
+    descriptor: TimelineCacheDescriptor,
+  ): MemorySlot | undefined {
+    const matches = (key: number) => {
+      const { record } = this.slots.get(key)!;
+      return (
+        record.sessionId === sessionId &&
+        sameDescriptor(record.descriptor, descriptor)
+      );
+    };
+    if (this.startupOffer !== undefined && matches(this.startupOffer)) {
+      const slot = this.slots.get(this.startupOffer);
+      this.endStartup();
+      return slot;
+    }
+    const index = this.commandOffers.findIndex(matches);
+    if (index >= 0) {
+      const slot = this.slots.get(this.commandOffers[index]!);
+      this.commandOffers.splice(index, 1);
+      this.prune();
+      return slot;
+    }
+    return undefined;
+  }
+
+  endStartup(): void {
+    this.startupOffer = undefined;
+    this.prune();
+  }
+
+  endEpisode(): void {
+    this.commandOffers.length = 0;
+    this.endStartup();
+  }
+
+  private touch(sessionId: string): number | undefined {
+    for (const [key, slot] of this.slots) {
+      if (!slot.recent || slot.record.sessionId !== sessionId) continue;
+      this.slots.delete(key);
+      this.slots.set(key, slot);
+      return key;
+    }
+    return undefined;
+  }
+
+  private prune(): void {
+    let recent = 0;
+    for (const slot of this.slots.values()) if (slot.recent) recent++;
+    for (const [key, slot] of this.slots) {
+      if (
+        recent > CACHE_LIMIT &&
+        slot.recent &&
+        slot.record.sessionId !== this.viewedId
+      ) {
+        slot.recent = false;
+        recent--;
+      }
+      if (
+        !slot.recent &&
+        key !== this.startupOffer &&
+        !this.commandOffers.includes(key)
+      )
+        this.slots.delete(key);
+    }
+  }
+}
+
 /**
  * Reconstruct the range the transcript renders from a server snapshot plus the
  * persisted range it was built on. Returns null when local storage is

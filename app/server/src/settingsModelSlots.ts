@@ -102,6 +102,12 @@ export function listSettingsModelSlots(
       slot: settings.prAgent,
     },
     {
+      key: "pullRequestReview",
+      label: "Start review",
+      section: "pull-request",
+      slot: settings.pullRequestReview,
+    },
+    {
       key: "taskIntakeAgent",
       label: "Task intake agent",
       section: "task-intake",

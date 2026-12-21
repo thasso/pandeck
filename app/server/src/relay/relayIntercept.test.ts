@@ -14,15 +14,21 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   GATEWAY_REFUSAL_MARKER,
   isGatewayRefusal,
 } from "../gateway/refusals.ts";
 import { edgeTlsFor, issueClientCertificate } from "../gateway/x509.ts";
+import { GATEWAY_CLIENT_VERSION } from "../gateway/clientMethods.ts";
+import {
+  encodeControlFrame,
+  FrameDecoder,
+  type Frame,
+} from "../workerProtocol/codec.ts";
 import { loadInterceptCa, type InterceptCa } from "./interceptCa.ts";
 import { MACHINE_PLACEHOLDER } from "./credentialClass.ts";
 import { RELAY_REFUSAL_MARKER } from "./modelTraffic.ts";
@@ -45,7 +51,7 @@ const clientCertPem = issueClientCertificate(
   CLIENT_ID,
   clientKey.publicKey,
 ).certificatePem;
-const root = mkdtempSync(join(tmpdir(), "relay-intercept-"));
+const root = makeShortSocketDir();
 let interceptCa: InterceptCa;
 /** PR4: signs the fake observed upstream's leaves; never the relay's CA. */
 let upstreamCa: InterceptCa;
@@ -58,15 +64,23 @@ interface Recorded {
   clientCn: string;
 }
 
+/** One TCP connection the recording edge accepted. Times are `performance.now()`. */
+interface EdgeSocket {
+  acceptedAt: number;
+  /** The first request's target; absent while the socket has sent none. */
+  firstPath?: string;
+}
+
 /**
  * The recording edge: every model request it got, the relay's observation
- * batches (acknowledged in full) apart from them, and its TCP connections.
+ * batches (acknowledged in full) apart from them, and every TCP connection
+ * it accepted, in order, with what it carried.
  */
 interface RecordingEdge {
   port: number;
   requests: Recorded[];
   batches: ObservationBatch[];
-  connections: number;
+  sockets: EdgeSocket[];
   /** `/relay/observations` requests that held no relay batch. */
   foreignIngest: number;
   /** Resolves once a batch holding a record that matches arrives. */
@@ -89,7 +103,7 @@ async function recordingEdge(): Promise<RecordingEdge> {
     port: 0,
     requests: [],
     batches: [],
-    connections: 0,
+    sockets: [],
     foreignIngest: 0,
     reported: (match) =>
       new Promise((resolve) => {
@@ -168,7 +182,19 @@ async function recordingEdge(): Promise<RecordingEdge> {
       });
     },
   );
-  server.on("connection", () => (edge.connections += 1));
+  // Loopback peer ports tell live connections apart; the latest one wins.
+  const byPeerPort = new Map<number | undefined, EdgeSocket>();
+  server.on("connection", (socket: net.Socket) => {
+    const record: EdgeSocket = { acceptedAt: performance.now() };
+    edge.sockets.push(record);
+    byPeerPort.set(socket.remotePort, record);
+  });
+  // Ahead of the handler, so a socket's first path is known when it answers.
+  server.prependListener("request", (req: http.IncomingMessage) => {
+    const record = byPeerPort.get(req.socket.remotePort);
+    if (record && record.firstPath === undefined)
+      record.firstPath = req.url ?? "";
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   edge.port = (server.address() as net.AddressInfo).port;
   open.push({
@@ -179,6 +205,112 @@ async function recordingEdge(): Promise<RecordingEdge> {
       }),
   });
   return edge;
+}
+
+/** How one accepted edge connection reads in a failure, relative to `since`. */
+function describeEdgeSocket(socket: EdgeSocket, since: number): string {
+  const carried =
+    socket.firstPath === undefined
+      ? "no request (bare TCP or TLS)"
+      : `first request ${socket.firstPath}`;
+  return `${carried}, accepted at ${(socket.acceptedAt - since).toFixed(2)} ms`;
+}
+
+/** The edge's accepted connections up to now, for a later no-contact check. */
+interface EdgeMark {
+  count: number;
+  at: number;
+}
+
+function markEdge(edge: RecordingEdge): EdgeMark {
+  return { count: edge.sockets.length, at: performance.now() };
+}
+
+/** Strict: any connection accepted after `mark` fails, named with its timing. */
+function assertNoEdgeContactSince(
+  edge: RecordingEdge,
+  mark: EdgeMark,
+  message: string,
+): void {
+  const later = edge.sockets.slice(mark.count);
+  assert.equal(
+    edge.sockets.length,
+    mark.count,
+    `${message}; accepted after the mark: ${later.map((socket) => describeEdgeSocket(socket, mark.at)).join("; ")}`,
+  );
+}
+
+/**
+ * The edge's client port, for admission only: it reads the relay's framed
+ * `hello` over mutual TLS and answers `welcome`. A conclusive admission keeps
+ * the relay's startup check off the model port (relay/CLAUDE.md), so the
+ * recording edge never sees that request-free probe connection.
+ */
+interface AdmittingClientPort {
+  port: number;
+  /** Resolves once a `hello` got `welcome` and the relay closed that socket. */
+  admitted: Promise<void>;
+}
+
+async function admittingClientPort(): Promise<AdmittingClientPort> {
+  const sockets = new Set<tls.TLSSocket>();
+  let admit!: () => void;
+  let fail!: (err: Error) => void;
+  const admitted = new Promise<void>((resolve, reject) => {
+    admit = resolve;
+    fail = reject;
+  });
+  // Settled before anyone awaits it when the relay is quick.
+  admitted.catch(() => {});
+  const server = tls.createServer(
+    {
+      key: edgeTls.serverKeyPem,
+      cert: edgeTls.serverCertPem,
+      ca: edgeTls.caCertPem,
+      requestCert: true,
+      rejectUnauthorized: true,
+    },
+    (socket) => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      const decoder = new FrameDecoder();
+      let welcomed = false;
+      socket.on("data", (chunk: Buffer) => {
+        try {
+          decoder.push(chunk, (frame: Frame) => {
+            if (welcomed || frame.type !== "hello")
+              throw new Error(`client port got an unexpected ${frame.type}`);
+            assert.match(frame.version, /^gateway-client\/1\./);
+            welcomed = true;
+            socket.write(
+              encodeControlFrame({
+                type: "welcome",
+                version: GATEWAY_CLIENT_VERSION,
+              }),
+            );
+          });
+        } catch (err) {
+          fail(err as Error);
+          socket.destroy();
+        }
+      });
+      socket.on("close", () => {
+        sockets.delete(socket);
+        if (welcomed) admit();
+        else fail(new Error("the relay closed its client port before hello"));
+      });
+    },
+  );
+  server.on("tlsClientError", (err) => fail(err));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  open.push({
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+  });
+  return { port: (server.address() as net.AddressInfo).port, admitted };
 }
 
 interface Started {
@@ -196,6 +328,7 @@ async function started(
   > = {},
 ): Promise<Started> {
   const edge = await recordingEdge();
+  const clientPort = await admittingClientPort();
   const stateDir = mkdtempSync(join(root, "relay-"));
   writeFileSync(join(stateDir, "client-key.pem"), clientKeyPem, {
     mode: 0o600,
@@ -208,11 +341,13 @@ async function started(
       host: "127.0.0.1",
       clientId: CLIENT_ID,
       modelPort: edge.port,
-      // Never dialled here: the client protocol is not exercised.
-      clientPort: 1,
+      // Dialled only for startup admission; the client protocol is not
+      // exercised.
+      clientPort: clientPort.port,
     }),
   );
   const logs: string[] = [];
+  const bootAt = performance.now();
   const relay = await startRelay({
     stateDir,
     port: 0,
@@ -222,8 +357,18 @@ async function started(
     log: (line) => logs.push(line),
   });
   open.push({ close: () => relay.close() });
-  // Every boot first reports its restart; later connections are traffic's.
-  await edge.reported((record) => "note" in record);
+  // Every boot first reports its restart. Its admission check is decided on
+  // the client port, so it never opens a model-port probe: the restart report
+  // is the edge's only contact, and later connections are traffic's.
+  await Promise.all([
+    clientPort.admitted,
+    edge.reported((record) => "note" in record),
+  ]);
+  assert.deepEqual(
+    edge.sockets.map((socket) => socket.firstPath),
+    ["/relay/observations"],
+    `startup edge contact (ms after boot): ${edge.sockets.map((socket) => describeEdgeSocket(socket, bootAt)).join("; ")}`,
+  );
   return { edge, relay, logs };
 }
 
@@ -450,11 +595,11 @@ test("T12: an IP-literal CONNECT is a blind tunnel: the peer is the edge's own c
 
 test("T16: without an interception CA, CONNECT is closed without a 200 and the edge sees nothing", async () => {
   const { edge, relay } = await started(false);
-  const connections = edge.connections;
+  const mark = markEdge(edge);
   const answer = await connectThrough(relay.port, "api.anthropic.com:443");
   assert.notEqual(answer.status, 200);
   assert.doesNotMatch(answer.head, /Connection Established/);
-  assert.equal(edge.connections, connections);
+  assertNoEdgeContactSince(edge, mark, "the edge saw no connection");
   assert.equal(edge.requests.length, 0);
 });
 
@@ -538,7 +683,7 @@ test("T20: every relay-local refusal is marked like the gateway's and shaped lik
 
 test("T22: a CONNECT to an IP with a port outside 1-65535 gets the marked 400, never a tunnel or a crash, and nothing of it is logged", async () => {
   const { edge, relay, logs } = await started();
-  const connections = edge.connections;
+  const mark = markEdge(edge);
   for (const target of [
     "127.0.0.1:65536",
     "127.0.0.1:0",
@@ -556,7 +701,7 @@ test("T22: a CONNECT to an IP with a port outside 1-65535 gets the marked 400, n
       assert.ok(!line.includes("SENTINEL"), `logged a header: ${line}`);
     }
   }
-  assert.equal(edge.connections, connections, "the edge saw no connection");
+  assertNoEdgeContactSince(edge, mark, "the edge saw no connection");
   assert.deepEqual(
     edge.batches.flatMap((batch) => batch.records).filter((r) => "rid" in r),
     [],

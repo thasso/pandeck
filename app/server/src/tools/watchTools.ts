@@ -1,8 +1,17 @@
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_COMMENT_AUTHORS,
+  GITHUB_WATCH_LOGIN,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
+  GITHUB_GRAPHQL_INT_MAX,
+  GITHUB_THREAD_PULL_NUMBER_MAX,
+  isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -10,10 +19,28 @@ import {
   type WatchDetail,
   type WatchEdit,
 } from "@assistant/shared/watches";
-import { effectiveWatchState, watchStore } from "../db/watchStore.ts";
+import {
+  effectiveWatchState,
+  isGithubPullRequestCommentWatch,
+  isGithubThreadResolutionWatch,
+  watchStore,
+  type WatchRecord,
+} from "../db/watchStore.ts";
 import { defineAgentTool, type ToolResult } from "../mcp/tool.ts";
 import { approvalCardReference } from "../pendingApprovals.ts";
 import type { AgentWatchOperation } from "../watches/watchChangeApproval.ts";
+import {
+  publicThreadReplyLocator,
+  publicThreadReplySettings,
+} from "../watches/watchGithubThreadReplies.ts";
+import {
+  publicThreadResolutionLocator,
+  publicThreadResolutionProgress,
+} from "../watches/watchGithubThreadResolution.ts";
+import {
+  publicPullRequestCommentLocator,
+  publicPullRequestCommentProgress,
+} from "../watches/watchGithubPullRequestComments.ts";
 
 const WATCH_ID = /^[a-f\d-]{36}$/;
 const STATES = ["active", "paused", "completed", "expired"] as const;
@@ -163,6 +190,14 @@ const slackCreateFields = {
       "now: only replies after the Watch is created. afterRoot: replies already in the thread match too.",
   },
 };
+/**
+ * `githubWatchRepo`'s grammar as a schema pattern, so the published review
+ * variant refuses what the runtime refuses: one slash, an owner, and a
+ * repository name that is neither `.` nor `..`. No lookahead, for any
+ * harness's validator.
+ */
+const GITHUB_REPO_PATTERN =
+  "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})$";
 const githubCreateFields = {
   ...editFields,
   targetSessionId: targetSchema,
@@ -178,14 +213,14 @@ const githubCreateFields = {
     type: "string",
     enum: GITHUB_WATCH_EVENTS,
     description:
-      "merged; closed (without merging); reopened (after a close the Watch saw). Checked about every 5 minutes, so a close and reopen between checks can be missed. A merge ends the Watch.",
+      "merged; closed (without merging); reopened (after a close the Watch saw); headChanged (a check sees another head commit than the check before, after a push or force-push; who pushed is unknown); conflict (two checks in a row see a merge conflict at the same head and base branch, after one saw none). Checked about every 5 minutes, so changes undone between checks can be missed. A merge ends the Watch; a close also ends headChanged and conflict.",
   },
   start: {
     type: "string",
     enum: ["now", "includeCurrent"],
     default: "now",
     description:
-      "now: only changes after creation. includeCurrent: an already merged or closed pull request matches at once; not for reopened.",
+      "now: only changes after creation. includeCurrent: an already merged or closed pull request matches at once; only for merged and closed.",
   },
 };
 const githubCiCreateFields = {
@@ -217,6 +252,111 @@ const githubCiCreateFields = {
     default: "now",
     description:
       "now: only outcomes after creation. includeCurrent: an outcome already showing matches at once.",
+  },
+};
+const githubReviewCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubPullRequestReview" },
+  repo: { ...githubCreateFields.repo, pattern: GITHUB_REPO_PATTERN },
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    description: "Number of an open pull request.",
+  },
+  event: {
+    type: "string",
+    enum: GITHUB_REVIEW_WATCH_EVENTS,
+    description:
+      "A review first seen at a check, submitted by another account than the connected one. submitted: an approval, a change request, or a comment review with a written summary; inline-only comments never count. approved; changesRequested. Checked about every 5 minutes. After a merge or close, one final check runs, then the Watch ends.",
+  },
+  start: {
+    type: "string",
+    enum: ["now"],
+    default: "now",
+    description: "now: reviews already on the pull request never count.",
+  },
+};
+const githubThreadReplyCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubReviewThreadReply" },
+  repo: githubReviewCreateFields.repo,
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: GITHUB_THREAD_PULL_NUMBER_MAX,
+    description: "Number of an open pull request.",
+  },
+  rootCommentId: {
+    type: "integer",
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    description:
+      "ID of the discussion's original inline review comment (the r… in its #discussion_r… link), never a reply's. Only direct replies to it by another account than the connected one, first seen at a check, count. Checked about every 5 minutes. After a merge or close, one final check runs, then the Watch ends.",
+  },
+  start: {
+    type: "string",
+    enum: ["now"],
+    default: "now",
+    description: "now: replies already in the discussion never count.",
+  },
+};
+const githubThreadResolvedCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubReviewThreadResolved" },
+  repo: githubReviewCreateFields.repo,
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: GITHUB_GRAPHQL_INT_MAX,
+    description: "Number of an open pull request.",
+  },
+  rootCommentId: {
+    type: "integer",
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    description:
+      "ID of the discussion's original inline review comment (the r… in its #discussion_r… link), never a reply's. Matches when a check sees the discussion resolved, by anyone, after a check saw it unresolved; continuous matches again after one sees it reopened. Checked about every 5 minutes, so a resolve undone in between can be missed. After a merge or close, one final check runs, then the Watch ends.",
+  },
+  start: {
+    type: "string",
+    enum: ["now"],
+    default: "now",
+    description: "now: a discussion already resolved never counts.",
+  },
+};
+const githubPullRequestCommentCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubPullRequestComment" },
+  repo: githubReviewCreateFields.repo,
+  number: {
+    type: "integer",
+    minimum: 1,
+    maximum: GITHUB_GRAPHQL_INT_MAX,
+    description:
+      "Number of an open pull request. Only its general conversation comments count, never inline review comments or review summaries. Checked about every 5 minutes. After a merge or close, one final check runs, then the Watch ends.",
+  },
+  authors: {
+    type: "string",
+    enum: GITHUB_COMMENT_AUTHORS,
+    description:
+      "Whose new comments count. all: everyone's, the connected account's own included, so a reply posted for this Watch can match a continuous Watch again. bots: only authors GitHub itself classifies as bots, never by name. user: only the account authorLogin names at setup, even if it is renamed later.",
+  },
+  authorLogin: {
+    type: "string",
+    pattern: GITHUB_WATCH_LOGIN.source,
+    description:
+      "Only with authors user: a GitHub username without @, never the connected account. Looked up once at setup, never again.",
+  },
+  start: {
+    type: "string",
+    enum: ["now"],
+    default: "now",
+    description: "now: comments already on the pull request never count.",
   },
 };
 const readFields = {
@@ -289,6 +429,119 @@ function createRequest(
           : { ...settings, number: fields.number as number },
     };
   }
+  if (fields.source === "githubPullRequestComment") {
+    exact(fields, [
+      "operation",
+      ...Object.keys(githubPullRequestCommentCreateFields),
+    ]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubThreadResolutionPullNumber(fields.number))
+      throw new Error(
+        "number must be a positive whole number of at most 2147483647.",
+      );
+    const authors = oneOf(fields.authors, "authors", GITHUB_COMMENT_AUTHORS);
+    if (authors !== "user" && fields.authorLogin !== undefined)
+      throw new Error("authorLogin is only for authors user.");
+    if (authors === "user" && !isGithubWatchLogin(fields.authorLogin))
+      throw new Error("authorLogin must be a GitHub username without @.");
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now"] as const);
+    const settings = {
+      ...createSettings(caller, fields),
+      source: "githubPullRequestComment" as const,
+      repo: fields.repo as string,
+      number: fields.number,
+      start,
+    };
+    return {
+      operation: "create",
+      command:
+        authors === "user"
+          ? { ...settings, authors, authorLogin: fields.authorLogin as string }
+          : { ...settings, authors },
+    };
+  }
+  if (fields.source === "githubReviewThreadResolved") {
+    exact(fields, [
+      "operation",
+      ...Object.keys(githubThreadResolvedCreateFields),
+    ]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubThreadResolutionPullNumber(fields.number))
+      throw new Error(
+        "number must be a positive whole number of at most 2147483647.",
+      );
+    if (!isGithubWatchNumber(fields.rootCommentId))
+      throw new Error("rootCommentId must be a positive whole number.");
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now"] as const);
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubReviewThreadResolved",
+        repo: fields.repo as string,
+        number: fields.number,
+        rootCommentId: fields.rootCommentId,
+        start,
+      },
+    };
+  }
+  if (fields.source === "githubReviewThreadReply") {
+    exact(fields, ["operation", ...Object.keys(githubThreadReplyCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubThreadPullNumber(fields.number))
+      throw new Error(
+        "number must be a positive whole number of at most 12 digits.",
+      );
+    if (!isGithubWatchNumber(fields.rootCommentId))
+      throw new Error("rootCommentId must be a positive whole number.");
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now"] as const);
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubReviewThreadReply",
+        repo: fields.repo as string,
+        number: fields.number,
+        rootCommentId: fields.rootCommentId,
+        start,
+      },
+    };
+  }
+  if (fields.source === "githubPullRequestReview") {
+    exact(fields, ["operation", ...Object.keys(githubReviewCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubWatchNumber(fields.number))
+      throw new Error("number must be a positive whole number.");
+    const event = oneOf(fields.event, "event", GITHUB_REVIEW_WATCH_EVENTS);
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now"] as const);
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubPullRequestReview",
+        repo: fields.repo as string,
+        number: fields.number,
+        event,
+        start,
+      },
+    };
+  }
   if (fields.source === "githubPullRequestState") {
     exact(fields, ["operation", ...Object.keys(githubCreateFields)]);
     if (!githubWatchRepo(fields.repo))
@@ -300,8 +553,8 @@ function createRequest(
       fields.start === undefined
         ? "now"
         : oneOf(fields.start, "start", ["now", "includeCurrent"] as const);
-    if (event === "reopened" && start === "includeCurrent")
-      throw new Error("start includeCurrent can't be used with reopened.");
+    if (!githubWatchStartAllowed(event, start))
+      throw new Error(`start includeCurrent can't be used with ${event}.`);
     return {
       operation: "create",
       command: {
@@ -319,6 +572,10 @@ function createRequest(
       "slackThreadReply",
       "githubPullRequestState",
       "githubCi",
+      "githubPullRequestReview",
+      "githubReviewThreadReply",
+      "githubReviewThreadResolved",
+      "githubPullRequestComment",
     ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
@@ -424,6 +681,34 @@ function variant(
   };
 }
 
+/** A listed Watch's settings: never its prompt. */
+function listedSettings({
+  name,
+  frequency,
+  expiresAtMs,
+}: Pick<WatchDetail, "name" | "frequency" | "expiresAtMs">) {
+  return { name, frequency, expiresAtMs };
+}
+
+/**
+ * A listed Watch's last check and delivery status: a discussion resolution
+ * or pull request comment Watch's only as checked scalars, whatever a
+ * restore left in its progress.
+ */
+function listedProgress(row: WatchRecord) {
+  const { lastCheckedAtMs, checkError, delivery } =
+    isGithubThreadResolutionWatch(row)
+      ? publicThreadResolutionProgress(row)
+      : isGithubPullRequestCommentWatch(row)
+        ? publicPullRequestCommentProgress(row)
+        : row.progress;
+  return {
+    lastCheckedAtMs,
+    checkFailed: checkError !== undefined,
+    delivery: delivery?.state,
+  };
+}
+
 function historyOf(detail: WatchDetail) {
   return detail.history.map(({ delivery, ...match }) => ({
     ...match,
@@ -486,15 +771,24 @@ const read = defineAgentTool({
       .forSession(sessionId)
       .map((row) => ({ ...row, state: effectiveWatchState(row, now) }))
       .filter((row) => state === undefined || row.state === state);
-    const watches = matches
-      .slice(0, max)
-      .map(({ id, version, state, definition, progress }) => ({
+    const watches = matches.slice(0, max).map((row) => {
+      const { id, version, state, definition } = row;
+      return {
         id,
         version,
         state,
-        name: definition.name,
-        frequency: definition.frequency,
-        expiresAtMs: definition.expiresAtMs,
+        // A review discussion, discussion resolution or pull request comment
+        // Watch shows only rebuilt scalars, and a comment Watch never its
+        // author filter or username.
+        ...(definition.source.kind === "githubReviewThreadReply" ||
+        definition.source.kind === "githubReviewThreadResolved" ||
+        definition.source.kind === "githubPullRequestComment"
+          ? listedSettings(publicThreadReplySettings(definition))
+          : {
+              name: definition.name,
+              frequency: definition.frequency,
+              expiresAtMs: definition.expiresAtMs,
+            }),
         source:
           definition.source.kind === "jiraComment"
             ? {
@@ -508,24 +802,29 @@ const read = defineAgentTool({
                   channelId: definition.source.channelId,
                   threadTs: definition.source.threadTs,
                 }
-              : definition.source.kind === "githubCi" &&
-                  definition.source.sha !== undefined
-                ? {
-                    kind: definition.source.kind,
-                    repo: definition.source.repo,
-                    sha: definition.source.sha,
-                    event: definition.source.event,
-                  }
-                : {
-                    kind: definition.source.kind,
-                    repo: definition.source.repo,
-                    number: definition.source.number,
-                    event: definition.source.event,
-                  },
-        lastCheckedAtMs: progress.lastCheckedAtMs,
-        checkFailed: progress.checkError !== undefined,
-        delivery: progress.delivery?.state,
-      }));
+              : definition.source.kind === "githubReviewThreadReply"
+                ? publicThreadReplyLocator(definition.source)
+                : definition.source.kind === "githubReviewThreadResolved"
+                  ? publicThreadResolutionLocator(definition.source)
+                  : definition.source.kind === "githubPullRequestComment"
+                    ? publicPullRequestCommentLocator(definition.source)
+                    : definition.source.kind === "githubCi" &&
+                        definition.source.sha !== undefined
+                      ? {
+                          kind: definition.source.kind,
+                          repo: definition.source.repo,
+                          sha: definition.source.sha,
+                          event: definition.source.event,
+                        }
+                      : {
+                          kind: definition.source.kind,
+                          repo: definition.source.repo,
+                          number: definition.source.number,
+                          event: definition.source.event,
+                        },
+        ...listedProgress(row),
+      };
+    });
     return compact({
       sessionId,
       watches,
@@ -539,9 +838,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close or reopen, or with source githubCi the CI outcome of an open pull request's head or one commit, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, or with source githubPullRequestComment new general comments there by everyone, bots or one user, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened CI checks failed passed commit event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply comment bot event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -563,15 +862,22 @@ const manage = defineAgentTool({
             "threadTs",
             "frequency",
           ]),
-          variant("create", githubCreateFields, [
-            "source",
-            "name",
-            "prompt",
-            "repo",
-            "number",
-            "event",
-            "frequency",
-          ]),
+          {
+            ...variant("create", githubCreateFields, [
+              "source",
+              "name",
+              "prompt",
+              "repo",
+              "number",
+              "event",
+              "frequency",
+            ]),
+            // includeCurrent only with merged or closed; an omitted start is now.
+            anyOf: [
+              { properties: { event: { enum: ["merged", "closed"] } } },
+              { properties: { start: { const: "now" } } },
+            ],
+          },
           {
             ...variant("create", githubCiCreateFields, [
               "source",
@@ -583,6 +889,58 @@ const manage = defineAgentTool({
             ]),
             oneOf: [{ required: ["number"] }, { required: ["sha"] }],
           },
+          variant("create", githubReviewCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "number",
+            "event",
+            "frequency",
+          ]),
+          variant("create", githubThreadResolvedCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "number",
+            "rootCommentId",
+            "frequency",
+          ]),
+          {
+            ...variant("create", githubPullRequestCommentCreateFields, [
+              "source",
+              "name",
+              "prompt",
+              "repo",
+              "number",
+              "authors",
+              "frequency",
+            ]),
+            // authors user needs its username, and only it takes one: the
+            // pattern needs a character, so maxLength 0 refuses any login.
+            anyOf: [
+              {
+                properties: {
+                  authors: { enum: ["all", "bots"] },
+                  authorLogin: { maxLength: 0 },
+                },
+              },
+              {
+                properties: { authors: { const: "user" } },
+                required: ["authorLogin"],
+              },
+            ],
+          },
+          variant("create", githubThreadReplyCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "number",
+            "rootCommentId",
+            "frequency",
+          ]),
           variant(
             "update",
             {

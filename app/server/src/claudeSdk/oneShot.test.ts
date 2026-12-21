@@ -12,7 +12,7 @@
  *   4. A non-success result with no text throws.
  */
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { describe, test } from "vitest";
 import type { AgentTool } from "../mcp/tool.ts";
 import type {
   ClaudeQueryParams,
@@ -472,6 +472,157 @@ test("a reply cut off at the output limit is reported as a failure", async () =>
 
   assert.equal(cut.text, "**Half a card");
   assert.equal(cut.failure, OUTPUT_LIMIT_FAILURE);
+});
+
+type Block = Record<string, unknown>;
+
+/**
+ * One assistant API message as the SDK streams it: a delivery per content
+ * block, each carrying the API message's id (none when `id` is undefined).
+ */
+function apiMessage(
+  id: string | undefined,
+  blocks: Block[],
+): ClaudeSdkMessage[] {
+  return blocks.map(
+    (block, index) =>
+      ({
+        type: "assistant",
+        uuid: `${id ?? "no-id"}-${index}`,
+        session_id: "s1",
+        message: {
+          ...(id !== undefined ? { id } : {}),
+          model: "claude-sonnet-5-5",
+          content: [block],
+        },
+      }) as unknown as ClaudeSdkMessage,
+  );
+}
+
+const toolUse: Block = {
+  type: "tool_use",
+  id: "toolu_1",
+  name: "mcp__pa__research_read",
+  input: {},
+};
+const toolResult = {
+  type: "user",
+  session_id: "s1",
+  parent_tool_use_id: null,
+  message: {
+    role: "user",
+    content: [
+      { type: "tool_result", tool_use_id: "toolu_1", content: "context" },
+    ],
+  },
+} as unknown as ClaudeSdkMessage;
+const success = {
+  type: "result",
+  subtype: "success",
+  session_id: "s1",
+  usage: { input_tokens: 10, output_tokens: 7 },
+} as unknown as ClaudeSdkMessage;
+const say = (text: string): Block => ({ type: "text", text });
+const think: Block = { type: "thinking", thinking: "Done." };
+
+/** The tool turn's orderings: commentary before, after, or around its tool call. */
+const toolTurns: [string, Block[]][] = [
+  [
+    "commentary before the tool call",
+    [say("I will look up the task."), toolUse],
+  ],
+  ["commentary after the tool call", [toolUse, say("I am checking the task.")]],
+  [
+    "commentary around the tool call",
+    [say("Looking."), toolUse, say("I am checking the task.")],
+  ],
+];
+/** Final turns and the answer each must give: its own text only. */
+const finalTurns: [string, Block[], string][] = [
+  ["only reasoning", [think], ""],
+  ["only whitespace", [think, say(" \n")], " \n"],
+  [
+    "a whole answer in several blocks",
+    [think, say('{"title":"T",'), say('"description":"D"}')],
+    '{"title":"T","description":"D"}',
+  ],
+];
+
+async function answerOf(messages: ClaudeSdkMessage[]) {
+  setClaudeSdkOneShotSeam(() => Promise.resolve(fakeSeam(messages)));
+  return runClaudeSdkOneShot({
+    modelId: "sonnet",
+    sdkModelId: "claude-sonnet-5-5",
+    thinkingLevel: "off",
+    systemPrompt: "x",
+    prompt: "y",
+  });
+}
+
+describe.each(toolTurns)(
+  "a tool turn with %s is not the answer",
+  (_turn, toolTurn) => {
+    test.each(finalTurns)(
+      "a final turn with %s answers its own text",
+      async (_final, finalBlocks, answer) => {
+        const out = await answerOf([
+          ...apiMessage("m1", toolTurn),
+          toolResult,
+          ...apiMessage("m2", finalBlocks),
+          success,
+        ]);
+        assert.equal(out.text, answer);
+        assert.equal(out.failure, undefined);
+        assert.equal(out.usage.outputTokens, 7);
+      },
+    );
+  },
+);
+
+test("a tool result streamed before its message's last block keeps the turns apart", async () => {
+  const [use, commentary] = apiMessage("m1", [toolUse, say("Checking.")]);
+  const out = await answerOf([
+    use!,
+    toolResult,
+    commentary!,
+    ...apiMessage("m2", [think]),
+    success,
+  ]);
+  assert.equal(out.text, "");
+});
+
+test("a message's blocks delivered one by one make one answer", async () => {
+  const out = await answerOf([
+    ...apiMessage("m1", [think, say("Refined "), say("prompt.")]),
+    success,
+  ]);
+  assert.equal(out.text, "Refined prompt.");
+});
+
+test.each(finalTurns)(
+  "without message ids, a tool result still ends the tool turn: a final turn with %s answers its own text",
+  async (_final, finalBlocks, answer) => {
+    const out = await answerOf([
+      ...apiMessage(undefined, [toolUse, say("I am checking the task.")]),
+      toolResult,
+      ...apiMessage(undefined, finalBlocks),
+      success,
+    ]);
+    assert.equal(out.text, answer);
+  },
+);
+
+test("a run that ends on a tool call has no answer, only its failure", async () => {
+  const out = await answerOf([
+    ...apiMessage("m1", [say("I will look up the task."), toolUse]),
+    {
+      type: "result",
+      subtype: "error_max_turns",
+      session_id: "s1",
+    } as unknown as ClaudeSdkMessage,
+  ]);
+  assert.equal(out.text, "");
+  assert.match(out.failure ?? "", /error_max_turns/);
 });
 
 test("AC8: with a server lease the child's only credential is the lease at the gateway; without one the env is the profile's", async () => {

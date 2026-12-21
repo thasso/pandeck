@@ -57,6 +57,7 @@ import { broadcastWorktreeEdgeChange } from "../worktrees/worktrees.ts";
 import { getDb, withDbTransaction } from "./index.ts";
 import { nextId } from "./sequences.ts";
 import { linkSessionToWorktree } from "./worktreeStore.ts";
+import { admitWorktreeHolder } from "./worktreeAdmission.ts";
 
 /* ---------------------------------- rows --------------------------------- */
 
@@ -624,6 +625,9 @@ export function attachRunWorktree(
         `workflow run ${runId} already owns worktree ${run.worktreeId} (${run.branch})`,
       );
     }
+    // Its coordinators are linked below, after this commits: a worktree being
+    // removed, or already removed, refuses here, before the run is bound to it.
+    admitWorktreeHolder(worktree.worktreeId, "execution");
     const now = Date.now();
     getDb()
       .prepare(

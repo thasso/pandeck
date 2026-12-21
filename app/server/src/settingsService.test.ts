@@ -6,14 +6,21 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
   SETTINGS_REGISTRY,
   settingDescriptor,
+  valueAtPath,
 } from "@assistant/shared/settingsRegistry";
-import type { AppSettings, ServerMessage } from "@assistant/shared";
+import {
+  peerRuntimeUnavailableReason,
+  type AccountModelOption,
+  type AppSettings,
+  type ServerMessage,
+} from "@assistant/shared";
 import type { ScheduleTiming } from "@assistant/shared/schedules";
 import { DATA_DIR } from "./config.ts";
 import { setStateChangeSink } from "./db/changeSet.ts";
@@ -1167,6 +1174,82 @@ describe("Pause all through saveSettings", () => {
  * stale window never restores a sibling another window already changed.
  * Expected values come from the evidence scenarios, read back from disk.
  */
+describe("Settings UI writes get kind checks; other writes stay strict (Task-1661 D2)", () => {
+  const ui = (writes: Parameters<typeof settingsPatchForWrites>[0]) =>
+    settingsPatchForWrites(writes, getSettings(), { settingsUi: true });
+  let before: AppSettings;
+  afterEach(async () => {
+    await saveSettings({
+      speechSynthesis: before.speechSynthesis,
+      memory: before.memory,
+      worktrees: before.worktrees,
+    });
+  });
+
+  test("an out-of-range Settings UI value saves as the normalizer clamps it", async () => {
+    before = structuredClone(getSettings());
+    await saveSettings(
+      ui([
+        { path: "speechSynthesis.speed", value: 99 },
+        { path: "memory.maxCards", value: 0 },
+      ]),
+    );
+    assert.equal(getSettings().speechSynthesis.speed, 2);
+    assert.equal(readStoredAppSettings().speechSynthesis?.speed, 2);
+    assert.equal(getSettings().memory.maxCards, 1);
+    assert.equal(readStoredAppSettings().memory?.maxCards, 1);
+    // A sibling of the clamped leaf keeps its stored value.
+    assert.equal(
+      readStoredAppSettings().speechSynthesis?.voice,
+      before.speechSynthesis.voice,
+    );
+  });
+
+  test("a wrong-kind Settings UI value is refused before anything is written", () => {
+    before = structuredClone(getSettings());
+    const stored = readStoredAppSettings();
+    assert.throws(
+      () => ui([{ path: "memory.maxCards", value: "x" }]),
+      /memory\.maxCards/,
+    );
+    assert.throws(
+      () => ui([{ path: "speechSynthesis.enabled", value: "yes" }]),
+      /speechSynthesis\.enabled/,
+    );
+    assert.throws(
+      () => ui([{ path: "peerSpawnRuntimes", value: "oops" }]),
+      /peerSpawnRuntimes/,
+    );
+    assert.deepEqual(readStoredAppSettings(), stored);
+  });
+
+  test("default options refuse the same values strictly", () => {
+    before = structuredClone(getSettings());
+    for (const [path, value, pattern] of [
+      [
+        "speechSynthesis.speed",
+        99,
+        /speechSynthesis\.speed must be between 0\.5 and 2/,
+      ],
+      ["memory.maxCards", 99, /memory\.maxCards must be between 1 and 32/],
+      ["worktrees.defaultMergeStrategy", "octopus", /must be one of/],
+    ] as const)
+      assert.throws(() => settingsPatchForWrites([{ path, value }]), pattern);
+  });
+
+  test("an integration write stays strict even from the Settings UI", () => {
+    before = structuredClone(getSettings());
+    assert.throws(
+      () => ui([{ path: "github.defaultOwner", value: 5 }]),
+      /github\.defaultOwner must be a string/,
+    );
+    assert.throws(
+      () => ui([{ path: "github.enabled", value: "yes" }]),
+      /github\.enabled must be true or false/,
+    );
+  });
+});
+
 describe("Settings → Models path-addressed writes without a gateway (Task-1657)", () => {
   const CLAUDE = "claude-sdk:claude-sonnet-4-6";
   const GPT = "openai-codex:gpt-5.4";
@@ -1295,5 +1378,361 @@ describe("Settings → Models path-addressed writes without a gateway (Task-1657
       rotate.mockRestore();
       rmdirSync(cwd);
     }
+  });
+});
+
+/**
+ * Every Settings section saved by path from a stale window (Task-1661), local
+ * mode. Window B saves one leaf; window A, whose copy still shows the value B
+ * replaced, then saves a different leaf of the same section. A sends only its
+ * own leaves, so B's value survives in `app.json`.
+ */
+describe("Settings sections path-addressed without a gateway (Task-1661)", () => {
+  type Write = { path: string; value: unknown };
+  const slot = (prefix: string, provider: string, modelId: string): Write[] => [
+    { path: `${prefix}.provider`, value: provider },
+    { path: `${prefix}.modelId`, value: modelId },
+    { path: `${prefix}.credentialProfileId`, value: "" },
+  ];
+  // B's writes, from the settings both windows loaded.
+  type Writes = Write[] | ((loaded: AppSettings) => Write[]);
+  const CASES: { section: string; b: Writes; a: Write[] }[] = [
+    {
+      section: "appearance",
+      b: (loaded) => [
+        {
+          path: "appearance.separatorAtTurnEnd",
+          value: !loaded.appearance.separatorAtTurnEnd,
+        },
+      ],
+      a: [{ path: "appearance.turnStatsRow", value: false }],
+    },
+    {
+      section: "accountRouting",
+      b: [{ path: "accountRouting.fiveHourUsedThreshold", value: 61 }],
+      a: [{ path: "accountRouting.weeklyUsedThreshold", value: 77 }],
+    },
+    {
+      section: "claudeSdk and profile",
+      b: [{ path: "profile.timeZone", value: "Europe/Berlin" }],
+      a: [
+        { path: "profile.displayName", value: "Ada" },
+        { path: "claudeSdk.enabled", value: true },
+      ],
+    },
+    {
+      section: "sessionNaming slot",
+      b: [{ path: "sessionNaming.enabled", value: false }],
+      a: slot("sessionNaming", "openai-codex", "gpt-t1661"),
+    },
+    {
+      section: "commitAgent level kept by a level-less slot change",
+      b: [{ path: "commitAgent.thinkingLevel", value: "high" }],
+      a: slot("commitAgent", "openai-codex", "gpt-t1661"),
+    },
+    {
+      section: "prAgent, sessionStatus and promptRefinement slots",
+      b: [{ path: "prAgent.modelId", value: "b-model" }],
+      a: [
+        ...slot("sessionStatus", "openai-codex", "gpt-t1661"),
+        ...slot("promptRefinement", "openai-codex", "gpt-t1661"),
+      ],
+    },
+    {
+      section: "worktrees leaves and slots",
+      b: [
+        { path: "worktrees.root", value: "/srv/t1661-worktrees" },
+        ...slot("worktrees.mergeAgent", "openai-codex", "merge-t1661"),
+      ],
+      a: [
+        { path: "worktrees.defaultMergeStrategy", value: "rebase" },
+        ...slot("worktrees.namingAgent", "openai-codex", "name-t1661"),
+      ],
+    },
+    {
+      section: "projectsRoot beside worktrees",
+      b: [{ path: "worktrees.remoteFetchMinutes", value: 9 }],
+      a: [{ path: "projectsRoot", value: "/srv/t1661-projects" }],
+    },
+    {
+      section: "knowledgeBase",
+      b: [{ path: "knowledgeBase.path", value: "/srv/t1661-kb" }],
+      a: [{ path: "knowledgeBase.enabled", value: false }],
+    },
+    {
+      section: "pdfConversion",
+      b: [{ path: "pdfConversion.timeoutMs", value: 45_000 }],
+      a: [
+        { path: "pdfConversion.fallbackEnabled", value: false },
+        ...slot("pdfConversion", "openai-codex", "pdf-t1661"),
+      ],
+    },
+    {
+      section: "speechToText and its whole vocabulary",
+      b: [{ path: "speechToText.maxUtteranceSeconds", value: 90 }],
+      a: [
+        {
+          path: "speechToText.vocabulary",
+          value: [{ from: "pan deck", to: "Pandeck" }],
+        },
+      ],
+    },
+    {
+      section: "speechConversation and speechSynthesis",
+      b: [
+        { path: "speechConversation.endpointSilenceSeconds", value: 2 },
+        { path: "speechSynthesis.voice", value: "bm_lewis" },
+      ],
+      a: [
+        { path: "speechConversation.enabled", value: true },
+        { path: "speechSynthesis.enabled", value: true },
+        { path: "speechSynthesis.speed", value: 1.3 },
+      ],
+    },
+    {
+      section: "taskIntakeAgent",
+      b: [
+        { path: "taskIntakeAgent.additionalInstructions", value: "B's rule." },
+      ],
+      a: slot("taskIntakeAgent", "openai-codex", "intake-t1661"),
+    },
+    {
+      section: "browserTools",
+      b: [{ path: "browserTools.rawMcpEnabled", value: true }],
+      a: [{ path: "browserTools.headed", value: true }],
+    },
+    {
+      section: "backgroundWork",
+      b: [{ path: "backgroundWork.taskLifetimeMinutes", value: 90 }],
+      a: [{ path: "backgroundWork.enabled", value: false }],
+    },
+    {
+      section: "memory and its processor slot",
+      b: [{ path: "memory.maxCards", value: 7 }],
+      a: [
+        ...slot("memory.processor", "openai-codex", "memory-t1661"),
+        { path: "memory.processor.thinkingLevel", value: "low" },
+      ],
+    },
+    {
+      section: "peer-prompt limits",
+      b: [{ path: "sessionPeerPromptMaxHops", value: 11 }],
+      a: [{ path: "sessionPeerPromptReminderLimit", value: 4 }],
+    },
+  ];
+
+  const save = (writes: Write[]) =>
+    saveSettings(
+      settingsPatchForWrites(writes, getSettings(), { settingsUi: true }),
+    );
+  let original: string | undefined;
+  afterEach(() => {
+    if (original === undefined) rmSync(APP_SETTINGS_PATH, { force: true });
+    else writeFileSync(APP_SETTINGS_PATH, original);
+  });
+
+  /** The stored value of `path` as `app.json` holds it, `""` pins included. */
+  const stored = (path: string): unknown => {
+    const value = valueAtPath(readStoredAppSettings(), path);
+    return path.endsWith(".credentialProfileId") ? (value ?? "") : value;
+  };
+
+  for (const { section, b: bWrites, a } of CASES)
+    test(`${section}: A's stale save keeps B's newer leaf`, async () => {
+      original = existsSync(APP_SETTINGS_PATH)
+        ? readFileSync(APP_SETTINGS_PATH, "utf8")
+        : undefined;
+      // A's window loaded before B saved; its copy still shows these.
+      const aCopy = structuredClone(getSettings());
+      const b = typeof bWrites === "function" ? bWrites(aCopy) : bWrites;
+      await save(b);
+      for (const write of b)
+        assert.notDeepEqual(
+          valueAtPath(aCopy, write.path),
+          write.value,
+          `${write.path}: B must change what A's window shows`,
+        );
+      await save(a);
+      for (const write of [...b, ...a])
+        assert.deepEqual(stored(write.path), write.value, write.path);
+    });
+
+  test("permanentAssistant: a stale slot change keeps B's name, and each change restarts once", async () => {
+    original = existsSync(APP_SETTINGS_PATH)
+      ? readFileSync(APP_SETTINGS_PATH, "utf8")
+      : undefined;
+    const pa = await import("./permanentAssistant.ts");
+    const rotate = vi
+      .spyOn(pa, "rotatePermanentAssistantSession")
+      .mockResolvedValue();
+    try {
+      await save([{ path: "permanentAssistant.name", value: "Bea" }]);
+      assert.equal(rotate.mock.calls.length, 1);
+      await save(slot("permanentAssistant", "openai-codex", "pa-t1661"));
+      assert.equal(rotate.mock.calls.length, 2);
+      assert.equal(stored("permanentAssistant.name"), "Bea");
+      assert.equal(stored("permanentAssistant.modelId"), "pa-t1661");
+      // A save that changes nothing restarts nothing.
+      await save([{ path: "permanentAssistant.name", value: "Bea" }]);
+      assert.equal(rotate.mock.calls.length, 2);
+    } finally {
+      rotate.mockRestore();
+    }
+  });
+});
+
+/**
+ * Task-1661 PR-B, local mode: a skill toggle writes its one entry and a peer
+ * roster edit its one row by id (D1). Window B saves first; window A, whose
+ * copy still shows the roster both loaded, saves after it. Every result is
+ * read back from `app.json`.
+ */
+describe("Skills and peer rows path-addressed without a gateway (Task-1661)", () => {
+  const PEERS = "peerSpawnRuntimes";
+  type Write = { path: string; key: string; value: unknown };
+  const save = (writes: Write[]) =>
+    saveSettings(
+      settingsPatchForWrites(writes, getSettings(), { settingsUi: true }),
+    );
+  const row = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    relativeCost: "low",
+    provider: "claude-sdk",
+    modelId: `t1661-${id}`,
+    thinkingLevel: "high",
+    enabled: true,
+    ...extra,
+  });
+  const peer = (key: string, value: unknown): Write => ({
+    path: PEERS,
+    key,
+    value,
+  });
+  const storedRows = () => readStoredAppSettings().peerSpawnRuntimes ?? [];
+  let original: string | undefined;
+  const begin = async (rows: ReturnType<typeof row>[]) => {
+    original = existsSync(APP_SETTINGS_PATH)
+      ? readFileSync(APP_SETTINGS_PATH, "utf8")
+      : undefined;
+    await saveSettings({ peerSpawnRuntimes: rows as never });
+  };
+  afterEach(() => {
+    if (original === undefined) rmSync(APP_SETTINGS_PATH, { force: true });
+    else writeFileSync(APP_SETTINGS_PATH, original);
+    original = undefined;
+  });
+
+  test("two windows turning different skills on or off both survive", async () => {
+    original = existsSync(APP_SETTINGS_PATH)
+      ? readFileSync(APP_SETTINGS_PATH, "utf8")
+      : undefined;
+    await saveSettings({ skills: { "t1661-a": "on", "t1661-c": "off" } });
+    // B turns b on; A, still showing only a and c, turns a off.
+    await save([{ path: "skills", key: "t1661-b", value: "on" }]);
+    await save([{ path: "skills", key: "t1661-a", value: "off" }]);
+    assert.deepEqual(readStoredAppSettings().skills, {
+      "t1661-a": "off",
+      "t1661-c": "off",
+      "t1661-b": "on",
+    });
+  });
+
+  test("(i) a stale field edit keeps a row another window added", async () => {
+    await begin([row("x")]);
+    await save([peer("y", row("y"))]);
+    await save([peer("x", { description: "A's note" })]);
+    assert.deepEqual(storedRows(), [
+      row("x", { description: "A's note" }),
+      row("y"),
+    ]);
+  });
+
+  test("(ii) a stale field edit of a row deleted elsewhere changes nothing", async () => {
+    await begin([row("x"), row("y")]);
+    await save([peer("y", null)]);
+    const afterB = storedRows();
+    assert.deepEqual(afterB, [row("x")]);
+    await save([peer("y", { description: "A's note" })]);
+    assert.deepEqual(storedRows(), afterB);
+  });
+
+  test("(iii) a stale field edit keeps another window's switch of the same row", async () => {
+    await begin([row("x")]);
+    await save([peer("x", { enabled: false })]);
+    await save([peer("x", { description: "A's note" })]);
+    assert.deepEqual(storedRows(), [
+      row("x", { enabled: false, description: "A's note" }),
+    ]);
+  });
+
+  test("(iv) a stale model change writes the level its window shows, never a repaired one (exact pair)", async () => {
+    await begin([row("x", { thinkingLevel: "future-level" })]);
+    // A loaded the row with the level this build does not know.
+    const aRow = structuredClone(getSettings().peerSpawnRuntimes[0]!);
+    assert.equal(aRow.thinkingLevel, "future-level");
+    // B repairs the level: its picker sends the whole tuple.
+    await save([
+      peer("x", {
+        provider: "claude-sdk",
+        modelId: "t1661-x",
+        credentialProfileId: "",
+        thinkingLevel: "high",
+      }),
+    ]);
+    assert.equal(storedRows()[0]?.thinkingLevel, "high");
+    // A picks model Y; the picker gives no level, so A sends its own.
+    await save([
+      peer("x", {
+        provider: "claude-sdk",
+        modelId: "t1661-y",
+        credentialProfileId: "",
+        thinkingLevel: aRow.thinkingLevel,
+      }),
+    ]);
+    const stored = storedRows()[0]!;
+    assert.deepEqual(
+      stored,
+      row("x", { modelId: "t1661-y", thinkingLevel: "future-level" }),
+    );
+    const options: AccountModelOption[] = [
+      {
+        provider: "claude-sdk",
+        id: "t1661-y",
+        name: "Y",
+        reasoning: true,
+        contextWindow: 200_000,
+        credentialProfileId: "cp_t1661",
+        accountName: "Personal",
+      },
+    ];
+    // Never runnable on a level nobody chose; the pair B repaired would be.
+    assert.match(
+      String(peerRuntimeUnavailableReason(stored, options)),
+      /future-level/,
+    );
+    assert.equal(
+      peerRuntimeUnavailableReason(
+        { ...stored, thinkingLevel: "high" },
+        options,
+      ),
+      undefined,
+    );
+  });
+
+  test("a row write that would store an invalid row is refused before anything is written", async () => {
+    await begin([row("x")]);
+    const before = readFileSync(APP_SETTINGS_PATH, "utf8");
+    for (const write of [
+      peer("x", { relativeCost: "cheap" }),
+      peer("x", { enabled: "no" }),
+      peer("w", { id: "w" }),
+    ])
+      assert.throws(
+        () =>
+          settingsPatchForWrites([write], getSettings(), { settingsUi: true }),
+        /peerSpawnRuntimes/,
+        JSON.stringify(write),
+      );
+    assert.equal(readFileSync(APP_SETTINGS_PATH, "utf8"), before);
   });
 });

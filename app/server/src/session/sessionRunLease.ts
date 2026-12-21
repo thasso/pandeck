@@ -35,6 +35,7 @@
 import { isCodingAgentType } from "@assistant/shared";
 import { sessionStore } from "../db/sessionStore.ts";
 import { worktreeIdForSession } from "../db/worktreeStore.ts";
+import { enterWorktreeRemoval } from "../db/worktreeAdmission.ts";
 
 function runnableWorktreeIdForSession(sessionId: string): string | undefined {
   const agentType = sessionStore.get(sessionId)?.agentType;
@@ -96,8 +97,10 @@ export function beginPromptRun(sessionId: string): () => void {
 /**
  * Hold a worktree for removal. `undefined` means REFUSED — a run is in flight
  * on it, or another removal already holds it — and the caller must not proceed.
- * While held, no session on that worktree can start a run, including one linked
- * to it after the hold was taken. The returned release MUST run in a `finally`.
+ * While held, no session on that worktree can start a run, and no session can
+ * be LINKED to it either (`enterWorktreeRemoval`): a link made after the
+ * caller's last idle check would otherwise be settled by the removal without
+ * ever having been asked about. The returned release MUST run in a `finally`.
  */
 export function reserveWorktreeForRemoval(
   worktreeId: string,
@@ -105,7 +108,12 @@ export function reserveWorktreeForRemoval(
 ): (() => void) | undefined {
   if (worktreeHolds.has(worktreeId)) return undefined;
   if ((promptsInFlight.get(worktreeId)?.size ?? 0) > 0) return undefined;
-  return holdWorktree(worktreeId, reason);
+  const releaseGate = enterWorktreeRemoval(worktreeId);
+  const releaseHold = holdWorktree(worktreeId, reason);
+  return () => {
+    releaseHold();
+    releaseGate();
+  };
 }
 
 /**

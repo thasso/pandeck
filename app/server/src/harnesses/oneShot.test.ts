@@ -52,6 +52,8 @@ import {
   resetModelUnavailabilityForTests,
 } from "./modelUnavailability.ts";
 import {
+  completeAnswerText,
+  EmptyAnswerError,
   NoHelperModelError,
   OneShotError,
   runOneShot,
@@ -539,7 +541,7 @@ test("an account with no usable pi model refuses", async () => {
   assert.equal(vi.mocked(runPiOneShot).mock.calls.length, 0);
 });
 
-test("a failed run with no text throws with its usage, on either engine", async () => {
+test("a failed run with no text throws naming the model and the failure, with its usage, on either engine", async () => {
   vi.mocked(runPiOneShot).mockResolvedValue({
     text: "  ",
     usage: { inputTokens: 7 },
@@ -550,14 +552,17 @@ test("a failed run with no text throws with its usage, on either engine", async 
     () => runOneShot(request()),
     (err: unknown) =>
       err instanceof OneShotError &&
-      err.message === "rate limited" &&
+      !(err instanceof EmptyAnswerError) &&
+      err.message ===
+        "openai-codex/fallback-model stopped without an answer: rate limited" &&
       err.usage.inputTokens === 7,
   );
 
+  // The configured alias and the id its account actually ran.
   vi.mocked(runClaudeSdkOneShot).mockResolvedValue({
     text: "",
-    usage: {},
-    failure: "Claude SDK run ended with: error_during_execution",
+    usage: { outputTokens: 7 },
+    failure: "upstream disconnected",
   });
   await assert.rejects(
     () =>
@@ -565,7 +570,37 @@ test("a failed run with no text throws with its usage, on either engine", async 
         request({ model: { provider: "claude-sdk", modelId: "sonnet" } }),
       ),
     (err: unknown) =>
-      err instanceof OneShotError && /error_during_execution/.test(err.message),
+      err instanceof OneShotError &&
+      !(err instanceof EmptyAnswerError) &&
+      err.message ===
+        "claude-sdk/sonnet (claude-sonnet-5-5) stopped without an answer: upstream disconnected" &&
+      err.usage.outputTokens === 7,
+  );
+});
+
+test("a failed empty Codex answer preserves the structured provider error", async () => {
+  const raw =
+    'Codex error: {"status_code":429,"error":{"type":"usage_limit_reached","resets_at":1900000000}}';
+  vi.mocked(runPiOneShot).mockResolvedValue({
+    text: "",
+    usage: {},
+    stopReason: "error",
+    errorMessage: raw,
+  });
+  await assert.rejects(
+    () => runOneShot(request()),
+    (err: unknown) => {
+      assert.ok(err instanceof OneShotError);
+      assert.equal(
+        err.message,
+        `openai-codex/fallback-model stopped without an answer: ${raw}`,
+      );
+      assert.equal(err.providerError?.rawMessage, raw);
+      assert.equal(err.providerError?.statusCode, 429);
+      assert.equal(err.providerError?.kind, "quota");
+      assert.equal(err.providerError?.resetAt, 1900000000);
+      return true;
+    },
   );
 });
 
@@ -581,6 +616,91 @@ test("a failed run that wrote text returns it with the failure", async () => {
 
   assert.equal(result.text, "partial");
   assert.equal(result.failure, "The model stopped with aborted.");
+});
+
+test("a run that finished without any text throws naming the model, with its usage recorded, on either engine", async () => {
+  // Synthetic reachable shape (Task-1654): a completed answer holding only
+  // reasoning used to reach the commit agent as "", a JSON parse error.
+  vi.mocked(runPiOneShot).mockResolvedValue({
+    text: " \n",
+    usage: { inputTokens: 10, outputTokens: 7, costUSD: 0.01 },
+  });
+  await assert.rejects(
+    () => runOneShot(request({ record: { purpose: "p", title: "T" } })),
+    (err: unknown) =>
+      err instanceof EmptyAnswerError &&
+      err instanceof OneShotError &&
+      err.message ===
+        "openai-codex/fallback-model finished its answer without any text, so there is no answer to use." &&
+      err.usage.outputTokens === 7 &&
+      err.usage.costUSD === 0.01,
+  );
+  assert.deepEqual(
+    vi.mocked(sessionStore.createInternalUsageSession).mock.calls[0]?.[0].usage,
+    { inputTokens: 10, outputTokens: 7, costUSD: 0.01 },
+  );
+  // The account answered: an empty answer is not an account failure.
+  assert.equal(vi.mocked(reportAccountRunFailure).mock.calls.length, 0);
+  assert.equal(vi.mocked(reportAccountRunWorking).mock.calls.length, 1);
+
+  vi.mocked(runClaudeSdkOneShot).mockResolvedValue({
+    text: "",
+    usage: { outputTokens: 3 },
+  });
+  await assert.rejects(
+    () =>
+      runOneShot(
+        request({ model: { provider: "claude-sdk", modelId: "sonnet" } }),
+      ),
+    (err: unknown) =>
+      err instanceof EmptyAnswerError &&
+      err.message.startsWith(
+        "claude-sdk/sonnet (claude-sonnet-5-5) finished its answer",
+      ) &&
+      err.usage.outputTokens === 3,
+  );
+});
+
+test("an empty answer after an automatic retry names the replacement's model and carries both attempts' usage", async () => {
+  // The replacement account falls back to another model: the error names it.
+  vi.mocked(selectPiModelWithFallback)
+    .mockResolvedValueOnce(piModel as never)
+    .mockResolvedValueOnce({
+      id: "replacement-model",
+      provider: "openai-codex",
+    } as never);
+  vi.mocked(runPiOneShot)
+    .mockResolvedValueOnce({
+      text: "",
+      usage: { inputTokens: 3 },
+      stopReason: "error",
+      errorMessage: "rate limited",
+    })
+    .mockResolvedValueOnce({ text: "", usage: { inputTokens: 5 } });
+  await assert.rejects(
+    runOneShot(request({ credentialProfileId: undefined })),
+    (err) =>
+      err instanceof EmptyAnswerError &&
+      err.message.startsWith("openai-codex/replacement-model finished") &&
+      err.usage.inputTokens === 8,
+  );
+});
+
+test("completeAnswerText refuses partial text with its failure and usage", () => {
+  assert.equal(completeAnswerText({ text: "whole", usage: {} }), "whole");
+  assert.throws(
+    () =>
+      completeAnswerText({
+        text: '{"status":"com',
+        usage: { outputTokens: 5 },
+        failure: "Our servers are currently overloaded",
+      }),
+    (err: unknown) =>
+      err instanceof OneShotError &&
+      !(err instanceof EmptyAnswerError) &&
+      err.message === "Our servers are currently overloaded" &&
+      err.usage.outputTokens === 5,
+  );
 });
 
 test("a pi run cut off at its output limit fails with the text it wrote", async () => {
@@ -1135,7 +1255,17 @@ test.each(["returned", "thrown"] as const)(
           model: { provider: "claude-sdk", modelId: "sonnet" },
         }),
       ),
-      /Request failed/,
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Request failed/);
+        if (outcome === "returned") {
+          assert.ok(err instanceof OneShotError);
+          assert.equal(err.providerError?.rawMessage, "Request failed");
+          assert.equal(err.providerError?.statusCode, 401);
+          assert.equal(err.providerError?.kind, "auth");
+        }
+        return true;
+      },
     );
     assert.equal(
       engine.mock.calls[0]?.[0].credentialProfileId,
@@ -1231,7 +1361,9 @@ test("a second limit failure stops with summed consumption, never a third attemp
     runOneShot(request({ credentialProfileId: undefined })),
     (error) =>
       error instanceof OneShotError &&
-      error.message === "rate limited" &&
+      error.message ===
+        "openai-codex/fallback-model stopped without an answer: rate limited" &&
+      error.providerError?.kind === "rate_limit" &&
       error.usage.inputTokens === 8,
   );
   assert.equal(vi.mocked(runPiOneShot).mock.calls.length, 2);
@@ -1753,7 +1885,11 @@ describe("model refused on the account", () => {
         ),
         (err: Error) => {
           if (outcome === "thrown") assert.equal(err, error);
-          else assert.equal(err.message, error.message);
+          else
+            assert.equal(
+              err.message,
+              `claude-sdk/fable (claude-fable-5-2) stopped without an answer: ${error.message}`,
+            );
           return true;
         },
       );

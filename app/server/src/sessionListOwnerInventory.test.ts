@@ -182,6 +182,11 @@ const owners: Record<string, Owner> = {
       ),
       group(
         "nonprojected",
+        "captureCardPayload",
+        "Check turn admission/lifetime and return the pending-card capture callback; neither action changes Pi session-list projection fields.",
+      ),
+      group(
+        "nonprojected",
         "commitWorkflowContext acceptCommitDryRun",
         "Commit workflow context/approvals are outside this class's list fields; approval store owns pending attention.",
       ),
@@ -363,6 +368,11 @@ const owners: Record<string, Owner> = {
         "nonprojected",
         "broadcast subscribeAdapterEvents broadcastState broadcastContextInfo",
         "Transport/subscription state only; no listed data write.",
+      ),
+      group(
+        "nonprojected",
+        "captureCardPayload",
+        "Check turn admission/lifetime and return the pending-card capture callback; neither action changes Claude session-list projection fields.",
       ),
       group(
         "nonprojected",

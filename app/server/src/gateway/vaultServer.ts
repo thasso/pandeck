@@ -24,6 +24,7 @@
  * refused. `vault.hello` tells the edge.
  */
 import { X509Certificate } from "node:crypto";
+import { rmSync } from "node:fs";
 import type net from "node:net";
 import { basename, join, relative, resolve, isAbsolute } from "node:path";
 import tls from "node:tls";
@@ -253,6 +254,17 @@ export async function startVaultServer(
     pivHelper: options.pivHelper,
     requireTmpfs: options.requireTmpfs,
   });
+  // Remove leftovers before admitting logins. The renewal tick must leave
+  // active logins' directories alone.
+  try {
+    rmSync(join(options.stateDir, "login-tmp"), {
+      recursive: true,
+      force: true,
+    });
+    if (sealed) rmSync(sealed.loginTempDir, { recursive: true, force: true });
+  } catch {
+    throw new Error("could not remove leftover login directories");
+  }
   const locked = (): boolean => sealed?.locked() ?? false;
   let current: WorkerConnection | undefined;
   const logins = new Map<string, ServedLogin>();
@@ -484,6 +496,8 @@ export async function startVaultServer(
       refuseLocked();
       return wrote(await vault.integrationPut(userId, integration, credential));
     },
+    // No link signal reaches the vault lane. Even a cancelled/disconnected
+    // peer may have started a rotating grant, which must finish and seal.
     [VAULT_METHODS.integrationGet]: async (body) => {
       const { userId, integration } = integrationOf(body);
       return {

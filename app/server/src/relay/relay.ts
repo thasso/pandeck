@@ -40,10 +40,16 @@
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -66,6 +72,7 @@ import {
   type ObservedUpstreamSeam,
 } from "./observedTraffic.ts";
 import { createPushTunnel, type PushTunnelLimits } from "./pushTunnel.ts";
+import { watchRevocation } from "./revocation.ts";
 
 const KEY_FILE = "client-key.pem";
 const CERT_FILE = "client-cert.pem";
@@ -629,6 +636,8 @@ export interface RunningRelay {
   readonly url: string;
   readonly port: number;
   readonly socketPath: string;
+  /** Settles only on verified admission refusal, after publishing local status. */
+  readonly revoked: Promise<void>;
   close(): Promise<void>;
 }
 
@@ -640,6 +649,56 @@ function clearSocketPath(path: string): void {
   unlinkSync(path);
 }
 
+// The client link reads this fixed owner-only status beside the socket.
+const REVOKED_STATUS = "client_revoked\n";
+function publishRevoked(path: string): void {
+  const temp = `${path}.${randomBytes(8).toString("hex")}`;
+  writeFileSync(temp, REVOKED_STATUS, { mode: 0o600, flag: "wx" });
+  try {
+    chmodSync(temp, 0o600);
+    // Do not truncate or replace any file already at the reserved path.
+    linkSync(temp, path);
+  } finally {
+    unlinkSync(temp);
+  }
+}
+
+function clearRevoked(path: string): void {
+  try {
+    const fd = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const entry = fstatSync(fd);
+      if (
+        !entry.isFile() ||
+        entry.uid !== process.geteuid?.() ||
+        (entry.mode & 0o777) !== 0o600 ||
+        entry.size !== REVOKED_STATUS.length
+      )
+        return;
+      const bytes = Buffer.alloc(REVOKED_STATUS.length);
+      if (
+        readSync(fd, bytes) === bytes.length &&
+        bytes.toString() === REVOKED_STATUS
+      )
+        unlinkSync(path);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    // Never follow or remove another file. If the reserved path collides,
+    // later publication reports that failure without truncating it.
+    if (
+      !["ENOENT", "ELOOP", "EACCES"].includes(
+        (err as NodeJS.ErrnoException).code ?? "",
+      )
+    )
+      throw err;
+  }
+}
+
 export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   const log = options.log ?? ((line: string) => console.log(`[relay] ${line}`));
   const identity = readIdentity(options.stateDir);
@@ -648,7 +707,30 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     key: identity.key,
     cert: identity.cert,
     ca: identity.ca,
+    rejectUnauthorized: true,
     ...tlsName(identity.host),
+  };
+  const statusPath = `${options.socketPath}.revoked`;
+  let confirmedRevoked = false;
+  let resolveRevoked!: () => void;
+  const revoked = new Promise<void>((resolve) => {
+    resolveRevoked = resolve;
+  });
+  const revocation = watchRevocation(tlsOptions, identity, () => {
+    confirmedRevoked = true;
+    try {
+      publishRevoked(statusPath);
+    } catch {
+      log("could not publish the relay's revoked status");
+    }
+    log("this client was revoked on the gateway; re-enroll");
+    resolveRevoked();
+  });
+  let started = false;
+  const checkRevocation = (): void => {
+    // The restart observation can begin before the listeners are bound. Do
+    // not publish new status until startup has retired the old marker.
+    if (started) revocation.check();
   };
   const agent = new https.Agent({ keepAlive: true, ...tlsOptions });
   // What Node would have set for a request that came without a `Host`.
@@ -668,6 +750,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     send: observationTransport(
       edge,
       options.observations?.responseMs ?? 15_000,
+      checkRevocation,
     ),
   });
   const traffic = createModelTraffic({
@@ -676,12 +759,14 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     edge,
     edgeHost,
     log,
+    onEdgeForbidden: checkRevocation,
   });
   const summary = setInterval(() => traffic.summary(), 10 * 60_000);
   summary.unref();
   const pushTunnel = createPushTunnel({
     traffic,
     host: identity.host,
+    onEdgeForbidden: checkRevocation,
     connectEdge: () => {
       // A fresh connection per push request, never the model path's agent.
       // `allowHalfOpen` reaches the socket, though the types omit it.
@@ -769,7 +854,13 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     track(local);
     const edge = tls.connect({ ...tlsOptions, port: identity.clientPort });
     track(edge);
+    let localClosed = false;
+    let edgeEnded = false;
+    const checkOnLoss = (): void => {
+      if (!localClosed && edge.authorized) checkRevocation();
+    };
     const end = (): void => {
+      localClosed = true;
       local.destroy();
       edge.destroy();
     };
@@ -777,12 +868,29 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     edge.on("error", (err) => {
       const code = (err as { code?: unknown }).code;
       log(`client connection: edge failed (${String(code ?? "error")})`);
-      end();
+      checkOnLoss();
+      local.destroy();
+      edge.destroy();
     });
     local.on("close", end);
-    edge.on("close", end);
+    edge.on("end", () => {
+      edgeEnded = true;
+      checkOnLoss();
+      // Let the pipe flush the last frame, but bound a peer that won't read.
+      const timer = setTimeout(() => local.destroy(), 1_000);
+      timer.unref();
+      local.once("close", () => clearTimeout(timer));
+    });
+    edge.on("close", () => {
+      if (!edgeEnded && !localClosed) {
+        checkOnLoss();
+        local.destroy();
+      }
+      // On EOF, pipe ends the local writable side after the last frame.
+    });
     local.pipe(edge);
     edge.pipe(local);
+    if (started) revocation.observeClient(edge);
   });
 
   try {
@@ -811,7 +919,11 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
       process.umask(umask);
     }
     chmodSync(options.socketPath, 0o600);
+    // Retire the last run's status only after both listeners are ready. A
+    // failed start leaves it in place, keeping Pandeck's dials paused.
+    clearRevoked(statusPath);
   } catch (err) {
+    revocation.close();
     traffic.beginClose();
     clearInterval(summary);
     // Stops `model`'s tracking; it never listened, so nothing else closes.
@@ -829,13 +941,17 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   log(
     `client ${identity.clientId}: model on 127.0.0.1:${port}, client protocol on ${options.socketPath}${interception ? ", intercepting the named hosts" : ""}`,
   );
+  started = true;
+  revocation.start();
   let closePromise: Promise<void> | undefined;
   return {
     url: `http://127.0.0.1:${port}`,
     port,
     socketPath: options.socketPath,
+    revoked,
     close() {
       if (closePromise) return closePromise;
+      revocation.close();
       traffic.beginClose();
       clearInterval(summary);
       const closed = Promise.all([
@@ -853,7 +969,11 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
         for (const socket of sockets) socket.destroy();
         sockets.clear();
         await closed;
-        await observations.close(options.flushMs ?? 5_000);
+        // A refused certificate cannot send its observations. Do not retry
+        // delivery for another five seconds on the terminal path.
+        await observations.close(
+          confirmedRevoked ? 0 : (options.flushMs ?? 5_000),
+        );
         traffic.summary();
         agent.destroy();
         observedAgent.destroy();

@@ -376,9 +376,11 @@ import type {
  * `loginRunning`; 1.18 (Task-1645) adds the accounts' `enterprise` and
  * `priority`, listed and changed through `accounts.update`; 1.19
  * (Task-1652) the settings profile methods and `settings.events`; 1.20 adds
- * `slack.watch`, the server-only Slack thread read. Every 1.x peer connects.
+ * `slack.watch`, the server-only Slack thread read; 1.21 (Task-1687) adds
+ * opt-in tool card payloads. Every 1.x peer connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.20";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.21";
+export const TOOL_CARD_PAYLOAD_MINOR = 21;
 export const SLACK_WATCH_MINOR = 20;
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
@@ -643,6 +645,19 @@ export type CompatFailure = keyof typeof COMPAT_FAILURES;
 
 export function isCompatFailure(code: string): code is CompatFailure {
   return Object.hasOwn(COMPAT_FAILURES, code);
+}
+
+/**
+ * A `compat.save` refusal's code: one of `COMPAT_FAILURES`, or
+ * `INVALID_PARAMS` for a request `decodeCompatSave` refused; undefined for
+ * any other error, which is no refusal.
+ */
+export function compatSaveRefusal(
+  err: unknown,
+): CompatFailure | typeof INVALID_PARAMS | undefined {
+  if (!(err instanceof WorkerMethodError)) return undefined;
+  if (err.code === INVALID_PARAMS) return INVALID_PARAMS;
+  return isCompatFailure(err.code) ? err.code : undefined;
 }
 
 export function compatError(code: CompatFailure): WorkerMethodError {
@@ -1337,18 +1352,22 @@ export function decodeLoginEvent(
 
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 
-/** `tools.call`: the tool's name and its arguments, a plain object. */
+/** `tools.call`: the tool's name, arguments and optional card opt-in. */
 export function decodeToolCall(payload: Payload): {
   name: string;
   args: Record<string, unknown>;
+  cardPayload?: true;
 } {
-  const { name, args } = record(payload.json) ?? {};
+  const { name, args, cardPayload } = record(payload.json) ?? {};
   if (typeof name !== "string" || !TOOL_NAME_RE.test(name))
     invalid("tool name");
-  if (args === undefined) return { name, args: {} };
-  const object = record(args);
+  const object = args === undefined ? {} : record(args);
   if (!object) invalid("tool arguments");
-  return { name, args: object };
+  return {
+    name,
+    args: object,
+    ...(cardPayload === true ? { cardPayload: true } : {}),
+  };
 }
 
 /** A `tools.list` answer's entries, unchecked: the client accepts them. */
@@ -1422,11 +1441,20 @@ function hasStreams(payload: Payload): boolean {
  * JSON says: a file answer is read only by `decodeFileAnswer`, for a call
  * made as a file call (Task-1441 P7a, G1).
  */
-export function decodeToolAnswer(payload: Payload): ToolAnswer {
+export function decodeToolAnswer(
+  payload: Payload,
+  options?: { cardPayload?: boolean },
+): ToolAnswer {
   if (hasStreams(payload)) throw new FileAnswerRefusal("unexpected");
   const answer = record(payload.json);
-  if (answer?.ok === true && typeof answer.text === "string")
+  if (answer?.ok === true && typeof answer.text === "string") {
+    if (options?.cardPayload && answer.cardPayload !== undefined) {
+      if (typeof answer.cardPayload !== "string")
+        malformed("tool card payload");
+      return { ok: true, text: answer.text, cardPayload: answer.cardPayload };
+    }
     return { ok: true, text: answer.text };
+  }
   if (answer?.ok !== false) malformed("tool answer");
   return toolFailure(answer);
 }
@@ -1633,7 +1661,8 @@ export function decodeToolPrepare(payload: Payload): {
   args: Record<string, unknown>;
   uploads?: UploadMeta[];
 } {
-  const call = decodeToolCall(payload);
+  const { name, args } = decodeToolCall(payload);
+  const call = { name, args };
   const raw = record(payload.json)?.uploads;
   if (raw === undefined) return call;
   const uploads = uploadMetas(raw);

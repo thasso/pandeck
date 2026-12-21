@@ -6,7 +6,10 @@
  * that local snapshot without touching a provider. Refreshes coalesce so
  * startup, the timer, and a mutation hint cannot fan out duplicate reads.
  */
-import type { PullRequestInventoryResponse } from "@assistant/shared";
+import type {
+  PullRequestInventoryResponse,
+  PullRequestUnfollowResponse,
+} from "@assistant/shared";
 import { BACKGROUND_PR_SYNC_ENABLED } from "./config.ts";
 import { errorText } from "./errors.ts";
 import {
@@ -15,12 +18,19 @@ import {
 } from "./gitHosting.ts";
 import { GITHUB_WEB_BASE } from "./githubClient.ts";
 import { normalizeForgejoBaseUrl } from "./forgejoClient.ts";
+import { forgetForgejoViewerReviews } from "./forgejoViewerReview.ts";
 import {
   buildPullRequestInventory,
+  followViewer,
   invalidateAllPullRequestInventoryReads,
   invalidatePullRequestInventoryReads,
   type PullRequestInventoryBuild,
 } from "./pullRequestInventory.ts";
+import {
+  selectedWithoutFollow,
+  unfollowPullRequest,
+  type PullRequestFollowIdentity,
+} from "./pullRequestFollows.ts";
 import {
   pullRequestInventoryResponse,
   readPullRequestInventorySnapshot,
@@ -43,7 +53,12 @@ const REQUEST_COALESCE_MS = 2_000;
 const FAILURE_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
 
 export interface PullRequestInventorySyncOperations {
-  build(): Promise<PullRequestInventoryBuild>;
+  /**
+   * `current()` turns false once the build is obsolete (a mutation bumped the
+   * epoch) or abandoned (it missed its deadline): it must then write nothing
+   * durable (`buildPullRequestInventory`).
+   */
+  build(current: () => boolean): Promise<PullRequestInventoryBuild>;
   read(): PullRequestInventorySnapshot | null;
   write(snapshot: PullRequestInventorySnapshot): void;
   now(): number;
@@ -52,8 +67,8 @@ export interface PullRequestInventorySyncOperations {
 }
 
 const defaultOperations: PullRequestInventorySyncOperations = {
-  async build() {
-    return buildPullRequestInventory(await listWorktreeRows());
+  async build(current) {
+    return buildPullRequestInventory(await listWorktreeRows(), { current });
   },
   read: readPullRequestInventorySnapshot,
   write: writePullRequestInventorySnapshot,
@@ -107,7 +122,10 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
     // Taken after the wait: a mutation during it is already visible to the
     // build that starts now, which must not be discarded for it.
     const startedAtEpoch = epoch;
-    const pending = operations.build();
+    let abandoned = false;
+    const pending = operations.build(
+      () => !abandoned && startedAtEpoch === epoch,
+    );
     const tracked = pending.then(
       () => undefined,
       () => undefined,
@@ -116,7 +134,12 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
     void tracked.then(() => {
       if (runningBuild === tracked) runningBuild = undefined;
     });
-    const build = await withDeadline(pending, timeoutMs);
+    const build = await withDeadline(pending, timeoutMs).catch((err) => {
+      // Still running, but no longer ours: its late follow writes would land
+      // over what the next build and the user did meanwhile.
+      abandoned = true;
+      throw err;
+    });
     // A merge/checkout invalidated the world this build describes. Do not let
     // its late answer put an open PR or old local join back into the snapshot.
     if (startedAtEpoch !== epoch) continue;
@@ -278,6 +301,103 @@ export function forgetWorktreeInPullRequestInventory(worktreeId: string): void {
 }
 
 /**
+ * A review checkout now stands on this pull request's head. Join it in the
+ * snapshot NOW, with no provider read, so the client's next local GET shows the
+ * checkout without waiting for the rebuild. The checkout endpoint used to hold
+ * its answer for up to two seconds so that rebuild could land first. Then
+ * rebuild as usual: the epoch bump discards a build that started before the
+ * checkout existed, so that build cannot write the old join back.
+ */
+export function joinWorktreeInPullRequestInventory(
+  target: {
+    projectId: string;
+    provider: string;
+    repositoryKey: string;
+    number: number;
+  },
+  worktreeId: string,
+  taskIds: readonly string[],
+): void {
+  const snapshot = operations.read();
+  const project = snapshot?.projects[target.projectId];
+  if (snapshot && project) {
+    let changed = false;
+    const items = project.items.map((item) => {
+      if (
+        item.provider !== target.provider ||
+        item.repositoryKey !== target.repositoryKey ||
+        item.number !== target.number
+      )
+        return item;
+      const joinedTaskIds = [...new Set([...item.taskIds, ...taskIds])];
+      if (
+        item.worktreeId === worktreeId &&
+        joinedTaskIds.length === item.taskIds.length
+      )
+        return item;
+      changed = true;
+      return { ...item, worktreeId, taskIds: joinedTaskIds };
+    });
+    if (changed)
+      operations.write({
+        ...snapshot,
+        projects: {
+          ...snapshot.projects,
+          [target.projectId]: { ...project, items },
+        },
+      });
+  }
+  invalidatePullRequestInventorySnapshot();
+}
+
+/**
+ * The user stopped following one pull request. Drop YOUR follow record — the
+ * one of the account that is "you" now; another account's is not yours to end
+ * — then take it out of the snapshot NOW, with no provider read: an item only
+ * the follow kept (absent from the list, or listed for nobody but you as a
+ * reviewer) leaves, any other one just loses its follow marker. The epoch bump
+ * keeps a build that started before the unfollow from writing it back.
+ */
+export function unfollowPullRequestInInventory(
+  identity: PullRequestFollowIdentity,
+): PullRequestUnfollowResponse {
+  const unfollowed = unfollowPullRequest(
+    identity,
+    followViewer(identity.provider, identity.repositoryKey),
+  );
+  const snapshot = unfollowed ? operations.read() : null;
+  if (snapshot) {
+    let changed = false;
+    const projects = Object.fromEntries(
+      Object.entries(snapshot.projects).map(([projectId, project]) => {
+        const items = project.items.flatMap((item) => {
+          if (
+            item.projectId !== identity.projectId ||
+            item.provider !== identity.provider ||
+            item.repositoryKey !== identity.repositoryKey ||
+            item.number !== identity.number ||
+            !item.followed
+          )
+            return [item];
+          changed = true;
+          if (
+            item.state === "open" &&
+            (item.followed.unlisted || !selectedWithoutFollow(item))
+          )
+            return [];
+          const { followed: _followed, stale: _stale, ...rest } = item;
+          return [rest];
+        });
+        return [projectId, { ...project, items }];
+      }),
+    );
+    if (changed) operations.write({ ...snapshot, projects });
+  }
+  invalidatePullRequestInventorySnapshot();
+  return { unfollowed };
+}
+
+/**
  * A GitHub pull-request write from the generic PR tools. Inventory invalidation
  * stays here while provider annotations are also evicted by port mutators.
  * Forget what the open list, its annotations and the per-pull-request reads hold
@@ -303,6 +423,17 @@ export function invalidateGithubPullRequestWrite(
   invalidatePullRequestInventorySnapshot();
 }
 
+/**
+ * The GitHub settings changed, and with them possibly the identity the lists
+ * were read as: the project lists (authorship, review requests, your reviews)
+ * are dropped and the inventory rebuilt, and a build already running under the
+ * old identity may not land.
+ */
+export function rereadPullRequestsForGithubIdentity(): void {
+  invalidateProjectPullRequests();
+  invalidatePullRequestInventorySnapshot();
+}
+
 /** Forget cached Forgejo PR state after an approval-gated provider write. */
 export function invalidateForgejoPullRequestWrite(
   baseUrl: string,
@@ -312,6 +443,7 @@ export function invalidateForgejoPullRequestWrite(
 ): void {
   const webBase = normalizeForgejoBaseUrl(baseUrl);
   forgetOpenPullAnnotations({ host: new URL(webBase).host, owner, repo });
+  forgetForgejoViewerReviews(owner, repo);
   invalidateProjectPullRequests();
   const identity =
     number === undefined

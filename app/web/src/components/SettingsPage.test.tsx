@@ -31,7 +31,13 @@ import {
   SettingsPage,
   VoiceSection,
 } from "./SettingsPage.tsx";
-import { settingsFixture } from "../../component-preview/fixtures/settings.ts";
+import {
+  settingsAgents,
+  settingsFixture,
+  settingsMemory,
+  settingsPrefs,
+  settingsSkills,
+} from "../../component-preview/fixtures/settings.ts";
 
 const profiles = [
   {
@@ -64,7 +70,7 @@ const profiles = [
 ] as CredentialProfileSummary[];
 
 test("PA working directory shows the server default and saves on blur", async () => {
-  const onUpdate = vi.fn();
+  const onWrite = vi.fn();
   const view = mount(
     <SettingsPage
       {...({
@@ -74,7 +80,7 @@ test("PA working directory shows the server default and saves on blur", async ()
         credentialProfiles: [],
         projects: [],
         settings: settingsFixture,
-        onUpdate,
+        onWrite,
       } as unknown as Parameters<typeof SettingsPage>[0])}
     />,
   );
@@ -93,16 +99,13 @@ test("PA working directory shows the server default and saves on blur", async ()
       )!.set!.call(input, "/tmp/errands");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(onUpdate).not.toHaveBeenCalled();
+    expect(onWrite).not.toHaveBeenCalled();
     await act(async () =>
       input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })),
     );
-    expect(onUpdate).toHaveBeenCalledWith({
-      permanentAssistant: {
-        ...settingsFixture.permanentAssistant,
-        workingDirectory: "/tmp/errands",
-      },
-    });
+    expect(onWrite).toHaveBeenCalledWith([
+      { path: "permanentAssistant.workingDirectory", value: "/tmp/errands" },
+    ]);
   } finally {
     act(() => view.root.unmount());
   }
@@ -563,7 +566,7 @@ describe("login-stuck Clear in the accounts section", () => {
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -639,7 +642,7 @@ test("a gateway login note replaces Connect with Clear until the gateway stops r
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -750,7 +753,7 @@ describe("the login dialog in the accounts section", () => {
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -843,7 +846,7 @@ describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
             },
           },
           gatewayChecks: { ...idleGatewayStatus(), github: gatewayPat },
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     )
@@ -938,7 +941,7 @@ describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
             ...idleGatewayStatus(),
             github: ready({ state: "connected", login: "acme-dev" }),
           },
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -1001,7 +1004,7 @@ describe("Settings → GitHub in client mode, mounted (Task-1631)", () => {
         },
       },
       gatewayChecks: idleGatewayStatus(),
-      onUpdate: () => {},
+      onWrite: () => {},
       onTestGithub,
       onSaveAndTestGithub,
     }) as unknown as Parameters<typeof SettingsPage>[0];
@@ -1056,7 +1059,7 @@ describe("voice settings", () => {
       .querySelector<HTMLButtonElement>('[role="switch"]')!;
 
   it("switches Conversation on together with the spoken replies it needs", () => {
-    const onUpdate = vi.fn();
+    const onWrite = vi.fn();
     const { container } = mount(
       <VoiceSection
         settings={{
@@ -1068,16 +1071,41 @@ describe("voice settings", () => {
           speechSynthesis: { ...settings.speechSynthesis, enabled: false },
         }}
         status={null}
-        onUpdate={onUpdate}
+        onWrite={onWrite}
       />,
     );
 
     act(() => toggle(container, "Conversation").click());
 
-    expect(onUpdate).toHaveBeenCalledWith({
-      speechConversation: { ...settings.speechConversation, enabled: true },
-      speechSynthesis: { ...settings.speechSynthesis, enabled: true },
-    });
+    expect(onWrite.mock.calls).toEqual([
+      [
+        [
+          { path: "speechConversation.enabled", value: true },
+          { path: "speechSynthesis.enabled", value: true },
+        ],
+      ],
+    ]);
+  });
+
+  it("switches Conversation off without touching spoken replies (Task-1661)", () => {
+    const onWrite = vi.fn();
+    const { container } = mount(
+      <VoiceSection
+        settings={{
+          ...settings,
+          speechConversation: { ...settings.speechConversation, enabled: true },
+          speechSynthesis: { ...settings.speechSynthesis, enabled: true },
+        }}
+        status={null}
+        onWrite={onWrite}
+      />,
+    );
+
+    act(() => toggle(container, "Conversation").click());
+
+    expect(onWrite.mock.calls).toEqual([
+      [[{ path: "speechConversation.enabled", value: false }]],
+    ]);
   });
 
   it("says why a feature is unavailable on this server", () => {
@@ -1095,7 +1123,7 @@ describe("voice settings", () => {
             availableModelIds: [],
           },
         }}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
 
@@ -1222,5 +1250,264 @@ describe("model list writes from a stale copy", () => {
       (writes as SettingsWrite[]).map((write) => write.path),
     );
     expect(paths).not.toContain("models.compactionWindows");
+  });
+});
+
+describe("Task-1661: each section saves only the leaves its action changes", () => {
+  // The window's copy is stale: sibling leaves differ from what the server
+  // holds now. A save built from the copy would carry them; a path write
+  // never does.
+  const stale: AppSettings = {
+    ...settingsFixture,
+    appearance: { ...settingsFixture.appearance, turnStatsRow: false },
+    profile: { ...settingsFixture.profile, timeZone: "Europe/Stale" },
+    permanentAssistant: {
+      ...settingsFixture.permanentAssistant,
+      additionalInstructions: "stale instructions",
+    },
+    sessionNaming: { ...settingsFixture.sessionNaming, modelId: "stale" },
+    worktrees: { ...settingsFixture.worktrees, root: "/stale/worktrees" },
+    knowledgeBase: { ...settingsFixture.knowledgeBase, path: "/stale/kb" },
+    pdfConversion: { ...settingsFixture.pdfConversion, timeoutMs: 31_000 },
+    speechToText: { ...settingsFixture.speechToText, numThreads: 1 },
+    taskIntakeAgent: { ...settingsFixture.taskIntakeAgent, modelId: "stale" },
+    browserTools: { ...settingsFixture.browserTools, rawMcpEnabled: true },
+    backgroundWork: { ...settingsFixture.backgroundWork, ownerSessionCap: 1 },
+    memory: { ...settingsFixture.memory, maxRenderedChars: 1_234 },
+    sessionPeerPromptReminderLimit: 1,
+  };
+
+  function page(section: string) {
+    const onWrite = vi.fn<(writes: SettingsWrite[]) => void>();
+    const view = mount(
+      <SettingsPage
+        {...({
+          section,
+          models: [],
+          accountModels: [],
+          credentialProfiles: [],
+          projects: [],
+          memory: settingsMemory,
+          skills: ready(settingsSkills),
+          agents: ready(settingsAgents),
+          speechToText: null,
+          prefs: settingsPrefs,
+          settings: stale,
+          onWrite,
+        } as unknown as Parameters<typeof SettingsPage>[0])}
+      />,
+    );
+    return { container: view.container, onWrite };
+  }
+
+  const labelled = (container: HTMLElement, text: string) => {
+    const label = [...container.querySelectorAll("label")].find(
+      (node) => node.textContent?.replace(/\s+/g, " ").trim() === text,
+    );
+    expect(label, `label "${text}"`).toBeTruthy();
+    const control = document.getElementById(label!.htmlFor);
+    expect(control, `control for "${text}"`).toBeTruthy();
+    return control as HTMLElement;
+  };
+  const type = (control: HTMLElement, value: string) =>
+    act(() => {
+      const proto =
+        control instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(
+        control,
+        value,
+      );
+      control.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  const blur = (control: HTMLElement) =>
+    act(() => {
+      control.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+  const choose = (control: HTMLElement, value: string) =>
+    act(() => {
+      (control as HTMLSelectElement).value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const click = (control: HTMLElement) => act(() => control.click());
+
+  const cases: {
+    name: string;
+    section: string;
+    act: (container: HTMLElement) => void;
+    writes: SettingsWrite[];
+  }[] = [
+    {
+      name: "claudeSdk switch",
+      section: "claude-sdk",
+      act: (c) => click(labelled(c, "Enable Claude SDK sessions")),
+      writes: [{ path: "claudeSdk.enabled", value: !stale.claudeSdk.enabled }],
+    },
+    {
+      name: "accountRouting threshold, clamped",
+      section: "models",
+      act: (c) => type(labelled(c, "5-hour window used below"), "250"),
+      writes: [{ path: "accountRouting.fiveHourUsedThreshold", value: 100 }],
+    },
+    {
+      name: "profile name on blur",
+      section: "profile",
+      act: (c) => {
+        const input = labelled(c, "Name");
+        type(input, " Ada ");
+        blur(input);
+      },
+      writes: [{ path: "profile.displayName", value: "Ada" }],
+    },
+    {
+      name: "appearance switch",
+      section: "appearance",
+      act: (c) => click(labelled(c, "Separator at turn end")),
+      writes: [
+        {
+          path: "appearance.separatorAtTurnEnd",
+          value: !stale.appearance.separatorAtTurnEnd,
+        },
+      ],
+    },
+    {
+      name: "Personal Assistant name",
+      section: "personal-assistant",
+      act: (c) => type(labelled(c, "Name"), "Larry"),
+      writes: [{ path: "permanentAssistant.name", value: "Larry" }],
+    },
+    {
+      name: "session naming switch",
+      section: "naming",
+      act: (c) =>
+        click(
+          labelled(c, "Automatically name sessions after the first prompt"),
+        ),
+      writes: [
+        { path: "sessionNaming.enabled", value: !stale.sessionNaming.enabled },
+      ],
+    },
+    {
+      name: "projects root on blur",
+      section: "worktrees",
+      act: (c) => {
+        const input = labelled(c, "Projects root folder");
+        type(input, "/srv/projects ");
+        blur(input);
+      },
+      writes: [{ path: "projectsRoot", value: "/srv/projects" }],
+    },
+    {
+      name: "worktree merge strategy",
+      section: "worktrees",
+      act: (c) => choose(labelled(c, "Default merge strategy"), "rebase"),
+      writes: [{ path: "worktrees.defaultMergeStrategy", value: "rebase" }],
+    },
+    {
+      name: "worktree remote fetch minutes",
+      section: "worktrees",
+      act: (c) =>
+        type(labelled(c, "Check remotes every N minutes (0 = never)"), "7"),
+      writes: [{ path: "worktrees.remoteFetchMinutes", value: 7 }],
+    },
+    {
+      name: "knowledge base switch",
+      section: "knowledge-base",
+      act: (c) => click(labelled(c, "Use a Knowledge Base")),
+      writes: [
+        { path: "knowledgeBase.enabled", value: !stale.knowledgeBase.enabled },
+      ],
+    },
+    {
+      name: "PDF fallback switch",
+      section: "pdf-conversion",
+      act: (c) =>
+        click(labelled(c, "Enable the Claude fallback for scanned PDFs")),
+      writes: [
+        {
+          path: "pdfConversion.fallbackEnabled",
+          value: !stale.pdfConversion.fallbackEnabled,
+        },
+      ],
+    },
+    {
+      name: "dictation switch",
+      section: "voice",
+      act: (c) => click(labelled(c, "Dictation")),
+      writes: [
+        { path: "speechToText.enabled", value: !stale.speechToText.enabled },
+      ],
+    },
+    {
+      name: "dictation vocabulary, as one whole list",
+      section: "voice",
+      act: (c) => {
+        const written = c.querySelector<HTMLInputElement>(
+          'input[id^="speech-to-"]',
+        )!;
+        type(written, "ForgeJo");
+      },
+      writes: [
+        {
+          path: "speechToText.vocabulary",
+          value: [
+            { from: "forge joe", to: "ForgeJo" },
+            { from: "pan deck", to: "Pandeck" },
+          ],
+        },
+      ],
+    },
+    {
+      name: "task intake instructions",
+      section: "task-intake",
+      act: (c) => type(labelled(c, "Additional instructions"), "Be brief."),
+      writes: [
+        { path: "taskIntakeAgent.additionalInstructions", value: "Be brief." },
+      ],
+    },
+    {
+      name: "browser headed switch",
+      section: "browserTools",
+      act: (c) =>
+        click(
+          labelled(
+            c,
+            "Launch browser in headed/debug mode instead of headless",
+          ),
+        ),
+      writes: [
+        { path: "browserTools.headed", value: !stale.browserTools.headed },
+      ],
+    },
+    {
+      name: "background work switch",
+      section: "background-processes",
+      act: (c) => click(labelled(c, "Allow sessions to start background work")),
+      writes: [
+        {
+          path: "backgroundWork.enabled",
+          value: !stale.backgroundWork.enabled,
+        },
+      ],
+    },
+    {
+      name: "memory card limit",
+      section: "memory",
+      act: (c) => type(labelled(c, "Max loaded cards"), "9"),
+      writes: [{ path: "memory.maxCards", value: 9 }],
+    },
+    {
+      name: "peer prompt hop limit",
+      section: "peer-runtimes",
+      act: (c) => type(c.querySelector('input[type="number"]')!, "75"),
+      writes: [{ path: "sessionPeerPromptMaxHops", value: 75 }],
+    },
+  ];
+
+  it.each(cases)("$name writes exactly its own leaf", (testCase) => {
+    const { container, onWrite } = page(testCase.section);
+    testCase.act(container);
+    expect(onWrite.mock.calls).toEqual([[testCase.writes]]);
   });
 });

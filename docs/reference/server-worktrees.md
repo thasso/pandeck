@@ -70,11 +70,17 @@ a synthetic record (never a DB row).
   Git's refusal protected is replaced, not dropped: `deriveSubmoduleForce` runs
   under the repo lock and refuses (`WorktreeRemovalBlockedError`) when the
   checkout is dirty — REPEATING the caller-side check, because the derived force
-  also skips Git's own at-removal cleanliness check — or when
-  `submoduleWorkAtRisk` finds a populated submodule (recursively) holding
-  commits or stash entries that neither a remote nor a tag has. That interior
-  check is the one the superproject cannot express: a branch or stash made
-  inside a submodule, or a commit on its detached HEAD reset back to the
+  also skips Git's own at-removal cleanliness check, with
+  `--ignore-submodules=none` so a configured `ignore = all` cannot hide what it
+  deletes — when `submoduleWorkAtRisk` finds a populated submodule (recursively)
+  holding commits or stash entries that neither a remote nor a tag has, or when
+  a populated submodule holds an ignored file outside the rebuildable caches, or
+  any gitlink directory without a `.git` holds anything, or an existing file
+  carries an assume-unchanged or skip-worktree index flag (all from the one
+  `scanCheckoutContent` scan, invariant I1 in `docs/worktree-ownership.md`):
+  Git's ordinary removal deletes only the superproject's ignored files. That
+  interior check is the one the superproject cannot express: a branch or stash
+  made inside a submodule, or a commit on its detached HEAD reset back to the
   gitlink, leaves superproject status clean while living only in the gitdir
   removal deletes. Both negations in
   `rev-list --count -1 --all --not --remotes --tags` are load-bearing, because
@@ -82,11 +88,10 @@ a synthetic record (never a DB row).
   `--tags` lets an upstream tag on history no branch reaches pass — without it
   such a superproject would again be permanently unremovable unforced. The
   residue is a commit whose only local ref is a user-made tag. Every probe fails
-  CLOSED: an unreadable submodule index or a failed `status`/`rev-list` refuses
-  rather than returning the force that disables the guard (an unreadable ROOT
-  index instead derives no force, handing the decision back to Git's refusal). A
-  caller-requested force skips the whole derivation: it has already accepted the
-  loss.
+  CLOSED: an unreadable index at any level, a failed `status`/`rev-list`, or a
+  directory git warns it could not open refuses rather than returning the force
+  that disables the guard. A caller-requested force skips the whole derivation:
+  it has already accepted the loss.
 - Synthetic main worktree (in `worktreeResolve.ts`, the layer's leaf): id
   `main:<projectId>`
   (`mainWorktreeId`/`isMainWorktreeId`/`projectIdFromMainWorktreeId`).

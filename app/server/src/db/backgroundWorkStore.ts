@@ -2167,7 +2167,7 @@ function activityByOwner(): Map<string, SessionBackgroundActivity> {
 /**
  * The per-read SQL the broadcast and subscribe paths issue, exported so
  * `backgroundWorkStoreQueryPlan.test.ts` can `EXPLAIN QUERY PLAN` the exact
- * statements: each must be an index search, never a scan of all history.
+ * statements: each must use the relevant index, never scan all history.
  */
 export const BACKGROUND_WORK_REGISTRY_SQL = {
   revision:
@@ -2186,12 +2186,31 @@ export const BACKGROUND_WORK_REGISTRY_SQL = {
      WHERE is_member = 1 AND state NOT IN ('pending-launch', 'running')
      ORDER BY created_at_ms DESC, id
      LIMIT ?`,
+  activeWorkCounts: `SELECT kind, COUNT(*) AS count
+     FROM background_work_items
+     WHERE is_member = 1 AND state IN ('pending-launch', 'running')
+     GROUP BY kind`,
   ownerActiveCounts: `SELECT COUNT(*) AS active,
        COALESCE(SUM(intent = 'service'), 0) AS services
      FROM background_work_items
      WHERE owner_session_id = ? AND is_member = 1
        AND state IN ('pending-launch', 'running')`,
 } as const;
+
+/** Active items only. An empty retained host is not running work. */
+function activeWorkCounts(): { backgroundJobs: number; monitors: number } {
+  const rows = getDb()
+    .prepare(BACKGROUND_WORK_REGISTRY_SQL.activeWorkCounts)
+    .all() as Array<{ kind: BackgroundWorkKind; count: number }>;
+  let backgroundJobs = 0;
+  let monitors = 0;
+  for (const { kind, count } of rows) {
+    if (kind === "monitor-command" || kind === "monitor-websocket")
+      monitors += count;
+    else backgroundJobs += count;
+  }
+  return { backgroundJobs, monitors };
+}
 
 /**
  * Every active item one owner has, and how many of them are services: totals
@@ -2307,6 +2326,7 @@ export const backgroundWorkStore = {
   listItems,
   listRegistryWindow,
   activityByOwner,
+  activeWorkCounts,
   activeCountsForOwner,
   itemRevisions,
   ownerSlotCount,

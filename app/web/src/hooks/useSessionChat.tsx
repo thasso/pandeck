@@ -38,7 +38,7 @@ import {
   type SpawnedSessionDetails,
 } from "../components/SpawnedSessionsLedge.tsx";
 import type { TaskLiveSourceProvider } from "../components/TaskLiveState.tsx";
-import type { WatchRepliesOffer, WatchReplySeed } from "../lib/watches.ts";
+import type { WatchRepliesOffer, WatchShortcutSeed } from "../lib/watches.ts";
 import type { TranscriptViewPrefs } from "../components/transcriptView.ts";
 import {
   pendingApprovalCards,
@@ -330,14 +330,19 @@ export function useSessionChat({
   const { setMessageFocus, revealChatComment } = focus;
   const pinTranscriptToBottom = transcriptPin.pinToBottom;
   const sessionId = session?.sessionId;
-  // A Jira card's **Watch for replies**: offered only by a user session's
-  // chat, for its own cards, on this connection (`docs/watches.md`).
+  // A Jira card's **Watch for replies** and a merge card's **Watch the
+  // resulting build**: offered only by a user session's chat, for its own
+  // cards, on this connection (`docs/watches.md`).
   const [watchReplySeedState, setWatchReplySeed] =
-    useState<WatchReplySeed | null>(null);
+    useState<WatchShortcutSeed | null>(null);
   const watchReplies = useMemo<WatchRepliesOffer | undefined>(
     () =>
       surface === "session" && sessionId
-        ? { sessionId, open: setWatchReplySeed }
+        ? {
+            sessionId,
+            open: setWatchReplySeed,
+            openMergedBuild: setWatchReplySeed,
+          }
         : undefined,
     [surface, sessionId],
   );
@@ -1119,7 +1124,10 @@ export function useSessionChat({
     value: EntrySummary[] | undefined;
   }>({ key: "", value: undefined });
   const skillEntries = dataOf(state.skillLibrary)?.entries;
-  const skillEntriesKey = skillEntries ? skillSummariesKey(skillEntries) : "";
+  const skillEntriesKey = useMemo(
+    () => (skillEntries ? skillSummariesKey(skillEntries) : ""),
+    [skillEntries],
+  );
   if (skillSummariesCache.current.key !== skillEntriesKey)
     skillSummariesCache.current = {
       key: skillEntriesKey,

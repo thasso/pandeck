@@ -124,7 +124,7 @@ function toPiToolDefinition(
  */
 export function piAppToolBinding(
   tools: readonly AgentTool[],
-  config: PiAgentToolAdapterConfig,
+  config: PiAgentToolAdapterConfig & Pick<AppToolBinding, "captureCardPayload">,
 ): AppToolBinding {
   return {
     resolve: (name) => {
@@ -136,9 +136,13 @@ export function piAppToolBinding(
     },
     session: () => config.session(),
     ...(config.onExecute ? { onExecute: config.onExecute } : {}),
+    ...(config.captureCardPayload
+      ? { captureCardPayload: config.captureCardPayload }
+      : {}),
   };
 }
 
+/** pi's result: the model-facing fields only, never a card payload. */
 function toPiResult(result: ToolResult): AgentToolResult<unknown> {
   return {
     content: result.content as AgentToolResult<unknown>["content"],

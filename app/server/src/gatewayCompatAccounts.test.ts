@@ -3,6 +3,10 @@
  * Pandeck (`gatewayClientLink.ts`) through an enrolled relay to the gateway
  * edge, whose vault holds an OpenAI-compatible account's key, and on to a
  * fake compatible endpoint on loopback. Temp `HOME`, fake keys only.
+ *
+ * Task-1617 V-S3: the gateway page's adapter (`webAccounts`) over the same
+ * edge reaches that client the same way: one `accounts.changed` per save or
+ * removal, with the endpoint and never the key.
  */
 import assert from "node:assert/strict";
 import {
@@ -43,11 +47,11 @@ const { deleteRemoteAccount } = await import("./remoteLogins.ts");
 const { openAiCompatibleEndpointPath, readOpenAiCompatibleEndpoint } =
   await import("./openAiCompatibleAccounts.ts");
 const { compatProviderFeed } = await import("./piSdk/compatProviderFeed.ts");
-const { runOneShot } = await import("./harnesses/oneShot.ts");
-const { analyzeProviderError, runFailureFacts } =
-  await import("./providerErrors.ts");
+const { OneShotError, runOneShot } = await import("./harnesses/oneShot.ts");
+const { runFailureFacts } = await import("./providerErrors.ts");
 const { errorText } = await import("./errors.ts");
 const { startFakeCompatEndpoint } = await import("./test/gatewayFixtures.ts");
+const { webAccounts } = await import("./gatewayEdge.ts");
 type CompatSeen = import("./test/gatewayFixtures.ts").CompatSeen;
 
 const SENTINEL = "sk-SENTINEL-1610-aaaaaaaaaaaaaaaa";
@@ -312,8 +316,10 @@ interface Verdict {
   marker: boolean;
 }
 
-function verdictOf(message: string): Verdict {
-  const info = analyzeProviderError(message);
+function verdictOf({
+  message,
+  info,
+}: Awaited<ReturnType<typeof oneShotError>>): Verdict {
   const facts = runFailureFacts(info);
   return {
     status: info.statusCode,
@@ -324,7 +330,7 @@ function verdictOf(message: string): Verdict {
   };
 }
 
-async function oneShotError(profileId: string): Promise<string> {
+async function oneShotError(profileId: string) {
   try {
     await runOneShot({
       model: { provider: profileId, modelId: "fixture" },
@@ -336,7 +342,12 @@ async function oneShotError(profileId: string): Promise<string> {
       timeoutMessage: "The fixture timed out.",
     });
   } catch (err) {
-    return errorText(err);
+    assert.ok(err instanceof OneShotError, errorText(err));
+    assert.ok(
+      err.providerError,
+      "the one-shot should retain its provider classification",
+    );
+    return { message: err.message, info: err.providerError };
   }
   assert.fail("the one-shot should have failed");
 }
@@ -521,9 +532,11 @@ test("V3/V5/V7: create, edit, discover, run, scrub and remove a gateway-held com
   // V1c, client path: the same failures classify as the direct path's.
   for (const mode of ["chat-401-gzip", "chat-429-echo"] as const) {
     fake.state.mode = mode;
-    const message = await oneShotError(id);
+    const error = await oneShotError(id);
+    const { message } = error;
     assert.ok(!message.includes(SENTINEL), message);
-    const verdict = verdictOf(message);
+    const verdict = verdictOf(error);
+    assert.ok(!error.info.rawMessage.includes(SENTINEL));
     assert.deepEqual(verdict, direct.get(mode), `${mode}: ${message}`);
   }
 
@@ -869,4 +882,105 @@ test("F003: discovery and server runs share one server lease, including concurre
   await assert.rejects(r.link.serverAccess(id));
   await r.link.close();
   await assert.rejects(r.link.serverAccess(id));
+});
+
+test("Task-1617 V-S3: a page save, edit and removal reach a 1.9 peer and client mode as one accounts.changed each, never the key", async () => {
+  const endpoint = await startFakeCompatEndpoint(["fixture"], "never");
+  open.push(endpoint);
+  const c = await startClientMode({});
+  open.push(c.gateway, c.relay, c.link);
+  const raw19 = await rawClient(c.relay.socketPath, "gateway-client/1.9");
+  open.push(raw19);
+  const page = webAccounts(c.edge.userOperations);
+  /** The pushes since `from` that name `id`, once no more arrive. */
+  const settledPushes = async (from: number, id: string) => {
+    await vi.waitFor(() =>
+      assert.ok(
+        raw19.pushes.slice(from).some((p) => JSON.stringify(p).includes(id)),
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return raw19.pushes.slice(from) as Array<{
+      accounts: Array<{ id: string; endpoint?: Record<string, unknown> }>;
+    }>;
+  };
+
+  // A page create with a key: one push carrying the endpoint, not the key.
+  let from = raw19.pushes.length;
+  const { accountId: id } = await page.saveCompat("thasso", {
+    name: "Page LLM",
+    baseUrl: `${endpoint.baseUrl}/`,
+    apiKey: SENTINEL,
+    thinkingFormat: "qwen",
+  });
+  let pushes = await settledPushes(from, id);
+  assert.equal(pushes.length, 1);
+  assert.deepEqual(pushes[0]!.accounts.find((a) => a.id === id)?.endpoint, {
+    baseUrl: endpoint.baseUrl,
+    apiKeyConfigured: true,
+    thinkingFormat: "qwen",
+    models: [],
+    revision: 1,
+  });
+  // Client mode mirrors it as if Pandeck's Settings had made it.
+  await vi.waitFor(() =>
+    assert.equal(
+      profiles.credentialProfileSummaryById(id)?.endpoint?.baseUrl,
+      endpoint.baseUrl,
+    ),
+  );
+  const summary = profiles.credentialProfileSummaryById(id)!;
+  assert.equal(summary.provider, "openai-compatible");
+  assert.equal(summary.name, "Page LLM");
+  assert.equal(summary.endpoint?.apiKeyConfigured, true);
+  // PR1's interim step: the client's Test discovers the page-made account's
+  // models with the key the page stored.
+  const status = await remoteCompat.testRemoteCompatEndpoint(id);
+  assert.equal(status.ok, true, status.message);
+  assert.deepEqual(
+    status.models.map((m) => m.id),
+    ["fixture"],
+  );
+  const discovery = endpoint.seen.filter((s) => s.method === "GET");
+  assert.equal(discovery.length, 1);
+  assert.equal(discovery[0]!.authorization, `Bearer ${SENTINEL}`);
+
+  // A page edit: one push with the new thinking control.
+  from = raw19.pushes.length;
+  const revision = c.edge.userOperations
+    .compatAccounts("thasso")
+    .find((a) => a.id === id)!.endpoint.revision;
+  assert.deepEqual(
+    await page.saveCompat("thasso", { accountId: id, thinkingFormat: "none" }),
+    { accountId: id },
+  );
+  pushes = await settledPushes(from, id);
+  assert.equal(pushes.length, 1);
+  const edited = pushes[0]!.accounts.find((a) => a.id === id)?.endpoint;
+  assert.equal(edited?.thinkingFormat, "none");
+  assert.equal(edited?.apiKeyConfigured, true);
+  assert.equal(edited?.revision, revision + 1);
+  await vi.waitFor(() =>
+    assert.equal(
+      profiles.credentialProfileSummaryById(id)?.endpoint?.thinkingFormat,
+      "none",
+    ),
+  );
+
+  // A page removal: one push without it; client mode forgets it.
+  from = raw19.pushes.length;
+  page.remove("thasso", id);
+  await vi.waitFor(() => assert.ok(raw19.pushes.length > from));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(raw19.pushes.length, from + 1);
+  assert.ok(!JSON.stringify(raw19.pushes[from]).includes(id));
+  await vi.waitFor(() =>
+    assert.equal(profiles.credentialProfileById(id), undefined),
+  );
+  assert.ok(!(await raw19.list()).some((a) => a.id === id));
+
+  for (const push of raw19.pushes)
+    assert.ok(!JSON.stringify(push).includes(SENTINEL), "a push held the key");
+  for (const line of [...c.lines, ...c.linkLines])
+    assert.ok(!line.includes(SENTINEL), "a log line held the key");
 });

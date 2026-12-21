@@ -16,6 +16,25 @@ import {
   githubCiLocator,
   githubCiOutcomeLabel,
   githubCiWatchFields,
+  githubCommentAuthorsLabel,
+  GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_COMMENT_AUTHORS_LABEL,
+  GITHUB_PULL_REQUEST_COMMENT_RULES,
+  githubPullRequestCommentLocator,
+  githubPullRequestCommentMatchRefs,
+  githubPullRequestCommentWatchFields,
+  GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_RULES,
+  GITHUB_THREAD_REPLY_RULES,
+  GITHUB_THREAD_RESOLUTION_RULES,
+  GITHUB_WATCH_EVENT_LABEL,
+  githubReviewEventLabel,
+  githubReviewVerdictLabel,
+  githubReviewWatchFields,
+  githubThreadReplyMatchRefs,
+  githubThreadReplyWatchFields,
+  githubThreadResolutionMatchRef,
+  githubThreadResolutionWatchFields,
   githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
@@ -379,6 +398,25 @@ describe("githubWatchFields", () => {
     ).toMatchObject({ event: "reopened", start: "now" });
   });
 
+  it("sends a head change or conflict only from now, with a readable label", () => {
+    for (const event of ["headChanged", "conflict"] as const) {
+      expect(githubWatchFields({ ...draft, event })).toMatchObject({
+        source: "githubPullRequestState",
+        event,
+        start: "now",
+      });
+      expect(
+        githubWatchFields({ ...draft, event, start: "includeCurrent" }),
+      ).toEqual({
+        field: "start",
+        error:
+          "A head change or conflict only counts once a later check sees it.",
+      });
+    }
+    expect(GITHUB_WATCH_EVENT_LABEL.headChanged).toBe("Head commit changed");
+    expect(GITHUB_WATCH_EVENT_LABEL.conflict).toBe("Merge conflict");
+  });
+
   it("names a pull request as owner/repo#number", () => {
     expect(
       watchSourceLabel({
@@ -387,6 +425,405 @@ describe("githubWatchFields", () => {
         number: 7,
       }),
     ).toBe("acme/web#7");
+  });
+});
+
+describe("githubReviewWatchFields", () => {
+  const draft = {
+    repo: " acme/web.site ",
+    number: " 42 ",
+    event: "changesRequested" as const,
+  };
+
+  it("sends exactly owner/repo, a number and the event, always starting now", () => {
+    expect(githubReviewWatchFields(draft)).toEqual({
+      source: "githubPullRequestReview",
+      repo: "acme/web.site",
+      number: 42,
+      event: "changesRequested",
+      start: "now",
+    });
+  });
+
+  it("refuses links, paths and bad numbers", () => {
+    for (const [patch, field] of [
+      [{ repo: "https://github.com/acme/web" }, "repo"],
+      [{ repo: "acme/web/pull/42" }, "repo"],
+      [{ number: "#42" }, "number"],
+      [{ number: "042" }, "number"],
+      [{ number: "" }, "number"],
+    ] as const)
+      expect(githubReviewWatchFields({ ...draft, ...patch })).toMatchObject({
+        field,
+      });
+  });
+
+  it("labels the events, the observed verdicts and the source, and refuses unknown values", () => {
+    expect(GITHUB_REVIEW_EVENT_LABEL).toEqual({
+      submitted: "Review submitted",
+      approved: "Approval received",
+      changesRequested: "Changes requested",
+    });
+    expect(githubReviewEventLabel("approved")).toBe("Approval received");
+    expect(githubReviewEventLabel("toString")).toBeUndefined();
+    expect(
+      ["approved", "changesRequested", "commented", "dismissed", 1].map(
+        githubReviewVerdictLabel,
+      ),
+    ).toEqual([
+      "Approved",
+      "Changes requested",
+      "Reviewed",
+      undefined,
+      undefined,
+    ]);
+    expect(
+      watchSourceLabel({
+        kind: "githubPullRequestReview",
+        repo: "acme/web",
+        number: 7,
+      }),
+    ).toBe("Reviews acme/web#7");
+    for (const rule of ["other accounts", "inline-only", "final check"])
+      expect(GITHUB_REVIEW_RULES).toContain(rule);
+  });
+});
+
+describe("githubThreadReplyWatchFields", () => {
+  it("sends exactly the parsed repository, number and original comment, always starting now", () => {
+    expect(
+      githubThreadReplyWatchFields({
+        link: " https://github.com/acme/web.site/pull/42#discussion_r3520011234 ",
+      }),
+    ).toEqual({
+      source: "githubReviewThreadReply",
+      repo: "acme/web.site",
+      number: 42,
+      rootCommentId: 3_520_011_234,
+      start: "now",
+    });
+  });
+
+  it("refuses anything but the canonical link, on the link field", () => {
+    for (const link of [
+      "",
+      "acme/web#42",
+      "51",
+      "https://github.com/acme/web/pull/42",
+      "https://github.com/acme/web/pull/42#issuecomment-51",
+      "https://github.com/acme/web/pull/42/files#discussion_r51",
+      "https://github.com/acme/web/pull/042#discussion_r51",
+      "https://github.com/acme/web/pull/1000000000000#discussion_r51",
+      "http://github.com/acme/web/pull/42#discussion_r51",
+    ])
+      expect([link, githubThreadReplyWatchFields({ link })]).toEqual([
+        link,
+        { field: "link", error: expect.stringContaining("original comment") },
+      ]);
+  });
+
+  it("labels the source with its pull request and original comment, and states the rules", () => {
+    expect(
+      watchSourceLabel({
+        kind: "githubReviewThreadReply",
+        repo: "acme/web",
+        number: 7,
+        rootCommentId: 51,
+      }),
+    ).toBe("Discussion acme/web#7, comment 51");
+    // A damaged saved locator arrives as empty scalars and names nothing.
+    for (const damaged of [
+      { repo: "", number: 0, rootCommentId: 0 },
+      { repo: "acme/web", number: 7, rootCommentId: 0 },
+      { repo: "", number: 7, rootCommentId: 51 },
+    ])
+      expect(
+        watchSourceLabel({ kind: "githubReviewThreadReply", ...damaged }),
+      ).toBe("Discussion with an unreadable saved locator");
+    for (const rule of [
+      "direct replies",
+      "other accounts",
+      "your own",
+      "final check",
+    ])
+      expect(GITHUB_THREAD_REPLY_RULES).toContain(rule);
+  });
+});
+
+describe("githubThreadResolutionWatchFields", () => {
+  it("sends exactly the parsed repository, number and original comment, always starting now", () => {
+    expect(
+      githubThreadResolutionWatchFields({
+        link: " https://github.com/acme/web.site/pull/2147483647#discussion_r3520011234 ",
+      }),
+    ).toEqual({
+      source: "githubReviewThreadResolved",
+      repo: "acme/web.site",
+      number: 2_147_483_647,
+      rootCommentId: 3_520_011_234,
+      start: "now",
+    });
+  });
+
+  it("refuses anything but the canonical link, and a number GraphQL can't read, on the link field", () => {
+    for (const link of [
+      "",
+      "acme/web#42",
+      "https://github.com/acme/web/pull/42",
+      "https://github.com/acme/web/pull/42#issuecomment-51",
+      "https://github.com/acme/web/pull/42/files#discussion_r51",
+      "https://github.com/acme/web/pull/2147483648#discussion_r51",
+      "http://github.com/acme/web/pull/42#discussion_r51",
+    ])
+      expect([link, githubThreadResolutionWatchFields({ link })]).toEqual([
+        link,
+        { field: "link", error: expect.stringContaining("original comment") },
+      ]);
+  });
+
+  it("labels the source and states the rules", () => {
+    expect(
+      watchSourceLabel({
+        kind: "githubReviewThreadResolved",
+        repo: "acme/web",
+        number: 7,
+        rootCommentId: 51,
+      }),
+    ).toBe("Resolution of acme/web#7, comment 51");
+    for (const damaged of [
+      { repo: "", number: 0, rootCommentId: 0 },
+      { repo: "acme/web", number: 2_147_483_648, rootCommentId: 51 },
+      { repo: "acme/web", number: 7, rootCommentId: 0 },
+    ])
+      expect(
+        watchSourceLabel({ kind: "githubReviewThreadResolved", ...damaged }),
+      ).toBe("Discussion resolution with an unreadable saved locator");
+    for (const rule of [
+      "whoever resolved it",
+      "already resolved",
+      "can be missed",
+      "reopened",
+      "final check",
+    ])
+      expect(GITHUB_THREAD_RESOLUTION_RULES).toContain(rule);
+  });
+
+  it("links only an exact resolution ref with a count of one, never a mixed or reply match", () => {
+    const ref = {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+    } as const;
+    expect(
+      githubThreadResolutionMatchRef({ count: 1, threadResolution: ref }),
+    ).toEqual(ref);
+    for (const match of [
+      undefined,
+      null,
+      "x",
+      { count: 2, threadResolution: ref },
+      { threadResolution: ref },
+      { count: 1, threadResolution: [ref] },
+      { count: 1, threadResolution: { ...ref, threadId: "PRRT_x" } },
+      {
+        count: 1,
+        threadResolution: { ...ref, kind: "githubReviewThreadReply" },
+      },
+      { count: 1, threadResolution: { ...ref, rootCommentId: 0 } },
+      { count: 1, threadResolution: ref, threadReplies: [] },
+      { count: 1, threadResolution: ref, pullRequest: {} },
+    ])
+      expect([match, githubThreadResolutionMatchRef(match)]).toEqual([
+        match,
+        undefined,
+      ]);
+    expect(
+      githubThreadReplyMatchRefs({
+        count: 1,
+        threadReplies: [],
+        threadResolution: ref,
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe("githubPullRequestCommentWatchFields", () => {
+  const draft = {
+    repo: " acme/web ",
+    number: " 2147483647 ",
+    authors: "user" as const,
+    authorLogin: "  @Ada-Lovelace ",
+  };
+
+  it("sends the trimmed repository and number, the explicit filter and, for one user, the bare username with its case, always starting now", () => {
+    expect(githubPullRequestCommentWatchFields(draft)).toEqual({
+      source: "githubPullRequestComment",
+      repo: "acme/web",
+      number: 2_147_483_647,
+      authors: "user",
+      authorLogin: "Ada-Lovelace",
+      start: "now",
+    });
+    for (const authors of ["all", "bots"] as const)
+      expect(
+        githubPullRequestCommentWatchFields({ ...draft, authors }),
+      ).toEqual({
+        source: "githubPullRequestComment",
+        repo: "acme/web",
+        number: 2_147_483_647,
+        authors,
+        start: "now",
+      });
+  });
+
+  it("assumes no filter, strips only one @, and refuses each bad field in place", () => {
+    expect(
+      githubPullRequestCommentWatchFields({ ...draft, authors: "" }),
+    ).toEqual({ field: "authors", error: expect.any(String) });
+    for (const authorLogin of [
+      "",
+      "  ",
+      "@@ada",
+      "@",
+      "ada lovelace",
+      "https://github.com/ada",
+      "a".repeat(40),
+      "-ada",
+    ])
+      expect([
+        authorLogin,
+        githubPullRequestCommentWatchFields({ ...draft, authorLogin }),
+      ]).toEqual([
+        authorLogin,
+        { field: "authorLogin", error: expect.any(String) },
+      ]);
+    for (const repo of [
+      "",
+      "acme",
+      "https://github.com/acme/web",
+      "acme/web/pull/7",
+    ])
+      expect(
+        githubPullRequestCommentWatchFields({ ...draft, repo }),
+      ).toMatchObject({ field: "repo" });
+    for (const number of ["", "0", "07", "2147483648", "1.5", "-7", "#7"])
+      expect([
+        number,
+        githubPullRequestCommentWatchFields({ ...draft, number }),
+      ]).toEqual([number, { field: "number", error: expect.any(String) }]);
+  });
+
+  it("labels the source and the filter, and explains every filter and the rules", () => {
+    const source = {
+      kind: "githubPullRequestComment",
+      repo: "acme/web",
+      number: 7,
+    } as const;
+    expect(watchSourceLabel(source)).toBe("Comments on acme/web#7");
+    expect(githubPullRequestCommentLocator(source)).toBe("acme/web#7");
+    for (const damaged of [
+      { repo: "", number: 7 },
+      { repo: "acme/web", number: 2_147_483_648 },
+      { repo: "acme/web", number: 0 },
+    ]) {
+      expect(watchSourceLabel({ ...source, ...damaged })).toBe(
+        "Pull request comments with an unreadable saved locator",
+      );
+      expect(
+        githubPullRequestCommentLocator({ ...source, ...damaged }),
+      ).toBeUndefined();
+    }
+    expect(GITHUB_COMMENT_AUTHORS_LABEL).toEqual({
+      all: "Everyone",
+      bots: "Bots",
+      user: "One user",
+    });
+    expect(githubCommentAuthorsLabel({ authors: "all" })).toBe("Everyone");
+    expect(githubCommentAuthorsLabel({ authors: "bots" })).toBe("Bots");
+    expect(
+      githubCommentAuthorsLabel({ authors: "user", authorLogin: "Ada" }),
+    ).toBe("@Ada");
+    expect(
+      githubCommentAuthorsLabel({ authors: "user", authorLogin: "" }),
+    ).toBe("A user whose saved username is unreadable");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.all).toContain("your own included");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.all).toContain("Continuous");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.bots).toContain("GitHub itself");
+    expect(GITHUB_COMMENT_AUTHORS_HELP.user).toContain("rename");
+    for (const rule of [
+      "general comments",
+      "never inline review comments",
+      "already there",
+      "edits",
+      "final check",
+    ])
+      expect(GITHUB_PULL_REQUEST_COMMENT_RULES).toContain(rule);
+  });
+
+  it("links only exact comment refs a check writes, never a mixed, foreign or miscounted match", () => {
+    const ref = (commentId: number, createdAtMs = 1_000) =>
+      ({
+        kind: "githubPullRequestComment",
+        repo: "acme/web",
+        number: 7,
+        commentId,
+        createdAtMs,
+      }) as const;
+    const three = [ref(3, 1_000), ref(1, 2_000), ref(2, 2_000)];
+    expect(
+      githubPullRequestCommentMatchRefs({ count: 5, prComments: three }),
+    ).toEqual(three);
+    expect(
+      githubPullRequestCommentMatchRefs({ count: 1, prComments: [ref(9)] }),
+    ).toEqual([ref(9)]);
+    for (const match of [
+      undefined,
+      null,
+      "x",
+      { count: 2, prComments: [ref(9)] },
+      { count: 0, prComments: [] },
+      { count: 1001, prComments: three },
+      { count: 1, prComments: ref(9) },
+      { prComments: [ref(9)] },
+      { count: 2, prComments: [ref(2, 2_000), ref(1, 1_000)] },
+      { count: 2, prComments: [ref(1), ref(1)] },
+      { count: 1, prComments: [{ ...ref(9), body: "x" }] },
+      { count: 1, prComments: [{ ...ref(9), repo: "acme/../web" }] },
+      { count: 1, prComments: [{ ...ref(9), commentId: 0 }] },
+      { count: 1, prComments: [{ ...ref(9), createdAtMs: 1.5 }] },
+      { count: 2, prComments: [ref(1), { ...ref(2), number: 8 }] },
+      {
+        count: 1,
+        prComments: [{ ...ref(9), kind: "githubReviewThreadReply" }],
+      },
+      { count: 1, prComments: [ref(9)], threadReplies: [] },
+      { count: 1, prComments: [ref(9)], comments: [] },
+    ])
+      expect([match, githubPullRequestCommentMatchRefs(match)]).toEqual([
+        match,
+        undefined,
+      ]);
+    const thread = {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+    } as const;
+    expect(
+      githubThreadResolutionMatchRef({
+        count: 1,
+        threadResolution: thread,
+        prComments: [ref(9)],
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({
+        count: 1,
+        threadReplies: [],
+        prComments: [ref(9)],
+      }),
+    ).toBeUndefined();
   });
 });
 

@@ -59,12 +59,8 @@ import {
 } from "../lib/historyNav.ts";
 import { fileViewerPath } from "../hooks/useSessionRouting.ts";
 import { InlineDocumentEmbed } from "./InlineDocumentEmbed.tsx";
+import { CodeBlock } from "./common/CodeBlock.tsx";
 
-const CodeBlock = lazy(() =>
-  import("./common/CodeBlock.tsx").then((module) => ({
-    default: module.CodeBlock,
-  })),
-);
 const ChartBlock = lazy(() =>
   import("./common/ChartBlock.tsx").then((module) => ({
     default: module.ChartBlock,
@@ -170,7 +166,7 @@ const REMARK_MATH_OPTIONS = { singleDollarTextMath: false } as const;
 /**
  * KaTeX is 266 KB minified — several times the rest of this renderer — and most
  * messages hold no math, so it loads on FIRST SIGHT of a formula instead of
- * with this module (the same reason `CodeBlock` and `ChartBlock` are lazy).
+ * with this module (like Shiki and Chart.js).
  *
  * `remark-math` stays STATIC at 13 KB: it is what turns `$$…$$` into the marked
  * elements, and having it in the pipeline is also what makes detection exact.
@@ -450,7 +446,7 @@ const MarkdownRenderContext = createContext(EMPTY_RENDER_CONTEXT);
  * `components` map rebuilt per render hands React a new element TYPE for every
  * node — which is not a re-render but an unmount and remount: fresh DOM nodes,
  * so a `<pre>` loses the reader's horizontal scroll, a selection collapses, and
- * every lazily mounted `CodeBlock` re-runs Shiki. Keeping the types fixed is
+ * every mounted `CodeBlock` re-runs Shiki. Keeping the types fixed is
  * what makes a Markdown re-render a reconciliation instead of a rebuild; the
  * per-instance data these read comes from {@link MarkdownRenderContext}.
  */
@@ -817,13 +813,11 @@ function MarkdownCode({
   if (languageMatch || text.includes("\n")) {
     return (
       <div {...sourcePositionAttributes(_node, sourcePositions)}>
-        <Suspense fallback={<PlainCodeBlock code={text.replace(/\n$/, "")} />}>
-          <CodeBlock
-            code={text.replace(/\n$/, "")}
-            language={languageMatch?.[1]}
-            copyable
-          />
-        </Suspense>
+        <CodeBlock
+          code={text.replace(/\n$/, "")}
+          language={languageMatch?.[1]}
+          copyable
+        />
       </div>
     );
   }

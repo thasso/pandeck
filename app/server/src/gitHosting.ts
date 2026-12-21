@@ -36,10 +36,13 @@ import { getGithubToolConfig, githubConfigForRepo } from "./githubSettings.ts";
 import {
   GITHUB_WEB_BASE,
   githubCommitCiRead,
+  GithubGraphqlError,
+  GithubHttpError,
   githubGraphql,
   githubPrincipal,
   githubRateLimit,
   githubRequest,
+  rememberGithubLogin,
   type GithubApiConfig,
   type GithubRefChecksSummary,
   type GithubResponse,
@@ -56,6 +59,38 @@ import {
   parseGithubPullRequestLifecycle,
   type GithubPullRequestLifecycle,
 } from "./githubPullRequestLifecycle.ts";
+import {
+  GITHUB_REVIEW_PAGE_SIZE,
+  GithubReviewRefusal,
+  collectGithubReviews,
+  type GithubReview,
+  type GithubReviewPage,
+  type GithubReviewTarget,
+} from "./githubReviewEvidence.ts";
+import {
+  GithubReviewCommentRefusal,
+  collectGithubReviewComments,
+  type GithubReviewComment,
+} from "./githubReviewCommentEvidence.ts";
+import { REVIEW_THREAD_OF, WATCH_USER } from "./githubGraphqlDocuments.ts";
+import {
+  GithubThreadRefusal,
+  REVIEW_THREAD_ORIGINALS,
+  findGithubReviewThreadOfOriginal,
+  githubGraphqlData,
+  githubGraphqlDataOr,
+  githubGraphqlRateLimitedText,
+  githubReviewThreadResolution,
+  type GithubGraphqlRefuse,
+  type GithubThreadTarget,
+} from "./githubThreadResolutionEvidence.ts";
+import {
+  PULL_REQUEST_COMMENTS,
+  collectGithubPullRequestComments,
+  githubCommentRefuse,
+  githubUserAccountOf,
+  type GithubPullRequestComment,
+} from "./githubPullRequestCommentEvidence.ts";
 import {
   applyMarkReady,
   applyReviewThreadResolution,
@@ -122,6 +157,22 @@ import {
   resolveForgejoLogin,
 } from "./forgejoClient.ts";
 import { errorText } from "./errors.ts";
+import {
+  GITHUB_VIEWER_REVIEW_FIELDS,
+  githubViewerReview,
+  type GithubReviewConnection,
+  type GithubViewerReviewFields,
+} from "./githubViewerReview.ts";
+import {
+  FORGEJO_REVIEW_PAGE_SIZE,
+  forgejoViewerReviews,
+} from "./forgejoViewerReview.ts";
+import {
+  GITHUB_VIEWER_REPLY_FIELDS,
+  githubViewerReplies,
+  type GithubViewerReplyFields,
+  type ReadViewerReplies,
+} from "./githubViewerReplies.ts";
 
 /** The same ref verdict for the provider and agent-facing ref waits. */
 export function githubRefChecksVerdict(
@@ -560,6 +611,32 @@ export interface GitHostingProvider {
    */
   listOpenPullRequests(): Promise<HostedPullRequest[] | null>;
   /**
+   * OPTIONAL: re-read these pull requests directly, whatever their state, for
+   * followed ones the open list no longer names (`pullRequestFollows.ts`). At
+   * most {@link MAX_PULL_REQUEST_RECHECKS} numbers. A number missing from the
+   * answer could not be read — unknown, NEVER closed; a THROW means none could.
+   * Only an explicit state answers: one the provider did not state, or states
+   * in a way not known here, leaves the number unanswered. Once `signal`
+   * aborts, no further request starts. An open answer may also seed
+   * {@link openPullRequestAnnotation}.
+   */
+  readPullRequests?(
+    numbers: number[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Map<number, PullRequestRecheck>>;
+  /**
+   * OPTIONAL: replies to the authenticated user on pull requests they review
+   * (`githubViewerReplies.ts`), at most {@link MAX_VIEWER_REPLY_READS} per
+   * call in ONE provider request. Each request names the login it is for and
+   * the viewer's latest submitted review time; an answer read as another login
+   * is left out. A number missing from the answer is UNKNOWN; a THROW means
+   * none could be read. A provider without it (Forgejo) offers no evidence.
+   */
+  readViewerReplies?(
+    requests: ViewerRepliesRequest[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Map<number, ReadViewerReplies>>;
+  /**
    * OPTIONAL batched `findPullRequestForBranch` + `ciStatus` + (for an open
    * pull request) `pullRequestReview` for many branches of this repository in
    * ONE provider request, answered in request order. A provider without a
@@ -980,6 +1057,56 @@ interface OpenPullRequestAnnotation {
 
 /** Cap per repo: a browse list, not an archive. */
 const MAX_PULL_REQUESTS = 50;
+
+/**
+ * {@link GitHostingProvider.readPullRequests}' answer for one pull request:
+ * its state and the same list-shaped facts `listOpenPullRequests` gives.
+ */
+export interface PullRequestRecheck {
+  state: "open" | "merged" | "closed";
+  pull: HostedPullRequest;
+}
+
+/** Most pull requests one {@link GitHostingProvider.readPullRequests} call takes. */
+export const MAX_PULL_REQUEST_RECHECKS = 10;
+
+/** One pull request {@link GitHostingProvider.readViewerReplies} reads. */
+export interface ViewerRepliesRequest {
+  number: number;
+  /** The login "you" are; an answer read as anyone else is dropped. */
+  login: string;
+  /**
+   * Your latest submitted review time (`viewerReview.latest`): `null` = none,
+   * `undefined` = unknown.
+   */
+  reviewedAt: number | null | undefined;
+}
+
+/** Most pull requests one {@link GitHostingProvider.readViewerReplies} call takes. */
+export const MAX_VIEWER_REPLY_READS = 10;
+
+/**
+ * A re-read's lifecycle state, only when the provider stated it: `merged` set,
+ * or a known state. Anything else proves nothing — and a follow must never be
+ * retired on a guess (`pullRequestFollows.ts`).
+ */
+function recheckState(
+  state: unknown,
+  merged: unknown,
+): PullRequestRecheck["state"] | undefined {
+  if (merged === true || state === "MERGED") return "merged";
+  if (state === "open" || state === "OPEN") return "open";
+  if (state === "closed" || state === "CLOSED") return "closed";
+  return undefined;
+}
+
+/** Both a caller's cancellation and the provider's own, whichever is set. */
+function eitherSignal(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined,
+): AbortSignal | undefined {
+  return a && b ? AbortSignal.any([a, b]) : (a ?? b);
+}
 
 /**
  * What one branch's pull requests are, for a caller that must be able to say
@@ -1804,18 +1931,17 @@ function ciFromGithubRollup(
   );
 }
 
+/**
+ * Each reviewer's latest approval or change request. `id`, `commit` and
+ * `totalCount` are for the viewer's own standing review (`githubViewerReview.ts`).
+ */
 const GITHUB_REVIEW_FIELDS = `latestOpinionatedReviews(first: 100) {
-  nodes { state submittedAt author { __typename login } }
+  totalCount
+  nodes { id state submittedAt commit { oid } author { __typename login } }
 }`;
 
 interface GithubGraphqlReviews {
-  latestOpinionatedReviews?: {
-    nodes?: Array<{
-      state?: string;
-      submittedAt?: string | null;
-      author?: { __typename?: string; login?: string } | null;
-    } | null>;
-  };
+  latestOpinionatedReviews?: GithubReviewConnection;
 }
 
 function reviewFromGithubGraphql(
@@ -2004,7 +2130,8 @@ interface GithubRollupHolder {
   statusCheckRollup?: GithubRollup | null;
 }
 
-interface GithubOpenPull extends GithubGraphqlReviews {
+interface GithubOpenPull
+  extends GithubGraphqlReviews, GithubViewerReviewFields {
   number: number;
   title: string;
   url: string;
@@ -2034,21 +2161,46 @@ interface GithubOpenPull extends GithubGraphqlReviews {
   };
 }
 
+/** What the open list reads per pull request; a direct re-read reads the same. */
+const GITHUB_OPEN_PULL_FIELDS = `number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
+        author { login }
+        assignees(first: 20) { nodes { login } }
+        reviewRequests(first: 100) { totalCount nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug combinedSlug } } } }
+        ${GITHUB_REVIEW_FIELDS}
+        ${GITHUB_VIEWER_REVIEW_FIELDS}
+        commits(last: 1) { nodes { commit { oid ${GITHUB_ROLLUP_FIELDS} } } }`;
+
 const GITHUB_OPEN_PULLS_QUERY = `query($owner: String!, $name: String!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: ${MAX_PULL_REQUESTS}, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
-        number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
-        author { login }
-        assignees(first: 20) { nodes { login } }
-        reviewRequests(first: 100) { totalCount nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug combinedSlug } } } }
-        ${GITHUB_REVIEW_FIELDS}
-        commits(last: 1) { nodes { commit { oid ${GITHUB_ROLLUP_FIELDS} } } }
+        ${GITHUB_OPEN_PULL_FIELDS}
       }
     }
   }
 }`;
+
+/**
+ * Specific pull requests by number, one alias each, in ONE request. Numbers
+ * are validated positive integers before they are spliced in.
+ */
+function githubPullsByNumberQuery(numbers: number[]): string {
+  const aliases = numbers
+    .map(
+      (number) => `pr${number}: pullRequest(number: ${number}) {
+        state
+        ${GITHUB_OPEN_PULL_FIELDS}
+      }`,
+    )
+    .join("\n    ");
+  return `query($owner: String!, $name: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    ${aliases}
+  }
+}`;
+}
 
 /**
  * Per-repository annotations from the latest open-pull-request list, so the
@@ -2219,42 +2371,209 @@ async function githubOpenPullRequests(
       `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
     );
   const login = data.viewer?.login ?? null;
+  // Who "you" are for this token from now on: the inventory serves your review
+  // evidence only while it matches (`currentGithubViewerLogin`).
+  if (login) rememberGithubLogin(config, login);
   const pulls = requireGraphqlNodes(
     data.repository.pullRequests,
     "the open pull requests",
   );
   const byNumber = new Map<number, OpenPullRequestAnnotation>();
   for (const pull of pulls) {
-    const head = pull.commits?.nodes?.[0]?.commit;
-    // Only a rollup for the EXACT head annotates; anything else is unknown and
-    // the inventory reads it per pull request.
-    if (!pull.headRefOid || head?.oid !== pull.headRefOid) continue;
-    byNumber.set(pull.number, {
-      detail: {
-        number: pull.number,
-        state: "open",
-        merged: false,
-        // `UNKNOWN` is GitHub still computing it; never read as a conflict.
-        mergeable:
-          pull.mergeable === "MERGEABLE"
-            ? true
-            : pull.mergeable === "CONFLICTING"
-              ? false
-              : null,
-        draft: pull.isDraft === true,
-        headSha: pull.headRefOid,
-        headBranch: pull.headRefName ?? "",
-        baseBranch: pull.baseRefName ?? "",
-      },
-      ci: ciFromGithubRollup(
-        head.statusCheckRollup,
-        `${repoWebUrl}/commit/${pull.headRefOid}`,
-      ),
-      review: reviewFromGithubGraphql(pull),
-    });
+    const annotation = githubOpenPullAnnotation(pull, repoWebUrl);
+    if (annotation) byNumber.set(pull.number, annotation);
   }
   if (openPullAnnotationGeneration(key) === generation)
     openPullAnnotations.set(key, { at: Date.now(), byNumber });
+  return githubHostedPulls(config, ref, login, pulls, signal);
+}
+
+/**
+ * Specific pull requests by number, whatever their state, in ONE GraphQL
+ * request — the followed ones the open list stopped naming. Open answers also
+ * annotate (`openPullRequestAnnotation`), so the inventory reads them no
+ * further. GitHub fails the WHOLE query when one alias cannot be resolved (a
+ * deleted or transferred pull request), so a failed batch is retried one
+ * number at a time and only the numbers that still fail are left unanswered.
+ */
+async function githubPullRequestRechecks(
+  config: GithubApiConfig,
+  ref: RemoteRepoRef,
+  repoWebUrl: string,
+  numbers: number[],
+  signal: AbortSignal,
+  cancel?: AbortSignal,
+): Promise<Map<number, PullRequestRecheck>> {
+  const wanted = [
+    ...new Set(
+      numbers.filter((number) => Number.isInteger(number) && number > 0),
+    ),
+  ].slice(0, MAX_PULL_REQUEST_RECHECKS);
+  const out = new Map<number, PullRequestRecheck>();
+  if (!wanted.length) return out;
+  const read = async (batch: number[]): Promise<void> => {
+    const key = githubRepoKey(ref);
+    const generation = openPullAnnotationGeneration(key);
+    const data = await githubGraphql<{
+      viewer?: { login?: string };
+      repository?: Record<
+        string,
+        (GithubOpenPull & { state?: string }) | null
+      > | null;
+    }>(
+      config,
+      githubPullsByNumberQuery(batch),
+      { owner: ref.owner, name: ref.repo },
+      signal,
+    );
+    if (!data.repository)
+      throw new Error(
+        `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
+      );
+    const login = data.viewer?.login ?? null;
+    const pulls = batch.flatMap((number) => {
+      const pull = data.repository?.[`pr${number}`];
+      return pull && pull.number === number ? [pull] : [];
+    });
+    const hosted = await githubHostedPulls(config, ref, login, pulls, signal);
+    const annotations = new Map<number, OpenPullRequestAnnotation>();
+    pulls.forEach((pull, index) => {
+      const state = recheckState(pull.state, undefined);
+      if (!state) return;
+      out.set(pull.number, { state, pull: hosted[index]! });
+      if (state !== "open") return;
+      const annotation = githubOpenPullAnnotation(pull, repoWebUrl);
+      if (annotation) annotations.set(pull.number, annotation);
+    });
+    if (annotations.size && openPullAnnotationGeneration(key) === generation) {
+      const entry = openPullAnnotations.get(key);
+      if (entry && Date.now() - entry.at < OPEN_PULL_ANNOTATION_MS)
+        for (const [number, annotation] of annotations)
+          entry.byNumber.set(number, annotation);
+      else
+        openPullAnnotations.set(key, {
+          at: Date.now(),
+          byNumber: annotations,
+        });
+    }
+  };
+  try {
+    await read(wanted);
+  } catch (err) {
+    if (!(err instanceof GithubGraphqlError) || wanted.length === 1) throw err;
+    for (const number of wanted) {
+      if (cancel?.aborted) break;
+      await read([number]).catch(() => undefined);
+    }
+  }
+  return out;
+}
+
+/**
+ * Replies to you on up to {@link MAX_VIEWER_REPLY_READS} pull requests, one
+ * alias each, in ONE GraphQL request. Numbers are validated positive integers
+ * before they are spliced in. All or nothing: a failed request (one alias
+ * erroring included) throws, and the caller treats every number as unknown —
+ * no per-number fallback, so the cost stays one request per batch.
+ */
+async function githubViewerReplyReads(
+  config: GithubApiConfig,
+  ref: RemoteRepoRef,
+  requests: ViewerRepliesRequest[],
+  signal: AbortSignal,
+): Promise<Map<number, ReadViewerReplies>> {
+  const wanted = new Map<number, ViewerRepliesRequest>();
+  for (const request of requests)
+    if (Number.isInteger(request.number) && request.number > 0)
+      if (wanted.size < MAX_VIEWER_REPLY_READS)
+        wanted.set(request.number, request);
+  const out = new Map<number, ReadViewerReplies>();
+  if (!wanted.size) return out;
+  const aliases = [...wanted.keys()]
+    .map(
+      (number) => `pr${number}: pullRequest(number: ${number}) {
+        number
+        ${GITHUB_VIEWER_REPLY_FIELDS}
+      }`,
+    )
+    .join("\n    ");
+  const data = await githubGraphql<{
+    viewer?: { login?: string };
+    repository?: Record<
+      string,
+      (GithubViewerReplyFields & { number?: number }) | null
+    > | null;
+  }>(
+    config,
+    `query($owner: String!, $name: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    ${aliases}
+  }
+}`,
+    { owner: ref.owner, name: ref.repo },
+    signal,
+  );
+  if (!data.repository)
+    throw new Error(
+      `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
+    );
+  const login = data.viewer?.login;
+  if (login) rememberGithubLogin(config, login);
+  for (const [number, request] of wanted) {
+    // Read as someone else (the token or gateway account changed): nothing
+    // in it answers the "you" that asked.
+    if (!login || login.toLowerCase() !== request.login.toLowerCase()) continue;
+    const pull = data.repository[`pr${number}`];
+    if (!pull || pull.number !== number) continue;
+    const replies = githubViewerReplies(pull, login, request.reviewedAt);
+    if (replies) out.set(number, replies);
+  }
+  return out;
+}
+
+/** Detail, CI and review an open list entry already carries, or nothing. */
+function githubOpenPullAnnotation(
+  pull: GithubOpenPull,
+  repoWebUrl: string,
+): OpenPullRequestAnnotation | undefined {
+  const head = pull.commits?.nodes?.[0]?.commit;
+  // Only a rollup for the EXACT head annotates; anything else is unknown and
+  // the inventory reads it per pull request.
+  if (!pull.headRefOid || head?.oid !== pull.headRefOid) return undefined;
+  return {
+    detail: {
+      number: pull.number,
+      state: "open",
+      merged: false,
+      // `UNKNOWN` is GitHub still computing it; never read as a conflict.
+      mergeable:
+        pull.mergeable === "MERGEABLE"
+          ? true
+          : pull.mergeable === "CONFLICTING"
+            ? false
+            : null,
+      draft: pull.isDraft === true,
+      headSha: pull.headRefOid,
+      headBranch: pull.headRefName ?? "",
+      baseBranch: pull.baseRefName ?? "",
+    },
+    ci: ciFromGithubRollup(
+      head.statusCheckRollup,
+      `${repoWebUrl}/commit/${pull.headRefOid}`,
+    ),
+    review: reviewFromGithubGraphql(pull),
+  };
+}
+
+/** GraphQL pull requests as the list-shaped facts, in input order. */
+async function githubHostedPulls(
+  config: GithubApiConfig,
+  ref: RemoteRepoRef,
+  login: string | null,
+  pulls: GithubOpenPull[],
+  signal: AbortSignal,
+): Promise<HostedPullRequest[]> {
   const reviewRequested = new Set<number>();
   if (login)
     await Promise.all(
@@ -2316,6 +2635,7 @@ async function githubOpenPullRequests(
       : {}),
     ...(pull.isDraft === true ? { draft: true } : {}),
     ...updatedAtFragment(pull.updatedAt),
+    viewerReview: githubViewerReview(pull, login),
   }));
 }
 
@@ -2381,6 +2701,352 @@ export async function githubPullRequestLifecycle(
     repo: ref.repo,
     number: prNumber,
   });
+}
+
+/** How long one review page read may take, its gateway queue wait included. */
+const REVIEW_PAGE_READ_MS = 15_000;
+
+/** How a paged pull request evidence list is read. */
+interface GithubEvidenceListOptions {
+  accountId: number;
+  confirm: boolean;
+  signal?: AbortSignal;
+  answeredBy: (principal: string) => boolean;
+  dispatchGuard?: () => void;
+}
+
+/**
+ * The page reader and target of one paged evidence list of a pull request:
+ * `GET {path}` with `per_page=100` and the asked `page`, each page bounded on
+ * its own and guarded by `dispatchGuard` at its actual send, its principal
+ * checked by `answeredBy` (`wrongAccount` otherwise). Never a `Link` URL.
+ */
+function githubEvidencePages(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  list: "reviews" | "comments",
+  options: GithubEvidenceListOptions,
+  wrongAccount: () => Error,
+): {
+  readPage: (page: number) => Promise<GithubReviewPage>;
+  target: GithubReviewTarget;
+} {
+  const path = `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}/${list}`;
+  return {
+    readPage: async (page) => {
+      const signal = requestSignal(options.signal, REVIEW_PAGE_READ_MS);
+      const res = await githubRequest<unknown>(config, "GET", path, {
+        query: { per_page: GITHUB_REVIEW_PAGE_SIZE, page },
+        signal,
+        ...(options.dispatchGuard !== undefined
+          ? { dispatchGuard: options.dispatchGuard }
+          : {}),
+        answeredBy: options.answeredBy,
+      });
+      signal.throwIfAborted();
+      if (!options.answeredBy(res.principal)) throw wrongAccount();
+      return {
+        status: res.status,
+        data: res.data,
+        advertisesNext: res.nextLinked || res.nextUrl !== null,
+      };
+    },
+    target: {
+      apiBase: config.apiBaseUrl.replace(/\/$/, ""),
+      owner: ref.owner,
+      repo: ref.repo,
+      number: prNumber,
+      accountId: options.accountId,
+    },
+  };
+}
+
+/**
+ * One GitHub pull request's complete review list (`githubReviewEvidence.ts`)
+ * on `config`, with no fallback to another route, no other read and no tool
+ * tag: `GET /repos/{owner}/{repo}/pulls/{number}/reviews` with `per_page=100`
+ * and `page` counted from 1 here, never from a `Link`, one page at a time,
+ * each bounded on its own and guarded by `dispatchGuard` (`githubRequest`'s)
+ * at its actual send, so a failure, a refusal or a guard's throw leaves every
+ * later page unsent. With `confirm`, the full pages are read once more
+ * (`collectGithubReviews`). Each answer counts only when `answeredBy`
+ * accepts its principal (`githubAnswerIsFrom`) and the pages together prove
+ * the list of exactly this pull request, `accountId` telling the checking
+ * account's reviews from others'; otherwise a `GithubReviewRefusal`.
+ * `answeredBy` also sees every answer's principal as it arrives
+ * (`githubRequest`'s), an error or unparsable one included, and its refusal
+ * rejects with `GithubPrincipalChanged`. A provider failure THROWS as from
+ * `githubRequest`, an abort included, also one that fires as an answer
+ * arrives; a 404 is such a failure, never an empty list. An unchanged page
+ * may be served by the client's ETag revalidation under the same principal.
+ */
+export async function githubPullRequestReviews(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  options: GithubEvidenceListOptions,
+): Promise<GithubReview[]> {
+  const { readPage, target } = githubEvidencePages(
+    config,
+    ref,
+    prNumber,
+    "reviews",
+    options,
+    () => new GithubReviewRefusal("account"),
+  );
+  return collectGithubReviews(readPage, target, { confirm: options.confirm });
+}
+
+/**
+ * One GitHub pull request's complete inline review comment list
+ * (`githubReviewCommentEvidence.ts`) on `config`, read exactly as
+ * {@link githubPullRequestReviews} reads reviews, through
+ * `GET /repos/{owner}/{repo}/pulls/{number}/comments`: the same paging,
+ * per-page bound and guard, `confirm`, principal checks, failures and
+ * same-principal revalidation, refusing with a `GithubReviewCommentRefusal`.
+ * Through the gateway this route needs an edge whose allowlist holds
+ * `pulls.reviewComments`; an older edge refuses it, a failure as from
+ * `githubRequest`, never an empty list or another route.
+ */
+export async function githubPullRequestReviewComments(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  options: GithubEvidenceListOptions,
+): Promise<GithubReviewComment[]> {
+  const { readPage, target } = githubEvidencePages(
+    config,
+    ref,
+    prNumber,
+    "comments",
+    options,
+    () => new GithubReviewCommentRefusal("account"),
+  );
+  return collectGithubReviewComments(readPage, target, {
+    confirm: options.confirm,
+  });
+}
+
+/** How long one review discussion read may take, queue wait included. */
+const THREAD_READ_MS = 15_000;
+
+/** How one review discussion read is sent and checked. */
+interface GithubThreadReadOptions {
+  signal?: AbortSignal;
+  answeredBy: (principal: string) => boolean;
+  dispatchGuard?: () => void;
+}
+
+/** One whole GraphQL evidence answer: its body and rate evidence. */
+interface GithubGraphqlAnswer {
+  body: unknown;
+  /** The answer itself reported an exhausted GraphQL budget. */
+  exhausted: boolean;
+  /** A valid `Retry-After` the answer named, epoch ms. */
+  retryAt: number | undefined;
+}
+
+/**
+ * One guarded GraphQL evidence read: `POST /graphql` with exactly
+ * `document` and `variables`, bounded to 15 seconds including any gateway
+ * queue wait and the caller's own deadline, guarded by `dispatchGuard` at
+ * each actual send, never following a redirect and never kept. Only a whole
+ * `200` answer `answeredBy` accepts is returned; another account's is
+ * `refuse("account")`, another status `refuse("evidence")`, and a 403
+ * GitHub marked as a GraphQL rate limit `refuse("throttled")`.
+ */
+async function githubGraphqlEvidenceRead(
+  config: GithubApiConfig,
+  document: string,
+  variables: Record<string, unknown>,
+  options: GithubThreadReadOptions,
+  refuse: GithubGraphqlRefuse,
+): Promise<GithubGraphqlAnswer> {
+  const signal = requestSignal(options.signal, THREAD_READ_MS);
+  let res: GithubResponse<unknown>;
+  try {
+    res = await githubRequest<unknown>(config, "POST", "/graphql", {
+      body: { query: document, variables },
+      signal,
+      ...(options.dispatchGuard !== undefined
+        ? { dispatchGuard: options.dispatchGuard }
+        : {}),
+      answeredBy: options.answeredBy,
+      refuseRedirects: true,
+      rateLimitedRefusal: githubGraphqlRateLimitedText,
+    });
+  } catch (err) {
+    // A 403 GitHub marked as a GraphQL rate limit (an error of the
+    // `RATE_LIMITED` type or with a rate-limit message anywhere in the
+    // whole answer) or that reported an exhausted budget is a throttle,
+    // whatever its reset said; any other stays as thrown.
+    if (
+      err instanceof GithubHttpError &&
+      err.status === 403 &&
+      (err.rateExhausted || err.rateLimitedRefusal)
+    )
+      throw refuse("throttled", err.retryAt);
+    throw err;
+  }
+  signal.throwIfAborted();
+  if (!options.answeredBy(res.principal)) throw refuse("account");
+  if (res.status !== 200) throw refuse("evidence");
+  return {
+    body: res.data,
+    exhausted: res.rateExhausted === true,
+    retryAt: res.retryAt,
+  };
+}
+
+/**
+ * One guarded GraphQL read of a review discussion, sent and checked as
+ * {@link githubGraphqlEvidenceRead} sends it. Its `data` counts only for a
+ * whole answer without `errors` (`githubGraphqlData`: a rate-limit error is
+ * `throttled`, with the answer's own valid `Retry-After`); every refusal is
+ * a `GithubThreadRefusal`.
+ */
+async function githubThreadRead(
+  config: GithubApiConfig,
+  document: string,
+  variables: Record<string, unknown>,
+  options: GithubThreadReadOptions,
+): Promise<Record<string, unknown>> {
+  const answer = await githubGraphqlEvidenceRead(
+    config,
+    document,
+    variables,
+    options,
+    (kind, retryAt) => new GithubThreadRefusal(kind, retryAt),
+  );
+  return githubGraphqlData(answer.body, answer.exhausted, answer.retryAt);
+}
+
+/**
+ * The node ID of the review thread one original inline comment opens on a
+ * GitHub pull request (`githubThreadResolutionEvidence.ts`), on `config`
+ * with no fallback to another route, no other read and no tool tag: the
+ * repository read `REVIEW_THREAD_ORIGINALS` with exactly `owner`, `name`,
+ * the proven `number` and `after`, one page after another (at most ten),
+ * each as {@link githubThreadRead} sends it, so a failure, a refusal or a
+ * guard's throw leaves every later page unsent. `target` is what the
+ * caller's lifecycle read proved: every page must name that pull request
+ * number and node ID. For a Watch's creation only; a refusal is a
+ * `GithubThreadRefusal`, a provider failure THROWS as from `githubRequest`.
+ */
+export async function githubReviewThreadOfOriginal(
+  config: GithubApiConfig,
+  target: GithubThreadTarget,
+  rootCommentId: number,
+  options: GithubThreadReadOptions,
+): Promise<string> {
+  return findGithubReviewThreadOfOriginal(
+    (after) =>
+      githubThreadRead(
+        config,
+        REVIEW_THREAD_ORIGINALS,
+        {
+          owner: target.owner,
+          name: target.repo,
+          number: target.number,
+          after,
+        },
+        options,
+      ),
+    target,
+    rootCommentId,
+  );
+}
+
+/**
+ * Whether one review thread of a GitHub pull request is resolved: the exact
+ * `REVIEW_THREAD_OF` node read with exactly `{id}`, sent and checked as
+ * {@link githubThreadRead} sends it, the node required to be that thread of
+ * that pull request with a literal boolean
+ * (`githubReviewThreadResolution`). No other route, read or tool tag; a
+ * refusal is a `GithubThreadRefusal`, a provider failure THROWS as from
+ * `githubRequest`.
+ */
+export async function githubReviewThreadResolved(
+  config: GithubApiConfig,
+  target: Pick<GithubThreadTarget, "owner" | "repo" | "number">,
+  threadId: string,
+  options: GithubThreadReadOptions,
+): Promise<boolean> {
+  const data = await githubThreadRead(
+    config,
+    REVIEW_THREAD_OF,
+    { id: threadId },
+    options,
+  );
+  return githubReviewThreadResolution(data, target, threadId);
+}
+
+/**
+ * Every general comment of a GitHub pull request
+ * (`githubPullRequestCommentEvidence.ts`), on `config` with no fallback to
+ * another route, no other read and no tool tag: the repository read
+ * `PULL_REQUEST_COMMENTS` with exactly `owner`, `name`, the proven `number`
+ * and `after`, one page after another (at most ten), each as
+ * {@link githubGraphqlEvidenceRead} sends it, so a failure, a refusal or a
+ * guard's throw leaves every later page unsent. `target` is what the
+ * caller's lifecycle read proved: every page must name that pull request
+ * number and node ID. A page with `errors` counts for nothing. A refusal is
+ * a `GithubCommentRefusal`, a provider failure THROWS as from
+ * `githubRequest`.
+ */
+export async function githubPullRequestComments(
+  config: GithubApiConfig,
+  target: GithubThreadTarget,
+  options: GithubThreadReadOptions,
+): Promise<GithubPullRequestComment[]> {
+  return collectGithubPullRequestComments(async (after) => {
+    const answer = await githubGraphqlEvidenceRead(
+      config,
+      PULL_REQUEST_COMMENTS,
+      { owner: target.owner, name: target.repo, number: target.number, after },
+      options,
+      githubCommentRefuse,
+    );
+    return githubGraphqlDataOr(
+      answer.body,
+      answer.exhausted,
+      answer.retryAt,
+      githubCommentRefuse,
+    );
+  }, target);
+}
+
+/**
+ * The numeric account ID of the GitHub user `login` names, never
+ * `selfAccountId`: the exact `WATCH_USER` read with exactly `{login}`, sent
+ * and checked as {@link githubGraphqlEvidenceRead} sends it
+ * (`githubUserAccountOf`). No other route, read, cache or tool tag; a
+ * refusal is a `GithubCommentRefusal`, a provider failure THROWS as from
+ * `githubRequest`. Through the gateway this read needs an edge whose
+ * allowlist holds `graphql.watchUser`; an older edge refuses it, a failure
+ * as from `githubRequest`, never a broader read.
+ */
+export async function githubUserAccountId(
+  config: GithubApiConfig,
+  login: string,
+  selfAccountId: number,
+  options: GithubThreadReadOptions,
+): Promise<number> {
+  const answer = await githubGraphqlEvidenceRead(
+    config,
+    WATCH_USER,
+    { login },
+    options,
+    githubCommentRefuse,
+  );
+  return githubUserAccountOf(
+    answer.body,
+    answer.exhausted,
+    answer.retryAt,
+    login,
+    selfAccountId,
+  );
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */
@@ -2966,6 +3632,24 @@ function githubProvider(
     },
     listOpenPullRequests() {
       return githubOpenPullRequests(config, ref, repoWebUrl, signal());
+    },
+    readViewerReplies(requests, options) {
+      return githubViewerReplyReads(
+        config,
+        ref,
+        requests,
+        requestSignal(eitherSignal(parentSignal, options?.signal)),
+      );
+    },
+    readPullRequests(numbers, options) {
+      return githubPullRequestRechecks(
+        config,
+        ref,
+        repoWebUrl,
+        numbers,
+        requestSignal(eitherSignal(parentSignal, options?.signal)),
+        options?.signal,
+      );
     },
     rateLimit() {
       return githubRateLimit(config);
@@ -3763,37 +4447,119 @@ function forgejoProvider(
       const pulls = requireData(res, "pull requests");
       if (!Array.isArray(pulls)) return null;
       const myTeams = await forgejoViewerTeams(config, signal());
-      return pulls.map((pull) => ({
-        number: pull.number,
-        url: pull.html_url,
-        title: pull.title,
-        headBranch: pull.head?.ref ?? "",
-        baseBranch: pull.base?.ref ?? "",
-        ...(pull.user?.login ? { author: pull.user.login } : {}),
-        mine: Boolean(login) && pull.user?.login === login,
-        reviewRequested:
-          Boolean(login) &&
-          (pull.requested_reviewers ?? []).some((r) => r?.login === login),
-        ...(login && (pull.assignees ?? []).some((a) => a?.login === login)
-          ? { assignedToMe: true }
-          : {}),
-        ...(myTeams
-          ? {
-              teamReviewRequests: (pull.requested_reviewers_teams ?? [])
-                .filter(
-                  (team) =>
-                    typeof team?.id === "number" &&
-                    myTeams.has(team.id) &&
-                    team.name,
-                )
-                .map((team) => team.name!),
-            }
-          : {}),
-        ...(pull.draft === true || /^(?:WIP:|\[WIP\])/i.test(pull.title)
-          ? { draft: true }
-          : {}),
-        ...updatedAtFragment(pull.updated_at),
-      }));
+      const hosted = pulls.map((pull) =>
+        forgejoHostedPull(pull, login, myTeams),
+      );
+      if (!login) return hosted;
+      // Your reviews are not on the list: read them per pull request, within
+      // the sweep's budget (`forgejoViewerReview.ts`). Your own pull requests
+      // are skipped — nothing reads your review of those.
+      const reviews = await forgejoViewerReviews(
+        pulls
+          .filter((pull) => pull.user?.login !== login)
+          .map((pull) => ({
+            number: pull.number,
+            ...(pull.head?.sha ? { headSha: pull.head.sha } : {}),
+            ...(pull.updated_at ? { updatedAt: pull.updated_at } : {}),
+          })),
+        {
+          repository: `${ref.owner}/${ref.repo}`,
+          login,
+          principal: forgejoPrincipal(config),
+          readPage: (number, page, sweepSignal) =>
+            forgejoRequest<unknown>(
+              config,
+              "GET",
+              `${repoApi}/pulls/${number}/reviews`,
+              {
+                query: { page, limit: FORGEJO_REVIEW_PAGE_SIZE },
+                signal: requestSignal(sweepSignal),
+              },
+            ),
+          ...(parentSignal ? { signal: parentSignal } : {}),
+        },
+      );
+      parentSignal?.throwIfAborted();
+      return hosted.map((pull) => {
+        const viewerReview = reviews.get(pull.number);
+        return viewerReview ? { ...pull, viewerReview } : pull;
+      });
     },
+    async readPullRequests(numbers, options) {
+      // One REST read per pull request, one at a time: the caller already
+      // bounds how many rechecks run at once across repositories, and its
+      // cancellation stops the loop before the next request.
+      const cancel = options?.signal;
+      const readSignal = () =>
+        requestSignal(eitherSignal(parentSignal, cancel));
+      const wanted = [
+        ...new Set(
+          numbers.filter((number) => Number.isInteger(number) && number > 0),
+        ),
+      ].slice(0, MAX_PULL_REQUEST_RECHECKS);
+      const out = new Map<number, PullRequestRecheck>();
+      if (!wanted.length) return out;
+      const login = await resolveForgejoLogin(config, readSignal());
+      const myTeams = await forgejoViewerTeams(config, readSignal());
+      for (const number of wanted) {
+        if (cancel?.aborted) break;
+        const pull = await forgejoRequest<ForgejoPull>(
+          config,
+          "GET",
+          `${repoApi}/pulls/${number}`,
+          { signal: readSignal() },
+        ).then(
+          (res) => res.data,
+          () => undefined,
+        );
+        if (!pull || pull.number !== number) continue;
+        const state = recheckState(pull.state, pull.merged);
+        if (!state) continue;
+        out.set(number, {
+          state,
+          pull: forgejoHostedPull(pull, login, myTeams),
+        });
+      }
+      return out;
+    },
+  };
+}
+
+/** One Forgejo pull request as the list-shaped facts. */
+function forgejoHostedPull(
+  pull: ForgejoPull,
+  login: string | null | undefined,
+  myTeams: Set<number> | null,
+): HostedPullRequest {
+  return {
+    number: pull.number,
+    url: pull.html_url,
+    title: pull.title,
+    headBranch: pull.head?.ref ?? "",
+    baseBranch: pull.base?.ref ?? "",
+    ...(pull.user?.login ? { author: pull.user.login } : {}),
+    mine: Boolean(login) && pull.user?.login === login,
+    reviewRequested:
+      Boolean(login) &&
+      (pull.requested_reviewers ?? []).some((r) => r?.login === login),
+    ...(login && (pull.assignees ?? []).some((a) => a?.login === login)
+      ? { assignedToMe: true }
+      : {}),
+    ...(myTeams
+      ? {
+          teamReviewRequests: (pull.requested_reviewers_teams ?? [])
+            .filter(
+              (team) =>
+                typeof team?.id === "number" &&
+                myTeams.has(team.id) &&
+                team.name,
+            )
+            .map((team) => team.name!),
+        }
+      : {}),
+    ...(pull.draft === true || /^(?:WIP:|\[WIP\])/i.test(pull.title)
+      ? { draft: true }
+      : {}),
+    ...updatedAtFragment(pull.updated_at),
   };
 }

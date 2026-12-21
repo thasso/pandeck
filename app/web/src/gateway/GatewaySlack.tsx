@@ -42,6 +42,7 @@ import type { LoadState } from "../lib/loadState.ts";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { goTo } from "./navigate.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 export interface GatewaySlackProps {
   status: LoadState<GatewayUiSlack>;
@@ -72,8 +73,7 @@ const CONNECT_TEXT: Record<GatewayUiSlackConnectCode, string> = {
     "This gateway is not set up to finish Slack sign-ins. Ask its operator.",
   vault_locked:
     "The gateway's vault is locked, so the sign-in could not be kept. Ask its operator to unlock it.",
-  vault_unavailable:
-    "The gateway's vault did not answer, so the sign-in may not have been kept. Reload the page to see the connection.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   busy: "Another change to this connection was still running. Sign in with Slack again.",
   tools_unavailable: "This gateway does not run the Slack tools.",
   signed_out:
@@ -98,7 +98,7 @@ const PROBLEM_TEXT: Record<GatewayUiSlackProblem, string> = {
 /** Fixed text per refusal; nothing from the gateway's answer is shown. */
 const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
   vault_locked: "The gateway's vault is locked. Ask its operator to unlock it.",
-  vault_unavailable: "The gateway's vault did not answer. Try again.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   tools_unavailable: "This gateway does not run the Slack tools.",
   integration_busy:
     "Another change to this connection is still running. Try again.",
@@ -131,7 +131,7 @@ const PASTE_REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
     "This token belongs to a different Slack workspace than this gateway's. Paste a token for its workspace.",
   integration_unreachable: "Slack could not be reached. Try again.",
   vault_locked: "The gateway's vault is locked. Ask its operator to unlock it.",
-  vault_unavailable: "The gateway's vault did not answer. Try again.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   vault_unsealed:
     "This gateway's vault does not seal credentials, so it keeps no Slack token. Ask its operator.",
   integration_busy:

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
+  backEntryHref,
   canGoBack,
   canGoForward,
   closeDocument,
@@ -25,6 +26,8 @@ import {
  */
 describe("historyNav", () => {
   beforeEach(() => {
+    // Traversal goes through `history.go`, which the Close tests stub.
+    vi.restoreAllMocks();
     resetHistoryNavForTests();
     window.sessionStorage.clear();
     window.history.replaceState(null, "", "/");
@@ -98,11 +101,37 @@ describe("historyNav", () => {
 
     await goBack();
     expect(currentDocumentScroll()).toEqual({ top: 240, left: 18 });
-    await new Promise<void>((resolve) => {
-      window.addEventListener("popstate", () => resolve(), { once: true });
-      goForward();
-    });
+    await goForward();
     expect(currentDocumentScroll()).toEqual({ top: 80, left: 0 });
+  });
+
+  test("remembers where Back leads, and forgets entries a push replaced", () => {
+    replaceEntry("/sessions/s1?tab=chat");
+    expect(backEntryHref()).toBeUndefined();
+    pushEntry("/tasks");
+    expect(backEntryHref()).toBe("/sessions/s1?tab=chat");
+    pushDocumentEntry("/files/a.md#L2");
+    expect(backEntryHref()).toBe("/tasks");
+    replaceEntry("/files/a.md#L9");
+    expect(backEntryHref()).toBe("/tasks");
+  });
+
+  test("keeps Back's destination across a reload", () => {
+    pushEntry("/tasks");
+    pushEntry("/tasks/7");
+    resetHistoryNavForTests();
+    initHistoryNav();
+    expect(backEntryHref()).toBe("/tasks");
+  });
+
+  test("learns an entry's href again when traversal lands on it", async () => {
+    pushEntry("/tasks");
+    pushEntry("/tasks/7");
+    await goBack();
+    expect(backEntryHref()).toBe("/");
+    expect(canGoForward()).toBe(true);
+    await goForward();
+    expect(backEntryHref()).toBe("/tasks");
   });
 
   test("a deep-linked document closes to its deterministic fallback", () => {

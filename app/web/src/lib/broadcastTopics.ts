@@ -117,8 +117,8 @@ export interface TopicSurface {
  * subscribe to the skills library while they render its loaded/unloaded list,
  * as does a session route whose composer offers frozen skills as `/<name>`,
  * and to Worktrees while they list the worktrees the session's spawn tree owns.
- * Initiatives are held by the Projects browser, whose top group lists them, and
- * by their own pages, which add Tasks and Projects for the live map.
+ * The Sessions browser holds Initiatives for its session markers. Initiative
+ * pages hold them too and add Tasks and Projects for the live map.
  */
 export function topicsForSurface({
   sidebarVisible,
@@ -146,8 +146,15 @@ export function topicsForSurface({
   // inbox, routing), so every connection subscribes at socket open. Schedules
   // are held everywhere too: the session inspector and the header badge filter
   // that one list (`docs/schedules.md`). Watches likewise: the inspector and
-  // the header chip filter it (`docs/watches.md`).
-  const topics = new Set<BroadcastTopic>(["sessions", "schedules", "watches"]);
+  // the header chip filter it (`docs/watches.md`). Review jobs too: a job
+  // settling while its pull request is off screen owes a toast, and the list
+  // is small (`docs/pull-requests.md`, "Start review").
+  const topics = new Set<BroadcastTopic>([
+    "sessions",
+    "schedules",
+    "watches",
+    "pullRequestReviewJobs",
+  ]);
   const shownSection = sidebarVisible ? sidebarSection : null;
 
   const taskSurface = shownSection === "tasks" || routeName === "tasks";
@@ -176,13 +183,10 @@ export function topicsForSurface({
     topics.add("worktrees");
   }
   if (projectBrowser || projectIndexSurface) topics.add("projects");
-  // Initiatives are the group at the top of the Projects browser, and their
-  // pages read them. One Initiative's page also reads the Tasks topic, which
-  // recolours a node the moment a member's status moves, and Projects, which
-  // names each lane's Project. It reads no Worktree projection.
-  const initiativeSurface = routeName === "initiatives";
-  if (projectBrowser || initiativeSurface) topics.add("initiatives");
-  if (initiativeSurface) {
+  // The Initiative routes hold their own list. The map recolours a node from
+  // Tasks and names each lane's Project. Neither route needs Worktrees.
+  if (routeName === "initiatives") {
+    topics.add("initiatives");
     topics.add("tasks");
     topics.add("projects");
     // The selected Task's detail lists its Workflow Runs, as on its own page.

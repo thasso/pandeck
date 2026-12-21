@@ -15,8 +15,14 @@ import {
 import {
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
+  isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   jiraSiteOf,
+  mergedBuildWatchTarget,
+  parseGithubReviewCommentLink,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
@@ -25,9 +31,21 @@ import {
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
   type GithubCiWatchTarget,
+  type GithubPullRequestCommentAuthors,
+  type GithubPullRequestCommentEventRef,
+  type GithubPullRequestCommentWatchCreate,
+  type GithubPullRequestCommentWatchSource,
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchEvent,
   type GithubPullRequestWatchSource,
+  type GithubReviewThreadReplyEventRef,
+  type GithubReviewThreadReplyWatchCreate,
+  type GithubReviewThreadReplyWatchSource,
+  type GithubReviewThreadResolutionEventRef,
+  type GithubReviewThreadResolvedWatchCreate,
+  type GithubReviewVerdict,
+  type GithubReviewWatchCreate,
+  type GithubReviewWatchEvent,
   type SlackWatchCreate,
   type WatchCommand,
   type WatchDelivery,
@@ -83,6 +101,8 @@ export const GITHUB_WATCH_EVENT_LABEL: Record<
   merged: "Merged",
   closed: "Closed without merging",
   reopened: "Reopened",
+  headChanged: "Head commit changed",
+  conflict: "Merge conflict",
 };
 
 /** `owner/repo#number`, as the Watch surfaces name a pull request. */
@@ -103,6 +123,62 @@ const CI_OUTCOME_LABEL: Record<GithubCiEventRef["outcome"], string> = {
   failure: "Finished with a failure",
   success: "All checks passed",
 };
+
+export const GITHUB_REVIEW_EVENT_LABEL: Record<GithubReviewWatchEvent, string> =
+  {
+    submitted: "Review submitted",
+    approved: "Approval received",
+    changesRequested: "Changes requested",
+  };
+
+/** What each review event is for, as the create form and approval say. */
+export const GITHUB_REVIEW_EVENT_HELP: Record<GithubReviewWatchEvent, string> =
+  {
+    submitted:
+      "Continue when a reviewer submits their review: an approval, a change request or a review with a written summary.",
+    approved: "Prepare the next step once approved.",
+    changesRequested: "Address requested changes when they arrive.",
+  };
+
+/**
+ * The rules every review Watch surface states (`docs/watches.md`): other
+ * accounts only, new reviews only, inline comments excluded, final check.
+ */
+export const GITHUB_REVIEW_RULES =
+  "Only reviews by other accounts than the connected one count, each the first time a check sees it; reviews already on the pull request don’t. An inline-only comment isn’t a review: watch its thread separately. GitHub is checked about every five minutes. After a merge or close, one final check still counts a review it finds, then the Watch ends.";
+
+const REVIEW_VERDICT_LABEL: Record<GithubReviewVerdict, string> = {
+  approved: "Approved",
+  changesRequested: "Changes requested",
+  commented: "Reviewed",
+};
+
+/** A review event's label, only for the event string itself. */
+export function githubReviewEventLabel(event: unknown): string | undefined {
+  return typeof event === "string" &&
+    Object.hasOwn(GITHUB_REVIEW_EVENT_LABEL, event)
+    ? GITHUB_REVIEW_EVENT_LABEL[event as GithubReviewWatchEvent]
+    : undefined;
+}
+
+/** What a matched review showed when first seen, only for a known verdict. */
+export function githubReviewVerdictLabel(verdict: unknown): string | undefined {
+  return typeof verdict === "string" &&
+    Object.hasOwn(REVIEW_VERDICT_LABEL, verdict)
+    ? REVIEW_VERDICT_LABEL[verdict as GithubReviewVerdict]
+    : undefined;
+}
+
+/**
+ * A pull request event's label, only for the event string itself: an
+ * imported origin's event is never coerced to a property key.
+ */
+export function githubWatchEventLabel(event: unknown): string | undefined {
+  return typeof event === "string" &&
+    Object.hasOwn(GITHUB_WATCH_EVENT_LABEL, event)
+    ? GITHUB_WATCH_EVENT_LABEL[event as GithubPullRequestWatchEvent]
+    : undefined;
+}
 
 /** What a CI match saw, saying whether every check had finished. */
 export function githubCiOutcomeLabel(outcome: unknown): string | undefined {
@@ -133,6 +209,26 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
   if (source.kind === "githubPullRequestState")
     return githubWatchLocator(source);
   if (source.kind === "githubCi") return `CI ${githubCiLocator(source)}`;
+  if (source.kind === "githubPullRequestReview")
+    return `Reviews ${githubWatchLocator(source)}`;
+  if (source.kind === "githubReviewThreadReply") {
+    const locator = githubThreadReplyLocator(source);
+    return locator
+      ? `Discussion ${locator}`
+      : "Discussion with an unreadable saved locator";
+  }
+  if (source.kind === "githubReviewThreadResolved") {
+    const locator = githubThreadResolutionLocator(source);
+    return locator
+      ? `Resolution of ${locator}`
+      : "Discussion resolution with an unreadable saved locator";
+  }
+  if (source.kind === "githubPullRequestComment") {
+    const locator = githubPullRequestCommentLocator(source);
+    return locator
+      ? `Comments on ${locator}`
+      : "Pull request comments with an unreadable saved locator";
+  }
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -305,12 +401,48 @@ export function watchAuthorFields(
 }
 
 /**
+ * **Watch the resulting build** on a confirmed managed GitHub merge card:
+ * the pull request the form shows. The server reads the card again and asks
+ * GitHub which commit landed; nothing here names a commit.
+ */
+export interface WatchMergedBuildSeed {
+  kind: "githubMergedBuild";
+  sessionId: string;
+  approvalId: string;
+  repo: string;
+  number: number;
+}
+
+/** The seed a merge card offers, by the same rule the server applies. */
+export function watchMergedBuildSeed(
+  card: ApprovalCard,
+): WatchMergedBuildSeed | undefined {
+  const target = mergedBuildWatchTarget(card);
+  if (!target) return undefined;
+  return {
+    kind: "githubMergedBuild",
+    sessionId: target.sessionId,
+    approvalId: target.approvalId,
+    repo: target.repo,
+    number: target.number,
+  };
+}
+
+/** The merged-build form's default expiry: a day after it opens. */
+export const MERGED_BUILD_EXPIRY_MS = 24 * 60 * 60_000;
+
+/** What a Watch shortcut on a card opens its create form with. */
+export type WatchShortcutSeed = WatchReplySeed | WatchMergedBuildSeed;
+
+/**
  * A chat that can create Watches for its session: the only place a Jira
- * card's **Watch for replies** appears, and only on that session's cards.
+ * card's **Watch for replies** and a merge card's **Watch the resulting
+ * build** appear, and only on that session's cards.
  */
 export interface WatchRepliesOffer {
   sessionId: string;
   open: (seed: WatchReplySeed) => void;
+  openMergedBuild: (seed: WatchMergedBuildSeed) => void;
 }
 
 /** The Slack fields of the create form, as typed. */
@@ -397,11 +529,13 @@ export function githubWatchFields(
     };
   if (!isGithubWatchNumber(number))
     return { field: "number", error: "Enter the pull request number." };
-  if (draft.event === "reopened" && draft.start === "includeCurrent")
+  if (!githubWatchStartAllowed(draft.event, draft.start))
     return {
       field: "start",
       error:
-        "A reopen only counts after the Watch sees the pull request closed.",
+        draft.event === "reopened"
+          ? "A reopen only counts after the Watch sees the pull request closed."
+          : "A head change or conflict only counts once a later check sees it.",
     };
   return {
     source: "githubPullRequestState",
@@ -464,4 +598,505 @@ export function githubCiWatchFields(
   if (!isGithubWatchNumber(number))
     return { field: "number", error: "Enter the pull request number." };
   return { ...settings, number };
+}
+
+/** The GitHub review fields of the create form, as typed. */
+export interface GithubReviewWatchDraft {
+  repo: string;
+  number: string;
+  event: GithubReviewWatchEvent;
+}
+
+/**
+ * The review create fields a draft gives, or the first field that can't be
+ * sent and why. Exactly `owner/repo` and a number; the start is always now.
+ */
+export function githubReviewWatchFields(
+  draft: GithubReviewWatchDraft,
+):
+  | Pick<
+      GithubReviewWatchCreate,
+      "source" | "repo" | "number" | "event" | "start"
+    >
+  | { error: string; field: "repo" | "number" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,15}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubWatchNumber(number))
+    return { field: "number", error: "Enter the pull request number." };
+  return {
+    source: "githubPullRequestReview",
+    repo,
+    number,
+    event: draft.event,
+    start: "now",
+  };
+}
+
+/**
+ * The rules every review discussion Watch surface states
+ * (`docs/watches.md`): direct replies by other accounts only, new replies
+ * only, final check.
+ */
+export const GITHUB_THREAD_REPLY_RULES =
+  "Only direct replies to the original comment by other accounts than the connected one count, each the first time a check sees it; replies already in the discussion, your own, edits and resolving it don’t. GitHub is checked about every five minutes. After a merge or close, one final check still counts a reply it finds, then the Watch ends.";
+
+/** The review discussion field of the create form, as typed. */
+export interface GithubThreadReplyWatchDraft {
+  link: string;
+}
+
+/**
+ * The review discussion create fields a draft gives, or why the link can't
+ * be sent. Only the original inline comment's canonical link on GitHub.com
+ * (`parseGithubReviewCommentLink`): parsed here, never fetched; the server
+ * proves the comment is the discussion's original one.
+ */
+export function githubThreadReplyWatchFields(
+  draft: GithubThreadReplyWatchDraft,
+):
+  | Pick<
+      GithubReviewThreadReplyWatchCreate,
+      "source" | "repo" | "number" | "rootCommentId" | "start"
+    >
+  | { error: string; field: "link" } {
+  const parsed = parseGithubReviewCommentLink(draft.link);
+  if (!parsed)
+    return {
+      field: "link",
+      error:
+        "Paste the original comment’s link, like https://github.com/octo-org/web/pull/7#discussion_r51.",
+    };
+  return { source: "githubReviewThreadReply", ...parsed, start: "now" };
+}
+
+/**
+ * A review discussion's `owner/repo#N, comment ID`, or undefined when a
+ * field isn't valid: the server sends a damaged saved locator as empty
+ * scalars (`""`, `0`), which must name nothing.
+ */
+export function githubThreadReplyLocator(
+  source: Pick<
+    GithubReviewThreadReplyWatchSource,
+    "repo" | "number" | "rootCommentId"
+  >,
+): string | undefined {
+  const { repo, number, rootCommentId } = source;
+  if (
+    !githubWatchRepo(repo) ||
+    !isGithubThreadPullNumber(number) ||
+    !isGithubWatchNumber(rootCommentId)
+  )
+    return;
+  return `${repo}#${number}, comment ${rootCommentId}`;
+}
+
+/** The latest instant a `Date` can hold, in ms. */
+const MAX_DATE_MS = 8.64e15;
+const REPLY_REF_KEYS = [
+  "kind",
+  "repo",
+  "number",
+  "rootCommentId",
+  "replyId",
+  "createdAtMs",
+];
+
+/**
+ * A review discussion match's reply refs exactly as a check writes them,
+ * or undefined: only `threadReplies` among the ref kinds, one to three refs
+ * with exactly their own keys for one discussion (same repository, pull
+ * request and original comment), valid IDs other than the original's,
+ * whole creation times a `Date` can show, unique and oldest first by
+ * creation time then ID, and a count of 1 to 999 that they cover (the
+ * newest three of a larger count). Imported chat origins may be anything.
+ */
+export function githubThreadReplyMatchRefs(
+  match: unknown,
+): GithubReviewThreadReplyEventRef[] | undefined {
+  if (!match || typeof match !== "object") return;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    prComments,
+    count,
+  } = match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    threadResolution !== undefined ||
+    prComments !== undefined ||
+    !Array.isArray(threadReplies) ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > 999 ||
+    threadReplies.length !== Math.min(count, 3)
+  )
+    return;
+  const refs: GithubReviewThreadReplyEventRef[] = [];
+  for (const value of threadReplies as unknown[]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const ref = value as Record<string, unknown>;
+    const keys = Object.keys(ref);
+    const first = refs[0];
+    const before = refs.at(-1);
+    if (
+      keys.length !== REPLY_REF_KEYS.length ||
+      !REPLY_REF_KEYS.every((key) => keys.includes(key)) ||
+      ref.kind !== "githubReviewThreadReply" ||
+      !githubWatchRepo(ref.repo) ||
+      !isGithubThreadPullNumber(ref.number) ||
+      !isGithubWatchNumber(ref.rootCommentId) ||
+      !isGithubWatchNumber(ref.replyId) ||
+      ref.replyId === ref.rootCommentId ||
+      typeof ref.createdAtMs !== "number" ||
+      !Number.isSafeInteger(ref.createdAtMs) ||
+      ref.createdAtMs < 0 ||
+      ref.createdAtMs > MAX_DATE_MS
+    )
+      return;
+    const checked = ref as unknown as GithubReviewThreadReplyEventRef;
+    if (
+      (first &&
+        (checked.repo !== first.repo ||
+          checked.number !== first.number ||
+          checked.rootCommentId !== first.rootCommentId)) ||
+      refs.some((kept) => kept.replyId === checked.replyId) ||
+      (before &&
+        (before.createdAtMs > checked.createdAtMs ||
+          (before.createdAtMs === checked.createdAtMs &&
+            before.replyId >= checked.replyId)))
+    )
+      return;
+    refs.push(checked);
+  }
+  return refs;
+}
+
+/**
+ * The rules every discussion resolution Watch surface states
+ * (`docs/watches.md`): an observed change to resolved, by anyone, sampled,
+ * rearmed by a reopen, final check.
+ */
+export const GITHUB_THREAD_RESOLUTION_RULES =
+  "Matches when a check sees the discussion resolved after a check saw it unresolved, whoever resolved it. A discussion already resolved when the Watch starts doesn’t count. GitHub is checked about every five minutes, so a discussion resolved and reopened in between can be missed, and nothing says who resolved it or when. Continuous matches again after a check sees it reopened. After a merge or close, one final check still counts a resolution, then the Watch ends.";
+
+/** The discussion resolution field of the create form, as typed. */
+export interface GithubThreadResolutionWatchDraft {
+  link: string;
+}
+
+/**
+ * The discussion resolution create fields a draft gives, or why the link
+ * can't be sent: the original inline comment's canonical link on GitHub.com,
+ * as for a review discussion Watch, on a pull request whose number GitHub's
+ * GraphQL reads as an `Int`. Parsed here, never fetched; the server proves
+ * the comment opens a discussion on that pull request.
+ */
+export function githubThreadResolutionWatchFields(
+  draft: GithubThreadResolutionWatchDraft,
+):
+  | Pick<
+      GithubReviewThreadResolvedWatchCreate,
+      "source" | "repo" | "number" | "rootCommentId" | "start"
+    >
+  | { error: string; field: "link" } {
+  const parsed = parseGithubReviewCommentLink(draft.link);
+  if (!parsed || !isGithubThreadResolutionPullNumber(parsed.number))
+    return {
+      field: "link",
+      error:
+        "Paste the original comment’s link, like https://github.com/octo-org/web/pull/7#discussion_r51.",
+    };
+  return { source: "githubReviewThreadResolved", ...parsed, start: "now" };
+}
+
+/**
+ * A discussion resolution Watch's `owner/repo#N, comment ID`, or undefined
+ * when a field isn't valid: a damaged saved locator arrives as empty
+ * scalars (`""`, `0`), which must name nothing.
+ */
+export function githubThreadResolutionLocator(
+  source: Pick<
+    GithubReviewThreadResolutionEventRef,
+    "repo" | "number" | "rootCommentId"
+  >,
+): string | undefined {
+  const { repo, number, rootCommentId } = source;
+  if (
+    !githubWatchRepo(repo) ||
+    !isGithubThreadResolutionPullNumber(number) ||
+    !isGithubWatchNumber(rootCommentId)
+  )
+    return;
+  return `${repo}#${number}, comment ${rootCommentId}`;
+}
+
+const RESOLUTION_REF_KEYS = ["kind", "repo", "number", "rootCommentId"];
+
+/**
+ * A discussion resolution match's ref exactly as a check writes it, or
+ * undefined: only `threadResolution` among the ref kinds, a count of exactly
+ * 1, and one ref with exactly its own keys and a valid repository, pull
+ * request and original comment. Imported chat origins may be anything, so
+ * nothing else links.
+ */
+export function githubThreadResolutionMatchRef(
+  match: unknown,
+): GithubReviewThreadResolutionEventRef | undefined {
+  if (!match || typeof match !== "object") return;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    prComments,
+    count,
+  } = match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    threadReplies !== undefined ||
+    prComments !== undefined ||
+    count !== 1 ||
+    !threadResolution ||
+    typeof threadResolution !== "object" ||
+    Array.isArray(threadResolution)
+  )
+    return;
+  const ref = threadResolution as Record<string, unknown>;
+  const keys = Object.keys(ref);
+  if (
+    keys.length !== RESOLUTION_REF_KEYS.length ||
+    !RESOLUTION_REF_KEYS.every((key) => keys.includes(key)) ||
+    ref.kind !== "githubReviewThreadResolved" ||
+    !githubThreadResolutionLocator(
+      ref as unknown as GithubReviewThreadResolutionEventRef,
+    )
+  )
+    return;
+  const { repo, number, rootCommentId } =
+    ref as unknown as GithubReviewThreadResolutionEventRef;
+  return { kind: "githubReviewThreadResolved", repo, number, rootCommentId };
+}
+
+/**
+ * The rules every pull request comment Watch surface states
+ * (`docs/watches.md`): general comments only, new ones only, the filter's
+ * meaning, the username fixed at setup, final check.
+ */
+export const GITHUB_PULL_REQUEST_COMMENT_RULES =
+  "Only general comments on the pull request’s conversation count, never inline review comments or review summaries, each the first time a check sees it; comments already there and edits don’t. GitHub is checked about every five minutes. After a merge or close, one final check still counts a comment it finds, then the Watch ends.";
+
+/** What each author filter counts, as every surface explains it. */
+export const GITHUB_COMMENT_AUTHORS_HELP: Record<
+  GithubPullRequestCommentAuthors,
+  string
+> = {
+  all: "Everyone’s comments, your own included: a reply posted for this Watch, by you or an agent, makes a Continuous Watch match again.",
+  bots: "Only authors GitHub itself classifies as bots (GitHub Apps and similar), never accounts that merely have “bot” in their name.",
+  user: "Only the account this username names when the Watch is created. It is looked up once: a later rename still matches that account, and a new owner of the name doesn’t.",
+};
+
+export const GITHUB_COMMENT_AUTHORS_LABEL: Record<
+  GithubPullRequestCommentAuthors,
+  string
+> = {
+  all: "Everyone",
+  bots: "Bots",
+  user: "One user",
+};
+
+/**
+ * The filter a detail or approval card shows: `@username` for one user as
+ * entered, or the filter's label. A damaged filter arrives as a user with an
+ * empty username, which names nobody.
+ */
+export function githubCommentAuthorsLabel(
+  source: Pick<GithubPullRequestCommentWatchSource, "authors" | "authorLogin">,
+): string {
+  if (source.authors !== "user")
+    return GITHUB_COMMENT_AUTHORS_LABEL[source.authors] ?? "Unreadable filter";
+  return isGithubWatchLogin(source.authorLogin)
+    ? `@${source.authorLogin}`
+    : "A user whose saved username is unreadable";
+}
+
+/** The pull request comment fields of the create form, as typed. */
+export interface GithubPullRequestCommentWatchDraft {
+  repo: string;
+  number: string;
+  /** Empty until the user picks one: no filter is assumed. */
+  authors: GithubPullRequestCommentAuthors | "";
+  authorLogin: string;
+}
+
+/**
+ * The pull request comment create fields a draft gives, or the first field
+ * that can't be sent and why. Exactly `owner/repo`, a number GitHub's
+ * GraphQL reads as an `Int`, and an explicit author filter. The username is
+ * trimmed and one leading `@` dropped, its case kept, and sent only with
+ * the one-user filter, so a name typed before switching never travels
+ * hidden.
+ */
+export function githubPullRequestCommentWatchFields(
+  draft: GithubPullRequestCommentWatchDraft,
+):
+  | (GithubPullRequestCommentWatchCreate extends infer C
+      ? C extends GithubPullRequestCommentWatchCreate
+        ? Pick<
+            C,
+            "source" | "repo" | "number" | "authors" | "authorLogin" | "start"
+          >
+        : never
+      : never)
+  | { error: string; field: "repo" | "number" | "authors" | "authorLogin" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,9}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubThreadResolutionPullNumber(number))
+    return { field: "number", error: "Enter the pull request number." };
+  const settings = {
+    source: "githubPullRequestComment" as const,
+    repo,
+    number,
+    start: "now" as const,
+  };
+  if (draft.authors === "all" || draft.authors === "bots")
+    return { ...settings, authors: draft.authors };
+  if (draft.authors !== "user")
+    return { field: "authors", error: "Choose whose comments count." };
+  const login = draft.authorLogin.trim().replace(/^@/, "");
+  if (!isGithubWatchLogin(login))
+    return {
+      field: "authorLogin",
+      error:
+        "Enter a GitHub username, like octocat: letters, digits, hyphens or underscores.",
+    };
+  return { ...settings, authors: "user", authorLogin: login };
+}
+
+/**
+ * A pull request comment Watch's `owner/repo#N`, or undefined when a field
+ * isn't valid: a damaged saved locator arrives as empty scalars (`""`, `0`),
+ * which must name nothing.
+ */
+export function githubPullRequestCommentLocator(
+  source: Pick<GithubPullRequestCommentWatchSource, "repo" | "number">,
+): string | undefined {
+  const { repo, number } = source;
+  if (!githubWatchRepo(repo) || !isGithubThreadResolutionPullNumber(number))
+    return;
+  return `${repo}#${number}`;
+}
+
+const COMMENT_REF_KEYS = ["kind", "repo", "number", "commentId", "createdAtMs"];
+
+/**
+ * A pull request comment match's refs exactly as a check writes them, or
+ * undefined: only `prComments` among the ref kinds, one to three refs with
+ * exactly their own keys for one pull request, valid comment IDs, whole
+ * creation times a `Date` can show, unique and oldest first by creation
+ * time then ID, and a count of 1 to 1,000 that they cover (the newest three
+ * of a larger count). Imported chat origins may be anything, so nothing
+ * else links.
+ */
+export function githubPullRequestCommentMatchRefs(
+  match: unknown,
+): GithubPullRequestCommentEventRef[] | undefined {
+  if (!match || typeof match !== "object") return;
+  const {
+    comments,
+    replies,
+    pullRequest,
+    ci,
+    reviews,
+    threadReplies,
+    threadResolution,
+    prComments,
+    count,
+  } = match as Record<string, unknown>;
+  if (
+    comments !== undefined ||
+    replies !== undefined ||
+    pullRequest !== undefined ||
+    ci !== undefined ||
+    reviews !== undefined ||
+    threadReplies !== undefined ||
+    threadResolution !== undefined ||
+    !Array.isArray(prComments) ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > 1000 ||
+    prComments.length !== Math.min(count, 3)
+  )
+    return;
+  const refs: GithubPullRequestCommentEventRef[] = [];
+  for (const value of prComments as unknown[]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const ref = value as Record<string, unknown>;
+    const keys = Object.keys(ref);
+    const first = refs[0];
+    const before = refs.at(-1);
+    if (
+      keys.length !== COMMENT_REF_KEYS.length ||
+      !COMMENT_REF_KEYS.every((key) => keys.includes(key)) ||
+      ref.kind !== "githubPullRequestComment" ||
+      !githubWatchRepo(ref.repo) ||
+      !isGithubThreadResolutionPullNumber(ref.number) ||
+      !isGithubWatchNumber(ref.commentId) ||
+      typeof ref.createdAtMs !== "number" ||
+      !Number.isSafeInteger(ref.createdAtMs) ||
+      ref.createdAtMs < 0 ||
+      ref.createdAtMs > MAX_DATE_MS
+    )
+      return;
+    const checked = ref as unknown as GithubPullRequestCommentEventRef;
+    if (
+      (first &&
+        (checked.repo !== first.repo || checked.number !== first.number)) ||
+      refs.some((kept) => kept.commentId === checked.commentId) ||
+      (before &&
+        (before.createdAtMs > checked.createdAtMs ||
+          (before.createdAtMs === checked.createdAtMs &&
+            before.commentId >= checked.commentId)))
+    )
+      return;
+    refs.push({
+      kind: "githubPullRequestComment",
+      repo: checked.repo,
+      number: checked.number,
+      commentId: checked.commentId,
+      createdAtMs: checked.createdAtMs,
+    });
+  }
+  return refs;
 }

@@ -32,6 +32,7 @@ import type {
 } from "@assistant/shared/portForwarding";
 import { formatBuildInfo } from "@assistant/shared/buildInfo";
 import {
+  CODER_APP_STATUS,
   DATA_DIR,
   GATEWAY_ENABLED,
   GATEWAY_RELAY,
@@ -68,6 +69,7 @@ import {
 } from "./remoteLogins.ts";
 import { startGatewayLink } from "./gatewayLink.ts";
 import { followGatewayStatus } from "./gatewayStatus.ts";
+import { followCoderActivity } from "./coder/coderActivityReporter.ts";
 import {
   clearUnfinishedProfileLogin,
   followLoginHoldStatuses,
@@ -235,6 +237,10 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import {
+  closeReviewJobAdmissions,
+  recoverPullRequestReviewJobs,
+} from "./pullRequestReviewJobRunner.ts";
 import { handleJiraUserSearchApi } from "./watches/jiraUserSearch.ts";
 import { recoverWatchDeliveries } from "./watches/watchDelivery.ts";
 import { startWatchPolling } from "./watches/watchPolling.ts";
@@ -286,6 +292,7 @@ import {
   markInterruptedRunsOnBoot,
   settleCompletedWorkflowRunSessionsOnBoot,
 } from "./sessionActivity.ts";
+import { installSessionSelfSettle } from "./sessionSelfSettle.ts";
 import { noteServerExit, takePreviousServerExit } from "./serverExitRecord.ts";
 import { registerPdfClaudeFallback } from "./pdfClaudeFallback.ts";
 import { startPackageProxyIfEnabled } from "./packageProxy/packageProxy.ts";
@@ -724,8 +731,8 @@ async function handleRequest(
     }
   }
 
-  // Central CORS preflight. The `x-assistant-token` header makes every guarded
-  // GET/POST a non-simple request, so browsers send an OPTIONS preflight first.
+  // Central CORS preflight. The `x-assistant-token` header makes guarded
+  // browser requests non-simple, so browsers send an OPTIONS preflight first.
   // Answer it here for the whole API surface (204 + reflected CORS headers)
   // instead of per-endpoint, and never run the endpoint for an OPTIONS.
   if (isApiSurface && req.method === "OPTIONS") {
@@ -1677,6 +1684,7 @@ async function handleRequest(
   await serveWebStatic(requestUrl.pathname, res, {
     webDist: WEB_DIST,
     authToken: AUTH_TOKEN,
+    acceptEncoding: req.headers["accept-encoding"],
   });
 }
 
@@ -2191,6 +2199,9 @@ server.listen(PORT, HOST, () => {
   // Turns runtime events into the Sessions inbox's run-start / failure /
   // settlement-reactivation facts for every harness at once.
   installSessionActivityTracking();
+  // A session that asked to settle itself (and remove its own worktree) does
+  // so once the turn that asked completes (`sessionSelfSettle.ts`).
+  installSessionSelfSettle();
   // A delegated child's failed turn becomes a durable notice for the
   // coordinator waiting on it, recorded before the run's closing marker.
   installDelegationFailureNotices();
@@ -2446,6 +2457,28 @@ server.listen(PORT, HOST, () => {
   bootStep("agent-handoff recovery", () =>
     recoverAgentHandoffsOnBoot(undefined, offerOnBoot),
   );
+  // Start review's jobs (`docs/pull-requests.md`, "Start review"): none stays
+  // in flight across a restart. A queued or preparing job runs again; one cut
+  // off while starting its session is failed with Retry, never resumed unasked.
+  bootStep("review-job recovery", () => {
+    const recovered = recoverPullRequestReviewJobs();
+    if (recovered.resumed > 0 || recovered.failed > 0)
+      console.log(
+        `[review-jobs] resumed ${recovered.resumed} job(s); ${recovered.failed} cut off while starting a session`,
+      );
+    hub.registerLifecycleDrainParticipant({
+      closeAdmissions: closeReviewJobAdmissions,
+      drain: async () => {},
+    });
+  });
+  // Background work has been reconciled. Sample before offering more work;
+  // the reporter stays active during drain, until the process exits.
+  if (CODER_APP_STATUS)
+    bootStep("Coder activity", () =>
+      followCoderActivity(CODER_APP_STATUS, () =>
+        hub.runningCount({ includeRuntime: true }),
+      ),
+    );
   bootStep("prompt-queue recovery", () => drainPromptQueuesOnBoot(offerOnBoot));
   bootStep("peer-prompt recovery offers", () =>
     drainAllQueuedOnBoot(offerOnBoot),
@@ -2594,7 +2627,16 @@ server.listen(PORT, HOST, () => {
   // Keep the sidebar inventory current even when no browser has that view open.
   // Its HTTP endpoint serves only the persisted snapshot written by this loop.
   void import("./pullRequestInventorySync.ts")
-    .then((m) => m.startPullRequestInventorySync())
+    .then((m) => {
+      m.startPullRequestInventorySync();
+      // A GitHub write (a replaced PAT, a changed gateway coverage) may change
+      // who "you" are: re-read the lists under it now. The served answer is
+      // bound to the current identity regardless (`bindGithubViewerReviews`).
+      onSettingsChanged(({ sections }) => {
+        if (sections.includes("github"))
+          m.rereadPullRequestsForGithubIdentity();
+      });
+    })
     .catch((err) =>
       console.warn(
         "[pull-requests] inventory sync start failed:",
@@ -2709,7 +2751,7 @@ function corsJsonHeaders(
  */
 function corsHeaders(req: IncomingMessage): Record<string, string> {
   const base: Record<string, string> = {
-    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
     "access-control-allow-headers":
       "content-type, x-assistant-token, authorization",
     vary: "Origin",

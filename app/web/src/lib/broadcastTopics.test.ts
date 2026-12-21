@@ -6,12 +6,15 @@ import {
   type TopicSurface,
 } from "./broadcastTopics.ts";
 
-/** The surface-dependent topics; `sessions`, `schedules` and `watches` are held everywhere. */
+/** The surface-dependent topics, without the ones held everywhere. */
+const HELD_EVERYWHERE = new Set([
+  "sessions",
+  "schedules",
+  "watches",
+  "pullRequestReviewJobs",
+]);
 const domainTopics = (surface: TopicSurface) =>
-  topicsForSurface(surface).filter(
-    (topic) =>
-      topic !== "sessions" && topic !== "schedules" && topic !== "watches",
-  );
+  topicsForSurface(surface).filter((topic) => !HELD_EVERYWHERE.has(topic));
 
 describe("topicsForSurface", () => {
   it("a new-session Schedule's detail holds what its Target editors read", () => {
@@ -62,7 +65,7 @@ describe("topicsForSurface", () => {
         sidebarSection: "settings",
         routeName: "settings",
       }),
-    ).toEqual(["sessions", "schedules", "watches"]);
+    ).toEqual(["sessions", "schedules", "watches", "pullRequestReviewJobs"]);
     // No surface renders Schedules yet; the topic is held anyway.
     for (const routeName of ["tasks", "session", "projects"])
       expect(
@@ -71,7 +74,14 @@ describe("topicsForSurface", () => {
           sidebarSection: "tasks",
           routeName,
         }),
-      ).toEqual(expect.arrayContaining(["sessions", "schedules", "watches"]));
+      ).toEqual(
+        expect.arrayContaining([
+          "sessions",
+          "schedules",
+          "watches",
+          "pullRequestReviewJobs",
+        ]),
+      );
   });
 
   it.each([
@@ -606,7 +616,15 @@ describe("topicsForSurface", () => {
         routeName: "session",
       }),
     ).toEqual(["workflow", "initiatives", "projects", "worktrees"]);
-    // A hidden Sessions browser holds neither.
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "sessions",
+        routeName: "projects",
+      }),
+    ).toEqual(["workflow", "initiatives", "projects", "worktrees"]);
+    // An Initiative-free route with the Sessions browser hidden needs neither
+    // Initiatives nor Tasks.
     const hidden = domainTopics({
       sidebarVisible: false,
       sidebarSection: "sessions",
@@ -616,14 +634,46 @@ describe("topicsForSurface", () => {
     expect(hidden).not.toContain("tasks");
   });
 
-  it("holds Initiatives for the Projects browser and the Initiative pages", () => {
+  it("does not hold Initiatives for the Projects browser or Projects routes", () => {
+    expect(
+      domainTopics({
+        sidebarVisible: false,
+        sidebarSection: "projects",
+        routeName: "session",
+      }),
+    ).toEqual(["projects"]);
     expect(
       domainTopics({
         sidebarVisible: true,
         sidebarSection: "projects",
         routeName: "session",
       }).sort(),
-    ).toEqual(["initiatives", "projects", "worktrees"]);
+    ).toEqual(["projects", "worktrees"]);
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "projects",
+        routeName: "projects",
+      }).sort(),
+    ).toEqual(["projects", "worktrees"]);
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "projects",
+        routeName: "projects",
+        projectSelected: true,
+      }).sort(),
+    ).toEqual(["projects", "tasks", "workflow", "worktrees"]);
+  });
+
+  it("holds Initiatives for their routes with or without the Projects browser", () => {
+    expect(
+      domainTopics({
+        sidebarVisible: true,
+        sidebarSection: "projects",
+        routeName: "initiatives",
+      }).sort(),
+    ).toEqual(["initiatives", "projects", "tasks", "worktrees"]);
     // One Initiative's map recolours from the Tasks topic and names lanes from
     // Projects; it reads no Worktree projection.
     expect(
@@ -642,14 +692,6 @@ describe("topicsForSurface", () => {
         initiativeTaskSelected: true,
       }).sort(),
     ).toEqual(["initiatives", "projects", "tasks", "workflow"]);
-    // A hidden Projects browser holds nothing on a conversation.
-    expect(
-      domainTopics({
-        sidebarVisible: false,
-        sidebarSection: "projects",
-        routeName: "session",
-      }),
-    ).not.toContain("initiatives");
   });
 
   it("holds only Projects for a conversation with the browser hidden", () => {

@@ -92,6 +92,7 @@ import type {
   WatchSource,
   WatchSummary,
 } from "./watches.ts";
+import type { PullRequestReviewJob } from "./pullRequestReviewJobs.ts";
 import type {
   MemoryListFilter,
   MemoryListResult,
@@ -440,7 +441,35 @@ export interface AccountLoginAlert {
 export type OnboardingState = "pending" | "setup" | "complete";
 
 /** The credential gateway's state as app status (`gatewayStatus`). */
-export type GatewayStatusState = "ok" | "unreachable" | "incompatible";
+export type GatewayStatusState =
+  "ok" | "unreachable" | "incompatible" | "revoked";
+
+export interface InstanceActivityReasons {
+  turns: number;
+  backgroundJobs: number;
+  monitors: number;
+  watches: number;
+}
+
+export type CoderAppStatus = "working" | "idle";
+export type CoderReportFailure =
+  "unavailable" | "timeout" | "rejected" | "invalid response";
+
+export interface CoderActivityStatus {
+  busy: boolean;
+  reasons: InstanceActivityReasons;
+  /** The counts are from the last successful local sample, not the current state. */
+  stale?: true;
+  report:
+    | { state: "pending" }
+    | { state: "reported"; as: CoderAppStatus; at: number }
+    | {
+        state: "failed";
+        error: CoderReportFailure;
+        at: number;
+        lastReportedAt?: number;
+      };
+}
 
 export interface CredentialProfileSummary {
   id: string;
@@ -768,6 +797,26 @@ export interface PrAgentSettings extends CredentialProfilePin {
   provider: string;
   modelId: string;
   thinkingLevel: ThinkingLevel;
+}
+
+/**
+ * The saved defaults of the one-click Start review
+ * (`docs/pull-requests.md`, "Start review"): what the review session runs as.
+ * Until `defaultsSaved`, Start review opens the Review draft instead, so the
+ * user chooses once before anything runs on their behalf.
+ */
+export interface PullRequestReviewSettings extends CredentialProfilePin {
+  defaultsSaved: boolean;
+  /** Model provider; its harness is `harnessForModelProvider(provider)`. */
+  provider: string;
+  modelId: string;
+  thinkingLevel: ThinkingLevel;
+  /** The coding persona the session starts as. */
+  agentType: AgentType;
+  /** An agent definition to start as; empty for a plain session. */
+  agent: string;
+  /** The prompt template; empty for the built-in one. */
+  promptTemplate: string;
 }
 
 /**
@@ -1850,6 +1899,7 @@ export interface AppSettings {
   sessionNaming: SessionNamingSettings;
   commitAgent: CommitAgentSettings;
   prAgent: PrAgentSettings;
+  pullRequestReview: PullRequestReviewSettings;
   sessionStatus: SessionStatusSettings;
   pdfConversion: PdfConversionSettings;
   promptRefinement: PromptRefinementSettings;
@@ -3770,6 +3820,15 @@ export type DisplayBlock =
        * omits line numbers rather than inventing snippet-relative ones.
        */
       resultDiff?: string;
+      /**
+       * The result's rendering-only card payload (serialized JSON), never model
+       * context: inline when held, else a durable lazy ref or a live ref (kind
+       * `toolCardPayload`). A hydrated live ref keeps its ref beside the text.
+       * Any of the three makes a payload-reading card read it instead of `output`.
+       */
+      cardPayload?: string;
+      cardPayloadLazy?: import("./session/index.ts").LazyBlockRef;
+      cardPayloadLive?: import("./session/index.ts").LiveBodyRef;
     };
 
 export type TempoWorklogMutationAction = "create" | "update";
@@ -5472,6 +5531,41 @@ export type WorktreeStatusKind = "active" | "removed";
  */
 export const KNOWLEDGE_WORKTREE_ID = "knowledge";
 
+/**
+ * What a spawned worktree was created for (`docs/worktree-ownership.md`):
+ * - `review` — a checkout of somebody's pull request, made to review it;
+ * - `feature` — a feature or delivery worktree (an agent's `worktree_create`,
+ *   a first send, a Workflow Run);
+ * - `user` — a person created it from the worktree dialog.
+ */
+export type WorktreePurposeKind = "review" | "feature" | "user";
+
+/** The creation path that recorded a {@link WorktreePurpose}. */
+export type WorktreePurposeSource =
+  "pull-request-checkout" | "agent" | "first-send" | "workflow-run" | "dialog";
+
+/** A pull request's identity within its project, as the inventory keys it. */
+export interface WorktreePurposePullRequest {
+  provider: GitHostingProviderKind;
+  /** `owner/repo`, lowercased. */
+  repositoryKey: string;
+  number: number;
+}
+
+export interface WorktreePurpose {
+  kind: WorktreePurposeKind;
+  source: WorktreePurposeSource;
+  /** The pull request it was created for, when it was created for one. */
+  pullRequest?: WorktreePurposePullRequest;
+  /**
+   * A review checkout only: the pull-request head commit the app last placed
+   * it at (its creation, or an update to the pull request's new head). A tip
+   * at or behind this commit holds no work of the checkout's own; absent means
+   * that cannot be proven.
+   */
+  reviewedHead?: string;
+}
+
 export interface WorktreeRecord {
   id: string;
   projectId: string;
@@ -5511,6 +5605,13 @@ export interface WorktreeRecord {
    * the synthetic main record.
    */
   treeSessionIds?: string[];
+  /**
+   * Why it was created, recorded once at creation and never rewritten — a
+   * review checkout later reused for feature work keeps saying "review", and
+   * a feature tree a review action reuses keeps saying "feature". Absent on
+   * worktrees created before it was recorded: their purpose is UNKNOWN.
+   */
+  purpose?: WorktreePurpose;
   /**
    * The live `/pr` card that speaks for this worktree, by the session row's
    * rule: the newest card still moving, else the newest terminal one, from
@@ -5682,12 +5783,6 @@ export interface WorktreeRetireRequest {
   deleteBranch?: boolean;
   /** Discard git work after an explicit lost-work confirmation. */
   force?: boolean;
-  /**
-   * Refuse unless the worktree is still idle — no live holder, no moving pull
-   * request, no merge, no open Workflow Run — re-checked under the removal
-   * hold. The cleanup queue's bulk act sends it: its rows are a snapshot.
-   */
-  requireIdle?: boolean;
 }
 
 /** The direct result of the confirmed retire flow. */
@@ -5961,6 +6056,124 @@ export interface HostedPullRequest {
   teamReviewRequests?: string[];
   draft?: boolean;
   updatedAt?: number;
+  /**
+   * The authenticated user's OWN reviews. Absent = no such evidence was read
+   * (e.g. Forgejo does not read it for your own pull requests), which is
+   * unknown — never "not reviewed".
+   */
+  viewerReview?: PullRequestViewerReview;
+}
+
+/** One SUBMITTED review by the authenticated user; a pending draft never is one. */
+export interface PullRequestViewerReviewEntry {
+  /** Provider id of the review. */
+  id: string;
+  verdict: PullRequestReviewVerdict;
+  submittedAt: number;
+  /**
+   * The commit the PROVIDER says this review was made on. Absent = not proven;
+   * never filled from a local checkout's SHA.
+   */
+  commitSha?: string;
+}
+
+/**
+ * What the authenticated user has said on a pull request, kept apart from the
+ * aggregate {@link WorktreePullRequestReview}. Each part is three-valued: an
+ * entry, `null` (proven none) or absent (unknown); `incomplete` says why a
+ * part is unknown.
+ */
+export interface PullRequestViewerReview {
+  /** Your provider login, the "you" this evidence is about. Absent = unknown. */
+  login?: string;
+  /** Your latest submitted review, whatever its verdict. */
+  latest?: PullRequestViewerReviewEntry | null;
+  /**
+   * Your latest OPINIONATED review — approve or request changes, `dismissed`
+   * once a maintainer withdrew it. A later comment-only review leaves it
+   * standing, which is the reason it is separate from `latest`.
+   */
+  standing?:
+    | (PullRequestViewerReviewEntry & {
+        verdict: Exclude<PullRequestReviewVerdict, "commented">;
+      })
+    | null;
+  /**
+   * Why some part is unknown: a provider page held more reviewers than it
+   * returned (`truncated`), you hold a pending draft that hides what you last
+   * submitted (`pending-draft`), or the answer lacked what proves it
+   * (`unreadable`, e.g. no viewer login). Absent = every part was proven.
+   */
+  incomplete?: "truncated" | "pending-draft" | "unreadable";
+}
+
+/**
+ * One comment by SOMEONE ELSE that answers you
+ * (`docs/pull-requests.md#replies-to-you`).
+ */
+export interface PullRequestReply {
+  /** Provider id of the comment (a GitHub node id). */
+  id: string;
+  /** Who wrote it. Absent = the provider names nobody (a deleted account). */
+  author?: string;
+  /** When it was written. */
+  at: number;
+  /** The provider's web page of exactly this comment: the deep link. */
+  url: string;
+  /**
+   * Served only: you marked it read while the pull request stood on the head it
+   * stands on now. Absent = not read, or not provably read.
+   */
+  seen?: true;
+}
+
+/**
+ * One kind of reply evidence. `replies` PROVE presence; an empty list proves
+ * "none" only when `incomplete` is absent.
+ */
+export interface PullRequestReplyPart {
+  /**
+   * The NEWEST {@link PULL_REQUEST_REPLY_LIMIT} found, listed oldest first.
+   * Bot comments are never replies.
+   */
+  replies: PullRequestReply[];
+  /**
+   * How many to count: the listed ones plus, when capped, the found but
+   * unlisted ones (the oldest) you have NOT read on this head. Above
+   * `replies.length` = that many unread replies are proven present but not
+   * listed; they are read on the provider and marked read by the detail
+   * page's "Mark as read" (`unlisted` on the request), never by id here.
+   */
+  count: number;
+  /**
+   * The read could not see everything that matters (`truncated`: a page held
+   * more than it returned, or more than the cap was found; `unreadable`: the
+   * answer lacked what proves it). Then an empty list is UNKNOWN, not none.
+   */
+  incomplete?: "truncated" | "unreadable";
+}
+
+/** Most replies one {@link PullRequestReplyPart} carries. */
+export const PULL_REQUEST_REPLY_LIMIT = 50;
+
+/**
+ * What others said to you on a pull request you review, since you last spoke.
+ * Absent = no evidence (Forgejo, your own pull request, a failed or skipped
+ * read, an unproven login, an unknown head): unknown, never "no replies".
+ */
+export interface PullRequestViewerReplies {
+  /** Your provider login, the "you" these replies answer. */
+  login: string;
+  /**
+   * Comments by others in review threads you took part in, newer than your
+   * last comment in that thread.
+   */
+  threads: PullRequestReplyPart;
+  /**
+   * Top-level pull request comments by others newer than your latest review
+   * or comment: a different kind of evidence — "New comment", not a reply.
+   */
+  comments: PullRequestReplyPart;
 }
 
 /**
@@ -5973,6 +6186,44 @@ export interface ProjectPullRequests {
   provider: GitHostingProviderKind;
   repoWebUrl: string;
   pullRequests: HostedPullRequest[];
+}
+
+/** Why a follow record keeps a pull request in your inventory. */
+export type PullRequestFollowReason = "review-requested" | "reviewed";
+
+/**
+ * A durable follow on a pull request your review was requested on, or that you
+ * reviewed (`docs/pull-requests.md#follows`). Providers stop listing such a pull
+ * request for you as soon as the request is cleared — typically the moment you
+ * submit a review — and their open lists are capped, so the follow is what
+ * keeps it here until it is confirmed merged or closed, or you unfollow it.
+ */
+export interface PullRequestFollow {
+  /** When the follow started. */
+  since: number;
+  /** Every reason observed so far, in the order first seen. */
+  reasons: PullRequestFollowReason[];
+  /**
+   * The provider's open list did not include it this build: only the follow
+   * keeps it here, re-read directly or, with {@link PullRequestInventoryItem#stale},
+   * shown from its last-known record. Never read as "closed".
+   */
+  unlisted?: true;
+}
+
+/**
+ * The item's provider facts are its follow record's LAST-KNOWN ones, not a
+ * fresh answer. CI, mergeability and capabilities are then absent (unknown).
+ */
+export interface PullRequestInventoryStale {
+  /** When a provider last confirmed these facts. */
+  observedAt: number;
+  /**
+   * `failed`: the direct re-read errored or found nothing. `skipped`: it did
+   * not fit this build's budget. `unavailable`: no provider for its repository
+   * could be resolved.
+   */
+  reason: "failed" | "skipped" | "unavailable";
 }
 
 /**
@@ -6033,14 +6284,31 @@ export interface PullRequestInventoryItem {
   updatedAt?: number;
   /**
    * `merged`/`closed` appear only for a pull request whose head branch still
-   * has a local worktree: that is the cleanup queue, and it is what keeps a
+   * has a local worktree: that is the Needs cleanup group, and it keeps a
    * merged pull request visible until its checkout is gone.
    */
   state: "open" | "merged" | "closed";
   /** Combined CI status for the pull request's head commit. */
   ci?: WorktreeCiStatus;
-  /** Review state, read only for an OPEN pull request. */
+  /**
+   * Review state, read only for an OPEN pull request. AGGREGATE: your own
+   * change request counts here too; {@link viewerReview} tells it apart.
+   */
   review?: WorktreePullRequestReview;
+  /**
+   * Your own reviews, from the open-PR list (open pull requests only). Absent =
+   * the provider offers no such evidence: unknown, never "not reviewed".
+   */
+  viewerReview?: PullRequestViewerReview;
+  /**
+   * Replies to you (open pull requests you review only). Absent = unknown,
+   * never "no replies"; each reply says whether you marked it read.
+   */
+  viewerReplies?: PullRequestViewerReplies;
+  /** You follow it (open pull requests only); absent = not followed. */
+  followed?: PullRequestFollow;
+  /** Present when the facts here are last-known, not this build's answer. */
+  stale?: PullRequestInventoryStale;
   /**
    * THREE-valued, exactly as {@link PullRequestDetail#mergeable}: `null` means
    * the provider cannot answer yet and a surface must ask again rather than
@@ -6406,6 +6674,44 @@ export interface PullRequestViewCheckoutRequest {
 }
 
 /**
+ * POST /api/pull-requests/unfollow — stop following one pull request. Addressed
+ * by the same four components as the other view actions. It drops the follow
+ * record and remembers what you had seen, so only NEW evidence (a fresh direct
+ * request, a newer review of yours) follows it again.
+ */
+export type PullRequestUnfollowRequest = PullRequestViewCheckoutRequest;
+
+export interface PullRequestUnfollowResponse {
+  /** False when there was no follow to drop. */
+  unfollowed: boolean;
+}
+
+/**
+ * POST /api/pull-requests/replies-seen — mark replies to you as read. "Read" is
+ * stored against the HEAD you saw them on and the exact reply ids, never a
+ * time: a new reply id, or a new head, is unread again.
+ */
+export interface PullRequestRepliesSeenRequest extends PullRequestViewCheckoutRequest {
+  /** The provider head SHA the replies were shown beside (40 hex). */
+  headSha: string;
+  /**
+   * The reply ids shown ({@link PullRequestReply#id}); may be empty only with
+   * `unlisted`.
+   */
+  ids: string[];
+  /**
+   * Also mark every reply found over the cap on `headSha`: the server holds
+   * their ids, the client only their count.
+   */
+  unlisted?: true;
+}
+
+export interface PullRequestRepliesSeenResponse {
+  /** False when nothing could be recorded (no proven account, read-only store). */
+  recorded: boolean;
+}
+
+/**
  * Which merge-back target the worktree ended up RECORDING, stated rather than
  * assumed.
  *
@@ -6557,44 +6863,194 @@ export interface WorktreeHostingListResponse {
 }
 
 /**
- * What is left in an idle worktree, by its live git state
- * (`docs/worktree-ownership.md`):
- * - `delivered` — clean, and every commit is in the LOCAL base branch (or there
- *   are none): no COMMIT is lost by retiring it, which the retire path still
- *   verifies against the refreshed base. Files git ignores (`.env`, local
- *   databases, caches) are removed with the checkout all the same. A merged
- *   pull request alone never makes a branch delivered.
- * - `unmerged` — clean, with commits the base branch does not contain.
- * - `uncommitted` — the working tree has changes nobody committed.
- * - `missing` — the checkout's folder is gone.
- * - `unknown` — git could not answer, or the base branch resolves to nothing;
- *   never read as delivered.
+ * Where a cleanup-queue row stands (`docs/worktree-ownership.md`, The cleanup
+ * queue):
+ * - `ready` — nothing it holds is lost by removing it (its Remove still
+ *   re-checks everything under the removal lock);
+ * - `blocked` — something live or unpreserved is in the way, named by a reason;
+ * - `inspect` — nothing is blocking, but removal would delete something only a
+ *   person can judge (an unknown origin, ignored files, local review notes,
+ *   closed-but-unmerged work).
  */
-export type IdleWorktreeKind =
-  "delivered" | "unmerged" | "uncommitted" | "missing" | "unknown";
+export type WorktreeCleanupState = "ready" | "blocked" | "inspect";
 
 /**
- * A spawned worktree nobody is working in: no session that holds it — its
- * creator, the sessions running in it, and every coordinator above them — is
- * live, no pull-request card for it is still moving, and no merge is in flight.
+ * Every reason a row is not Ready, each owned by exactly one state through
+ * {@link WORKTREE_CLEANUP_REASON_STATE}. A row lists all that apply.
  */
-export interface IdleWorktree {
-  worktree: WorktreeRecord;
-  kind: IdleWorktreeKind;
-  /** The latest activity of the worktree row or any session holding it. */
-  lastActivityAt: number;
-  /** Commits not in the base branch (`unmerged`). */
-  ahead?: number;
-  /** Whether those commits are on the branch's upstream (`unmerged`). */
-  pushed?: boolean;
-  /** Changed plus untracked files (`uncommitted`). */
-  changedFiles?: number;
+export type WorktreeCleanupReasonCode =
+  // blocked
+  | "unavailable"
+  | "live-session"
+  | "live-coordinator"
+  | "open-run"
+  | "pending-card"
+  | "merge-in-flight"
+  | "pull-request-open"
+  | "dirty"
+  | "unpushed"
+  | "diverged"
+  // inspect
+  | "unknown-provenance"
+  | "never-used"
+  | "recent-activity"
+  | "missing"
+  | "state-unknown"
+  | "off-branch"
+  | "ignored-files"
+  | "unaccounted-content"
+  | "review-notes"
+  | "closed-unmerged"
+  | "unmerged-pushed";
+
+/** Which state each reason puts a row in. */
+export const WORKTREE_CLEANUP_REASON_STATE: Record<
+  WorktreeCleanupReasonCode,
+  Exclude<WorktreeCleanupState, "ready">
+> = {
+  unavailable: "blocked",
+  "live-session": "blocked",
+  "live-coordinator": "blocked",
+  "open-run": "blocked",
+  "pending-card": "blocked",
+  "merge-in-flight": "blocked",
+  "pull-request-open": "blocked",
+  dirty: "blocked",
+  unpushed: "blocked",
+  diverged: "blocked",
+  "unknown-provenance": "inspect",
+  "never-used": "inspect",
+  "recent-activity": "inspect",
+  missing: "inspect",
+  "state-unknown": "inspect",
+  "off-branch": "inspect",
+  "ignored-files": "inspect",
+  "unaccounted-content": "inspect",
+  "review-notes": "inspect",
+  "closed-unmerged": "inspect",
+  "unmerged-pushed": "inspect",
+};
+
+export interface WorktreeCleanupReason {
+  code: WorktreeCleanupReasonCode;
+  /** The server's sentence, naming the concrete fact (a session, a count). */
+  text: string;
 }
 
-/** GET /api/worktrees/idle — the worktree half of the cleanup queue. */
-export interface IdleWorktreesResponse {
-  worktrees: IdleWorktree[];
+/**
+ * What proves removing the branch loses no commit, read from LOCAL refs (no
+ * network): removal re-proves it against a refreshed base or freshly
+ * advertised remote heads before deleting anything.
+ * - `base` — contained in the local base branch;
+ * - `remote-base` — contained in the base's remote-tracking branch;
+ * - `merged-pull-request` — an ancestor of a merged card's observed head;
+ * - `remote-branch` — the tip is on the branch's own upstream.
+ */
+export type WorktreeCleanupPreservation =
+  "base" | "remote-base" | "merged-pull-request" | "remote-branch";
+
+/** The facts a classification was decided from, all shown to the user. */
+export interface WorktreeCleanupFacts {
+  /** Recorded purpose, else inferred from its creator, holders and cards. */
+  purpose: WorktreePurposeKind | "unknown";
+  /** Whether `purpose` was recorded at creation rather than inferred. */
+  purposeRecorded: boolean;
+  /** Whether any session ever held it (created it or ran in it). */
+  everHeld: boolean;
+  /** Titles of live sessions holding it (its creator or sessions in it). */
+  liveSessions: string[];
+  /** Titles of live coordinators above a holder. */
+  liveCoordinators: string[];
+  openRun: boolean;
+  mergeInFlight: boolean;
+  /**
+   * Its pull request, from the inventory or its card, when one is known.
+   * `unknown` is a recorded identity neither source answers for.
+   */
+  pullRequest?: {
+    state: "pending" | "open" | "merged" | "closed" | "unknown";
+    number?: number;
+    provider?: GitHostingProviderKind;
+    repositoryKey?: string;
+  };
+  /** Absent when a live blocker made reading git pointless. */
+  checkout?: "present" | "missing" | "unknown";
+  /**
+   * The branch's FULL tip oid: the expected tip a removal must still find.
+   * Absent when it could not be read.
+   */
+  head?: string;
+  /** HEAD is detached or on another branch than the worktree's own. */
+  offBranch?: boolean;
+  /** Changed plus untracked files. */
+  dirtyFiles?: number;
+  /** Commits not in the local base. */
+  ahead?: number;
+  upstream?: { name?: string; ahead: number; behind: number };
+  preservedBy?: WorktreeCleanupPreservation;
+  /**
+   * A review checkout whose tip is its recorded `purpose.reviewedHead` or an
+   * ancestor of it: nothing in it was made here. Only then may a closed
+   * pull request's checkout be Ready; absent means unproven.
+   */
+  reviewOnly?: boolean;
+  /**
+   * Files git ignores that are not a known rebuildable cache (`node_modules`,
+   * `dist`…): removal deletes them. `sample` names a few.
+   */
+  ignoredFiles?: { count: number; sample: string[] };
+  /**
+   * What git status cannot vouch for, which removal deletes unseen: a
+   * directory git neither tracks nor ignores that still holds something (a
+   * submodule path never initialized or deinitialized; named with a `/`), and
+   * a tracked file whose `skip-worktree` or `assume-unchanged` flag hides its
+   * edits (named with the flag). Absent when there are none.
+   */
+  unaccountedContent?: { count: number; sample: string[] };
+  /**
+   * Review notes removal would delete: its own threads and review sets, and
+   * the main checkout's threads anchored to its branch (`mainThreads`), which
+   * deleting the branch purges.
+   */
+  reviewNotes: { threads: number; reviewSets: number; mainThreads: number };
+  /** The latest activity of the worktree row or any session holding it. */
+  lastActivityAt: number;
+}
+
+/** One row of the cleanup queue, keyed by its checkout (`worktree.id`). */
+export interface WorktreeCleanupItem {
+  worktree: WorktreeRecord;
+  state: WorktreeCleanupState;
+  /** Empty exactly when `state` is `ready`. */
+  reasons: WorktreeCleanupReason[];
+  facts: WorktreeCleanupFacts;
+}
+
+/** GET /api/worktrees/cleanup — every spawned worktree, classified. */
+export interface WorktreeCleanupResponse {
+  items: WorktreeCleanupItem[];
   fetchedAt: number;
+}
+
+/** POST /api/worktrees/cleanup/preflight body. */
+export interface WorktreeCleanupPreflightRequest {
+  worktreeIds: string[];
+}
+
+/**
+ * Classified NOW, uncached, in request order. An id that names no active
+ * spawned worktree answers `unavailable` with no record.
+ */
+export interface WorktreeCleanupPreflightResponse {
+  items: Array<
+    | WorktreeCleanupItem
+    | {
+        worktreeId: string;
+        state: "blocked";
+        reasons: WorktreeCleanupReason[];
+      }
+  >;
+  checkedAt: number;
 }
 
 /** POST /api/worktrees/:id/create-pr body. */
@@ -7075,6 +7531,11 @@ export type BroadcastTopic =
   /** Live Watch summaries (`docs/watches.md`); prompts and history are reads. */
   | "watches"
   /**
+   * The one-click review jobs (`docs/pull-requests.md`, "Start review"): every
+   * retained job, in flight or settled. Small, so every connection holds it.
+   */
+  | "pullRequestReviewJobs"
+  /**
    * Live CPU/memory/network/disk samples of the server's machine
    * (`docs/host-metrics.md`). The sampler runs only while a connection holds
    * this topic.
@@ -7094,6 +7555,7 @@ export const BROADCAST_TOPICS: readonly BroadcastTopic[] = [
   "agents",
   "schedules",
   "watches",
+  "pullRequestReviewJobs",
   "hostMetrics",
 ];
 
@@ -8013,7 +8475,6 @@ export const MUTATION_REQUEST_ID_COMMANDS = [
   "deleteTask",
   "reorderTasks",
   "saveProject",
-  "updateSettings",
   "writeSettings",
   "renameSession",
   "setCompactionWindow",
@@ -8047,7 +8508,11 @@ export type PromptQueueCommand = Extract<
  * disconnects an OAuth connection. The entry form, allowed only on the map
  * settings in `SETTING_MAP_PATHS` (`settingsRegistry.ts`), sets the one entry
  * `key` of that map, and `value: null` removes it, leaving every other entry
- * as the save finds it.
+ * as the save finds it. On the row lists in `SETTING_ROW_PATHS` `key` is a
+ * row's `id` ([Task-1661](pa://task/1661)): `null` removes that row; a
+ * complete row with `id` equal to `key` replaces it in place or is appended;
+ * fields without an `id` are merged over that row, and change nothing when no
+ * row has that id. Every other row, and the order, stay as the save finds them.
  */
 export type SettingsWrite =
   | { path: string; value: unknown }
@@ -8542,15 +9007,18 @@ export type ClientMessage =
     }
   /** Fetch the full settings object on demand (for the Settings page). */
   | { type: "requestSettings" }
-  /** Persist a settings patch; each provided section replaces the stored one. */
-  | { type: "updateSettings"; patch: Partial<AppSettings>; requestId?: string }
   /**
    * Persist path-addressed writes (Task-1657): 1-64 writes of app `value`
-   * settings, each naming only what its action changes. The server applies
+   * settings, each naming only what its action changes. Every Settings page
+   * save travels here, skill toggles and peer runtime rows included. The server applies
    * them to the settings as they are when the save runs (in gateway client
-   * mode, when it leaves the settings queue), so a stale sibling value is
-   * never sent and never restored. The Settings UI's own writes may change
-   * its `uiOnly` settings.
+   * mode, when it leaves the settings queue), so a stale sibling value,
+   * map entry or roster row is never sent and never restored. A row write
+   * whose value is neither `null` nor an object, or whose `id` differs from
+   * its `key`, is refused before it is queued. The Settings UI's own writes may change
+   * its `uiOnly` settings, and their values get wire-kind checks only: the
+   * normalizers clamp bounds and vocabularies instead of refusing them, while
+   * agent writes stay strict (Task-1661).
    */
   | { type: "writeSettings"; writes: SettingsWrite[]; requestId?: string }
   /**
@@ -9126,6 +9594,7 @@ export type ServerMessage =
   | StateEventsMessage<"schedules", ScheduleSummary>
   | StateEventsMessage<"background", BackgroundWorkItemSummary>
   | StateEventsMessage<"sessions", SessionListItem>
+  | StateEventsMessage<"pullRequestReviewJobs", PullRequestReviewJob>
   | CommentsSnapshotMessage
   | CommentEventsMessage
   | {
@@ -9489,6 +9958,16 @@ export type ServerMessage =
       /** Member rows exist beyond the window this answer carried. */
       truncated?: boolean;
     }
+  /**
+   * Subscribe/resync snapshot of the retained review jobs. Progress never
+   * travels this way: each change is a `pullRequestReviewJobs` state event.
+   */
+  | {
+      type: "pullRequestReviewJobList";
+      items: PullRequestReviewJob[];
+      seq: number;
+      revisions: StateDigestEntry[];
+    }
   /** Control feedback for a human Stop; the rows themselves travel as events. */
   | ({ type: "backgroundWorkStopAnswer" } & BackgroundWorkStopAnswer)
   /** The answer to `estimateSessionHandoff`. */
@@ -9728,6 +10207,12 @@ export type ServerMessage =
       isError: boolean;
       /** Provider display diff with real file line numbers (see DisplayBlock `resultDiff`). */
       resultDiff?: string;
+      /**
+       * Rendering-only card payload the server captured for this call. Carried
+       * only to the session's adapter events (the runtime projects it to
+       * viewers); never broadcast to viewers as part of this envelope.
+       */
+      cardPayload?: string;
     }
   | {
       type: "assistantEnd";
@@ -9775,6 +10260,7 @@ export type ServerMessage =
    * `incompatible` when it speaks another control major; else `ok`.
    */
   | { type: "gatewayStatus"; state: GatewayStatusState }
+  | { type: "coderActivity"; status: CoderActivityStatus }
   /** The install's first-run state changed (`pending` → `complete`, once). */
   | { type: "onboarding"; state: OnboardingState }
   /** Invalidate account cards/previews without raising a login alert. */

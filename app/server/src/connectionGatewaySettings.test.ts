@@ -379,8 +379,8 @@ describe("F013 an ordinary settings save", () => {
       installActive({ "profile.displayName": "GW" }, failure);
       const { connection, sent } = connect();
       await connection.handle({
-        type: "updateSettings",
-        patch: { profile: { ...getSettings().profile, displayName: "Box" } },
+        type: "writeSettings",
+        writes: [{ path: "profile.displayName", value: "Box" }],
         requestId: "save",
       });
       assert.deepEqual(terminals(sent, "save"), [
@@ -397,8 +397,8 @@ describe("F013 an ordinary settings save", () => {
     );
     const { connection, sent } = connect();
     await connection.handle({
-      type: "updateSettings",
-      patch: { profile: { ...getSettings().profile, displayName: "Box" } },
+      type: "writeSettings",
+      writes: [{ path: "profile.displayName", value: "Box" }],
       requestId: "local",
     });
     const [terminal, ...rest] = terminals(sent, "local");
@@ -587,6 +587,45 @@ describe("Task-1657 writeSettings at the connection", () => {
       JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).models
         .compactionWindows,
       { ...before.compactionWindows, [GPT]: 255_616 },
+    );
+  });
+
+  test("a peer row write echoes the settings, then settles (Task-1661)", async () => {
+    const { connection, sent } = connect();
+    const { hub } = await import("./hub.ts");
+    hub.register(connection);
+    cleanups.push(() => hub.unregister(connection));
+    const row = {
+      id: "t1661-row",
+      relativeCost: "low",
+      provider: "claude-sdk",
+      modelId: "t1661-model",
+      thinkingLevel: "high",
+      enabled: true,
+    };
+    const message: ClientMessage = {
+      type: "writeSettings",
+      writes: [{ path: "peerSpawnRuntimes", key: row.id, value: row }],
+      requestId: "row",
+    };
+    assert.equal(validateClientMessage(message).ok, true);
+    await connection.handle(message);
+    const echo = sent.findIndex(
+      (m) =>
+        m.type === "settings" &&
+        m.settings.peerSpawnRuntimes.some((r) => r.id === row.id),
+    );
+    const settled = sent.findIndex(
+      (m) => m.type === "mutationSettled" && m.requestId === "row",
+    );
+    assert.ok(echo >= 0, "the settings echo carries the row");
+    assert.ok(settled > echo, "settled after the echo");
+    assert.deepEqual(terminals(sent, "row"), [
+      { type: "mutationSettled", requestId: "row" },
+    ]);
+    assert.deepEqual(
+      JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).peerSpawnRuntimes,
+      [row],
     );
   });
 

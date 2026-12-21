@@ -22,6 +22,7 @@
  */
 
 const DEEPEST_KEY = "assistant:nav-deepest";
+const PATHS_KEY = "assistant:nav-paths";
 
 export interface DocumentHistoryOrigin {
   /** App-owned history index of the route that opened the document. */
@@ -38,6 +39,13 @@ interface NavState {
 
 let index = 0;
 let deepest = 0;
+/**
+ * The href each counted entry showed when the app last stood on it, by index.
+ * The platform will not say where Back leads, and the phone's edge swipe needs
+ * to know whether it leads to the section list it can draw underneath. Kept in
+ * `sessionStorage` beside `deepest`, for the same reason.
+ */
+let paths: string[] = [];
 const listeners = new Set<() => void>();
 /** Bumped on every change; the external-store snapshot has to be a value. */
 let version = 0;
@@ -87,6 +95,40 @@ function writeDeepest(value: number): void {
   }
 }
 
+function readPaths(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(
+      window.sessionStorage.getItem(PATHS_KEY) ?? "[]",
+    );
+    return Array.isArray(parsed)
+      ? parsed.map((entry) => (typeof entry === "string" ? entry : ""))
+      : [];
+  } catch {
+    // Unavailable or corrupt: the swipe then draws no destination, which is
+    // the honest answer to not knowing one.
+    return [];
+  }
+}
+
+function locationHref(): string {
+  return `${window.location.pathname}${window.location.search}${window.location.hash}`;
+}
+
+/**
+ * Remember where the entry at `index` points now. `truncate` drops everything
+ * ahead of it, for a push, which is when those entries stop existing.
+ */
+function recordPath(truncate = false): void {
+  if (truncate) paths = paths.slice(0, index);
+  while (paths.length < index) paths.push("");
+  paths[index] = locationHref();
+  try {
+    window.sessionStorage.setItem(PATHS_KEY, JSON.stringify(paths));
+  } catch {
+    // See readPaths.
+  }
+}
+
 function notify(): void {
   version += 1;
   for (const listener of listeners) listener();
@@ -111,8 +153,11 @@ export function initHistoryNav(): void {
   }
   deepest = Math.max(index, readDeepest());
   writeDeepest(deepest);
+  paths = readPaths();
+  recordPath();
   window.addEventListener("popstate", () => {
     index = currentIndex();
+    recordPath();
     if (pendingDocumentScroll?.entryIndex !== index) {
       pendingDocumentScroll = undefined;
       clearDocumentScrollTimer();
@@ -129,6 +174,7 @@ export function pushEntry(path: string): void {
   deepest = index;
   writeDeepest(deepest);
   window.history.pushState({ navIndex: index }, "", path);
+  recordPath(true);
   notify();
 }
 
@@ -148,6 +194,7 @@ export function pushDocumentEntry(path: string): void {
   deepest = index;
   writeDeepest(deepest);
   window.history.pushState({ navIndex: index, documentOrigin }, "", path);
+  recordPath(true);
   notify();
 }
 
@@ -174,6 +221,7 @@ export function replaceEntry(path: string): void {
   flushDocumentScroll();
   const state = window.history.state as NavState | null;
   window.history.replaceState({ ...state, navIndex: index }, "", path);
+  recordPath();
 }
 
 export function historyNavVersion(): number {
@@ -188,11 +236,19 @@ export function canGoForward(): boolean {
   return index < deepest;
 }
 
+/**
+ * Where Back leads, as the href the app last saw on that entry, or `undefined`
+ * when there is no counted entry behind or its href was never recorded.
+ */
+export function backEntryHref(): string | undefined {
+  if (!canGoBack()) return undefined;
+  return paths[index - 1] || undefined;
+}
+
 const HISTORY_TRAVERSAL_SETTLE_MS = 500;
 
-/** Traverse Back and settle after popstate, with a bounded webview backstop. */
-export function goBack(): void | Promise<void> {
-  if (!canGoBack()) return;
+/** Traverse one step and settle after popstate, with a bounded webview backstop. */
+function traverse(step: -1 | 1): Promise<void> {
   flushDocumentScroll();
   return new Promise((resolve) => {
     const finish = () => {
@@ -202,14 +258,18 @@ export function goBack(): void | Promise<void> {
     };
     const timer = window.setTimeout(finish, HISTORY_TRAVERSAL_SETTLE_MS);
     window.addEventListener("popstate", finish);
-    window.history.back();
+    window.history.go(step);
   });
 }
 
-export function goForward(): void {
+export function goBack(): void | Promise<void> {
+  if (!canGoBack()) return;
+  return traverse(-1);
+}
+
+export function goForward(): void | Promise<void> {
   if (!canGoForward()) return;
-  flushDocumentScroll();
-  window.history.forward();
+  return traverse(1);
 }
 
 export function currentDocumentOrigin(): DocumentHistoryOrigin | undefined {
@@ -259,6 +319,7 @@ export function resetHistoryNavForTests(): void {
   pendingDocumentScroll = undefined;
   index = 0;
   deepest = 0;
+  paths = [];
   version = 0;
   listeners.clear();
 }

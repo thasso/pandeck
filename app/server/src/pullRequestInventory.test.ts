@@ -11,6 +11,7 @@ import { afterEach, test, vi } from "vitest";
 import type {
   HostedPullRequest,
   PullRequestDetail,
+  PullRequestInventoryItem,
   TaskSummary,
 } from "@assistant/shared";
 import {
@@ -28,7 +29,20 @@ import {
   resetPullRequestCardsStoreForTests,
   setPullRequestCardBroadcastForTests,
 } from "./pullRequestCards.ts";
-import { invalidateProjectPullRequests } from "./worktrees/worktreeHosting.ts";
+import {
+  listPullRequestFollows,
+  resetPullRequestFollowsForTests,
+  unfollowPullRequest,
+} from "./pullRequestFollows.ts";
+import {
+  listRepliesSeenForTests,
+  markRepliesSeen,
+  resetRepliesSeenForTests,
+} from "./pullRequestRepliesSeen.ts";
+import {
+  invalidateProjectPullRequests,
+  invalidateWorktreeHosting,
+} from "./worktrees/worktreeHosting.ts";
 import { mainWorktreeId } from "./worktrees/worktreeResolve.ts";
 
 const hoisted = vi.hoisted(() => ({ provider: vi.fn() }));
@@ -67,7 +81,13 @@ const {
   pullRequestInventory,
   invalidatePullRequestInventoryReads,
   resetPullRequestInventoryCacheForTests,
+  setFollowViewerLoginForTests,
+  setForgejoViewerLoginForTests,
 } = await import("./pullRequestInventory.ts");
+const { pullRequestInventoryResponse } =
+  await import("./pullRequestInventorySnapshot.ts");
+const { invalidateFollowRechecks } =
+  await import("./pullRequestFollowRecheck.ts");
 
 /* --------------------------------- fixtures -------------------------------- */
 
@@ -227,6 +247,10 @@ function task(id: string): TaskSummary {
 
 afterEach(() => {
   resetPullRequestInventoryCacheForTests();
+  resetPullRequestFollowsForTests();
+  resetRepliesSeenForTests();
+  setFollowViewerLoginForTests(undefined);
+  setForgejoViewerLoginForTests(undefined);
   // The per-project PR list is module state too: a project id reused by a later
   // case must not be answered from this one.
   invalidateProjectPullRequests();
@@ -676,6 +700,45 @@ test("an open pull request carries CI, review and capabilities", async () => {
   assert.equal(items[0]?.repoWebUrl, repoWebUrl(projectId));
 });
 
+// Your own review is list evidence, carried apart from the aggregate review;
+// a list without it (Forgejo) leaves it absent, which is unknown.
+test("an open pull request carries your review evidence from the list", async () => {
+  // These providers are Forgejo: its evidence holds only for who "you" are.
+  setForgejoViewerLoginForTests(() => "me");
+  const projectId = "viewer-review";
+  const viewerReview = {
+    login: "me",
+    latest: {
+      id: "PRR_1",
+      verdict: "changes-requested" as const,
+      submittedAt: 1_000,
+      commitSha: "a".repeat(40),
+    },
+    standing: {
+      id: "PRR_1",
+      verdict: "changes-requested" as const,
+      submittedAt: 1_000,
+      commitSha: "a".repeat(40),
+    },
+  };
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 90, { reviewRequested: true, viewerReview }),
+        pull(projectId, 91, { reviewRequested: true }),
+      ],
+      pullRequestReview: async () => ({ changesRequested: true }),
+    }),
+  });
+
+  const items = await pullRequestInventory([mainRow(projectId)]);
+  const byNumber = new Map(items.map((item) => [item.number, item]));
+
+  assert.deepEqual(byNumber.get(90)?.viewerReview, viewerReview);
+  assert.deepEqual(byNumber.get(90)?.review, { changesRequested: true });
+  assert.equal("viewerReview" in byNumber.get(91)!, false);
+});
+
 /* ---------------------------- reads: cache + retry ------------------------- */
 
 // Only ANSWERS are cached, and each read is cached on its own: a CI outage is
@@ -842,4 +905,1118 @@ test("a list read in flight when the invalidation lands never repopulates the ca
   // the in-flight read carried.
   assert.deepEqual(await pullRequestInventory([mainRow(projectId)]), []);
   assert.equal(calls, 2);
+});
+
+/* --------------------------------- follows --------------------------------- */
+
+// A follow keeps the pull requests you were asked to review, or reviewed, after
+// the provider's list stops naming them (`pullRequestFollows.ts`).
+
+const myReview = {
+  login: "me",
+  latest: {
+    id: "R1",
+    verdict: "changes-requested" as const,
+    submittedAt: 100,
+    commitSha: "a".repeat(40),
+  },
+};
+
+/** Rebuild as a later sync would: the 60 s list and per-PR reads expired. */
+async function rebuild(projectId: string) {
+  invalidateProjectPullRequests(projectId);
+  resetPullRequestInventoryCacheForTests();
+  return buildPullRequestInventory([mainRow(projectId)]);
+}
+
+test("a PR you reviewed is followed even after the request is gone", async () => {
+  // These providers are Forgejo: its evidence holds only for who "you" are.
+  setForgejoViewerLoginForTests(() => "me");
+  const projectId = "follow-start";
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 40, { viewerReview: myReview }),
+        pull(projectId, 41, { reviewRequested: true }),
+        pull(projectId, 42),
+      ],
+    }),
+  });
+
+  const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+
+  assert.deepEqual(
+    items.map((item) => [item.number, item.followed?.reasons]),
+    [
+      [41, ["review-requested"]],
+      [40, ["reviewed"]],
+    ],
+  );
+  assert.ok(items.every((item) => !item.followed?.unlisted && !item.stale));
+  assert.equal(listPullRequestFollows().length, 2);
+});
+
+test("Forgejo review evidence selects, follows and is served only for the login proven now", async () => {
+  const projectId = "forgejo-viewer";
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 60, { viewerReview: myReview }),
+      ],
+    }),
+  });
+
+  // Unproven, or another account: the evidence proves nothing about you, so
+  // nothing selects the pull request and no follow starts.
+  for (const login of [null, "alex"]) {
+    setForgejoViewerLoginForTests(() => login);
+    const { items } = await rebuild(projectId);
+    assert.deepEqual(items, []);
+    assert.equal(listPullRequestFollows().length, 0);
+  }
+
+  // Proven as you (logins compare case-insensitively): the item carries your
+  // evidence and a follow starts on it.
+  setForgejoViewerLoginForTests(() => "ME");
+  const { items } = await rebuild(projectId);
+  assert.equal(items.length, 1);
+  assert.deepEqual(items[0]?.viewerReview, myReview);
+  assert.deepEqual(items[0]?.followed?.reasons, ["reviewed"]);
+  assert.equal(listPullRequestFollows().length, 1);
+
+  // Served under whoever "you" are when it is read.
+  const answerAs = (login: string | null) =>
+    pullRequestInventoryResponse(
+      {
+        version: 1,
+        builtAt: 1,
+        projects: { [projectId]: { items, fetchedAt: 1 } },
+      },
+      () => null,
+      () => login,
+    ).items[0];
+  assert.deepEqual(answerAs("me")?.viewerReview, myReview);
+  assert.equal(answerAs("alex")?.viewerReview, undefined);
+  assert.equal(answerAs(null)?.viewerReview, undefined);
+});
+
+test("a followed PR missing from the list is rechecked, not dropped or closed", async () => {
+  const projectId = "follow-recheck";
+  let listed = true;
+  const rechecked: number[][] = [];
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () =>
+        listed ? [pull(projectId, 43, { reviewRequested: true })] : [],
+      readPullRequests: async (numbers: number[]) => {
+        rechecked.push(numbers);
+        return new Map(
+          numbers.map((number) => [
+            number,
+            {
+              state: "open" as const,
+              pull: pull(projectId, number, { viewerReview: myReview }),
+            },
+          ]),
+        );
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  listed = false;
+
+  const { items } = await rebuild(projectId);
+
+  assert.deepEqual(rechecked, [[43]]);
+  assert.equal(items.length, 1);
+  const [item] = items;
+  assert.equal(item?.number, 43);
+  assert.equal(item?.state, "open");
+  assert.equal(item?.reviewRequested, false);
+  assert.deepEqual(item?.followed?.reasons, ["review-requested", "reviewed"]);
+  assert.equal(item?.followed?.unlisted, true);
+  assert.equal(item?.stale, undefined);
+  // The ordinary open annotations still apply: head, CI, capabilities.
+  assert.equal(item?.headSha, "a".repeat(40));
+  assert.equal(item?.ci?.state, "success");
+  assert.deepEqual(item?.viewerReview, myReview);
+  assert.ok(item?.capabilities);
+});
+
+test("a PR both listed and followed appears once, without a recheck", async () => {
+  const projectId = "follow-dedupe";
+  let rechecks = 0;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 44, { reviewRequested: true, viewerReview: myReview }),
+      ],
+      readPullRequests: async () => {
+        rechecks += 1;
+        return new Map();
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  const { items } = await rebuild(projectId);
+  assert.deepEqual(
+    items.map((item) => item.number),
+    [44],
+  );
+  assert.equal(rechecks, 0);
+});
+
+test("a confirmed merge or close retires the follow", async () => {
+  const projectId = "follow-retire";
+  let listed = true;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () =>
+        listed
+          ? [
+              pull(projectId, 45, { reviewRequested: true }),
+              pull(projectId, 46, { reviewRequested: true }),
+            ]
+          : [],
+      readPullRequests: async (numbers: number[]) =>
+        new Map(
+          numbers.map((number) => [
+            number,
+            {
+              state: number === 45 ? ("merged" as const) : ("closed" as const),
+              pull: pull(projectId, number),
+            },
+          ]),
+        ),
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  listed = false;
+
+  const { items } = await rebuild(projectId);
+
+  assert.deepEqual(items, []);
+  assert.deepEqual(listPullRequestFollows(), []);
+});
+
+test("a failed recheck keeps the follow and shows it stale with its age", async () => {
+  // These providers are Forgejo: its evidence holds only for who "you" are.
+  setForgejoViewerLoginForTests(() => "me");
+  const projectId = "follow-stale";
+  let listed = true;
+  let failing = true;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () =>
+        listed
+          ? [
+              pull(projectId, 47, {
+                reviewRequested: true,
+                viewerReview: myReview,
+              }),
+            ]
+          : [],
+      readPullRequests: async (numbers: number[]) => {
+        if (failing) throw new Error("GitHub is down");
+        return new Map(
+          numbers.map((number) => [
+            number,
+            { state: "open" as const, pull: pull(projectId, number) },
+          ]),
+        );
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  const observedAt = listPullRequestFollows()[0]!.observedAt;
+  listed = false;
+
+  const { items } = await rebuild(projectId);
+
+  assert.equal(items.length, 1);
+  const [item] = items;
+  assert.deepEqual(item?.stale, { observedAt, reason: "failed" });
+  assert.equal(item?.followed?.unlisted, true);
+  assert.equal(item?.title, "Pull 47");
+  assert.equal(item?.headSha, "a".repeat(40));
+  assert.deepEqual(item?.viewerReview, myReview);
+  // Nothing to merge on: last-known facts carry no CI, mergeability or
+  // capabilities.
+  assert.equal(item?.ci, undefined);
+  assert.equal("mergeable" in item!, false);
+  assert.equal(item?.capabilities, undefined);
+  assert.equal(listPullRequestFollows().length, 1);
+
+  failing = false;
+  const recovered = await rebuild(projectId);
+  assert.equal(recovered.items[0]?.stale, undefined);
+  assert.equal(recovered.items[0]?.followed?.unlisted, true);
+});
+
+test("a provider without direct reads shows the follow as unavailable", async () => {
+  const projectId = "follow-unavailable";
+  let listed = true;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () =>
+        listed ? [pull(projectId, 48, { reviewRequested: true })] : [],
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  listed = false;
+  const { items } = await rebuild(projectId);
+  assert.equal(items[0]?.stale?.reason, "unavailable");
+});
+
+test("a list that failed proves nothing: no recheck, the project keeps its snapshot", async () => {
+  const projectId = "follow-list-failed";
+  let failing = false;
+  let rechecks = 0;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => {
+        if (failing) throw new Error("timeout");
+        return [pull(projectId, 49, { reviewRequested: true })];
+      },
+      readPullRequests: async () => {
+        rechecks += 1;
+        return new Map();
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  failing = true;
+  const build = await rebuild(projectId);
+  assert.deepEqual(build.failedProjectIds, [projectId]);
+  assert.equal(rechecks, 0);
+  assert.equal(listPullRequestFollows().length, 1);
+});
+
+test("an unfollowed PR leaves once the list stops naming it", async () => {
+  const projectId = "follow-unfollow";
+  let listed = true;
+  let rechecks = 0;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () =>
+        listed ? [pull(projectId, 50, { viewerReview: myReview })] : [],
+      readPullRequests: async () => {
+        rechecks += 1;
+        return new Map();
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  unfollowPullRequest(
+    {
+      projectId,
+      provider: "forgejo",
+      repositoryKey: `acme/${projectId}`,
+      number: 50,
+    },
+    undefined,
+  );
+
+  // Listed for nobody but the old review: no longer selected.
+  assert.deepEqual((await rebuild(projectId)).items, []);
+  listed = false;
+  assert.deepEqual((await rebuild(projectId)).items, []);
+  assert.equal(rechecks, 0);
+});
+
+test("a terminal branch projection retires the follow too", async () => {
+  const projectId = "follow-terminal-branch";
+  let merged = false;
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () =>
+        merged ? [] : [pull(projectId, 51, { reviewRequested: true })],
+      findPullRequestForBranch: async () =>
+        merged
+          ? {
+              number: 51,
+              url: pullUrl(projectId, 51),
+              title: "Pull 51",
+              state: "merged",
+            }
+          : null,
+    }),
+    "/worktrees/wt-51": provider(projectId, {
+      findPullRequestForBranch: async () =>
+        merged
+          ? {
+              number: 51,
+              url: pullUrl(projectId, 51),
+              title: "Pull 51",
+              state: "merged",
+            }
+          : null,
+    }),
+  });
+  const rows = [
+    mainRow(projectId),
+    spawnedRow(projectId, "wt-51", "feature-51"),
+  ];
+  await buildPullRequestInventory(rows);
+  assert.equal(listPullRequestFollows().length, 1);
+  merged = true;
+  invalidateProjectPullRequests(projectId);
+  invalidateWorktreeHosting("wt-51");
+  resetPullRequestInventoryCacheForTests();
+  const { items } = await buildPullRequestInventory(rows);
+  assert.deepEqual(
+    items.map((item) => [item.number, item.state]),
+    [[51, "merged"]],
+  );
+  assert.deepEqual(listPullRequestFollows(), []);
+});
+
+/* ------------------- follows: bound to the current GitHub viewer ------------------ */
+
+// "You" on GitHub are the login `currentGithubViewerLogin` proves NOW — the same
+// source the snapshot answer binds your review evidence to.
+
+function githubProvider(
+  repo: string,
+  overrides: Partial<GitHostingProvider> = {},
+): GitHostingProvider {
+  return provider(repo, {
+    kind: "github",
+    repository: { host: "github.com", owner: "acme", repo },
+    repoWebUrl: `https://github.com/acme/${repo}`,
+    ...overrides,
+  } as Partial<GitHostingProvider>);
+}
+
+function githubPull(
+  repo: string,
+  number: number,
+  overrides: Partial<HostedPullRequest> = {},
+): HostedPullRequest {
+  return pull(repo, number, {
+    url: `https://github.com/acme/${repo}/pull/${number}`,
+    ...overrides,
+  });
+}
+
+test("GitHub follows belong to the current viewer: dormant for another login or none", async () => {
+  const projectId = "follow-gh-viewer";
+  let viewer: string | null = "Me";
+  setFollowViewerLoginForTests(() => viewer);
+  let listed = true;
+  const rechecked: number[][] = [];
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        listed
+          ? [
+              githubPull(projectId, 60, { viewerReview: myReview }),
+              githubPull(projectId, 61, {
+                reviewRequested: true,
+                viewerReview: { login: "me", latest: null },
+              }),
+            ]
+          : [],
+      readPullRequests: async (numbers: number[]) => {
+        rechecked.push(numbers);
+        return new Map(
+          numbers.map((number) => [
+            number,
+            {
+              state: "open" as const,
+              pull: githubPull(projectId, number, { viewerReview: myReview }),
+            },
+          ]),
+        );
+      },
+    }),
+  });
+
+  const first = await buildPullRequestInventory([mainRow(projectId)]);
+  assert.deepEqual(
+    first.items.map((item) => [item.number, item.followed?.reasons]).sort(),
+    [
+      [60, ["reviewed"]],
+      [61, ["review-requested"]],
+    ],
+  );
+  assert.deepEqual(
+    listPullRequestFollows().map((follow) => follow.account),
+    ["me", "me"],
+  );
+
+  // A replaced token: the list was read as "me", but "you" are "bob" now.
+  viewer = "bob";
+  const other = await rebuild(projectId);
+  // Still requested of the reader, so listed — but not followed, and the
+  // review-only one is not shown at all.
+  assert.deepEqual(
+    other.items.map((item) => [item.number, item.followed]),
+    [[61, undefined]],
+  );
+  // No login proven yet: dormant too, and nothing is rechecked.
+  viewer = null;
+  listed = false;
+  const unproven = await rebuild(projectId);
+  assert.deepEqual(unproven.items, []);
+  assert.deepEqual(rechecked, []);
+  assert.deepEqual(
+    listPullRequestFollows().map((follow) => [follow.number, follow.account]),
+    [
+      [60, "me"],
+      [61, "me"],
+    ],
+  );
+
+  // "You" again: the follows wake, rechecked because the list no longer names them.
+  viewer = "me";
+  const back = await rebuild(projectId);
+  assert.deepEqual(rechecked, [[60, 61]]);
+  assert.ok(back.items.every((item) => item.followed?.unlisted));
+});
+
+test("follow-derived items pass through the same viewer-review binding", async () => {
+  const projectId = "follow-gh-bind";
+  setFollowViewerLoginForTests(() => "me");
+  let listed = true;
+  let answer: "fail" | "as-me" | "as-someone-else" = "fail";
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        listed ? [githubPull(projectId, 62, { viewerReview: myReview })] : [],
+      readPullRequests: async (numbers: number[]) => {
+        if (answer === "fail") throw new Error("GitHub is down");
+        const login = answer === "as-me" ? "me" : "someone-else";
+        return new Map(
+          numbers.map((number) => [
+            number,
+            {
+              state: "open" as const,
+              pull: githubPull(projectId, number, {
+                viewerReview: { ...myReview, login },
+              }),
+            },
+          ]),
+        );
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  listed = false;
+  const answerAs = (items: PullRequestInventoryItem[], login: string | null) =>
+    pullRequestInventoryResponse(
+      {
+        version: 1,
+        builtAt: 1,
+        projects: { [projectId]: { items, fetchedAt: 1 } },
+      },
+      () => login,
+    ).items;
+
+  // A last-known item carries the record's evidence, and the answer binds it.
+  const stale = (await rebuild(projectId)).items;
+  assert.equal(stale[0]?.stale?.reason, "failed");
+  assert.deepEqual(answerAs(stale, "me")[0]?.viewerReview, myReview);
+  assert.equal(answerAs(stale, "bob")[0]?.viewerReview, undefined);
+  assert.equal(answerAs(stale, null)[0]?.viewerReview, undefined);
+
+  // A re-read open item is bound the same way.
+  answer = "as-me";
+  const unlisted = (await rebuild(projectId)).items;
+  assert.equal(unlisted[0]?.followed?.unlisted, true);
+  assert.deepEqual(answerAs(unlisted, "me")[0]?.viewerReview, myReview);
+  assert.equal(answerAs(unlisted, "bob")[0]?.viewerReview, undefined);
+
+  // A re-read answered as someone else proves nothing about you: last-known,
+  // and the record is not rewritten with their evidence.
+  answer = "as-someone-else";
+  invalidateFollowRechecks();
+  const foreign = (await rebuild(projectId)).items;
+  assert.equal(foreign[0]?.stale?.reason, "skipped");
+  assert.equal(listPullRequestFollows()[0]?.viewerReview?.login, "me");
+});
+
+/* ------------------------- A2-fix-1 regressions ------------------------- */
+
+test("A2-F1: a served snapshot shows follows only to the account that owns them", async () => {
+  const projectId = "follow-gh-serve";
+  setFollowViewerLoginForTests(() => "me");
+  let listed = true;
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        listed
+          ? [
+              githubPull(projectId, 70, { viewerReview: myReview }),
+              githubPull(projectId, 71, {
+                reviewRequested: true,
+                viewerReview: { login: "me", latest: null },
+              }),
+            ]
+          : [githubPull(projectId, 71, { reviewRequested: true })],
+      readPullRequests: async () => {
+        throw new Error("GitHub is down");
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  listed = false;
+  // #70 is now last-known (stale, unlisted); #71 is still listed for review.
+  const { items } = await rebuild(projectId);
+  const answerAs = (login: string | null) =>
+    pullRequestInventoryResponse(
+      {
+        version: 1,
+        builtAt: 1,
+        projects: { [projectId]: { items, fetchedAt: 1 } },
+      },
+      () => login,
+    ).items.map((item) => [item.number, item.followed?.reasons ?? null]);
+
+  assert.deepEqual(answerAs("me"), [
+    [71, ["review-requested"]],
+    [70, ["reviewed"]],
+  ]);
+  // Another account, or none proven: the follow-only item is not served at
+  // all, and the listed one loses its follow marker.
+  assert.deepEqual(answerAs("bob"), [[71, null]]);
+  assert.deepEqual(answerAs(null), [[71, null]]);
+});
+
+test("A2-F4: a build that is no longer current writes nothing to the follow store", async () => {
+  const projectId = "follow-obsolete";
+  serveProviders({
+    [mainPath(projectId)]: provider(projectId, {
+      listOpenPullRequests: async () => [
+        pull(projectId, 72, { reviewRequested: true }),
+      ],
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)], {
+    current: () => false,
+  });
+  assert.deepEqual(listPullRequestFollows(), []);
+  await rebuild(projectId);
+  assert.equal(listPullRequestFollows().length, 1);
+});
+
+test("A2-N1: a follow's age is the provider read time, not the record time", async () => {
+  const projectId = "follow-read-time";
+  vi.useFakeTimers({ now: 10_000, toFake: ["Date"] });
+  try {
+    serveProviders({
+      [mainPath(projectId)]: provider(projectId, {
+        listOpenPullRequests: async () => {
+          const listed = [pull(projectId, 73, { reviewRequested: true })];
+          // The list answers, then the build takes a while to finish.
+          vi.setSystemTime(25_000);
+          return listed;
+        },
+      }),
+    });
+    await buildPullRequestInventory([mainRow(projectId)]);
+    assert.equal(listPullRequestFollows()[0]?.observedAt, 10_000);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/* --------------------------- A2-fix-2 regressions -------------------------- */
+
+// A closed pull request can be reopened. Whatever read retires a follow — a
+// direct re-read or a branch projection, fresh or cached — retires it only
+// when the follow has seen nothing newer.
+
+test("A2-R3: an old cached closed answer never retires a newer reopened follow", async () => {
+  const projectId = "follow-reopened";
+  vi.useFakeTimers({ now: 100_000, toFake: ["Date"] });
+  try {
+    let listed = true;
+    let state: "open" | "closed" = "open";
+    const rechecked: number[][] = [];
+    serveProviders({
+      [mainPath(projectId)]: provider(projectId, {
+        listOpenPullRequests: async () =>
+          listed ? [pull(projectId, 80, { reviewRequested: true })] : [],
+        readPullRequests: async (numbers: number[]) => {
+          rechecked.push(numbers);
+          return new Map(
+            numbers.map((number) => [
+              number,
+              { state, pull: pull(projectId, number) },
+            ]),
+          );
+        },
+      }),
+    });
+    const rows = [mainRow(projectId)];
+    await buildPullRequestInventory(rows);
+    assert.equal(listPullRequestFollows().length, 1);
+
+    // Closed and gone from the list: the re-read confirms it and retires it.
+    listed = false;
+    state = "closed";
+    vi.setSystemTime(110_000);
+    invalidateProjectPullRequests(projectId);
+    assert.deepEqual((await buildPullRequestInventory(rows)).items, []);
+    assert.deepEqual(listPullRequestFollows(), []);
+
+    // Reopened and requested again: a newer list follows it again.
+    listed = true;
+    state = "open";
+    vi.setSystemTime(120_000);
+    invalidateProjectPullRequests(projectId);
+    await buildPullRequestInventory(rows);
+    assert.equal(listPullRequestFollows()[0]?.since, 120_000);
+
+    // The capped list moves on without it, well inside the re-read cache
+    // period. The cached "closed" (read at 110 000) is older than the follow:
+    // it is read again, and the provider now says open.
+    listed = false;
+    vi.setSystemTime(130_000);
+    invalidateProjectPullRequests(projectId);
+    const { items } = await buildPullRequestInventory(rows);
+    assert.deepEqual(rechecked, [[80], [80]]);
+    assert.deepEqual(
+      items.map((item) => [item.number, item.state, item.followed?.unlisted]),
+      [[80, "open", true]],
+    );
+    assert.equal(listPullRequestFollows().length, 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("A2-R3: a cached terminal branch projection older than the follow retires nothing", async () => {
+  const projectId = "follow-reopened-branch";
+  vi.useFakeTimers({ now: 200_000, toFake: ["Date"] });
+  try {
+    let reopened = false;
+    const branchPull = () =>
+      reopened
+        ? null
+        : {
+            number: 81,
+            url: pullUrl(projectId, 81),
+            title: "Pull 81",
+            state: "closed" as const,
+          };
+    serveProviders({
+      [mainPath(projectId)]: provider(projectId, {
+        listOpenPullRequests: async () =>
+          reopened ? [pull(projectId, 81, { reviewRequested: true })] : [],
+      }),
+      "/worktrees/wt-81": provider(projectId, {
+        findPullRequestForBranch: async () => branchPull(),
+      }),
+    });
+    const rows = [
+      mainRow(projectId),
+      spawnedRow(projectId, "wt-81", "feature-81"),
+    ];
+    // The branch projection reads it closed at 200 000 and keeps that 15 s.
+    await buildPullRequestInventory(rows);
+    // Reopened and requested: the list, read at 205 000, starts a follow.
+    reopened = true;
+    vi.setSystemTime(205_000);
+    invalidateProjectPullRequests(projectId);
+    await buildPullRequestInventory(rows);
+    assert.equal(listPullRequestFollows()[0]?.since, 205_000);
+    // The next build still holds the 200 000 projection: it retires nothing.
+    vi.setSystemTime(210_000);
+    await buildPullRequestInventory(rows);
+    assert.equal(listPullRequestFollows().length, 1);
+    // A projection read after the follow's newest observation does retire it.
+    reopened = false;
+    vi.setSystemTime(230_000);
+    invalidateWorktreeHosting("wt-81");
+    await buildPullRequestInventory(rows);
+    assert.deepEqual(listPullRequestFollows(), []);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("A2-R2: a snapshot built for one account serves the next account its own follow", async () => {
+  const projectId = "follow-gh-two-accounts";
+  let viewer = "alice";
+  setFollowViewerLoginForTests(() => viewer);
+  vi.useFakeTimers({ now: 300_000, toFake: ["Date"] });
+  try {
+    serveProviders({
+      [mainPath(projectId)]: githubProvider(projectId, {
+        listOpenPullRequests: async () => [
+          viewer === "alice"
+            ? githubPull(projectId, 82, {
+                viewerReview: { ...myReview, login: "alice" },
+              })
+            : githubPull(projectId, 82, {
+                reviewRequested: true,
+                viewerReview: { login: "bob", latest: null },
+              }),
+        ],
+      }),
+    });
+    // Alice reviewed #82; the snapshot is hers.
+    const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+    // Bob follows #82 on a request of their own, at a later read.
+    viewer = "bob";
+    vi.setSystemTime(320_000);
+    await rebuild(projectId);
+    assert.equal(listPullRequestFollows().length, 2);
+
+    // Serving Alice's snapshot to Bob (whose refresh failed) says why BOB
+    // follows it, not that he reviewed it.
+    const served = pullRequestInventoryResponse(
+      {
+        version: 1,
+        builtAt: 1,
+        projects: { [projectId]: { items, fetchedAt: 1 } },
+      },
+      () => "bob",
+    ).items;
+    assert.deepEqual(
+      served.map((item) => [item.number, item.followed, item.viewerReview]),
+      [[82, { since: 320_000, reasons: ["review-requested"] }, undefined]],
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/* ------------------------------ replies to you ----------------------------- */
+
+const replyTo = (id: string) => ({
+  login: "me",
+  threads: {
+    replies: [
+      { id, author: "alex", at: 200, url: `https://github.com/x#${id}` },
+    ],
+    count: 1,
+  },
+  comments: { replies: [], count: 0 },
+});
+
+function servedAs(
+  projectId: string,
+  items: PullRequestInventoryItem[],
+  login: string | null,
+): PullRequestInventoryItem[] {
+  return pullRequestInventoryResponse(
+    {
+      version: 1,
+      builtAt: 1,
+      projects: { [projectId]: { items, fetchedAt: 1 } },
+    },
+    () => login,
+  ).items;
+}
+
+test("replies to you are read for pull requests you review, never your own", async () => {
+  const projectId = "replies-read";
+  setFollowViewerLoginForTests(() => "Me");
+  const asked: unknown[] = [];
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 80, { viewerReview: myReview }),
+        githubPull(projectId, 81, {
+          mine: true,
+          author: "me",
+          viewerReview: myReview,
+        }),
+        // Not reviewed, not followed: nothing of yours to reply to.
+        githubPull(projectId, 82, {
+          assignedToMe: true,
+          viewerReview: { login: "me", latest: null },
+        }),
+      ],
+      readViewerReplies: async (requests) => {
+        asked.push(...requests);
+        return new Map(
+          requests.map((request) => [request.number, replyTo("r1")]),
+        );
+      },
+    }),
+  });
+
+  const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+
+  assert.deepEqual(asked, [{ number: 80, login: "me", reviewedAt: 100 }]);
+  const byNumber = new Map(items.map((item) => [item.number, item]));
+  assert.deepEqual(byNumber.get(80)?.viewerReplies, replyTo("r1"));
+  assert.equal(byNumber.get(81)?.viewerReplies, undefined);
+  assert.equal(byNumber.get(82)?.viewerReplies, undefined);
+
+  // Served: unread until marked on the head it stands on.
+  const [served] = servedAs(projectId, [byNumber.get(80)!], "me");
+  assert.equal(served?.viewerReplies?.threads.replies[0]?.seen, undefined);
+  markRepliesSeen(
+    {
+      projectId,
+      provider: "github",
+      repositoryKey: served!.repositoryKey,
+      number: 80,
+    },
+    "me",
+    served!.headSha!,
+    ["r1"],
+  );
+  const [read] = servedAs(projectId, [byNumber.get(80)!], "me");
+  assert.equal(read?.viewerReplies?.threads.replies[0]?.seen, true);
+});
+
+test("a failed reply read leaves replies unknown, never none", async () => {
+  const projectId = "replies-failed";
+  setFollowViewerLoginForTests(() => "me");
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 83, { viewerReview: myReview }),
+      ],
+      readViewerReplies: async () => {
+        throw new Error("GraphQL down");
+      },
+    }),
+  });
+  const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.viewerReplies, undefined);
+});
+
+test("with no login proven, no replies are read or served", async () => {
+  const projectId = "replies-unbound";
+  let viewer: string | null = null;
+  setFollowViewerLoginForTests(() => viewer);
+  const read = vi.fn(
+    async (requests: { number: number }[]) =>
+      new Map(requests.map((request) => [request.number, replyTo("r1")])),
+  );
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 84, {
+          reviewRequested: true,
+          viewerReview: myReview,
+        }),
+      ],
+      readViewerReplies: read,
+    }),
+  });
+  const unbound = await buildPullRequestInventory([mainRow(projectId)]);
+  assert.equal(read.mock.calls.length, 0);
+  assert.equal(unbound.items[0]?.viewerReplies, undefined);
+
+  // Read as "me", then served while "you" are someone else or nobody.
+  viewer = "me";
+  const bound = await rebuild(projectId);
+  assert.ok(bound.items[0]?.viewerReplies);
+  assert.equal(
+    servedAs(projectId, bound.items, "bob")[0]?.viewerReplies,
+    undefined,
+  );
+  assert.equal(
+    servedAs(projectId, bound.items, null)[0]?.viewerReplies,
+    undefined,
+  );
+});
+
+test("a retired follow takes its read replies with it", async () => {
+  const projectId = "replies-retired";
+  setFollowViewerLoginForTests(() => "me");
+  let listed = true;
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        listed ? [githubPull(projectId, 85, { viewerReview: myReview })] : [],
+      readPullRequests: async (numbers: number[]) =>
+        new Map(
+          numbers.map((number) => [
+            number,
+            {
+              state: "merged" as const,
+              pull: githubPull(projectId, number, { viewerReview: myReview }),
+            },
+          ]),
+        ),
+      readViewerReplies: async () => new Map(),
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  const repositoryKey = `acme/${projectId}`;
+  markRepliesSeen(
+    { projectId, provider: "github", repositoryKey, number: 85 },
+    "me",
+    "a".repeat(40),
+    ["r1"],
+  );
+  assert.equal(listRepliesSeenForTests().length, 1);
+  listed = false;
+  await rebuild(projectId);
+  assert.equal(listPullRequestFollows().length, 0);
+  assert.deepEqual(listRepliesSeenForTests(), []);
+});
+
+test("reply reads rotate: every candidate is read within ceil(n / limit) builds", async () => {
+  const projectId = "replies-fair";
+  setFollowViewerLoginForTests(() => "me");
+  const numbers = Array.from({ length: 120 }, (_, index) => 1000 + index);
+  const builds: number[][] = [];
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        numbers.map((number) =>
+          githubPull(projectId, number, { viewerReview: myReview }),
+        ),
+      readViewerReplies: async (requests) => {
+        builds.at(-1)!.push(...requests.map((request) => request.number));
+        return new Map(
+          requests.map((request) => [request.number, replyTo("r1")]),
+        );
+      },
+    }),
+  });
+  vi.useFakeTimers({ now: 1_000_000, toFake: ["Date"] });
+  try {
+    let served = 0;
+    for (let build = 0; build < 3; build += 1) {
+      // The production cadence: the next build starts a sync period (and
+      // the build's own time) after the last one ended.
+      if (build > 0) vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+      invalidateProjectPullRequests(projectId);
+      builds.push([]);
+      const { items } = await buildPullRequestInventory([mainRow(projectId)]);
+      served = items.filter((item) => item.viewerReplies).length;
+      assert.ok(builds.at(-1)!.length <= 50, `build ${build} read too many`);
+    }
+    assert.deepEqual(
+      [...new Set(builds.flat())].sort((a, b) => a - b),
+      numbers,
+    );
+    // Evidence once read keeps serving until its re-read comes round.
+    assert.equal(served, 120);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("reply reads rotate by last attempt: failing reads cannot starve the rest", async () => {
+  const projectId = "replies-fair-failing";
+  setFollowViewerLoginForTests(() => "me");
+  // The first fifty in inventory order always fail; seventy after them work.
+  const failing = Array.from({ length: 50 }, (_, index) => 2000 + index);
+  const healthy = Array.from({ length: 70 }, (_, index) => 3000 + index);
+  const read = new Set<number>();
+  let perBuild = 0;
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        [...failing, ...healthy].map((number) =>
+          githubPull(projectId, number, { viewerReview: myReview }),
+        ),
+      readViewerReplies: async (requests) => {
+        perBuild += requests.length;
+        if (requests.some((request) => request.number < 3000))
+          throw new Error("GraphQL error on this batch");
+        for (const request of requests) read.add(request.number);
+        return new Map(
+          requests.map((request) => [request.number, replyTo("r1")]),
+        );
+      },
+    }),
+  });
+  vi.useFakeTimers({ now: 2_000_000, toFake: ["Date"] });
+  try {
+    for (let build = 0; build < 3; build += 1) {
+      if (build > 0) vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+      invalidateProjectPullRequests(projectId);
+      perBuild = 0;
+      await buildPullRequestInventory([mainRow(projectId)]);
+      assert.ok(perBuild <= 50, `build ${build} read ${perBuild}`);
+    }
+    assert.deepEqual(
+      [...read].sort((a, b) => a - b),
+      healthy,
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed re-read drops the old answer: unknown, never the last one", async () => {
+  const projectId = "replies-warm-failed";
+  setFollowViewerLoginForTests(() => "me");
+  const none = {
+    login: "me",
+    threads: { replies: [], count: 0 },
+    comments: { replies: [], count: 0 },
+  };
+  let answer: "none" | "throw" | "omit" = "none";
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [
+        githubPull(projectId, 90, { viewerReview: myReview }),
+        githubPull(projectId, 91, { viewerReview: myReview }),
+      ],
+      readViewerReplies: async (requests) => {
+        if (answer === "throw") throw new Error("GraphQL down");
+        return new Map(
+          requests
+            // "omit": the answer leaves #90 out.
+            .filter((request) => answer !== "omit" || request.number !== 90)
+            .map((request) => [request.number, none]),
+        );
+      },
+    }),
+  });
+  const replies = (items: PullRequestInventoryItem[]) =>
+    items
+      .map((item) => [item.number, item.viewerReplies] as const)
+      .sort(([a], [b]) => a - b);
+  vi.useFakeTimers({ now: 3_000_000, toFake: ["Date"] });
+  try {
+    // Warm: complete, and empty.
+    const warm = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(warm.items), [
+      [90, none],
+      [91, none],
+    ]);
+
+    // Due but not re-read (no read this build): the older answer serves.
+    answer = "throw";
+    invalidateProjectPullRequests(projectId);
+    const early = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(early.items), [
+      [90, none],
+      [91, none],
+    ]);
+
+    // Re-read and failed: unknown, now and on the builds after.
+    vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+    invalidateProjectPullRequests(projectId);
+    const failed = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(failed.items), [
+      [90, undefined],
+      [91, undefined],
+    ]);
+    answer = "none";
+    invalidateProjectPullRequests(projectId);
+    const back = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(back.items), [
+      [90, none],
+      [91, none],
+    ]);
+
+    // A re-read that leaves one number out: that one is unknown.
+    answer = "omit";
+    vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+    invalidateProjectPullRequests(projectId);
+    const omitted = await buildPullRequestInventory([mainRow(projectId)]);
+    assert.deepEqual(replies(omitted.items), [
+      [90, undefined],
+      [91, none],
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -71,6 +71,7 @@ import {
   readStoredAppSettings,
   writeStoredAppSettings,
 } from "./appSettingsFile.ts";
+import { DEFAULT_PULL_REQUEST_REVIEW_SETTINGS } from "@assistant/shared/pullRequestReviewJobs";
 import { resolvedStoredAppSettings } from "./gatewaySettingsResolution.ts";
 import { applyAccountPinRuleDeep } from "./compatibleSettingsPins.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
@@ -206,6 +207,11 @@ const DEFAULT_PR_AGENT_SETTINGS: PrAgentSettings = {
   ...DEFAULT_COMMIT_AGENT_SETTINGS,
 };
 
+/**
+ * Nothing saved: Start review opens the Review draft until the user chooses
+ * (`docs/pull-requests.md`, "Start review"). The runtime fields are only the
+ * shape the Settings card starts from.
+ */
 /**
  * Luna with high thinking: in the status-card experiment it was the cheapest
  * model that read long sessions without inventing state
@@ -714,6 +720,10 @@ export function appSectionsFromStored(
       ...DEFAULT_PR_AGENT_SETTINGS,
       ...(stored.prAgent ?? {}),
     },
+    pullRequestReview: {
+      ...DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
+      ...(stored.pullRequestReview ?? {}),
+    },
     sessionStatus: {
       ...DEFAULT_SESSION_STATUS_SETTINGS,
       ...(stored.sessionStatus ?? {}),
@@ -876,6 +886,9 @@ export function settingsAfterPatch(
     ...(patch.sessionNaming ? { sessionNaming: patch.sessionNaming } : {}),
     ...(patch.commitAgent ? { commitAgent: patch.commitAgent } : {}),
     ...(patch.prAgent ? { prAgent: patch.prAgent } : {}),
+    ...(patch.pullRequestReview
+      ? { pullRequestReview: patch.pullRequestReview }
+      : {}),
     ...(patch.sessionStatus ? { sessionStatus: patch.sessionStatus } : {}),
     ...(patch.pdfConversion
       ? {

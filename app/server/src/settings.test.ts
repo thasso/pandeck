@@ -9,7 +9,7 @@ import {
   MIN_SESSION_PEER_PROMPT_REMINDER_LIMIT,
 } from "@assistant/shared";
 import { getSettings, updateSettings } from "./settings.ts";
-import { validateClientMessage } from "./validateClientMessage.ts";
+import { appSettingsPatchError } from "./validateClientMessage.ts";
 
 test("appearance settings default to separators + stats on, per-request off", () => {
   const { appearance } = getSettings();
@@ -48,12 +48,9 @@ test("peer-prompt hop limit defaults high and persists a bounded runtime setting
       getSettings().sessionPeerPromptMaxHops,
       MAX_SESSION_PEER_PROMPT_MAX_HOPS,
     );
-    assert.equal(
-      validateClientMessage({
-        type: "updateSettings",
-        patch: { sessionPeerPromptMaxHops: "50" },
-      }).ok,
-      false,
+    assert.notEqual(
+      appSettingsPatchError({ sessionPeerPromptMaxHops: "50" }),
+      null,
     );
   } finally {
     updateSettings({ sessionPeerPromptMaxHops: original });
@@ -79,12 +76,9 @@ test("peer reply reminders default to 3 per request, bounded 1 to 10", () => {
       getSettings().sessionPeerPromptReminderLimit,
       MAX_SESSION_PEER_PROMPT_REMINDER_LIMIT,
     );
-    assert.equal(
-      validateClientMessage({
-        type: "updateSettings",
-        patch: { sessionPeerPromptReminderLimit: "3" },
-      }).ok,
-      false,
+    assert.notEqual(
+      appSettingsPatchError({ sessionPeerPromptReminderLimit: "3" }),
+      null,
     );
   } finally {
     updateSettings({ sessionPeerPromptReminderLimit: original });

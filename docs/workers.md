@@ -668,6 +668,12 @@ it.
     quarantined epochs synchronously before tool execution. pi omits the field.
     This execution-time check also fences MCP calls that passed a native hook
     before Stop but reached the server afterward.
+  - The host strips `ToolResult.cardPayload` before encoding an answer or
+    progress partial. Only a final payload goes to the session binding, keyed by
+    the engine's tool-call id. Over 256 KiB (UTF-8), the host drops it and logs
+    only the tool name and size. The payload is for rendering only and never
+    crosses into model content or metadata. See
+    [tool card bodies](session-loading.md#tool-card-bodies) for viewer delivery.
   - `appTools.progress` goes from the server to the Worker with one partial,
     sent only when the engine asked for progress (pi's `onUpdate`, a Claude
     `progressToken`). The Worker hands it to the waiting call synchronously, so
@@ -1270,6 +1276,34 @@ ships in phase 2, on the server's host. Its same-host form:
   every other key; only the keyless placeholder is exempt. A keyed 2xx body
   still streams unchanged and keeps only the existing literal key check on
   header values.
+- **Page model discovery** (Task-1617 PR2, `gateway/compatDiscovery.ts`). The
+  page's Discover models is the edge's only own call to a compatible endpoint.
+  It reads the key first (`compatAccounts.discoveryTarget`): ownership and base
+  URL, then the vault record outside the lane, then a fence (account still the
+  user's, else `unknown_account`; revision unchanged, else `compat_stale`), and
+  only then the record's meaning (locked `vault_locked`, unavailable
+  `vault_unavailable`; absent, malformed, no entry or another origin
+  `compat_key_missing`). It never touches the forwarding target. Then one
+  `GET <baseUrl>/models`: its own socket (`agent: false`),
+  `accept-encoding: identity`, `Bearer <key>` only for a keyed account, no
+  redirect followed, and one 15 s deadline that starts before the DNS lookup. A
+  2xx body is collected up to 4 MiB, any other up to 64 KiB (response bytes, not
+  a memory bound); a declared or actual overrun or a compressed body destroys
+  the request, never draining it. The collector records why it destroyed the
+  request, so its own destroy never reads as a network fault. Precedence, first
+  match wins: cancelled; any credential form of a keyed account's key in the raw
+  bytes, `compat_credential_echo`; a transfer fault (encoding or cap
+  `compat_failed`; the deadline `compat_timeout` once connected, else
+  `compat_unreachable`; an error after the response `compat_failed`; before it a
+  TLS code `compat_tls`, else `compat_unreachable`); the status (401/403
+  `compat_rejected`, 404/405 `compat_not_found`, other non-2xx `compat_failed`);
+  non-JSON or JSON without a `data` array `compat_failed`; the shared mapper
+  (`openAiCompatibleModels.ts`, the same as a client's Test) and
+  `parseCompatModels`, else `compat_invalid_models`; a second credential check
+  over each mapped id, name, owner and status and the whole list,
+  `compat_credential_echo`; then the models. A match refuses the whole answer
+  and saves nothing; discovery never scrubs. Outcomes are fixed codes: no
+  upstream status, text or body reaches an answer, a log or a push.
 - A refusal the gateway answers itself (an unknown or revoked lease, a route the
   lease does not cover, a profile that needs a new login, an unreadable
   credential, an unreachable upstream, a `/compat` request while its account has
@@ -1864,27 +1898,39 @@ path above.
   A 250 ms check notices admin-CLI revocations even for a silent or disconnected
   client; a finishing login rechecks before ingesting its credential. A failed
   registry read defers the timer's cleanup, preserves connections, logins and
-  leases, and logs once per failure episode. After a successful read or write, a
-  missing `clients.json` is also unknown, not an empty registry. A first start
-  without that file remains valid; a valid empty client list is authoritative.
-  Only a successful read may trigger revocation cleanup. Registry failures in
-  requests answer 503 or close the affected connection, never exit the process.
-  Each port allows 64 connections and a 10 s TLS handshake; enrollment also has
-  5 s header and 10 s request timeouts, and allows 30 attempts per source
-  address per minute. The model port is a TLS server that hands each admitted
-  socket to an HTTP parser (Bun's `https.Server` names no client certificate:
-  `docs/deployment.md` "Bun runtime differences"), and its deadlines are the
-  listener's own, separate budgets per phase: while a connection awaits a
-  request (after the handshake, and whenever no request is open) the next
-  request's headers must be complete within 60 s and the socket may stay silent
-  5 s; each request's body must be complete within 300 s of its headers, by its
-  own timer. A request is open from its headers until its response ends, so
-  pipelined requests keep the connection out of awaiting. Nothing bounds a
-  response, a long, quiet model stream is never cut, except a `/compat` error
-  answer's bounded collect ("Credentials"). Every expiry closes the connection.
-  The source table holds at most 4,096 addresses and refuses new sources until
-  entries expire if full. A lease names its client and is spent only on that
-  client's connection; the loopback listener refuses client leases.
+  leases, and logs once per failure episode. Once an edge process has read or
+  written a valid `clients.json`, a missing file is also unknown, not an empty
+  registry. The registry refuses writes and logs the expected path once per
+  missing-file episode. Before the process has seen the file, first-use flows
+  such as OIDC sign-in and approval enrollment can still create it. The edge
+  cannot distinguish first use from file loss across a restart. A valid empty
+  client list is authoritative. Only a successful read may trigger revocation
+  cleanup. Registry failures in requests answer 503 or close the affected
+  connection, never exit the process. Each port allows 64 connections and a 10 s
+  TLS handshake; enrollment also has 5 s header and 10 s request timeouts, and
+  allows 30 attempts per source address per minute. The model port is a TLS
+  server that hands each admitted socket to an HTTP parser (Bun's `https.Server`
+  names no client certificate: `docs/deployment.md` "Bun runtime differences"),
+  and its deadlines are the listener's own, separate budgets per phase: while a
+  connection awaits a request (after the handshake, and whenever no request is
+  open) the next request's headers must be complete within 60 s and the socket
+  may stay silent 5 s; each request's body must be complete within 300 s of its
+  headers, by its own timer. A request is open from its headers until its
+  response ends, so pipelined requests keep the connection out of awaiting.
+  Nothing bounds a response, a long, quiet model stream is never cut, except a
+  `/compat` error answer's bounded collect ("Credentials"). Every expiry closes
+  the connection. The source table holds at most 4,096 addresses and refuses new
+  sources until entries expire if full. A lease names its client and is spent
+  only on that client's connection; the loopback listener refuses client leases.
+  - **Revoked certificates.** On a new connection, mutual TLS must first prove
+    possession of a valid certificate under the gateway's CA. If its exact
+    registry entry is revoked, the model port sends HTTP 403 with
+    `{"error":"client_revoked"}`. The client port answers the protocol `hello`
+    with `refused` and reason `client_revoked`. Both close without admitting the
+    connection to any route or method. The answer reveals only that the
+    credential the peer already holds has been revoked. A missing, invalid,
+    unrecognized or not-yet-enrolled credential gets no application reply. A
+    client ID alone cannot be used to look up revocation.
 - **Enrollment.** `gateway/adminMain.ts` adds users, prints a one-time code (15
   minutes, kept hashed) and lists, revokes clients and prints the CA. The client
   sends the code and its EC P-256 public key to `POST /enroll` and gets a
@@ -1896,12 +1942,21 @@ path above.
   without reporting success; their error names the lock and asks the operator to
   verify that its writer is no longer running before removing it. The gateway
   logs that same error once per blocked-lock episode, not on every request.
-  Reads and unknown-code refusals still work. `user list` prints each user's id,
-  label, email and whether it has a sign-in identity;
-  `user claim <id> --email <addr>` binds that user to the next admitted sign-in
-  to the gateway's page (below). A signed-in user also creates codes, lists and
-  revokes their own clients on the gateway's page, over the same registry
-  (Task-1405, below); the page's codes are bounded, the CLI's are not.
+  Reads and unknown-code refusals still work. To bootstrap from the CLI, run
+  `user add <id>` first, then `enroll-code --user <id> --label <text>`. Issuing
+  a code requires an existing user and cannot create the registry. Except for
+  `user add`, admin commands that mutate the client registry require
+  `<state-dir>/clients.json`. If it is missing, they exit non-zero, name the
+  expected path, and write nothing. If an established registry is missing,
+  restore it rather than running `user add`. `clients revoke <id>` writes only
+  when it revokes an active client. For an unknown or already revoked client in
+  a valid registry, it prints `no change` and leaves the file untouched.
+  `user list` prints each user's id, label, email and whether it has a sign-in
+  identity; `user claim <id> --email <addr>` binds that user to the next
+  admitted sign-in to the gateway's page (below). A signed-in user also creates
+  codes, lists and revokes their own clients on the gateway's page, over the
+  same registry (Task-1405, below); the page's codes are bounded, the CLI's are
+  not.
   `gateway:relay enroll --state-dir <dir> --gateway <host:port> --ca <pem file>`
   reads its code from stdin, or from `--code-file <0600 file>`. Never put the
   code in argv or a shell command. For example, redirect a protected code file
@@ -2068,7 +2123,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.20`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.21`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2081,13 +2136,14 @@ path above.
   Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
-  profile methods and `settings.events`, Task-1652, and 1.20 `slack.watch`, the
-  internal Slack Watch thread read. A peer of any 1.x connects). The edge and
-  Pandeck's link speak 1.20. The relay's git credential helper
-  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
-  `github.credential` request and answers no gateway request, so announcing 1.13
-  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
-  needs. On the worker protocol's framing, `client.hello {}` answers
+  profile methods and `settings.events`, Task-1652, 1.20 `slack.watch`, the
+  internal Slack Watch thread read, and 1.21 opt-in tool card payloads,
+  Task-1687. A peer of any 1.x connects). The edge and Pandeck's link speak
+  1.21. The relay's git credential helper (`relay/gitCredential.ts`)
+  deliberately announces 1.12: it makes one `github.credential` request and
+  answers no gateway request, so announcing 1.13 would invite `tools.changed`
+  pushes it never serves. 1.12 has the PAT minor it needs. On the worker
+  protocol's framing, `client.hello {}` answers
   `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
   Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
   trailing slash or API suffix), or `null` when the edge has no instance. Older
@@ -2124,7 +2180,15 @@ path above.
   `vault_unavailable`). `leases.grant` and `leases.client` bind the user's own
   compatible account, with no token file; `accounts.remove` removes it and its
   key. Rename and the gateway-owned enable toggle are supported for compatible
-  accounts and logins through `accounts.update` from gateway-client 1.16.
+  accounts and logins through `accounts.update` from gateway-client 1.16. The
+  gateway page (Task-1617, "The gateway's sign-in and UI") runs the same save
+  and removal operations for its signed-in user, so its changes reach clients as
+  the same `accounts.changed` pushes and a client cannot tell where a change was
+  made. The page's Discover models is an edge call too; its list is stored
+  through the same save and reaches clients as the same push. Only the edge
+  calls a compatible endpoint, for model requests, a client's Test and the
+  page's discovery (a save calls none). It reaches what its host reaches, and
+  Pandeck adds no address restriction.
 - **Settings profile** (1.19, Task-1652; `gateway/settingsProfiles.ts`). The
   edge keeps one non-secret settings profile (`"default"`) per gateway user in
   `<stateDir>/settingsProfiles.json` (0600,
@@ -2291,12 +2355,36 @@ path above.
   account, `node:` only) is the only holder of the client key. It pipes its
   loopback port to the model port (git push requests through the push tunnel
   below) and each connection on its 0600 Unix socket to the client-protocol
-  port, understanding neither. Model requests and answers keep their header
-  fields as received, in order and with every repeat, without hop-by-hop fields;
-  a request with no `Host` gets the edge's address, as Node would set it. Its
-  TLS checks the edge's certificate for the enrolled address, never a forwarded
-  `Host`: a DNS name is the SNI, and an IP sends none and is matched as an IP
-  (Task-1424 transport amendment).
+  port. Model requests and answers keep their header fields as received, in
+  order and with every repeat, without hop-by-hop fields; a request with no
+  `Host` gets the edge's address, as Node would set it. Its TLS checks the
+  edge's certificate for the enrolled address, never a forwarded `Host`: a DNS
+  name is the SNI, and an IP sends none and is matched as an IP (Task-1424
+  transport amendment).
+  - **Revocation.** At startup the relay checks the client port first. A valid
+    welcome needs no model probe. If the client port cannot decide admission,
+    the relay tries the model port. An edge 403 on a model, push or reporting
+    stream, or the loss of an authenticated client-protocol connection, prompts
+    a fresh check of both ports. Only one check runs at a time. The model probe
+    sends no HTTP bytes, so an upstream provider cannot match the refusal even
+    if its own body says `client_revoked`. The client probe sends only the
+    protocol `hello`. The same `refused` frame is also definitive when it is the
+    gateway's first frame on an authenticated client bridge. An explicit
+    admission refusal on either port logs
+    `this client was revoked on the gateway; re-enroll`, publishes a fixed
+    owner-only status at `<client socket>.revoked`, and stops `run` with status
+    3 after its bounded drain. A reset, timeout, 502, or gateway restart is not
+    revocation. The relay does not remove its credentials or re-enroll. Its
+    systemd unit uses `RestartPreventExitStatus=3`.
+  - **Pandeck client status.** The server reads the last relay run's marker even
+    if the relay has already exited. It shows "Revoked on gateway. Re-enroll."
+    and checks only that local file every two seconds, without dialing. A
+    successful relay start retires the old marker after both listeners bind.
+    Pandeck can then connect even if it started before the relay. A failed relay
+    start leaves the marker in place. The server also recognizes the
+    gateway-client handshake refusal on the trusted local Unix socket. If it
+    receives that refusal without a valid local marker, it stops reconnecting
+    until Pandeck's server is restarted. Other connection failures still retry.
   - **`git-credential`** (Task-1446, `relay/gitCredential.ts`):
     `relay.js git-credential --socket <relay socket> <operation>` is git's
     credential helper for `https://github.com`, through the relay's own socket.
@@ -2848,7 +2936,17 @@ path above.
   `repository` of 1 to 201 characters, `path` of 1 to 4,096, `ref` null or 1 to
   255, `sha` 40 lowercase hex characters, `size` a safe integer and `lfsPointer`
   a boolean, and nothing else; it stages the bytes under source `github` and
-  answers `githubDownloadResult`, the twin's result. `google_drive_download`
+  answers `githubDownloadResult`, the twin's result. `jira_download_attachment`
+  (Task-1704), listed with `actionKey: "jira:read"` and the same `file` shape
+  (50 MiB default, cap 100 MiB, `JIRA_FILE_MAX_BYTES`), joins `gateway-jira`
+  under the local tool's definition (`jiraAttachments.ts`, class `local`). Its
+  adapter checks the edge's text exactly: `status: "saved_attachment"` and an
+  `attachment` of exactly `id` (a numeric Jira id), `filename` (at most 512
+  characters), `mimeType` and `author` (null or at most 255), `size` (null or a
+  safe integer) and `created` (null or at most 64), and nothing else; it stages
+  the bytes under source `jira` and answers the local tool's result, so local
+  and client mode agree field for field and byte for byte
+  (`tools/jira/jiraDownloadOracle.test.ts`). `google_drive_download`
   (Task-1576), listed with `actionKey: "google:drive_download"` and
   `file: {limitParam: "maxDownloadBytes", defaultBytes, maxBytes}` (50 MiB
   default, cap 100 MiB, `GOOGLE_DRIVE_FILE_MAX_BYTES`), joins `gateway-google`
@@ -2975,10 +3073,10 @@ path above.
   Jira, Confluence and Google tools are not offered in client mode; their
   gateway groups replace them. The edge lists its file tools, and sends file
   answers, to every `gateway-client/1.x` peer whatever version it announced: a
-  peer before 1.2 sees `confluence_download_attachment`, `github_download_file`
-  and `google_drive_download` but cannot take their answers. A Pandeck from
-  before P7a drops the entry at admission (it is not a mapped read), so only
-  other pre-1.2 clients see a tool they cannot use.
+  peer before 1.2 sees `confluence_download_attachment`, `github_download_file`,
+  `jira_download_attachment` and `google_drive_download` but cannot take their
+  answers. A Pandeck from before P7a drops the entry at admission (it is not a
+  mapped read), so only other pre-1.2 clients see a tool they cannot use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3601,9 +3699,10 @@ The edge runs integration tools for its clients' users (Task-1397, M22): a tool
 host and a standalone MCP endpoint, three Jira read tools: `jira_get_issue`,
 plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
-(Task-1439), four file tools, `confluence_download_attachment` (Task-1441),
-`github_download_file` (Task-1566), `google_drive_download` (Task-1576, below)
-and `slack_file_read` (Task-1614, below), four Slack read tools: `slack_search`,
+(Task-1439), five file tools, `jira_download_attachment` (Task-1704, below),
+`confluence_download_attachment` (Task-1441), `github_download_file`
+(Task-1566), `google_drive_download` (Task-1576, below) and `slack_file_read`
+(Task-1614, below), four Slack read tools: `slack_search`,
 `slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
 eleven GitHub read tools (Task-1449, below), `github_list_notifications` on the
 user's personal access token and the `/mcp`-only `github_get_ref_checks`
@@ -3691,7 +3790,23 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   part of Jira's body reaches the caller. Over OAuth, `jira_lookup kind=sprints`
   needs the Jira Software scopes in the default list (Task-1439 P1), so it works
   for a grant made after the user signs in with Atlassian again; a grant from
-  before that keeps being refused.
+  before that keeps being refused. `jira_lookup kind=attachments` (Task-1704)
+  reads at most 4 MiB of the issue's JSON; a longer list answers the fixed "The
+  attachment list is larger than the 4 MiB read limit; nothing was listed."
+  (`docs/jira-tempo.md` "Attachments").
+- **Jira attachment download** (Task-1704, `gatewayTools/jiraDownload.ts`).
+  `jira_download_attachment` runs the local tool's core (`jiraAttachments.ts`)
+  with its schema and description: action key `jira:read`, integration
+  `atlassian`, the file deadline of 150 s, and
+  `file: {limitParam: "maxBytes", defaultBytes: 50 MiB, maxBytes: 100 MiB}`. The
+  id must be digits before the credential is read; the metadata read is bounded
+  at 256 KiB, a declared size over E is refused before the content request, and
+  both paths come from the id alone. It answers
+  `{status: "saved_attachment", attachment}` with the file beside it. Failures
+  are fixed texts in `JIRA_DOWNLOAD_TEXT`: invalid id, not found or not visible
+  (404), the credential remedy (401/403), over the limit naming `maxBytes` and
+  `ctx.maxFileCap`, metadata over its read, or failed; none quotes Jira's body,
+  a file name or a URL. Registered right after `jira_lookup`.
 - **Jira mutation core** (Task-1463). The prepare (`jiraMutate.ts`) and apply
   (`jiraMutateApply.ts`) halves of `jira_mutate_issue`, with `jiraRank.ts`,
   `jiraSprint.ts`, `jiraPermissions.ts` and the typed errors in
@@ -3869,6 +3984,14 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   through answer settlement. No `/mcp` method, tool listing or model port offers
   this route, and older peers never receive it. See
   [Slack Watch reads](slack.md#internal-slack-watch-reads).
+- **Tool card payloads** (`tools.call`, 1.21). The client link sends
+  `cardPayload: true` beside `name` and `args` only when the caller asks and the
+  edge handshake is at least 1.21. The listener honors it only from a client at
+  least 1.21. The answer's optional string `cardPayload` is separate from
+  `text`; the host bounds it at 262,144 UTF-8 bytes, and the link drops it if it
+  did not send the opt-in. The model and `/mcp` never receive the card payload.
+  [Calendar card mode](google-read-tools.md#calendar-card-mode) is the first
+  producer.
 - **Slack reads** (Task-1454). The four tools run the same read path as the
   local ones (`slackRead.ts` with `slackMetadataCache.ts` beside `tools/slack/`,
   which wraps them) with the same schema and description objects, action key
@@ -4180,7 +4303,9 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   IANA `timeZone`, and the answer's top-level `timeZone` names the zone used;
   `google_drive_get_file`'s description does not name `google_drive_download`; a
   folder or a non-text file answers the edge's own text. Otherwise an answer is
-  the local tool's payload with only `timeZone` added.
+  the local tool's payload with only `timeZone` added. Both modes read Drive
+  text only to `maxChars + 1` characters, so a stream error after that prefix
+  still answers the truncated text (Task-1650).
 
   Card previews use two additional client-only reads in
   `gatewayTools/googlePreviews.ts`: `google_drive_preview` needs Drive and
@@ -4271,6 +4396,9 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   markup semantics; only their skip note differs,
   `Attachment: <name> (not read: too large)`, budgeted the same way.
   `attachmentFits` stays edge-only: locally every declared size is fetched.
+  Calendar and Meet calendar-match descriptions use the same markup scanner
+  through a synchronous entry (`htmlToText`), with no input cap and no
+  checkpoints; on the edge their size is bounded by the 16 MiB JSON answer cap.
 
   **Texts**, answered `tool_error`, never Google's status line, body, reason, a
   header or an input value: input refusals use the local wording without the
@@ -4455,9 +4583,9 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   client's user's credential from the vault and keeps nothing: no cache, no
   disk. The gateway hands tools typed outcomes (`ok`, `absent`, `rejected`,
   `locked`, `unavailable`), and `gatewayTools/toolCredential.ts` turns them into
-  fixed tool errors (`rejected`: "Atlassian rejected the credential; reconnect
-  Jira on the gateway's page."); a credential arriving after the call was
-  aborted is dropped before any Atlassian request.
+  fixed tool errors (`rejected`: "Atlassian rejected the refresh; use Sign in
+  with Atlassian on the gateway's page."). If the tool stops waiting, it drops a
+  late access token without calling the Jira or Confluence API.
 - **Atlassian OAuth records** (Task-1411, ADR-0005). The vault can also hold a
   user's Atlassian OAuth 2.0 (3LO) credential. It holds the confidential client
   (below), exchanges an authorization code itself (`integrations.connect`),
@@ -4473,20 +4601,35 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   unlock refreshes. Atlassian rotates the refresh token on every use, so a
   refresh is single-flight per record, re-reads the record in its lane, and
   writes and seals the rotated record before it caches or answers anything;
-  neither a refresh nor a connect follows a caller's signal. A refresh Atlassian
-  refuses (400, 401 or 403 from the token endpoint) answers `rejected` and keeps
-  the record until a reconnect or clear; any other failure answers `unavailable`
-  and the next get retries with the same stored token. Every Atlassian call from
-  the vault goes to the fixed `auth.atlassian.com` or `api.atlassian.com` (TLS
-  name and `Host` fixed), follows no redirect, reads at most 64 KiB and is
-  bounded at 8 s (`gateway/vaultHttps.ts`, shared with Slack); no answer, log
-  line or refusal holds provider text, a token, a code or the secret. API-token
-  records stay opaque and are answered verbatim; only connect creates an OAuth
-  record, so an edge cannot plant a refresh token through a put (a put claiming
-  either provider's record kind is refused). "Sign in with Atlassian" on the
-  gateway's page starts every connect (Task-1411, "The gateway's sign-in and
-  UI"); the edge hands the callback's code and redirect URI to the vault, which
-  exchanges, picks the site and stores the record.
+  neither a refresh nor a connect follows a caller's signal. Later gets join the
+  running refresh even if its first caller is gone.
+
+  A token grant gets 30 s from connect to last byte, enough for the observed
+  15–25 s answers (Task-1476). The site list keeps the default 8 s. Only a
+  refresh whose vault HTTPS timer expires retries immediately once with the same
+  token, inside the single flight.
+  [Atlassian's 3LO refresh docs](https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/#faq1)
+  describe a 10-minute default reuse interval;
+  [Atlassian's retry guidance](https://community.developer.atlassian.com/t/the-old-access-token-will-be-revoked-during-the-refresh-token-exchange/83103)
+  says this is for a client that missed the new pair. Both attempts fit the
+  interval (up to 60 s combined), but reuse is not a guarantee of success. The
+  retry must return a replacement refresh token. Caller timeout or abort does
+  not trigger a retry, and neither does a rejected grant. Code exchange is not
+  retried. A 400, 401 or 403 from the refresh endpoint, including
+  `invalid_grant`, answers `rejected` and asks the user to sign in again. A
+  timeout without recovery stays transient (`unavailable`), not `rejected`. On
+  failure the stored record stays unchanged; a later get may try it again.
+
+  Vault requests go to fixed `auth.atlassian.com` or `api.atlassian.com` (TLS
+  name and `Host` fixed), follow no redirect, and read at most 64 KiB. No log or
+  refusal holds provider text, a token, a code or the secret. API-token records
+  stay opaque and are answered verbatim; only connect creates an OAuth record,
+  so an edge cannot plant a refresh token through a put (a put claiming either
+  provider's record kind is refused). "Sign in with Atlassian" on the gateway's
+  page starts every connect (Task-1411, "The gateway's sign-in and UI"); the
+  edge hands the callback's code and redirect URI to the vault, which exchanges,
+  picks the site and stores the record.
+
 - **Slack OAuth records** (Task-1452, Task-1420 PR1). The vault holds a user's
   Slack user token with token rotation the same way, beside an Atlassian record
   of the same user (records are per user and integration). "Sign in with Slack"
@@ -4653,15 +4796,14 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   rename can succeed while the seal fails (logged, the sweep retries), or the
   vault can die between the two. The rotated record then exists only in the
   tmpfs `accounts/` and is gone at restart; the sealed record holds the previous
-  refresh token, which Atlassian still accepts within its 10-minute reuse
-  interval and Slack within a "short grace period" (length undocumented). After
-  that the provider answers `rejected` and the user connects again. A Slack
-  refresh whose answer is unusable has the same outcome: within the grace period
-  the next get's refresh may still succeed with the stored token, after it Slack
-  refuses it and the user reconnects; it never counts as a success. GitHub
-  refuses a spent refresh token at once (S1a), so a lost GitHub seal means a
-  reconnect. Google does not rotate: a lost seal loses only a fresher access
-  token.
+  refresh token. It may still work within Atlassian's documented reuse interval
+  (above) or Slack's "short grace period" (length undocumented). If the provider
+  refuses it, the user connects again. A Slack refresh whose answer is unusable
+  has the same outcome: within the grace period the next get's refresh may still
+  succeed with the stored token, after it Slack refuses it and the user
+  reconnects; it never counts as a success. GitHub refuses a spent refresh token
+  at once (S1a), so a lost GitHub seal means a reconnect. Google does not
+  rotate: a lost seal loses only a fresher access token.
 - **OAuth client config.** A remote vault reads its OAuth clients from
   `--integrations-config <file>` (`gateway/integrationClients.ts`), a regular
   0600 JSON file keyed by provider, `atlassian`, `slack` and `google`, each
@@ -4824,20 +4966,22 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   failure's effects as `possible` unless it says `none`.
 - **File answers** (`gateway-client/1.2`, Task-1441 P7a). A file tool's
   descriptor declares `file: {limitParam, defaultBytes, maxBytes}`, which
-  `tools.list` carries: `confluence_download_attachment` (`maxBytes`, 50 MiB
-  default, 100 MiB cap, a 150 s deadline), `github_download_file` (`maxBytes`,
-  25 MiB default, 100 MiB cap, a 150 s deadline), `google_drive_download`
-  (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a 150 s deadline) and
-  `slack_file_read` (`maxDownloadBytes`, 10 MiB default, 20 MiB cap, a 150 s
-  deadline, client link only). Its `tools.call` answers one of three shapes: a
-  file, `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly
-  one byte stream `file` (`size` its length, `sha256` its lowercase hex digest);
-  a plain success, `{ok: true, text}` with no stream; or a failure. A client
-  reads a file only with `decodeFileAnswer`, chosen by the tool it called and
-  never by the reply, and refuses any stream on another call's answer. A file
-  tool runs on `/mcp` only with `file.mcp` ("`/mcp` file results" below), under
-  its `/mcp` limits; one without it is left out of the `/mcp` listing and a call
-  answers "No such tool." before any vault read. The host's file path, in order:
+  `tools.list` carries: `jira_download_attachment` (`maxBytes`, 50 MiB default,
+  100 MiB cap, a 150 s deadline), `confluence_download_attachment` (`maxBytes`,
+  50 MiB default, 100 MiB cap, a 150 s deadline), `github_download_file`
+  (`maxBytes`, 25 MiB default, 100 MiB cap, a 150 s deadline),
+  `google_drive_download` (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a
+  150 s deadline) and `slack_file_read` (`maxDownloadBytes`, 10 MiB default, 20
+  MiB cap, a 150 s deadline, client link only). Its `tools.call` answers one of
+  three shapes: a file, `{ok: true, text, file: {name, mimeType, size, sha256}}`
+  with exactly one byte stream `file` (`size` its length, `sha256` its lowercase
+  hex digest); a plain success, `{ok: true, text}` with no stream; or a failure.
+  A client reads a file only with `decodeFileAnswer`, chosen by the tool it
+  called and never by the reply, and refuses any stream on another call's
+  answer. A file tool runs on `/mcp` only with `file.mcp` ("`/mcp` file results"
+  below), under its `/mcp` limits; one without it is left out of the `/mcp`
+  listing and a call answers "No such tool." before any vault read. The host's
+  file path, in order:
   - a caller that cannot report when its answer has left (no `onSettled`) is
     answered `failed` before anything else;
   - the call's E comes from the spec in effect, `file` in client mode and
@@ -4868,14 +5012,16 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   client's connection, so a client that stops reading cannot hold the permit. A
   client connection takes messages of at most 2 MiB (4 MiB buffered, 8 partial,
   256 served). Download failures are fixed texts chosen by error type, HTTP
-  status or reason, never by a message (`gatewayTools/confluenceDownload.ts`).
+  status or reason, never by a message (`gatewayTools/confluenceDownload.ts`,
+  `gatewayTools/jiraDownload.ts`).
 
 - **`/mcp` file results** (Task-1441 P7b; `gatewayTools/mcpFileResult.ts`,
-  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment`,
-  `github_download_file` and `google_drive_download` are listed with their own
-  description and limit text (`file.mcp`) and answer the file inside the
-  `tools/call` result: no `gateway-client` wire changes, and the client listing
-  never carries `file.mcp`.
+  `gatewayTools/mcp.ts`). On `/mcp`, `jira_download_attachment`,
+  `confluence_download_attachment`, `github_download_file` and
+  `google_drive_download` are listed with their own description and limit text
+  (`file.mcp`) and answer the file inside the `tools/call` result: no
+  `gateway-client` wire changes, and the client listing never carries
+  `file.mcp`.
   - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
     (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
     it before any classification, and an over-limit call answers P7a's text with
@@ -4899,7 +5045,11 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
     `{status: "downloaded_file", file: {id, name, mimeType, size, modifiedTime}, exportMimeType, sourceBytes}`
     (never a link, owner or parent), its `uri`
     `pandeck-gateway://google/drive/<file id>`, and its media type the file's or
-    the export's.
+    the export's. `jira_download_attachment`'s projection is
+    `{status: "downloaded_attachment", attachment: {id, filename, mimeType, size, created}}`
+    (never the author, a URL, path or session field), its `uri`
+    `pandeck-gateway://jira/attachment/<attachment id>`, and its media type the
+    attachment's own, else the download's `Content-Type`.
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
     the answer is a fixed 500 "Internal error." with no file byte. The body is
@@ -5294,7 +5444,7 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   | `identity-unproven` | 403       | the PAT-only rule or C′ `uncovered` selects the PAT, and an existing connection cannot prove its identity                                                                                     | Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page. |
   | `pat-rejected`      | 403       | GitHub answers 401 to the personal access token                                                                                                                                               | GitHub rejected the personal access token; replace it on the gateway page.                                                                                      |
   | `github-refused`    | 403       | GitHub answers 401 to the user token                                                                                                                                                          | GitHub did not accept this push with your gateway sign-in; if you have push access, connect GitHub again on the gateway page.                                   |
-  | `no-push`           | 403       | a push: GitHub answers info/refs under the user token with 403, or any request under the personal access token with 403                                                                       | No push access to this repository with your GitHub account through the gateway.                                                                                 |
+  | `no-push`           | 403       | a push: GitHub answers info/refs under the user token with 403, or any request under the personal access token with 403                                                                       | No push access to this repository with your GitHub account through the gateway, or the gateway's GitHub App is not installed on it.                             |
   | `no-read`           | 403       | a fetch: GitHub answers any request under the personal access token with 403, or C′ `covered` and T `denied`                                                                                  | No read access to this repository through the gateway.                                                                                                          |
   | `not-found`         | 404       | GitHub answers info/refs with 404 (user token or installation token), or any request under the personal access token with 404                                                                 | Repository not found through the gateway: no access, or the gateway's GitHub App is not installed on it.                                                        |
   | `moved`             | 403       | GitHub answers 3xx other than 304: the repository was renamed or moved                                                                                                                        | GitHub redirected this repository; update the remote URL to its new name.                                                                                       |
@@ -5659,7 +5809,7 @@ Accepted residuals:
   then on the exact query keys and body rules of each entry; the path is
   re-encoded from its segments. An encoded `/` is refused in every segment but
   one: the label name of `issues.labelRemove`, the last of exactly seven, where
-  it is data. Its 39 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
+  it is data. Its 41 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
   `pulls.list`, `pulls.create`, `pulls.get`, `pulls.update` (exactly one of
   `base`, `body` or `state: "closed"`), `pulls.merge` (`merge-async` with
   exactly `merge_method`, a lowercase 40-hex `sha` and
@@ -5688,16 +5838,33 @@ Accepted residuals:
   `.` or `..`), `repo.labels` (at most 5 pages of 100), `branches.get`,
   `actions.run`, `actions.job`, `actions.rerun` (a run's `rerun` or
   `rerun-failed-jobs`, or a job's `rerun`, the body exactly `{}`),
-  `graphql.reviewThread`, `graphql.resolveThread` and `graphql.unresolveThread`.
-  No entry writes contents or workflows. Page and `per_page` values are bounded
-  per entry. The GraphQL rules: a mutation passes only as the exact document
-  Pandeck sends, shared through the import-free `githubGraphqlDocuments.ts`
-  (`MARK_READY` with exactly `{id}`; `DELETE_REF` with one ref update whose
-  `afterOid` is 40 zeros, so `updateRefs` only deletes; `RESOLVE_REVIEW_THREAD`
-  and `UNRESOLVE_REVIEW_THREAD` with exactly `{threadId}`). One `node` read
-  passes the same way, before the lexer: `REVIEW_THREAD_OF` with exactly `{id}`,
-  one review thread's ownership fields, so no general `node` root reads any
-  object by its global id. Any other document goes through a lexer that skips
+  `graphql.reviewThread`, `graphql.resolveThread` and `graphql.unresolveThread`;
+  and one for reply Watches: `pulls.reviewComments` (GET of
+  `pulls/{number}/comments` with exactly `per_page` 1-100 and `page` 1-10, no
+  body; `docs/pull-requests.md`, "Review comment evidence reads"). An edge
+  without that entry refuses the request as `github_not_allowed`; Pandeck then
+  fails the read as unsupported, never as an empty list or through another
+  route. One more is for comment Watches naming a user: `graphql.watchUser`, the
+  exact `WATCH_USER` document
+  `query($login:String!){user(login:$login){login databaseId}}` with exactly
+  `{login}`, a bare string of 1-39 ASCII letters, digits, `-` or `_` that starts
+  and ends with a letter or digit (`WATCH_USER_LOGIN`, shared by both sides). A
+  changed byte, an alias, a named operation, another field or variable, or any
+  other login is refused before GitHub; no other `user` root passes. An edge
+  without it refuses the read as `github_not_allowed`, and only creating a Watch
+  that names a user fails as unsupported. Both entries are available to every
+  enrolled client under the existing credential rules, on the App user route or
+  as a requested PAT, with no approval of their own. No entry writes contents or
+  workflows. Page and `per_page` values are bounded per entry. The GraphQL
+  rules: a mutation passes only as the exact document Pandeck sends, shared
+  through the import-free `githubGraphqlDocuments.ts` (`MARK_READY` with exactly
+  `{id}`; `DELETE_REF` with one ref update whose `afterOid` is 40 zeros, so
+  `updateRefs` only deletes; `RESOLVE_REVIEW_THREAD` and
+  `UNRESOLVE_REVIEW_THREAD` with exactly `{threadId}`). One `node` read passes
+  the same way, before the lexer: `REVIEW_THREAD_OF` with exactly `{id}`, one
+  review thread's ownership fields, so no general `node` root reads any object
+  by its global id; `WATCH_USER` is matched the same way, so no general `user`
+  root reads a profile. Any other document goes through a lexer that skips
   strings, block strings and comments and requires one `query` (or anonymous)
   operation, no `mutation`, `subscription` or `fragment` definition, top-level
   fields (aliases included) only `repository` and `viewer`, at most 64 KiB and
@@ -6177,10 +6344,12 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   as for every route. The wire shapes are `app/shared/gatewayUi.ts`.
 - **Accounts and logins** (Task-1402 B2). Behind the session (else
   `401 {"error": "signed_out"}`), the user and the actor only from it:
-  `GET /api/accounts` → `{accounts: [{id, provider, name, needsLogin}]}`;
+  `GET /api/accounts` → `{accounts: [{id, provider, name, needsLogin}]}`, plus
+  the user's compatible accounts (below);
   `POST /api/accounts/remove {accountId}` → 204, which does what
-  `accounts.remove` does; `POST /api/logins/start {kind, accountId?, name?}` →
-  `{loginId, accountId}`; `POST /api/logins/input {loginId, text}` and
+  `accounts.remove` does, for either kind;
+  `POST /api/logins/start {kind, accountId?, name?}` → `{loginId, accountId}`;
+  `POST /api/logins/input {loginId, text}` and
   `POST /api/logins/cancel {loginId}` → 204;
   `GET /api/logins/read?login=<id>&cursor=<n>` →
   `{state, reason?, output, cursor, device?}`, the output from `cursor` on and a
@@ -6199,18 +6368,120 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   renders it in B1's `AccountLoginDialogView` and asks before Remove. Its Cancel
   shows "Cancelling…", and the dialog closes once that login ended cancelled; a
   login ended elsewhere keeps its notice.
+- **OpenAI-compatible accounts** (Task-1617). The Accounts card on every gateway
+  page also lists, adds, edits and removes the session user's edge-owned
+  compatible accounts (Client mode, "OpenAI-compatible accounts"); per user
+  only, no admin view.
+  - `GET /api/accounts` lists each as
+    `{id, provider: "openai-compatible", name, endpoint: {baseUrl, apiKeyConfigured, thinkingFormat, models: [{id, name, contextWindow}], revision}}`,
+    never a key. The answer is rebuilt by the shared decoder: an entry with any
+    other member fails the whole list `503 unavailable`.
+  - `POST /api/accounts/compat/save {accountId?, name?, baseUrl?, apiKey?, clearApiKey?, thinkingFormat?}`
+    → `{accountId}`; the key is never answered. Its body cap is 24 KiB, sized
+    for the page's own `JSON.stringify` of the longest fields fully escaped. The
+    page decoder checks exact members and types only (text at most 8192
+    characters, id at most 128), so a `userId`, `models` or unknown member is
+    `400 bad_request` before the edge is asked. The adapter then runs the same
+    `decodeCompatSave` as `compat.save` and the same operation: a create needs
+    `name` and an edit cannot rename; the URL and key rules, the 16-account
+    limit, "a new URL clears the models" and "a new origin drops the key unless
+    one is set" are the client protocol's. Refusals: `400` `bad_request`,
+    `compat_invalid_url`, `compat_invalid_key`; `404 unknown_account`; `409`
+    `compat_stale`, `integration_busy`, `limit_reached`; `503` `vault_locked`,
+    `vault_unavailable`, `unavailable`. No rename, enable switch or model list
+    here; models come from Discover models below or a client's Settings Test.
+  - The save runs under the integration routes' 27 s page wait. A keyed save
+    waits for the user's save lane, then the vault's read (up to 20 s) and write
+    (up to 10 s), so it can outlive that wait; `503 vault_unavailable` then
+    means not confirmed, and the save may still land, once. The page shows the
+    fixed "may still complete" text, closes the add form and adds "Reload the
+    page before adding it again.", reloads the list once, and never sends the
+    save again or reads an unchanged list as a failure.
+    - **Discover models** (Task-1617 PR2).
+      `POST /api/accounts/compat/test {accountId}` → `{models: n}`, the number
+      of models stored. The body cap is the page's 1 KiB default and the decoder
+      takes exactly `accountId` (an id of at most 128 characters), else
+      `400 bad_request`. The edge reads the account's key, asks the endpoint
+      once ("Page model discovery" under "Credentials") and, for a clean, valid
+      list, saves it through the same save operation with `models.forRevision`
+      set to the revision it read, so every 1.9+ client gets it as the usual
+      `accounts.changed` push. One discovery per user at a time; a second
+      answers `integration_busy`.
+
+    | Status | Codes                                                                                                |
+    | ------ | ---------------------------------------------------------------------------------------------------- |
+    | 200    | `{models}`                                                                                           |
+    | 400    | `bad_request`, `compat_invalid_url` (no or bad base URL)                                             |
+    | 404    | `unknown_account`                                                                                    |
+    | 409    | `compat_stale` (edited during discovery), `integration_busy`                                         |
+    | 422    | `compat_rejected` (401/403), `compat_invalid_models`, `compat_credential_echo`, `compat_key_missing` |
+    | 502    | `compat_unreachable`, `compat_tls`, `compat_not_found` (404/405), `compat_failed`, `compat_timeout`  |
+    | 503    | `vault_locked`, `vault_unavailable`, `unavailable`                                                   |
+
+    The endpoint's verdict is never answered as 401 or 403, so the page never
+    reads it as its own session ending. The route waits up to 40 s, above the 15
+    s endpoint deadline plus the 20 s vault read; past it the answer is
+    `503 vault_unavailable` (not confirmed: a save already queued may still
+    land, once) and the discovery is aborted. A client that closes the request
+    aborts it too. Each request gets exactly one outcome; a later settle adds no
+    answer or log line. Abort is checked before the key read, before the
+    endpoint call and before the save; a save already queued is not withdrawn.
+
+  - The page's row menu offers Discover models, disabled without a base URL or
+    while another discovery on the page runs. While it runs, the row says
+    "Discovering models…"; success shows "Discovered N models. This checks the
+    model list, not a chat." on the row, and a refusal its fixed text in the
+    row's error note (`compat_rejected` uses the keyless wording when the row
+    had no key at request time; an unknown code the generic text). The result
+    stays until the next action on that row. Every answer reloads the list once,
+    except `unknown_account`: the row then stays with its text until the page or
+    another action reloads. Nothing retries by itself.
+  - One log line per save,
+    `ui accounts: compat <create|edit> <ok|refused (<code>)|unanswered|failed>[ account=<id>] user=<id>`,
+    the account id only when it has the profile-id shape; never the URL, name,
+    key or body. Removal logs nothing, as before. One line per discovery,
+    `ui accounts: compat discover <ok|refused (<code>)|unanswered|cancelled|failed>[ account=<id>] user=<id>`,
+    with the same account-id rule and never the URL, key, status or body.
+  - The page sends the key only in this body. Its password field is emptied when
+    the save is pressed, before the answer, and never filled again. It checks a
+    URL and a key with `openAiCompatibleValidation.ts` first and shows fixed
+    text per refusal, never the gateway's.
+  - The gateway calls the endpoint, so it must be reachable from the gateway's
+    host; the page says so on every add and edit. The gateway reaches what its
+    host reaches and Pandeck adds no address restriction: a loopback URL means
+    the edge's own host, LAN or VPN addresses work where that host routes to
+    them, and an `http` URL carries the key unencrypted between edge and
+    endpoint, as in local mode. Example: a company LLM gateway reachable only
+    from the company's devbox network works from an edge on that network. A
+    cloud edge outside it needs DNS for the LLM gateway's name or a route to its
+    address (for example a VPN such as NetBird) first; that is an operator
+    prerequisite outside Pandeck, and until it is met the account is saved but
+    its requests fail and its discovery answers `compat_unreachable`.
 - **Atlassian credential, clients and MCP tokens** (Task-1405). Behind the
   session, the user only from it (a body `userId` is ignored), over the same
   seam as `gateway-client/1.0`, through the `GatewayWebIntegrations` and
   `GatewayWebClients` adapters in `gatewayEdge.ts`
-  (`gatewayWeb/integrations.ts`, `gatewayWeb/clients.ts`):
+  (`gatewayWeb/integrations.ts`, `gatewayWeb/clients.ts`). For integration
+  routes that wait on the vault, the page caps the whole adapter wait at 27 s
+  under the 30 s socket idle bound. OAuth callbacks other than Atlassian get 35
+  s under a 40 s socket bound. Atlassian status and callback have their own
+  bounds below; the GitHub repository check has the vault's own call budget. A
+  page deadline answers `503 {error: "vault_unavailable"}` or the callback's
+  existing unavailable redirect. It does not withdraw the operation. A save,
+  remove or sign-in that answers unavailable may still complete. Reload the page
+  to check the stored result; a reload before the operation settles can still
+  show the old record. In process, a timed-out change keeps its mutation slot
+  until the operation settles, including its write and seal.
   - `GET /api/integrations/atlassian` →
     `{connected, kind?, connectWith, site?, email?, problem?, preset?}` with
     `kind` (`token` or `oauth`) whenever a record is stored, `connectWith`
     `oauth` where the config names `atlassian.clientId` (else `token`), and
     `problem` one of `vault_locked`, `vault_unavailable`, `invalid`, `rejected`
-    (Atlassian refused an OAuth record's refresh; the record stays until a new
-    sign-in or a clear); no live check. `preset` (`{site?, email?}`) is what the
+    (Atlassian refused an OAuth record's refresh; use Sign in with Atlassian
+    again); no live check. `UserOperations.atlassianStatus` waits up to 35 s for
+    the vault read in either topology, below the 40 s socket idle bound. If that
+    wait expires the page answers `problem: "vault_unavailable"`; any refresh in
+    progress continues in the vault. `preset` (`{site?, email?}`) is what the
     config's `atlassian` fixes, and in it the signed-in user's email; it is on
     every answer of this route and of a set. A set uses the preset's values
     whatever the request says, and a preset bound to the sign-in for a user with
@@ -6219,7 +6490,9 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     with Atlassian (15 s from the check's start) then stores, as
     `integrations.set` does, →
     `{connected: true, kind: "token", connectWith: "token", site, email, displayName?, preset?}`;
-    `POST /api/integrations/atlassian/clear` → 204. While a set, clear or
+    `POST /api/integrations/atlassian/clear` → 204 on success, or
+    `503 vault_unavailable` if the page stops waiting. A clear queued behind a
+    grant still runs when the record lane reaches it. While a set, clear or
     sign-in callback's connect of the user's Atlassian credential runs (from
     this page, another tab or a client), another of them is refused
     `409 integration_busy` (a callback: `?atlassian=busy`) and changes nothing;
@@ -6254,22 +6527,20 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     with the scopes granted, 2,581 for the 29-scope list). Only then does the
     code go, with the same redirect URI and the preset `site` if any, to the
     vault's connect (`UserOperations.connectAtlassian`, one per user at a time
-    with set and clear), while the socket idles up to 40 s (above the remote
-    vault's 30 s connect bound; the 10 s bound is back before the answer). It
-    answers `303 /` on success, else `303 /?atlassian=<code>` with `code` one of
-    `rejected`, `unreachable`, `site_missing`, `site_ambiguous`,
-    `not_configured`, `vault_locked`, `vault_unavailable`, `busy`,
-    `tools_unavailable`, `signed_out`, `expired`, `failed`, `denied`; both clear
-    the cookie and say `no-store`. A `vault_unavailable` may still have stored
-    the record (the vault's unknown-result rule); the next status shows it. Log
-    lines are `ui atlassian connect: started|ok user=<id>`,
-    `refused, busy user=<id>` and `failed (<code>|state)[ user=<id>]`. The page
-    reads `?atlassian=` once at load and removes it from the address; an unknown
-    value is ignored, never shown. Signed in, the Jira section shows the code's
-    fixed text until the user acts; signed out, only `signed_out` shows, on the
-    sign-in card. Success is silent. Pending sign-ins are in memory, so an edge
-    restart between start and callback answers `failed` or `expired`, and the
-    user starts again.
+    with set and clear). The edge waits up to 45 s for the vault in either
+    topology, below the 50 s socket idle bound. The 10 s idle bound is back
+    before the answer. It answers `303 /` on success, else
+    `303 /?atlassian=<code>` with `code` one of `rejected`, `unreachable`,
+    `site_missing`, `site_ambiguous`, `not_configured`, `vault_locked`,
+    `vault_unavailable`, `busy`, `tools_unavailable`, `signed_out`, `expired`,
+    `failed`, `denied`; both clear the cookie and say `no-store`. Log lines are
+    `ui atlassian connect: started|ok user=<id>`, `refused, busy user=<id>` and
+    `failed (<code>|state)[ user=<id>]`. The page reads `?atlassian=` once at
+    load and removes it from the address; an unknown value is ignored, never
+    shown. Signed in, the Jira section shows the code's fixed text until the
+    user acts; signed out, only `signed_out` shows, on the sign-in card. Success
+    is silent. Pending sign-ins are in memory, so an edge restart between start
+    and callback answers `failed` or `expired`, and the user starts again.
   - **Slack sign-in** (Task-1453), the same flow with its own pending table,
     cookie and codes, so an Atlassian state never completes a Slack callback or
     the other way round. `GET /api/integrations/slack` →
@@ -6922,15 +7193,33 @@ local gateway does.
   refusal (503) at once, or after 30 s without an answer, never needs-login, so
   no account shows as logged out; `needsLogin()` answers the last set the vault
   told. A login needs the link. No access token is cached on the edge: one round
-  trip per forwarded request. Every integration call is bounded: a put or clear
-  at 10 s, a get at 20 s (it may wait for a refresh, at most 8 s plus its lane),
-  a connect at 30 s (two 8 s Atlassian, Slack or Google calls plus its lane), a
-  `github.token` at 30 s (25 s in the vault); a get, a connect and a
-  `github.token` also by the caller's signal. No link, the deadline, the abort
-  or any request error answers `unavailable`, and a late reply settles a promise
-  nobody reads. A put or clear that timed out has an unknown result, which the
-  next status shows; a connect or refresh the edge stopped waiting for still
-  finishes in the vault and stores its record.
+  trip per forwarded request. The edge waits up to 10 s for a put or clear, 20 s
+  for a get, and 30 s for a connect or `github.token` (25 s in the vault).
+  Atlassian instead gets 35 s for a get (past one 30 s refresh attempt) and 45 s
+  for a connect (30 s grant plus 8 s site list, with time for the lane and
+  link). A get or `github.token` also stops waiting on caller abort. An edge
+  wait that ends before a vault answer is `unavailable`. The caller's signal is
+  not passed to `WorkerConnection.request` in `integrationCall`, and a vault
+  integration handler does not give the link's signal to the record's writer
+  lane. The page also caps its whole adapter wait, which can include several
+  link calls (see "The gateway's sign-in and UI"). Neither deadline withdraws
+  work sent to the vault. A put, clear or connect that answers unavailable may
+  still take effect; status shows the result once the operation settles. A
+  refresh the edge stopped waiting for still runs to its own bound and stores
+  its record on success.
+
+  Ordinary tools and two-phase prepares have a 30 s edge budget (40 s on the
+  Pandeck client link); `jira.api` also has 30 s at the edge and 40 s on the
+  client. Those budgets include the credential read and the actual tool or API
+  work. An Atlassian grant that takes 25 s can leave only about 5 s for that
+  work, and a 60 s refresh with retry can outlast all of those waits. The next
+  call can join the refresh still in flight or use its result. The Atlassian
+  Settings status client has a 10 s link-readiness wait, then awaits the status
+  answer. User operations cap the vault read at 35 s in either topology. A
+  checked status has its own 15 s live check once the vault returns a usable
+  credential, for up to 50 s at the edge; the gateway page does not run that
+  check.
+
 - **No control.** An edge with a remote vault serves no gateway control 1.4 (its
   holds are the in-process vault's); it is a client-mode edge.
 - **Pairing.**
@@ -6953,6 +7242,9 @@ local gateway does.
   credential or removes the directory. The group is empty when signal 0 to it
   fails with `ESRCH`; on Linux a `/proc` scan also accepts a group of only
   zombies. Elsewhere (macOS) a zombie member counts as alive, failing closed.
+  Before admitting logins, the standalone vault removes leftover `login-tmp/`
+  and, when sealed, `accounts/.login-tmp/`. If removal fails, it refuses to
+  start. Periodic sweeps leave login directories alone.
 - **Login bound.** Every vault login run reports done within
   `VAULT_LOGIN_SETTLE_BOUND_MS` (10 min 35 s) of its start
   (`gateway/vaultMethods.ts`). The bound covers when a run reports done and the
@@ -7025,12 +7317,13 @@ without one, stops the vault at start: it never falls back to plaintext on disk.
   vault and `gateway:admin` share that default). The vault verifies it once
   through the YubiKey helper (ADR-0005), opens every record and writes the
   plaintext under `accounts/`. A wrong PIN answers the tries left and stays
-  locked. A record that does not open is logged by account id and that account
-  needs a login; the rest unlock. With only `software` recipients no PIN is
-  checked. The NixOS module's own-gateway vault unlocks itself after each start
-  then, and only then: its helper sends a fixed line when every listed recipient
-  is a well-formed `software` row, and otherwise leaves the vault locked
-  (`docs/deployment.md` "Own gateway units").
+  locked. A missing `sealed/` means there are no records. Other listing errors
+  stop the unlock before it installs any plaintext. A record that does not open
+  is logged by account id and that account needs a login; the rest unlock. With
+  only `software` recipients no PIN is checked. The NixOS module's own-gateway
+  vault unlocks itself after each start then, and only then: its helper sends a
+  fixed line when every listed recipient is a well-formed `software` row, and
+  otherwise leaves the vault locked (`docs/deployment.md` "Own gateway units").
 - **Seal after write.** Renewal (Claude's and Codex's) seals in the writer lane
   after each attempt, a login's ingest after moving the credential in, and
   `integrations.put`, a connect and an OAuth refresh right after their rename;

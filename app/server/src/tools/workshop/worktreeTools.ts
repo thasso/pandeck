@@ -146,6 +146,7 @@ const worktreeCreate = defineAgentTool<{
         : {}),
       ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
       createdBySessionId: ctx.session.sessionId,
+      purpose: { kind: "feature", source: "agent" },
       ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
       onSubmodules: () =>
         ctx.progress?.(

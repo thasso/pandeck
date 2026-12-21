@@ -43,7 +43,8 @@ afterEach(() => {
  * server's normalizer — the round trip a real save makes.
  */
 function mount(stored: Partial<BackgroundWorkSettings> = {}) {
-  const patches: BackgroundWorkSettings[] = [];
+  // The leaves of each save, keyed by field (Task-1661: only what changed).
+  const patches: Partial<BackgroundWorkSettings>[] = [];
   let card = normalizeBackgroundWorkSettings({
     ...DEFAULT_BACKGROUND_WORK_SETTINGS,
     ...stored,
@@ -56,14 +57,18 @@ function mount(stored: Partial<BackgroundWorkSettings> = {}) {
       root!.render(
         <BackgroundProcessesSettingsSection
           settings={{ backgroundWork: card } as AppSettings}
-          onUpdate={(patch) => {
-            const next = patch.backgroundWork;
-            if (!next)
-              throw new Error("the card wrote no backgroundWork patch");
-            patches.push(next);
-            // The server normalizes on the way in and echoes the stored card
-            // back; anything the UI sends is therefore seen through this.
-            card = normalizeBackgroundWorkSettings(next);
+          onWrite={(writes) => {
+            const leaves: Record<string, unknown> = {};
+            for (const write of writes) {
+              if ("key" in write || !write.path.startsWith("backgroundWork."))
+                throw new Error(`the card wrote ${write.path}`);
+              leaves[write.path.slice("backgroundWork.".length)] = write.value;
+            }
+            patches.push(leaves as Partial<BackgroundWorkSettings>);
+            // The server applies the leaves to what it holds, normalizes on
+            // the way in and echoes the stored card back; anything the UI
+            // sends is therefore seen through this.
+            card = normalizeBackgroundWorkSettings({ ...card, ...leaves });
           }}
         />,
       );
@@ -104,13 +109,10 @@ function mount(stored: Partial<BackgroundWorkSettings> = {}) {
 }
 
 describe("the Background processes card writes", () => {
-  it("sends the master switch both ways and keeps every other value", () => {
+  it("sends the master switch both ways and nothing else", () => {
     const card = mount();
     card.toggle(card.checkbox(), false);
-    expect(card.patches.at(-1)).toEqual({
-      ...DEFAULT_BACKGROUND_WORK_SETTINGS,
-      enabled: false,
-    });
+    expect(card.patches.at(-1)).toEqual({ enabled: false });
     expect(card.settled().enabled).toBe(false);
     expect(card.checkbox().checked).toBe(false);
 
@@ -168,9 +170,14 @@ describe("the Background processes card writes", () => {
     expect(card.patches.at(-1)?.claudeEmptyHostGraceSeconds).toBe(
       RANGES.claudeEmptyHostGraceSeconds.max,
     );
-    // Every patch this card ever sent survives the server normalizer unchanged.
+    // Every leaf this card ever sent survives the server normalizer unchanged.
     for (const patch of card.patches)
-      expect(normalizeBackgroundWorkSettings(patch)).toEqual(patch);
+      expect(
+        normalizeBackgroundWorkSettings({
+          ...DEFAULT_BACKGROUND_WORK_SETTINGS,
+          ...patch,
+        }),
+      ).toMatchObject(patch);
   });
 
   it("writes the shipped default rather than NaN when a field is emptied", () => {

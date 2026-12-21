@@ -33,11 +33,10 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import tls from "node:tls";
-import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import {
   FAKE_CLIENT,
   FAKE_CLOUD_ID,
@@ -82,6 +81,7 @@ import {
   startGoogleOAuthFake,
   type GoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   WorkerConnection,
   WorkerMethodError,
@@ -115,7 +115,7 @@ import {
 } from "./vaultServer.ts";
 import { selfSignedIdentity } from "./x509.ts";
 
-const root = mkdtempSync(join(tmpdir(), "vault-int-"));
+const root = makeShortSocketDir();
 const vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
   "localhost",
   "127.0.0.1",
@@ -578,6 +578,22 @@ test("bounded remote calls: a held reply answers unavailable on schedule, an abo
   });
 });
 
+test("a remote Atlassian get still accepts an answer after 25 seconds", async () => {
+  const held = await holdingVault();
+  const remote = await link(held.port);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const reading = remote.integrationGet("u1", "atlassian");
+    await until(() => held.held === 1, "the vault get");
+    await vi.advanceTimersByTimeAsync(25_000);
+    held.release();
+    assert.equal((await reading).ok, true);
+  } finally {
+    held.release();
+    vi.useRealTimers();
+  }
+});
+
 // --- Atlassian OAuth records (Task-1411) -----------------------------------
 
 const DIR_ID = integrationDirId("u1", "atlassian");
@@ -902,28 +918,70 @@ test("GitHub: a mint held across a stop is cut and its token dropped; github.tok
   noGithubSecretsIn(v.lines);
 });
 
-test("an edge-side timeout during a held refresh answers unavailable; the vault still stores and serves the rotation", async () => {
+test.each(["timeout", "abort", "disconnect"] as const)(
+  "an edge %s during refresh leaves one flight for later callers and seals the rotation",
+  async (mode) => {
+    const { dir } = sealingDir();
+    const v = await oauthVault(dir);
+    const first = await link(v.port);
+    await unlock(v.control);
+    atl.expiresInS = 60;
+    await connectU1(first);
+    first.close();
+    const remote = await link(v.port, mode === "timeout" ? 300 : undefined);
+    atl.expiresInS = 3600;
+    const sealed = readFileSync(sealedOf(dir), "utf8");
+    const sent = refreshesSent().length;
+    const held = atl.hold("token");
+    const caller = new AbortController();
+    try {
+      const reading = remote.integrationGet("u1", "atlassian", {
+        signal: caller.signal,
+      });
+      await held.arrived;
+      if (mode === "abort") caller.abort();
+      if (mode === "disconnect") remote.close();
+      assert.deepEqual(await reading, { ok: false, unavailable: true });
+      const joined = (
+        mode === "disconnect" ? await link(v.port) : remote
+      ).integrationGet("u1", "atlassian");
+      held.release();
+      accessOf(await joined);
+      assert.equal(refreshesSent().length, sent + 1);
+      assert.equal(storedRefresh(dir), atl.issuedRefresh.at(-1));
+      assert.notEqual(readFileSync(sealedOf(dir), "utf8"), sealed);
+      noSecretsIn(v.lines);
+    } finally {
+      held.release();
+    }
+  },
+);
+
+test("a timed-out Atlassian grant can recover and seal via one immediate reuse", async () => {
   const { dir } = sealingDir();
-  const v = await oauthVault(dir);
-  const first = await link(v.port);
+  const v = await vault(dir, {
+    integrationClients: { atlassian: FAKE_CLIENT },
+    atlassianEndpoint: { ...atl.endpoint, timeoutMs: 250 },
+  });
+  const remote = await link(v.port);
   await unlock(v.control);
   atl.expiresInS = 60;
-  await connectU1(first);
-  first.close();
-  const remote = await link(v.port, 300);
-  atl.expiresInS = 3600;
-  const held = atl.hold("token");
-  const reading = remote.integrationGet("u1", "atlassian");
-  await held.arrived;
-  assert.deepEqual(await reading, { ok: false, unavailable: true });
-  held.release();
-  const rotated = (): boolean =>
-    storedRefresh(dir) === atl.issuedRefresh.at(-1);
-  await until(rotated, "the rotated record");
+  assert.equal((await connectU1(remote)).ok, true);
+  const stored = storedRefresh(dir);
+  const sealed = readFileSync(sealedOf(dir), "utf8");
   const sent = refreshesSent().length;
-  // Cached by the finished refresh: no second refresh.
+  const issued = atl.issuedRefresh.length;
+  let attempts = 0;
+  atl.expiresInS = 3600;
+  atl.token = (request, res) => {
+    // The provider rotates on both attempts, but the first answer is lost.
+    atlToken(request, ++attempts === 1 ? { ...res, status: () => {} } : res);
+  };
   accessOf(await remote.integrationGet("u1", "atlassian"));
-  assert.equal(refreshesSent().length, sent);
+  assert.deepEqual(refreshesSent().slice(sent), [stored, stored]);
+  assert.equal(atl.issuedRefresh.length, issued + 2);
+  assert.equal(storedRefresh(dir), atl.issuedRefresh.at(-1));
+  assert.notEqual(readFileSync(sealedOf(dir), "utf8"), sealed);
   noSecretsIn(v.lines);
 });
 

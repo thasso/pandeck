@@ -8,7 +8,9 @@ import type {
   CommitAgentSettings,
   CredentialProfileSummary,
   ModelOption,
+  SettingsWrite,
 } from "@assistant/shared";
+import { applySettingsWrite } from "@assistant/shared/settingsRegistry";
 import {
   AgentModelFields,
   applyModelSlotChange,
@@ -267,7 +269,6 @@ describe("every Settings slot can return to Automatic", () => {
           {...props}
           section="models"
           accountModels={settingsModels}
-          onUpdate={vi.fn()}
           onWrite={vi.fn()}
         />,
       ),
@@ -289,8 +290,7 @@ describe("every Settings slot can return to Automatic", () => {
               {...props}
               accountModels={empty ? [] : settingsModels}
               section={section}
-              onUpdate={saved}
-              onWrite={vi.fn()}
+              onWrite={saved}
             />,
           ),
         );
@@ -308,10 +308,29 @@ describe("every Settings slot can return to Automatic", () => {
           act(() => model!.click());
           act(() => option("Automatic").click());
         }
-        const next = slotAt(
-          saved.mock.lastCall![0] as Partial<AppSettings>,
-          key,
+        // Only the slot's own leaves travel (Task-1661), the pin as "".
+        const writes = saved.mock.lastCall![0] as SettingsWrite[];
+        const leaves = ["provider", "modelId", "credentialProfileId"].map(
+          (leaf) => `${key}.${leaf}`,
         );
+        for (const write of writes)
+          expect([...leaves, `${key}.thinkingLevel`]).toContain(write.path);
+        expect(writes.map((write) => write.path)).toEqual(
+          expect.arrayContaining(leaves),
+        );
+        expect(writes).toContainEqual({
+          path: `${key}.credentialProfileId`,
+          value: "",
+        });
+        // The processor always has a level and says so explicitly.
+        if (key === "memory.processor")
+          expect(writes.map((write) => write.path)).toContain(
+            "memory.processor.thinkingLevel",
+          );
+        const patch: Record<string, unknown> = {};
+        for (const write of writes)
+          applySettingsWrite(patch, settingsFixture, write);
+        const next = slotAt(patch as Partial<AppSettings>, key);
         const { credentialProfileId: _pin, ...automatic } = slotAt(
           settingsFixture,
           key,
@@ -340,16 +359,36 @@ describe("every Settings slot can return to Automatic", () => {
           {...props}
           settings={{ ...settingsFixture, peerSpawnRuntimes: [runtime] }}
           section="peer-runtimes"
-          onUpdate={saved}
-          onWrite={vi.fn()}
+          onWrite={saved}
         />,
       ),
     );
     expect(trigger().textContent).toContain(model.accountName);
     act(() => trigger().click());
     act(() => option("Automatic").click());
-    const { credentialProfileId: _pin, ...automatic } = runtime;
-    expect(saved.mock.lastCall![0].peerSpawnRuntimes).toEqual([automatic]);
+    // One row write: the whole tuple, the pin as "" (Task-1661 D1).
+    expect(saved.mock.calls).toEqual([
+      [
+        [
+          {
+            path: "peerSpawnRuntimes",
+            key: runtime.id,
+            value: {
+              provider: runtime.provider,
+              modelId: runtime.modelId,
+              credentialProfileId: "",
+              thinkingLevel: runtime.thinkingLevel,
+            },
+          },
+        ],
+      ],
+    ]);
+    const patch: Record<string, unknown> = {};
+    for (const write of saved.mock.lastCall![0] as SettingsWrite[])
+      applySettingsWrite(patch, { peerSpawnRuntimes: [runtime] }, write);
+    expect(patch.peerSpawnRuntimes).toEqual([
+      { ...runtime, credentialProfileId: "" },
+    ]);
     expect(previews).toEqual([]);
   });
 

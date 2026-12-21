@@ -7,6 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import {
   ResizableSeparator,
   RESIZE_KEYBOARD_STEP,
@@ -31,9 +32,9 @@ import { EdgeSheetContainer } from "../common/EdgeSheet.tsx";
 import {
   EDGE_SWIPE_COMMIT_MS,
   EDGE_SWIPE_SETTLE_MS,
-  useEdgeSwipeBack,
+  useEdgeSwipe,
   type EdgeSwipePhase,
-} from "./useEdgeSwipeBack.ts";
+} from "./useEdgeSwipe.ts";
 import { OnScreen } from "./onScreen.tsx";
 
 const PANEL_ANIMATION_MS = 140;
@@ -54,8 +55,24 @@ function TitlebarStrip() {
   );
 }
 
-/** Stable no-op so a shell without a back action does not re-arm the gesture. */
-const NO_BACK = () => {};
+/**
+ * The screen's history moves, offered as pulls from the screen edges on small
+ * screens. An absent direction is not armed, and its edge is left alone.
+ */
+export interface ShellEdgeSwipe {
+  back?:
+    | {
+        onNavigate: () => void | Promise<void>;
+        /**
+         * Back lands on the left panel's own content (the browser screen), so
+         * the shell may draw that underneath. Anything else gets a plain
+         * backdrop: the shell never draws a page it is not going to.
+         */
+        revealsLeft: boolean;
+      }
+    | undefined;
+  forward?: { onNavigate: () => void | Promise<void> } | undefined;
+}
 
 /**
  * Both layers of an edge-swipe move under one transition: none while the finger
@@ -127,14 +144,13 @@ interface Props {
   left?: ShellPanel | undefined;
   right?: ShellPanel | undefined;
   /**
-   * The screen's back action, made available as a pull from the leading screen
-   * edge on small screens. The shell owns the gesture because the screen it
-   * drags is the whole shell and what it reveals is the left panel's content;
-   * the host decides only whether this screen HAS a back action and whether the
-   * edge is the app's to claim at all (`lib/nativeShell.ts`).
+   * History Back and Forward as pulls from the leading and trailing screen
+   * edges on small screens. The shell owns the gesture because the screen it
+   * drags is the whole shell and what it may reveal is the left panel's
+   * content; the host decides which directions are live, where they go, and
+   * whether the edges are the app's to claim at all (`lib/nativeShell.ts`).
    */
-  edgeBack?:
-    { enabled: boolean; onBack: () => void | Promise<void> } | undefined;
+  edgeSwipe?: ShellEdgeSwipe | undefined;
   /** Main pane content. */
   children: ReactNode;
 }
@@ -221,7 +237,7 @@ export function AppShell({
   header,
   left,
   right,
-  edgeBack,
+  edgeSwipe: edgeSwipeProp,
   children,
 }: Props) {
   // A mobile screen is route-driven: it neither animates (it is not opening over
@@ -277,19 +293,34 @@ export function AppShell({
     mobile &&
     (overlayLeft.rendered || overlayRight.rendered || rightDock === "expanded");
 
-  // The edge gesture exists only where back is the screen's own answer: not on
-  // the browser screen (it IS the destination), and not under a surface stacked
+  // The edge gestures move the SCREEN, so none runs under a surface stacked
   // over it, whose own dismissal is what a gesture there would have to mean.
-  const edgeBackEnabled =
+  // A left panel presented as a screen is not stacked over one: it IS the
+  // browser screen, and the gesture drags it with the rest of the shell.
+  const edgeSwipeAllowed =
     mobile &&
-    Boolean(edgeBack?.enabled) &&
-    !overlayLeft.rendered &&
+    !(overlayLeft.rendered && !leftIsScreen) &&
     !overlayRight.rendered &&
     rightDock !== "expanded";
-  const edgeSwipe = useEdgeSwipeBack({
-    enabled: edgeBackEnabled,
-    onBack: edgeBack?.onBack ?? NO_BACK,
+  const edgeBack = edgeSwipeAllowed ? edgeSwipeProp?.back : undefined;
+  const edgeForward = edgeSwipeAllowed ? edgeSwipeProp?.forward : undefined;
+  const onEdgeBack = edgeBack?.onNavigate;
+  const onEdgeForward = edgeForward?.onNavigate;
+  const onEdgeNavigate = useCallback(
+    (direction: "back" | "forward") =>
+      direction === "back" ? onEdgeBack?.() : onEdgeForward?.(),
+    [onEdgeBack, onEdgeForward],
+  );
+  const edgeSwipe = useEdgeSwipe({
+    back: Boolean(edgeBack),
+    forward: Boolean(edgeForward),
+    onNavigate: onEdgeNavigate,
   });
+  const edgeSwipeForward = edgeSwipe.direction === "forward";
+  const edgeSwipeReveal =
+    edgeSwipe.active && !edgeSwipeForward && edgeBack?.revealsLeft === true
+      ? left
+      : undefined;
 
   const viewport = viewportWidth();
   const leftWidth = left
@@ -396,7 +427,7 @@ export function AppShell({
           the two layers read as a stack being popped. Mounted only for the
           gesture — at rest this costs nothing, and while it is up the real panel
           is not rendered (the gesture is disabled once it is). */}
-      {edgeSwipe.active && left && (
+      {edgeSwipeReveal && (
         // Framed exactly as the panel is when the route arrives at it — same
         // safe-area padding, same box — or the destination would step down the
         // height of the notch inset at the moment the navigation lands, which is
@@ -412,8 +443,31 @@ export function AppShell({
         >
           {titlebarStrip && <TitlebarStrip />}
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
-            {left.content}
+            {edgeSwipeReveal.content}
           </div>
+        </div>
+      )}
+      {/* A destination the shell cannot draw — any history entry but the
+          browser screen, and every Forward — is a plain backdrop with the
+          direction on it, never a guess at the page. */}
+      {edgeSwipe.active && !edgeSwipeReveal && (
+        <div
+          className={`fixed inset-0 z-0 flex items-center bg-muted text-muted-foreground ${edgeSwipeForward ? "justify-end" : "justify-start"}`}
+          aria-hidden
+          inert
+          data-testid="edge-swipe-backdrop"
+        >
+          <span
+            className="mx-4 flex size-10 items-center justify-center rounded-full bg-background shadow-sm"
+            style={{
+              opacity:
+                edgeSwipe.width > 0
+                  ? Math.min(1, edgeSwipe.travel / (edgeSwipe.width * 0.32))
+                  : 1,
+            }}
+          >
+            {edgeSwipeForward ? <ChevronRight /> : <ChevronLeft />}
+          </span>
         </div>
       )}
       {/* With no header, the notch/status bar is the shell's problem: an installed
@@ -428,9 +482,9 @@ export function AppShell({
         style={
           edgeSwipe.active
             ? {
-                transform: `translate3d(${edgeSwipe.travel}px, 0, 0)`,
+                transform: `translate3d(${edgeSwipeForward ? -edgeSwipe.travel : edgeSwipe.travel}px, 0, 0)`,
                 transition: edgeSwipeTransition(edgeSwipe.phase),
-                boxShadow: "-12px 0 32px rgba(0, 0, 0, 0.30)",
+                boxShadow: `${edgeSwipeForward ? 12 : -12}px 0 32px rgba(0, 0, 0, 0.30)`,
               }
             : undefined
         }

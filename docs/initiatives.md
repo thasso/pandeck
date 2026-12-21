@@ -229,97 +229,13 @@ the tool descriptions, never in a harness-specific prompt layer.
   a later write to it still raises an event (a `delete` with the new revision,
   as for an archived Task), so its open graph re-reads too.
 
-## Project browser
-
-The Initiatives group above Projects uses compact browser rows. An Initiative
-shows its title, Task progress, and a Contents disclosure; Paused occupies an
-optional first line. Initiative and Project counters show
-ready/in-progress/blocked/done/total with mild colours, shared reserved space
-and aligned progress bars. In progress is blue, nonzero blocked is yellow, and
-done is green. These are state counts, not warning badges; meanings are supplied
-in the tooltip and accessible name. Every member belongs to exactly one bucket:
-completed or archived first, then blocked, then unblocked doing, then ready
-todo. Done includes every archived Task, regardless of stored status; counters
-and bars treat shelved work as out of the user's way without changing Task
-status. The first four counters sum to total. This browser partition is distinct
-from the summary DTO's overlapping doing/blocked facts. The heading opens its
-detail, while Contents expands inline, with state remembered per Initiative for
-the tab.
-
-A visible Initiative header reuses the existing keyed membership graph read to
-derive an exact partition; the summary alone cannot separate doing/blocked
-overlap or include all archived Tasks in browser completion. Before that read
-answers, the bar retains known done/total and the split uses shared loading
-chrome, never guessed zeros. Small derived counts survive graph-LRU eviction
-without retaining the graph or re-fetching an idle eviction repeatedly; an open
-row pins its read instead (`app/web/docs/ui-shell.md`). Errors expose a retry
-even when Contents is closed. The first expansion level groups member Tasks by
-Project. It does not infer membership from names or from the summary's bounded
-active-session ids. Project counts and progress are scoped to member Tasks,
-archived members included. A missing registry record keeps its Project id
-visible; Tasks with no Project appear in a No Project row. External blockers do
-not make their Projects members. Project rows navigate normally and offer no
-creation or settlement action. Each Project has a separate Contents disclosure,
-remembered within its Initiative, for non-removed Worktrees whose explicit
-`in_worktree` Task links intersect that Project's member Tasks, or which
-physically hold a positively Task-scoped session. A Project without a matching
-Worktree stays visible; its sessions without a Worktree appear directly beneath
-it. Shared Worktree rows retain PR/Integrated badges and Git metadata; only the
-expanded rows hold live status watches. Opening a Worktree navigates normally.
-
-Worktree Sessions and In progress Tasks disclose independently in the shared
-Tree. Session expansion is remembered per Initiative and Worktree, survives
-Project collapse, and cannot change another Project's folds. Session rows use
-shared identity, ownership styling, status, PR glyph and age, with canonical
-links and no Archive/Restore or creation actions. Worktree sessions initially
-show five and reveal five more per request; direct Project sessions initially
-show five and can reveal their known remainder. Row ids are namespaced to the
-Initiative and Project so overlapping membership does not confuse scroll
-restore.
-
-`lib/initiativeBrowserSessions.ts` scopes loaded sessions through explicit
-member Task object context, the summary's bounded Task-start ids, and
-member-Task Workflow Run roles. Coordinator-owned descendants may inherit a
-scoped spawn relationship; explicit Task context wholly outside the Initiative
-takes precedence, and taken-over or unknown ownership needs its own positive
-Task relationship. A shared Project/Worktree or coordinator ancestor alone never
-includes all its sessions. Actual `in_worktree` placement wins over direct
-Project placement. Missing/removed Worktrees or ambiguous Project context go to
-an Other related sessions fold, not a guessed Project or a direct-session claim.
-Archived inactive rows remain out of this working browser.
-
-Project metadata counts known scoped sessions, both direct and nested. Clipped
-summary membership and unavailable session details or relationships are stated
-as incomplete, never as a complete empty list. No archived-session collection is
-fetched, and Show more reveals only rows already known.
-
-A remembered Known coordinators fold precedes the Projects. It reuses shared
-session identity and age without Archive or Settle. Candidates come only from
-the bounded Task-start session ids, scoped Worktrees' server-projected creator,
-holder and full ancestry ids, and explicit coordinator roles of member-Task
-Workflow Runs. Only complete loaded spawn chains can identify a root: a missing
-parent or a cycle never promotes the last visible peer. Positive roots are
-deduplicated; missing session details or clipped summary membership are stated
-as incomplete, not as absence of a coordinator. A RECORDED coordinator
-(`coordinatorSessionIds`) is listed as itself whenever its row is loaded, never
-replaced by its spawn root and never dependent on that root being loaded. The
-fold does not fetch the whole archived-session collection. Apart from those
-recorded ones, these are inferred coordinating relationships, not an explicit
-Initiative owner; takeover does not erase provenance or change the shared
-current-ownership presentation.
-
-Inside a Worktree, Task context includes only linked member Tasks whose status
-is doing and which are not archived. One Task is a canonical link in the row's
-metadata. Several expand through an In progress Tasks disclosure into shared
-Tree rows, with canonical links and muted blocked glyphs where the graph says
-so, never warning chips. This is optional context, not a mandatory Task level
-above sessions. Task doing is distinct from a session currently running a turn.
-
 ## The Initiative page
 
-The route is `/initiatives/:id`; `/initiatives` is the section index listing
-every Initiative by state. An Initiative has a page of its own and no view
-inside Project pages.
+The route is `/initiatives/:id`. The `/initiatives` index lists live Initiatives
+by state and links to their detail pages. Both pages select Projects in the
+sidebar, but the Projects browser does not list Initiatives or hold the
+`initiatives` topic. The Initiative pages and the visible Sessions browser hold
+it. There is no Initiative view inside a Project page.
 
 The page has two views:
 
@@ -542,6 +458,6 @@ state digest cannot keep the old summary.
     running (8 at once, 3 of them for one map). One layout runs per drawing
     however many reads wait on it, and a newer structure or a deleted Initiative
     lets the older drawings go before their next pass.
-- **Sidebar location.** Initiatives are a group at the top of the Projects
-  section, since they sit above Projects (`app/web/docs/ui-shell.md`). Its band
-  folds like every sidebar group, and a link beside it opens the index.
+- **Sidebar location.** Initiative routes select the Projects section but do not
+  add a group to its browser. See `app/web/docs/ui-shell.md` for the shell
+  contract.

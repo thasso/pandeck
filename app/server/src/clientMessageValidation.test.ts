@@ -97,7 +97,6 @@ const correlatedMessages = [
   { type: "renameSession", id: "s", title: "title" },
   { type: "setCompactionWindow", sessionId: "s", tokens: null },
   { type: "setSpawnOwnership", id: "s", ownership: "coordinator" },
-  { type: "updateSettings", patch: {} },
   { type: "writeSettings", writes: [{ path: "models.hidden", value: [] }] },
   { type: "saveTask", request: { title: "title" } },
   { type: "assignTaskProjects", updates: [] },
@@ -146,6 +145,18 @@ test("optional objects are checked even when their refinement ignores them", () 
       choice: "cancel",
     }).ok,
     true,
+  );
+});
+
+test("the removed whole-patch settings message is an unknown type (Task-1661)", () => {
+  // Every settings save is a path-addressed `writeSettings`.
+  assert.deepEqual(
+    validateClientMessage({
+      type: "updateSettings",
+      patch: { profile: { displayName: "Ada" } },
+      requestId: "settings:1",
+    }),
+    { ok: false, type: "updateSettings", reason: "unknown message type" },
   );
 });
 
@@ -392,6 +403,8 @@ test("writeSettings takes 1-64 path-addressed app value writes (Task-1657)", () 
     return result.ok ? null : result.reason;
   };
   const WINDOWS = "models.compactionWindows";
+  const PEERS = "peerSpawnRuntimes";
+  const ENTRIES = `${WINDOWS}, skills, ${PEERS}`;
   for (const writes of [
     [{ path: "models.hidden", value: [] }],
     [
@@ -400,6 +413,11 @@ test("writeSettings takes 1-64 path-addressed app value writes (Task-1657)", () 
     ],
     [{ path: WINDOWS, key: "p:a", value: 183_616 }],
     [{ path: WINDOWS, key: "p:a", value: null }],
+    // Task-1661: one skill, and one peer row by id (upsert, update, remove).
+    [{ path: "skills", key: "review", value: "on" }],
+    [{ path: PEERS, key: "r1", value: { id: "r1", modelId: "m" } }],
+    [{ path: PEERS, key: "r1", value: { description: "fast" } }],
+    [{ path: PEERS, key: "r1", value: null }],
     // A uiOnly setting: the Settings UI's own write may change it.
     [{ path: "permanentAssistant.workingDirectory", value: "/tmp/x" }],
     Array.from({ length: 64 }, () => ({ path: "models.order", value: [] })),
@@ -433,7 +451,27 @@ test("writeSettings takes 1-64 path-addressed app value writes (Task-1657)", () 
     [[{ path: "models.order" }], "writes[0].value is required"],
     [
       [{ path: "models.order", key: "p:a", value: 1 }],
-      `writes[0].key is allowed only on ${WINDOWS}`,
+      `writes[0].key is allowed only on ${ENTRIES}`,
+    ],
+    [
+      [{ path: "speechToText.vocabulary", key: "0", value: {} }],
+      `writes[0].key is allowed only on ${ENTRIES}`,
+    ],
+    [
+      [{ path: PEERS, key: "r1", value: "off" }],
+      "writes[0].value must be null or an object",
+    ],
+    [
+      [{ path: PEERS, key: "r1", value: [{ id: "r1", modelId: "m" }] }],
+      "writes[0].value must be null or an object",
+    ],
+    [
+      [{ path: PEERS, key: "r1", value: { id: "r2", modelId: "m" } }],
+      "writes[0].value id must equal its key",
+    ],
+    [
+      [{ path: PEERS, key: "", value: null }],
+      "writes[0].key must be a non-empty string",
     ],
     [
       [{ path: WINDOWS, key: "", value: 1 }],

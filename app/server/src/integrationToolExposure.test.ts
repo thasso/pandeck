@@ -271,6 +271,7 @@ describe("integration tool exposure", () => {
     assert.deepEqual(
       [...jira].filter((name) => name.startsWith("jira_")).sort(),
       [
+        "jira_download_attachment",
         "jira_get_issue",
         "jira_lookup",
         "jira_mutate_issue",

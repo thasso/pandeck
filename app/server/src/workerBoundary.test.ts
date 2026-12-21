@@ -104,11 +104,12 @@ const MIGRATED_CHECKOUT_READERS = [
   "workflow/operationTriage.ts",
   "workflow/rebaseRepair.ts",
   "worktrees/checkoutPresence.ts",
-  "worktrees/idleWorktrees.ts",
   "worktrees/sessionCwd.ts",
+  "worktrees/worktreeCleanup.ts",
   "worktrees/worktreeComments.ts",
   "worktrees/worktreeDiff.ts",
   "worktrees/worktreeFetch.ts",
+  "worktrees/worktreeIgnoredFiles.ts",
   "worktrees/worktreeMerge.ts",
   "worktrees/worktreeResolve.ts",
   "worktrees/worktreeStatus.ts",
@@ -374,6 +375,7 @@ const scans = new Map(
   [
     ...sourceModules(),
     resolve(SRC_ROOT, "../../shared/openAiCompatibleValidation.ts"),
+    resolve(SRC_ROOT, "../../shared/openAiCompatibleModels.ts"),
     resolve(SRC_ROOT, "../../shared/accountRanking.ts"),
     resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
   ].map((file) => [relative(SRC_ROOT, file), scanModule(file)]),
@@ -464,6 +466,9 @@ const GATEWAY_ALLOWED = new Set([
   // The Forgejo instance rule the page, the edge and Pandeck share (Task-1607).
   "../../shared/forgejoInstance.ts",
   "../../shared/openAiCompatibleValidation.ts",
+  // The `/models` entry mapper Pandeck's Test and the page's discovery share
+  // (Task-1617).
+  "../../shared/openAiCompatibleModels.ts",
   // Exact byte matching for credential echoes in collected answers.
   "credentialEcho.ts",
   "errors.ts",
@@ -521,6 +526,11 @@ test("the gateway reaches no server state", () => {
     [],
     "the shared account ranking imports nothing",
   );
+  assert.deepEqual(
+    [...scans.get("../../shared/openAiCompatibleModels.ts")!.imports],
+    [],
+    "the shared /models mapper imports nothing",
+  );
 });
 
 /**
@@ -571,12 +581,17 @@ const GATEWAY_VAULT = [
   "vaultSlack",
 ];
 const GATEWAY_EDGE = [
+  // Caller waits only; the Atlassian grant and writer live in the vault.
+  "atlassianWait",
   // The client listener's enrollment, CA and protocol.
   "clientListener",
   "clientMethods",
   "clientRegistry",
   // Edge-owned compatible accounts: lane, fences, vault key record (Task-1610).
   "compatAccounts",
+  // The page's bounded `/models` discovery, refused on a credential echo
+  // (Task-1617).
+  "compatDiscovery",
   "compatUpstream",
   "control",
   "controlMethods",
@@ -763,6 +778,10 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleApi.ts",
   "googleAttachmentRead.ts",
   "googleCalendarRead.ts",
+  "googleCalendarBudget.ts",
+  "googleCalendarCardLog.ts",
+  "googleCalendarDigest.ts",
+  "googleCalendarMeetChains.ts",
   "googleDriveDownload.ts",
   "googleDriveRead.ts",
   "googleGmailRead.ts",
@@ -794,6 +813,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   // Request timeouts and list checks shared with `gitHosting.ts`.
   "hostingRequests.ts",
   "httpRetry.ts",
+  // Issue attachments' listing and download core (Task-1704).
+  "jiraAttachments.ts",
   "jiraClient.ts",
   "jiraFields.ts",
   "jiraLookup.ts",
@@ -825,6 +846,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "@assistant/shared/gatewayUi",
   "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
+  "@assistant/shared/toolCards",
   "@assistant/shared/zonedTime",
   "mdast-util-from-markdown",
   "mdast-util-gfm",
@@ -837,6 +859,7 @@ const GATEWAY_TOOLS_SHARED = new Set([
   "@assistant/shared/gatewayUi",
   "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
+  "@assistant/shared/toolCards",
   "@assistant/shared/zonedTime",
 ]);
 /**
@@ -888,9 +911,15 @@ test("only the edge's entry loads its tools, and they reach no server state", ()
     const leaf = specifier.slice("@assistant/shared/".length);
     const scan = scanModule(resolve(SRC_ROOT, `../../shared/${leaf}.ts`));
     assert.deepEqual(
-      [...scan.imports],
+      [...scan.valueImports],
       [],
-      `the shared leaf ${leaf} imports nothing`,
+      `the shared leaf ${leaf} loads nothing at runtime`,
+    );
+    // Calendar shares the notes predicate with this module. Its protocol
+    // types are erased; don't admit any other dependency, even type-only.
+    assert.deepEqual(
+      [...scan.imports],
+      leaf === "toolCards" ? ["../../shared/protocol.ts"] : [],
     );
   }
 });

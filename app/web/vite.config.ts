@@ -1,10 +1,14 @@
 /// <reference types="vitest/config" />
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import { defineConfig, type Plugin, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { resolveAuthToken } from "../server/src/authToken.ts";
 import { resolveBuildInfo } from "../server/src/buildInfo.ts";
+import { isCompressibleWebAsset } from "../server/src/webStatic.ts";
 import {
   collectWebNotices,
   renderWebNotices,
@@ -99,6 +103,35 @@ function thirdPartyNoticesPlugin(): Plugin {
         this.error("No chunk contains @xyflow/react to carry its notice.");
       for (const chunk of mapChunks)
         if (chunk.type === "chunk") chunk.code = webNoticeBanner() + chunk.code;
+    },
+  };
+}
+
+function precompressWebAssetsPlugin(): Plugin {
+  return {
+    name: "assistant-precompress-web-assets",
+    apply: "build",
+    // Read the emitted files, not intermediate chunk code. In particular,
+    // thirdPartyNoticesPlugin adds its license banner during generateBundle.
+    writeBundle({ dir }, bundle) {
+      if (!dir) return;
+      for (const name of Object.keys(bundle)) {
+        if (!isCompressibleWebAsset(`/${name}`)) continue;
+        const path = join(dir, name);
+        const raw = readFileSync(path);
+        const br = brotliCompressSync(raw, {
+          params: { [constants.BROTLI_PARAM_QUALITY]: 5 },
+        });
+        const gz = gzipSync(raw);
+        for (const [suffix, bytes] of [
+          ["br", br],
+          ["gz", gz],
+        ] as const) {
+          const sidecar = `${path}.${suffix}`;
+          if (bytes.length < raw.length) writeFileSync(sidecar, bytes);
+          else rmSync(sidecar, { force: true });
+        }
+      }
     },
   };
 }
@@ -219,6 +252,9 @@ export const webAliases: Record<string, string> = {
   "@assistant/shared/sessionTreeWorktrees": fileURLToPath(
     new URL("../shared/sessionTreeWorktrees.ts", import.meta.url),
   ),
+  "@assistant/shared/pullRequestReviewJobs": fileURLToPath(
+    new URL("../shared/pullRequestReviewJobs.ts", import.meta.url),
+  ),
   "@assistant/shared/gatewayUi": fileURLToPath(
     new URL("../shared/gatewayUi.ts", import.meta.url),
   ),
@@ -242,6 +278,7 @@ export default defineConfig(({ command }) => {
       tailwindcss(),
       chunkBudgetPlugin(),
       thirdPartyNoticesPlugin(),
+      precompressWebAssetsPlugin(),
       assistantTokenDevPlugin(),
     ],
     build: {

@@ -37,10 +37,28 @@ these thread actions; no new grant key is required. See
 [pull-requests.md](pull-requests.md#resolving-provider-review-threads).
 
 A `watchChange` card shows one exact, non-editable operation. Other targets
-always require a click. A create binds the resolved Jira source and anchor;
-existing Watches are bound by ID and definition/state fences. The executor
-rechecks a standing grant after asynchronous Jira reads and before writing.
-`watch:delete` may be granted on a card, not from the inspector's picker.
+always require a click. A create binds the exact reviewed source and the
+authority its proposal resolved, held on the server, not on the card: the Jira
+site, account, issue and any anchor comment; the Slack workspace, user and
+credential source; or the GitHub route and account with the pull request node (a
+CI Watch: the repository ID, and the node when following; a comment Watch for
+one user: also the account ID the username named at proposal, which execution's
+lookup must answer again). Existing Watches are bound by ID and definition/state
+fences. The executor rechecks the grant or approval, the reviewed target and the
+expiry after its asynchronous reads and again before writing. Every Slack and
+GitHub create also requires the card to be still executing. GitHub review,
+review discussion, discussion resolution and pull request comment creates check
+synchronously right before each request leaves, including after a gateway queue
+wait and before a retry, so a revoked grant stops them unsent
+([Agent tools](watches.md#agent-tools)). A pull request comment create's
+proposal checks its caller, target, expiry and cancellation the same way at each
+preview read and after the last, so it makes no card once its caller can't, and
+a damaged comment Watch's resume is refused at proposal. `watch:delete` may be
+granted on a card, not from the inspector's picker.
+
+A `managedPullRequestMerge` card that confirmed a GitHub merge into the default
+branch offers [Watch the resulting build](watches.md#watch-the-resulting-build)
+in its own session's chat.
 
 The `commit` kind remains readable for stored cards; nothing creates it today.
 

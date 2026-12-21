@@ -47,6 +47,9 @@ function pr(
     mine: true,
     reviewRequested: false,
     state: "open",
+    // Read and unobjected, so the row lands in an open group (their turn);
+    // an unread review files it under the collapsed Other.
+    review: { changesRequested: false },
     sessionIds: [],
     taskIds: [],
     ...patch,

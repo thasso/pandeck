@@ -558,8 +558,13 @@ async function createRoleSession(
     // Every workflow role executes in the run's checkout once it is live, and
     // in the app CWD before then: a coordinator may open the recovery plan
     // first. A run without a worktree yet gets its edge backfilled by
-    // attachRunWorktree once one is created.
-    ...(run.worktreeId ? { worktree: { id: run.worktreeId } } : {}),
+    // attachRunWorktree once one is created. A coordinator of a run whose
+    // worktree was removed runs in the app CWD unlinked: nothing may be
+    // linked to a removed worktree (`admitWorktreeHolder`), and only a
+    // coordinator gets this far without a live one.
+    ...(run.worktreeId && getWorktree(run.worktreeId)?.status !== "removed"
+      ? { worktree: { id: run.worktreeId } }
+      : {}),
   } as const;
   if (config.provider === CLAUDE_SDK_PROVIDER)
     return deps.create({

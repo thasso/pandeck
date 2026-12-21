@@ -1,6 +1,6 @@
 import type { TaskIntakeAgentSettings } from "@assistant/shared";
 import { assistantIntegrationTools } from "./tools/catalog.ts";
-import { runOneShot } from "./harnesses/oneShot.ts";
+import { completeAnswerText, runOneShot } from "./harnesses/oneShot.ts";
 import type { AgentTool } from "./mcp/tool.ts";
 import { assistantProjectRegistryTools } from "./tools/core/projectRegistryTools.ts";
 import { taskToolsForKind } from "./tools/tasks/taskTools.ts";
@@ -99,7 +99,8 @@ export async function curateTaskIntake(
     .join("\n\n");
   const prompt = `Curate this one Task from the supplied source data.\n\n<<<TASK_CONTEXT\n${context}\nTASK_CONTEXT\n>>>`;
 
-  const { text } = await runOneShot({
+  // A cut-off answer is never parsed: its failure is the error, not its JSON.
+  const run = await runOneShot({
     model: settings,
     thinkingLevel: settings.thinkingLevel,
     credentialProfileId: settings.credentialProfileId,
@@ -111,7 +112,7 @@ export async function curateTaskIntake(
     tools,
     maxTurns: 12,
   });
-  return parseCuratedTask(text);
+  return parseCuratedTask(completeAnswerText(run));
 }
 
 /** Enabled, read-only app tools wrapped in one shared per-run call budget. */

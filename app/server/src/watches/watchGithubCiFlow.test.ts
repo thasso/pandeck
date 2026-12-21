@@ -5,8 +5,10 @@
  * `fetch`. No live GitHub, credentials or model calls.
  *   cd app/server && CI=1 pnpm exec vitest run src/watches/watchGithubCiFlow.test.ts
  */
+import type { ManagedPullRequestMergeApprovalBody } from "@assistant/shared";
 import type { GithubCiOutcome } from "@assistant/shared/watches";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { approvalStore } from "../db/approvalStore.ts";
 import { closeDb, getDb } from "../db/index.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import {
@@ -15,13 +17,16 @@ import {
   type GithubWatchDefinition,
 } from "../db/watchStore.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
+import { createApproval } from "../pendingApprovals.ts";
 import { expectNoPrivateValues } from "../test/privateValues.ts";
 import { userEntries } from "../test/scheduledOccurrenceReads.ts";
+import { fakeHub } from "../test/scheduledPromptSeams.ts";
 import {
   fixture,
   until,
   useScheduledLaneHooks,
 } from "../test/scheduledPromptLane.ts";
+import { changeWatch } from "./watchCommands.ts";
 import { recoverWatchDeliveries } from "./watchDelivery.ts";
 import { githubCiMatches } from "./watchGithubCi.ts";
 import {
@@ -1057,5 +1062,243 @@ describe("GitHub CI Watch polling and delivery", () => {
       state: "pending",
       detail: expect.stringContaining("CI answer"),
     });
+  });
+});
+
+describe("a Watch created from a confirmed merge's build", () => {
+  /** GitHub's landed commit for the merged pull request, distinct from A and B. */
+  const M = "c3".repeat(20);
+
+  // Creation checks the session against the real public session list: lend
+  // this file's hub stand-in the real hub's list, never a shortcut past it.
+  beforeEach(async () => {
+    const real = await vi.importActual<typeof import("../hub.ts")>("../hub.ts");
+    Object.assign(fakeHub, {
+      listSessions: real.hub.listSessions.bind(real.hub),
+    });
+  });
+  afterEach(() => {
+    delete (fakeHub as { listSessions?: unknown }).listSessions;
+  });
+
+  /** A confirmed managed GitHub merge card in `sessionId`. */
+  function mergeCard(sessionId: string): string {
+    const body: ManagedPullRequestMergeApprovalBody = {
+      kind: "managedPullRequestMerge",
+      provider: "github",
+      repo: "acme/web",
+      worktreeId: "wt-merged-build",
+      number: 7,
+      url: "https://github.com/acme/web/pull/7",
+      title: "Fix the build",
+      headBranch: "fix-build",
+      baseBranch: "main",
+      defaultBranch: "main",
+      headSha: A,
+      method: "squash",
+      supportedMethods: ["squash"],
+      deleteRemoteBranch: true,
+      checks: { state: "success", total: 1, finished: true },
+      mergeable: true,
+      draft: false,
+    };
+    const card = createApproval({
+      sessionId,
+      kind: "managedPullRequestMerge",
+      title: "Merge #7 into main",
+      body,
+    });
+    approvalStore.update({
+      card: {
+        ...card,
+        status: "executed",
+        decision: "approved",
+        body: { ...body, resultMerged: true },
+      },
+      context: {},
+    });
+    return card.id;
+  }
+
+  /** The pull request merged with M landed; the base's tip is now B. */
+  function merged(path: string): Response | undefined {
+    if (path !== "/repos/acme/web/pulls/7") return undefined;
+    return Response.json({
+      number: 7,
+      node_id: NODE,
+      state: "closed",
+      merged: true,
+      merged_at: "2026-12-18T10:00:00Z",
+      merge_commit_sha: M,
+      title: SENTINEL,
+      head: { sha: A, ref: SENTINEL },
+      base: {
+        ref: "main",
+        sha: B,
+        repo: { id: REPO_ID, full_name: "acme/web" },
+      },
+    });
+  }
+
+  async function createFromMerge(
+    sessionId: string,
+    frequency: "once" | "continuous",
+  ): Promise<string> {
+    // A session the user can see has a conversation; an empty one is hidden.
+    sessionStore.upsert({
+      id: sessionId,
+      harness: "pi",
+      agentType: "assistant",
+      messageCount: 1,
+    });
+    override = merged;
+    await changeWatch(
+      {
+        kind: "create",
+        sessionId,
+        source: "githubMergedBuild",
+        approvalId: mergeCard(sessionId),
+        repo: "acme/web",
+        number: 7,
+        name: "Build after #7",
+        prompt: "Investigate the failed build and report back here.",
+        frequency,
+      },
+      (id) => id === sessionId,
+    );
+    expect(calls).toEqual(["/user", "/repos/acme/web/pulls/7", ...pair(M)]);
+    const [id, ...rest] = watchStore.forSession(sessionId).map((r) => r.id);
+    expect(rest).toEqual([]);
+    // From here on nothing may read the pull request again.
+    override = (path) => {
+      if (path.includes("/pulls/"))
+        throw new Error(`Unexpected pull request read: ${path}`);
+      return undefined;
+    };
+    calls = [];
+    return id!;
+  }
+
+  it("on a build already failing, prompts the session once with the landed commit", async () => {
+    const f = fixture();
+    outcomes.set(M, "failing");
+    const id = await createFromMerge(f.id, "once");
+    await until(() => row(id).progress.delivery?.state === "delivered");
+    expect(f.driver.promptTexts).toHaveLength(1);
+    const [text] = f.driver.promptTexts;
+    expect(text).toContain(
+      "Investigate the failed build and report back here.",
+    );
+    expect(text).toContain(`"commit":"${M}"`);
+    expect(text).toContain(`https://github.com/acme/web/commit/${M}`);
+    expect(text).not.toContain("pullRequest");
+    expect(text).not.toContain(A);
+    expect(userEntries(f.id)).toHaveLength(1);
+    expect(history(id).map((entry) => entry.ci)).toEqual([
+      {
+        kind: "githubCi",
+        repo: "acme/web",
+        sha: M,
+        event: "failed",
+        outcome: "failing",
+        current: true,
+      },
+    ]);
+    expect(watchStore.detail(id)!.source).toEqual({
+      kind: "githubCi",
+      repo: "acme/web",
+      sha: M,
+      event: "failed",
+      start: { kind: "includeCurrent" },
+    });
+    expectNoPrivateValues(
+      [watchStore.summary(id), watchStore.detail(id)],
+      PRIVATE,
+    );
+    // Delivery proves the account again and reads nothing else.
+    expect(calls).toEqual(["/user"]);
+    expect(f.errors).toEqual([]);
+  });
+
+  it("on a pending build, survives a restart, shares one CI pair at the landed commit, and matches only the first later failure", async () => {
+    const f = fixture();
+    outcomes.set(M, "pending");
+    const id = await createFromMerge(f.id, "continuous");
+    expect(row(id).progress.cursor).toEqual({ sha: M, outcome: "pending" });
+    closeDb();
+    const sibling = ciWatch(
+      f.id,
+      "completed",
+      { sha: M, outcome: "pending" },
+      { target: { sha: M } },
+    );
+    now = Date.now() + GITHUB_WATCH_INTERVAL_MS;
+    const poll = makeWatchPoller({ now: () => now });
+    await poll.tick(signal());
+    expect(calls.sort()).toEqual(["/user", ...pair(M)].sort());
+    expect(prReads()).toEqual([]);
+    expect(history(id)).toEqual([]);
+    // Idle before the next interval: nothing is sent.
+    calls = [];
+    now += GITHUB_WATCH_INTERVAL_MS - 1;
+    await poll.tick(signal());
+    expect(calls).toEqual([]);
+    // The first later failure matches once and is delivered.
+    outcomes.set(M, "failing");
+    now += 1;
+    await poll.tick(signal());
+    expect(prReads()).toEqual([]);
+    await until(() => row(id).progress.delivery?.state === "delivered");
+    expect(history(id).map((entry) => entry.ci)).toEqual([
+      {
+        kind: "githubCi",
+        repo: "acme/web",
+        sha: M,
+        event: "failed",
+        outcome: "failing",
+        current: false,
+      },
+    ]);
+    // Everything finishing red afterwards is not a second failure.
+    outcomes.set(M, "failure");
+    calls = [];
+    now += GITHUB_WATCH_INTERVAL_MS;
+    await poll.tick(signal());
+    expect(ciReads().sort()).toEqual(pair(M).sort());
+    expect(prReads()).toEqual([]);
+    expect(history(id)).toHaveLength(1);
+    expect(row(sibling).progress.cursor).toEqual({
+      sha: M,
+      outcome: "failure",
+    });
+    expect(f.errors).toEqual([]);
+  });
+
+  it("a match owed across a restart is admitted exactly once with the landed commit", async () => {
+    const f = fixture();
+    const id = await createFromMerge(f.id, "once");
+    sessionStore.setArchived(f.id, true);
+    outcomes.set(M, "failure");
+    now = Date.now() + GITHUB_WATCH_INTERVAL_MS;
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    const owed = row(id);
+    expect(owed.progress.delivery?.state).toBe("pending");
+    watchStore.save(owed, {
+      ...owed,
+      progress: {
+        ...owed.progress,
+        delivery: { state: "delivering", atMs: now },
+      },
+    });
+    closeDb();
+    recoverWatchDeliveries();
+    expect(row(id).progress.delivery?.state).toBe("pending");
+    sessionStore.setArchived(f.id, false);
+    await f.scheduler.wake(f.id);
+    await until(() => row(id).progress.delivery?.state === "delivered");
+    expect(f.driver.promptTexts).toHaveLength(1);
+    expect(f.driver.promptTexts[0]).toContain(`"commit":"${M}"`);
+    expect(userEntries(f.id)).toHaveLength(1);
+    expect(prReads()).toEqual([]);
   });
 });

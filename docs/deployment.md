@@ -79,6 +79,21 @@ a changed WebSocket protocol. `index.ts` also swallows EPIPE/ECONNRESET write
 faults from dead agent subprocesses so one turn's failure can't take the whole
 server down.
 
+The main Vite build writes Brotli (`.br`) and gzip (`.gz`) sidecars for
+fingerprinted JavaScript and CSS in `web/assets/`, after writing the final files
+with their notice banners. It keeps the originals and omits any sidecar that
+would not save bytes. The built-in server selects an available variant at the
+original URL using `Accept-Encoding` quality weights and exclusions. Equal
+weights prefer Brotli, then gzip, then identity. With no encoding preference,
+the server uses the original, also the fallback unless the client disallows
+identity. If the file exists but none of its representations are acceptable, the
+server responds with 406. These asset responses vary on `Accept-Encoding`; 200
+responses keep the original MIME type and immutable cache policy. The sidecars
+are not public URLs. This does not compress the HTML shell, service workers,
+gateway UI or API responses. The Bun install check compares encoded response
+bytes to their packaged sidecars and verifies they decode to the final
+notice-bearing JS and a packaged stylesheet.
+
 The Bun package contains the pinned Bun executable, one deterministic bundled
 server module, and explicit runtime assets: the built web UI, app configuration
 and prompts, the speech model catalogs and Kokoro Python sidecar source, SQLite
@@ -1154,6 +1169,21 @@ owner of periodic remote Git and pull-request provider reads. Preview units get
 neither flag, so N previews cannot multiply those reads against repositories or
 hosting APIs they share with production.
 
+### Coder workspace activity
+
+Enable [Coder activity reporting](coder-activity.md) only on the Pandeck service
+that owns the workspace app. Use its actual app slug, for example:
+
+```nix
+services.personal-assistant.extraEnvironment.ASSISTANT_CODER_APP_SLUG = "pandeck";
+```
+
+`ASSISTANT_CODER_AGENT_SOCKET` can override `/tmp/coder-agent.sock` with an
+absolute Unix socket path. The service must run as the agent socket's owner and
+see the same socket as the agent. Leave `PrivateTmp` off when using the default
+path. No user token or Coder CLI is needed. Leave the slug unset on any other
+instance, including previews and checkout servers.
+
 ### Default Claude transcript import
 
 Every boot runs the one-time import of Default Claude's transcripts from
@@ -1461,10 +1491,21 @@ Both units have `restartIfChanged = false`. Deploys do not restart the relay or
 rerun enrollment. Apply a relay release with
 `sudo systemctl restart pandeck-relay` at a quiet moment, since a restart drops
 open model streams. The relay wants enrollment, never requires it. Enrollment
-failure skips the relay without disturbing the production server. Lost or
-revoked identity needs operator recovery: stop the relay, revoke the old client
-on the gateway, remove only its relay identity files, then restart enrollment
-and the relay. Never remove identity state while it serves the main instance.
+failure skips the relay without disturbing the production server. When the relay
+verifies that its credential was revoked, `pandeck-relay run` logs
+`this client was revoked on the gateway; re-enroll` and exits 3. The unit sets
+`RestartPreventExitStatus=3`; other failures keep the existing restart policy.
+It preserves the private runtime directory across stops so the local Pandeck
+server can read the relay's fixed status file beside the socket even after exit.
+The relay clears that file after both listeners bind and checks the enrolled
+identity again. A failed start leaves the previous result in place.
+
+Lost or revoked identity needs operator recovery: stop the relay, revoke the old
+client on the gateway if it is still active, remove only its relay identity
+files, then restart enrollment and the relay. Pandeck resumes connecting when
+its relay clears the old status. If it learned of revocation only through the
+handshake and had no status file, restart the Pandeck server as well. Never
+remove identity state while it serves the main instance.
 
 `gatewayClient.gitConfigFile` always names a generated file. It includes
 `/home/<user>/.config/git/config` then `/home/<user>/.gitconfig` before the

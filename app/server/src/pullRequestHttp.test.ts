@@ -7,11 +7,21 @@ import {
   writePullRequestInventorySnapshot,
 } from "./pullRequestInventorySnapshot.ts";
 
-const hoisted = vi.hoisted(() => ({ provider: vi.fn() }));
+const hoisted = vi.hoisted(() => ({ provider: vi.fn(), checkout: vi.fn() }));
 vi.mock("./gitHosting.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./gitHosting.ts")>();
   return { ...actual, hostingProviderForRepo: hoisted.provider };
 });
+// The background rebuild is what the checkout answer must not wait on, so it
+// has to be ON here, as it is on the dev server.
+vi.mock("./config.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./config.ts")>()),
+  BACKGROUND_PR_SYNC_ENABLED: true,
+}));
+vi.mock("./pullRequestViewCheckout.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./pullRequestViewCheckout.ts")>()),
+  checkoutPullRequestFromView: hoisted.checkout,
+}));
 
 const { handlePullRequestApi } = await import("./pullRequestHttp.ts");
 const {
@@ -41,6 +51,7 @@ function item(): PullRequestInventoryItem {
 beforeEach(() => {
   resetPullRequestInventorySnapshotForTests();
   hoisted.provider.mockReset();
+  hoisted.checkout.mockReset();
 });
 afterEach(() => {
   resetPullRequestInventorySnapshotForTests();
@@ -231,4 +242,241 @@ test("the check route refuses a malformed mergeRequestId before any provider rea
     assert.match(body, /Invalid mergeRequestId/);
   }
   assert.equal(hoisted.provider.mock.calls.length, 0);
+});
+
+async function postCheckout(): Promise<{ status: number; body: unknown }> {
+  const { Readable } = await import("node:stream");
+  let status = 0;
+  let body = "";
+  const req = Object.assign(
+    Readable.from([
+      Buffer.from(
+        JSON.stringify({
+          projectId: "pa",
+          provider: "forgejo",
+          repositoryKey: "acme/pa",
+          number: 7,
+        }),
+      ),
+    ]),
+    { method: "POST", headers: {} },
+  ) as unknown as IncomingMessage;
+  const res = {
+    writeHead(next: number) {
+      status = next;
+      return this;
+    },
+    end(value?: string) {
+      body = value ?? "";
+      return this;
+    },
+  } as unknown as ServerResponse;
+  await handlePullRequestApi(
+    req,
+    res,
+    new URL("http://localhost/api/pull-requests/checkout"),
+    () => ({ "content-type": "application/json" }),
+  );
+  return { status, body: JSON.parse(body) as unknown };
+}
+
+test("the checkout answers at once and leaves the inventory rebuild running behind it", async () => {
+  // A rebuild that never finishes: the old answer waited up to two seconds on
+  // it, which is the wait Review's draft would now show as "Preparing".
+  let builds = 0;
+  setPullRequestInventorySyncOperationsForTests({
+    build: () => {
+      builds += 1;
+      return new Promise(() => {});
+    },
+    read: () => null,
+    write: () => {},
+    now: () => 1,
+  });
+  const response = {
+    number: 7,
+    headBranch: "feature-7",
+    outcome: {
+      status: "already-current",
+      worktreeId: "wt-7",
+      branch: "feature-7",
+      head: "a".repeat(40),
+      base: {
+        branch: "main",
+        pullRequestBase: "main",
+        matchesPullRequestBase: true,
+      },
+      taskIds: [],
+    },
+  };
+  hoisted.checkout.mockResolvedValue(response);
+  vi.useFakeTimers();
+  try {
+    // No timer is advanced: an answer that raced a two-second deadline would
+    // never settle here.
+    const answer = await postCheckout();
+    assert.deepEqual(answer, { status: 200, body: response });
+    // ...and the rebuild was still started, in the background.
+    assert.equal(builds, 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+async function postRepliesSeen(
+  body: unknown,
+): Promise<{ status: number; body: unknown }> {
+  const { Readable } = await import("node:stream");
+  let status = 0;
+  let text = "";
+  const req = Object.assign(
+    Readable.from([Buffer.from(JSON.stringify(body))]),
+    {
+      method: "POST",
+      headers: {},
+    },
+  ) as unknown as IncomingMessage;
+  const res = {
+    writeHead(next: number) {
+      status = next;
+      return this;
+    },
+    end(value?: string) {
+      text = value ?? "";
+      return this;
+    },
+  } as unknown as ServerResponse;
+  await handlePullRequestApi(
+    req,
+    res,
+    new URL("http://localhost/api/pull-requests/replies-seen"),
+    () => ({ "content-type": "application/json" }),
+  );
+  return { status, body: JSON.parse(text) as unknown };
+}
+
+test("replies-seen validates the head and ids before recording anything", async () => {
+  const identity = {
+    projectId: "pa",
+    provider: "github",
+    repositoryKey: "acme/pa",
+    number: 7,
+  };
+  for (const bad of [
+    { ...identity, headSha: "abc", ids: ["r1"] },
+    { ...identity, headSha: "a".repeat(40), ids: [] },
+    { ...identity, headSha: "a".repeat(40), ids: [42] },
+    { ...identity, headSha: "a".repeat(40), ids: ["x".repeat(201)] },
+    { ...identity, number: 0, headSha: "a".repeat(40), ids: ["r1"] },
+  ]) {
+    const answer = await postRepliesSeen(bad);
+    assert.equal(answer.status, 400, JSON.stringify(bad).slice(0, 80));
+  }
+  // Well-formed, but no GitHub login is proven in tests: nothing recorded.
+  const answer = await postRepliesSeen({
+    ...identity,
+    headSha: "A".repeat(40),
+    ids: ["r1"],
+  });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, { recorded: false });
+});
+
+test("replies-seen with unlisted marks the snapshot's unlisted replies on that head only", async () => {
+  const { setFollowViewerLoginForTests } =
+    await import("./pullRequestInventory.ts");
+  const { listRepliesSeenForTests, resetRepliesSeenForTests } =
+    await import("./pullRequestRepliesSeen.ts");
+  const head = "c".repeat(40);
+  const identity = {
+    projectId: "pa",
+    provider: "github",
+    repositoryKey: "acme/pa",
+    number: 7,
+  };
+  const reply = (id: string) => ({ id, at: 1, url: `u/${id}` });
+  // As stored: the unlisted ids ride on the snapshot item, never the wire.
+  const stored = {
+    ...item(),
+    provider: "github",
+    repoWebUrl: "https://github.com/acme/pa",
+    url: "https://github.com/acme/pa/pull/7",
+    mine: false,
+    headSha: head,
+    viewerReplies: {
+      login: "me",
+      threads: {
+        replies: [reply("listed")],
+        count: 3,
+        unlistedIds: ["old1", "old2"],
+        incomplete: "truncated",
+      },
+      comments: { replies: [], count: 2, unlistedIds: ["oldc"] },
+    },
+  } as PullRequestInventoryItem;
+  writePullRequestInventorySnapshot({
+    version: 1,
+    builtAt: 200,
+    projects: { pa: { fetchedAt: 123, items: [stored] } },
+  });
+  setFollowViewerLoginForTests(() => "me");
+  resetRepliesSeenForTests();
+  try {
+    // Another head: the snapshot's unlisted ids are not that head's.
+    assert.deepEqual(
+      (
+        await postRepliesSeen({
+          ...identity,
+          headSha: "d".repeat(40),
+          ids: [],
+          unlisted: true,
+        })
+      ).body,
+      { recorded: false },
+    );
+    assert.deepEqual(listRepliesSeenForTests(), []);
+
+    // `unlisted` must be `true` when present.
+    assert.equal(
+      (
+        await postRepliesSeen({
+          ...identity,
+          headSha: head,
+          ids: ["listed"],
+          unlisted: 1,
+        })
+      ).status,
+      400,
+    );
+
+    const answer = await postRepliesSeen({
+      ...identity,
+      headSha: head,
+      ids: ["listed"],
+      unlisted: true,
+    });
+    assert.deepEqual(answer.body, { recorded: true });
+    assert.deepEqual(listRepliesSeenForTests()[0]?.ids.sort(), [
+      "listed",
+      "old1",
+      "old2",
+      "oldc",
+    ]);
+
+    // Served: nothing unread, and no unlisted id on the wire.
+    const { pullRequestInventoryResponse, readPullRequestInventorySnapshot } =
+      await import("./pullRequestInventorySnapshot.ts");
+    const served = pullRequestInventoryResponse(
+      readPullRequestInventorySnapshot()!,
+      () => "me",
+    );
+    const replies = served.items[0]?.viewerReplies;
+    assert.equal(replies?.threads.count, 1);
+    assert.equal(replies?.comments.count, 0);
+    assert.equal(replies?.threads.replies[0]?.seen, true);
+    assert.equal(JSON.stringify(served).includes("unlistedIds"), false);
+  } finally {
+    setFollowViewerLoginForTests(undefined);
+    resetRepliesSeenForTests();
+  }
 });

@@ -4,6 +4,7 @@ import {
   type CredentialProfilePin,
   type CredentialProfileSummary,
   type ModelOption,
+  type SettingsWrite,
   type ThinkingLevel,
   clampThinkingLevelForModel,
   supportedThinkingLevelsForModel,
@@ -47,6 +48,35 @@ export function applyModelSlotChange<T extends CredentialProfilePin>(
   const next = { ...slot };
   delete next.credentialProfileId;
   return { ...next, ...change };
+}
+
+/**
+ * The path-addressed writes for `change` to the model slot at `prefix`
+ * ([Task-1661](pa://task/1661)): the slot's provider, model and account pin,
+ * with `credentialProfileId: ""` for Automatic, which removes an older pin,
+ * and its thinking level only when the change carries one, so an omitted
+ * level keeps the stored one. These match the leaves
+ * {@link applyModelSlotChange} changes and never name a sibling leaf of the
+ * section, such as its `enabled` switch.
+ */
+export function modelSlotWrites(
+  prefix: string,
+  change: ModelSlotChange,
+): SettingsWrite[] {
+  const writes: SettingsWrite[] = [
+    { path: `${prefix}.provider`, value: change.provider },
+    { path: `${prefix}.modelId`, value: change.modelId },
+    {
+      path: `${prefix}.credentialProfileId`,
+      value: change.credentialProfileId ?? "",
+    },
+  ];
+  if (change.thinkingLevel !== undefined)
+    writes.push({
+      path: `${prefix}.thinkingLevel`,
+      value: change.thinkingLevel,
+    });
+  return writes;
 }
 
 /**

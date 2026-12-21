@@ -31,6 +31,7 @@ import type { RunningRelay } from "./relay/relay.ts";
 import { createObservations, type Observation } from "./relay/observations.ts";
 import { createModelTraffic } from "./relay/modelTraffic.ts";
 import { MACHINE_PLACEHOLDER } from "./relay/credentialClass.ts";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 
 // Captured before any case can stub it, so a stub always delegates to the
 // real resolver, never to an earlier stub that is still installed.
@@ -168,7 +169,7 @@ async function rig(
     relayPort?: number;
   } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "relay-real-edge-"));
+  const root = makeShortSocketDir();
   const stateDir = join(root, "edge");
   const dir = join(root, "relay");
   const events = new EventEmitter();
@@ -742,21 +743,12 @@ test.each([
     const r = await rig();
     const file = join(r.stateDir, "clients.json");
     const good = readFileSync(file, "utf8");
-    let restoreActive: (() => void) | undefined;
     const change = () => {
-      if (reason === "forbidden") {
-        const inactive = vi
-          .spyOn(r.gateway.clients!.registry, "active")
-          .mockReturnValue(undefined);
-        restoreActive = () => {
-          inactive.mockRestore();
-        };
-      } else writeFileSync(file, "temporarily invalid JSON");
+      if (reason === "forbidden")
+        assert.equal(r.gateway.clients!.registry.revoke(r.clientId), true);
+      else writeFileSync(file, "temporarily invalid JSON");
     };
-    const restore = () => {
-      restoreActive?.();
-      writeFileSync(file, good);
-    };
+    const restore = () => writeFileSync(file, good);
     try {
       assert.match(
         await connectRaw(r, ["x-pandeck-relay-id", rid(1)], change),
@@ -1244,14 +1236,10 @@ test.each([
     );
     const file = join(r.stateDir, "clients.json");
     const good = readFileSync(file, "utf8");
-    const inactive =
-      reason === "forbidden"
-        ? vi
-            .spyOn(r.gateway.clients!.registry, "active")
-            .mockReturnValue(undefined)
-        : undefined;
-    if (!inactive) writeFileSync(file, "temporarily invalid JSON");
     try {
+      if (reason === "forbidden")
+        assert.equal(r.gateway.clients!.registry.revoke(r.clientId), true);
+      else writeFileSync(file, "temporarily invalid JSON");
       const answer = await send(r, "/unknown?q=SENTINEL", {
         direct: true,
         agent,
@@ -1259,7 +1247,6 @@ test.each([
       });
       assert.equal(answer.status, status);
     } finally {
-      inactive?.mockRestore();
       writeFileSync(file, good);
     }
     await r.until(() => r.records().some((row) => row.rid === rid(1)));

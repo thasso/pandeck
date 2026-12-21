@@ -514,6 +514,7 @@ describe("pullRequestInspectorActions", () => {
   const handlers = {
     onStartSession: () => {},
     onReview: () => {},
+    onStartReview: () => {},
     onCheckout: () => {},
     onMerge: () => {},
     onRefresh: () => {},
@@ -549,6 +550,7 @@ describe("pullRequestInspectorActions", () => {
   it("leads with the session, then the checkout acts, the merge, refresh, the link out", () => {
     expect(keys(base)).toEqual([
       "start-session",
+      "start-review",
       "review",
       "checkout",
       "merge",

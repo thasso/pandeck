@@ -6,10 +6,15 @@ import {
   isGithubSourceWatch,
   isJiraWatch,
   isSlackWatch,
+  usableProgress,
   WATCH_INTERVAL_MS,
   watchExpired,
   watchStore,
   type GithubCiWatchRecord,
+  type GithubPullRequestCommentWatchRecord,
+  type GithubReviewWatchRecord,
+  type GithubThreadReplyWatchRecord,
+  type GithubThreadResolutionWatchRecord,
   type GithubWatchRecord,
   type JiraWatchCursor,
   type JiraWatchRecord,
@@ -237,11 +242,14 @@ function maintain(now: number): WatchRecord[] {
       row.state !== "expired" &&
       effectiveWatchState(row, now) === "expired"
     ) {
+      // A damaged discussion resolution or pull request comment Watch
+      // expires with its progress as stored: no status is settled from it (`usableProgress`).
+      const usable = usableProgress(row);
       const progress =
-        row.progress.delivery?.state !== "pending"
+        usable?.delivery?.state !== "pending"
           ? row.progress
           : {
-              ...row.progress,
+              ...usable,
               delivery: { state: "expired" as const, atMs: now },
             };
       watchStore.save(row, {
@@ -391,7 +399,14 @@ export function makeWatchPoller(
     }
   };
   const checkGithub = async (
-    rows: (GithubWatchRecord | GithubCiWatchRecord)[],
+    rows: (
+      | GithubWatchRecord
+      | GithubCiWatchRecord
+      | GithubReviewWatchRecord
+      | GithubThreadReplyWatchRecord
+      | GithubThreadResolutionWatchRecord
+      | GithubPullRequestCommentWatchRecord
+    )[],
     signal: AbortSignal,
   ) => {
     if (githubRunning || !rows.length) return;

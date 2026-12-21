@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
   createHash,
+  createPublicKey,
   generateKeyPairSync,
   randomBytes,
   X509Certificate,
@@ -38,6 +39,11 @@ import {
   type FakeUpstreams,
 } from "../test/gatewayFixtures.ts";
 import {
+  encodeControlFrame,
+  FrameDecoder,
+  type Frame,
+} from "../workerProtocol/codec.ts";
+import {
   WorkerConnection,
   WorkerRequestError,
 } from "../workerProtocol/connection.ts";
@@ -45,6 +51,7 @@ import { createCompatUpstream } from "./compatUpstream.ts";
 import {
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
+  CLIENT_REVOKED,
   GATEWAY_CLIENT_PROTOCOL,
   FileAnswerRefusal,
   PREPARE_ANSWER_MAX_BYTES,
@@ -83,7 +90,7 @@ import { fakeJiraAnswer, isWrite } from "../test/jiraMutateFetch.ts";
 import { decodeLeaseGranted, decodeLeaseRevoked } from "./controlMethods.ts";
 import { startGateway, type RunningGateway } from "./gateway.ts";
 import { socketEndpoint } from "../workerProtocol/unixSocketTransport.ts";
-import { edgeTlsFor, issueClientCertificate } from "./x509.ts";
+import { edgeTlsFor, issueClientCertificate, type EdgeTls } from "./x509.ts";
 import { ClientRegistry } from "./clientRegistry.ts";
 import {
   modelConnection,
@@ -236,7 +243,10 @@ function newKey() {
   const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   return {
     key: pair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
-    publicKeyPem: pair.publicKey.export({ type: "spki", format: "pem" }),
+    publicKeyPem: pair.publicKey.export({
+      type: "spki",
+      format: "pem",
+    }) as string,
   };
 }
 
@@ -389,40 +399,175 @@ test("an enrollment code is used once, expires, and yields a certificate of the 
   assert.equal(registry.clients().length, 1);
 });
 
-test("the edge refuses no, foreign and revoked certificates, and a revoked client's open connection", async () => {
+const REVOCATION_PROBES = {
+  modelPort: Buffer.from("GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+  clientPort: encodeControlFrame({
+    type: "hello",
+    version: GATEWAY_CLIENT_PROTOCOL.version,
+    workerId: "test-client",
+  }),
+};
+
+/** All bytes up to close, with a bound even if the gateway never answers. */
+async function probeRefusal(
+  gateway: Edge,
+  port: keyof typeof REVOCATION_PROBES,
+  options: Pick<tls.ConnectionOptions, "key" | "cert"> = {},
+) {
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: gateway.clients![port],
+    ca: gateway.clients!.caPem,
+    ...options,
+  });
+  const chunks: Buffer[] = [];
+  socket.on("error", () => {});
+  socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+  socket.once("secureConnect", () => socket.write(REVOCATION_PROBES[port]));
+  try {
+    await within(
+      new Promise<void>((resolve) => socket.once("close", resolve)),
+      5_000,
+      `${port} refusal`,
+    );
+    return Buffer.concat(chunks);
+  } finally {
+    socket.destroy();
+  }
+}
+
+test("a revoked certificate gets an explicit refusal and close on new model and client sockets", async () => {
+  const gateway = await gatewayWithClients();
+  const identity = await enroll(gateway);
+  assert.equal(gateway.clients!.registry.revoke(identity.clientId), true);
+
+  // The actual HTTPS client sees the fixed JSON, independent of path or token.
+  const response = await modelRequest(gateway, identity, "unused");
+  assert.equal(response.status, 403);
+  assert.deepEqual(JSON.parse(response.text), { error: "client_revoked" });
+
+  const bytes = await probeRefusal(gateway, "clientPort", identity);
+  const frames: Frame[] = [];
+  const decoder = new FrameDecoder();
+  decoder.push(bytes, (frame) => frames.push(frame));
+  decoder.finish();
+  assert.deepEqual(frames, [
+    {
+      type: "refused",
+      version: GATEWAY_CLIENT_PROTOCOL.version,
+      reason: "client_revoked",
+    },
+  ]);
+  assert.equal(upstreams.anthropic.length, 0);
+  assert.deepEqual(gateway.leases.records(), []);
+});
+
+test("only a TLS-verified exact revoked entry gets any refusal bytes on either port", async () => {
+  const gateway = await gatewayWithClients();
+  const registry = gateway.clients!.registry;
+  const edgeTls = JSON.parse(
+    await readFile(join(stateDirs.get(gateway)!, "edge-tls.json"), "utf8"),
+  ) as EdgeTls;
+  const identity = await enroll(gateway);
+  assert.equal(registry.revoke(identity.clientId), true);
+
+  const issue = (issuer: EdgeTls, id: string, keys = newKey()) => {
+    const { certificatePem: cert, fingerprint } = issueClientCertificate(
+      issuer,
+      id,
+      createPublicKey(keys.publicKeyPem),
+    );
+    return { key: keys.key, cert, fingerprint };
+  };
+  // Even an exact revoked record cannot replace certificate verification.
+  const foreign = issue(edgeTlsFor(["localhost"], undefined), "foreign");
+  const old = vi
+    .spyOn(Date, "now")
+    .mockReturnValue(Date.now() - 826 * 86_400_000);
+  const expired = issue(edgeTls, "expired");
+  old.mockRestore();
+  assert.ok(Date.parse(new X509Certificate(expired.cert).validTo) < Date.now());
+  for (const [id, { fingerprint }] of [
+    ["foreign", foreign],
+    ["expired", expired],
+  ] as const) {
+    const code = registry.createCode("u1", id);
+    assert.ok(
+      registry.redeem(code, ({ userId, label }) => ({
+        id,
+        userId,
+        label,
+        fingerprint,
+        createdAt: clock,
+      })),
+    );
+    assert.equal(registry.revoke(id), true);
+  }
+
+  const pending = newKey();
+  const approval = registry.startRequest({
+    publicKeyPem: pending.publicKeyPem,
+    mcpTokenHash: "a".repeat(64),
+    name: "pending",
+    kind: "devbox",
+    from: "127.0.0.1",
+  });
+  assert.ok(approval.ok);
+  assert.equal(registry.decide(approval.userCode, "u1", true), "approved");
+  // Approval didn't create an enrolled client. Even with a cert that verifies
+  // for the approved key, the peer has no matching record before it collects.
+  const notEnrolled = issue(edgeTls, "pending", pending);
+  const cases = [
+    ["missing certificate", {}],
+    ["foreign CA, exact revoked fingerprint", foreign],
+    ["expired local certificate, exact revoked fingerprint", expired],
+    ["malformed identity (empty CN)", issue(edgeTls, "")],
+    ["unknown client id", issue(edgeTls, "unknown")],
+    [
+      "revoked CN, wrong local certificate fingerprint",
+      issue(edgeTls, identity.clientId),
+    ],
+    ["approved but not yet enrolled", notEnrolled],
+  ] as const;
+  for (const [name, options] of cases) {
+    for (const port of ["modelPort", "clientPort"] as const)
+      assert.equal(
+        (await probeRefusal(gateway, port, options)).length,
+        0,
+        `${port}: ${name}`,
+      );
+  }
+
+  // An unreadable registry supplies no revocation evidence, even for the
+  // exact previously enrolled certificate.
+  await writeFile(
+    join(stateDirs.get(gateway)!, "clients.json"),
+    "corrupt json",
+  );
+  for (const port of ["modelPort", "clientPort"] as const)
+    assert.equal((await probeRefusal(gateway, port, identity)).length, 0, port);
+});
+
+test("revocation still refuses requests on already attached model and client connections", async () => {
+  // Leave the sockets attached so the per-request checks, not the periodic
+  // revocation sweep, see the registry change first.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const gateway = await gatewayWithClients();
   const a = await enroll(gateway);
   const connection = await dialClient(gateway, a);
   const { token } = await grant(connection);
-
-  // No client certificate, and one from another CA: the handshake fails.
-  await assert.rejects(modelRequest(gateway, undefined, token));
-  const foreign = edgeTlsFor(["localhost"], undefined);
-  const { key, publicKeyPem } = newKey();
-  const { createPublicKey } = await import("node:crypto");
-  const forged = issueClientCertificate(
-    foreign,
-    a.clientId,
-    createPublicKey(publicKeyPem),
-  );
-  await assert.rejects(
-    modelRequest(gateway, { key, cert: forged.certificatePem }, token),
-  );
-
-  // The enrolled client forwards on a kept-alive connection.
   const agent = new https.Agent({ keepAlive: true, maxSockets: 1 });
   open.push({ close: () => agent.destroy() });
   assert.equal((await modelRequest(gateway, a, token, agent)).status, 200);
-  assert.equal(upstreams.anthropic.length, 1);
 
-  gateway.clients!.registry.revoke(a.clientId);
-  // The same open connection is refused on its next request ...
-  assert.equal((await modelRequest(gateway, a, token, agent)).status, 403);
-  // ... a new one at the handshake's end, and so is the client protocol.
-  // The timer may already have closed the protocol connection.
-  await assert.rejects(modelRequest(gateway, a, token));
+  assert.equal(gateway.clients!.registry.revoke(a.clientId), true);
+  const model = await modelRequest(gateway, a, token, agent);
+  assert.equal(model.status, 403);
+  assert.notDeepEqual(JSON.parse(model.text), { error: CLIENT_REVOKED });
   await assert.rejects(
     connection.request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
+    (err: unknown) =>
+      err instanceof WorkerRequestError && err.code === CLIENT_REVOKED,
   );
   assert.equal(upstreams.anthropic.length, 1);
 });
@@ -3103,6 +3248,51 @@ test("tools.list answers the host's listing; tools.call runs it with the registr
   assert.deepEqual(calls[1]!.args, { a: 1 });
 });
 
+test("tools.call passes card opt-in only from a 1.21 client that asked", async () => {
+  const calls: HostCall[] = [];
+  const requested: (true | undefined)[] = [];
+  const gateway = await gatewayWithHost(async (caller) => {
+    requested.push(caller.cardPayload);
+    return {
+      ok: true,
+      text: "{}",
+      ...(caller.cardPayload ? { cardPayload: '{"events":[]}' } : {}),
+    };
+  }, calls);
+  const identity = await enroll(gateway);
+  for (const version of ["gateway-client/1.20", "gateway-client/1.21"]) {
+    const connection = await dialClient(
+      gateway,
+      identity,
+      undefined,
+      undefined,
+      { ...GATEWAY_CLIENT_PROTOCOL, version },
+    );
+    for (const flag of [undefined, true]) {
+      const answer = await connection.request(
+        CLIENT_METHODS.toolsCall,
+        encodeClientMessage({
+          name: "stub_read",
+          ...(flag ? { cardPayload: flag } : {}),
+        }),
+      );
+      if (flag && version.endsWith(".21"))
+        assert.deepEqual(answer.json, {
+          ok: true,
+          text: "{}",
+          cardPayload: '{"events":[]}',
+        });
+      else assert.deepEqual(answer.json, { ok: true, text: "{}" });
+    }
+    connection.end("test done");
+  }
+  assert.deepEqual(requested, [undefined, undefined, undefined, true]);
+  assert.deepEqual(
+    calls.map(({ args }) => args),
+    [{}, {}, {}, {}],
+  );
+});
+
 test("tools.call refuses a malformed name or arguments before the host", async () => {
   const calls: HostCall[] = [];
   const gateway = await gatewayWithHost(
@@ -5372,7 +5562,7 @@ test("L-alpn: /github-git/ over the HTTP parser is not-push with only the fixed 
     assert.doesNotMatch(line, /fake-owner|fake-repo|service=/);
 });
 
-test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden at its head with the fixed path; this edge's revoke cuts it; revoked before connecting, no request is read", async () => {
+test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden at its head with the fixed path; this edge's revoke cuts it", async () => {
   const logs: string[] = [];
   const gateway = await gatewayWithClients(undefined, logs);
   const identity = await enroll(gateway);
@@ -5400,17 +5590,24 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? .*outcome=refused/);
   for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
+});
 
-  // Revoked before connecting: refused at the connection, no request read.
-  const late = await dialAlpn(gateway, identity, [PUSH_ALPN]).catch(
-    () => undefined,
+test("L-alpn: a pre-revoked client gets an explicit refusal without sending a push head", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  assert.equal(gateway.clients!.registry.revoke(identity.clientId), true);
+
+  const late = await dialAlpn(gateway, identity, [PUSH_ALPN]);
+  assert.equal(late.socket.alpnProtocol, PUSH_ALPN);
+  await within(late.closed, 5_000, "revoked push connection closed");
+  const body = '{"error":"client_revoked"}';
+  assert.equal(
+    late.text(),
+    "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n" +
+      `content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
   );
-  if (late) {
-    late.socket.write(pushInfo(relayId()));
-    await late.closed;
-    assert.equal(late.text(), "");
-  }
-  assert.equal(pushPaths(logs).length, 1);
+  assert.deepEqual(pushPaths(logs), []);
 });
 
 /**
@@ -6108,7 +6305,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.20");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.21");
   assert.equal(fake.seen.length, 0);
 });
 

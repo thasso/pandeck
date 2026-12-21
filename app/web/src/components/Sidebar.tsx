@@ -1,3 +1,4 @@
+import type { PullRequestReviewJob } from "@assistant/shared/pullRequestReviewJobs";
 import {
   memo,
   useCallback,
@@ -23,7 +24,7 @@ import { KNOWLEDGE_WORKTREE_ID, isShelvedSession } from "@assistant/shared";
 import {
   PullRequestBrowser,
   PullRequestListToolbar,
-  type IdleWorktreesProps,
+  type WorktreeCleanupProps,
 } from "./PullRequestBrowser.tsx";
 import { Badge } from "@/components/ui/badge";
 import { ListRow } from "./common/ListRow.tsx";
@@ -243,18 +244,26 @@ interface Props {
   pullRequestInventory: LoadState<PullRequestInventoryItem[]>;
   /** Retry that read, behind the browser's inline failure. */
   onReloadPullRequests: () => void;
+  /** Every retained Start review job, for the rows' status. */
+  pullRequestReviewJobs?: readonly PullRequestReviewJob[];
+  /** Retry a refused or failed Start review job from its row. */
+  onRetryPullRequestReviewJob?: (jobId: string) => void;
   /** When the shown inventory was read from the providers. */
   pullRequestsFetchedAt: number | undefined;
   /** An explicit provider refresh is running. */
   pullRequestsRefreshing: boolean;
   /** The Pull Requests bar's Refresh: read the providers now. */
   onRefreshPullRequests: () => void;
-  /** The cleanup queue's worktree half, under the pull requests. */
-  idleWorktrees?: IdleWorktreesProps | undefined;
+  /** The cleanup queue, under the pull requests. */
+  worktreeCleanup?: WorktreeCleanupProps | undefined;
   /** The pull request open in the detail route, for highlighting. */
   selectedPullRequest?: PullRequestTarget | null;
   /** Open one pull request's detail route. */
   onOpenPullRequest: (target: PullRequestTarget) => void;
+  /** A row's Review: open the draft and prepare its checkout. */
+  onReviewPullRequest?: ((item: PullRequestInventoryItem) => void) | undefined;
+  /** The row id whose review draft is staged ("Open review"). */
+  reviewingPullRequest?: string | null | undefined;
   /** Worktree id currently open in the detail route, for highlighting. */
   selectedWorktreeId?: string | null;
   selectedWorktreeFile?: SelectedWorktreeFile | undefined;
@@ -541,12 +550,16 @@ function SidebarImpl({
   onSetInboxPositions,
   pullRequestInventory,
   onReloadPullRequests,
+  pullRequestReviewJobs,
+  onRetryPullRequestReviewJob,
   pullRequestsFetchedAt,
   pullRequestsRefreshing,
   onRefreshPullRequests,
-  idleWorktrees,
+  worktreeCleanup,
   selectedPullRequest,
   onOpenPullRequest,
+  onReviewPullRequest,
+  reviewingPullRequest,
   selectedWorktreeId,
   selectedWorktreeFile,
   knowledgeEnabled = true,
@@ -840,8 +853,13 @@ function SidebarImpl({
     actions,
   });
 
+  // Desktop only, like every producer of the token. This effect also runs on
+  // MOUNT, and a phone mounts the browser afresh each time its screen opens:
+  // focusing the first row there scrolls it into view (WebKit honours that
+  // even for an off-screen row) and wipes out the position `useListScroll`
+  // has just restored.
   useEffect(() => {
-    if (focusToken === undefined || section !== "sessions") return;
+    if (mobile || focusToken === undefined || section !== "sessions") return;
     const container = containerRef.current;
     if (!container) return;
     // Prefer the active row so keyboard users land on what they were viewing.
@@ -851,7 +869,7 @@ function SidebarImpl({
     const target =
       active ?? container.querySelector<HTMLElement>("[data-session-row]");
     if (target) target.focus({ preventScroll: false });
-  }, [focusToken, section]);
+  }, [focusToken, section, mobile]);
 
   // Sections and actions are one flat, user-ordered row: same slot width, same
   // treatment. Only the handler differs, and only the assistant's label is dynamic.
@@ -861,13 +879,13 @@ function SidebarImpl({
     () => ({
       groupBy: prefs.pullRequestGroupBy,
       projectId: prefs.pullRequestProjectFilter,
-      reasons: prefs.pullRequestReasonFilter,
+      reasons: prefs.pullRequestShownReasons,
       hideDrafts: prefs.pullRequestHideDrafts,
     }),
     [
       prefs.pullRequestGroupBy,
       prefs.pullRequestProjectFilter,
-      prefs.pullRequestReasonFilter,
+      prefs.pullRequestShownReasons,
       prefs.pullRequestHideDrafts,
     ],
   );
@@ -881,7 +899,7 @@ function SidebarImpl({
           ? { pullRequestProjectFilter: patch.projectId }
           : {}),
         ...(patch.reasons !== undefined
-          ? { pullRequestReasonFilter: [...patch.reasons] }
+          ? { pullRequestShownReasons: [...patch.reasons] }
           : {}),
         ...(patch.hideDrafts !== undefined
           ? { pullRequestHideDrafts: patch.hideDrafts }
@@ -1068,8 +1086,13 @@ function SidebarImpl({
               // The host's call, as everywhere else: a phone screen gets
               // thumb-sized rows, the rail keeps its tight ones.
               density={browserRowDensity(mobile)}
-              idle={idleWorktrees}
+              cleanup={worktreeCleanup}
               listView={pullRequestListView}
+              onReview={onReviewPullRequest}
+              reviewing={reviewingPullRequest}
+              reviewJobs={pullRequestReviewJobs}
+              onRetryReviewJob={onRetryPullRequestReviewJob}
+              onOpenSession={onSelect}
             />
           ) : section === "schedules" ? (
             <SchedulesBrowser

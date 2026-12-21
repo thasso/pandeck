@@ -231,7 +231,42 @@ the two existing routes the edge already allows, `commits/{oid}/check-runs` and
 `commits/{oid}/status` with a lowercase commit and `per_page=100`; it adds no
 route. A GitHub CI Watch ([GitHub CI outcome](watches.md#github-ci-outcome))
 sends only these: `GET /user`, the pull request read when it follows one, and
-that check-runs and status pair.
+that check-runs and status pair. **Watch the resulting build**
+([Watches](watches.md#watch-the-resulting-build)) reads the merged pull request
+once while creating its Watch, never while polling the pinned commit. A GitHub
+review Watch
+([GitHub pull request reviews](watches.md#github-pull-request-reviews)) sends
+`GET /user`, the pull request read and the review list
+([Review evidence reads](pull-requests.md#review-evidence-reads)) on the same
+lane, through the `pulls/{number}/reviews` route the edge already allows; it
+adds no route. A pull request's inline review comment list
+([Review comment evidence reads](pull-requests.md#review-comment-evidence-reads))
+is read the same way on the same lane, through `pulls/{number}/comments`, the
+edge's one entry added for it (`pulls.reviewComments`); an edge without that
+entry refuses it and the read fails as unsupported, with no fallback to the
+local token. A GitHub review discussion Watch
+([GitHub review discussion replies](watches.md#github-review-discussion-replies))
+reads only that list, `GET /user` and the pull request on the same lane: one
+list per pull request group, shared across the discussions it follows. Its
+create and delivery need no other route, and it never writes to GitHub. The
+review discussion resolution reads
+([Review discussion resolution reads](pull-requests.md#review-discussion-resolution-reads))
+use the same lane and routes the edge already allows: the original-comment
+lookup as a `graphql.query` repository read and the state as the exact
+`graphql.reviewThread` document. They add no route, gateway policy or forwarded
+header. A discussion resolution Watch
+([GitHub review discussion resolution](watches.md#github-review-discussion-resolution))
+reads only these, `GET /user` and the pull request, and never writes to GitHub.
+The general comment reads
+([General comment evidence reads](pull-requests.md#general-comment-evidence-reads))
+use the same lane: the comment list as a `graphql.query` repository read, and
+the username lookup as the exact `graphql.watchUser` document, the edge's one
+entry added for them. An edge without that entry refuses the lookup, which fails
+as unsupported with no fallback to the local token; the comment list still works
+there. A pull request comment Watch
+([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
+only these, `GET /user` and the pull request, looks a username up only while it
+is proposed and created, and never writes to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

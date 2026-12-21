@@ -145,6 +145,16 @@ async function subscribedConnection(
 }
 
 /** Send exactly what a browser sends, through the same validator the socket uses. */
+/** The card's save: one path write per field. */
+function backgroundWorkWrites(
+  card: Record<string, unknown>,
+): { path: string; value: unknown }[] {
+  return Object.entries(card).map(([field, value]) => ({
+    path: `backgroundWork.${field}`,
+    value,
+  }));
+}
+
 async function send(
   connection: Connection,
   message: Record<string, unknown>,
@@ -310,7 +320,7 @@ test("an oversized id is refused before any effect and never echoed back", async
   assert.equal(JSON.stringify(sent).includes(huge), false);
 });
 
-test("the Background processes card round-trips through updateSettings", async () => {
+test("the Background processes card round-trips through writeSettings", async () => {
   const { getSettings } = await import("./settings.ts");
   const { BACKGROUND_WORK_SETTINGS_RANGES } = await import("@assistant/shared");
   const ranges = BACKGROUND_WORK_SETTINGS_RANGES;
@@ -344,8 +354,8 @@ test("the Background processes card round-trips through updateSettings", async (
   ]) {
     sent.length = 0;
     await send(connection, {
-      type: "updateSettings",
-      patch: { backgroundWork: card },
+      type: "writeSettings",
+      writes: backgroundWorkWrites(card),
     });
     // Durable, and echoed back verbatim: the card offers exactly what the
     // server stores, so nothing the UI can send comes back changed.
@@ -357,15 +367,13 @@ test("the Background processes card round-trips through updateSettings", async (
 
   // A hand-edited or older client's out-of-range card is CLAMPED, never stored.
   await send(connection, {
-    type: "updateSettings",
-    patch: {
-      backgroundWork: {
-        enabled: true,
-        ownerSessionCap: 9_999,
-        taskLifetimeMinutes: 0,
-        claudeEmptyHostGraceSeconds: -5,
-      },
-    },
+    type: "writeSettings",
+    writes: backgroundWorkWrites({
+      enabled: true,
+      ownerSessionCap: 9_999,
+      taskLifetimeMinutes: 0,
+      claudeEmptyHostGraceSeconds: -5,
+    }),
   });
   assert.deepEqual(getSettings().backgroundWork, {
     enabled: true,

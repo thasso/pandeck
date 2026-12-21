@@ -34,6 +34,7 @@ import {
   scanLogForCreatedWorktrees,
   type CreatedWorktreeClaim,
 } from "./worktreeCreateLogScan.ts";
+import { WorktreeBeingRemovedError } from "../db/worktreeAdmission.ts";
 
 export interface WorktreeCreatorBackfillSummary {
   /** Worktree rows, active or removed, that had no creator. */
@@ -116,7 +117,14 @@ export async function backfillWorktreeCreators(
       }
       const [sessionId] = sessionIds;
       if (sessionId === undefined) continue;
-      recordWorktreeCreator(sessionId, worktreeId, { source: "backfill" });
+      try {
+        recordWorktreeCreator(sessionId, worktreeId, { source: "backfill" });
+      } catch (err) {
+        // Being removed right now: a creator appearing after the removal's
+        // idle check is exactly what it must not see. Its history is lost.
+        if (err instanceof WorktreeBeingRemovedError) continue;
+        throw err;
+      }
       summary.linked += 1;
     }
   }

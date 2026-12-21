@@ -209,6 +209,22 @@ describe("useAssistant message arrivals on their object", () => {
     contextInfo: null,
   };
 
+  it("clears Coder activity on ready and accepts the replay if enabled", () => {
+    const message = {
+      type: "coderActivity",
+      status: {
+        busy: true,
+        reasons: { turns: 1, backgroundJobs: 0, monitors: 0, watches: 0 },
+        report: { state: "pending" },
+      },
+    } as const satisfies ServerMessage;
+    const configured = apply(message);
+    expect(configured.coderActivity).toEqual(message.status);
+    const ready = apply(readyMessage, configured);
+    expect(ready.coderActivity).toBeNull();
+    expect(apply(message, ready).coderActivity).toEqual(message.status);
+  });
+
   // Recovery WITHOUT a dismissal first: a stale "cannot be opened" note must
   // not stand over the chat that did open.
   it("retires the unavailable note when that session opens after all", () => {
@@ -744,72 +760,6 @@ describe("skills library reducer", () => {
       state,
     );
     expect(state.settings.skills).toEqual({ triage: "on" });
-  });
-
-  it("records a sent toggle map without letting it reach the controls", () => {
-    const state = reduceAssistantState(createInitialState(), {
-      kind: "skillTogglesSent",
-      requestId: "req-a",
-      skills: { notes: "on" },
-    });
-
-    // The base for the next write moves; what the checkbox reads does not.
-    expect(state.pendingSkillToggles).toEqual({
-      requestId: "req-a",
-      skills: { notes: "on" },
-    });
-    expect(state.settings.skills).toEqual({});
-  });
-
-  it("retires the pending base only on its OWN answer", () => {
-    const sent = reduceAssistantState(createInitialState(), {
-      kind: "skillTogglesSent",
-      requestId: "req-a",
-      skills: { notes: "on" },
-    });
-
-    // An echo names no request, so it cannot answer one: it may describe
-    // settings this write is already ahead of.
-    expect(
-      apply(
-        { type: "settings", settings: { ...sent.settings, skills: {} } },
-        sent,
-      ).pendingSkillToggles,
-    ).toEqual({ requestId: "req-a", skills: { notes: "on" } });
-
-    // Neither may an earlier write's answer, once a later write holds the base.
-    expect(
-      reduceAssistantState(sent, {
-        kind: "skillTogglesAnswered",
-        requestId: "req-older",
-      }),
-    ).toBe(sent);
-
-    expect(
-      reduceAssistantState(sent, {
-        kind: "skillTogglesAnswered",
-        requestId: "req-a",
-      }).pendingSkillToggles,
-    ).toBeNull();
-  });
-
-  it("drops the pending base when the socket goes", () => {
-    const sent = reduceAssistantState(createInitialState(), {
-      kind: "skillTogglesSent",
-      requestId: "req-a",
-      skills: { notes: "on" },
-    });
-
-    // A disconnect makes an in-flight write unknowable: the last echo is what
-    // the next one may build on, never a map that may never have arrived.
-    expect(
-      reduceAssistantState(sent, { kind: "status", connected: false })
-        .pendingSkillToggles,
-    ).toBeNull();
-    expect(
-      reduceAssistantState(sent, { kind: "status", connected: true })
-        .pendingSkillToggles,
-    ).toEqual({ requestId: "req-a", skills: { notes: "on" } });
   });
 });
 

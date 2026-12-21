@@ -96,6 +96,7 @@ test("the edge's tools offer the host's listing", () => {
       "jira_get_issue",
       "jira_search_issues",
       "jira_lookup",
+      "jira_download_attachment",
       "confluence_search",
       "confluence_get_page",
       "confluence_lookup",

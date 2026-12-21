@@ -3,6 +3,7 @@ import {
   type MeetArtifact,
 } from "./googleMeetArtifacts.ts";
 import { type GoogleReadContext, googleGetJson } from "./googleApi.ts";
+import { htmlToText } from "./googleAttachmentRead.ts";
 import {
   formatLocalDateTime,
   localDateOf,
@@ -125,6 +126,15 @@ export async function findCalendarMatchesForMeet({
     .slice(0, 5);
 }
 
+/**
+ * The Meet code `findMeetRecordsForCalendarEvent` looks up for a Calendar
+ * event, or null when it sends no request: no Meet code, or no start.
+ */
+export function meetLookupCode(event: AnyEvent): string | null {
+  const eventStart = event.start?.dateTime ?? event.start?.date;
+  return eventStart ? normalizeMeetCode(calendarMeetingCode(event)) : null;
+}
+
 export async function findMeetRecordsForCalendarEvent({
   ctx,
   event,
@@ -138,7 +148,7 @@ export async function findMeetRecordsForCalendarEvent({
   includeParticipantSessions?: boolean;
   includeArtifacts?: boolean;
 }): Promise<MeetRecordForCalendarEvent[]> {
-  const code = normalizeMeetCode(calendarMeetingCode(event));
+  const code = meetLookupCode(event);
   const eventStart = event.start?.dateTime ?? event.start?.date;
   const eventEnd = event.end?.dateTime ?? event.end?.date;
   if (!code || !eventStart) return [];
@@ -466,7 +476,7 @@ function normalizeCalendarMatch(
       ? markdownLink(event.summary ?? "(untitled)", event.htmlLink)
       : null,
     description: includeDescription
-      ? truncateText(stripHtml(event.description ?? ""), 2000)
+      ? htmlToText(event.description ?? "", 2000)
       : null,
     start,
     end,
@@ -653,25 +663,6 @@ function formatDuration(seconds: number | null): string | null {
   if (h > 0 && m > 0) return `${h}h ${m}m`;
   if (h > 0) return `${h}h`;
   return `${m}m`;
-}
-
-function stripHtml(value: string): string {
-  return value
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .trim();
-}
-
-function truncateText(value: string, maxLength: number): string {
-  if (value.length <= maxLength) return value;
-  return `${value.slice(0, maxLength)}…`;
 }
 
 function escapeFilterString(value: string): string {

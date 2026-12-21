@@ -7,10 +7,11 @@ import {
   type CredentialProfileSummary,
   type EntryLibraryList,
 } from "@assistant/shared";
+import { DEFAULT_PULL_REQUEST_REVIEW_SETTINGS } from "@assistant/shared/pullRequestReviewJobs";
 import { DEFAULT_SCHEDULE_SETTINGS } from "@assistant/shared/schedules";
 import type { UseMemory } from "../../src/hooks/useMemory.ts";
 import type { Prefs } from "../../src/hooks/usePrefs.ts";
-import { PULL_REQUEST_GROUP_IDS } from "../../src/lib/pullRequestInbox.ts";
+import { PULL_REQUEST_REASON_IDS } from "../../src/lib/pullRequestInbox.ts";
 import { DEFAULT_NAV_SLOTS } from "../../src/hooks/useSidebarSection.ts";
 import { ALL_PROJECT_FILTER } from "../../src/lib/backlogTreeModel.ts";
 import { ready } from "../../src/lib/loadState.ts";
@@ -78,6 +79,7 @@ export const settingsFixture: AppSettings = {
   sessionNaming: { ...agent, enabled: true },
   commitAgent: agent,
   prAgent: agent,
+  pullRequestReview: DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
   sessionStatus: { ...agent, thinkingLevel: "high" },
   promptRefinement: agent,
   pdfConversion: { ...agent, fallbackEnabled: true, timeoutMs: 120_000 },
@@ -240,6 +242,7 @@ export const settingsPrefs: Prefs = {
   headerUsage: true,
   headerHostMetrics: true,
   headerDiskBar: "fullest",
+  perfHudHotkey: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",
@@ -249,9 +252,9 @@ export const settingsPrefs: Prefs = {
   diffIgnoreWhitespace: true,
   diffWrap: false,
   diffExpandContext: false,
-  pullRequestGroupBy: "reason",
+  pullRequestGroupBy: "turn",
   pullRequestProjectFilter: null,
-  pullRequestReasonFilter: [...PULL_REQUEST_GROUP_IDS],
+  pullRequestShownReasons: [...PULL_REQUEST_REASON_IDS],
   pullRequestHideDrafts: false,
   projectGroupBy: "hierarchy",
   projectFilterId: null,

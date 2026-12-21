@@ -5,16 +5,15 @@ import type { Prefs } from "../../hooks/usePrefs.ts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DiffCommentBarProvider, type CommentActions } from "./comments.tsx";
 import { DiffSurface } from "./DiffSurface.tsx";
+import { FileSurface } from "./FileSurface.tsx";
 
 /**
  * What a re-render of the review page is allowed to cost the diff under it.
  *
  * Pierre's render effect has no dependency array: it runs on every render of its
  * React wrapper and compares the `options`, file and annotation objects it was
- * handed BY IDENTITY, rebuilding the surface when any of them is new. That DOM
- * holds the hover gutter — the "+" that opens a comment — so a fresh object here
- * makes the affordance under the reader's pointer blink out and come back, and
- * re-runs the highlight for the whole file.
+ * handed BY IDENTITY, rebuilding the code DOM and re-running highlighting when
+ * any of them is new.
  *
  * Our callers all build those objects inline, under pages that re-render on
  * every socket broadcast, so the counts below are the contract: a parent render
@@ -22,24 +21,17 @@ import { DiffSurface } from "./DiffSurface.tsx";
  * durations — a regression here means work came back.
  */
 
-const pierreProps = vi.hoisted(() => ({
-  renders: 0,
-  options: [] as unknown[],
-  oldFile: [] as unknown[],
-  newFile: [] as unknown[],
-  lineAnnotations: [] as unknown[],
-}));
+const pierreProps: Record<string, unknown>[] = [];
+
+function recordPierreProps(props: Record<string, unknown>) {
+  pierreProps.push(props);
+  return null;
+}
 
 vi.mock("@pierre/diffs/react", () => ({
+  File: recordPierreProps,
   FileDiff: () => null,
-  MultiFileDiff: (props: Record<string, unknown>) => {
-    pierreProps.renders += 1;
-    pierreProps.options.push(props.options);
-    pierreProps.oldFile.push(props.oldFile);
-    pierreProps.newFile.push(props.newFile);
-    pierreProps.lineAnnotations.push(props.lineAnnotations);
-    return null;
-  },
+  MultiFileDiff: recordPierreProps,
 }));
 
 vi.mock("./DiffWorkerProvider.tsx", () => ({
@@ -60,11 +52,7 @@ let container: HTMLDivElement;
 let reactRoot: Root;
 
 beforeEach(() => {
-  pierreProps.renders = 0;
-  pierreProps.options = [];
-  pierreProps.oldFile = [];
-  pierreProps.newFile = [];
-  pierreProps.lineAnnotations = [];
+  pierreProps.length = 0;
   container = document.createElement("div");
   document.body.append(container);
   reactRoot = createRoot(container);
@@ -88,44 +76,64 @@ const NO_COMMENTS: never[] = [];
  * built inline in the host's render, and the host re-renders for reasons of its
  * own (a broadcast).
  */
-function Host({ onBump }: { onBump: (bump: () => void) => void }) {
+function Host({
+  kind,
+  onBump,
+}: {
+  kind: "diff" | "file";
+  onBump: (bump: () => void) => void;
+}) {
   const [tick, setTick] = useState(0);
   onBump(() => setTick((value) => value + 1));
   return (
     <DiffCommentBarProvider pendingCount={0} onSubmitReview={() => {}}>
       <div data-tick={tick}>
-        <DiffSurface
-          prefs={PREFS}
-          patch="diff"
-          oldFile={{ name: "a.ts", contents: "one\ntwo\n" }}
-          newFile={{ name: "a.ts", contents: "one\ntwo\nthree\n" }}
-          cacheKey="k1"
-          comments={{
-            comments: NO_COMMENTS,
-            path: "a.ts",
-            actions: ACTIONS,
-          }}
-        />
+        {kind === "diff" ? (
+          <DiffSurface
+            prefs={PREFS}
+            patch="diff"
+            oldFile={{ name: "a.ts", contents: "one\ntwo\n" }}
+            newFile={{ name: "a.ts", contents: "one\ntwo\nthree\n" }}
+            cacheKey="k1"
+            comments={{ comments: NO_COMMENTS, path: "a.ts", actions: ACTIONS }}
+          />
+        ) : (
+          <FileSurface
+            prefs={PREFS}
+            name="a.ts"
+            contents="one\ntwo\nthree\n"
+            cacheKey="k1"
+            comments={{ comments: NO_COMMENTS, path: "a.ts", actions: ACTIONS }}
+          />
+        )}
       </div>
     </DiffCommentBarProvider>
   );
 }
 
-it("hands pierre the same objects across a parent re-render", async () => {
-  let bump = () => {};
-  await act(async () =>
-    reactRoot.render(<Host onBump={(next) => (bump = next)} />),
-  );
-  const afterMount = pierreProps.renders;
+it.each(["diff", "file"] as const)(
+  "keeps %s identities across a parent re-render",
+  async (kind) => {
+    let bump = () => {};
+    await act(async () =>
+      reactRoot.render(<Host kind={kind} onBump={(next) => (bump = next)} />),
+    );
+    const afterMount = pierreProps.length;
 
-  await act(async () => bump());
-  await act(async () => bump());
+    await act(async () => bump());
+    await act(async () => bump());
 
-  // The wrapper re-renders with the host (nothing memoizes it), but everything
-  // pierre compares must be the object it already holds.
-  expect(pierreProps.renders).toBe(afterMount + 2);
-  expect(new Set(pierreProps.options).size).toBe(1);
-  expect(new Set(pierreProps.oldFile).size).toBe(1);
-  expect(new Set(pierreProps.newFile).size).toBe(1);
-  expect(new Set(pierreProps.lineAnnotations).size).toBe(1);
-});
+    // The wrapper re-renders with the host (nothing memoizes it), but everything
+    // pierre compares must be the object it already holds.
+    expect(pierreProps).toHaveLength(afterMount + 2);
+    const propNames = [
+      "options",
+      "lineAnnotations",
+      ...(kind === "diff" ? ["oldFile", "newFile"] : ["file"]),
+    ];
+    for (const name of propNames) {
+      expect(pierreProps[0]?.[name]).toBeDefined();
+      expect(new Set(pierreProps.map((props) => props[name])).size).toBe(1);
+    }
+  },
+);

@@ -9,6 +9,7 @@ import {
   GATEWAY_UI_SLACK_CONNECT_CODES,
   type GatewayUiAtlassianConnectCode,
   type GatewayUiAtlassianSetRequest,
+  type GatewayUiCompatSaveRequest,
   type GatewayUiGithubConnectCode,
   type GatewayUiGithubPat,
   type GatewayUiGoogleConnectCode,
@@ -49,12 +50,14 @@ import {
   revokeMcpConnection,
   describeMcpAuthorization,
   decideMcpAuthorization,
+  discoverCompatModels,
   lookupEnrollment,
   mintMcpToken,
   openPandeck,
   removeAccount,
   revokeClient,
   revokeMcpToken,
+  saveCompatAccount,
   setApiKey,
   setAtlassian,
   setForgejo,
@@ -64,6 +67,7 @@ import {
   startGithubConnect,
   startGoogleConnect,
   startSlackConnect,
+  GatewayApiError,
 } from "./gatewayApi.ts";
 import {
   GatewayEnrollApproval,
@@ -449,11 +453,33 @@ export function GatewayApp({
     revokeMcpToken: (clientId: string) => thenReload(revokeMcpToken(clientId)),
     reload: reloadClients,
   };
+  // Every answer reloads the list once, a refusal or an unconfirmed save
+  // too: the page shows what the gateway holds, never a guess. The one
+  // exception is a discovery refused as `unknown_account` (Task-1617 R7):
+  // that row stays, with its text, until the page or another action reloads.
   const remove = useCallback(
-    async (accountId: string) => {
-      await removeAccount(accountId);
-      reloadAccounts();
-    },
+    (accountId: string) => removeAccount(accountId).finally(reloadAccounts),
+    [reloadAccounts],
+  );
+  const saveCompat = useCallback(
+    (request: GatewayUiCompatSaveRequest) =>
+      saveCompatAccount(request).finally(reloadAccounts),
+    [reloadAccounts],
+  );
+  const discoverCompat = useCallback(
+    (accountId: string) =>
+      discoverCompatModels(accountId).then(
+        (answer) => {
+          reloadAccounts();
+          return answer;
+        },
+        (err: unknown) => {
+          const gone =
+            err instanceof GatewayApiError && err.code === "unknown_account";
+          if (!gone) reloadAccounts();
+          throw err;
+        },
+      ),
     [reloadAccounts],
   );
 
@@ -509,7 +535,7 @@ export function GatewayApp({
         state={page}
         onSignOut={signOut}
         signingOut={signingOut}
-        accounts={{ accounts, login, remove }}
+        accounts={{ accounts, login, remove, saveCompat, discoverCompat }}
         pandeck={
           page.kind === "signedIn"
             ? { open: () => openPandeck({ userId: page.me.userId }) }

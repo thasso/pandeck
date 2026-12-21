@@ -14,11 +14,10 @@ import { shownAnchorRange } from "../../lib/documentRange.ts";
 import { CollapsibleOutput } from "./CollapsibleOutput";
 import { InlineCopyButton } from "./CopyButton";
 import {
-  hasCachedHighlight,
-  highlightToHast,
   languageFromFilename,
   resolveHighlighterLanguage,
-} from "./highlighter";
+} from "./codeLanguage.ts";
+import type { highlightToHast } from "./highlighter.ts";
 import { useHighlighterLanguage } from "./useHighlighterLanguage";
 
 export interface CodeBlockProps extends Omit<
@@ -67,6 +66,14 @@ export interface CodeBlockProps extends Omit<
 
 function cx(...classes: Array<string | false | undefined>): string {
   return classes.filter(Boolean).join(" ");
+}
+
+function anchorClass(first: boolean, last: boolean): string {
+  return cx(
+    "cb-anchored",
+    first && "cb-anchored-start",
+    last && "cb-anchored-end",
+  );
 }
 
 /** Run `task` when the browser is idle; `setTimeout` where idle callbacks are unsupported (Safari). */
@@ -133,12 +140,7 @@ function markAnchoredLines(
           ...element.properties,
           // The range is ONE marked region: only its ends are rounded, so the
           // rows in between read as a continuous band (`index.css`).
-          class: [
-            ...classes,
-            "cb-anchored",
-            ...(number === from ? ["cb-anchored-start"] : []),
-            ...(number === to ? ["cb-anchored-end"] : []),
-          ].join(" "),
+          class: cx(...classes, anchorClass(number === from, number === to)),
           "data-source-line-start": number,
           "data-source-line-end": number,
         },
@@ -179,10 +181,9 @@ function PlainCode({
       <span
         // One span for the part of the region this window holds, so an end the
         // reader has not revealed yet is left open rather than rounded here.
-        className={cx(
-          "cb-anchored",
-          startLine + first === from && "cb-anchored-start",
-          startLine + last === to && "cb-anchored-end",
+        className={anchorClass(
+          startLine + first === from,
+          startLine + last === to,
         )}
         data-source-line-start={startLine + first}
         data-source-line-end={startLine + last}
@@ -192,6 +193,43 @@ function PlainCode({
       {tail.length > 0 ? `\n${tail.join("\n")}` : null}
     </>
   );
+}
+
+/** Match Shiki's line spans and literal newlines so the gutter and source offsets don't move. */
+function NumberedPlainCode({
+  code,
+  startLine,
+  anchorFrom,
+  anchorTo,
+}: {
+  code: string;
+  startLine: number;
+  anchorFrom?: number | undefined;
+  anchorTo?: number | undefined;
+}) {
+  return code.split("\n").map((text, index) => {
+    const line = startLine + index;
+    const marked =
+      anchorFrom !== undefined &&
+      anchorTo !== undefined &&
+      line >= anchorFrom &&
+      line <= anchorTo;
+    return (
+      <Fragment key={line}>
+        {index > 0 ? "\n" : null}
+        <span
+          className={cx(
+            "line",
+            marked && anchorClass(line === anchorFrom, line === anchorTo),
+          )}
+          data-source-line-start={marked ? line : undefined}
+          data-source-line-end={marked ? line : undefined}
+        >
+          {text}
+        </span>
+      </Fragment>
+    );
+  });
 }
 
 function HighlightedCode({
@@ -211,7 +249,7 @@ function HighlightedCode({
   anchorFrom?: number | undefined;
   anchorTo?: number | undefined;
 }) {
-  const highlighted = useHighlighterLanguage(language);
+  const highlighter = useHighlighterLanguage(language);
   // First paint is un-highlighted, then the highlight lands in an idle slot: a
   // batch of blocks entering the viewport together (expand-all, a fast scroll)
   // must not spend seconds tokenizing before the browser paints anything. The
@@ -220,57 +258,32 @@ function HighlightedCode({
   // deferral entirely, so re-expanding a block never flashes.
   const key = `${language ?? ""}\u0000${code}`;
   const cached = Boolean(
-    highlighted && language && hasCachedHighlight(code, language),
+    highlighter && language && highlighter.hasCachedHighlight(code, language),
   );
   const [readyKey, setReadyKey] = useState<string | null>(cached ? key : null);
   const ready = cached || readyKey === key;
 
   useEffect(() => {
-    if (ready || !highlighted || !language) return;
+    if (ready || !highlighter || !language) return;
     return scheduleIdle(() => setReadyKey(key));
-  }, [ready, highlighted, language, key]);
+  }, [ready, highlighter, language, key]);
 
   // Both the highlight (memoized in `highlighter.ts`) and this hast → JSX
   // conversion are pure in (code, language); keep them off every unrelated
   // re-render of a mounted block. Computed before the fallback branch so the
   // hook order stays stable while a grammar loads.
   const element = useMemo(() => {
-    if (!ready || !highlighted || !language) return null;
-    const tree = highlightToHast(code, language);
+    if (!ready || !highlighter || !language) return null;
+    const tree = highlighter.highlightToHast(code, language);
     const marked =
       anchorFrom !== undefined && anchorTo !== undefined
         ? markAnchoredLines(tree, startLine, anchorFrom, anchorTo)
         : tree;
-    return toJsxRuntime(marked, { Fragment, jsx, jsxs });
-  }, [code, language, highlighted, ready, anchorFrom, anchorTo, startLine]);
-  // Plaintext fallback: render the code as-is (escaped by React) in a Shiki-
-  // styled shell so the background/padding still match highlighted blocks.
-  if (element === null) {
-    return (
-      <div className={cx(wrap && "cb-wrap")} data-code-first-line={startLine}>
-        <pre
-          className={cx(
-            "shiki",
-            wrap ? "whitespace-pre-wrap" : "overflow-x-auto whitespace-pre",
-          )}
-        >
-          <code>
-            {anchorFrom !== undefined && anchorTo !== undefined ? (
-              <PlainCode
-                code={code}
-                from={anchorFrom}
-                to={anchorTo}
-                startLine={startLine}
-              />
-            ) : (
-              code
-            )}
-          </code>
-        </pre>
-      </div>
-    );
-  }
-  // The gutter is a CSS counter on Shiki's `.line` spans; `--cb-line-start`
+    // Convert Shiki's <pre>, not its root fragment, so the scroll element
+    // stays mounted when the highlight replaces the plaintext children.
+    return toJsxRuntime(marked.children[0] ?? marked, { Fragment, jsx, jsxs });
+  }, [code, language, highlighter, ready, anchorFrom, anchorTo, startLine]);
+  // Both renderers use `.line` spans for the gutter; `--cb-line-start`
   // offsets it so an excerpt keeps the file's own numbering.
   return (
     <div
@@ -284,7 +297,29 @@ function HighlightedCode({
           : undefined
       }
     >
-      {element}
+      {element ?? (
+        <pre className="shiki">
+          <code>
+            {showLineNumbers ? (
+              <NumberedPlainCode
+                code={code}
+                startLine={startLine}
+                anchorFrom={anchorFrom}
+                anchorTo={anchorTo}
+              />
+            ) : anchorFrom !== undefined && anchorTo !== undefined ? (
+              <PlainCode
+                code={code}
+                from={anchorFrom}
+                to={anchorTo}
+                startLine={startLine}
+              />
+            ) : (
+              code
+            )}
+          </code>
+        </pre>
+      )}
     </div>
   );
 }

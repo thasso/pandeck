@@ -151,6 +151,89 @@ Together those take a cold open of the heaviest session in this data set from
 is reading and parsing the log file itself (~5ms/MB; the median session's log is
 0.29 MB and the p99 is 5.35 MB); a session already resident answers in ~40ms.
 
+## Live append delivery
+
+A live `entryAppended` projects `timelineDelta` rows on the first viewer's
+request, after that viewer flushes its pending frames. Other viewers reuse those
+read-only rows while delivering the same append against the same log state. Each
+viewer still flushes its own frames and builds its own envelope. An unwatched
+append does no delta projection.
+
+The runtime holds the rows only during synchronous delivery. If a viewer
+reenters the runtime and adds to the log, the next viewer projects against the
+new state. The raw entry count catches every adoption, including bookkeeping
+rows such as provider bindings that do not emit an append event of their own.
+Snapshots and live body subscriptions do not use this reuse path.
+
+The first delta for a resident log builds an in-memory lookup over its raw
+entries. Later deltas catch up from a cursor, visiting only newly adopted rows.
+Load, append and fork copy do not update this index themselves. It holds entry
+and body references, not copies, and applies card policy only to tools the
+requested rows use. Snapshots still use the full projector.
+
+A result can correct the nearest preceding assistant that declares its call. The
+lazy bodies for both rows still use the last call with that tool ID anywhere in
+the log, even if it came after the result. Reusing a tool ID can invalidate the
+input-retention decision and require checking that ID's previous results.
+Duplicate entry IDs use the scan path to keep its first-match selection and
+ordered output.
+
+## Timeline cache replies
+
+A view requested by the socket URL, `loadSession` or `openPermanentAssistant`
+may offer a cached timeline range. A `snapshot` that accepts the offer echoes it
+as `timelineBase` and sends the entries after that range. A snapshot that
+rejects a non-empty offer echoes its exact descriptor as `timelineRejectedBase`
+and sends a standalone window. The two fields are mutually exclusive. A snapshot
+without an offer, or answering the empty recovery descriptor, has neither. The
+empty descriptor still forces a reattach if the session is already viewed, but
+starts with the same bounded body projection as an open without an offer. The
+startup snapshot on the URL path still precedes `ready`.
+
+The rejected descriptor only releases the matching offer for that session. It is
+never part of the window's splice or validation. The separate `timelineCache`
+descriptor still describes the range that the browser renders.
+
+## Durable body reuse in the browser
+
+Each `useAssistant` instance reuses successful `loadTimelineBlock` replies by
+session, entry, block index and kind. It keeps at most 8 MiB of accounted
+payload and 1,024 entries. New replies and cache hits move to the most recently
+used end; presence checks do not. A reply that cannot fit still hydrates the
+viewed row and does not evict other replies. An evicted lazy ref can load again
+when the session is reopened.
+
+The estimate charges four bytes per UTF-16 code unit in strings and object keys,
+plus fixed charges for scalar values, containers and their slots. It walks
+parsed inputs once on admission without serializing them; excessively deep
+inputs skip reuse. The cap is not a browser heap limit. It does not count cache
+keys or runtime overhead, nor does it bound reducer-held hydrated rows, timeline
+records, live streams or in-flight frames. Eviction does not remove bodies
+already rendered in the current view.
+
+## Tool card bodies
+
+`ToolResult.cardPayload` is serialized JSON for the browser, never model
+context. It's separate from the tool's output text. The runtime projects a
+payload up to 16 KiB (UTF-8) inline in `toolEnded`, live snapshots and durable
+results. Larger live payloads travel as a `toolCardPayload` ref. A card that
+needs it subscribes with `setLiveBodySubscriptions` and gets one `replace`.
+
+The runtime appends the payload with the tool result at `messageCompleted`.
+Afterward, `timelineDelta`, reload, resync and fork read the same durable entry.
+A large durable payload arrives as a `cardPayloadLazy` ref and the card requests
+it via `loadTimelineBlock(entryId, 0, "toolCardPayload")`. Inline bytes count
+against the window budget; for lazy bodies only the ref counts. The browser
+keeps a hydrated live payload only if its body hash matches the durable ref.
+Otherwise it loads from storage. The card shows the standard loading or error
+state while the referenced payload is missing; it does not parse the model
+output in its place.
+
+Abort preserves completed tool results with their payloads. A process crash
+before `messageCompleted` can leave no tool-result entry at all. Old results
+without a payload can still draw cards from output. A `cardShown: true` digest
+without a payload stays a generic tool body rather than drawing an empty card.
+
 ## What a coordinator costs
 
 A session that spawned siblings pays for what they SAY, not for how many there

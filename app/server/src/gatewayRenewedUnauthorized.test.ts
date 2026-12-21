@@ -6,13 +6,35 @@
  * sibling: a renewal answered `invalid_grant` is the gateway's needs-login.
  * Every upstream and token host is a fake; `fetch` answers anything off
  * loopback itself.
+ *
+ * Each test runs its own link and gateway, and closes them after it. The close
+ * aborts and awaits every renewal still in flight. Without it, the first
+ * test's forced renewal could reach a token host after the sibling had turned
+ * it to `invalid_grant` and leave a third needs-login. Checks wait for the
+ * renewal outcomes the gateway logs, never for elapsed time.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
-import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 
 vi.mock("./accountHealth.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./accountHealth.ts")>();
@@ -90,7 +112,8 @@ const unauthorized = (
     }),
   );
 };
-const claudeRenewal = rotatingClaudeTokens(CLAUDE_RENEWED);
+/** Issues `-access-1`, `-access-2`, …; a fresh one for each test. */
+let claudeRenewal = rotatingClaudeTokens(CLAUDE_RENEWED);
 const upstreams = await startFakeUpstreams({
   claude: unauthorized,
   codex: unauthorized,
@@ -111,38 +134,76 @@ health.initializeAccountHealth({
   subscribeDeleted: profiles.subscribeCredentialProfileDeleted,
 });
 
-const stateRoot = mkdtempSync(join(tmpdir(), "renewed401"));
-const lines: string[] = [];
-const link = startGatewayLink({
-  stateDir: join(stateRoot, "state"),
-  port: 0,
-  log: (line) => lines.push(line),
-  upstreams: upstreams.overrides,
-  claudeTokenEndpoint: upstreams.tokenEndpoint,
-  renewCodex: renewCodexCredential,
-});
-/** Every status the link reported, in order. */
-const reported: [string, boolean][] = [];
-link.onCredentialStatus((id, needsLogin) => reported.push([id, needsLogin]));
+let link: ReturnType<typeof startGatewayLink>;
+let stateRoot = "";
+/** Every line this test's gateway logged. */
+let lines: string[] = [];
+/** Each re-checks the lines whenever one is logged. */
+const lineWaiters = new Set<() => void>();
+/** Every status this test's link reported, in order. */
+let reported: [string, boolean][] = [];
 let unfollow: () => void = () => {};
 
-beforeAll(async () => {
-  assert.equal(await link.ready, true, lines.join("\n"));
+beforeEach(async () => {
+  renews = true;
+  codexRenewals = 0;
+  claudeRenewal = rotatingClaudeTokens(CLAUDE_RENEWED);
+  upstreams.reset();
+  bearers.length = 0;
+  push.mockClear();
+  resetUsageCacheForTests();
+  const logged: string[] = (lines = []);
+  const statuses: [string, boolean][] = (reported = []);
+  stateRoot = mkdtempSync(join(tmpdir(), "renewed401"));
+  link = startGatewayLink({
+    stateDir: join(stateRoot, "state"),
+    port: 0,
+    log: (line) => {
+      logged.push(line);
+      for (const wake of [...lineWaiters]) wake();
+    },
+    upstreams: upstreams.overrides,
+    claudeTokenEndpoint: upstreams.tokenEndpoint,
+    renewCodex: renewCodexCredential,
+  });
+  link.onCredentialStatus((id, needsLogin) => statuses.push([id, needsLogin]));
+  assert.equal(await link.ready, true, logged.join("\n"));
   unfollow = followGatewayCredentialStatuses(link);
 });
-afterEach(() => {
-  resetUsageCacheForTests();
-  push.mockClear();
-  bearers.length = 0;
-  reported.length = 0;
-});
-afterAll(async () => {
+afterEach(async () => {
   unfollow();
+  // Aborts and awaits the renewals in flight, each settled in its lane.
   await link.close();
-  await upstreams.close();
-  vi.unstubAllGlobals();
+  lineWaiters.clear();
+  resetUsageCacheForTests();
   rmSync(stateRoot, { recursive: true, force: true });
 });
+afterAll(async () => {
+  await upstreams.close();
+  vi.unstubAllGlobals();
+});
+
+/** The renewal outcomes this test's gateway logged for a profile, in order. */
+function renewalOutcomes(profileId: string): string[] {
+  const prefix = `renewal ${profileId} `;
+  return lines.flatMap((line) =>
+    line.startsWith(prefix) ? [line.slice(line.indexOf(": ") + 2)] : [],
+  );
+}
+
+/** Resolves once the gateway has logged `count` renewal outcomes for a profile. */
+function renewalsSettled(profileId: string, count: number): Promise<string[]> {
+  return new Promise((resolve) => {
+    const check = (): void => {
+      const outcomes = renewalOutcomes(profileId);
+      if (outcomes.length < count) return;
+      lineWaiters.delete(check);
+      resolve(outcomes);
+    };
+    lineWaiters.add(check);
+    check();
+  });
+}
 
 const EXPIRED = Date.now() - 3_600_000;
 
@@ -216,10 +277,15 @@ async function codexOneShot(profileId: string): Promise<string> {
 const state = (id: string) => health.readAccountHealth(id, true).state;
 
 test("1368 AC17: a 401 on a renewed token is transient for both usage providers and the pi engine", async () => {
-  renews = true;
   const claude = claudeAccount("AC17 Claude");
   const codex = codexAccount("AC17 Codex");
-  const before = [statSync(claude.file).ino, statSync(codex.file).ino];
+  // Each original file stays open, so no later save can be handed its inode:
+  // two renames in a row may otherwise end on the inode they started from.
+  const originals = [claude, codex].map(({ file }) => {
+    const fd = openSync(file, "r");
+    onTestFinished(() => closeSync(fd));
+    return { fd, text: readFileSync(file, "utf8") };
+  });
   const usageFailure = vi.mocked(health.reportAccountUsageFailure);
   usageFailure.mockClear();
 
@@ -233,19 +299,37 @@ test("1368 AC17: a 401 on a renewed token is transient for both usage providers 
     readUsageSnapshot(codex.id, "openai-codex", { force: true }),
     { message: "OpenAI usage request failed (HTTP 401)." },
   );
-  // The renewals came first: each file was renamed in, and no upstream ever
-  // saw a token but a renewed one.
-  assert.ok(upstreams.platform.length >= 1, "Claude renewed");
-  assert.ok(codexRenewals >= 1, "Codex renewed");
-  assert.notEqual(statSync(claude.file).ino, before[0]);
-  assert.notEqual(statSync(codex.file).ino, before[1]);
-  assert.ok(bearers.length >= 2, "both upstreams were asked");
-  for (const bearer of bearers)
-    assert.ok(
-      bearer.startsWith(`Bearer ${CLAUDE_RENEWED}-access-`) ||
-        isRenewedCodex(bearer),
-      `a renewed token: ${bearer.slice(0, 24)}`,
+  // Each request waited for its renewal; the upstream 401 then forced one
+  // more of the token it rejected (`gateway/renewal.ts`). Both have settled
+  // before anything below is read.
+  for (const id of [claude.id, codex.id])
+    assert.deepEqual(
+      await renewalsSettled(id, 2),
+      ["renewed", "renewed"],
+      `${id} renewed, then renewed on the 401`,
     );
+  assert.equal(upstreams.platform.length, 2, "Claude's token host, twice");
+  assert.equal(codexRenewals, 2, "Codex's token host, twice");
+  // Each save renamed a new file in: the original is unlinked, unchanged,
+  // and the file holds the last token renewed.
+  for (const [index, file] of [claude.file, codex.file].entries()) {
+    const original = originals[index]!;
+    const held = fstatSync(original.fd);
+    assert.equal(held.nlink, 0, `${file} was replaced, never rewritten`);
+    assert.notEqual(statSync(file).ino, held.ino);
+    assert.equal(readFileSync(original.fd, "utf8"), original.text);
+  }
+  assert.equal(claudeAccessToken(claude.file), `${CLAUDE_RENEWED}-access-2`);
+  assert.equal(codexAccessTag(codex.file), `${CODEX_RENEWED}-2`);
+  // No upstream ever saw a token but a renewed one: each the first renewal's.
+  assert.ok(
+    bearers[0]?.startsWith("Bearer "),
+    "Claude bearer uses Bearer scheme",
+  );
+  assert.deepEqual(bearers.map(bearerTag), [
+    `${CLAUDE_RENEWED}-access-1`,
+    `${CODEX_RENEWED}-1`,
+  ]);
   assert.ok(
     usageFailure.mock.calls.some(
       ([id, text]) =>
@@ -254,16 +338,21 @@ test("1368 AC17: a 401 on a renewed token is transient for both usage providers 
     "Claude's failure reached health",
   );
 
-  // The pi engine on the same 401, reported as a run's failure is.
+  // The pi engine on the same 401, reported as a run's failure is; it
+  // spends the token the forced renewal saved.
   const text = await codexOneShot(codex.id);
+  assert.equal(bearerTag(bearers.at(-1) ?? ""), `${CODEX_RENEWED}-2`);
   const facts = runFailureFacts(
     analyzeProviderError(text, { provider: "openai-codex", statusCode: 401 }),
   );
   health.reportAccountRunFailure(codex.id, facts, "openai-codex");
   assert.equal(loginEnded(facts, true), false);
 
-  for (const id of [claude.id, codex.id])
+  for (const id of [claude.id, codex.id]) {
     assert.notEqual(state(id), "needs-login", `${id} is not needs-login`);
+    // The one-shot's 401 forced none: one forced renewal per 5 min.
+    assert.deepEqual(renewalOutcomes(id), ["renewed", "renewed"]);
+  }
   assert.equal(push.mock.calls.length, 0);
   assert.deepEqual(
     reported.filter(([, needsLogin]) => needsLogin),
@@ -273,19 +362,41 @@ test("1368 AC17: a 401 on a renewed token is transient for both usage providers 
   assert.deepEqual(link.needsLoginProfiles(), []);
 });
 
-/** Whether a Codex bearer is one the fake token host issued. */
-function isRenewedCodex(bearer: string): boolean {
-  const payload = bearer.replace(/^Bearer /, "").split(".")[1] ?? "";
+/** What a bearer names: a Claude access token, or a Codex JWT's tag. */
+function bearerTag(bearer: string): string {
+  const token = bearer.replace(/^Bearer /, "");
+  return jwtTag(token) ?? token;
+}
+
+function jwtTag(token: string): string | undefined {
+  const payload = token.split(".")[1];
+  if (payload === undefined) return undefined;
   try {
-    const tag = (
+    return (
       JSON.parse(Buffer.from(payload, "base64url").toString()) as {
         tag?: string;
       }
     ).tag;
-    return tag?.startsWith(`${CODEX_RENEWED}-`) === true;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function claudeAccessToken(file: string): string | undefined {
+  return (
+    JSON.parse(readFileSync(file, "utf8")) as {
+      claudeAiOauth?: { accessToken?: string };
+    }
+  ).claudeAiOauth?.accessToken;
+}
+
+function codexAccessTag(file: string): string | undefined {
+  const access = (
+    JSON.parse(readFileSync(file, "utf8")) as {
+      "openai-codex"?: { access?: string };
+    }
+  )["openai-codex"]?.access;
+  return access === undefined ? undefined : jwtTag(access);
 }
 
 test("1368 AC17 sibling: a renewal answered invalid_grant is the gateway's needs-login", async () => {

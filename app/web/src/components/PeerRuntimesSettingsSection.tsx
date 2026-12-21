@@ -46,6 +46,7 @@ import {
   type AppSettings,
   type PeerRuntimeRelativeCost,
   type PeerSpawnRuntime,
+  type SettingsWrite,
 } from "@assistant/shared";
 import {
   AgentModelFields,
@@ -57,6 +58,32 @@ import {
   type SlotModelOption,
 } from "../lib/credentialProfiles.ts";
 import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
+
+/** The fields a row edit other than its model writes, one at a time. */
+type PeerRuntimeMetadataPatch = Partial<
+  Pick<PeerSpawnRuntime, "name" | "relativeCost" | "description" | "enabled">
+>;
+
+/**
+ * The row write for a model change: provider, model, account pin (`""` for
+ * Automatic) and thinking level together, exactly as
+ * {@link applyModelSlotChange} leaves them on `row`.
+ */
+function peerModelTuple(
+  row: PeerSpawnRuntime,
+  change: ModelSlotChange,
+): Pick<
+  PeerSpawnRuntime,
+  "provider" | "modelId" | "credentialProfileId" | "thinkingLevel"
+> {
+  const next = applyModelSlotChange(row, change);
+  return {
+    provider: next.provider,
+    modelId: next.modelId,
+    credentialProfileId: next.credentialProfileId ?? "",
+    thinkingLevel: next.thinkingLevel,
+  };
+}
 
 /** Ids are generated here and never reused: an agent addresses a row by id. */
 function newRuntimeId(): string {
@@ -76,11 +103,16 @@ const COST_LABEL: Record<PeerRuntimeRelativeCost, string> = {
 export function PeerRuntimesSettingsSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
 }: {
   models: SlotModelOption[];
   settings: AppSettings;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  /**
+   * Every save: the peer-prompt limits each as its own leaf, and the roster
+   * one row by id (Task-1661), so a stale copy never restores another
+   * window's row.
+   */
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const rows = settings.peerSpawnRuntimes;
   // A new row is appended, so on a roster of any size it lands below the fold
@@ -97,43 +129,41 @@ export function PeerRuntimesSettingsSection({
   );
   const noModels = firstAvailable === undefined;
 
-  const save = (next: PeerSpawnRuntime[]) =>
-    onUpdate({ peerSpawnRuntimes: next });
+  /** One row write: a complete row, some of its fields, or null to remove. */
+  const saveRow = (id: string, value: Partial<PeerSpawnRuntime> | null) =>
+    onWrite([{ path: "peerSpawnRuntimes", key: id, value }]);
 
   const addRuntime = () => {
     const first = firstAvailable;
     const id = newRuntimeId();
     setAddedId(id);
-    save([
-      ...rows,
-      {
-        id,
-        relativeCost: "unknown",
-        ...(first && !isAutomaticModelOption(first)
-          ? { credentialProfileId: first.credentialProfileId }
-          : {}),
-        provider: first?.provider ?? "",
-        modelId: first?.id ?? "",
-        thinkingLevel: "medium",
-        enabled: true,
-      },
-    ]);
+    saveRow(id, {
+      id,
+      relativeCost: "unknown",
+      ...(first && !isAutomaticModelOption(first)
+        ? { credentialProfileId: first.credentialProfileId }
+        : {}),
+      provider: first?.provider ?? "",
+      modelId: first?.id ?? "",
+      thinkingLevel: "medium",
+      enabled: true,
+    });
   };
 
-  const updateRuntime = (id: string, patch: Partial<PeerSpawnRuntime>) =>
-    save(rows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  // One metadata field per edit: a stale window never reverts another field.
+  const updateRuntime = (id: string, patch: PeerRuntimeMetadataPatch) =>
+    saveRow(id, patch);
 
-  // Replace the whole account choice, but preserve a stored thinking level
-  // when the picker omits it. Only an explicit level pick repairs that value.
-  const updateModel = (id: string, change: ModelSlotChange) =>
-    save(
-      rows.map((row) =>
-        row.id === id ? applyModelSlotChange(row, change) : row,
-      ),
-    );
+  // The authorization tuple travels whole (Task-1661 D1): the account choice
+  // replaced, and the level the picker gave, else the one this window shows,
+  // verbatim even when this build does not know it. So a model change never
+  // pairs the new model with a level this window did not show.
+  const updateModel = (id: string, change: ModelSlotChange) => {
+    const row = rows.find((candidate) => candidate.id === id);
+    if (row) saveRow(id, peerModelTuple(row, change));
+  };
 
-  const removeRuntime = (id: string) =>
-    save(rows.filter((row) => row.id !== id));
+  const removeRuntime = (id: string) => saveRow(id, null);
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -160,7 +190,7 @@ export function PeerRuntimesSettingsSection({
                 onChange={(event) => {
                   const value = event.target.valueAsNumber;
                   if (!Number.isFinite(value)) return;
-                  onUpdate({ sessionPeerPromptMaxHops: value });
+                  onWrite([{ path: "sessionPeerPromptMaxHops", value }]);
                 }}
               />
               <FieldDescription>
@@ -186,7 +216,7 @@ export function PeerRuntimesSettingsSection({
                 onChange={(event) => {
                   const value = event.target.valueAsNumber;
                   if (!Number.isFinite(value)) return;
-                  onUpdate({ sessionPeerPromptReminderLimit: value });
+                  onWrite([{ path: "sessionPeerPromptReminderLimit", value }]);
                 }}
               />
               <FieldDescription>
@@ -285,7 +315,7 @@ function RuntimeRow({
   models: SlotModelOption[];
   justAdded: boolean;
   onRevealed: () => void;
-  onChange: (id: string, patch: Partial<PeerSpawnRuntime>) => void;
+  onChange: (id: string, patch: PeerRuntimeMetadataPatch) => void;
   onModelChange: (id: string, change: ModelSlotChange) => void;
   onRemove: (id: string) => void;
 }) {

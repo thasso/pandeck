@@ -254,6 +254,302 @@ it("shows a GitHub create's pull request, event, start and polling limits, and n
   expect(host.textContent).not.toContain("right away");
 });
 
+it("shows a review create's pull request, event, approval-time baseline and rules, and never an account", () => {
+  const review: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubPullRequestReview",
+      repo: "acme/web",
+      number: 7,
+      event: "approved",
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: review },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Pull request");
+  expect(text).toContain("acme/web#7");
+  expect(text).toContain("Approval received");
+  expect(text).toContain("Reviews first seen after approval");
+  expect(text).toContain("Approving reads the pull request's reviews");
+  expect(text).toContain("must be open");
+  expect(text).toContain("other accounts");
+  expect(text).toContain("inline-only");
+  expect(text).toContain("one final check");
+  expect(text).toContain("grants no authority to merge");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("account ID");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...review, state: "paused" },
+  });
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the next check with the reviews the Watch has already seen",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
+it("shows a discussion create's requested original comment, approval-time baseline and rules, and never an account", () => {
+  const thread: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubReviewThreadReply",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: thread },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Original comment (requested)");
+  expect(text).toContain("acme/web#7, comment 51");
+  expect(text).toContain("Direct replies by other accounts");
+  expect(text).toContain("Replies first seen after approval");
+  expect(text).toContain("Approving reads the pull request's inline comments");
+  expect(text).toContain("open pull request");
+  expect(text).toContain("other accounts");
+  expect(text).toContain("one final check");
+  expect(text).toContain("grants no authority to reply");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("account ID");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7#discussion_r51");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...thread, state: "paused" },
+  });
+  expect(host.textContent).toContain("Original comment");
+  expect(host.textContent).not.toContain("(requested)");
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the next check with the replies the Watch has already seen",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
+it("shows a discussion resolution create's requested original comment, approval-time baseline and rules, and never an account or thread", () => {
+  const resolution: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: resolution },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Original comment (requested)");
+  expect(text).toContain("acme/web#7, comment 51");
+  expect(text).toContain("Resolved, by anyone");
+  expect(text).toContain("Resolutions first seen after approval");
+  expect(text).toContain(
+    "Approving reads the pull request's review discussions",
+  );
+  expect(text).toContain("already resolved");
+  expect(text).toContain("can be missed");
+  expect(text).toContain("one final check");
+  expect(text).toContain("grants no authority to reply, resolve, reopen");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("PRRT_");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7#discussion_r51");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...resolution, state: "paused" },
+  });
+  expect(host.textContent).not.toContain("(requested)");
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the next check with the resolution state the Watch last saw",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
+it.each([
+  ["all", "Everyone", "your own included"],
+  ["bots", "Bots", "GitHub itself classifies as bots"],
+] as const)(
+  "shows a pull request comment create for %s with its filter, baseline and rules, and never an account or node ID",
+  (authors, label, help) => {
+    const { before: _before, watchId: _id, ...rest } = body;
+    render(
+      {
+        ...rest,
+        operation: "create",
+        settings: {
+          ...settings,
+          pendingMatch: false,
+          source: {
+            kind: "githubPullRequestComment",
+            repo: "acme/web",
+            number: 7,
+            authors,
+            start: { kind: "now" },
+          },
+        },
+      },
+      { title: "Create a Watch" },
+    );
+    const text = host.textContent ?? "";
+    // The pull request is pinned at proposal, so it isn't only requested.
+    expect(text).toContain("Pull requestacme/web#7");
+    expect(text).not.toContain("(requested)");
+    expect(text).toContain("Comment authors");
+    expect(text).toContain(label);
+    expect(text).toContain(help);
+    expect(text).toContain("Comments first seen after approval");
+    expect(text).toContain("Approving reads the pull request's comments");
+    expect(text).toContain("never inline review comments");
+    expect(text).toContain("one final check");
+    expect(text).toContain("grants no authority to reply, review or merge");
+    expect(text).not.toContain("looks up the username");
+    expect(text).not.toContain("PR_kwDO");
+    expect(
+      host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+        ?.href,
+    ).toBe("https://github.com/acme/web/pull/7");
+  },
+);
+
+it("shows a one-user comment create's username as entered and the lookup it repeats, and its resume never looks it up", () => {
+  const comments: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubPullRequestComment",
+      repo: "acme/web",
+      number: 7,
+      authors: "user",
+      authorLogin: "Ada-Lovelace",
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: comments },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("@Ada-Lovelace");
+  expect(text).toContain(
+    "Approving looks up the username, which must name the same account",
+  );
+  expect(text).toContain("a later rename still matches that account");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...comments, state: "paused" },
+  });
+  expect(host.textContent).not.toContain("(requested)");
+  expect(host.textContent).toContain("@Ada-Lovelace");
+  expect(host.textContent).toContain("The username isn't looked up again.");
+  expect(host.textContent).not.toContain("Approving reads");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: {
+      ...comments,
+      state: "paused",
+      source: { ...comments.source, authorLogin: "" } as typeof comments.source,
+    },
+  });
+  expect(host.textContent).toContain(
+    "A user whose saved username is unreadable",
+  );
+});
+
+it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
+  const { before: _before, watchId: _id, ...rest } = body;
+  const create = (event: "headChanged" | "conflict") =>
+    render(
+      {
+        ...rest,
+        operation: "create",
+        settings: {
+          ...settings,
+          pendingMatch: false,
+          source: {
+            kind: "githubPullRequestState",
+            repo: "acme/web",
+            number: 7,
+            event,
+            start: { kind: "now" },
+          },
+        },
+      },
+      { title: "Create a Watch" },
+    );
+
+  create("headChanged");
+  let text = host.textContent ?? "";
+  expect(text).toContain("Head commit changed");
+  expect(text).toContain("head commit as the starting point");
+  expect(text).toContain("It can't tell who pushed.");
+  expect(text).toContain("a merge or close ends the Watch");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("account");
+
+  act(() => root.unmount());
+  host.remove();
+  create("conflict");
+  text = host.textContent ?? "";
+  expect(text).toContain("Merge conflict");
+  expect(text).toContain("one already showing must clear first");
+  expect(text).toContain("two checks in a row");
+  expect(text).toContain("a merge or close ends the Watch");
+  expect(text).not.toContain("right away");
+});
+
 it("shows a CI create's full commit or followed pull request, outcome and limits, and never an account", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const pinned: WatchChangeApprovalBody["settings"] = {

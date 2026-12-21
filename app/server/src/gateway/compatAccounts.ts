@@ -26,6 +26,10 @@
  *   revision before its vault read, re-reads the profile after it, and
  *   publishes through `setIf`: one that raced an edit or removal publishes
  *   nothing. Fills are single-flight per profile and generation.
+ * - Discovery read (Task-1617). The page's discovery reads the key as a fill
+ *   does, through the same helper, but fences on owner and revision before
+ *   it interprets the read, and publishes no pair: its models land only
+ *   through `save` for the revision it read.
  *
  * Refusals are `COMPAT_FAILURES` codes with their fixed texts. A log line
  * names an account id and a fixed outcome, never a URL, key or record.
@@ -48,7 +52,12 @@ import {
   MAX_COMPAT_ACCOUNTS_PER_USER,
   type CompatEndpoint,
 } from "./compatEndpoint.ts";
-import type { CompatUpstream } from "./compatUpstream.ts";
+import type { OpenAiCompatibleThinkingFormat } from "../../../shared/openAiCompatibleValidation.ts";
+import {
+  compatTargetOf,
+  type CompatTarget,
+  type CompatUpstream,
+} from "./compatUpstream.ts";
 import type { EndpointProfile, ProfileRegistry } from "./profiles.ts";
 import type { IntegrationWrite, VaultPort } from "./vaultPort.ts";
 
@@ -181,6 +190,36 @@ export function editedCompatEndpoint(
 
 export type CompatFillOutcome = "filled" | "locked" | "unavailable" | "absent";
 
+/**
+ * Where a page discovery (Task-1617) connects, with the key it read, and the
+ * revision it read it for; or its fixed refusal. Nothing is published.
+ */
+type CompatDiscoveryTarget =
+  | {
+      kind: "target";
+      target: CompatTarget;
+      revision: number;
+      thinkingFormat: OpenAiCompatibleThinkingFormat;
+    }
+  | {
+      kind: "refused";
+      code:
+        | "unknown_account"
+        | "compat_invalid_url"
+        | "compat_stale"
+        | "vault_locked"
+        | "vault_unavailable"
+        | "compat_key_missing";
+    };
+
+/** One account's key as read, decoded and origin-checked; no fence. */
+type CompatKeyRead =
+  | { kind: "key"; apiKey: string }
+  /** No record, a malformed one, no entry, or another origin's entry. */
+  | { kind: "missing" }
+  | { kind: "locked" }
+  | { kind: "unavailable" };
+
 export interface CompatAccountsDeps {
   vault: Pick<
     VaultPort,
@@ -212,6 +251,15 @@ export interface CompatAccounts {
   removed(userId: string, accountId: string): void;
   /** Publishes the profile's pair from its profile and the vault, fenced. */
   fill(profileId: string): Promise<CompatFillOutcome>;
+  /**
+   * The user's account's discovery target, its key read as `fill` reads it
+   * but fenced on owner and revision before the read is interpreted; never
+   * publishes, sets or invalidates a forwarding pair.
+   */
+  discoveryTarget(
+    userId: string,
+    accountId: string,
+  ): Promise<CompatDiscoveryTarget>;
 }
 
 interface Lane {
@@ -357,6 +405,32 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
     await writeKeys(userId, kept);
   };
 
+  /**
+   * The account's key from its owner's record, sent only to the origin it
+   * was entered for. It reads and decodes; each caller fences and maps.
+   */
+  const readCompatKey = async (
+    owner: string,
+    profileId: string,
+    url: URL,
+  ): Promise<CompatKeyRead> => {
+    let read: Awaited<ReturnType<typeof vault.integrationGet>>;
+    try {
+      read = await vault.integrationGet(owner, INTEGRATION);
+    } catch {
+      return { kind: "unavailable" };
+    }
+    if (!read.ok)
+      return "locked" in read
+        ? { kind: "locked" }
+        : "absent" in read
+          ? { kind: "missing" }
+          : { kind: "unavailable" };
+    const entry = decodeCompatKeys(read.credential)?.[profileId];
+    if (!entry || entry.origin !== url.origin) return { kind: "missing" };
+    return { kind: "key", apiKey: entry.apiKey };
+  };
+
   const fillOnce = async (
     profileId: string,
     generation: number,
@@ -370,17 +444,10 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
     if (!url) return "absent";
     let apiKey: string | undefined;
     if (apiKeyConfigured) {
-      const read = await vault.integrationGet(owner, INTEGRATION);
-      if (!read.ok)
-        return "locked" in read
-          ? "locked"
-          : "absent" in read
-            ? "absent"
-            : "unavailable";
-      const entry = decodeCompatKeys(read.credential)?.[profileId];
-      // A key is sent only to the origin it was entered for.
-      if (!entry || entry.origin !== url.origin) return "absent";
-      apiKey = entry.apiKey;
+      const read = await readCompatKey(owner, profileId, url);
+      if (read.kind !== "key")
+        return read.kind === "missing" ? "absent" : read.kind;
+      apiKey = read.apiKey;
     }
     // The fence: the same owner and revision, then the generation.
     const now = endpointProfile(profileId);
@@ -392,6 +459,38 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
     return compat.setIf(profileId, generation, baseUrl, apiKey)
       ? "filled"
       : "absent";
+  };
+
+  const discoveryTarget = async (
+    userId: string,
+    accountId: string,
+  ): Promise<CompatDiscoveryTarget> => {
+    const refused = (
+      code: Extract<CompatDiscoveryTarget, { kind: "refused" }>["code"],
+    ): CompatDiscoveryTarget => ({ kind: "refused", code });
+    const profile = owned(userId, accountId);
+    if (!profile) return refused("unknown_account");
+    const { baseUrl, revision, apiKeyConfigured, thinkingFormat } =
+      profile.endpoint!;
+    const url = baseUrl === "" ? undefined : openAiCompatibleBaseUrl(baseUrl);
+    if (!url) return refused("compat_invalid_url");
+    const read = apiKeyConfigured
+      ? await readCompatKey(userId, accountId, url)
+      : undefined;
+    // The fence comes first: an edit or removal that raced the read answers
+    // as one, never as a key or vault verdict.
+    const now = owned(userId, accountId);
+    if (!now) return refused("unknown_account");
+    if (now.endpoint!.revision !== revision) return refused("compat_stale");
+    if (read?.kind === "locked") return refused("vault_locked");
+    if (read?.kind === "unavailable") return refused("vault_unavailable");
+    if (read?.kind === "missing") return refused("compat_key_missing");
+    return {
+      kind: "target",
+      target: compatTargetOf(url, read?.apiKey),
+      revision,
+      thinkingFormat,
+    };
   };
 
   return {
@@ -446,5 +545,6 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
       });
       return flight;
     },
+    discoveryTarget,
   };
 }

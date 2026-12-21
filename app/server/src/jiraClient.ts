@@ -2,6 +2,7 @@ import { adfToMarkdown, adfToText } from "./atlassian/adfToMarkdown.ts";
 import {
   atlassianBaseUrl,
   atlassianFetch,
+  type AtlassianConfig,
   type AtlassianQuery,
 } from "./atlassian/atlassianFetch.ts";
 
@@ -249,17 +250,7 @@ async function jiraFetch<T>(
     );
   }
   return atlassianFetch<T>(
-    "bearerToken" in config
-      ? {
-          host: config.jiraHost,
-          cloudId: config.cloudId,
-          bearerToken: config.bearerToken,
-        }
-      : {
-          host: config.jiraHost,
-          atlassianEmail: config.atlassianEmail,
-          atlassianToken: config.atlassianToken,
-        },
+    atlassianConfigOf(config),
     "Jira",
     method,
     path,
@@ -271,6 +262,26 @@ async function jiraFetch<T>(
       ? { ...options, rejectRedirects: true }
       : options,
   );
+}
+
+/**
+ * The shared Atlassian transport's config for a direct Jira credential. The
+ * gateway variant has none: its calls travel through the gateway's `jira.api`.
+ */
+export function atlassianConfigOf(
+  config: JiraApiConfig | JiraBearerConfig,
+): AtlassianConfig {
+  return "bearerToken" in config
+    ? {
+        host: config.jiraHost,
+        cloudId: config.cloudId,
+        bearerToken: config.bearerToken,
+      }
+    : {
+        host: config.jiraHost,
+        atlassianEmail: config.atlassianEmail,
+        atlassianToken: config.atlassianToken,
+      };
 }
 
 export async function resolveJiraIssueInfos(

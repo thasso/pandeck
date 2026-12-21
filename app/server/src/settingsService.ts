@@ -443,7 +443,10 @@ export function runSettingsEffects(
 export interface SettingsWriteOptions {
   /**
    * The Settings UI's own save (`writeSettings`), which may change `uiOnly`
-   * settings. Absent for agents, onboarding, secret input and schedules.
+   * settings, and whose app values get only the wire-kind and `json` checks
+   * `appSettingsPatchError` makes: bounds and vocabularies are clamped by the
+   * normalizers, as for any app section, not refused (Task-1661 D2). Absent
+   * for agents, onboarding, secret input and schedules, which stay strict.
    */
   settingsUi?: boolean;
 }
@@ -461,10 +464,14 @@ const PATH_WRITES = new WeakMap<SettingsPatch, PathWriteIntent>();
  * Turn path-addressed writes into a {@link SettingsPatch}, checking each
  * against its registry descriptor. App sections are replaced whole by
  * `updateSettings`, so a leaf write carries the rest of its current section
- * and an entry write the rest of its map; `saveSettings` remembers the writes
+ * and an entry or row write the rest of its map or roster; `saveSettings` remembers the writes
  * and `options`, so a save that waits in the gateway mode queue re-applies
  * them to the settings it then finds. A `uiOnly` setting is written only with
- * `options.settingsUi`. Throws on the first write that cannot be made.
+ * `options.settingsUi`. An app value write is checked strictly against its
+ * descriptor (`settingValueError`: bounds, integers, enum members) unless
+ * `options.settingsUi`, whose values only need their wire kind and leave
+ * clamping to the normalizers; integration writes are always strict. Throws
+ * on the first write that cannot be made.
  */
 export function settingsPatchForWrites(
   writes: readonly SettingsWrite[],
@@ -500,8 +507,11 @@ export function settingsPatchForWrites(
       target[rest.join(".")] = value;
       continue;
     }
-    // An entry write's value is one entry, checked with its whole map below.
-    if (!("key" in write)) {
+    // An entry or row write's value is one map entry or roster row, checked
+    // with its whole map or roster below.
+    // A Settings UI value gets the kind checks below and the normalizers'
+    // clamping, as an app section patch does (Task-1661 D2).
+    if (!("key" in write) && !options.settingsUi) {
       const reason = settingValueError(descriptor, value);
       if (reason) throw new Error(`${path} ${reason}`);
     }

@@ -49,6 +49,19 @@ export interface GatewayUiError {
     | "unavailable_channel"
     | "unknown_grant"
     | "session_changed"
+    | "compat_invalid_url"
+    | "compat_invalid_key"
+    | "compat_stale"
+    // Model discovery's (Task-1617 PR2).
+    | "compat_unreachable"
+    | "compat_tls"
+    | "compat_rejected"
+    | "compat_not_found"
+    | "compat_failed"
+    | "compat_timeout"
+    | "compat_invalid_models"
+    | "compat_credential_echo"
+    | "compat_key_missing"
     | GatewayUiPandeckRefusal;
 }
 
@@ -84,10 +97,11 @@ export type GatewayUiPandeck = {
   workspaceName: string;
 } & ({ state: "preparing" } | { state: "ready"; url: string });
 
+/** A login account's provider, and the kind of login a start begins. */
 export type GatewayUiProvider = "claude" | "openai-codex";
 
-/** One of the signed-in user's accounts, as `GET /api/accounts` lists it. */
-export interface GatewayUiAccount {
+/** A Claude or Codex account, as `GET /api/accounts` lists it. */
+export interface GatewayUiLoginAccount {
   id: string;
   provider: GatewayUiProvider;
   name: string;
@@ -95,8 +109,76 @@ export interface GatewayUiAccount {
   needsLogin: boolean;
 }
 
+/** One discovered model of a compatible account, as the page shows it. */
+export interface GatewayUiCompatModel {
+  id: string;
+  name: string;
+  contextWindow: number;
+}
+
+/**
+ * A compatible account's endpoint as the page sees it (Task-1617): whether a
+ * key is stored, never the key. `thinkingFormat` is the edge's to check; the
+ * page shows what it gets.
+ */
+export interface GatewayUiCompatEndpoint {
+  /** Empty until one is saved. */
+  baseUrl: string;
+  apiKeyConfigured: boolean;
+  thinkingFormat: string;
+  models: GatewayUiCompatModel[];
+  /** Bumped by every accepted save. */
+  revision: number;
+}
+
+/** An edge-owned OpenAI-compatible account (Task-1610, Task-1617). */
+export interface GatewayUiCompatAccount {
+  id: string;
+  provider: "openai-compatible";
+  name: string;
+  endpoint: GatewayUiCompatEndpoint;
+}
+
+/** One of the signed-in user's accounts, told apart by `provider`. */
+export type GatewayUiAccount = GatewayUiLoginAccount | GatewayUiCompatAccount;
+
 export interface GatewayUiAccounts {
   accounts: GatewayUiAccount[];
+}
+
+/**
+ * `POST /api/accounts/compat/save` (Task-1617): without `accountId` a create
+ * named `name`, with it an edit of that account's base URL, key and thinking
+ * format; `clearApiKey` drops a stored key. The edge applies Pandeck's edit
+ * rules and answers `GatewayUiCompatSave`. The key is never answered.
+ */
+export interface GatewayUiCompatSaveRequest {
+  accountId?: string;
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  thinkingFormat?: string;
+}
+
+/** What a compatible save answers: the account it created or edited. */
+export interface GatewayUiCompatSave {
+  accountId: string;
+}
+
+/**
+ * `POST /api/accounts/compat/test` (Task-1617 PR2), "Discover models": the
+ * edge calls the account's `GET <baseUrl>/models` with its stored key and
+ * saves a valid, credential-checked list for the revision it read. Success
+ * shows the endpoint answered, not that a chat works.
+ */
+export interface GatewayUiCompatTestRequest {
+  accountId: string;
+}
+
+/** What a discovery answers: how many models it saved. */
+export interface GatewayUiCompatTest {
+  models: number;
 }
 
 /**
@@ -864,7 +946,106 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isProvider = (value: unknown): value is GatewayUiProvider =>
   value === "claude" || value === "openai-codex";
 
-/** A well-formed `GatewayUiAccounts`, or undefined. */
+/** Exactly these members, no other. */
+const hasExactKeys = (
+  value: Record<string, unknown>,
+  keys: readonly string[],
+): boolean =>
+  Object.keys(value).length === keys.length &&
+  keys.every((key) => Object.hasOwn(value, key));
+
+/** A compatible request's text field: at most the edge's field bound. */
+export const GATEWAY_UI_COMPAT_FIELD_MAX_CHARS = 8192;
+const MAX_COMPAT_ID_CHARS = 128;
+const MAX_THINKING_FORMAT_CHARS = 64;
+
+const isCompatId = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value !== "" &&
+  value.length <= MAX_COMPAT_ID_CHARS;
+
+const isCompatText = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length <= GATEWAY_UI_COMPAT_FIELD_MAX_CHARS;
+
+const isThinkingFormatText = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value !== "" &&
+  value.length <= MAX_THINKING_FORMAT_CHARS;
+
+const isPositiveCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+function decodeCompatModel(value: unknown): GatewayUiCompatModel | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["id", "name", "contextWindow"]))
+    return undefined;
+  const { id, name, contextWindow } = value;
+  return typeof id === "string" &&
+    id !== "" &&
+    typeof name === "string" &&
+    isPositiveCount(contextWindow)
+    ? { id, name, contextWindow }
+    : undefined;
+}
+
+/**
+ * A compatible account with exactly its members and its endpoint's, so an
+ * entry carrying anything else (an `apiKey`) is refused whole.
+ */
+function decodeCompatAccount(
+  entry: Record<string, unknown>,
+): GatewayUiCompatAccount | undefined {
+  if (!hasExactKeys(entry, ["id", "provider", "name", "endpoint"]))
+    return undefined;
+  const { id, name, endpoint } = entry;
+  if (typeof id !== "string" || id === "" || typeof name !== "string")
+    return undefined;
+  if (
+    !isRecord(endpoint) ||
+    !hasExactKeys(endpoint, [
+      "baseUrl",
+      "apiKeyConfigured",
+      "thinkingFormat",
+      "models",
+      "revision",
+    ])
+  )
+    return undefined;
+  const { baseUrl, apiKeyConfigured, thinkingFormat, models, revision } =
+    endpoint;
+  if (
+    !isCompatText(baseUrl) ||
+    typeof apiKeyConfigured !== "boolean" ||
+    !isThinkingFormatText(thinkingFormat) ||
+    !Array.isArray(models) ||
+    !isCount(revision)
+  )
+    return undefined;
+  const decoded: GatewayUiCompatModel[] = [];
+  for (const model of models as unknown[]) {
+    const one = decodeCompatModel(model);
+    if (!one) return undefined;
+    decoded.push(one);
+  }
+  return {
+    id,
+    provider: "openai-compatible",
+    name,
+    endpoint: {
+      baseUrl,
+      apiKeyConfigured,
+      thinkingFormat,
+      models: decoded,
+      revision,
+    },
+  };
+}
+
+/**
+ * A well-formed `GatewayUiAccounts`, or undefined: every entry a login
+ * account (rebuilt from its fields) or a compatible one (exact members);
+ * one entry of another provider or shape refuses the whole list.
+ */
 export function decodeGatewayUiAccounts(
   value: unknown,
 ): GatewayUiAccounts | undefined {
@@ -872,6 +1053,12 @@ export function decodeGatewayUiAccounts(
   const accounts: GatewayUiAccount[] = [];
   for (const entry of value.accounts as unknown[]) {
     if (!isRecord(entry)) return undefined;
+    if (entry.provider === "openai-compatible") {
+      const compat = decodeCompatAccount(entry);
+      if (!compat) return undefined;
+      accounts.push(compat);
+      continue;
+    }
     const { id, provider, name, needsLogin } = entry;
     if (
       typeof id !== "string" ||
@@ -884,6 +1071,91 @@ export function decodeGatewayUiAccounts(
     accounts.push({ id, provider, name, needsLogin });
   }
   return { accounts };
+}
+
+const COMPAT_SAVE_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  "accountId",
+  "name",
+  "baseUrl",
+  "apiKey",
+  "clearApiKey",
+  "thinkingFormat",
+]);
+
+/**
+ * A compatible save request (Task-1617): only its own members, each of its
+ * type and within `GATEWAY_UI_COMPAT_FIELD_MAX_CHARS`, or undefined, so a
+ * request carrying any other member (a `userId` or `models`) is refused
+ * whole. Structure only: the create and edit rules, the URL, the key and
+ * the thinking format are the edge's to judge.
+ */
+export function decodeGatewayUiCompatSaveRequest(
+  value: unknown,
+): GatewayUiCompatSaveRequest | undefined {
+  if (!isRecord(value) || Array.isArray(value)) return undefined;
+  if (Object.keys(value).some((key) => !COMPAT_SAVE_REQUEST_KEYS.has(key)))
+    return undefined;
+  const { accountId, name, baseUrl, apiKey, clearApiKey, thinkingFormat } =
+    value;
+  if (
+    !optional(accountId, isCompatId) ||
+    !optional(name, isCompatText) ||
+    !optional(baseUrl, isCompatText) ||
+    !optional(apiKey, isCompatText) ||
+    !optional(clearApiKey, isBoolean) ||
+    !optional(thinkingFormat, isCompatText)
+  )
+    return undefined;
+  return {
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(name !== undefined ? { name } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(clearApiKey !== undefined ? { clearApiKey } : {}),
+    ...(thinkingFormat !== undefined ? { thinkingFormat } : {}),
+  };
+}
+
+/** A compatible save's answer: exactly the account's id, or undefined. */
+export function decodeGatewayUiCompatSave(
+  value: unknown,
+): GatewayUiCompatSave | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["accountId"])) return undefined;
+  return isCompatId(value.accountId)
+    ? { accountId: value.accountId }
+    : undefined;
+}
+
+/** A discovery request: exactly `{accountId}`, or undefined. */
+export function decodeGatewayUiCompatTestRequest(
+  value: unknown,
+): GatewayUiCompatTestRequest | undefined {
+  if (
+    !isRecord(value) ||
+    Array.isArray(value) ||
+    !hasExactKeys(value, ["accountId"])
+  )
+    return undefined;
+  return isCompatId(value.accountId)
+    ? { accountId: value.accountId }
+    : undefined;
+}
+
+/** The edge's model bound: a count above it is no answer of its. */
+const MAX_COMPAT_MODELS = 1000;
+
+/** A discovery's answer: exactly `{models}`, a count 0..1000, or undefined. */
+export function decodeGatewayUiCompatTest(
+  value: unknown,
+): GatewayUiCompatTest | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["models"])) return undefined;
+  const { models } = value;
+  return typeof models === "number" &&
+    Number.isSafeInteger(models) &&
+    models >= 0 &&
+    models <= MAX_COMPAT_MODELS
+    ? { models }
+    : undefined;
 }
 
 /** A well-formed `GatewayUiLoginStart`, or undefined. */

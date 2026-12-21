@@ -699,13 +699,12 @@ edit, a rename, a branch switch, or a scan that failed entirely, and dropping
 the entry would silently discard the decision. Normalization therefore never
 consults the scanner.
 
-A patch replaces the whole section, so a control sends every entry it is
-keeping, and only a real map may replace it — `updateSettings` ignores anything
-else and `validateClientMessage` rejects a section that is not a map of the two
-states. Both matter in the same direction: the normalizer answers a malformed
-value with an empty map, which would otherwise turn off every skill the user
-enabled. An empty map is still a legitimate patch; that is how the last entry
-goes.
+An app patch that names the section replaces it whole, and only a real map may
+replace it — `updateSettings` ignores anything else and `appSettingsPatchError`
+rejects a section that is not a map of the two states. Both matter in the same
+direction: the normalizer answers a malformed value with an empty map, which
+would otherwise turn off every skill the user enabled. An empty map is still a
+legitimate patch; that is how the last entry goes.
 
 `/settings/skills` renders one toggle per valid scanned skill. A row from the
 diagnostics list has no toggle: there is no valid declared name to enable. The
@@ -713,24 +712,14 @@ control holds no state of its own — it renders `settings.skills` and asks
 `useAssistant` to turn one name on or off — so a click that was not persisted
 cannot leave a skill looking enabled, and the settings echo is what turns it on.
 
-Because nothing moves on screen before that echo, the map a write is built FROM
-cannot be the displayed one: while a save is in flight the displayed map still
-lacks the change it carries, so a second toggle built on it would send a
-replacement that turns the first skill back off. `useAssistant` therefore keeps
-the map it last SENT, never rendered, and starts the next write from it.
-
-Writes overlap, so that base is keyed by REQUEST and only its own answer retires
-it. Each write is echoed as the server stores it, and an echo names no request:
-one arriving while a later write is still out describes settings the browser is
-already ahead of, and clearing the base on it would send the next toggle without
-the change in flight — turning that skill back off, the same defect one step
-later. The answer that does retire it is the `mutationSettled` naming that
-request (sent after the echo, so the stored state is already applied), or its
-refusal, or the mutation timeout: a write the server did not take must stop
-being re-asserted by later ones. A dropped socket discards the base too —
-nothing sent is then known to have arrived. Once nothing is in flight, the base
-is `settings.skills` again, which is what the server actually holds, including
-where it dropped an entry it will not store.
+Each toggle is its own `writeSettings` entry write
+(`{ path: "skills", key: name, value: "on" | "off" }`,
+[Task-1661](pa://task/1661)), applied to the map the server holds when the save
+runs. It names no other skill, so overlapping toggles, from one window or
+several, never undo each other, and the browser keeps no base map of what it
+sent. Nothing changes on screen before the echo: there is no optimistic copy.
+The request is tracked and owned like any settings save; a refusal or timeout
+re-reads the settings, and the toggle is never re-sent.
 
 Project and session scopes ([Task-532](pa://task/532)) are later layers. Phase 1
 passes the global map as the resolver's only explicit layer.

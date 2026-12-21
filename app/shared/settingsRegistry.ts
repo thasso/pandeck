@@ -810,6 +810,80 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ),
   ...modelSlot("commitAgent", "commit", "Commit agent", "shared"),
   ...modelSlot("prAgent", "pull-request", "Pull request agent", "shared"),
+  // Start review's saved defaults: the user's standing approval to start a
+  // review session on their behalf, so agent settings tools may not widen it
+  // (`uiOnly`), and a box's own (a gateway may not grant it either).
+  setting(
+    "pullRequestReview.defaultsSaved",
+    "pull-request",
+    "Start review runs without the draft",
+    BOOLEAN,
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.provider",
+    "pull-request",
+    "Review session provider",
+    STRING,
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.modelId",
+    "pull-request",
+    "Review session model",
+    STRING,
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.thinkingLevel",
+    "pull-request",
+    "Review session effort",
+    oneOf(THINKING_LEVELS),
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.credentialProfileId",
+    "pull-request",
+    "Review session account",
+    STRING,
+    "box",
+    {
+      uiOnly: true,
+      optional: true,
+      hint: "Credential profile id; empty means pick an account automatically.",
+    },
+  ),
+  setting(
+    "pullRequestReview.agentType",
+    "pull-request",
+    "Review session persona",
+    oneOf(["developer", "workshop"]),
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.agent",
+    "pull-request",
+    "Review agent definition",
+    STRING,
+    "box",
+    { uiOnly: true, hint: "Agent definition name; empty for a plain session." },
+  ),
+  setting(
+    "pullRequestReview.promptTemplate",
+    "pull-request",
+    "Review prompt template",
+    TEXT,
+    "box",
+    {
+      uiOnly: true,
+      hint: "Placeholders: {number} {title} {repository} {base} {head} {url}. Empty uses the built-in prompt.",
+    },
+  ),
 
   // Tasks & automation
   ...modelSlot("taskIntakeAgent", "task-intake", "Task intake", "shared"),
@@ -1182,20 +1256,31 @@ export function writeAppSettingAt(
 
 /**
  * The map-valued settings a {@link SettingsWrite} may address one entry of
- * ([Task-1657](pa://task/1657)): two windows editing different models'
- * compaction windows each change only their own entry.
+ * ([Task-1657](pa://task/1657), [Task-1661](pa://task/1661)): two windows
+ * editing different models' compaction windows, or turning different skills
+ * on or off, each change only their own entry.
  */
 export const SETTING_MAP_PATHS: readonly string[] = [
   "models.compactionWindows",
+  "skills",
 ];
 
 /**
+ * The list settings whose rows carry a stable `id`, which a
+ * {@link SettingsWrite} may address one row of by that id
+ * ([Task-1661](pa://task/1661) D1): the approved peer runtimes.
+ */
+export const SETTING_ROW_PATHS: readonly string[] = ["peerSpawnRuntimes"];
+
+/**
  * Add one {@link SettingsWrite} to `patch`, as {@link writeAppSettingAt} does
- * for a plain write. An entry write starts from the map `patch` already holds
- * (an earlier write of the same save touched its section) or else `current`'s,
- * sets its `key` in place (a new key goes last), or removes it for `null`.
- * The server builds saves and the Settings page its optimistic copy with this
- * one function, so both agree. Throws for an entry write on any other path.
+ * for a plain write. An entry or row write starts from the value `patch`
+ * already holds (an earlier write of the same save touched its section) or
+ * else `current`'s. On a map it sets its `key` in place (a new key goes last),
+ * or removes it for `null`. On a row list `key` is a row's `id`: see
+ * {@link rowsAfterWrite}. The server builds saves and the Settings page its
+ * optimistic copy with this one function, so both agree. Throws for an entry
+ * write on any other path, and for a row value the row form does not allow.
  */
 export function applySettingsWrite(
   patch: Record<string, unknown>,
@@ -1207,13 +1292,25 @@ export function applySettingsWrite(
     return;
   }
   const { path, key, value } = write;
-  if (!SETTING_MAP_PATHS.includes(path))
+  const isRows = SETTING_ROW_PATHS.includes(path);
+  if (!isRows && !SETTING_MAP_PATHS.includes(path))
     throw new Error(`${path} has no entries to write one of.`);
   const section = path.split(".")[0] ?? "";
   const held = valueAtPath(
     Object.prototype.hasOwnProperty.call(patch, section) ? patch : current,
     path,
   );
+  if (isRows) {
+    const reason = settingRowWriteError(key, value);
+    if (reason) throw new Error(`${path} row ${key} ${reason}`);
+    writeAppSettingAt(
+      patch,
+      current,
+      path,
+      rowsAfterWrite(Array.isArray(held) ? held : [], key, value),
+    );
+    return;
+  }
   const before = Object.entries(
     held && typeof held === "object" && !Array.isArray(held) ? held : {},
   );
@@ -1228,6 +1325,55 @@ export function applySettingsWrite(
   // Built from entries, never by assignment: a key such as `__proto__`
   // stays an own entry for validation to refuse.
   writeAppSettingAt(patch, current, path, Object.fromEntries(entries));
+}
+
+/**
+ * Why `value` cannot be a row write for the row with id `key`, or null. A row
+ * value is `null` (remove), a complete row whose `id` is `key` (upsert), or
+ * fields without an `id` (update). Shared by the socket validator, so a bad
+ * row write is refused before anything is queued.
+ */
+export function settingRowWriteError(
+  key: string,
+  value: unknown,
+): string | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value))
+    return "must be null or an object";
+  if (Object.prototype.hasOwnProperty.call(value, "id")) {
+    if ((value as { id: unknown }).id !== key) return "id must equal its key";
+  }
+  return null;
+}
+
+/**
+ * A row list after one row write by id ([Task-1661](pa://task/1661) D1), as a
+ * new array in the same order; `rows` is never changed. `null` removes the
+ * row with id `key`. A complete row (`value.id === key`) replaces it in place
+ * or, with no such row, goes last. Fields without an `id` are merged over that
+ * row, and with no such row nothing changes, so an edit from a stale window
+ * never brings back a row removed elsewhere.
+ */
+function rowsAfterWrite(
+  rows: readonly unknown[],
+  key: string,
+  value: unknown,
+): unknown[] {
+  const isKey = (row: unknown) =>
+    !!row && typeof row === "object" && (row as { id?: unknown }).id === key;
+  if (value === null) return rows.filter((row) => !isKey(row));
+  const complete = Object.prototype.hasOwnProperty.call(value, "id");
+  const out = rows.map((row) =>
+    !isKey(row)
+      ? row
+      : complete
+        ? value
+        : // Spread, never assignment: a field named `__proto__` stays an
+          // own field, which the normalizer ignores.
+          { ...(row as object), ...(value as object) },
+  );
+  if (complete && !rows.some(isKey)) out.push(value);
+  return out;
 }
 
 /** The value at a dotted settings path, or undefined where the path ends. */

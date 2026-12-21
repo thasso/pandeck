@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { WatchEventRefs } from "@assistant/shared/watches";
+import {
+  type WatchEventRefs,
+  watchHasPendingMatch,
+} from "@assistant/shared/watches";
 import { sessionStore } from "../db/sessionStore.ts";
 import {
-  hasPending,
+  usableProgress,
   WATCH_INTERVAL_MS,
   watchExpired,
   watchStore,
@@ -19,12 +22,18 @@ export function targetState(
   return row.archivedAt === undefined ? "open" : "archived";
 }
 
+/**
+ * An active Watch owing a match it may deliver now. A discussion resolution
+ * Watch's saved state is checked whole before any of it is compared or
+ * coerced (`usableProgress`): a damaged one owes nothing deliverable.
+ */
 export function eligibleWatch(row: WatchRecord, now: number): boolean {
+  if (row.state !== "active" || watchExpired(row, now)) return false;
+  const progress = usableProgress(row);
   return (
-    row.state === "active" &&
-    !watchExpired(row, now) &&
-    hasPending(row) &&
-    (row.progress.deliveryRetryAtMs ?? 0) <= now &&
+    !!progress &&
+    watchHasPendingMatch(progress) &&
+    (progress.deliveryRetryAtMs ?? 0) <= now &&
     targetState(row.sessionId) === "open"
   );
 }

@@ -5,9 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ProjectRecord,
   PullRequestInventoryItem,
+  WorktreeCleanupItem,
 } from "@assistant/shared";
-const hoisted = vi.hoisted(() => ({ retire: vi.fn() }));
-vi.mock("../lib/worktrees.ts", () => ({ retireWorktree: hoisted.retire }));
 const { PullRequestBrowser, PullRequestListToolbar } =
   await import("./PullRequestBrowser.tsx");
 import {
@@ -64,6 +63,8 @@ function pr(
     mine: true,
     reviewRequested: false,
     state: "open",
+    // Read and unobjected: yours, waiting for review (their turn).
+    review: { changesRequested: false },
     sessionIds: [],
     taskIds: [],
     ...patch,
@@ -96,12 +97,12 @@ describe("PullRequestBrowser", () => {
     expect(el.querySelector("[data-pull-request-row]")).toBeNull();
   });
 
-  it("names the groups in order and puts a review request first", () => {
+  it("groups by whose turn it is, your turn first and cleanup last", () => {
     const el = render(
       <PullRequestBrowser
         inventory={ready([
           pr({ number: 1, updatedAt: 100 }),
-          pr({ number: 2, reviewRequested: true, updatedAt: 1 }),
+          pr({ number: 2, mine: false, reviewRequested: true, updatedAt: 1 }),
           pr({ number: 3, state: "merged", worktreeId: "wt", updatedAt: 500 }),
         ])}
         onReload={NOOP}
@@ -114,7 +115,7 @@ describe("PullRequestBrowser", () => {
       [...el.querySelectorAll("h2")].map((node) =>
         node.textContent?.replace(/\d+$/, ""),
       ),
-    ).toEqual(["Needs your review", "Yours", "Needs cleanup"]);
+    ).toEqual(["Your turn", "Their turn", "Needs cleanup"]);
     // …and the freshest pull request of all does not jump the groups.
     expect(
       [...el.querySelectorAll("[data-pull-request-row]")].map((node) =>
@@ -127,20 +128,270 @@ describe("PullRequestBrowser", () => {
     ]);
   });
 
-  it("marks a local checkout and a draft on the row", () => {
+  it("counts each group's rows in its header, the quiet group too", () => {
     const el = render(
       <PullRequestBrowser
-        inventory={ready([pr({ number: 4, draft: true, worktreeId: "wt-4" })])}
+        inventory={ready([
+          pr({ number: 1, review: { changesRequested: true } }),
+          pr({ number: 2, mine: false, reviewRequested: true }),
+          pr({ number: 3, mine: false, teamReviewRequests: ["core"] }),
+          pr({ number: 4, draft: true }),
+        ])}
         onReload={NOOP}
         projects={PROJECTS}
         onOpen={NOOP}
         density="tight"
       />,
     );
-    const row = el.querySelector("[data-pull-request-row]")!;
-    expect(row.textContent).toContain("Draft");
-    expect(row.textContent).toContain("local");
-    expect(row.textContent).toContain("PA");
+    expect(
+      [...el.querySelectorAll("h2")].map((node) => node.textContent),
+    ).toEqual(["Your turn2", "Other2"]);
+    // Other starts closed: its rows are not drawn until it is opened.
+    expect(el.querySelectorAll("[data-pull-request-row]")).toHaveLength(2);
+  });
+
+  it("says whose turn in ONE line of words, with a blocker chip and no badges", () => {
+    const head = "b".repeat(40);
+    const changes = {
+      id: "r1",
+      verdict: "changes-requested" as const,
+      submittedAt: 1,
+      commitSha: "a".repeat(40),
+    };
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({
+            number: 1,
+            provider: "github",
+            mine: false,
+            author: "lee",
+            reviewRequested: false,
+            headSha: head,
+            review: { changesRequested: true },
+            viewerReview: { login: "me", latest: changes, standing: changes },
+            followed: { since: 1, reasons: ["reviewed"] },
+            worktreeId: "wt-1",
+          }),
+          pr({
+            number: 2,
+            provider: "github",
+            mine: false,
+            author: "alex",
+            headSha: changes.commitSha,
+            review: { changesRequested: true },
+            viewerReview: { login: "me", latest: changes, standing: changes },
+            followed: { since: 1, reasons: ["reviewed"] },
+          }),
+          pr({
+            number: 3,
+            ci: { state: "failure", total: 4 },
+            mergeable: false,
+          }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={NOOP}
+        onReview={NOOP}
+        density="comfortable"
+      />,
+    );
+    const row = (n: number) =>
+      el.querySelector(`[data-list-row-id$="#acme/pa#${n}"]`)!;
+    const line = (n: number) =>
+      row(n).querySelector("[data-pull-request-turn-line]")!.textContent;
+    expect(line(1)).toBe("Head changed since you requested changes");
+    expect(line(2)).toBe("You requested changes · waiting for alex");
+    expect(line(3)).toBe("Fix CI");
+    expect(row(3).textContent).toContain("Conflicts");
+    expect(row(3).textContent).toContain("you");
+    expect(row(1).textContent).toContain("lee");
+    // Branch, local checkout, reasons and routine CI are the page's.
+    for (const n of [1, 2, 3]) {
+      expect(row(n).textContent).not.toContain(`branch-${n}`);
+      expect(row(n).textContent).not.toMatch(/local|following|mine|CI$/);
+    }
+    expect(row(1).getAttribute("aria-label")).toBe(
+      "Pull request #1 Pull request 1 — Your turn: Head changed since you requested changes",
+    );
+    expect(row(3).getAttribute("aria-label")).toBe(
+      "Pull request #3 Pull request 3 — Your turn: Fix CI, Conflicts",
+    );
+  });
+
+  it("offers ONE action per row: Review, Open review on the staged one, else Open", () => {
+    const reviewed: number[] = [];
+    const opened: number[] = [];
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 1, mine: false, reviewRequested: true }),
+          pr({ number: 2, mine: false, reviewRequested: true }),
+          pr({ number: 3 }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={(target) => opened.push(target.number)}
+        onReview={(item) => reviewed.push(item.number)}
+        reviewing="pa#forgejo#acme/pa#2"
+        density="tight"
+      />,
+    );
+    const button = (n: number) =>
+      el
+        .querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!
+        .querySelector("button");
+    expect(button(1)!.textContent).toBe("Review");
+    expect(button(2)!.textContent).toBe("Open review");
+    // Your own pull request has no review to start: it opens.
+    expect(button(3)!.textContent).toBe("Open");
+    expect(button(3)!.getAttribute("aria-label")).toBe("Open #3");
+    for (const n of [1, 2, 3]) {
+      expect(
+        el
+          .querySelector(`[data-list-row-id="pa#forgejo#acme/pa#${n}"]`)!
+          .querySelectorAll("button"),
+      ).toHaveLength(1);
+    }
+    act(() => button(1)!.click());
+    // The press reviews; it does not also open the row.
+    expect(reviewed).toEqual([1]);
+    expect(opened).toEqual([]);
+    act(() => button(3)!.click());
+    // Open opens exactly once (the row's own handler does not run too).
+    expect(opened).toEqual([3]);
+    expect(reviewed).toEqual([1]);
+  });
+
+  it("keeps every row keyboard-openable beside its action, and arrows move from either", () => {
+    const reviewed: number[] = [];
+    const opened: number[] = [];
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 1, mine: false, reviewRequested: true }),
+          pr({ number: 2, mine: false, reviewRequested: true }),
+          pr({ number: 3 }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={(target) => opened.push(target.number)}
+        onReview={(item) => reviewed.push(item.number)}
+        density="tight"
+      />,
+    );
+    const row = (n: number) =>
+      el.querySelector<HTMLElement>(
+        `[data-list-row-id="pa#forgejo#acme/pa#${n}"]`,
+      )!;
+    const press = (target: HTMLElement, key: string) =>
+      act(() => {
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", { key, bubbles: true }),
+        );
+      });
+    // The row is a tab stop of its own, not only its action.
+    for (const n of [1, 2, 3]) {
+      expect(row(n).tabIndex).toBe(0);
+      // A row holding a button is not itself a button.
+      expect(row(n).getAttribute("role")).not.toBe("button");
+    }
+    // Enter on the row opens the detail page, not the review.
+    act(() => row(1).focus());
+    press(row(1), "Enter");
+    expect(opened).toEqual([1]);
+    expect(reviewed).toEqual([]);
+    // ArrowDown from the row's action moves to the next row.
+    const review = row(1).querySelector("button")!;
+    act(() => review.focus());
+    press(review, "ArrowDown");
+    expect(document.activeElement).toBe(row(2));
+    press(row(2), "ArrowDown");
+    expect(document.activeElement).toBe(row(3));
+    const open = row(3).querySelector("button")!;
+    act(() => open.focus());
+    press(open, "ArrowUp");
+    expect(document.activeElement).toBe(row(2));
+    // Neither a key on the action nor its press reaches the row's open.
+    press(review, "Enter");
+    act(() => review.click());
+    expect(reviewed).toEqual([1]);
+    expect(opened).toEqual([1]);
+  });
+
+  it("offers Open instead of Review where the host cannot start one", () => {
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({ number: 1, mine: false, reviewRequested: true }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={NOOP}
+        density="tight"
+      />,
+    );
+    const buttons = el.querySelectorAll("[data-pull-request-row] button");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.textContent).toBe("Open");
+  });
+
+  it("files unknown evidence and last-known follows under Other, never Done", () => {
+    const approved = {
+      id: "r2",
+      verdict: "approved" as const,
+      submittedAt: 1,
+      commitSha: "a".repeat(40),
+    };
+    const el = render(
+      <PullRequestBrowser
+        inventory={ready([
+          pr({
+            number: 6,
+            provider: "github",
+            mine: false,
+            headSha: approved.commitSha,
+            viewerReview: { login: "me", latest: approved, standing: approved },
+            followed: { since: 1, reasons: ["reviewed"] },
+          }),
+          pr({
+            number: 7,
+            provider: "github",
+            mine: false,
+            headSha: approved.commitSha,
+            viewerReview: { login: "me", latest: approved, standing: approved },
+            followed: { since: 1, reasons: ["reviewed"], unlisted: true },
+            stale: { observedAt: Date.now() - 3_600_000, reason: "failed" },
+          }),
+          pr({
+            number: 8,
+            provider: "github",
+            mine: false,
+            viewerReview: { login: "me", incomplete: "truncated" },
+            followed: { since: 1, reasons: ["reviewed"] },
+          }),
+        ])}
+        onReload={NOOP}
+        projects={PROJECTS}
+        onOpen={NOOP}
+        density="tight"
+      />,
+    );
+    expect(
+      [...el.querySelectorAll("h2")].map((node) => node.textContent),
+    ).toEqual(["Done for now1", "Other2"]);
+    act(() =>
+      [...el.querySelectorAll<HTMLElement>("h2 button")]
+        .find((node) => node.textContent?.startsWith("Other"))!
+        .click(),
+    );
+    const line = (n: number) =>
+      el
+        .querySelector(`[data-list-row-id$="#acme/pa#${n}"]`)!
+        .querySelector("[data-pull-request-turn-line]")!.textContent;
+    expect(line(6)).toBe("You approved");
+    expect(line(7)).toBe("Last known 1h · You approved");
+    expect(line(8)).toBe("Your review unknown");
   });
 
   it("says empty only once the source answered with nothing", () => {
@@ -357,8 +608,48 @@ describe("PullRequestBrowser", () => {
   });
 });
 
-describe("PullRequestBrowser idle worktrees", () => {
-  it("shows the idle queue even when the pull-request inventory failed", () => {
+function cleanupItem(
+  id: string,
+  state: "ready" | "blocked",
+  reason?: string,
+): WorktreeCleanupItem {
+  return {
+    worktree: {
+      id,
+      projectId: "pa",
+      mainRepoRoot: "/repo",
+      path: `/repo-${id}`,
+      branch: `${id}-branch`,
+      baseBranch: "main",
+      baseCommit: "abc",
+      status: "active",
+      sessionIds: [],
+      taskIds: [],
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    state,
+    reasons: reason ? [{ code: "dirty", text: reason }] : [],
+    facts: {
+      purpose: "feature",
+      purposeRecorded: true,
+      everHeld: true,
+      liveSessions: [],
+      liveCoordinators: [],
+      openRun: false,
+      mergeInFlight: false,
+      checkout: "present",
+      head: "d".repeat(40),
+      dirtyFiles: reason ? 2 : 0,
+      preservedBy: "base",
+      reviewNotes: { threads: 0, reviewSets: 0, mainThreads: 0 },
+      lastActivityAt: 0,
+    },
+  };
+}
+
+describe("PullRequestBrowser worktree cleanup", () => {
+  it("shows the cleanup queue even when the pull-request inventory failed", () => {
     const el = render(
       <PullRequestBrowser
         inventory={failed("inventory read failed")}
@@ -366,113 +657,20 @@ describe("PullRequestBrowser idle worktrees", () => {
         projects={PROJECTS}
         onOpen={NOOP}
         density="tight"
-        idle={{
+        cleanup={{
           state: ready([
-            {
-              worktree: {
-                id: "wt-idle",
-                projectId: "pa",
-                mainRepoRoot: "/repo",
-                path: "/repo-idle",
-                branch: "idle-branch",
-                baseBranch: "main",
-                baseCommit: "abc",
-                status: "active",
-                sessionIds: [],
-                taskIds: [],
-                createdAt: 0,
-                updatedAt: 0,
-              },
-              kind: "uncommitted",
-              changedFiles: 2,
-              lastActivityAt: 0,
-            },
+            cleanupItem("wt", "blocked", "2 uncommitted files would be lost."),
           ]),
           fetchedAt: 86_400_000,
           onReload: NOOP,
           onOpenWorktree: NOOP,
-          onRetired: NOOP,
+          onRemoveWorktree: NOOP,
         }}
       />,
     );
     expect(el.textContent).toContain("inventory read failed");
-    expect(el.textContent).toContain("Idle worktrees1");
-    expect(el.textContent).toContain("idle-branch");
-  });
-});
-
-describe("PullRequestBrowser keeps a bulk retirement across the inventory answering", () => {
-  it("does not lose the dialog or its refusal when the inventory arrives mid-run", async () => {
-    let settle: (value: unknown) => void = () => {};
-    hoisted.retire.mockImplementationOnce(
-      () => new Promise((resolve) => (settle = resolve)),
-    );
-    const idleProps = {
-      state: ready([
-        {
-          worktree: {
-            id: "wt-done",
-            projectId: "pa",
-            mainRepoRoot: "/repo",
-            path: "/repo-done",
-            branch: "done-branch",
-            baseBranch: "main",
-            baseCommit: "abc",
-            status: "active" as const,
-            sessionIds: [],
-            taskIds: [],
-            treeSessionIds: ["s"],
-            createdAt: 0,
-            updatedAt: 0,
-          },
-          kind: "delivered" as const,
-          lastActivityAt: 0,
-        },
-      ]),
-      fetchedAt: 10 * 86_400_000,
-      onReload: NOOP,
-      onOpenWorktree: NOOP,
-      onRetired: NOOP,
-    };
-    const browser = (
-      inventory: Parameters<typeof PullRequestBrowser>[0]["inventory"],
-    ) => (
-      <PullRequestBrowser
-        inventory={inventory}
-        onReload={NOOP}
-        projects={PROJECTS}
-        onOpen={NOOP}
-        density="tight"
-        idle={idleProps}
-      />
-    );
-    const el = render(browser(loading()));
-    act(() =>
-      [...el.querySelectorAll("button")]
-        .find((button) =>
-          button.textContent?.includes("Remove 1 with nothing unmerged…"),
-        )!
-        .click(),
-    );
-    act(() =>
-      [...document.querySelectorAll("button")]
-        .find((button) => button.textContent === "Remove 1")!
-        .click(),
-    );
-    // The inventory answers while the retirement is in flight.
-    render(browser(ready([])));
-    expect(document.body.textContent).toContain("Remove 1 worktree");
-    await act(async () => {
-      settle({
-        worktreeId: "wt-done",
-        status: "refused",
-        refusal: "a session is live there",
-        refusalKind: "sessions",
-      });
-    });
-    expect(document.body.textContent).toContain(
-      "0 removed; 1 refused — done-branch: a session is live there",
-    );
+    expect(el.textContent).toContain("Worktree cleanup1");
+    expect(el.textContent).toContain("wt-branch");
   });
 });
 

@@ -23,6 +23,23 @@ import {
   googleGmailReadParamsSchema,
   googleMeetListRecordsParamsSchema,
 } from "../googleReadSchemas.ts";
+import {
+  BUSY_WEEK_ARGS,
+  BUSY_WEEK_ROWS,
+  BUSY_WEEK_ALL_ELIGIBLE,
+  BUSY_MEET_RECORDS,
+} from "../test/googleCalendarBusyWeek.ts";
+import {
+  CALENDAR_CARD_GUIDANCE,
+  CALENDAR_CARD_ROW_FIELDS,
+  CALENDAR_FIRST_EVENT_CONTINUATION,
+} from "../test/googleCalendarCardFixture.ts";
+import { meetRows } from "../test/googleCalendarChainFixtures.ts";
+import {
+  calendarRangeFake,
+  calendarRouteBoundaryRow,
+  calendarRouteRows,
+} from "../test/googleCalendarRangeFake.ts";
 import * as L from "../test/googleReadLiterals.ts";
 import {
   GOOGLE_401_BODY,
@@ -42,6 +59,23 @@ import { GOOGLE_EDGE_READS } from "./googleReads.ts";
 import { createToolHost, type ToolCaller } from "./host.ts";
 import type { CredentialOutcome } from "./toolCredential.ts";
 import { EDGE_TOOLS } from "./tools.ts";
+
+vi.mock("../googleCalendarRead.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../googleCalendarRead.ts")>();
+  return {
+    ...actual,
+    runCalendarEventsRead: (
+      read: Parameters<typeof actual.runCalendarEventsRead>[0],
+      ctx: Parameters<typeof actual.runCalendarEventsRead>[1],
+    ) =>
+      actual.runCalendarEventsRead(
+        read,
+        ctx,
+        read.calendarId === "synthetic-small-budget" ? 300 : undefined,
+      ),
+  };
+});
 
 const SCOPE = (...names: string[]) =>
   names.map((name) => `https://www.googleapis.com/auth/${name}`).join(" ");
@@ -159,6 +193,277 @@ const json = (value: unknown, status = 200) =>
     status,
     headers: { "content-type": "application/json" },
   });
+
+describe("Calendar card mode through the tool host", () => {
+  const name = "google_calendar_list_events";
+  const requestCard = (view?: object) => ({
+    ...callerOf(view),
+    cardPayload: true as const,
+  });
+
+  test("separates the busy week from its digest, adds the zone and preserves paging copy", async () => {
+    calendarRangeFake({
+      rows: BUSY_WEEK_ROWS,
+      records: BUSY_MEET_RECORDS,
+    }).install();
+    const tools = host();
+    const args = { ...BUSY_WEEK_ARGS, ...BERLIN };
+    const answer = await tools.callForClient(name, args, requestCard());
+    assert.ok(answer.ok && answer.cardPayload);
+    assert.ok(Buffer.byteLength(answer.text) <= 4_500);
+    assert.ok(Buffer.byteLength(answer.cardPayload) <= 200_000);
+    const digest = JSON.parse(answer.text);
+    const card = JSON.parse(answer.cardPayload);
+    assert.equal(digest.cardShown, true);
+    assert.equal(digest.eventCount, 39);
+    assert.deepEqual(
+      card.events.map((row: { id: string }) => row.id),
+      BUSY_WEEK_ALL_ELIGIBLE,
+    );
+    assert.equal(digest.truncated, undefined);
+    assert.equal(card.truncated, undefined);
+    assert.ok(!answer.text.includes("calendar/event?eid="));
+    for (const result of [digest, card])
+      assert.equal(result.timeZone, "Europe/Berlin");
+    // One card line, right after the call's outcome line, sized as published.
+    assert.equal(lines.length, 3);
+    assert.match(
+      lines[1]!,
+      /^tool google_calendar_list_events client client-google-1 ok \d+ms$/,
+    );
+    assert.match(
+      lines[2]!,
+      new RegExp(
+        `^calendar card end=end_of_range first_meet=none events=39 offset=0 next_offset=none requests=\\d+ cap=600 .* digest_bytes=${Buffer.byteLength(answer.text)} card_bytes=${Buffer.byteLength(answer.cardPayload)}$`,
+      ),
+    );
+    for (const row of card.events as { id: string; summary?: string }[])
+      for (const text of [row.id, row.summary])
+        if (text) assert.ok(!lines[2]!.includes(text), text);
+    lines = [];
+    const paged = await tools.callForClient(
+      name,
+      { ...args, maxResults: 1 },
+      requestCard(),
+    );
+    assert.ok(paged.ok && paged.cardPayload);
+    const page = JSON.parse(paged.text);
+    assert.equal(page.nextOffset, 1);
+    assert.equal(page.presentationGuidance, CALENDAR_CARD_GUIDANCE);
+    assert.equal(page.rowFields, CALENDAR_CARD_ROW_FIELDS);
+    assert.equal(page.continuation, CALENDAR_FIRST_EVENT_CONTINUATION);
+    assert.equal(
+      JSON.parse(paged.cardPayload).continuation,
+      CALENDAR_FIRST_EVENT_CONTINUATION,
+    );
+    assert.match(
+      lines.at(-1)!,
+      /^calendar card end=max_results first_meet=none events=1 offset=0 next_offset=1 /,
+    );
+    lines = [];
+    const old = await tools.callForClient(name, args, callerOf());
+    assert.ok(old.ok);
+    assert.ok(!lines.some((line) => line.startsWith("calendar card")));
+    assert.equal(old.cardPayload, undefined);
+    assert.equal(JSON.parse(old.text).cardShown, undefined);
+    assert.ok(Buffer.byteLength(old.text) <= 4_500);
+  });
+
+  test("only the card call can spend more than 200 Google requests", async () => {
+    const rows = meetRows(3);
+    const make = () =>
+      calendarRangeFake({
+        rows,
+        records: ["e-0", "e-1", "e-2"],
+        participants: 90,
+      });
+    const count = (fake: ReturnType<typeof make>) =>
+      [...fake.requestsByPath.values()].reduce((a, b) => a + b, 0);
+    const fake = make();
+    fake.install();
+    const tools = host();
+    const args = {
+      date: GOOGLE_TEST_DATE,
+      ...BERLIN,
+      detailLevel: "compact",
+      includeMeetRecords: true,
+      includeMeetArtifacts: true,
+    };
+    const answer = await tools.callForClient(name, args, requestCard());
+    assert.ok(answer.ok && answer.cardPayload);
+    assert.equal(JSON.parse(answer.cardPayload).eventCount, 3);
+    assert.equal(count(fake), 283);
+    const cardLines = lines.filter((line) => line.startsWith("calendar card"));
+    assert.equal(cardLines.length, 1);
+    assert.match(
+      cardLines[0]!,
+      / requests=283 cap=600 meet_requests=282 max_chain_requests=94 /,
+    );
+    const plain = make();
+    plain.install();
+    assert.deepEqual(await tools.callForClient(name, args, callerOf()), {
+      ok: false,
+      code: "tool_error",
+      message: TOO_LARGE,
+    });
+    assert.equal(count(plain), 200);
+  });
+
+  test.each([{}, { includeMeetRecords: false, includeMeetArtifacts: false }])(
+    "requires the Meet grant before any Google read, flags %j",
+    async (flags) => {
+      const calendarOnly = viewOf({
+        scope: `openid ${SCOPE("calendar.readonly")}`,
+      });
+      const fake = calendarRangeFake({ rows: [] });
+      fake.install();
+      const tools = host();
+      const args = { date: GOOGLE_TEST_DATE, ...flags };
+      assert.deepEqual(
+        await tools.callForClient(name, args, requestCard(calendarOnly)),
+        { ok: false, code: "tool_error", message: notGranted("Meet") },
+      );
+      assert.equal(fake.requestsByPath.size, 0);
+      assert.ok(!lines.some((line) => line.startsWith("calendar card")));
+      const plain = await tools.callForClient(
+        name,
+        args,
+        callerOf(calendarOnly),
+      );
+      assert.ok(plain.ok);
+      assert.ok(fake.requestsByPath.size > 0);
+      // Even an opted-in caller object cannot select card mode on /mcp.
+      const mcp = await tools.mcpCall(name, args, requestCard(calendarOnly));
+      assert.ok(mcp.ok);
+      assert.equal(mcp.cardPayload, undefined);
+      assert.equal(JSON.parse(mcp.text).cardShown, undefined);
+      assert.ok(!lines.some((line) => line.startsWith("calendar card")));
+    },
+  );
+
+  test("counts the Calendar timezone read in the card line's requests", async () => {
+    const fake = calendarRangeFake({ rows: meetRows(2) });
+    fake.install();
+    const answer = await host().callForClient(
+      name,
+      { date: GOOGLE_TEST_DATE },
+      requestCard(),
+    );
+    assert.ok(answer.ok && answer.cardPayload);
+    assert.equal(
+      fake.requestsByPath.get("/calendar/v3/users/me/settings/timezone"),
+      1,
+    );
+    const total = [...fake.requestsByPath.values()].reduce((a, b) => a + b, 0);
+    assert.equal(total, 4);
+    const cardLines = lines.filter((line) => line.startsWith("calendar card"));
+    assert.deepEqual(cardLines.length, 1);
+    assert.match(
+      cardLines[0]!,
+      /^calendar card end=end_of_range first_meet=none events=2 offset=0 next_offset=none requests=4 cap=600 meet_requests=2 max_chain_requests=1 chains_started=2 chains_completed=2 chains_stopped=0 chains_failed=0 chains_discarded=0 peak_chains=2 elapsed_ms=\d+ digest_bytes=\d+ card_bytes=\d+$/,
+    );
+  });
+
+  test("a failed card call logs no card line", async () => {
+    calendarRangeFake({
+      rows: meetRows(1),
+      gate: async (url) =>
+        url.pathname === "/v2/conferenceRecords"
+          ? json({ error: { code: 401 } }, 401)
+          : undefined,
+    }).install();
+    const answer = await host().callForClient(
+      name,
+      { date: GOOGLE_TEST_DATE, ...BERLIN },
+      requestCard(),
+    );
+    assert.ok(!answer.ok);
+    assert.equal(lines.length, 2);
+    assert.match(
+      lines[1]!,
+      /^tool google_calendar_list_events client client-google-1 tool_error \d+ms$/,
+    );
+  });
+});
+
+describe("Calendar byte-bounded edge contract", () => {
+  const tool = "google_calendar_list_events";
+  test("the descriptor tells callers when to continue and when to narrow", () => {
+    const calendar = GOOGLE_EDGE_READS.find((entry) => entry.name === tool)!;
+    assert.ok(
+      calendar.description.endsWith(
+        "Answers are size-bounded: reducedFields and omittedDetails name trimmed detail; when nextOffset is present, repeat the call with offset=nextOffset; when scanLimitReached is true, narrow the range or add a query instead.",
+      ),
+    );
+    assert.ok(calendar.description.length <= 1024);
+    assert.ok(JSON.stringify(calendar.inputSchema).length <= 4096);
+    assert.deepEqual(calendar.inputSchema.properties.offset, {
+      type: "number",
+      description:
+        "Continuation cursor, a whole number from 0 to 2000. Pass nextOffset from a truncated answer, with every other argument unchanged.",
+    });
+  });
+
+  test("the host serializes a near-limit complete answer", async () => {
+    calendarRangeFake({ rows: [calendarRouteBoundaryRow()] }).install();
+    const args = { date: GOOGLE_TEST_DATE, detailLevel: "full", ...BERLIN };
+    const answer = await call(tool, args);
+    assert.ok(answer.ok, JSON.stringify(answer));
+    const edge = JSON.parse(answer.text);
+    const { timeZone, ...core } = edge;
+    assert.equal(timeZone, "Europe/Berlin");
+    const coreBytes = Buffer.byteLength(JSON.stringify(core));
+    assert.ok(
+      coreBytes >= 4228 && coreBytes <= 4244,
+      `Core page was ${coreBytes} bytes`,
+    );
+    assert.ok(Buffer.byteLength(answer.text) <= 4500);
+    assert.equal(core.nextOffset, undefined);
+  });
+
+  test("the host serializes a paged answer and its floored continuation", async () => {
+    calendarRangeFake({ rows: calendarRouteRows() }).install();
+    const args = { date: GOOGLE_TEST_DATE, detailLevel: "full", ...BERLIN };
+    const answer = await call(tool, args);
+    assert.ok(answer.ok, JSON.stringify(answer));
+    assert.ok(Buffer.byteLength(answer.text) <= 4500);
+    const page = JSON.parse(answer.text);
+    assert.equal(page.nextOffset, 1);
+    assert.ok(page.reducedFields.includes("markdownLink"));
+    assert.equal(page.events[0].descriptionShortened, true);
+    const tail = await call(tool, { ...args, offset: 1 });
+    assert.ok(tail.ok, JSON.stringify(tail));
+    assert.ok(Buffer.byteLength(tail.text) <= 4500);
+    assert.ok(
+      JSON.parse(tail.text).events[0].omittedDetails.includes("location"),
+    );
+  });
+
+  test("the host classifies offset and size refusals without substituting a generic Google error", async () => {
+    const fake = calendarRangeFake({ rows: [] });
+    fake.install();
+    const caller = callerOf();
+    await failsWith(
+      tool,
+      { date: GOOGLE_TEST_DATE, offset: 2001, ...BERLIN },
+      "offset must be a whole number from 0 to 2000; pass nextOffset from a truncated answer.",
+      caller,
+    );
+    assert.deepEqual(caller.reads, []);
+    assert.deepEqual(fake.calendarRequests, []);
+    await failsWith(
+      tool,
+      {
+        date: GOOGLE_TEST_DATE,
+        calendarId: "synthetic-small-budget",
+        ...BERLIN,
+      },
+      "The Calendar answer could not be reduced below the tool output limit. Narrow the date range or add a query.",
+      caller,
+    );
+    assert.equal(fake.calendarRequests.length, 1);
+  });
+});
 
 // ---------------------------------------------------------------- AC1
 
@@ -437,6 +742,10 @@ describe("descriptors: no render, timeZone added, within the client's bounds", (
     const calendar = GOOGLE_EDGE_READS.find(
       (t) => t.name === "google_calendar_list_events",
     )!.inputSchema.properties;
+    assert.equal(
+      calendar.maxResults?.description,
+      "Maximum events to return from offset on. Defaults to 25, maximum 500.",
+    );
     assert.ok(
       calendar.detailLevel?.description?.endsWith(
         "verbose Meet participant/link details.",

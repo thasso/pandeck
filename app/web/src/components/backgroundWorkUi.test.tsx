@@ -631,7 +631,7 @@ describe("the Background processes settings card", () => {
     return renderToStaticMarkup(
       <BackgroundProcessesSettingsSection
         settings={settings}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
   }

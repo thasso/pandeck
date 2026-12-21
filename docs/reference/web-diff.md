@@ -18,14 +18,11 @@ diff and code-file view in the app, with remembered display modes.
   without contents). It also owns the IDENTITY of everything handed to Pierre.
   Pierre's render effect carries no dependency array — it runs on every render
   of its React wrapper and compares `options` (shallowly), the file objects and
-  the annotations array by reference — so a fresh object rebuilds the surface:
-  the hover gutter that opens a comment blinks out under the pointer, and the
-  file is re-parsed and re-highlighted. Every caller builds those objects inline
-  (`oldFile={{ name, contents }}`, `comments={commentsConfigFor(path)}`) under a
-  page that re-renders on each socket broadcast, so the surface holds them by
-  value instead: `useStableCommentsConfig` (comments.tsx) plus the memos beside
-  it, and `useCallback` for the option handlers.
-  `DiffSurface.stability.test.tsx` pins it with a mocked Pierre. `App.tsx`
+  the annotations array by reference. A fresh object can rebuild the code DOM
+  and re-run parsing and highlighting. Callers build the file and comment config
+  inline under pages that re-render on socket broadcasts. The surfaces memoize
+  Pierre's props and hold equivalent file and comment configs by value.
+  `DiffSurface.stability.test.tsx` checks this with a mocked Pierre. `App.tsx`
   closes the other half by handing each worktree ONE `CommentActions` object for
   the life of the app.
 - `FileSurface.tsx` owns plain-file rendering with the same theme/wrap behavior,
@@ -50,22 +47,24 @@ diff and code-file view in the app, with remembered display modes.
   to `parseDiffOptions.ignoreWhitespace`, which Pierre only consults when it
   computes the diff from `oldFile`/`newFile` contents (not for pre-parsed patch
   text).
-- `comments.tsx` owns the compact line-comment widgets (thread card and
-  composer) and the `useLineComments` hook both surfaces share. The thread card
-  is the app-wide thread SHAPE: author, body (Markdown, through the shared
-  `common/CommentBody` — one comment body look for the whole app, at the size it
-  was typed at rather than the diff's mono caption), replies, then ONE bottom
-  row of icon actions — reply (the shared `common/CommentComposer`),
-  resolve/reopen, and delete at the far right behind a Yes/No confirm, which it
-  previously performed on a single unguarded tap. It offers no per-comment
-  handoff to an agent (that is a review, submitted as a batch from `../review/`)
-  and no jump (it renders on the line it annotates), and it badges the anchor
-  only when it has MOVED. Two anchor modes via `LineCommentsConfig`:
-  current-content surfaces (no `refOid`) display threads at re-anchored
-  `current` positions; committed surfaces pass `refOid` (the resolved commit oid
-  of the displayed new side) — threads then display at their immutable creation
-  anchors for exactly that commit, and new comments are created with
-  `NewWorktreeCommentAnchor.ref` so the server snapshots them at that commit.
+- `comments.tsx` owns the thread card and `useLineCommentComposer`. Each mounted
+  file or diff owns its draft and selection target. The hook returns stable
+  annotation entries; the views map them to Pierre's separate file and diff
+  annotation types. The thread card is the app-wide thread SHAPE: author, body
+  (Markdown, through the shared `common/CommentBody` — one comment body look for
+  the whole app, at the size it was typed at rather than the diff's mono
+  caption), replies, then ONE bottom row of icon actions — reply (the shared
+  `common/CommentComposer`), resolve/reopen, and delete at the far right behind
+  a Yes/No confirm, which it previously performed on a single unguarded tap. It
+  offers no per-comment handoff to an agent (that is a review, submitted as a
+  batch from `../review/`) and no jump (it renders on the line it annotates),
+  and it badges the anchor only when it has MOVED. Two anchor modes via
+  `LineCommentsConfig`: current-content surfaces (no `refOid`) display threads
+  at re-anchored `current` positions; committed surfaces pass `refOid` (the
+  resolved commit oid of the displayed new side) — threads then display at their
+  immutable creation anchors for exactly that commit, and new comments are
+  created with `NewWorktreeCommentAnchor.ref` so the server snapshots them at
+  that commit.
 
 ## Contract notes and rationale
 
@@ -95,55 +94,34 @@ diff and code-file view in the app, with remembered display modes.
   column replacement must restore both independently. Mutation and resize
   observation covers asynchronous highlight paints and layout changes as well as
   React remounts.
-- A bare tap on a diff row never creates a comment. Pierre's built-in gutter
-  plus button (`enableGutterUtility` + `onGutterUtilityClick`) is the primary
-  named affordance and opens its inline composer directly; native single-line
-  text selection is the secondary, sub-line path. `DiffCommentBarProvider`
-  coordinates selected targets from lazily mounted files in a changeset and
-  publishes `{ canComment, onComment, pendingCount, onSubmitReview }` through
-  `review/CommentActuation.tsx`. The shell's Add-comment action activates the
-  selected target from the page header on wide layouts and the object dock on
-  small layouts; the inspector carries that same action. The built-in plus
-  remains a small (roughly 20 px) thumb target and has been reported as easy to
-  miss on a phone. That is an accepted trade-off: a bare row tap is not a
-  deliberate named affordance, while replacing or overlaying Pierre's
-  shadow-owned target loses its pointer handling. This integration does not
-  enlarge the hit area, and this change was not regression-tested on a physical
-  phone; the secondary selection path and Chrome checks do not erase that
-  residual touch risk.
-- Keep controlled `selectedLines`, `enableLineSelection`, `enableGutterUtility`,
-  `onLineSelectionChange`, and `onGutterUtilityClick`. Do NOT pass
-  `renderGutterUtility`: Pierre's built-in utility owns pointer capture,
-  `touch-action`, range dragging, and pointerup dispatch, and its dedicated
-  callback is isolated from `onLineClick`. A custom slotted button races that
-  machinery on iOS and can degrade into double-tap zoom. Disable
-  selection/utility while a draft composer is open and clear selection on
-  submit/cancel. Pierre leaves code text natively selectable but exposes only
-  line-range callbacks, so `useDiffTextSelection` snapshots one selected line
-  from the open shadow root and maps it to offsets in the shown new-file text.
-  It uses `Selection.getComposedRanges({ shadowRoots })` where available because
-  Safari clamps ordinary `getRangeAt()` results at a shadow boundary, with the
-  variadic `getComposedRanges(...shadowRoots)` fallback shipped by Safari
-  17–18.1. If neither signature works (or the API is absent), this secondary
-  path fails closed without throwing; the gutter remains the supported primary
-  path. The snapshot clears on a collapsed/invalid selection, an outside
-  pointer-down, or Escape. Pointer-down on `[data-comment-actuation]` (and the
-  legacy `[data-comment-bar]`) is exempt from dismissal, and shell actuation
-  controls prevent its default so their click can consume the snapshot before
-  iOS collapses the native selection.
-- Diffs only create comments on the additions/current side, and a deletions-side
-  gutter activation or selection SAYS SO (a toast) rather than failing silently.
-- The new-comment composer sits one line down and is JUST the shared
-  `common/CommentComposer` row — send inside the field, Enter (Shift+Enter for a
-  newline), cancel beside send, growing with the text. It states no line: it
-  opens under the one the reader just pressed the gutter on, and the caption
-  that used to say so existed only to carry a ✕, which is now the composer's own
-  action. Opening it also CLEARS pierre's line selection, so no highlight is
-  left painted behind it. Escape cancels in both states, and an EMPTY composer
-  is also dismissed by a tap AWAY from the diff
-  (`useDismissEmptyComposerOnOutsideTap` — Pierre retargets shadow-DOM taps to
-  its `.app-diff-host` element, so one class check distinguishes "inside a diff"
-  from "outside", and taps inside stay the line handler's business).
+- Native code text selection arms the route's Add-comment action. Pierre's
+  gutter utility and line-number selection are off; bare row taps never create
+  comments. `DiffCommentBarProvider` coordinates selected targets from lazily
+  mounted files in a changeset and publishes
+  `{ canComment, onComment, pendingCount, onSubmitReview }` through
+  `review/CommentActuation.tsx`. The route's Add-comment action consumes the
+  active selection. Pierre's controlled `selectedLines` highlights a linked
+  `#L…` range, not the native text selection.
+- `useDiffTextSelection` reads a native range inside a single Pierre shadow root
+  and maps its endpoints to offsets in the displayed new-file text. A selection
+  can span lines: the selector keeps the full quote and the last line gets the
+  annotation. Patch-only views lack full text to map the selection. If either
+  endpoint is on the deletions side, a toast explains that comments attach to
+  the new side of a diff.
+- Safari clamps ordinary `getRangeAt()` results at a shadow boundary. The hook
+  asks for `Selection.getComposedRanges({ shadowRoots })` where available, with
+  the variadic `getComposedRanges(...shadowRoots)` fallback used by Safari
+  17–18.1. It rejects ranges outside the view. A collapsed or invalid range, an
+  outside pointer-down, or Escape clears that view's snapshot. Pointer-down on
+  `[data-comment-actuation]` or the legacy `[data-comment-bar]` is exempt; shell
+  actuation controls prevent its default so the click can consume the snapshot
+  before iOS collapses the selection.
+- The inline `common/CommentComposer` row opens below the last selected line.
+  Opening clears both the native selection and Pierre's range highlight. The
+  view cannot publish another target while its draft is open. Enter sends,
+  Shift+Enter inserts a newline, and Escape or Cancel closes the composer. Only
+  an empty draft closes on an outside tap. Pierre retargets shadow-DOM taps to
+  `.app-diff-host`, so taps inside a diff or file do not dismiss it.
 - Following a comment LANDS ON IT: `LineCommentsConfig.focus` ({ commentId,
   nonce }) names a thread, and `useFocusComment` scrolls the annotation into
   view and rings it briefly. Each thread's annotation carries a
@@ -158,8 +136,9 @@ diff and code-file view in the app, with remembered display modes.
   line height, inherited sans font) on every viewport. Do NOT use React
   `autoFocus` on coarse pointers: focusing as Pierre inserts the annotation
   makes iOS Safari zoom/pan the visual viewport to a corner despite the 16px
-  field. Fine pointers may focus with `focus({ preventScroll: true })`; touch
-  users deliberately tap the field after opening it. Keep annotation chrome
+  field. The Add-comment handler focuses a temporary input during the tap, then
+  the new-comment field takes focus with `preventScroll` when its annotation
+  mounts. Reply only requests autofocus on fine pointers. Keep annotation chrome
   compact: subtle edge accent rather than a nested card, transparent field, two
   rows, and short action controls.
 

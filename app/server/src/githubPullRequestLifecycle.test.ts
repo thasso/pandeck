@@ -4,6 +4,7 @@
  * or `closed,true,<timestamp>`, same number, same base repository ignoring
  * case, a bounded node ID. Everything else is refused, never defaulted.
  */
+import { createHash } from "node:crypto";
 import { expect, test } from "vitest";
 import {
   GithubLifecycleRefusal,
@@ -193,5 +194,202 @@ test.each<[string, unknown]>([
       nodeId: "PR_kwDOAbc123",
       state: "open",
     });
+  },
+);
+
+/** The base branch key a conflict observation keeps: never the name. */
+const keyOf = (ref: string) => createHash("sha256").update(ref).digest("hex");
+
+test.each([true, false, null])(
+  "an open answer with a head, a base branch and mergeable %s carries that verdict and only a key of the branch",
+  (mergeable) => {
+    const state = parseGithubPullRequestLifecycle(
+      pull({
+        head: { sha: HEAD, ref: "SECRET-BRANCH" },
+        base: {
+          ref: "SECRET-BASE",
+          sha: "f".repeat(40),
+          repo: { full_name: "Acme/Web" },
+        },
+        mergeable,
+        mergeable_state: "dirty",
+      }),
+      expected,
+    );
+    expect(state).toEqual({
+      number: 7,
+      nodeId: "PR_kwDOAbc123",
+      state: "open",
+      headSha: HEAD.toLowerCase(),
+      mergeability: { mergeable, baseKey: keyOf("SECRET-BASE") },
+    });
+    expect(JSON.stringify(state)).not.toMatch(/SECRET|dirty|ffff/);
+  },
+);
+
+test("the base branch key is case-sensitive and ignores the base commit", () => {
+  const read = (ref: string, sha: string) =>
+    parseGithubPullRequestLifecycle(
+      pull({
+        head: { sha: HEAD },
+        base: { ref, sha, repo: { full_name: "acme/web" } },
+        mergeable: false,
+      }),
+      expected,
+    ).mergeability?.baseKey;
+  expect(read("main", "a".repeat(40))).toBe(read("main", "b".repeat(40)));
+  expect(read("main", "a".repeat(40))).not.toBe(read("Main", "a".repeat(40)));
+  expect(read("release/1", "a".repeat(40))).toBe(keyOf("release/1"));
+});
+
+test.each<[string, Record<string, unknown>]>([
+  ["no mergeable field", { mergeable: undefined }],
+  ["a string mergeable", { mergeable: "false" }],
+  ["a numeric mergeable", { mergeable: 0 }],
+  ["no base branch", { base: { repo: { full_name: "acme/web" } } }],
+  ["an empty base branch", { baseRef: "" }],
+  ["a base branch with surrounding whitespace", { baseRef: " main" }],
+  ["a base branch with a control character", { baseRef: "ma\u0000in" }],
+  ["a base branch with a newline", { baseRef: "main\n" }],
+  ["an unbounded base branch", { baseRef: "b".repeat(256) }],
+  ["a numeric base branch", { baseRef: 7 }],
+  ["no head", { head: undefined }],
+  ["a short head", { head: { sha: HEAD.slice(0, 7) } }],
+])(
+  "an open answer with %s still proves the lifecycle, without conflict evidence",
+  (_name, over) => {
+    const { baseRef, ...rest } = over;
+    const answer = pull({
+      head: { sha: HEAD },
+      base: {
+        ref: Object.hasOwn(over, "baseRef") ? baseRef : "main",
+        repo: { full_name: "acme/web" },
+      },
+      mergeable: false,
+      ...rest,
+    });
+    if (Object.hasOwn(over, "mergeable") && over.mergeable === undefined)
+      delete answer.mergeable;
+    const state = parseGithubPullRequestLifecycle(answer, expected);
+    expect(state.state).toBe("open");
+    expect(state.mergeability).toBeUndefined();
+    expect(state.headSha).toBe(
+      Object.hasOwn(over, "head") ? undefined : HEAD.toLowerCase(),
+    );
+  },
+);
+
+test("closed and merged answers never carry conflict evidence", () => {
+  const extra = {
+    head: { sha: HEAD },
+    base: { ref: "main", repo: { full_name: "acme/web" } },
+    mergeable: false,
+  };
+  expect(
+    parseGithubPullRequestLifecycle(
+      pull({ ...extra, state: "closed" }),
+      expected,
+    ),
+  ).toEqual({ number: 7, nodeId: "PR_kwDOAbc123", state: "closed" });
+  expect(
+    parseGithubPullRequestLifecycle(
+      pull({
+        ...extra,
+        state: "closed",
+        merged: true,
+        merged_at: "2026-12-01T10:20:30Z",
+      }),
+      expected,
+    ).mergeability,
+  ).toBeUndefined();
+});
+
+const RESULT = "C0FFEE00".repeat(5);
+/** A merged answer with every part the landed-commit evidence rests on. */
+function mergedPull(over: Record<string, unknown> = {}) {
+  return pull({
+    state: "closed",
+    merged: true,
+    merged_at: "2026-12-01T10:20:30Z",
+    merge_commit_sha: RESULT,
+    head: { sha: HEAD, ref: "SECRET-BRANCH" },
+    base: {
+      ref: "main",
+      sha: "f".repeat(40),
+      repo: { id: 4242, full_name: "Acme/Web" },
+    },
+    ...over,
+  });
+}
+
+test("a merged answer carries its landed commit, head, base repository ID and only a key of the base branch", () => {
+  const state = parseGithubPullRequestLifecycle(mergedPull(), expected);
+  expect(state).toEqual({
+    number: 7,
+    nodeId: "PR_kwDOAbc123",
+    state: "merged",
+    mergedAt: Date.parse("2026-12-01T10:20:30Z"),
+    mergedResult: {
+      commitSha: RESULT.toLowerCase(),
+      headSha: HEAD.toLowerCase(),
+      baseRepositoryId: 4242,
+      baseKey: keyOf("main"),
+    },
+  });
+  expect(state.headSha).toBeUndefined();
+  expect(state.mergeability).toBeUndefined();
+  expect(JSON.stringify(state)).not.toMatch(/SECRET|ffff|"main"/);
+});
+
+test("open and closed answers never carry a landed commit, even with a test merge SHA", () => {
+  for (const state of ["open", "closed"])
+    expect(
+      parseGithubPullRequestLifecycle(
+        mergedPull({ state, merged: false, merged_at: null }),
+        expected,
+      ).mergedResult,
+    ).toBeUndefined();
+});
+
+test.each<[string, Record<string, unknown>]>([
+  ["no merge commit", { merge_commit_sha: null }],
+  ["a short merge commit", { merge_commit_sha: RESULT.slice(0, 12) }],
+  ["an all-zero merge commit", { merge_commit_sha: "0".repeat(40) }],
+  ["a numeric merge commit", { merge_commit_sha: 1234 }],
+  ["no head", { head: null }],
+  ["a short head", { head: { sha: HEAD.slice(0, 7) } }],
+  ["an all-zero head", { head: { sha: "0".repeat(40) } }],
+  [
+    "no base repository ID",
+    { base: { ref: "main", repo: { full_name: "acme/web" } } },
+  ],
+  [
+    "a string base repository ID",
+    { base: { ref: "main", repo: { id: "4242", full_name: "acme/web" } } },
+  ],
+  [
+    "a zero base repository ID",
+    { base: { ref: "main", repo: { id: 0, full_name: "acme/web" } } },
+  ],
+  [
+    "an unsafe base repository ID",
+    {
+      base: {
+        ref: "main",
+        repo: { id: Number.MAX_SAFE_INTEGER + 1, full_name: "acme/web" },
+      },
+    },
+  ],
+  ["no base branch", { base: { repo: { id: 4242, full_name: "acme/web" } } }],
+  [
+    "a base branch with edge space",
+    { base: { ref: " main", repo: { id: 4242, full_name: "acme/web" } } },
+  ],
+])(
+  "a merged answer with %s still proves the merge, without a landed commit",
+  (_name, over) => {
+    const state = parseGithubPullRequestLifecycle(mergedPull(over), expected);
+    expect(state.state).toBe("merged");
+    expect(state.mergedResult).toBeUndefined();
   },
 );

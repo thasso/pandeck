@@ -12,18 +12,23 @@
 
 import { sha256Hex } from "./sha256.ts";
 
-export type LazyBlockKind = "thinking" | "toolInput" | "toolOutput";
+/**
+ * The bodies a projection may omit. `toolCardPayload` is a tool result's
+ * rendering-only card payload (`ToolResultSessionEntry.cardPayload`): never
+ * model context, always one whole string, `blockIndex` 0.
+ */
+export type LazyBlockKind =
+  "thinking" | "toolInput" | "toolOutput" | "toolCardPayload";
 
 /**
  * Names one live body: a thinking block of the in-flight assistant message
- * (`blockIndex` into the stream's content), or a tool stream's input/output
- * (`blockIndex` 0). Transient like the stream itself — it is never persisted
- * and stops meaning anything once the stream's durable entry lands.
+ * (`blockIndex` into the stream's content), or a tool stream's input, output or
+ * card payload (`blockIndex` 0). It expires when the durable entry lands.
  */
 export interface LiveBodyKey {
   streamId: string;
   blockIndex: number;
-  /** The same kinds as a lazy block: a thinking body, a tool's input or output. */
+  /** The same kinds as a lazy block: a thinking body, a tool's input, output or card payload. */
   kind: LazyBlockKind;
 }
 
@@ -31,8 +36,8 @@ export interface LiveBodyKey {
  * Reference to a live block body the wire projection OMITS. The runtime keeps
  * the full body; a viewer that renders it subscribes
  * (`setLiveBodySubscriptions`) and receives a replacement snapshot followed by
- * ordered deltas. `length`/`lineCount` are what a collapsed row shows and what
- * the client compares its hydrated copy against.
+ * ordered deltas for bodies that are still growing. A final card payload
+ * only needs the replacement. `length`/`lineCount` describe the held body.
  */
 export interface LiveBodyRef extends LiveBodyKey {
   /** Characters accumulated so far (JSON bytes for `toolInput`). */

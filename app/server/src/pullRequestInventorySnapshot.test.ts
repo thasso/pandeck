@@ -73,3 +73,52 @@ test("an unknown cache version is a cold cache", () => {
 
   assert.equal(readPullRequestInventorySnapshot(), null);
 });
+
+test("your review evidence is served only against the GitHub login configured now", () => {
+  const github = (login: string | undefined): PullRequestInventoryItem => ({
+    ...item(),
+    provider: "github",
+    repositoryKey: "acme/pa",
+    repoWebUrl: "https://github.com/acme/pa",
+    url: "https://github.com/acme/pa/pull/7",
+    viewerReview: {
+      ...(login ? { login } : {}),
+      latest: {
+        id: "PRR_1",
+        verdict: "approved",
+        submittedAt: 100,
+      },
+      standing: {
+        id: "PRR_1",
+        verdict: "approved",
+        submittedAt: 100,
+      },
+    },
+  });
+  const snapshot = (one: PullRequestInventoryItem) => ({
+    version: 1 as const,
+    builtAt: 200,
+    projects: { pa: { items: [one], fetchedAt: 123 } },
+  });
+  const served = (
+    one: PullRequestInventoryItem,
+    current: string | null,
+  ): PullRequestInventoryItem =>
+    pullRequestInventoryResponse(snapshot(one), (owner, repo) => {
+      assert.deepEqual([owner, repo], ["acme", "pa"]);
+      return current;
+    }).items[0]!;
+
+  // Read as alice, served after the PAT (or gateway connection) became bob's.
+  assert.equal(served(github("alice"), "bob").viewerReview, undefined);
+  // Nothing has proven who the configured identity is yet: unknown, not alice.
+  assert.equal(served(github("alice"), null).viewerReview, undefined);
+  // Evidence that names no login cannot be bound to anyone.
+  assert.equal(served(github(undefined), "alice").viewerReview, undefined);
+  // The same identity, whatever the case GitHub spelled it in.
+  assert.deepEqual(served(github("alice"), "Alice"), github("alice"));
+  // The rest of the row stays.
+  assert.equal(served(github("alice"), "bob").title, "Pull 7");
+  // A provider without such evidence is untouched.
+  assert.deepEqual(served(item(), "bob"), item());
+});

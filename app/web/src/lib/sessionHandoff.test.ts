@@ -10,6 +10,7 @@ import {
   appendReviewReportConvention,
   buildPullRequestReviewPrompt,
   buildSessionReviewPrompt,
+  pullRequestLinkedTask,
   pullRequestReviewContext,
   reviewAgentType,
   reviewContextForSession,
@@ -494,6 +495,39 @@ describe("pullRequestReviewContext", () => {
   });
 });
 
+describe("pullRequestLinkedTask", () => {
+  const lists = (tasks: TaskSummary[], fresh = true) => ({
+    sessions: { rows: [] as SessionListItem[], fresh },
+    tasks: { rows: tasks, fresh },
+  });
+
+  it("names the pull request's single live Task, provisionally", () => {
+    expect(
+      pullRequestLinkedTask(
+        ["task-9"],
+        lists([task({ id: "task-9", title: "Ship the view" })]),
+      ),
+    ).toEqual({ taskId: "task-9", title: "Ship the view" });
+  });
+
+  it("names nothing for an archived Task or an ambiguous pair", () => {
+    expect(pullRequestLinkedTask(["gone"], lists([]))).toBeUndefined();
+    expect(
+      pullRequestLinkedTask(
+        ["a", "b"],
+        lists([task({ id: "a" }), task({ id: "b" })]),
+      ),
+    ).toBeUndefined();
+  });
+
+  it("keeps a server id a cold list cannot judge, under its canonical label", () => {
+    expect(pullRequestLinkedTask(["task-3"], lists([], false))).toEqual({
+      taskId: "task-3",
+      title: "Task-task-3",
+    });
+  });
+});
+
 describe("buildPullRequestReviewPrompt", () => {
   const prompt = buildPullRequestReviewPrompt({
     number: 312,
@@ -534,14 +568,32 @@ describe("the Pull Requests view's review staging", () => {
     app.indexOf("const startWorktreeReviewDraft = useCallback("),
   );
 
-  it("stages the project, the worktree, the Task and the prompt", () => {
-    expect(handler).toContain("pullRequestReviewContext(");
-    expect(handler).toContain("setPendingProjectContext(");
-    expect(handler).toContain("setPendingWorktreeContext(worktreeId)");
-    expect(handler).toContain("setPendingTaskAttach(context.task ?? null)");
-    expect(handler).toContain("buildPullRequestReviewPrompt(item)");
-    expect(handler).toContain("navigate(SESSIONS_CREATE_PATH)");
-    expect(handler).toContain("startStagedSession(");
+  it("stages the project, the Task and the prompt at once, and no worktree yet", () => {
+    const stage = handler.slice(
+      0,
+      handler.indexOf("const bindPullRequestReviewCheckout = useCallback("),
+    );
+    expect(stage).toContain("setPendingProjectContext(item.projectId)");
+    expect(stage).toContain("pullRequestLinkedTask(item.taskIds");
+    expect(stage).toContain("setPendingTaskAttach(task ?? null)");
+    // Only the server's verified checkout may become the draft's worktree.
+    expect(stage).toContain("setPendingWorktreeContext(null)");
+    expect(stage).not.toContain("setPendingWorktreeContext(worktreeId)");
+    expect(stage).toContain("buildPullRequestReviewPrompt(item)");
+    expect(stage).toContain("navigate(SESSIONS_CREATE_PATH)");
+    expect(stage).toContain("startStagedSession(");
+  });
+
+  it("stages the verified checkout, and its Task, into that draft", () => {
+    const bind = handler.slice(
+      handler.indexOf("const bindPullRequestReviewCheckout = useCallback("),
+    );
+    expect(bind).toContain("pullRequestReviewContext(");
+    expect(bind).toContain("const worktreeId = outcome.worktreeId;");
+    expect(bind).toContain("setPendingWorktreeContext(worktreeId)");
+    // The checkout's Task replaces the provisional one, never a user's pick.
+    expect(bind).toContain("=== provisionalTaskId");
+    expect(bind).toContain("(context.task ?? null)");
   });
 
   it("decides the Task from server ids, with the lists' currency alongside", () => {
@@ -567,8 +619,8 @@ describe("the Pull Requests view's review staging", () => {
     // A review wants an independent look, exactly as the `/review` handoff:
     // model, provider and thinking stay the user's pick.
     expect(handler).toContain("newSessionRuntimeDefaults(");
-    expect(handler).toContain(
-      "reviewAgentType(context, defaultCodingAgentType)",
-    );
+    // The coding persona from the start: the draft is about a checkout,
+    // and Send waits for it.
+    expect(handler).toContain("agentType: defaultCodingAgentType,");
   });
 });

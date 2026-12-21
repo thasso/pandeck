@@ -66,9 +66,8 @@
  * Every write to a record (put, clear, connect, refresh) runs in its lane,
  * one at a time and in order. A refresh is single-flight per record, re-reads
  * the record in the lane, and writes the rotated refresh token before it
- * caches or answers anything: Slack and GitHub rotate it on every use. Neither
- * a refresh nor a connect follows a caller's signal; a caller that stops
- * waiting only stops its own wait.
+ * caches or answers anything. Neither a refresh nor a connect follows a
+ * caller's signal; a caller that stops waiting only stops its own wait.
  *
  * `close()` stops admission at once: every later put, clear, connect or
  * refresh answers unavailable, queued ones are refused unrun, and it resolves

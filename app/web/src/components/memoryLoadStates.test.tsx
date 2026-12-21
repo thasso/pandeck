@@ -97,7 +97,7 @@ it("draws a placeholder in the slot of the row whose lineage was opened", async 
         models={[]}
         settings={{ memory: settings, profile } as AppSettings}
         memory={memory()}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
   });

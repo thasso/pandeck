@@ -1,9 +1,17 @@
 import { randomUUID } from "node:crypto";
 import {
+  githubWatchSha,
+  isGithubPullRequestChangeEvent,
   watchHasPendingMatch,
   type GithubCiOutcome,
   type GithubCiWatchSource,
+  type GithubPullRequestChangeEvent,
+  type GithubPullRequestEventRef,
   type GithubPullRequestWatchSource,
+  type GithubReviewThreadReplyWatchSource,
+  type GithubReviewThreadResolvedWatchSource,
+  type GithubPullRequestCommentWatchSource,
+  type GithubReviewWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
   type WatchDetail,
@@ -17,6 +25,31 @@ import {
   slackWatchTsAtMs,
   type SlackWatchBinding,
 } from "../slackWatchContract.ts";
+import { savedMs, savedReviewBatch } from "../watches/watchGithubReviews.ts";
+import {
+  publicThreadReplyLocator,
+  publicThreadReplySettings,
+  publicThreadReplySource,
+  savedThreadReplyBatch,
+} from "../watches/watchGithubThreadReplies.ts";
+import {
+  publicThreadResolutionLocator,
+  publicThreadResolutionProgress,
+  publicThreadResolutionSource,
+  savedThreadResolutionBatch,
+  savedThreadResolutionState,
+  threadResolutionClaimsOwed,
+  threadResolutionStatus,
+} from "../watches/watchGithubThreadResolution.ts";
+import {
+  publicPullRequestCommentLocator,
+  publicPullRequestCommentProgress,
+  publicPullRequestCommentSource,
+  pullRequestCommentClaimsOwed,
+  pullRequestCommentStatus,
+  savedPullRequestCommentBatch,
+  savedPullRequestCommentState,
+} from "../watches/watchGithubPullRequestComments.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
@@ -29,15 +62,85 @@ export interface JiraWatchCursor {
 }
 
 type SlackWatchCursor = { ts: string };
-/** The last pull request state a GitHub Watch proved; merged is final. */
-export type GithubWatchCursor = { prState: "open" | "closed" | "merged" };
+/**
+ * A conflict Watch's progress (`docs/watches.md`): `clear` last saw no
+ * conflict, so it can match; `suspected` saw one conflicting check at that
+ * head and base branch (`baseKey`, a private equality key, never the name);
+ * `conflicting` can't match again until a check sees no conflict. `headSha`
+ * of `conflicting` is the head its match confirmed, absent when the conflict
+ * already held at creation.
+ */
+export type GithubConflictCursor =
+  | { state: "clear" }
+  | { state: "suspected"; headSha: string; baseKey: string }
+  | { state: "conflicting"; headSha?: string };
+
+/**
+ * The last pull request state a GitHub Watch proved; merged is final. A
+ * head change Watch also keeps the head it last proved (40 lowercase hex),
+ * a conflict Watch its {@link GithubConflictCursor}; both stay `open`.
+ */
+export type GithubWatchCursor = {
+  prState: "open" | "closed" | "merged";
+  headSha?: string;
+  conflict?: GithubConflictCursor;
+};
 /**
  * The last CI outcome a GitHub CI Watch proved, and the exact commit it was
  * seen at: the observation, never the pull request's head now.
  */
 export type GithubCiWatchCursor = { sha: string; outcome: GithubCiOutcome };
+/**
+ * A review Watch's progress (`docs/watches.md`): every submitted review ID
+ * its checks have seen, ascending and unique, at most 999, never evicted.
+ * `closing` is set only with a match owed by the final check after the pull
+ * request merged or closed: delivering it ends the Watch.
+ */
+export type GithubReviewWatchCursor = {
+  submitted: number[];
+  closing?: "merged" | "closed";
+};
+/**
+ * A review discussion Watch's progress (`docs/watches.md`): every direct
+ * reply ID to its original comment its checks have seen, by any author,
+ * ascending and unique, at most 999, never evicted. `closing` as for
+ * {@link GithubReviewWatchCursor}.
+ */
+export type GithubThreadReplyWatchCursor = {
+  replies: number[];
+  closing?: "merged" | "closed";
+};
+/**
+ * A discussion resolution Watch's progress (`docs/watches.md`): its original
+ * comment and review thread, both checked against the definition's pins, and
+ * whether the last successful check saw the discussion resolved. `closing`
+ * as for {@link GithubReviewWatchCursor}.
+ */
+export type GithubThreadResolutionWatchCursor = {
+  rootCommentId: number;
+  threadId: string;
+  resolved: boolean;
+  closing?: "merged" | "closed";
+};
+/**
+ * A pull request comment Watch's progress (`docs/watches.md`): every general
+ * comment ID its creation and checks have seen, by any author, ascending and
+ * unique, at most 1,000, never evicted. `closing` as for
+ * {@link GithubReviewWatchCursor}.
+ */
+export type GithubPullRequestCommentWatchCursor = {
+  comments: number[];
+  closing?: "merged" | "closed";
+};
 export type WatchCursor =
-  JiraWatchCursor | SlackWatchCursor | GithubWatchCursor | GithubCiWatchCursor;
+  | JiraWatchCursor
+  | SlackWatchCursor
+  | GithubWatchCursor
+  | GithubCiWatchCursor
+  | GithubReviewWatchCursor
+  | GithubThreadReplyWatchCursor
+  | GithubThreadResolutionWatchCursor
+  | GithubPullRequestCommentWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -83,11 +186,59 @@ export type GithubCiWatchDefinition = DefinitionSettings & {
   pullRequestNodeId?: string;
 };
 
+/** Like {@link GithubWatchDefinition}, for new reviews on that pull request. */
+export type GithubReviewWatchDefinition = DefinitionSettings & {
+  source: GithubReviewWatchSource;
+  authority: GithubWatchAuthority;
+  pullRequestNodeId: string;
+};
+
+/**
+ * Like {@link GithubWatchDefinition}, for new replies to one inline review
+ * discussion on that pull request. The original comment is the source's;
+ * its replies are never pinned here.
+ */
+export type GithubThreadReplyWatchDefinition = DefinitionSettings & {
+  source: GithubReviewThreadReplyWatchSource;
+  authority: GithubWatchAuthority;
+  pullRequestNodeId: string;
+};
+
+/**
+ * Like {@link GithubThreadReplyWatchDefinition}, for the resolution of that
+ * discussion, plus the GraphQL node ID of its review thread found at
+ * creation. Private, like the other pins: never in a summary, detail, card,
+ * log or prompt.
+ */
+export type GithubThreadResolutionWatchDefinition = DefinitionSettings & {
+  source: GithubReviewThreadResolvedWatchSource;
+  authority: GithubWatchAuthority;
+  pullRequestNodeId: string;
+  threadId: string;
+};
+
+/**
+ * Like {@link GithubWatchDefinition}, for new general comments on that pull
+ * request, plus, only for `authors: "user"`, the account ID the named
+ * username had at creation, never the checking account's. Private, like the
+ * other pins: never in a summary, detail, card, history, log or prompt.
+ */
+export type GithubPullRequestCommentWatchDefinition = DefinitionSettings & {
+  source: GithubPullRequestCommentWatchSource;
+  authority: GithubWatchAuthority;
+  pullRequestNodeId: string;
+  authorAccountId?: number;
+};
+
 export type WatchDefinition =
   | JiraWatchDefinition
   | SlackWatchDefinition
   | GithubWatchDefinition
-  | GithubCiWatchDefinition;
+  | GithubCiWatchDefinition
+  | GithubReviewWatchDefinition
+  | GithubThreadReplyWatchDefinition
+  | GithubThreadResolutionWatchDefinition
+  | GithubPullRequestCommentWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -138,6 +289,45 @@ export type GithubCiWatchRecord = WatchRecord & {
   progress: Progress & { cursor: GithubCiWatchCursor };
 };
 
+/**
+ * A review Watch's record. Its saved cursor is typed but unchecked: every
+ * check and delivery reads it strictly (`watchGithubReviews.ts`) first.
+ */
+export type GithubReviewWatchRecord = WatchRecord & {
+  definition: GithubReviewWatchDefinition;
+  progress: Progress & { cursor: GithubReviewWatchCursor };
+};
+
+/**
+ * A review discussion Watch's record. Its saved cursor is typed but
+ * unchecked: every check and delivery reads it strictly
+ * (`watchGithubThreadReplies.ts`) first.
+ */
+export type GithubThreadReplyWatchRecord = WatchRecord & {
+  definition: GithubThreadReplyWatchDefinition;
+  progress: Progress & { cursor: GithubThreadReplyWatchCursor };
+};
+
+/**
+ * A discussion resolution Watch's record. Its saved cursor is typed but
+ * unchecked: every check and delivery reads it strictly
+ * (`watchGithubThreadResolution.ts`) first.
+ */
+export type GithubThreadResolutionWatchRecord = WatchRecord & {
+  definition: GithubThreadResolutionWatchDefinition;
+  progress: Progress & { cursor: GithubThreadResolutionWatchCursor };
+};
+
+/**
+ * A pull request comment Watch's record. Its saved state is typed but
+ * unchecked: every consumer reads it strictly
+ * (`watchGithubPullRequestComments.ts`) first.
+ */
+export type GithubPullRequestCommentWatchRecord = WatchRecord & {
+  definition: GithubPullRequestCommentWatchDefinition;
+  progress: Progress & { cursor: GithubPullRequestCommentWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -153,9 +343,24 @@ export function isSlackWatch(row: WatchRecord): row is SlackWatchRecord {
 }
 
 export function isGithubWatch(row: WatchRecord): row is GithubWatchRecord {
+  const { source } = row.definition;
+  if (source.kind !== "githubPullRequestState") return false;
+  // A head change or conflict Watch is one whatever its saved cursor holds:
+  // its check and delivery read that cursor strictly and fail only it.
   return (
-    row.definition.source.kind === "githubPullRequestState" &&
+    isGithubPullRequestChangeEvent(source.event) ||
     "prState" in row.progress.cursor
+  );
+}
+
+/**
+ * A lifecycle Watch whose last check saw its pull request merged. A head
+ * change or conflict Watch never saves a merged cursor, so it never counts.
+ */
+export function githubLifecycleMerged(row: GithubWatchRecord): boolean {
+  return (
+    !isGithubPullRequestChangeEvent(row.definition.source.event) &&
+    row.progress.cursor.prState === "merged"
   );
 }
 
@@ -166,11 +371,55 @@ export function isGithubCiWatch(row: WatchRecord): row is GithubCiWatchRecord {
   );
 }
 
-/** Either kind of GitHub Watch: both poll, hold and deliver on one arm. */
+/**
+ * A review Watch, by its source alone: its check and delivery read the saved
+ * cursor strictly and fail only it, never as a default.
+ */
+export function isGithubReviewWatch(
+  row: WatchRecord,
+): row is GithubReviewWatchRecord {
+  return row.definition.source.kind === "githubPullRequestReview";
+}
+
+/** A review discussion Watch, by its source alone, like a review Watch. */
+export function isGithubThreadReplyWatch(
+  row: WatchRecord,
+): row is GithubThreadReplyWatchRecord {
+  return row.definition.source.kind === "githubReviewThreadReply";
+}
+
+/** A discussion resolution Watch, by its source alone, like a review Watch. */
+export function isGithubThreadResolutionWatch(
+  row: WatchRecord,
+): row is GithubThreadResolutionWatchRecord {
+  return row.definition.source.kind === "githubReviewThreadResolved";
+}
+
+/** A pull request comment Watch, by its source alone, like a review Watch. */
+export function isGithubPullRequestCommentWatch(
+  row: WatchRecord,
+): row is GithubPullRequestCommentWatchRecord {
+  return row.definition.source.kind === "githubPullRequestComment";
+}
+
+/** Any kind of GitHub Watch: all poll, hold and deliver on one arm. */
 export function isGithubSourceWatch(
   row: WatchRecord,
-): row is GithubWatchRecord | GithubCiWatchRecord {
-  return isGithubWatch(row) || isGithubCiWatch(row);
+): row is
+  | GithubWatchRecord
+  | GithubCiWatchRecord
+  | GithubReviewWatchRecord
+  | GithubThreadReplyWatchRecord
+  | GithubThreadResolutionWatchRecord
+  | GithubPullRequestCommentWatchRecord {
+  return (
+    isGithubWatch(row) ||
+    isGithubCiWatch(row) ||
+    isGithubReviewWatch(row) ||
+    isGithubThreadReplyWatch(row) ||
+    isGithubThreadResolutionWatch(row) ||
+    isGithubPullRequestCommentWatch(row)
+  );
 }
 
 interface Row {
@@ -253,6 +502,13 @@ function all(): WatchRecord[] {
   ).map(record);
 }
 
+function activeUnexpiredCount(now: number): number {
+  const rows = getDb()
+    .prepare(`SELECT * FROM session_watches WHERE state = 'active' AND ${LIVE}`)
+    .all() as unknown as Row[];
+  return rows.filter((row) => !watchExpired(record(row), now)).length;
+}
+
 function due(now: number): WatchRecord[] {
   return (
     getDb()
@@ -296,7 +552,11 @@ function insert(
       JSON.stringify(definition),
       JSON.stringify(initial.progress),
     );
-    recordHistory(id, initial.progress);
+    recordHistory(id, {
+      state: "active",
+      definition,
+      progress: initial.progress,
+    });
     touched.add(id);
     return id;
   });
@@ -335,8 +595,20 @@ function createSlack(
  */
 function createGithub(
   sessionId: string,
-  definition: GithubWatchDefinition | GithubCiWatchDefinition,
-  cursor: GithubWatchCursor | GithubCiWatchCursor,
+  definition:
+    | GithubWatchDefinition
+    | GithubCiWatchDefinition
+    | GithubReviewWatchDefinition
+    | GithubThreadReplyWatchDefinition
+    | GithubThreadResolutionWatchDefinition
+    | GithubPullRequestCommentWatchDefinition,
+  cursor:
+    | GithubWatchCursor
+    | GithubCiWatchCursor
+    | GithubReviewWatchCursor
+    | GithubThreadReplyWatchCursor
+    | GithubThreadResolutionWatchCursor
+    | GithubPullRequestCommentWatchCursor,
   now: number,
   nextCheckAtMs: number,
   match?: WatchMatchBatch,
@@ -353,13 +625,99 @@ function createGithub(
   });
 }
 
-/** Keep the batch's newest outcome as its history entry, newest 20 kept. */
-function recordHistory(id: string, progress: Progress): void {
+/**
+ * Keep the batch's newest outcome as its history entry, newest 20 kept.
+ *
+ * A review, review discussion or discussion resolution Watch's batch is
+ * recorded only in the shape its check writes, and joins history only from the save that made it new (`previous` is the
+ * stored batch's ID). A later save of the same batch (its delivery status,
+ * a retry, pause, restart or expiry) moves only the outcome of the entry the
+ * check recorded, and only while the stored batch still matches it: evidence
+ * its delivery refuses never rewrites, adds or evicts an entry. A discussion
+ * resolution Watch records nothing from a saved state other than exactly
+ * what its kind writes (`savedThreadResolutionState`), its delivery status
+ * included, before the write as after it: a damaged state stays unrecorded
+ * when a pause or expiry changes only the state around it. Its status is
+ * recorded without text naming a pin (`threadResolutionStatus`). A pull
+ * request comment Watch is recorded the same way, by its own checks
+ * (`savedPullRequestCommentState`), its status with only a fixed detail
+ * (`pullRequestCommentStatus`).
+ */
+function recordHistory(
+  id: string,
+  saved: Pick<WatchRecord, "state" | "definition" | "progress">,
+  before?: Pick<WatchRecord, "state" | "definition" | "progress">,
+): void {
+  const { source } = saved.definition;
+  const resolution = source.kind === "githubReviewThreadResolved";
+  const comments = source.kind === "githubPullRequestComment";
+  if (
+    (resolution || comments) &&
+    [saved, ...(before ? [before] : [])].some(
+      (state) =>
+        "error" in
+        (resolution
+          ? savedThreadResolutionState(
+              state as Pick<
+                GithubThreadResolutionWatchRecord,
+                "state" | "definition"
+              > & { progress: unknown },
+            )
+          : savedPullRequestCommentState(
+              state as Pick<
+                GithubPullRequestCommentWatchRecord,
+                "state" | "definition"
+              > & { progress: unknown },
+            )),
+    )
+  )
+    return;
+  const previous = before && storedBatchId(before.progress);
+  const { progress } = saved;
+  const delivery =
+    resolution && progress.delivery
+      ? threadResolutionStatus(
+          saved.definition as GithubThreadResolutionWatchDefinition,
+          progress.delivery,
+        )
+      : comments && progress.delivery
+        ? pullRequestCommentStatus(progress.delivery)
+        : progress.delivery;
   const batch = progress.lastMatch;
   if (!batch) return;
+  if (
+    source.kind === "githubPullRequestReview" ||
+    source.kind === "githubReviewThreadReply" ||
+    source.kind === "githubReviewThreadResolved" ||
+    source.kind === "githubPullRequestComment"
+  ) {
+    // Before any lookup: a restored ID no check writes isn't even bindable.
+    if (
+      source.kind === "githubPullRequestReview"
+        ? !savedReviewBatch(source, batch, "pending")
+        : source.kind === "githubReviewThreadReply"
+          ? !savedThreadReplyBatch(source, batch, "pending")
+          : source.kind === "githubReviewThreadResolved"
+            ? !savedThreadResolutionBatch(
+                saved.definition as GithubThreadResolutionWatchDefinition,
+                batch,
+                "pending",
+              )
+            : !savedPullRequestCommentBatch(
+                saved.definition as GithubPullRequestCommentWatchDefinition,
+                batch,
+                "pending",
+              )
+    )
+      return;
+    if (batch.id === previous) {
+      recordReviewOutcome(id, batch, delivery);
+      return;
+    }
+  }
   const entry: WatchHistoryEntry = {
     ...batch,
-    ...(progress.delivery ? { delivery: progress.delivery } : {}),
+    ...(delivery ? { delivery } : {}),
   };
   const db = getDb();
   db.prepare(
@@ -371,6 +729,52 @@ function recordHistory(id: string, progress: Progress): void {
        SELECT batch_id FROM session_watch_history WHERE watch_id = ?
        ORDER BY matched_at_ms DESC, rowid DESC LIMIT ?)`,
   ).run(id, id, MAX_HISTORY);
+}
+
+/**
+ * The delivery outcome of a review or review discussion batch's recorded
+ * entry, its facts kept.
+ */
+function recordReviewOutcome(
+  id: string,
+  batch: WatchMatchBatch,
+  delivery: Progress["delivery"],
+): void {
+  const db = getDb();
+  const stored = db
+    .prepare(
+      "SELECT entry_json FROM session_watch_history WHERE watch_id = ? AND batch_id = ?",
+    )
+    .get(id, batch.id) as { entry_json: string } | undefined;
+  if (!stored) return;
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(stored.entry_json);
+  } catch {
+    return;
+  }
+  if (!recorded || typeof recorded !== "object") return;
+  const { delivery: _delivery, ...facts } = recorded as WatchHistoryEntry;
+  if (JSON.stringify(facts) !== JSON.stringify(batch)) return;
+  const entry: WatchHistoryEntry = {
+    ...facts,
+    ...(delivery ? { delivery } : {}),
+  };
+  db.prepare(
+    "UPDATE session_watch_history SET entry_json = ? WHERE watch_id = ? AND batch_id = ?",
+  ).run(JSON.stringify(entry), id, batch.id);
+}
+
+/**
+ * The stored batch's ID, read without trusting the progress around it: a
+ * restored discussion resolution Watch's need not even be an object.
+ */
+function storedBatchId(progress: unknown): unknown {
+  if (!progress || typeof progress !== "object") return undefined;
+  const batch: unknown = (progress as { lastMatch?: unknown }).lastMatch;
+  return batch && typeof batch === "object"
+    ? (batch as { id?: unknown }).id
+    : undefined;
 }
 
 /**
@@ -393,7 +797,7 @@ function save(before: WatchRecord, after: WatchRecord): boolean {
           before.revision,
         ).changes === 1;
     if (saved) {
-      recordHistory(before.id, after.progress);
+      recordHistory(before.id, after, before);
       touched.add(before.id);
     }
     return saved;
@@ -465,10 +869,22 @@ function purgeTombstones(now: number): void {
 }
 
 export function watchExpired(row: WatchRecord, now: number): boolean {
-  return (
-    row.definition.expiresAtMs !== undefined &&
-    row.definition.expiresAtMs <= now
-  );
+  const expiry = row.definition.expiresAtMs;
+  if (expiry === undefined) return false;
+  // A review discussion Watch's restored expiry is a deadline only as a
+  // create or edit writes it, never coerced. Anything else neither throws
+  // nor ends the Watch here: its own saved-state check fails it alone,
+  // before any read, resume or delivery (`savedThreadReplyState`), and so
+  // does a discussion resolution Watch's (`savedThreadResolutionState`) and
+  // a pull request comment Watch's (`savedPullRequestCommentState`).
+  if (
+    (isGithubThreadReplyWatch(row) ||
+      isGithubThreadResolutionWatch(row) ||
+      isGithubPullRequestCommentWatch(row)) &&
+    !savedMs(expiry)
+  )
+    return false;
+  return expiry <= now;
 }
 
 /** Clock-aware state, without the poller's transactional expiry write. */
@@ -482,23 +898,201 @@ export function effectiveWatchState(
     : row.state;
 }
 
+/**
+ * Whether the Watch's saved progress claims a match is owed: such a Watch is
+ * never polled. A discussion resolution Watch's claim is read without
+ * trusting its progress, which a restore may have damaged; only
+ * {@link usableProgress} says whether it can be delivered.
+ */
 export function hasPending(row: WatchRecord): boolean {
-  return watchHasPendingMatch(row.progress);
+  return isGithubThreadResolutionWatch(row)
+    ? threadResolutionClaimsOwed(row.progress)
+    : isGithubPullRequestCommentWatch(row)
+      ? pullRequestCommentClaimsOwed(row.progress)
+      : watchHasPendingMatch(row.progress);
 }
 
-function summaryOf({
-  id,
-  sessionId,
-  state,
-  definition,
-  progress,
-}: WatchRecord): WatchSummary {
+/**
+ * The progress a scheduler pass, delivery, expiry or approval may act on. A
+ * discussion resolution Watch has one only while its whole saved state is
+ * exactly what its kind writes (`savedThreadResolutionState`); a damaged one
+ * has none, so nothing schedules, delivers, settles or rewrites it, and so
+ * does a pull request comment Watch (`savedPullRequestCommentState`). Other
+ * kinds keep their own checks.
+ */
+export function usableProgress(row: WatchRecord): Progress | undefined {
+  if (isGithubThreadResolutionWatch(row))
+    return "error" in savedThreadResolutionState(row)
+      ? undefined
+      : row.progress;
+  if (isGithubPullRequestCommentWatch(row))
+    return "error" in savedPullRequestCommentState(row)
+      ? undefined
+      : row.progress;
+  return row.progress;
+}
+
+/** A full commit SHA exactly as a check writes it: 40 lowercase hex. */
+function checkedSha(value: unknown): value is string {
+  return typeof value === "string" && githubWatchSha(value) === value;
+}
+
+/**
+ * The head change or conflict ref a check of this Watch could have written,
+ * rebuilt from its checked facts alone: this Watch's pull request and event,
+ * never current, full lowercase commits, a head change between two
+ * different heads. Anything else, including a ref whose own event claims
+ * another kind, is undefined. Never checked against today's cursor: history
+ * outlives it.
+ */
+function publicChangeRef(
+  source: GithubPullRequestWatchSource,
+  event: GithubPullRequestChangeEvent,
+  ref: unknown,
+): GithubPullRequestEventRef | undefined {
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const { headSha, previousHeadSha, ...locator } = ref as Record<
+    string,
+    unknown
+  >;
+  if (
+    locator.kind !== source.kind ||
+    locator.repo !== source.repo ||
+    locator.number !== source.number ||
+    locator.event !== event ||
+    locator.current !== false ||
+    !checkedSha(headSha)
+  )
+    return;
+  const { kind, repo, number } = source;
+  if (event === "conflict")
+    return previousHeadSha === undefined
+      ? { kind, repo, number, event, current: false, headSha }
+      : undefined;
+  return checkedSha(previousHeadSha) && previousHeadSha !== headSha
+    ? { kind, repo, number, event, current: false, headSha, previousHeadSha }
+    : undefined;
+}
+
+/**
+ * A match as summaries and details show it, or undefined when it can't be
+ * shown safely. The Watch's own definition decides, never the stored match:
+ * a head change, conflict, review or review discussion Watch shows only a
+ * batch rebuilt from checked facts, and no other Watch shows a change,
+ * review or reply ref, which only those write. Delivery still checks the stored batch itself, never
+ * this projection.
+ */
+function publicMatch(
+  definition: WatchDefinition,
+  batch: WatchHistoryEntry,
+  delivery: "keep" | "drop",
+): WatchHistoryEntry | undefined {
+  const { source } = definition;
+  // Rebuilt by source: a summary's batch in the exact shape a check saves
+  // it, a history entry with its own delivery outcome.
+  if (source.kind === "githubPullRequestReview")
+    return savedReviewBatch(
+      source,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
+  if (source.kind === "githubReviewThreadReply")
+    return savedThreadReplyBatch(
+      source,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
+  if (source.kind === "githubReviewThreadResolved")
+    return savedThreadResolutionBatch(
+      definition as GithubThreadResolutionWatchDefinition,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
+  if (source.kind === "githubPullRequestComment")
+    return savedPullRequestCommentBatch(
+      definition as GithubPullRequestCommentWatchDefinition,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
+  const { id, count, matchedAtMs } = batch;
+  const facts =
+    typeof id === "string" &&
+    typeof count === "number" &&
+    typeof matchedAtMs === "number";
+  const status =
+    delivery === "keep" && batch.delivery ? { delivery: batch.delivery } : {};
+  const foreign = batch as {
+    reviews?: unknown;
+    threadReplies?: unknown;
+    threadResolution?: unknown;
+    prComments?: unknown;
+  };
+  if (
+    foreign.reviews !== undefined ||
+    foreign.threadReplies !== undefined ||
+    foreign.threadResolution !== undefined ||
+    foreign.prComments !== undefined
+  )
+    return;
+  const ref: unknown = batch.pullRequest;
+  if (
+    source.kind !== "githubPullRequestState" ||
+    !isGithubPullRequestChangeEvent(source.event)
+  )
+    return ref &&
+      typeof ref === "object" &&
+      isGithubPullRequestChangeEvent((ref as { event?: unknown }).event)
+      ? undefined
+      : batch;
+  const pullRequest = publicChangeRef(source, source.event, ref);
+  if (!pullRequest || !facts) return;
+  return { id, count, matchedAtMs, pullRequest, ...status };
+}
+
+/**
+ * The progress a summary shows: a discussion resolution Watch's only as
+ * checked scalars, whatever a restore left (`publicThreadResolutionProgress`).
+ */
+function publicProgress(
+  row: WatchRecord,
+): Pick<
+  WatchSummary,
+  "lastCheckedAtMs" | "checkError" | "lastMatch" | "delivery" | "endedBy"
+> {
+  if (isGithubThreadResolutionWatch(row))
+    return publicThreadResolutionProgress(row);
+  if (isGithubPullRequestCommentWatch(row))
+    return publicPullRequestCommentProgress(row);
+  const { definition, progress } = row;
+  const lastMatch =
+    progress.lastMatch && publicMatch(definition, progress.lastMatch, "drop");
+  return {
+    ...(progress.lastCheckedAtMs === undefined
+      ? {}
+      : { lastCheckedAtMs: progress.lastCheckedAtMs }),
+    ...(progress.checkError ? { checkError: progress.checkError } : {}),
+    ...(lastMatch ? { lastMatch } : {}),
+    ...(progress.delivery ? { delivery: progress.delivery } : {}),
+    ...(progress.endedBy ? { endedBy: progress.endedBy } : {}),
+  };
+}
+
+function summaryOf(row: WatchRecord): WatchSummary {
+  const { id, sessionId, state, definition } = row;
   const source = definition.source;
+  // A review discussion, discussion resolution or pull request comment
+  // Watch shows only rebuilt scalars, damaged or not.
+  const { name, frequency, expiresAtMs } =
+    source.kind === "githubReviewThreadReply" ||
+    source.kind === "githubReviewThreadResolved" ||
+    source.kind === "githubPullRequestComment"
+      ? publicThreadReplySettings(definition)
+      : definition;
   return {
     id,
     sessionId,
     state,
-    name: definition.name,
+    name,
     source:
       source.kind === "jiraComment"
         ? {
@@ -517,18 +1111,22 @@ function summaryOf({
             ? source.number !== undefined
               ? { kind: source.kind, repo: source.repo, number: source.number }
               : { kind: source.kind, repo: source.repo, sha: source.sha }
-            : { kind: source.kind, repo: source.repo, number: source.number },
-    frequency: definition.frequency,
-    ...(definition.expiresAtMs === undefined
-      ? {}
-      : { expiresAtMs: definition.expiresAtMs }),
-    ...(progress.lastCheckedAtMs === undefined
-      ? {}
-      : { lastCheckedAtMs: progress.lastCheckedAtMs }),
-    ...(progress.checkError ? { checkError: progress.checkError } : {}),
-    ...(progress.lastMatch ? { lastMatch: progress.lastMatch } : {}),
-    ...(progress.delivery ? { delivery: progress.delivery } : {}),
-    ...(progress.endedBy ? { endedBy: progress.endedBy } : {}),
+            : source.kind === "githubReviewThreadReply"
+              ? publicThreadReplyLocator(source)
+              : source.kind === "githubReviewThreadResolved"
+                ? publicThreadResolutionLocator(source)
+                : source.kind === "githubPullRequestComment"
+                  ? // Its pull request alone, never its author filter.
+                    publicPullRequestCommentLocator(source)
+                  : // A pull request state or review Watch: its pull request.
+                    {
+                      kind: source.kind,
+                      repo: source.repo,
+                      number: source.number,
+                    },
+    frequency,
+    ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+    ...publicProgress(row),
   };
 }
 
@@ -551,8 +1149,35 @@ function detail(id: string): WatchDetail | null {
         "SELECT entry_json FROM session_watch_history WHERE watch_id = ? ORDER BY matched_at_ms DESC, rowid DESC",
       )
       .all(id) as Array<{ entry_json: string }>
-  ).map((entry) => JSON.parse(entry.entry_json) as WatchHistoryEntry);
-  const { name, frequency, expiresAtMs, source, reaction } = row.definition;
+  ).flatMap((entry) => {
+    const match = publicMatch(
+      row.definition,
+      JSON.parse(entry.entry_json) as WatchHistoryEntry,
+      "keep",
+    );
+    return match ? [match] : [];
+  });
+  const { definition } = row;
+  // A review discussion, discussion resolution or pull request comment
+  // Watch's own fields only, rebuilt from scalars: nothing else stored, its
+  // pins included, reaches a client.
+  const { name, frequency, expiresAtMs, source, prompt } =
+    definition.source.kind === "githubReviewThreadReply"
+      ? {
+          ...publicThreadReplySettings(definition),
+          source: publicThreadReplySource(definition.source),
+        }
+      : definition.source.kind === "githubReviewThreadResolved"
+        ? {
+            ...publicThreadReplySettings(definition),
+            source: publicThreadResolutionSource(definition.source),
+          }
+        : definition.source.kind === "githubPullRequestComment"
+          ? {
+              ...publicThreadReplySettings(definition),
+              source: publicPullRequestCommentSource(definition.source),
+            }
+          : { ...definition, prompt: definition.reaction.prompt };
   return {
     id,
     version: row.version,
@@ -560,7 +1185,7 @@ function detail(id: string): WatchDetail | null {
     frequency,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     source,
-    prompt: reaction.prompt,
+    prompt,
     history,
   };
 }
@@ -593,6 +1218,7 @@ function digest(): StateDigestEntry[] {
 export const watchStore = {
   get,
   all,
+  activeUnexpiredCount,
   due,
   forSession,
   create,

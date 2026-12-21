@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "vitest";
+import { servedFileKindOf } from "@assistant/shared/servedFiles";
 import { DATA_DIR } from "./config.ts";
+import {
+  directFileDeliveryHeaders,
+  directFileDisposition,
+} from "./directFileHttp.ts";
 import {
   discardStagedAttachment,
   listSessionAttachments,
@@ -55,6 +60,102 @@ describe("session attachment store", () => {
     assert.ok(record.id.length > 0);
     const read = readSessionAttachmentBytes("s-stage", record.id);
     assert.equal(read!.bytes.toString("utf8"), "%PDF-1");
+  });
+
+  test("bounds the stored basename without changing the displayed name", () => {
+    const name = `${"a".repeat(220)}.pdf`;
+    const record = stageSessionAttachment("s-long-name", {
+      name,
+      mimeType: "application/pdf",
+      bytes: Buffer.from("pdf"),
+      source: "jira",
+    });
+    assert.equal(record.name, name);
+    assert.ok(Buffer.byteLength(record.file) < 255);
+    assert.equal(
+      readSessionAttachmentBytes("s-long-name", record.id)?.bytes.toString(),
+      "pdf",
+    );
+  });
+
+  test("preserves supported suffixes for path-based delivery and bounds suspicious names", () => {
+    const sessionId = "s-long-suffixes";
+    const samples = [
+      { name: `${"a".repeat(130)}.pdf`, kind: "media", disposition: "media" },
+      { name: `${"b".repeat(130)}.md`, kind: "markdown", disposition: "text" },
+      { name: `${"c".repeat(130)}.png`, kind: "image", disposition: "image" },
+      { name: `${"d".repeat(130)}.mp4`, kind: "media", disposition: "media" },
+    ] as const;
+    for (const [index, sample] of samples.entries()) {
+      const record = stageSessionAttachment(sessionId, {
+        name: sample.name,
+        mimeType: "application/octet-stream",
+        bytes: Buffer.from("x"),
+        source: "jira",
+        id: `suffix-${index}`,
+      });
+      assert.equal(record.name, sample.name);
+      assert.ok(Buffer.byteLength(record.file) < 255);
+      assert.equal(servedFileKindOf(record.path), sample.kind);
+      assert.equal(directFileDisposition(record.path), sample.disposition);
+      const headers = directFileDeliveryHeaders(
+        record.path,
+        new URL("http://localhost/api/files/x"),
+      );
+      assert.equal(headers["content-disposition"], undefined);
+      if (sample.kind === "image")
+        assert.equal(headers["content-type"], "image/png");
+      if (sample.name.endsWith(".pdf"))
+        assert.equal(headers["content-type"], "application/pdf");
+      if (sample.name.endsWith(".md"))
+        assert.equal(headers["content-type"], "text/plain; charset=utf-8");
+      if (sample.name.endsWith(".mp4"))
+        assert.equal(headers["content-type"], "video/mp4");
+    }
+
+    const noExtension = stageSessionAttachment(sessionId, {
+      name: "n".repeat(134),
+      mimeType: "application/octet-stream",
+      bytes: Buffer.from("x"),
+      source: "jira",
+      id: "no-extension",
+    });
+    assert.ok(Buffer.byteLength(noExtension.file) < 255);
+    assert.equal(servedFileKindOf(noExtension.path), "other");
+    const suspiciousSuffix = stageSessionAttachment(sessionId, {
+      name: `${"s".repeat(40)}.${"x".repeat(80)}`,
+      mimeType: "application/octet-stream",
+      bytes: Buffer.from("x"),
+      source: "jira",
+      id: "suspicious-suffix",
+    });
+    assert.ok(Buffer.byteLength(suspiciousSuffix.file) < 255);
+    assert.equal(servedFileKindOf(suspiciousSuffix.path), "other");
+  });
+
+  test("reads a legacy indexed filename without renaming it", () => {
+    const sessionId = "s-legacy-name";
+    const dir = sessionAttachmentsDir(sessionId);
+    const file = `${Date.now()}-legacy-id-report.pdf`;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), Buffer.from("legacy"));
+    writeFileSync(
+      join(dir, "index.json"),
+      JSON.stringify([
+        {
+          id: "legacy-id",
+          name: "report.pdf",
+          mimeType: "application/pdf",
+          size: 6,
+          file,
+          createdAt: Date.now(),
+          source: "slack",
+        },
+      ]),
+    );
+    const read = readSessionAttachmentBytes(sessionId, "legacy-id");
+    assert.equal(read?.bytes.toString(), "legacy");
+    assert.equal(read?.record.file, file);
   });
 
   test("stages exactly the bytes of a view into a larger buffer, and a later change to them does not reach the file", () => {

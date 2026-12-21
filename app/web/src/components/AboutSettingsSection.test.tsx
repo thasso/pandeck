@@ -27,6 +27,7 @@ describe("AboutSettingsSection", () => {
     expect(markup).toContain("Server");
     expect(markup).toContain("0.14.1 (1a2b3c4d)");
     expect(markup).toContain("Web app");
+    expect(markup).not.toContain("Coder workspace");
   });
 
   it("says the server has not answered rather than showing a version", () => {
@@ -36,6 +37,29 @@ describe("AboutSettingsSection", () => {
 
     expect(markup).toContain("Waiting for the server…");
     expect(markup).not.toContain("1a2b3c4d");
+  });
+
+  it("renders local activity and the last report failure together", () => {
+    const markup = renderToStaticMarkup(
+      <AboutSettingsSection
+        serverBuild={server}
+        coderActivity={{
+          busy: true,
+          reasons: { turns: 1, backgroundJobs: 0, monitors: 2, watches: 1 },
+          report: {
+            state: "failed",
+            error: "unavailable",
+            at: 1_800_000_000_000,
+          },
+        }}
+      />,
+    );
+    expect(markup).toContain("Coder workspace");
+    expect(markup).toContain("Busy");
+    expect(markup).toContain("1 turn, 2 monitors, 1 Watch");
+    expect(markup).toContain("The Coder agent could not be reached.");
+    expect(markup).toContain("No successful report yet.");
+    expect(markup).not.toMatch(/keeping.*awake|deadline.*extended/i);
   });
 
   it("marks a server build that is not the tagged release", () => {

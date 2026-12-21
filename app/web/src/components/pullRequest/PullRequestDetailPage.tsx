@@ -21,7 +21,9 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  BookmarkMinus,
   CircleDot,
+  CircleX,
   ClipboardList,
   ExternalLink,
   FolderKanban,
@@ -32,6 +34,8 @@ import {
   GitPullRequest,
   Info,
   MessageSquarePlus,
+  SlidersHorizontal,
+  MessageSquareReply,
 } from "lucide-react";
 import type {
   ProjectRecord,
@@ -60,9 +64,21 @@ import {
   pullRequestMergeBlockedReason,
   pullRequestSessionIds,
   pullRequestSessionTree,
+  pullRequestStaleState,
   pullRequestStateLabel,
+  pullRequestReasons,
+  pullRequestTurn,
+  pullRequestUnseenReplies,
+  type PullRequestUnseenReply,
+  PULL_REQUEST_GROUPS,
+  type PullRequestGroupId,
+  pullRequestChangesRequestedBy,
+  pullRequestViewerReviewState,
   type PullRequestTarget,
+  type PullRequestViewerReviewState,
+  type PullRequestViewerReviewTone,
 } from "../../lib/pullRequestInbox.ts";
+import { relativeTime } from "../../lib/sessionRows.ts";
 import {
   dataOf,
   errorOf,
@@ -74,6 +90,7 @@ import { Button } from "../ui/button.tsx";
 import { usePullRequestConversation } from "../../hooks/usePullRequestConversation.ts";
 import { reviewStatusOf } from "../../lib/pullRequestConversation.ts";
 import { usePullRequestActions } from "./PullRequestActions.tsx";
+import { PullRequestReviewJobNote } from "./PullRequestReviewJobNote.tsx";
 import { SpawnedSessionLedgeRow } from "../SpawnedSessionsLedge.tsx";
 import { useElapsedNow } from "../useElapsedNow.ts";
 import {
@@ -157,35 +174,103 @@ function reviewStatusText(
   timeline: PullRequestTimelineEntry[] | undefined,
   review: PullRequestInventoryItem["review"],
   reviewRequested: boolean,
-): { text: string; className: string } {
+  viewer: PullRequestViewerReviewState,
+  viewerLogin: string | undefined,
+): { label: string; text: string; className: string } {
   const threads = review?.unresolvedThreads ?? 0;
   const suffix =
     threads > 0
       ? ` · ${threads} unresolved ${threads === 1 ? "thread" : "threads"}`
       : "";
-  if (timeline) {
-    const status = reviewStatusOf(timeline);
+  // With your login known, the conversation's verdicts are told apart: yours
+  // are the "Your review" fact, this one is everybody else's.
+  if (timeline && viewerLogin) {
+    const me = viewerLogin.toLowerCase();
+    const status = reviewStatusOf(
+      timeline.filter((entry) => entry.author?.toLowerCase() !== me),
+    );
+    const label = "Others";
     if (status.kind === "changes-requested")
       return {
+        label,
         text: `Changes requested by ${status.by.join(", ")}${suffix}`,
         className: "text-destructive",
       };
     if (status.kind === "approved")
       return {
+        label,
+        text: `Approved by ${status.by.join(", ")}${suffix}`,
+        className: "text-success",
+      };
+    return { label, text: `No verdict yet${suffix}`, className: "" };
+  }
+  const label = "Review";
+  if (timeline) {
+    const status = reviewStatusOf(timeline);
+    if (status.kind === "changes-requested")
+      return {
+        label,
+        text: `Changes requested by ${status.by.join(", ")}${suffix}`,
+        className: "text-destructive",
+      };
+    if (status.kind === "approved")
+      return {
+        label,
         text: `Approved by ${status.by.join(", ")}${suffix}`,
         className: "text-success",
       };
     return {
+      label,
       text: `${reviewRequested ? "Unreviewed — your review is requested" : "Unreviewed"}${suffix}`,
       className: "",
     };
   }
   if (review?.changesRequested)
     return {
-      text: `Changes requested${suffix}`,
+      label,
+      // The aggregate counts your own change request too.
+      text: `Changes requested${
+        {
+          "including-you": " — yours counts here",
+          others: " by another reviewer",
+          unknown: "",
+        }[pullRequestChangesRequestedBy(viewer)]
+      }${suffix}`,
       className: "text-destructive",
     };
-  return { text: review ? `Not yet known${suffix}` : "Unknown", className: "" };
+  return {
+    label,
+    text: review ? `Not yet known${suffix}` : "Unknown",
+    className: "",
+  };
+}
+
+const VIEWER_REVIEW_CLASS: Record<PullRequestViewerReviewTone, string> = {
+  "changes-requested": "text-destructive",
+  approved: "text-success",
+  commented: "",
+  dismissed: "text-muted-foreground",
+  none: "",
+  unknown: "text-muted-foreground",
+};
+
+/**
+ * The "Your review" fact: your standing verdict with its date, a later
+ * comment, and the commit it was made on when the provider proved one.
+ */
+function viewerReviewText(viewer: PullRequestViewerReviewState): string {
+  // Not read for this item (your own Forgejo pull request, an unproven
+  // login), or a snapshot from before the provider reported it.
+  if (!viewer.evidence) return "Unknown — not reported for this pull request";
+  if (!viewer.entry) return viewer.label;
+  const commit = viewer.entry.commitSha
+    ? ` on ${viewer.entry.commitSha.slice(0, 12)}`
+    : "";
+  const later = viewer.laterComment
+    ? `, then commented · ${relativeTime(viewer.laterComment.submittedAt)}`
+    : "";
+  const standing = viewer.standingUnknown ? ` — ${viewer.standingUnknown}` : "";
+  return `${viewer.label} · ${relativeTime(viewer.entry.submittedAt)}${commit}${later}${standing}`;
 }
 
 /** A part of "On this machine": its name, and the acts that add to it. */
@@ -199,14 +284,18 @@ function SubHeading({
   first?: boolean;
 }) {
   return (
+    // A narrow page wraps the acts under the title, and then among
+    // themselves, rather than clipping the last one (Sessions holds four).
     <div
-      className={`mb-1 flex min-h-6 items-center gap-2 ${first ? "" : "mt-3"}`}
+      className={`mb-1 flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1 ${first ? "" : "mt-3"}`}
     >
       <h3 className="flex-1 text-xs font-medium text-muted-foreground">
         {title}
       </h3>
       {actions ? (
-        <span className="flex shrink-0 items-center gap-3">{actions}</span>
+        <span className="flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-1">
+          {actions}
+        </span>
       ) : null}
     </div>
   );
@@ -259,11 +348,14 @@ function SessionTreeGroup({
   item,
   source,
   actions,
+  notice,
   onOpenSession,
 }: {
   item: Pick<PullRequestInventoryItem, "worktreeId" | "sessionIds">;
   source: JoinSource<SessionListItem>;
   actions?: ReactNode;
+  /** The Start review job's state, right under the heading. */
+  notice?: ReactNode;
   onOpenSession: (id: string) => void;
 }) {
   const [showAll, setShowAll] = useState(false);
@@ -305,6 +397,7 @@ function SessionTreeGroup({
   return (
     <>
       <SubHeading title="Sessions" actions={actions} />
+      {notice}
       {ids.length > 0 && source.error ? (
         <ErrorNote className="mb-1" message={source.error} />
       ) : null}
@@ -505,6 +598,20 @@ function worktreeDetail(status: WorktreeGitStatus | undefined): string {
   return parts.length > 0 ? parts.join(" · ") : "clean and in sync";
 }
 
+const TURN_TITLE = Object.fromEntries(
+  PULL_REQUEST_GROUPS.map((group) => [group.id, group.title]),
+) as Record<PullRequestGroupId, string>;
+
+/** The whose-turn title's tone, matching the row's line. */
+const TURN_TITLE_CLASS: Record<PullRequestGroupId, string> = {
+  "your-turn": "text-primary",
+  "their-turn": "text-muted-foreground",
+  "waiting-on-ci": "text-muted-foreground",
+  done: "text-success",
+  other: "text-muted-foreground",
+  cleanup: "text-muted-foreground",
+};
+
 export function PullRequestDetailPage({
   back,
   target,
@@ -550,7 +657,8 @@ export function PullRequestDetailPage({
           <EmptyBox>
             This pull request is not in your inventory. It is listed while you
             opened it, are assigned, or are asked to review it (yourself or
-            through a team), or while a local worktree still holds its branch.
+            through a team), while you follow it after reviewing it, or while a
+            local worktree still holds its branch.
           </EmptyBox>
         ) : null}
       </Shell>
@@ -563,6 +671,13 @@ export function PullRequestDetailPage({
   const pullRequestState = pullRequestStateLabel(item);
   const mergeBlocked = pullRequestMergeBlockedReason(item);
   const open = item.state === "open";
+  const stale = pullRequestStaleState(item);
+  // The SAME classifier as the row and its group, so the two cannot disagree.
+  const turn = pullRequestTurn(item);
+  const reasons = pullRequestReasons(item);
+  const unseen = open
+    ? pullRequestUnseenReplies(item)
+    : { replies: [], unlisted: 0, incomplete: false };
   const providerLabel = hostingProviderLabel(item.provider);
   // The worktree join runs through the SAME three answers as the groups below,
   // so a stale list cannot report a checkout gone.
@@ -593,6 +708,10 @@ export function PullRequestDetailPage({
         onClick={acts.checkout.start}
       />
     ) : null;
+  const reviewStartedHere =
+    acts?.reviewJob?.state === "started" &&
+    item.headSha !== undefined &&
+    acts.reviewJob.headSha === item.headSha.toLowerCase();
   const sessionActions =
     acts && (item.worktreeId || open) ? (
       <>
@@ -604,12 +723,31 @@ export function PullRequestDetailPage({
           />
         ) : null}
         {open ? (
-          <InlineAction
-            icon={<Eye />}
-            label="Review in a session"
-            busy={acts.review.busy}
-            onClick={acts.review.start}
-          />
+          <>
+            {/* Start review hands the pull request to a server job with the
+                saved defaults; Customize… opens the draft to choose. Once
+                this head's review started, the act is its session. */}
+            {reviewStartedHere && acts.reviewJob?.sessionId ? (
+              <InlineAction
+                icon={<Eye />}
+                label="Open review"
+                onClick={() => onOpenSession(acts.reviewJob!.sessionId!)}
+              />
+            ) : (
+              <InlineAction
+                icon={<Eye />}
+                label="Start review"
+                busy={acts.startReview.busy}
+                onClick={acts.startReview.start}
+              />
+            )}
+            <InlineAction
+              icon={<SlidersHorizontal />}
+              label="Customize…"
+              busy={acts.review.busy}
+              onClick={acts.review.start}
+            />
+          </>
         ) : null}
       </>
     ) : null;
@@ -622,10 +760,13 @@ export function PullRequestDetailPage({
         : ci.tone === "pending"
           ? "text-primary"
           : "";
+  const viewer = pullRequestViewerReviewState(item);
   const reviewStatus = reviewStatusText(
     talk?.timeline,
     item.review,
     item.reviewRequested,
+    viewer,
+    item.viewerReview?.login,
   );
   const reviewers = talk?.requestedReviewers
     ? [
@@ -659,6 +800,31 @@ export function PullRequestDetailPage({
           and the way to the provider. The rest is the Details list below. */}
       <div className="flex flex-col gap-1.5">
         <h1 className="text-lg font-semibold text-foreground">{item.title}</h1>
+        {/* Whose turn, first: what the row in the list said, in full. */}
+        <p
+          data-pull-request-whose-turn={turn.group}
+          className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-sm"
+        >
+          <span className={`font-medium ${TURN_TITLE_CLASS[turn.group]}`}>
+            {TURN_TITLE[turn.group]}
+          </span>
+          <span className="text-muted-foreground" aria-hidden>
+            ·
+          </span>
+          <span
+            className={
+              turn.kind === "stale" ? "text-warning" : "text-foreground"
+            }
+          >
+            {turn.line}
+          </span>
+          {turn.blocker ? (
+            <span className="inline-flex items-center gap-1 text-destructive">
+              <CircleX size={14} aria-hidden />
+              {turn.blocker}
+            </span>
+          ) : null}
+        </p>
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">
             <GitPullRequest size={14} aria-hidden />
@@ -696,7 +862,22 @@ export function PullRequestDetailPage({
         {open && mergeBlocked ? (
           <p className="text-sm text-warning">{mergeBlocked}</p>
         ) : null}
+        {/* Last-known facts, said before any of them is read as current. */}
+        {stale ? <p className="text-sm text-warning">{stale.label}</p> : null}
       </div>
+
+      {/* Somebody answered you: who, when, and the way there — read here,
+          or marked read without going. */}
+      {unseen.replies.length > 0 || unseen.unlisted > 0 ? (
+        <RepliesToYou
+          replies={unseen.replies}
+          unlisted={unseen.unlisted}
+          providerUrl={item.url}
+          providerLabel={providerLabel}
+          incomplete={unseen.incomplete}
+          markRead={acts?.markRepliesRead}
+        />
+      ) : null}
 
       {/* A finished pull request is listed for ONE reason — its checkout —
           so the way to end that is a decision card, as the Task page asks
@@ -786,6 +967,18 @@ export function PullRequestDetailPage({
           <PropertyText className="font-mono text-xs">
             {item.baseBranch} ← {item.headBranch}
           </PropertyText>
+          {reasons.length > 0 ? (
+            <>
+              <PropertyLabel>Listed for</PropertyLabel>
+              <PropertyText>
+                {reasons.map((reason) => (
+                  <span key={reason.kind} className="block">
+                    {reason.label}
+                  </span>
+                ))}
+              </PropertyText>
+            </>
+          ) : null}
           {item.author ? (
             <>
               <PropertyLabel>Author</PropertyLabel>
@@ -823,7 +1016,43 @@ export function PullRequestDetailPage({
                   </>
                 ) : null}
               </PropertyText>
-              <PropertyLabel>Review</PropertyLabel>
+              <PropertyLabel>Your review</PropertyLabel>
+              <PropertyText className={VIEWER_REVIEW_CLASS[viewer.tone]}>
+                {viewerReviewText(viewer)}
+                {viewer.headChanged ? (
+                  <span className="block text-warning">
+                    Head changed since your review
+                  </span>
+                ) : null}
+              </PropertyText>
+              {item.followed ? (
+                <>
+                  <PropertyLabel>Following</PropertyLabel>
+                  <PropertyText>
+                    <span className="flex flex-wrap items-center gap-x-3">
+                      <span>
+                        {item.followed.reasons.includes("reviewed")
+                          ? "You reviewed it"
+                          : "You were asked to review it"}
+                        {" · since "}
+                        {relativeTime(item.followed.since)}
+                        {item.followed.unlisted
+                          ? " · no longer listed for you"
+                          : ""}
+                      </span>
+                      {acts ? (
+                        <InlineAction
+                          icon={<BookmarkMinus />}
+                          label="Unfollow"
+                          busy={acts.unfollow.busy}
+                          onClick={acts.unfollow.start}
+                        />
+                      ) : null}
+                    </span>
+                  </PropertyText>
+                </>
+              ) : null}
+              <PropertyLabel>{reviewStatus.label}</PropertyLabel>
               <PropertyText className={reviewStatus.className}>
                 {reviewStatus.text}
               </PropertyText>
@@ -897,6 +1126,15 @@ export function PullRequestDetailPage({
           item={item}
           source={joins.sessions}
           actions={sessionActions}
+          notice={
+            acts?.reviewJob ? (
+              <PullRequestReviewJobNote
+                job={acts.reviewJob}
+                onRetry={acts.retryReviewJob}
+                onOpenSession={onOpenSession}
+              />
+            ) : null
+          }
           onOpenSession={onOpenSession}
         />
 
@@ -931,6 +1169,122 @@ export function PullRequestDetailPage({
         url={item.url}
       />
     </Shell>
+  );
+}
+
+/**
+ * The unseen replies to you (`docs/pull-requests.md#replies-to-you`), oldest
+ * first: author, kind, age and a link to each on the provider. "Mark as read"
+ * marks exactly the ids listed here, so one that arrives after the list was
+ * drawn stays unread — and the unread replies found over the cap, which are
+ * not listed ("N more on GitHub") and whose ids only the server holds.
+ */
+function RepliesToYou({
+  replies,
+  unlisted,
+  providerUrl,
+  providerLabel,
+  incomplete,
+  markRead,
+}: {
+  replies: PullRequestUnseenReply[];
+  unlisted: number;
+  providerUrl: string;
+  providerLabel: string;
+  incomplete: boolean;
+  markRead:
+    | {
+        start: (
+          ids: readonly string[],
+          options?: { unlisted?: boolean },
+        ) => void;
+        busy: boolean;
+      }
+    | undefined;
+}) {
+  return (
+    <AppCard
+      tone="info"
+      icon={<MessageSquareReply />}
+      label="Replies to you"
+      status={`${replies.length + unlisted} unread`}
+      footerStart={
+        unlisted > 0 ? (
+          <a
+            href={providerUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="inline-flex items-center gap-1 text-foreground underline underline-offset-3 hover:text-primary"
+          >
+            <ExternalLink size={14} aria-hidden />
+            {unlisted} more on {providerLabel}
+          </a>
+        ) : incomplete ? (
+          "Read partially — there may be more."
+        ) : undefined
+      }
+      actions={
+        markRead && (replies.length > 0 || unlisted > 0) ? (
+          <Button
+            size="xs"
+            variant="outline"
+            busy={markRead.busy}
+            onClick={() =>
+              markRead.start(
+                replies.map((reply) => reply.id),
+                unlisted > 0 ? { unlisted: true } : {},
+              )
+            }
+          >
+            Mark as read
+          </Button>
+        ) : null
+      }
+    >
+      {replies.length > 0 ? (
+        <ul
+          aria-label="Unread replies to you"
+          className="flex flex-col gap-1.5"
+          data-pull-request-unseen-replies=""
+        >
+          {replies.map((reply) => (
+            <li
+              key={`${reply.kind}:${reply.id}`}
+              className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-sm"
+            >
+              <span className="min-w-0 truncate font-medium text-foreground">
+                {reply.author ?? "Someone"}
+              </span>
+              <span className="text-muted-foreground">
+                {reply.kind === "thread"
+                  ? "replied to your review"
+                  : "commented"}
+              </span>
+              <span className="text-muted-foreground" aria-hidden>
+                ·
+              </span>
+              <time
+                className="text-muted-foreground"
+                dateTime={new Date(reply.at).toISOString()}
+                title={new Date(reply.at).toLocaleString()}
+              >
+                {relativeTime(reply.at)}
+              </time>
+              <a
+                href={reply.url}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="ml-auto inline-flex items-center gap-1 text-foreground underline underline-offset-3 hover:text-primary"
+                aria-label={`Open the ${reply.kind === "thread" ? "reply" : "comment"} by ${reply.author ?? "someone"} on the provider`}
+              >
+                <ExternalLink size={14} aria-hidden />
+                Open
+              </a>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </AppCard>
   );
 }
 

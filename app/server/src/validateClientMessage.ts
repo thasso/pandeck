@@ -3,7 +3,7 @@
  * it reaches {@link Connection.handle}. The web client emits well-typed messages,
  * but the socket is untrusted input — malformed payloads would otherwise surface
  * as opaque `TypeError`s (`msg.text.trim()`, `request.title.trim()`) or silently
- * corrupt `settings.json` via `updateSettings(msg.patch)`.
+ * corrupt `settings.json` through a `writeSettings` patch.
  *
  * Dependency-free by design (no zod): a small per-type validator registry keyed
  * by `ClientMessage["type"]`. Each entry's field spec is mapped from its own
@@ -13,8 +13,8 @@
  * so untrusted `raw.type` (`"__proto__"`, `"constructor"`, …) cannot select a
  * bogus validator via the prototype chain.
  *
- * Depth is proportional to risk: rigorous on the flagged sinks (`updateSettings`
- * persisted sections, `saveTask.request.title`) and required handler arguments,
+ * Depth is proportional to risk: rigorous on the flagged sinks (`writeSettings`
+ * persisted settings, `saveTask.request.title`) and required handler arguments,
  * shallow structural checks (right field present, right primitive/array/object
  * kind) elsewhere. Enum/string-union values are validated as strings only —
  * over-validation here risks rejecting legitimate messages, and downstream code
@@ -41,17 +41,24 @@ import {
 import {
   INTEGRATION_SETTINGS_SECTIONS,
   SETTING_MAP_PATHS,
+  SETTING_ROW_PATHS,
   SETTINGS_REGISTRY,
   settingDescriptor,
+  settingRowWriteError,
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
+  isGithubThreadPullNumber,
+  isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -309,20 +316,66 @@ const GITHUB_CREATE_KEYS = new Set([
   "start",
 ]);
 const GITHUB_CI_CREATE_KEYS = new Set([...GITHUB_CREATE_KEYS, "sha"]);
+const GITHUB_THREAD_REPLY_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "rootCommentId",
+  "start",
+]);
+const GITHUB_COMMENT_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "authors",
+  "authorLogin",
+  "start",
+]);
+const MERGED_BUILD_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "approvalId",
+  "repo",
+  "number",
+]);
 
 /** One source's fields only: a create mixing sources' fields is refused. */
 function watchCreateShape(command: Record<string, unknown>): boolean {
   const slack = command.source === "slackThreadReply";
   const github = command.source === "githubPullRequestState";
   const ci = command.source === "githubCi";
-  if (command.source !== undefined && !slack && !github && !ci) return false;
-  const keys = ci
-    ? GITHUB_CI_CREATE_KEYS
-    : github
-      ? GITHUB_CREATE_KEYS
-      : slack
-        ? SLACK_CREATE_KEYS
-        : JIRA_CREATE_KEYS;
+  const review = command.source === "githubPullRequestReview";
+  const thread = command.source === "githubReviewThreadReply";
+  const resolution = command.source === "githubReviewThreadResolved";
+  const comment = command.source === "githubPullRequestComment";
+  const mergedBuild = command.source === "githubMergedBuild";
+  if (
+    command.source !== undefined &&
+    !slack &&
+    !github &&
+    !ci &&
+    !review &&
+    !thread &&
+    !resolution &&
+    !comment &&
+    !mergedBuild
+  )
+    return false;
+  const keys = mergedBuild
+    ? MERGED_BUILD_CREATE_KEYS
+    : comment
+      ? GITHUB_COMMENT_CREATE_KEYS
+      : thread || resolution
+        ? GITHUB_THREAD_REPLY_CREATE_KEYS
+        : ci
+          ? GITHUB_CI_CREATE_KEYS
+          : github || review
+            ? GITHUB_CREATE_KEYS
+            : slack
+              ? SLACK_CREATE_KEYS
+              : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -337,6 +390,14 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
       (typeof command.expiresAtMs === "number" &&
         Number.isSafeInteger(command.expiresAtMs)));
   if (!settings) return false;
+  if (mergedBuild)
+    return (
+      typeof command.approvalId === "string" &&
+      command.approvalId.trim().length > 0 &&
+      command.approvalId.length <= 200 &&
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubWatchNumber(command.number)
+    );
   if (ci)
     return (
       githubWatchRepo(command.repo) !== undefined &&
@@ -347,13 +408,45 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
       GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
       (command.start === "now" || command.start === "includeCurrent")
     );
+  // An explicit author filter, never broadened: a username only with, and
+  // always with, one user's comments.
+  if (comment)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadResolutionPullNumber(command.number) &&
+      (command.authors === "user"
+        ? isGithubWatchLogin(command.authorLogin)
+        : (command.authors === "all" || command.authors === "bots") &&
+          !("authorLogin" in command)) &&
+      command.start === "now"
+    );
+  if (resolution)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadResolutionPullNumber(command.number) &&
+      isGithubWatchNumber(command.rootCommentId) &&
+      command.start === "now"
+    );
+  if (thread)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadPullNumber(command.number) &&
+      isGithubWatchNumber(command.rootCommentId) &&
+      command.start === "now"
+    );
+  if (review)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubWatchNumber(command.number) &&
+      GITHUB_REVIEW_WATCH_EVENTS.some((event) => event === command.event) &&
+      command.start === "now"
+    );
   if (github)
     return (
       githubWatchRepo(command.repo) !== undefined &&
       isGithubWatchNumber(command.number) &&
       GITHUB_WATCH_EVENTS.some((event) => event === command.event) &&
-      (command.start === "now" ||
-        (command.start === "includeCurrent" && command.event !== "reopened"))
+      githubWatchStartAllowed(command.event, command.start)
     );
   if (slack)
     return (
@@ -469,7 +562,12 @@ function compileValidator(spec: MessageSpec): Validator {
   };
 }
 
-const LIVE_BODY_KINDS = new Set(["thinking", "toolInput", "toolOutput"]);
+const LIVE_BODY_KINDS = new Set([
+  "thinking",
+  "toolInput",
+  "toolOutput",
+  "toolCardPayload",
+]);
 
 /** A bounded list of well-formed body keys; the handler scopes them to the viewed session. */
 const validateSetLiveBodySubscriptions: Validator = (msg) => {
@@ -758,12 +856,16 @@ const validateOverridePaths: Validator = (msg) => {
 /** Writes one `writeSettings` message may carry (Task-1657). */
 const SETTINGS_WRITES_MAX = 64;
 
+/** The settings a write may address one entry or row of. */
+const ENTRY_PATHS = [...SETTING_MAP_PATHS, ...SETTING_ROW_PATHS];
+
 /**
- * `writeSettings`: 1-64 writes, each `{ path, value }` or, on a map setting,
- * `{ path, key, value }`, naming an app `value` setting. Integration, secret,
- * OAuth and read-only settings never travel here; value kinds and map entries
- * are checked on the patch they build (`settingsPatchForWrites`), before
- * anything is saved.
+ * `writeSettings`: 1-64 writes, each `{ path, value }` or, on a map or row
+ * setting, `{ path, key, value }`, naming an app `value` setting. A row write's
+ * value is `null` or an object whose `id`, if any, is its `key` (Task-1661
+ * D1). Integration, secret, OAuth and read-only settings never travel here;
+ * value kinds, map entries and rows are checked on the patch they build
+ * (`settingsPatchForWrites`), before anything is saved.
  */
 const validateSettingsWrites: Validator = (msg) => {
   const writes = msg.writes as unknown[];
@@ -786,16 +888,21 @@ const validateSettingsWrites: Validator = (msg) => {
     if (!hasOwn(write, "value") || write.value === undefined)
       return `writes[${i}].value is required`;
     if (hasOwn(write, "key")) {
-      if (!SETTING_MAP_PATHS.includes(write.path))
-        return `writes[${i}].key is allowed only on ${SETTING_MAP_PATHS.join(", ")}`;
+      const isRows = SETTING_ROW_PATHS.includes(write.path);
+      if (!isRows && !SETTING_MAP_PATHS.includes(write.path))
+        return `writes[${i}].key is allowed only on ${ENTRY_PATHS.join(", ")}`;
       if (!isString(write.key) || write.key.length === 0)
         return `writes[${i}].key must be a non-empty string`;
+      const rowReason = isRows
+        ? settingRowWriteError(write.key, write.value)
+        : null;
+      if (rowReason) return `writes[${i}].value ${rowReason}`;
     }
   }
   return null;
 };
 
-/* ------------------------- updateSettings (key sink) ------------------------ */
+/* ------------------------ settings patches (key sink) ----------------------- */
 
 /**
  * The wire kind of a registry value. Kinds are all a settings message must
@@ -872,8 +979,9 @@ function validatePeerSpawnRuntimes(value: unknown): string | null {
     if (required) return `[${i}].${required}`;
     // `thinkingLevel` is kind-checked and no more. A vocabulary check here
     // cannot tell a client INVENTING a level from one PRESERVING the level a
-    // row already stores — this patch replaces the whole roster, so every edit
-    // resends every row — and rejecting the message would freeze renaming,
+    // row already stores — every patch holds the whole roster, and a row's
+    // model change carries the level its window shows (Task-1661 D1) — and
+    // rejecting the message would freeze renaming,
     // enabling or re-picking the model of a legacy row behind replacing its
     // level, which is the opposite of retaining it for repair. Nothing is lost:
     // settings store the value verbatim, `peerRuntimeUnavailableReason` refuses
@@ -949,8 +1057,9 @@ const CHECKED_SETTINGS = SETTINGS_REGISTRY.filter(
 );
 
 /**
- * Why an `AppSettings` patch must not reach `updateSettings`, or null. Shared
- * by the socket message and the agent write path (`settingsService.ts`).
+ * Why an `AppSettings` patch must not reach `updateSettings`, or null. Every
+ * patch `settingsPatchForWrites` builds passes it (`settingsService.ts`): the
+ * Settings UI's `writeSettings`, agents, onboarding and schedules.
  *
  * The checks come from the settings registry
  * (`@assistant/shared/settingsRegistry`): every present leaf of a checked
@@ -990,9 +1099,6 @@ export function appSettingsPatchError(patch: unknown): string | null {
   }
   return null;
 }
-
-const validateUpdateSettings: Validator = (msg) =>
-  appSettingsPatchError(msg.patch);
 
 /* --------------------------- bespoke validators ----------------------------- */
 
@@ -1652,11 +1758,6 @@ const REGISTRY = defineRegistry({
     { requestId: STRING, target: OBJECT },
     {},
     validateTimelineAnchorTarget,
-  ),
-  updateSettings: fields(
-    { patch: OBJECT },
-    { requestId: STRING },
-    validateUpdateSettings,
   ),
   writeSettings: fields(
     { writes: ARRAY },

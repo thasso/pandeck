@@ -12,8 +12,15 @@ Repository utility scripts run from pnpm commands or manually by maintainers.
 
 ## Module ownership
 
-- `measure-web-build.mjs` owns production web bundle size and cache-policy
-  reporting after a build.
+- `pnpm run measure:web` builds the web app and runs `measure-web-build.mjs`.
+  The report counts logical assets once, including downloadable `.br` and `.gz`
+  files. Gzip sizes are estimates made by gzipping each logical asset in memory.
+  The `.br` and `.gz` variants of fingerprinted JS and CSS directly in `assets/`
+  are negotiated on the original asset URL. The report excludes them from asset
+  totals and cache samples and lists their count and additional bytes on disk
+  separately. To measure an existing build, run
+  `node scripts/measure-web-build.mjs [dist-directory]` (default:
+  `app/web/dist`).
 - `check-migrations-lock.mjs` owns the ACROSS-COMMITS half of the append-only
   migration guard: it reads `migrations.lock.json` at the merge base (`--base`,
   else `origin/main`) and fails when an entry was renamed, rehashed, or removed,

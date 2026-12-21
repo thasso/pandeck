@@ -56,6 +56,10 @@ export interface ClaudeToolSessionSource {
   broadcastState(): void;
   /** Refuse stale, closing or stopped query epochs immediately before execution. */
   assertToolAdmission(epoch: string | undefined): void;
+  /** Hold a call's card payload until the CLI reports that call's result. */
+  captureCardPayload(
+    toolCallId: string,
+  ): ((payload: string) => void) | undefined;
 }
 
 function claudeToolSession(
@@ -148,6 +152,7 @@ export function createClaudeSessionToolServer(
     resolve: (name) => resolveSessionTool(toolset, name),
     session,
     onExecute: (_name, epoch) => source.assertToolAdmission(epoch),
+    captureCardPayload: (toolCallId) => source.captureCardPayload(toolCallId),
   });
   let executor: AppToolExecutor | undefined;
   const server = createSessionToolServer({

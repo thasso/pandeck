@@ -5,12 +5,12 @@
  * `worktreeId:updatedAt` so a watcher push naturally invalidates it.
  */
 import type {
-  IdleWorktreesResponse,
   WorktreeAutoCommitRequest,
   WorktreeAutoCommitResponse,
   WorktreeChangeFile,
   WorktreeChangesResponse,
   WorktreeCleanResponse,
+  WorktreeCleanupResponse,
   WorktreeCommitRequest,
   WorktreeCommitResponse,
   WorktreeCreatePrRequest,
@@ -148,11 +148,11 @@ export function fetchWorktreeHostingAll(): Promise<WorktreeHostingListResponse> 
 }
 
 /**
- * The worktree half of the cleanup queue: every spawned worktree nobody is
- * working in, with what retiring it would lose (`docs/worktree-ownership.md`).
+ * The cleanup queue: every spawned worktree classified Ready, Blocked or Needs
+ * inspection, with the facts behind it (`docs/worktree-ownership.md`).
  */
-export function fetchIdleWorktrees(): Promise<IdleWorktreesResponse> {
-  return getJson(`/api/worktrees/idle`);
+export function fetchWorktreeCleanup(): Promise<WorktreeCleanupResponse> {
+  return getJson(`/api/worktrees/cleanup`);
 }
 
 /** Create a pull request for the worktree branch against its base. */
@@ -305,28 +305,6 @@ export function hashContent(...parts: string[]): string {
     Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
     Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-}
-
-/* --------------------------------- grouping -------------------------------- */
-
-export interface WorktreeProjectGroup {
-  projectId: string;
-  worktrees: WorktreeRecord[];
-}
-
-/** Worktrees grouped by project (creation order inside a group). */
-export function groupWorktreesByProject(
-  worktrees: WorktreeRecord[],
-): WorktreeProjectGroup[] {
-  const groups = new Map<string, WorktreeRecord[]>();
-  for (const worktree of worktrees) {
-    const list = groups.get(worktree.projectId) ?? [];
-    list.push(worktree);
-    groups.set(worktree.projectId, list);
-  }
-  return [...groups.entries()]
-    .map(([projectId, list]) => ({ projectId, worktrees: list }))
-    .sort((a, b) => a.projectId.localeCompare(b.projectId));
 }
 
 /**

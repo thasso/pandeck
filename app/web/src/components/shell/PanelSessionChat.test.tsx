@@ -809,3 +809,50 @@ it("offers Watch for replies for its own session's cards, and a preview offers n
   } as typeof SESSION);
   expect(seen.transcript?.watchReplies).toBeUndefined();
 });
+
+it("opens Watch the resulting build for its own session, and drops it on a session change", async () => {
+  const state = { ...fixtureState(), watchMutations: {} } as UIState;
+  const changeWatch = vi.fn();
+  const withWatches = {
+    ...actions,
+    changeWatch,
+    claimWatchControls: vi.fn(),
+  } as unknown as AssistantActions;
+  const show = (preview: boolean, session = SESSION) =>
+    act(async () =>
+      root.render(
+        <PanelSessionChat
+          state={{ ...state, session }}
+          actions={withWatches}
+          session={session}
+          host={host}
+          visible
+          preview={preview}
+          draftStorageKey="test.panel-watch"
+          title="Title"
+          onOpenInMain={() => {}}
+        />,
+      ),
+    );
+  await show(false);
+  const offer = seen.transcript?.watchReplies;
+  await act(async () =>
+    offer!.openMergedBuild({
+      kind: "githubMergedBuild",
+      sessionId: "s1",
+      approvalId: "appr_merge",
+      repo: "acme/web",
+      number: 7,
+    }),
+  );
+  const dialog = document.body.querySelector("[role=dialog]");
+  expect(dialog?.textContent).toContain("Watch the resulting build");
+  expect(dialog?.textContent).toContain("acme/web#7");
+  expect(changeWatch).not.toHaveBeenCalled();
+  // Another session's chat never shows the form opened for this one.
+  await show(false, { ...SESSION, sessionId: "s2" } as typeof SESSION);
+  expect(document.body.querySelector("[role=dialog]")).toBeNull();
+  await show(false);
+  expect(document.body.querySelector("[role=dialog]")).toBeNull();
+  expect(changeWatch).not.toHaveBeenCalled();
+});

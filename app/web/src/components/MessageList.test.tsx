@@ -4,6 +4,10 @@ import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppearanceSettings, DisplayMessage } from "@assistant/shared";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
+import type {
+  GithubReviewEventRef,
+  GithubReviewThreadReplyEventRef,
+} from "@assistant/shared/watches";
 import type { TurnStatsSeed } from "@assistant/shared/turnStats";
 import type { PromptQueueState } from "../hooks/useAssistant.ts";
 import type {
@@ -251,6 +255,74 @@ describe("MessageList chat comments", () => {
         }),
       );
     });
+
+    it.each([
+      { lastCreatedAt: "2026-08-20T14:02:00.000Z" },
+      { lastCreatedAt: undefined },
+    ])(
+      "reads the current last matching row's timestamp on action: $lastCreatedAt",
+      async ({ lastCreatedAt }) => {
+        const message: DisplayMessage = {
+          id: "entry-a",
+          role: "assistant",
+          createdAt: "2026-08-20T14:00:00.000Z",
+          blocks: [{ kind: "text", text: "Selected passage" }],
+        };
+        act(() =>
+          root.render(<CommentBridge sessionId="s1" messages={[message]} />),
+        );
+        const range = document.createRange();
+        range.selectNodeContents(textNodeContaining("Selected passage"));
+        await capture(range);
+
+        // A newer matching row may not be visible. The old timestamp map still
+        // took its value, including when it was missing.
+        const hiddenDuplicate: DisplayMessage = {
+          id: message.id,
+          role: "assistant",
+          blocks: [{ kind: "thinking", text: "Hidden" }],
+        };
+        const readTimestamp = vi.fn(() => lastCreatedAt);
+        Object.defineProperty(hiddenDuplicate, "createdAt", {
+          get: readTimestamp,
+        });
+        act(() =>
+          root.render(
+            <CommentBridge
+              sessionId="s1"
+              messages={[message, hiddenDuplicate]}
+            />,
+          ),
+        );
+        expect(readTimestamp).not.toHaveBeenCalled();
+        act(() =>
+          container
+            .querySelector<HTMLButtonElement>("[data-comment-bar] button")!
+            .click(),
+        );
+        expect(readTimestamp).toHaveBeenCalledTimes(1);
+
+        const attach = [...container.querySelectorAll("button")].find(
+          (button) => button.textContent === "Attach comment",
+        );
+        if (lastCreatedAt === undefined) {
+          expect(attach).toBeUndefined();
+          expect(comments.add).not.toHaveBeenCalled();
+        } else {
+          act(() => attach!.click());
+          expect(comments.add).toHaveBeenCalledWith(
+            expect.objectContaining({
+              entryCreatedAt: lastCreatedAt,
+              transcriptPosition: {
+                rowCreatedAt: lastCreatedAt,
+                rowId: message.id,
+                blockIndex: 0,
+              },
+            }),
+          );
+        }
+      },
+    );
 
     it("captures again after comment mode closes", async () => {
       render([
@@ -1244,6 +1316,82 @@ describe("MessageList prompt origins", () => {
     expect(links()).toEqual([]);
   });
 
+  it("links a head change turn's commits and drops a malformed one", () => {
+    const previousHeadSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+    const pullRequest = {
+      kind: "githubPullRequestState",
+      repo: "acme/web",
+      number: 7,
+      event: "headChanged",
+      current: false,
+      previousHeadSha,
+      headSha,
+    } as const;
+    const origin = {
+      kind: "watch",
+      watchId: "w1",
+      eventId: "b1",
+      name: "Head moves",
+      count: 1,
+      pullRequest,
+    } as const;
+    const turn = (promptOrigin: unknown) =>
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Rerun the review." }],
+        promptOrigin: promptOrigin as typeof origin,
+      });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub Watch: Head moves:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    turn(origin);
+    act(() => row()!.click());
+    expect(container.textContent).toContain("Head commit changed");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7",
+      `https://github.com/acme/web/commit/${previousHeadSha}`,
+      `https://github.com/acme/web/commit/${headSha}`,
+    ]);
+
+    turn({
+      ...origin,
+      pullRequest: {
+        ...pullRequest,
+        event: "conflict",
+        previousHeadSha: undefined,
+      },
+    });
+    if (!container.textContent?.includes("Pull request observed"))
+      act(() => row()!.click());
+    expect(container.textContent).toContain("Merge conflict");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7",
+      `https://github.com/acme/web/commit/${headSha}`,
+    ]);
+
+    for (const bad of [
+      { ...pullRequest, headSha: "javascript:alert(1)" },
+      { ...pullRequest, event: { toString: 0 } },
+      { ...pullRequest, event: ["conflict"] },
+      { ...pullRequest, event: ["headChanged"] },
+    ]) {
+      turn({ ...origin, pullRequest: bad });
+      if (!container.textContent?.includes("Pull request observed"))
+        act(() => row()!.click());
+      expect(container.textContent).toContain("Pull request observed");
+      expect(links()).toEqual([]);
+    }
+  });
+
   it("labels a GitHub CI Watch turn and links only a valid observed commit", () => {
     const sha = "0123456789abcdef0123456789abcdef01234567";
     const ci = {
@@ -1303,6 +1451,319 @@ describe("MessageList prompt origins", () => {
       });
       if (!container.textContent?.includes("CI observed"))
         act(() => row()!.click());
+      expect(links()).toEqual([]);
+    }
+  });
+
+  it("labels a GitHub review Watch turn with its count and links only valid review anchors", () => {
+    const ref: GithubReviewEventRef = {
+      kind: "githubPullRequestReview",
+      repo: "acme/web",
+      number: 7,
+      reviewId: 3_520_011_234,
+      verdict: "approved",
+      submittedAtMs: 1_700_000_000_000,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Approvals",
+      count: 2,
+      reviews: [
+        ref,
+        { ...ref, reviewId: 9, verdict: "changesRequested" as const },
+      ],
+    };
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Merge once approved." }],
+      promptOrigin: origin,
+    });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub review Watch: Approvals:"),
+      );
+    expect(row()).toBeDefined();
+    act(() => row()!.click());
+    expect(container.textContent).toContain("2 reviews matched");
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) => [
+        link.getAttribute("href"),
+        link.textContent,
+      ]);
+    expect(links()).toEqual([
+      [
+        "https://github.com/acme/web/pull/7#pullrequestreview-3520011234",
+        "acme/web#7 Approved",
+      ],
+      [
+        "https://github.com/acme/web/pull/7#pullrequestreview-9",
+        "acme/web#7 Changes requested",
+      ],
+    ]);
+
+    for (const bad of [
+      { ...ref, reviewId: -1 },
+      { ...ref, repo: "https://untrusted.test/x" },
+      { ...ref, verdict: "dismissed" },
+      { ...ref, kind: "githubCi" },
+    ]) {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Merge once approved." }],
+        promptOrigin: {
+          ...origin,
+          reviews: [bad] as unknown as typeof origin.reviews,
+        },
+      });
+      if (!container.textContent?.includes("matched"))
+        act(() => row()!.click());
+      expect(links()).toEqual([]);
+    }
+  });
+
+  it("labels a GitHub discussion resolution Watch turn and links only an exact resolution ref", () => {
+    const ref = {
+      kind: "githubReviewThreadResolved",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+    } as const;
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Parser resolved",
+      count: 1,
+      threadResolution: ref,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Continue." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("Resolution observed"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub discussion resolution Watch: Parser resolved:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    show({});
+    expect(container.textContent).toContain("Resolution observed");
+    expect(container.textContent).toContain("acme/web#7 Discussion resolved");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#discussion_r51",
+    ]);
+    for (const fields of [
+      { count: 2 },
+      { threadResolution: { ...ref, rootCommentId: 0 } },
+      { threadResolution: { ...ref, repo: "https://untrusted.test/x" } },
+      { threadResolution: { ...ref, threadId: "PRRT_x" } },
+      { threadReplies: [] },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
+  it("labels a GitHub pull request comment Watch turn with its count and links only valid comment anchors", () => {
+    const ref = (commentId: number, createdAtMs: number) =>
+      ({
+        kind: "githubPullRequestComment",
+        repo: "acme/web",
+        number: 7,
+        commentId,
+        createdAtMs,
+      }) as const;
+    // As a check writes a Continuous batch of five: its newest three, oldest
+    // first by creation time, then ID.
+    const prComments = [
+      ref(103, 1_700_000_000_000),
+      ref(101, 1_700_000_060_000),
+      ref(3_520_011_234, 1_700_000_060_000),
+    ];
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Parser comments",
+      count: 5,
+      prComments,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Answer." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("matched"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub pull request comment Watch: Parser comments:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    show({});
+    expect(container.textContent).toContain("5 comments matched");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#issuecomment-103",
+      "https://github.com/acme/web/pull/7#issuecomment-101",
+      "https://github.com/acme/web/pull/7#issuecomment-3520011234",
+    ]);
+    show({ count: 1, prComments: [prComments[0]] });
+    expect(container.textContent).toContain("1 comment matched");
+    for (const fields of [
+      { count: 2 },
+      { prComments: [...prComments].reverse() },
+      { prComments: [{ ...prComments[0], commentId: 0 }], count: 1 },
+      {
+        prComments: [{ ...prComments[0], repo: "https://untrusted.test/x" }],
+        count: 1,
+      },
+      { prComments: [{ ...prComments[0], url: "https://x.test" }], count: 1 },
+      { threadReplies: [] },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
+  it("labels a GitHub review discussion Watch turn with its count and links only valid reply anchors", () => {
+    const ref: GithubReviewThreadReplyEventRef = {
+      kind: "githubReviewThreadReply",
+      repo: "acme/web",
+      number: 7,
+      rootCommentId: 51,
+      replyId: 3_520_011_234,
+      createdAtMs: 1_700_000_000_000,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Parser replies",
+      // As a check writes a Continuous batch of four: its newest three,
+      // oldest first by creation time, then ID.
+      count: 4,
+      threadReplies: [
+        { ...ref, replyId: 9 },
+        ref,
+        { ...ref, replyId: 3_520_011_240, createdAtMs: 1_700_000_060_000 },
+      ],
+    };
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Answer the reviewer." }],
+      promptOrigin: origin,
+    });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub review discussion Watch: Parser replies:"),
+      );
+    expect(row()).toBeDefined();
+    act(() => row()!.click());
+    expect(container.textContent).toContain("4 replies matched");
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#discussion_r9",
+      "https://github.com/acme/web/pull/7#discussion_r3520011234",
+      "https://github.com/acme/web/pull/7#discussion_r3520011240",
+    ]);
+    expect(container.textContent).toContain("acme/web#7 Reply");
+
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Answer the reviewer." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("matched"))
+        act(() => row()!.click());
+    };
+    // One clean reply of a Once batch links.
+    show({ count: 1, threadReplies: [ref] });
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7#discussion_r3520011234",
+    ]);
+
+    const second = { ...ref, replyId: 3_520_011_235 };
+    const { rootCommentId: _root, ...noRoot } = ref;
+    const { createdAtMs: _time, ...noTime } = ref;
+    const invalid: Array<Record<string, unknown>> = [
+      { count: 1, threadReplies: [{ ...ref, replyId: -1 }] },
+      { count: 1, threadReplies: [{ ...ref, replyId: 51 }] },
+      {
+        count: 1,
+        threadReplies: [{ ...ref, repo: "https://untrusted.test/x" }],
+      },
+      {
+        count: 1,
+        threadReplies: [{ ...ref, kind: "githubPullRequestReview" }],
+      },
+      { count: 1, threadReplies: [noRoot] },
+      { count: 1, threadReplies: [{ ...ref, rootCommentId: -7 }] },
+      { count: 1, threadReplies: [{ ...ref, rootCommentId: "51" }] },
+      { count: 1, threadReplies: [{ ...ref, number: 1_000_000_000_000 }] },
+      { count: 1, threadReplies: [noTime] },
+      { count: 1, threadReplies: [{ ...ref, createdAtMs: -1 }] },
+      { count: 1, threadReplies: [{ ...ref, createdAtMs: 1e17 }] },
+      { count: 1, threadReplies: [{ ...ref, createdAtMs: 1.5 }] },
+      { count: 1, threadReplies: [{ ...ref, author: "someone" }] },
+      { count: 1, threadReplies: [ref], reviews: [] },
+      { count: 2, threadReplies: [ref, { ...second, rootCommentId: 52 }] },
+      { count: 2, threadReplies: [ref, { ...second, repo: "acme/other" }] },
+      { count: 2, threadReplies: [ref, { ...second, number: 8 }] },
+      { count: 2, threadReplies: [second, ref] },
+      { count: 2, threadReplies: [ref, ref] },
+      { count: 4, threadReplies: [ref, second] },
+      { count: 1, threadReplies: [ref, second] },
+      { count: 0, threadReplies: [ref] },
+      {
+        count: 1000,
+        threadReplies: [ref, second, { ...second, replyId: 9e9 }],
+      },
+      { count: "1", threadReplies: [ref] },
+      { count: 1, threadReplies: [] },
+      {
+        count: 5,
+        threadReplies: [
+          ref,
+          second,
+          { ...second, replyId: 9e9 },
+          { ...second, replyId: 9e10 },
+        ],
+      },
+    ];
+    for (const fields of invalid) {
+      show(fields);
       expect(links()).toEqual([]);
     }
   });

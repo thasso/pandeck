@@ -7,7 +7,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
 import type {
   ContextInfo,
   ServerMessage,
@@ -24,6 +24,8 @@ process.env.ASSISTANT_CWD = tmp;
 const { RuntimeTransport } = await import("./gateway.ts");
 const { SessionRuntime } = await import("../runtime/runtime.ts");
 const { SessionLogStore } = await import("../log/store.ts");
+const projection = await import("../log/projection.ts");
+const projectUncached = projection.projectTimelineDeltaForClient;
 
 const stubState = () => ({ sessionId: "s" }) as unknown as SessionState;
 const stubContext = () => ({ sessionId: "s" }) as unknown as ContextInfo;
@@ -80,6 +82,183 @@ function attach(sessionId: string) {
   const flushed = () => new Promise((resolve) => setTimeout(resolve, 80));
   return { runtime, session, emit, transport, sent, events, flushed };
 }
+
+type TimelineDelta = Extract<ClientRuntimeEvent, { type: "timelineDelta" }>;
+
+function appendFanout() {
+  const logs = new SessionLogStore(true);
+  const runtime = new SessionRuntime(logs);
+  const { adapter, emit } = scriptedAdapter();
+  const sessionId = "fanout";
+  const session = runtime.createSession(sessionId, adapter as never);
+  const log = logs.open(sessionId);
+  const compute = vi.spyOn(projection, "projectTimelineDeltaForClient");
+  return {
+    session,
+    emit,
+    log,
+    compute,
+    expected: (entryId: string) => projectUncached(log.rawEntries(), entryId),
+    listen(onDelta?: (delta: TimelineDelta) => void) {
+      const deltas: TimelineDelta[] = [];
+      new RuntimeTransport(
+        sessionId,
+        session,
+        {
+          send(message) {
+            if (
+              message.type !== "event" ||
+              message.event.type !== "timelineDelta"
+            )
+              return;
+            deltas.push(message.event);
+            onDelta?.(message.event);
+          },
+        },
+        { buildState: stubState, buildContextInfo: stubContext },
+      ).attach();
+      return deltas;
+    },
+    async dispose() {
+      compute.mockRestore();
+      await runtime.dispose();
+    },
+  };
+}
+
+const assistantWithCall: AdapterEvent = {
+  type: "messageCompleted",
+  streamId: "m1",
+  content: [
+    { type: "thinking", text: "x".repeat(1000) },
+    {
+      type: "toolCall",
+      toolCallId: "t1",
+      name: "task_manage",
+      input: { render: true, operations: [{ title: "x".repeat(2000) }] },
+    },
+  ],
+};
+const richResult: AdapterEvent = {
+  type: "toolCompleted",
+  streamId: "t1",
+  toolCallId: "t1",
+  toolName: "task_manage",
+  content: [
+    {
+      type: "text",
+      text: '{"renderKind":"taskManage","changed":[{"id":"1","title":"Changed","status":"todo"}]}',
+    },
+  ],
+};
+
+test("durable projection runs once per append across viewers, and never without viewers", ({
+  onTestFinished,
+}) => {
+  const t = appendFanout();
+  onTestFinished(t.dispose);
+  t.session.appendNotice("unwatched");
+  expect(t.compute).not.toHaveBeenCalled();
+
+  const viewers = Array.from({ length: 3 }, () => t.listen());
+  t.emit(assistantWithCall);
+  const assistantId = t.log.rawEntries().at(-1)!.id;
+  const assistant = t.expected(assistantId);
+  t.emit(richResult);
+  const resultId = t.log.rawEntries().at(-1)!.id;
+  const result = t.expected(resultId);
+  expect(result.map((entry) => entry.id)).toEqual([assistantId, resultId]);
+  for (const deltas of viewers) {
+    expect(deltas).toEqual([
+      { type: "timelineDelta", entries: assistant },
+      { type: "timelineDelta", entries: result },
+    ]);
+  }
+  expect(viewers[0]![0]).not.toBe(viewers[1]![0]);
+  expect(t.compute).toHaveBeenCalledTimes(2);
+});
+
+test("late provider binding refreshes an in-flight append for the remaining viewers", async ({
+  onTestFinished,
+}) => {
+  const t = appendFanout();
+  onTestFinished(t.dispose);
+  const first = t.listen(() =>
+    t.emit({ type: "promptAccepted", providerMessageId: "native-user" }),
+  );
+  const second = t.listen();
+  const third = t.listen();
+  await t.session.prompt("hello", { clientRequestId: "req-9" });
+
+  const entry = first[0]!.entries[0]!;
+  expect(entry).not.toHaveProperty("forkable");
+  expect(first[0]?.clientRequestId).toBe("req-9");
+  expect(second).toEqual([
+    {
+      type: "timelineDelta",
+      clientRequestId: "req-9",
+      entries: t.expected(entry.id),
+    },
+  ]);
+  expect(second[0]?.entries[0]).toHaveProperty("forkable", true);
+  expect(third).toEqual(second);
+  expect(t.compute).toHaveBeenCalledTimes(2);
+});
+
+test("a nested tool-result append refreshes the outer declaring row", ({
+  onTestFinished,
+}) => {
+  const t = appendFanout();
+  onTestFinished(t.dispose);
+  let nested = false;
+  const first = t.listen(() => {
+    if (nested) return;
+    nested = true;
+    t.emit(richResult);
+  });
+  const second = t.listen();
+  const third = t.listen();
+  t.emit(assistantWithCall);
+
+  const assistantId = first[0]!.entries[0]!.id;
+  const resultId = t.log.rawEntries().at(-1)!.id;
+  const assistant = t.expected(assistantId);
+  expect(first[0]!.entries).not.toEqual(assistant);
+  // Reentry keeps the original ordering: later viewers receive the nested
+  // result's correction before the outer delivery resumes with current rows.
+  expect(second).toEqual([
+    { type: "timelineDelta", entries: t.expected(resultId) },
+    { type: "timelineDelta", entries: assistant },
+  ]);
+  expect(third).toEqual(second);
+  expect(t.compute).toHaveBeenCalledTimes(3);
+});
+
+test("a failed projection can be retried, but an empty projection is shared and not sent", ({
+  onTestFinished,
+}) => {
+  const t = appendFanout();
+  onTestFinished(t.dispose);
+  const first = t.listen();
+  const second = t.listen();
+  const third = t.listen();
+  t.compute.mockImplementationOnce(() => {
+    throw new Error("projection failed");
+  });
+  t.session.appendNotice("retry");
+  expect(first).toHaveLength(0);
+  expect(second).toHaveLength(1);
+  expect(third).toEqual(second);
+  expect(t.compute).toHaveBeenCalledTimes(2);
+
+  t.compute.mockClear();
+  t.compute.mockReturnValueOnce([]);
+  t.session.appendNotice("empty");
+  expect(first).toHaveLength(0);
+  expect(second).toHaveLength(1);
+  expect(third).toEqual(second);
+  expect(t.compute).toHaveBeenCalledTimes(1);
+});
 
 const THINKING: LiveBodyKey = {
   streamId: "m1",

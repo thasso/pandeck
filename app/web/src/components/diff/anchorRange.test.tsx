@@ -163,3 +163,22 @@ it("applies the same bound and the same sentence to the diff view", async () => 
     "only lines 9000–9499 of the requested L9000–L9000000 are shown",
   );
 });
+
+it("slots the additions anchor in a patch-only diff", async () => {
+  await show(
+    <DiffSurface
+      prefs={prefs}
+      patch={`--- a/a.ts\n+++ b/a.ts\n${PATCH}\n`}
+      cacheKey="patch-only"
+      lineAnchor={{ start: 2, end: 3 }}
+    />,
+  );
+  expect(
+    container!.querySelector(
+      '[slot="annotation-additions-2"] [data-document-line-anchor]',
+    ),
+  ).not.toBeNull();
+  expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith({
+    block: "center",
+  });
+});
