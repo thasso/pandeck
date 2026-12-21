@@ -58,6 +58,20 @@ const KEY_MAX_CHARS = 120;
 /** Jira's numeric attachment id. */
 const ATTACHMENT_ID = /^[1-9][0-9]{0,18}$/;
 
+/** Whether `value` is exactly a numeric Jira attachment id. */
+export const isJiraAttachmentId = (value: unknown): value is string =>
+  typeof value === "string" && ATTACHMENT_ID.test(value);
+
+/**
+ * The per-entry string caps an `attachment` answer stays within, which
+ * client mode checks the edge's answer against.
+ */
+export const JIRA_ATTACHMENT_FIELD_MAX_CHARS = {
+  filename: FILENAME_MAX_CHARS,
+  text: TEXT_MAX_CHARS,
+  created: CREATED_MAX_CHARS,
+} as const;
+
 /** The local tool's label and search hint, which client mode's tool shares. */
 export const JIRA_DOWNLOAD_LABEL = "Jira: Download Attachment";
 export const JIRA_DOWNLOAD_SEARCH_HINT =
@@ -153,7 +167,7 @@ function normalizeAttachment(
   raw: RawAttachment,
   id = typeof raw.id === "string" ? raw.id : String(raw.id ?? ""),
 ): JiraAttachmentEntry | null {
-  if (!ATTACHMENT_ID.test(id)) return null;
+  if (!isJiraAttachmentId(id)) return null;
   return {
     id,
     filename: cappedOrNull(raw.filename, FILENAME_MAX_CHARS) ?? "",
@@ -282,6 +296,20 @@ export async function lookupJiraAttachments(
 }
 
 /**
+ * The trimmed numeric attachment id, or the `invalid_id` refusal. The edge
+ * checks it before it reads a credential; the download checks it again.
+ */
+export function normalizeJiraAttachmentId(value: unknown): string {
+  const id = typeof value === "string" ? value.trim() : "";
+  if (!isJiraAttachmentId(id))
+    throw new JiraAttachmentReadError(
+      "attachmentId must be a Jira attachment id (digits), as jira_lookup kind=attachments lists them.",
+      "invalid_id",
+    );
+  return id;
+}
+
+/**
  * Download one attachment by its numeric id, refusing past `maxBytes`. The
  * metadata's declared size is checked before the content request; then
  * `atlassianDownload` checks the declared and streamed sizes and holds no
@@ -297,12 +325,7 @@ export async function downloadJiraAttachment(
   bytes: Uint8Array;
   contentType: string | null;
 }> {
-  const id = typeof attachmentId === "string" ? attachmentId.trim() : "";
-  if (!ATTACHMENT_ID.test(id))
-    throw new JiraAttachmentReadError(
-      "attachmentId must be a Jira attachment id (digits), as jira_lookup kind=attachments lists them.",
-      "invalid_id",
-    );
+  const id = normalizeJiraAttachmentId(attachmentId);
   refuseGatewayConfig(config);
   const raw = await boundedRead(
     () =>

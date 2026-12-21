@@ -148,3 +148,68 @@ export function recordingFetch(
     },
   };
 }
+
+/**
+ * Jira's issue read for OPS-1's attachments (A4): two entries that tie on
+ * `created`, a newer one in another offset without an author, and one
+ * without a numeric id, which the listing drops.
+ */
+export function issueAttachmentsBody(): Record<string, unknown> {
+  return {
+    id: "20001",
+    key: "OPS-1",
+    self: `https://${FIXTURE_SITE}/rest/api/3/issue/20001`,
+    fields: {
+      attachment: [
+        rawAttachment("10001", { filename: "a.pdf" }),
+        rawAttachment("abc", { filename: "dropped.bin" }),
+        rawAttachment("10003", {
+          filename: "b.png",
+          mimeType: "image/png",
+          size: 2048,
+          created: "2026-12-01T11:30:00.000+0100",
+          author: undefined,
+        }),
+        rawAttachment("10002", {
+          filename: "c.txt",
+          mimeType: "text/plain",
+          size: 12,
+        }),
+      ],
+    },
+  };
+}
+
+/**
+ * `jira_lookup {kind: "attachments", issue: "OPS-1", maxResults: 2}` over
+ * {@link issueAttachmentsBody}, written out by hand: 10003 (10:30Z) first,
+ * then the tie at 10:00Z by id descending, so 10002; 10001 is on page two.
+ */
+export function attachmentsLookupPayload(host: string) {
+  return {
+    kind: "attachments",
+    issue: { key: "OPS-1", issueUrl: `https://${host}/browse/OPS-1` },
+    total: 3,
+    startAt: 0,
+    returned: 2,
+    nextStartAt: 2,
+    attachments: [
+      {
+        id: "10003",
+        filename: "b.png",
+        mimeType: "image/png",
+        size: 2048,
+        created: "2026-12-01T11:30:00.000+0100",
+        author: null,
+      },
+      {
+        id: "10002",
+        filename: "c.txt",
+        mimeType: "text/plain",
+        size: 12,
+        created: "2026-12-01T10:00:00.000+0000",
+        author: "Ada Lovelace",
+      },
+    ],
+  };
+}

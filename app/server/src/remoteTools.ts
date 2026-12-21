@@ -135,6 +135,8 @@ const CONFLUENCE_FILE_MAX_BYTES = 100 * 1024 * 1024;
 const GITHUB_FILE_MAX_BYTES = 100 * 1024 * 1024;
 /** The gateway's Drive download cap, 100 MiB (Task-1576 D-CAP). */
 const GOOGLE_DRIVE_FILE_MAX_BYTES = 100 * 1024 * 1024;
+/** The local `jira_download_attachment`'s cap, 100 MiB (Task-1704 D4). */
+const JIRA_FILE_MAX_BYTES = 100 * 1024 * 1024;
 /** The local `slack_file_read`'s cap, 20 MiB (Task-1614). */
 const SLACK_FILE_MAX_BYTES = 20 * 1024 * 1024;
 
@@ -162,6 +164,12 @@ const FILE_TOOLS = {
     actionKey: "github:read",
     limitParam: "maxBytes",
     hardMaxBytes: GITHUB_FILE_MAX_BYTES,
+  },
+  jira_download_attachment: {
+    product: "jira",
+    actionKey: "jira:read",
+    limitParam: "maxBytes",
+    hardMaxBytes: JIRA_FILE_MAX_BYTES,
   },
   google_drive_download: {
     product: "google",

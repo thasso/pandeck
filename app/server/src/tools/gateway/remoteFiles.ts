@@ -55,6 +55,14 @@ import {
   type DriveFileProjection,
 } from "../../googleDriveDownload.ts";
 import { markdownLink, normalizeFile } from "../../googleDriveRead.ts";
+import {
+  JIRA_ATTACHMENT_FIELD_MAX_CHARS,
+  JIRA_DOWNLOAD_DESCRIPTION,
+  JIRA_DOWNLOAD_LABEL,
+  JIRA_DOWNLOAD_SCHEMA,
+  JIRA_DOWNLOAD_SEARCH_HINT,
+  isJiraAttachmentId,
+} from "../../jiraAttachments.ts";
 import { stageSessionArtifactFile } from "../../mcp/toolGroups/packRuntime.ts";
 import {
   jsonResult,
@@ -263,6 +271,58 @@ function githubFileFields(text: string): GithubDownloadJson | undefined {
   )
     return undefined;
   return { status, repository, path, ref, sha, size, lfsPointer };
+}
+
+/** The edge's Jira attachment text: the local tool's `attachment`. */
+interface JiraFileFields {
+  attachment: {
+    id: string;
+    filename: string;
+    mimeType: string | null;
+    size: number | null;
+    created: string | null;
+    author: string | null;
+  };
+}
+
+const JIRA_ATTACHMENT_KEYS = [
+  "id",
+  "filename",
+  "mimeType",
+  "size",
+  "created",
+  "author",
+] as const;
+
+/**
+ * The edge's Jira file text, exactly (Task-1704 PR-A): the numeric id, the
+ * shared core's string caps, and `size` a safe integer here, where the local
+ * tool would pass any finite number.
+ */
+function jiraFileFields(text: string): JiraFileFields | undefined {
+  const value = parsed(text);
+  if (!isRecord(value) || !hasExactly(value, ["status", "attachment"]))
+    return undefined;
+  const { status, attachment } = value;
+  if (status !== "saved_attachment") return undefined;
+  if (!isRecord(attachment) || !hasExactly(attachment, JIRA_ATTACHMENT_KEYS))
+    return undefined;
+  const { id, filename, mimeType, size, created, author } = attachment;
+  const max = JIRA_ATTACHMENT_FIELD_MAX_CHARS;
+  const within =
+    (bound: number) =>
+    (v: unknown): v is string =>
+      boundedString(v, bound);
+  if (
+    !isJiraAttachmentId(id) ||
+    !boundedString(filename, max.filename) ||
+    !orNull(mimeType, within(max.text)) ||
+    !orNull(size, safeCount) ||
+    !orNull(created, within(max.created)) ||
+    !orNull(author, within(max.text))
+  )
+    return undefined;
+  return { attachment: { id, filename, mimeType, size, created, author } };
 }
 
 /** The edge's Drive download text: `driveFile` is the closed projection. */
@@ -504,6 +564,7 @@ type FileToolRow<Fields> = FileToolDefinition & {
 interface FileFieldsByName {
   confluence_download_attachment: ConfluenceFileFields;
   github_download_file: GithubDownloadJson;
+  jira_download_attachment: JiraFileFields;
   google_drive_download: DriveFileFields;
   slack_file_read: SlackFileFields;
 }
@@ -543,6 +604,29 @@ export const FILE_ADAPTERS = {
       source: "github",
       validateFileText: githubFileFields,
       buildFileResult: githubDownloadResult,
+      // The local tool has no success without a file.
+      validatePlainText: () => undefined,
+    },
+  },
+  jira_download_attachment: {
+    label: JIRA_DOWNLOAD_LABEL,
+    description: JIRA_DOWNLOAD_DESCRIPTION,
+    searchHint: JIRA_DOWNLOAD_SEARCH_HINT,
+    parameters: JIRA_DOWNLOAD_SCHEMA,
+    adapter: {
+      source: "jira",
+      validateFileText: jiraFileFields,
+      buildFileResult: (fields, staged) => ({
+        status: "saved_attachment",
+        attachment: fields.attachment,
+        sessionAttachment: {
+          id: staged.id,
+          name: staged.name,
+          mimeType: staged.mimeType,
+          size: staged.size,
+          path: staged.path,
+        },
+      }),
       // The local tool has no success without a file.
       validatePlainText: () => undefined,
     },

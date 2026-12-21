@@ -1,9 +1,10 @@
 /**
  * `jira_lookup` on the edge (Task-1439): Pandeck's own discovery (fields,
- * projects, users, issue link types, sprints), with the same schema,
- * description and payload, run with the calling user's Atlassian credential.
- * Read-only, no approval.
+ * projects, users, issue link types, sprints, an issue's attachments), with
+ * the same schema, description and payload, run with the calling user's
+ * Atlassian credential. Read-only, no approval.
  */
+import { JiraAttachmentReadError } from "../jiraAttachments.ts";
 import {
   JIRA_LOOKUP_DESCRIPTION,
   lookupParamsSchema,
@@ -11,8 +12,15 @@ import {
   type LookupParams,
 } from "../jiraLookup.ts";
 import { jiraConfigOf } from "./atlassian.ts";
-import type { ToolDescriptor } from "./descriptor.ts";
+import { ToolError, type ToolDescriptor } from "./descriptor.ts";
 import { edgeReadDeps, jiraReadFailure } from "./jiraRead.ts";
+
+/**
+ * An attachment list over the 4 MiB read: the local wording, without the
+ * caller's issue (Task-1704).
+ */
+export const ATTACHMENT_LIST_TOO_LARGE =
+  "The attachment list is larger than the 4 MiB read limit; nothing was listed.";
 
 export const jiraLookup: ToolDescriptor = {
   name: "jira_lookup",
@@ -32,6 +40,11 @@ export const jiraLookup: ToolDescriptor = {
         edgeReadDeps(config, ctx.signal),
       );
     } catch (err) {
+      if (
+        err instanceof JiraAttachmentReadError &&
+        err.reason === "list_too_large"
+      )
+        throw new ToolError(ATTACHMENT_LIST_TOO_LARGE);
       jiraReadFailure(err, credential);
     }
   },

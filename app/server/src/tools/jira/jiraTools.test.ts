@@ -121,6 +121,10 @@ import {
   usersLookupPayload,
 } from "../../test/jiraReadFixtures.ts";
 import { AtlassianHttpError } from "../../atlassian/atlassianFetch.ts";
+import {
+  attachmentsLookupPayload,
+  issueAttachmentsBody,
+} from "../../test/jiraAttachmentFixtures.ts";
 
 // Importing jiraTools also registers the "jiraIssue" approval executor.
 const {
@@ -1891,6 +1895,32 @@ describe("jira_search_issues and jira_lookup payloads", () => {
       maxResults: 2,
     });
     expect(textOf(result)).toBe(JSON.stringify(usersLookupPayload(HOST)));
+  });
+
+  // A4 (Task-1704): the payload `gatewayTools/jiraLookup.test.ts` holds the
+  // edge to, written out by hand in the fixture.
+  test("kind=attachments answers the hand-written page, and a missing issue reads nothing", async () => {
+    const seen: { path: string; query: unknown }[] = [];
+    vi.mocked(jiraGet).mockImplementation(async (_config, path, query) => {
+      seen.push({ path, query });
+      if (path === "/rest/api/3/issue/OPS-1")
+        return issueAttachmentsBody() as never;
+      throw new Error(`unexpected GET ${path}`);
+    });
+    const result = await runLookup({
+      kind: "attachments",
+      issue: "OPS-1",
+      maxResults: 2,
+    });
+    expect(textOf(result)).toBe(JSON.stringify(attachmentsLookupPayload(HOST)));
+    expect(seen).toEqual([
+      { path: "/rest/api/3/issue/OPS-1", query: { fields: "attachment" } },
+    ]);
+    seen.length = 0;
+    await expect(runLookup({ kind: "attachments" })).rejects.toThrow(
+      /^kind=attachments requires issue \(an issue key or id, e\.g\. OPS-73\)\.$/,
+    );
+    expect(seen).toEqual([]);
   });
 
   test("input refusals keep their texts", async () => {
