@@ -55,6 +55,7 @@ import { startSpawnBroker } from "./spawnBroker.ts";
 import { ignoreCollectedFileHandle } from "./collectedFileHandle.ts";
 import { startInProcessWorker } from "./workers/inProcessWorker.ts";
 import { startGatewayClientLink } from "./gatewayClientLink.ts";
+import { registerCoderApproval } from "./coderApproval.ts";
 import {
   createRemoteCompatAccount,
   patchRemoteCompatEndpoint,
@@ -2085,6 +2086,7 @@ if (homeImportRefusal !== undefined) {
   console.error(homeImportRefusal);
   process.exit(1);
 }
+const installCoderApproval = registerCoderApproval();
 // Opt-in: dial a standalone gateway when its socket is configured, otherwise
 // preserve the one-shot in-process boot. The socket link reconnects and resyncs
 // without starting or stopping the gateway. Every profiled open gets a lease.
@@ -2093,6 +2095,7 @@ if (GATEWAY_RELAY) {
   startGatewayClientLink({
     socketPath: GATEWAY_RELAY.socketPath,
     relayPort: GATEWAY_RELAY.port,
+    installCoderApproval,
   });
 } else if (GATEWAY_ENABLED) {
   startGatewayLink({

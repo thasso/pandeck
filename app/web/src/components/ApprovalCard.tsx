@@ -47,6 +47,7 @@ import type {
   ApprovalDecision,
   ApprovalGrant,
   ApprovalResolutionEdits,
+  CoderWorkspaceApprovalBody,
   EntryLibraryList,
   ForgejoPullRequestApprovalBody,
   ForgejoReleaseApprovalBody,
@@ -176,7 +177,12 @@ function approvalHeader(approval: ApprovalCardData): {
   if (status === "executing") return { tone: "info", label: "Running" };
   if (status === "executed" && approvalHasWarnings(approval))
     return { tone: "warning", label: "Done with warnings" };
-  if (status === "executed") return { tone: "success", label: "Done" };
+  if (status === "executed")
+    return {
+      tone: "success",
+      label:
+        approval.body.kind === "coderWorkspace" ? "Queued in Coder" : "Done",
+    };
   if (status === "failed") return { tone: "destructive", label: "Failed" };
   if (status === "superseded")
     return {
@@ -1356,6 +1362,126 @@ function ProjectCreateBody({ body }: { body: ProjectCreateApprovalBody }) {
   );
 }
 
+function coderImpact(body: CoderWorkspaceApprovalBody): string {
+  switch (body.impact) {
+    case "create_start":
+      return "Creates the workspace and queues its first start at the selected version.";
+    case "start_version":
+      return "Starts the stopped workspace at the selected version with these changes.";
+    case "restart_active":
+      return "Stops the workspace and ends running work. If the stop succeeds, Coder starts it at the template's active version at that time. The version is not pinned. If the start fails, the workspace may stay stopped.";
+    case "stop":
+      return "Stops the workspace and ends running work. The disk is kept.";
+    case "delete":
+      return "Deleting destroys this workspace and its disk. Files on it cannot be recovered.";
+  }
+}
+
+function coderValue(value: string | null, masked = false): string {
+  return masked
+    ? "Hidden"
+    : value === null
+      ? "No value"
+      : JSON.stringify(value);
+}
+
+function CoderWorkspaceBody({ body }: { body: CoderWorkspaceApprovalBody }) {
+  const rows: [string, string][] = [];
+  const binding: [string, string][] = [
+    ["Coder deployment", body.deploymentUrl],
+    ["Coder account", `${body.coderUsername} (${body.coderUserId})`],
+  ];
+  if (body.operation === "create") {
+    rows.push(
+      ["New workspace", body.name],
+      ["Selected version", `${body.versionName} (${body.versionId})`],
+      ["Template", `${body.templateName} (${body.templateId})`],
+      [
+        "Preset",
+        body.presetId === null
+          ? "None"
+          : `${body.presetName} (${body.presetId})`,
+      ],
+      ...body.choices.map(({ name, value }): [string, string] => [
+        `Choice: ${name}`,
+        coderValue(value),
+      ]),
+      ...body.effective.map(
+        ({ name, displayName, value, masked, source }): [string, string] => [
+          `${displayName || name} (${name}, ${source})`,
+          coderValue(value, masked),
+        ],
+      ),
+      ...binding,
+    );
+  } else {
+    rows.push(
+      ["Workspace", `${body.workspaceName} (${body.workspaceId})`],
+      ["Current state", body.status],
+    );
+    if (body.operation === "configure") {
+      rows.push(
+        [
+          "Current version",
+          `${body.fromVersion.name} (${body.fromVersion.id})`,
+        ],
+        [
+          body.impact === "restart_active"
+            ? "Active version now"
+            : "Selected version",
+          `${body.toVersion.name} (${body.toVersion.id})`,
+        ],
+        ...body.changes.map(
+          ({ name, displayName, from, to }): [string, string] => [
+            `Change: ${displayName || name} (${name})`,
+            `${from === null ? "No previous value" : coderValue(from)} → ${coderValue(to)}`,
+          ],
+        ),
+        ...body.added.map(
+          ({ name, displayName, value, masked }): [string, string] => [
+            `Added: ${displayName || name} (${name})`,
+            coderValue(value, masked),
+          ],
+        ),
+        ...body.removed.map(({ name, displayName }): [string, string] => [
+          `Removed: ${displayName || name} (${name})`,
+          "No longer in the form",
+        ]),
+        ["Template ID", body.templateId],
+        ["Active version ID", body.activeVersionId],
+      );
+    }
+    rows.push(...binding, ["Latest build ID", body.latestBuildId]);
+    if (body.operation === "delete") rows.push(["Template", body.templateName]);
+  }
+  rows.push(["Proposal version", String(body.v)]);
+  const warning = body.impact === "delete" || body.impact === "restart_active";
+  return (
+    <>
+      {warning ? (
+        <Alert variant={body.impact === "delete" ? "destructive" : "warning"}>
+          <AlertTriangle aria-hidden="true" />
+          <AlertDescription>{coderImpact(body)}</AlertDescription>
+        </Alert>
+      ) : (
+        <p>{coderImpact(body)}</p>
+      )}
+      <dl
+        aria-label="Prepared Coder proposal"
+        tabIndex={0}
+        className="grid max-h-72 min-w-0 gap-2 overflow-y-auto rounded-md border border-border p-2 text-xs wrap-anywhere"
+      >
+        {rows.map(([label, value], i) => (
+          <div key={`${i}:${label}`}>
+            <dt className="font-medium text-foreground">{label}</dt>
+            <dd className="whitespace-pre-wrap">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </>
+  );
+}
+
 function Body({
   approval,
   watchReplies,
@@ -1454,6 +1580,7 @@ function Body({
       </ul>
     );
   }
+  if (b.kind === "coderWorkspace") return <CoderWorkspaceBody body={b} />;
   if (b.kind === "gmailArchive") return <GmailArchiveBody body={b} />;
   if (b.kind === "sessionRuntime") return <SessionRuntimeBody body={b} />;
   if (b.kind === "projectCreate") return <ProjectCreateBody body={b} />;

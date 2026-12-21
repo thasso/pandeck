@@ -1066,6 +1066,10 @@ test("only the client link composes Coder approval and request ports", () => {
     importersOf((target) => target === "remoteCoder.ts", "valueImports"),
     ["gatewayClientLink.ts"],
   );
+  assert.deepEqual(
+    importersOf((target) => target === "coderApproval.ts", "valueImports"),
+    ["index.ts"],
+  );
   assert.ok(
     !scans.get("coderWire.ts")!.valueImports.has("../../shared/gatewayUi.ts"),
   );

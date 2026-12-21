@@ -314,6 +314,9 @@ export function approvalGrantKeys(body: ApprovalBody): string[] {
       // Never granted: only the user can type the secret or connect the
       // account, so no earlier decision may answer a later card.
       break;
+    case "coderWorkspace":
+      // Never granted: each card is one exact Coder target and choice set.
+      break;
     case "managedCommitOverride":
       // Never granted: overriding a blocked commit review answers those exact
       // findings, so no earlier override may answer a later one.

@@ -7,6 +7,7 @@ import {
   requestableUpFront,
 } from "./approvalGrants.ts";
 import type {
+  CoderWorkspaceApprovalBody,
   ScheduleChangeApprovalItem,
   WatchChangeApprovalBody,
 } from "./protocol.ts";
@@ -132,6 +133,31 @@ test("grant labels read as provider: operation", () => {
   expect(approvalGrantLabel("managedPullRequestMerge")).toBe(
     "Merge into the default branch",
   );
+});
+
+test("Coder workspace deletion has no grant key or up-front authorization", () => {
+  const body: CoderWorkspaceApprovalBody = {
+    kind: "coderWorkspace",
+    v: 1,
+    operation: "delete",
+    impact: "delete",
+    deploymentUrl: "https://coder.example.test",
+    coderUserId: "owner",
+    coderUsername: "fixture-owner",
+    workspaceId: "workspace",
+    workspaceName: "my-box",
+    latestBuildId: "build",
+    status: "stopped",
+    templateName: "template",
+  };
+  expect(approvalGrantKeys(body)).toEqual([]);
+  for (const key of ["coderWorkspace", "coderWorkspace:delete"]) {
+    expect(
+      GRANTABLE_OPERATIONS.some((operation) => operation.key === key),
+    ).toBe(false);
+    expect(grantableAheadOfTime(key)).toBe(false);
+    expect(requestableUpFront(key)).toBeUndefined();
+  }
 });
 
 test("a commit review override is never grantable", () => {
