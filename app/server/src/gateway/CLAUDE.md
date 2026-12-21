@@ -9,12 +9,12 @@ ADR-0005; `docs/workers.md`: "Credentials", "Client mode".
 - Only control/client connections grant leases, except edge machine leases to
   the pool's pick of the client user's registry accounts. Bind provider and
   registry login's token file, never the request.
-- `stateDir` via `privateJsonFile.ts` only: hashed lease secrets/enrollment
+- `stateDir` only via `privateJsonFile.ts`; only hashed lease secrets/enrollment
   codes, paths, request-log seen set, edge-owned compat endpoints,
   edge/vault-link TLS keys, non-secret user settings profiles, Schedule wake
   records (IDs, deployment origin, instants, version/revision, flags, fixed
-  statuses/codes/outcomes). Tokens/compat keys: vault/memory only. Leases: only
-  their profile pair; client leases: only their client.
+  statuses/codes/outcomes). Tokens/compat keys: vault/memory only. Leases: own
+  profile pair only; client leases: own client only.
 - Only renewal writes token files, in the profile's writer lane: Claude under
   CLI locks, CAS, same-dir rename, no new dir; Codex only via pi port's
   lock-fenced atomic store. Exception: login ingest (`vaultLogins.ts`) renames a
