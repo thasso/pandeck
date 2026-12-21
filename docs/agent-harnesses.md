@@ -165,9 +165,15 @@ Four layers, each depending only on the ones below it:
      holds the parent. The client names OUR log entry; each engine translates it
      into its own native cut (Claude slices its transcript inclusively, pi
      branches from the entry and needs our log cut to match its turn end) and
-     refuses one it cannot make before anything is written. It hands back the
-     step that forks, which also carries the parent's worktree edge to the
-     child; the connection keeps the persona guard, the view and the reply.
+     refuses one it cannot make before anything is written. The fork step
+     captures the parent's worktree edge, holds a spawned checkout against
+     removal, and links the child to that same id. Main edges link without a
+     hold. The engines refuse a changed edge when choosing the cwd. If the
+     parent's checkout was already removed, the child starts unlinked in the app
+     directory on either engine. Claude reads the source in the bound profile,
+     trying the SDK's requested key first and then a sole matching project key,
+     but writes the child at the key for its own cwd. The connection keeps the
+     persona guard, the view and the reply.
    - `LiveSession` (`harness.ts`) is the one driver interface every resident
      session implements: the read surface (`HarnessDriver`), prompting through
      the runtime, and what the app changes on it (mode, thinking level, the

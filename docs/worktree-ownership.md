@@ -290,6 +290,14 @@ that can make a session or run hold a spawned worktree calls a choke point in
   it spawned, at any depth, is being removed. A session whose worktree is
   already removed may still be restored: nothing is left to lose.
 
+A fork admits and holds its parent's captured spawned checkout before starting
+native work. The hold blocks removal until the child is linked; it does not
+count as a prompt or block checked delivery. A synthetic main edge still links
+without a hold. If the parent's checkout was already removed, both engines start
+the child unlinked in the app directory. Claude records that cwd explicitly and
+writes the child's native transcript under its project key. The parent
+transcript stays where it was.
+
 `db/worktreeAdmission.test.ts` scans the server for every write to these edges,
 the run's worktree, the liveness flags and spawn edges, and fails on one outside
 a function that calls a choke point unless it is listed there with its reason
@@ -464,7 +472,9 @@ root checkout's ignored files (a `.env`); the queue names them on the row as
 "Removal deletes …" under Needs inspection, so the user sees them before
 choosing Remove.
 
-From the removal hold until the removal returns, the worktree's removal gate is
+An admitted prompt or in-flight fork refuses the removal hold with the same
+retryable "A run is starting in this worktree right now" session refusal. From
+the removal hold until the removal returns, the worktree's removal gate is
 closed (`enterWorktreeRemoval`, `db/worktreeAdmission.ts`): new or revived
 holders are refused (I2), and so is publishing a review comment or set on it, or
 a main-checkout comment whose branch subject it is, in the same synchronous step
