@@ -988,6 +988,11 @@ function recordReviewOutcome(
   }
   if (!recorded || typeof recorded !== "object") return;
   const { delivery: _delivery, ...facts } = recorded as WatchHistoryEntry;
+  // Facts nesting deeper than the batch can't equal it, and serializing
+  // them could overflow the stack inside the save's transaction: a mismatch,
+  // left as stored like any other.
+  const depth = jsonDepth(batch);
+  if (jsonDepth(facts, depth) > depth) return;
   if (JSON.stringify(facts) !== JSON.stringify(batch)) return;
   const entry: WatchHistoryEntry = {
     ...facts,
@@ -996,6 +1001,24 @@ function recordReviewOutcome(
   db.prepare(
     "UPDATE session_watch_history SET entry_json = ? WHERE watch_id = ? AND batch_id = ?",
   ).run(JSON.stringify(entry), id, batch.id);
+}
+
+/**
+ * How many objects and arrays deep a value nests, walked without recursion
+ * and given up just past `limit` (`limit + 1`), so parsed JSON of any depth
+ * is measured safely.
+ */
+function jsonDepth(value: unknown, limit = Number.POSITIVE_INFINITY): number {
+  let deepest = 0;
+  const pending: Array<[unknown, number]> = [[value, 0]];
+  for (let item = pending.pop(); item; item = pending.pop()) {
+    const [node, above] = item;
+    if (!node || typeof node !== "object") continue;
+    if (above >= limit) return limit + 1;
+    deepest = Math.max(deepest, above + 1);
+    for (const child of Object.values(node)) pending.push([child, above + 1]);
+  }
+  return deepest;
 }
 
 /**

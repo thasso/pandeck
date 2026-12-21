@@ -1561,3 +1561,147 @@ describe("issue comment evidence under a conflicting kind only ever refuses", ()
     },
   );
 });
+
+describe("a damaged history entry of a valid owed batch stays as stored and stops nothing", () => {
+  /** 15,000 nested arrays: parseable, but too deep to serialize again. */
+  const DEEP = `${"[".repeat(15_000)}0${"]".repeat(15_000)}`;
+  const historyOf = (id: string) =>
+    getDb()
+      .prepare(
+        "SELECT batch_id, matched_at_ms, entry_json FROM session_watch_history WHERE watch_id = ? ORDER BY rowid",
+      )
+      .all(id) as Array<{
+      batch_id: string;
+      matched_at_ms: number;
+      entry_json: string;
+    }>;
+  /** Rewrite the Watch's one history entry as raw text, never serialized. */
+  const damageHistory = (id: string, edit: (text: string) => string) => {
+    const [entry] = historyOf(id);
+    const text = edit(entry!.entry_json);
+    expect(text).not.toBe(entry!.entry_json);
+    getDb()
+      .prepare(
+        "UPDATE session_watch_history SET entry_json = ? WHERE watch_id = ? AND batch_id = ?",
+      )
+      .run(text, id, entry!.batch_id);
+  };
+  /** The entry's facts and outcome, parsed only where it is shallow. */
+  const outcomeOf = (id: string) => {
+    const [entry] = historyOf(id);
+    const { delivery, ...facts } = JSON.parse(entry!.entry_json) as {
+      delivery?: { state: string };
+    };
+    return { facts, state: delivery?.state };
+  };
+  const DAMAGE: Array<[string, (text: string) => string]> = [
+    [
+      "an extra fact nested 15,000 arrays deep",
+      (text) => `${text.slice(0, -1)},"extra":${DEEP}}`,
+    ],
+    [
+      "its reference's comment ID nested 15,000 arrays deep",
+      (text) => text.replace('"commentId":901', `"commentId":${DEEP}`),
+    ],
+  ];
+
+  it.each(DAMAGE)(
+    "a pending match whose entry has %s expires, its entry untouched, and a healthy Watch due on the same tick is still checked",
+    async (_name, damage) => {
+      const f = fixture();
+      sessionStore.setArchived(f.id, true);
+      const expiring = commentWatch(f.id, { authors: "all" }, [], {
+        expiresAtMs: now + HOUR,
+      });
+      comments = [{ id: 901, author: OTHER }];
+      await tick();
+      expect(row(expiring).progress.delivery?.state).toBe("pending");
+      const match = matchOf(expiring)!;
+      const healthy = commentWatch(f.id, { authors: "all" }, [901]);
+      damageHistory(expiring, damage);
+      const stored = historyOf(expiring);
+      closeDb();
+      now += 2 * HOUR;
+      comments.push({ id: 902, author: OTHER });
+      calls = [];
+      await tick();
+      expect(row(expiring).state).toBe("expired");
+      expect(row(expiring).progress.delivery?.state).toBe("expired");
+      expect(matchOf(expiring)).toEqual(match);
+      expect(historyOf(expiring)).toEqual(stored);
+      expect(calls).toEqual(["/user", LIST]);
+      expect(cursorOf(healthy).issueCommentIds).toEqual([901, 902]);
+      expect(matchOf(healthy)?.issueComments).toEqual([ref(902)]);
+      expect(row(healthy).progress.delivery?.state).toBe("pending");
+    },
+  );
+
+  it.each<[string, ((text: string) => string) | undefined]>([
+    ["an intact entry", undefined],
+    [
+      "only its outcome nested 15,000 arrays deep",
+      (text) => text.replace(/"delivery":\{[^}]*\}/, `"delivery":${DEEP}`),
+    ],
+  ])(
+    "control: a pending match with %s expires and its entry's outcome moves to expired, its facts kept",
+    async (_name, damage) => {
+      const f = fixture();
+      sessionStore.setArchived(f.id, true);
+      const expiring = commentWatch(f.id, { authors: "all" }, [], {
+        expiresAtMs: now + HOUR,
+      });
+      comments = [{ id: 901, author: OTHER }];
+      await tick();
+      const { facts } = outcomeOf(expiring);
+      if (damage) damageHistory(expiring, damage);
+      closeDb();
+      now += 2 * HOUR;
+      await tick();
+      expect(row(expiring).state).toBe("expired");
+      expect(outcomeOf(expiring)).toEqual({ facts, state: "expired" });
+      expect(historyOf(expiring)).toHaveLength(1);
+    },
+  );
+
+  it.each<["present" | "absent", string]>([
+    ["present", "interrupted"],
+    ["absent", "pending"],
+  ])(
+    "restart recovery with an admission %s settles a delivering batch whose entry has a deep reference, its entry untouched, and recovers the healthy batch after it",
+    async (evidence, settled) => {
+      const f = fixture();
+      sessionStore.setArchived(f.id, true);
+      const damaged = commentWatch(f.id);
+      const healthy = commentWatch(f.id, { authors: "bots" });
+      comments = [
+        { id: 901, author: OTHER },
+        { id: 902, author: BOT },
+      ];
+      await tick();
+      for (const id of [damaged, healthy]) {
+        const pending = row(id);
+        watchStore.save(pending, {
+          ...pending,
+          progress: {
+            ...pending.progress,
+            delivery: { state: "delivering", atMs: now },
+          },
+        });
+      }
+      const healthyFacts = outcomeOf(healthy).facts;
+      damageHistory(damaged, DAMAGE[1]![1]);
+      const stored = historyOf(damaged);
+      const match = matchOf(damaged);
+      closeDb();
+      recoverWatchDeliveries(() => evidence);
+      expect(row(damaged).progress.delivery?.state).toBe(settled);
+      expect(matchOf(damaged)).toEqual(match);
+      expect(historyOf(damaged)).toEqual(stored);
+      expect(row(healthy).progress.delivery?.state).toBe(settled);
+      expect(outcomeOf(healthy)).toEqual({
+        facts: healthyFacts,
+        state: settled,
+      });
+    },
+  );
+});
