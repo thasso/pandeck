@@ -508,6 +508,67 @@ it("shows a one-user comment create's username as entered and the lookup it repe
   );
 });
 
+it("shows an issue comment create with its issue link, filter, baseline and rules, and a resume that never looks the username up", () => {
+  const comments: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubIssueComment",
+      repo: "acme/web",
+      number: 26_242,
+      authors: "all",
+      start: { kind: "now" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: comments },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Issueacme/web#26242");
+  expect(text).toContain("Comment authors");
+  expect(text).toContain("Everyone");
+  expect(text).toContain("your own included");
+  expect(text).toContain("Comments first seen after approval");
+  expect(text).toContain("whether it is open or closed");
+  expect(text).toContain("A closed issue stays watched");
+  for (const rule of [
+    "Only new comments by the chosen authors count",
+    "shows more than 1,000 comments",
+    "at most 1,000 comments over its life",
+    "deleted ones included",
+  ])
+    expect(text).toContain(rule);
+  expect(text).not.toContain("Every comment on the issue");
+  expect(text).toContain("grants no authority to comment, close or reopen");
+  expect(text).not.toContain("final check");
+  expect(text).not.toContain("I_kwDO");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/issues/26242");
+
+  act(() => root.unmount());
+  host.remove();
+  const named = {
+    ...comments,
+    state: "paused",
+    source: {
+      kind: "githubIssueComment",
+      repo: "acme/web",
+      number: 26_242,
+      authors: "user",
+      authorLogin: "Ada-Lovelace",
+      start: { kind: "now" },
+    },
+  } as WatchChangeApprovalBody["settings"];
+  render({ ...rest, operation: "resume", watchId: "watch-1", settings: named });
+  expect(host.textContent).toContain("@Ada-Lovelace");
+  expect(host.textContent).toContain("The username isn't looked up again.");
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
 it.each([
   ["closed", "includeCurrent", "Closed", "after a check saw it open"],
   ["reopened", "now", "Reopened", "after a check saw it closed"],

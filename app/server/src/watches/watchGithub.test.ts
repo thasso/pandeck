@@ -22,7 +22,11 @@ import {
 } from "../githubClient.ts";
 import { REVIEW_THREAD_OF, WATCH_USER } from "../githubGraphqlDocuments.ts";
 import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
-import { GITHUB_ISSUE_STATE } from "../githubIssueEvidence.ts";
+import {
+  GITHUB_ISSUE_STATE,
+  type GithubIssueObservation,
+} from "../githubIssueEvidence.ts";
+import { GITHUB_ISSUE_COMMENTS } from "../githubIssueCommentEvidence.ts";
 import {
   PULL_REQUEST_COMMENTS,
   type GithubPullRequestComment,
@@ -5057,3 +5061,971 @@ test("gateway: a busy issue read is retried, guarded again with demand and the G
   expect((await again.issue(ISSUE)).state).toBe("open");
   expect([reads, guards]).toEqual([2, 2]);
 });
+
+/* ----------------------------- issue comments ----------------------------- */
+
+/**
+ * The answer to {@link GITHUB_ISSUE_COMMENTS}: one page of `total` comments
+ * of issue {@link ISSUE} of `repo`, 100 per page, authored as
+ * {@link commentAuthor} writes them; `issue` replaces the issue node's
+ * fields and `cursor` the page's continuation.
+ */
+function issueCommentsData(
+  total: number,
+  variables: Record<string, unknown>,
+  over: {
+    repo?: string;
+    issue?: Record<string, unknown>;
+    cursor?: string;
+  } = {},
+): Record<string, unknown> {
+  const after = variables.after;
+  const index = after === null ? 0 : Number(String(after).slice(1));
+  const from = index * 100;
+  const count = Math.max(0, Math.min(100, total - from));
+  const more = from + count < total;
+  const repo = over.repo ?? "acme/web";
+  return {
+    data: {
+      repository: {
+        nameWithOwner: repo,
+        issueOrPullRequest: {
+          __typename: "Issue",
+          id: ISSUE_ID,
+          number: variables.number,
+          state: "OPEN",
+          repository: { nameWithOwner: repo },
+          comments: {
+            totalCount: total,
+            pageInfo: {
+              hasNextPage: more,
+              endCursor: more ? (over.cursor ?? `c${index + 1}`) : null,
+            },
+            nodes: Array.from({ length: count }, (_, i) => {
+              const n = from + i + 1;
+              return {
+                fullDatabaseId: String(COMMENT_BASE + n),
+                createdAt: COMMENT_AT,
+                author: commentAuthor(n),
+                body: SENTINEL,
+              };
+            }),
+          },
+          ...over.issue,
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Local GitHub whose issue {@link ISSUE} has `total` comments, answering the
+ * list with {@link issueCommentsData} (or `listReply`), the state read with
+ * {@link issueState} and the username read with `userReply`; a pull request
+ * read or any other query is a 400.
+ */
+function localIssueComments(
+  total = 101,
+  listReply?: (variables: Record<string, unknown>) => Reply,
+  userReply: () => Reply = () => ({ body: namedUser() }),
+): void {
+  reply = async (path, _signal, _url, body) => {
+    if (path === "/user") return defaultReply(path);
+    if (path !== "/graphql")
+      return { status: 400, body: { message: SENTINEL } };
+    const { query, variables } = body as GraphqlBody;
+    if (query === GITHUB_ISSUE_COMMENTS)
+      return listReply
+        ? listReply(variables)
+        : { body: issueCommentsData(total, variables) };
+    if (query === GITHUB_ISSUE_STATE)
+      return {
+        body: issueState(
+          variables,
+          `${String(variables.owner)}/${String(variables.name)}`,
+        ),
+      };
+    if (query === WATCH_USER) return userReply();
+    return { status: 400, body: { message: SENTINEL } };
+  };
+}
+
+const issueCommentPage = (after: string | null, owner = "acme") => ({
+  query: GITHUB_ISSUE_COMMENTS,
+  variables: { owner, name: "web", number: ISSUE, after },
+});
+
+const OPEN_ISSUE = { number: ISSUE, nodeId: ISSUE_ID, state: "open" };
+
+test("local: an issue's comments are every page in order by its number and pinned node after the account proof, no pull request or separate issue read; the exact document and variables, POST, no redirect followed; the first page's state is observed once", async () => {
+  localIssueComments(101);
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const observed: unknown[] = [];
+  const comments = await github.issueComments(ISSUE, ISSUE_ID, {
+    observe: (issue) => observed.push(issue),
+  });
+  expect(comments).toEqual(commentsOf(101));
+  expect(JSON.stringify(comments)).not.toContain(SENTINEL);
+  expect(observed).toEqual([OPEN_ISSUE]);
+  expect(paths()).toEqual(["/user", "/graphql", "/graphql"]);
+  const sent = graphqlCalls();
+  expect(sent.map((call) => call.body)).toEqual([
+    issueCommentPage(null),
+    issueCommentPage("c1"),
+  ]);
+  for (const call of sent) {
+    expect(edgeId(call.body)).toBe("graphql.query");
+    expect([call.method, call.redirect, call.auth, call.ifNoneMatch]).toEqual([
+      "POST",
+      "manual",
+      `Bearer ${TOKEN}`,
+      null,
+    ]);
+  }
+  // Read anew each time, a closed issue's included; an observer is optional.
+  for (const [total, reads] of [
+    [0, 1],
+    [100, 1],
+    [101, 2],
+    [1_000, 10],
+  ] as const) {
+    localIssueComments(total, (variables) => ({
+      body: issueCommentsData(total, variables, {
+        issue: { state: "CLOSED" },
+      }),
+    }));
+    const before = graphqlCalls().length;
+    expect(await github.issueComments(ISSUE, ISSUE_ID)).toEqual(
+      commentsOf(total),
+    );
+    expect([total, graphqlCalls().length - before]).toEqual([total, reads]);
+  }
+  // More than 1,000 refuse on the first page; its proven state still counts.
+  localIssueComments(1_001);
+  const before = graphqlCalls().length;
+  const states: unknown[] = [];
+  const error = await failure(
+    github.issueComments(ISSUE, ISSUE_ID, {
+      observe: (issue) => states.push(issue),
+    }),
+  );
+  expect(error.kind).toBe("issueCommentLimit");
+  expect(error.message).toBe(
+    "This issue has more comments than a Watch can check (at most 1,000).",
+  );
+  expect(graphqlCalls().length - before).toBe(1);
+  expect(states).toEqual([OPEN_ISSUE]);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("an invalid issue number or pin is refused before any send and observes nothing", async () => {
+  localIssueComments();
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const observe = () => {
+    throw new Error("observed");
+  };
+  const cases: [unknown, unknown][] = [
+    [0, ISSUE_ID],
+    [-1, ISSUE_ID],
+    [1.5, ISSUE_ID],
+    [2_147_483_648, ISSUE_ID],
+    [String(ISSUE), ISSUE_ID],
+    [Number.NaN, ISSUE_ID],
+    [ISSUE, undefined],
+    [ISSUE, ""],
+    [ISSUE, "I x"],
+    [ISSUE, "I".repeat(257)],
+    [ISSUE, 5],
+    [ISSUE, null],
+  ];
+  for (const [number, pin] of cases) {
+    const error = await failure(
+      github.issueComments(number as number, pin as string, { observe }),
+    );
+    expect([number, pin, error.kind]).toEqual([number, pin, "invalidIssue"]);
+  }
+  expect(paths()).toEqual(["/user"]);
+});
+
+test("issue comment answers: each failure has a fixed kind with no later page; nothing is observed from a first page that does not prove the pinned issue, and a proven first page's state stays observed whatever later pages bring", async () => {
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const later = (v: Record<string, unknown>) => v.after !== null;
+  const data = (
+    v: Record<string, unknown>,
+    over: Parameters<typeof issueCommentsData>[2] = {},
+    total = 101,
+  ) => issueCommentsData(total, v, over);
+  const cases: [
+    string,
+    (v: Record<string, unknown>) => Reply,
+    WatchGithubErrorKind,
+    number,
+    number,
+  ][] = [
+    [
+      "pull request",
+      (v) => ({
+        body: data(v, { issue: { __typename: "PullRequest", comments: null } }),
+      }),
+      "issuePullRequest",
+      1,
+      0,
+    ],
+    [
+      "another root",
+      (v) => ({ body: data(v, { repo: "acme/api" }) }),
+      "issueEvidence",
+      1,
+      0,
+    ],
+    [
+      "transferred",
+      (v) => ({
+        body: data(v, { issue: { repository: { nameWithOwner: "acme/new" } } }),
+      }),
+      "issueEvidence",
+      1,
+      0,
+    ],
+    [
+      "another number",
+      (v) => ({ body: data(v, { issue: { number: ISSUE + 1 } }) }),
+      "issueEvidence",
+      1,
+      0,
+    ],
+    [
+      "no state",
+      (v) => ({ body: data(v, { issue: { state: null } }) }),
+      "issueEvidence",
+      1,
+      0,
+    ],
+    [
+      "replaced",
+      (v) => ({ body: data(v, { issue: { id: "I_kwDOOther" } }) }),
+      "issueReplaced",
+      1,
+      0,
+    ],
+    [
+      "pin case",
+      (v) => ({ body: data(v, { issue: { id: ISSUE_ID.toLowerCase() } }) }),
+      "issueReplaced",
+      1,
+      0,
+    ],
+    [
+      "partial data",
+      (v) => ({
+        body: { ...data(v), errors: [{ message: SENTINEL }] },
+      }),
+      "issueCommentEvidence",
+      1,
+      0,
+    ],
+    [
+      "not found",
+      () => ({
+        body: {
+          data: { repository: null },
+          errors: [{ type: "NOT_FOUND", message: SENTINEL }],
+        },
+      }),
+      "issueCommentEvidence",
+      1,
+      0,
+    ],
+    [
+      "rate limited",
+      (v) => ({
+        body: { ...data(v), errors: [{ type: "RATE_LIMITED" }] },
+      }),
+      "throttled",
+      1,
+      0,
+    ],
+    [
+      "not JSON",
+      () => ({ body: `{${SENTINEL}` }),
+      "issueCommentEvidence",
+      1,
+      0,
+    ],
+    [
+      "202",
+      (v) => ({ status: 202, body: data(v) }),
+      "issueCommentEvidence",
+      1,
+      0,
+    ],
+    ["304", () => ({ status: 304 }), "failed", 1, 0],
+    [
+      "redirect",
+      () => ({
+        status: 301,
+        headers: { location: "https://api.github.com/graphql2" },
+      }),
+      "failed",
+      1,
+      0,
+    ],
+    [
+      "502",
+      () => ({ status: 502, body: { message: SENTINEL } }),
+      "failed",
+      1,
+      0,
+    ],
+    [
+      "401",
+      () => ({ status: 401, body: { message: SENTINEL } }),
+      "denied",
+      1,
+      0,
+    ],
+    [
+      "malformed first-page comment",
+      (v) => {
+        const body = data(v, {}, 150) as {
+          data: {
+            repository: {
+              issueOrPullRequest: { comments: { nodes: unknown[] } };
+            };
+          };
+        };
+        if (!later(v))
+          body.data.repository.issueOrPullRequest.comments.nodes[7] = {
+            fullDatabaseId: "07",
+            createdAt: COMMENT_AT,
+            author: null,
+          };
+        return { body };
+      },
+      "issueCommentEvidence",
+      1,
+      1,
+    ],
+    [
+      "later pull request",
+      (v) => ({
+        body: data(v, later(v) ? { issue: { __typename: "PullRequest" } } : {}),
+      }),
+      "issuePullRequest",
+      2,
+      1,
+    ],
+    [
+      "later node",
+      (v) => ({
+        body: data(v, later(v) ? { issue: { id: "I_kwDOOther" } } : {}),
+      }),
+      "issueReplaced",
+      2,
+      1,
+    ],
+    [
+      "later total",
+      (v) => ({ body: data(v, {}, later(v) ? 102 : 101) }),
+      "issueCommentEvidence",
+      2,
+      1,
+    ],
+    [
+      "later cursor",
+      (v) => ({ body: data(v, { cursor: "c1" }, 250) }),
+      "issueCommentEvidence",
+      2,
+      1,
+    ],
+    [
+      "later errors",
+      (v) => ({
+        body: {
+          ...data(v),
+          ...(later(v) ? { errors: [{ message: SENTINEL }] } : {}),
+        },
+      }),
+      "issueCommentEvidence",
+      2,
+      1,
+    ],
+    [
+      "later 502",
+      (v) =>
+        later(v)
+          ? { status: 502, body: { message: SENTINEL } }
+          : { body: data(v) },
+      "failed",
+      2,
+      1,
+    ],
+  ];
+  const outcomes = [];
+  for (const [name, listReply] of cases) {
+    localIssueComments(0, listReply);
+    const before = graphqlCalls().length;
+    const observed: unknown[] = [];
+    const error = await failure(
+      github.issueComments(ISSUE, ISSUE_ID, {
+        observe: (issue) => observed.push(issue),
+      }),
+    );
+    expect(error.message).not.toContain(SENTINEL);
+    outcomes.push([
+      name,
+      error.kind,
+      graphqlCalls().length - before,
+      observed.length,
+    ]);
+  }
+  expect(outcomes).toEqual(
+    cases.map(([name, , kind, reads, observed]) => [
+      name,
+      kind,
+      reads,
+      observed,
+    ]),
+  );
+  // A later page's other state is no failure and never observed.
+  localIssueComments(0, (v) => ({
+    body: data(v, later(v) ? { issue: { state: "CLOSED" } } : {}),
+  }));
+  const observed: unknown[] = [];
+  expect(
+    await github.issueComments(ISSUE, ISSUE_ID, {
+      observe: (issue) => observed.push(issue),
+    }),
+  ).toHaveLength(101);
+  expect(observed).toEqual([OPEN_ISSUE]);
+  expect(paths().filter((path) => path !== "/graphql")).toEqual(["/user"]);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("the first page's state reaches the caller before any later page is sent, only while the batch is current: a route change or cancellation as the first answer arrives observes nothing and sends no later page; an observer's throw arrives unchanged", async () => {
+  const log: string[] = [];
+  localIssueComments(250);
+  const inner = reply;
+  reply = async (path, signal, url, body) => {
+    if (path === "/graphql")
+      log.push(`send:${String((body as GraphqlBody).variables.after)}`);
+    return inner(path, signal, url, body);
+  };
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  await github.issueComments(ISSUE, ISSUE_ID, {
+    observe: (issue) => log.push(`observe:${issue.state}`),
+  });
+  expect(log).toEqual(["send:null", "observe:open", "send:c1", "send:c2"]);
+
+  // An observer's throw: unchanged, no later page, the batch still current.
+  const stop = new Error("stop");
+  const before = graphqlCalls().length;
+  expect(
+    await github
+      .issueComments(ISSUE, ISSUE_ID, {
+        observe: () => {
+          throw stop;
+        },
+      })
+      .catch((err: unknown) => err),
+  ).toBe(stop);
+  expect(graphqlCalls().length - before).toBe(1);
+  expect(github.isCurrent()).toBe(true);
+
+  // GitHub disabled while the first answer is in flight.
+  for (const change of ["disable", "token", "abort"] as const) {
+    updateGithubSettings({ enabled: true, token: TOKEN });
+    deliverDespiteAbort = change === "abort";
+    const controller = new AbortController();
+    localIssueComments(250);
+    const answer = reply;
+    reply = async (path, signal, url, body) => {
+      if (path === "/graphql") {
+        if (change === "disable") updateGithubSettings({ enabled: false });
+        if (change === "token") updateGithubSettings({ token: OTHER_TOKEN });
+        if (change === "abort") controller.abort();
+      }
+      return answer(path, signal, url, body);
+    };
+    const batch = await watchGithubBatch({
+      signal: controller.signal,
+    }).connect({ owner: "acme", repo: "web" });
+    const sent = graphqlCalls().length;
+    const observed: unknown[] = [];
+    const error = await failure(
+      batch.issueComments(ISSUE, ISSUE_ID, {
+        observe: (issue) => observed.push(issue),
+      }),
+    );
+    expect([change, error.kind]).toEqual([
+      change,
+      change === "abort" ? "aborted" : "changed",
+    ]);
+    expect([change, graphqlCalls().length - sent, observed]).toEqual([
+      change,
+      1,
+      [],
+    ]);
+  }
+});
+
+test("demand and beforeDispatch guard every issue comment page with the GraphQL budget: withdrawn before the list or between pages, the page and every later one stay unsent, the caller's error arrives unchanged and a first page already answered keeps its observed state", async () => {
+  localIssueComments(250);
+  const kinds: string[] = [];
+  let graphqlSends = Infinity;
+  const stop = new Error("cooldown");
+  const github = await watchGithubBatch({
+    beforeDispatch: (_budget, kind) => {
+      kinds.push(kind);
+      if (kind === "graphql" && graphqlSends-- <= 0) throw stop;
+    },
+  }).connect({ owner: "acme", repo: "web" });
+  const gone = new Error("gone");
+  for (const allowedPages of [0, 1, 2]) {
+    const before = graphqlCalls().length;
+    const observed: unknown[] = [];
+    const result = await github
+      .issueComments(ISSUE, ISSUE_ID, {
+        demand: () => {
+          if (graphqlCalls().length - before >= allowedPages) throw gone;
+        },
+        observe: (issue) => observed.push(issue),
+      })
+      .catch((err: unknown) => err);
+    expect([allowedPages, result]).toEqual([allowedPages, gone]);
+    expect(graphqlCalls().length - before).toBe(allowedPages);
+    expect(observed).toHaveLength(allowedPages > 0 ? 1 : 0);
+  }
+  expect(kinds).toEqual(["core", "graphql", "graphql", "graphql"]);
+
+  // beforeDispatch's throw leaves the page and every later one unsent.
+  graphqlSends = 1;
+  const before = graphqlCalls().length;
+  const observed: unknown[] = [];
+  expect(
+    await github
+      .issueComments(ISSUE, ISSUE_ID, {
+        observe: (issue) => observed.push(issue),
+      })
+      .catch((err: unknown) => err),
+  ).toBe(stop);
+  expect(graphqlCalls().length - before).toBe(1);
+  expect(observed).toEqual([OPEN_ISSUE]);
+  expect(github.isCurrent()).toBe(true);
+});
+
+test("a GraphQL cooldown holds the next issue comment page, never a REST one; a page answer already in flight still counts", async () => {
+  // Its own token: an earlier test's GraphQL window stays recorded for
+  // the shared one.
+  updateGithubSettings({ enabled: true, token: "fake-watch-token-0003" });
+  const reset = Math.floor(Date.now() / 1_000) + 600;
+  localIssueComments(0, (variables) => ({
+    body: issueCommentsData(150, variables),
+    headers:
+      variables.after === null
+        ? {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": String(reset),
+            "x-ratelimit-resource": "graphql",
+          }
+        : {},
+  }));
+  const guard = githubWatchDispatchGuard(Date.now);
+  const github = await watchGithubBatch({ beforeDispatch: guard }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const observed: unknown[] = [];
+  const held = await github
+    .issueComments(ISSUE, ISSUE_ID, {
+      observe: (issue) => observed.push(issue),
+    })
+    .catch((err: unknown) => err);
+  expect(held).toBeInstanceOf(GithubWatchHold);
+  expect((held as GithubWatchHold).until).toBe(reset * 1_000);
+  expect(graphqlCalls()).toHaveLength(1);
+  expect(observed).toEqual([OPEN_ISSUE]);
+  await watchGithubBatch({ beforeDispatch: guard }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect(paths().filter((path) => path === "/user")).toHaveLength(2);
+});
+
+test("an issue this batch proved authorizes a username read for an issue Watch's creation: one exact username read, no pull request; a copy, an edit, another batch's or repository's issue and an observed state are refused before any send", async () => {
+  localIssueComments(3);
+  const batch = watchGithubBatch();
+  const github = await batch.connect({ owner: "acme", repo: "web" });
+  const sibling = await batch.connect({ owner: "acme", repo: "api" });
+  const issue = await github.issue(ISSUE);
+  expect(await github.userAccountId(issue, NAMED)).toBe(NAMED_ID);
+  // A pinned proof is a handle too.
+  const pinned = await github.issue(ISSUE, ISSUE_ID);
+  expect(await github.userAccountId(pinned, NAMED)).toBe(NAMED_ID);
+  expect(paths()).toEqual([
+    "/user",
+    "/graphql",
+    "/graphql",
+    "/graphql",
+    "/graphql",
+  ]);
+  expect(graphqlCalls().map((call) => call.body)).toEqual([
+    {
+      query: GITHUB_ISSUE_STATE,
+      variables: { owner: "acme", name: "web", number: ISSUE },
+    },
+    { query: WATCH_USER, variables: { login: NAMED } },
+    {
+      query: GITHUB_ISSUE_STATE,
+      variables: { owner: "acme", name: "web", number: ISSUE },
+    },
+    { query: WATCH_USER, variables: { login: NAMED } },
+  ]);
+  expect(edgeId(graphqlCalls()[1]!.body)).toBe("graphql.watchUser");
+
+  const observed: GithubIssueObservation[] = [];
+  await github.issueComments(ISSUE, ISSUE_ID, {
+    observe: (seen) => observed.push(seen),
+  });
+  const foreign = await (
+    await watchGithubBatch().connect({ owner: "acme", repo: "web" })
+  ).issue(ISSUE);
+  const apiIssue = await sibling.issue(ISSUE);
+  const before = calls.length;
+  const invalid = [
+    github.userAccountId({ ...issue }, NAMED),
+    github.userAccountId(
+      { number: ISSUE, nodeId: ISSUE_ID, state: "open" },
+      NAMED,
+    ),
+    github.userAccountId(observed[0]!, NAMED),
+    github.userAccountId(foreign, NAMED),
+    github.userAccountId(apiIssue, NAMED),
+    sibling.userAccountId(issue, NAMED),
+    // An unproven issue stays invalid, whatever the name.
+    github.userAccountId({ ...issue }, ""),
+    // An issue is no pull request for any pull request read.
+    github.pullRequestComments(issue as unknown as GithubPullRequestLifecycle),
+    github.reviewThreadOf(issue as unknown as GithubPullRequestLifecycle, 1),
+  ];
+  for (const promise of invalid)
+    expect((await failure(promise)).kind).toBe("invalid");
+  for (const login of ["", "-ada", "@ada", "a".repeat(40), "Kelvin", 42]) {
+    const error = await failure(github.userAccountId(issue, login as string));
+    expect([login, error.kind]).toEqual([login, "invalidUser"]);
+  }
+  expect(calls).toHaveLength(before);
+
+  // A caller's later edit of the proven issue changes nothing it sends.
+  Object.assign(issue, { number: 8, nodeId: "I_other", state: "closed" });
+  expect(await sibling.userAccountId(apiIssue, NAMED)).toBe(NAMED_ID);
+  expect(await github.userAccountId(issue, NAMED)).toBe(NAMED_ID);
+  // The checking account itself is refused as such.
+  localIssueComments(3, undefined, () => ({
+    body: namedUser({ databaseId: 42 }),
+  }));
+  expect((await failure(github.userAccountId(issue, NAMED))).kind).toBe(
+    "userSelf",
+  );
+  // Only the two batches' account proofs: no pull request read.
+  expect(paths().filter((path) => path !== "/graphql")).toEqual([
+    "/user",
+    "/user",
+  ]);
+  expect(github.isCurrent()).toBe(true);
+});
+
+/** The fake edge answering the issue comment Watch's reads for `repo`. */
+function edgeIssueComments(
+  request: GithubGatewayRequest,
+  repo: string,
+  headers: Record<string, string> = {},
+  userBody: unknown = namedUser(),
+): RemoteGithubResult {
+  if (request.path !== "/graphql") return edgeDefault(request);
+  const login = request.credential === "pat" ? "octo-pat" : "octo";
+  const { query, variables } = request.body as GraphqlBody;
+  if (query === GITHUB_ISSUE_COMMENTS)
+    return ok(issueCommentsData(101, variables, { repo }), login, headers);
+  if (query === GITHUB_ISSUE_STATE)
+    return ok(issueState(variables, repo), login, headers);
+  if (query === WATCH_USER) return ok(userBody, login, headers);
+  return {
+    ok: true,
+    answer: { status: 400, headers: {}, body: SENTINEL, login },
+  };
+}
+
+test.each(["app", "pat"] as const)(
+  "gateway (%s lane): the issue comment pages and the issue-proven username read go through the edge's allowlist as the exact documents, never tagged and never falling back; self is the lane's account; the lane's GraphQL budget is its own",
+  async (lane) => {
+    await clientMode();
+    const owner = lane === "pat" ? "beta" : "acme";
+    const reset = String(Math.floor(Date.now() / 1_000) + 600);
+    let userBody: unknown = namedUser();
+    answer = async (request) =>
+      edgeIssueComments(
+        request,
+        `${owner}/web`,
+        {
+          "x-ratelimit-remaining": lane === "pat" ? "4321" : "4999",
+          "x-ratelimit-reset": reset,
+          "x-ratelimit-resource": "graphql",
+        },
+        userBody,
+      );
+    const github = await watchGithubBatch().connect({ owner, repo: "web" });
+    const issue = await github.issue(ISSUE);
+    expect(await github.userAccountId(issue, NAMED)).toBe(NAMED_ID);
+    userBody = namedUser({ databaseId: lane === "pat" ? 77 : 42 });
+    expect((await failure(github.userAccountId(issue, NAMED))).kind).toBe(
+      "userSelf",
+    );
+    const observed: unknown[] = [];
+    expect(
+      await github.issueComments(ISSUE, issue.nodeId, {
+        observe: (seen) => observed.push(seen),
+      }),
+    ).toEqual(commentsOf(101));
+    expect(observed).toEqual([OPEN_ISSUE]);
+    const sent = edge.filter((request) => request.path === "/graphql");
+    expect(sent.map((request) => request.body)).toEqual([
+      {
+        query: GITHUB_ISSUE_STATE,
+        variables: { owner, name: "web", number: ISSUE },
+      },
+      { query: WATCH_USER, variables: { login: NAMED } },
+      { query: WATCH_USER, variables: { login: NAMED } },
+      issueCommentPage(null, owner),
+      issueCommentPage("c1", owner),
+    ]);
+    expect(sent.map((request) => edgeId(request.body))).toEqual([
+      "graphql.query",
+      "graphql.watchUser",
+      "graphql.watchUser",
+      "graphql.query",
+      "graphql.query",
+    ]);
+    for (const request of sent) {
+      expect(request.method).toBe("POST");
+      expect(request.query).toEqual({});
+      expect(request).not.toHaveProperty("tool");
+      expect(request).not.toHaveProperty("ifNoneMatch");
+      expect(request.credential).toBe(lane === "pat" ? "pat" : undefined);
+    }
+    // Only the proof and these reads: no pull request read.
+    expect(edge.map((request) => request.path)).toEqual([
+      "/user",
+      ...sent.map(() => "/graphql"),
+    ]);
+    expect(
+      githubGraphqlRateLimit(githubConfigForRepo(owner, "web")!)?.remaining,
+    ).toBe(lane === "pat" ? 4321 : 4999);
+    expect(calls).toEqual([]);
+    expect(github.isCurrent()).toBe(true);
+  },
+);
+
+test("gateway: an issue comment page under another login refuses the list even when it failed, observing nothing and ending the batch's currency for its siblings; an edge refusing the read is unsupported, never a local read", async () => {
+  await clientMode();
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? {
+          ok: true,
+          answer: {
+            status: 502,
+            headers: {},
+            body: SENTINEL,
+            login: "mallory",
+          },
+        }
+      : edgeDefault(request);
+  const batch = watchGithubBatch();
+  const github = await batch.connect({ owner: "acme", repo: "web" });
+  const sibling = await batch.connect({ owner: "acme", repo: "api" });
+  const observed: unknown[] = [];
+  const observe = (issue: unknown) => observed.push(issue);
+  expect(
+    (await failure(github.issueComments(ISSUE, ISSUE_ID, { observe }))).kind,
+  ).toBe("account");
+  expect(github.isCurrent()).toBe(false);
+  expect(sibling.isCurrent()).toBe(false);
+  const sent = edge.length;
+  answer = async (request) => edgeIssueComments(request, "acme/web");
+  expect(
+    (await failure(github.issueComments(ISSUE, ISSUE_ID, { observe }))).kind,
+  ).toBe("account");
+  expect(
+    (await failure(sibling.issueComments(ISSUE, ISSUE_ID, { observe }))).kind,
+  ).toBe("account");
+  expect(edge).toHaveLength(sent);
+
+  // A successful-looking first page under another login proves no state.
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? ok(issueCommentsData(101, { number: ISSUE, after: null }), "mallory")
+      : edgeDefault(request);
+  const second = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect(
+    (await failure(second.issueComments(ISSUE, ISSUE_ID, { observe }))).kind,
+  ).toBe("account");
+  expect(second.isCurrent()).toBe(false);
+  expect(observed).toEqual([]);
+
+  answer = async (request) =>
+    request.path === "/graphql"
+      ? { ok: false, code: "github_not_allowed" }
+      : edgeDefault(request);
+  const fresh = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(fresh.issueComments(ISSUE, ISSUE_ID))).kind).toBe(
+    "unsupported",
+  );
+  expect(fresh.isCurrent()).toBe(true);
+  expect(calls).toEqual([]);
+});
+
+test("gateway: a busy issue comment page is retried, guarded again with demand and the GraphQL budget, only while the route is current and the list still wanted; the state is observed once", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let reads = 0;
+  let onBusy = (): void => {
+    updateGithubSettings({ enabled: false });
+  };
+  answer = async (request) => {
+    if (request.path !== "/graphql") return edgeDefault(request);
+    reads += 1;
+    if (reads === 1) {
+      onBusy();
+      return { ok: false, code: "github_busy" };
+    }
+    return edgeIssueComments(request, "acme/web");
+  };
+  let guards = 0;
+  const options = {
+    beforeDispatch: (_budget: unknown, resource: string) => {
+      if (resource === "graphql") guards += 1;
+    },
+  };
+  const github = await watchGithubBatch(options).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(github.issueComments(ISSUE, ISSUE_ID))).kind).toBe(
+    "changed",
+  );
+  expect([reads, guards]).toEqual([1, 1]);
+
+  updateGithubSettings({ enabled: true });
+  reads = 0;
+  guards = 0;
+  let wanted = true;
+  const gone = new Error("gone");
+  onBusy = () => {
+    wanted = false;
+  };
+  const again = await watchGithubBatch(options).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const demand = () => {
+    if (!wanted) throw gone;
+  };
+  const observed: unknown[] = [];
+  const observe = (issue: unknown) => observed.push(issue);
+  expect(
+    await again
+      .issueComments(ISSUE, ISSUE_ID, { demand, observe })
+      .catch((e: unknown) => e),
+  ).toBe(gone);
+  expect([reads, guards, observed.length]).toEqual([1, 1, 0]);
+
+  reads = 0;
+  guards = 0;
+  onBusy = () => {};
+  expect(
+    await again.issueComments(ISSUE, ISSUE_ID, { demand: () => {}, observe }),
+  ).toHaveLength(101);
+  // The busy first page, its retry and the second page.
+  expect([reads, guards]).toEqual([3, 3]);
+  expect(observed).toEqual([OPEN_ISSUE]);
+});
+
+test.each(
+  (["demand", "disable", "cooldown", "abort", "login"] as const).flatMap(
+    (change) => (["first", "later"] as const).map((page) => [change, page]),
+  ),
+)(
+  "gateway: a %s while the %s issue comment page is queued leaves it and every later page unsent",
+  async (change, page) => {
+    await clientMode({ inFlight: 1 });
+    answer = async (request) => edgeIssueComments(request, "acme/web");
+    const controller = new AbortController();
+    let allowed = true;
+    let wanted = true;
+    const stop = new Error("cooldown");
+    const gone = new Error("unwanted");
+    const github = await watchGithubBatch({
+      signal: controller.signal,
+      beforeDispatch: () => {
+        if (!allowed) throw stop;
+      },
+    }).connect({ owner: "acme", repo: "web" });
+    const heldLogin = change === "login" ? "mallory" : "octo";
+    let holding: ReturnType<typeof holdTheSlot> | undefined;
+    if (page === "first") holding = holdTheSlot(heldLogin);
+    const slotFirst = page === "first" ? await holding! : undefined;
+    const observed: unknown[] = [];
+    const reading = github
+      .issueComments(ISSUE, ISSUE_ID, {
+        demand: () => {
+          if (!wanted) throw gone;
+        },
+        // Takes the slot right after the first answer: the second page
+        // queues behind it.
+        observe: (issue) => {
+          observed.push(issue);
+          if (page === "later") holding = holdTheSlot(heldLogin);
+        },
+      })
+      .catch((err: unknown) => err);
+    await vi.waitFor(() => expect(holding).toBeDefined());
+    const slot = slotFirst ?? (await holding!);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    if (change === "demand") wanted = false;
+    if (change === "disable") updateGithubSettings({ enabled: false });
+    if (change === "cooldown") allowed = false;
+    if (change === "abort") controller.abort();
+    slot.release();
+    await slot.done;
+    const result = await reading;
+    expect(edge.map((request) => request.path)).toEqual(
+      page === "first"
+        ? ["/user", "/repos/acme/hold"]
+        : ["/user", "/graphql", "/repos/acme/hold"],
+    );
+    expect(observed).toHaveLength(page === "first" ? 0 : 1);
+    if (change === "demand") expect(result).toBe(gone);
+    else if (change === "cooldown") expect(result).toBe(stop);
+    else
+      expect((result as WatchGithubError).kind).toBe(
+        change === "abort" ? "aborted" : "changed",
+      );
+  },
+);

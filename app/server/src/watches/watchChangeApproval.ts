@@ -13,6 +13,7 @@ import {
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
+  isGithubIssueCommentWatch,
   isGithubIssueWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
@@ -67,6 +68,10 @@ import {
   savedPullRequestCommentState,
 } from "./watchGithubPullRequestComments.ts";
 import { publicIssueSource, savedIssueState } from "./watchGithubIssueState.ts";
+import {
+  publicIssueCommentSource,
+  savedIssueCommentState,
+} from "./watchGithubIssueComments.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -96,8 +101,8 @@ function snapshot(
   row?: WatchRecord,
   now = Date.now(),
 ): WatchChangeSnapshot {
-  // A review discussion, discussion resolution, pull request comment or
-  // issue Watch's card shows only rebuilt scalars: a damaged restore never puts a
+  // A review discussion, discussion resolution, pull request comment, issue
+  // or issue comment Watch's card shows only rebuilt scalars: a damaged restore never puts a
   // stored object, pin or foreign key on it. A comment Watch's username is
   // the one entered, never the account ID it was resolved to.
   const { name, source, prompt, frequency, expiresAtMs } =
@@ -121,10 +126,15 @@ function snapshot(
                 ...publicThreadReplySettings(definition),
                 source: publicIssueSource(definition.source),
               }
-            : { ...definition, prompt: definition.reaction.prompt };
+            : definition.source.kind === "githubIssueComment"
+              ? {
+                  ...publicThreadReplySettings(definition),
+                  source: publicIssueCommentSource(definition.source),
+                }
+              : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
-  // A damaged discussion resolution, pull request comment or issue Watch
-  // owes nothing it could deliver.
+  // A damaged discussion resolution, pull request comment, issue or issue
+  // comment Watch owes nothing it could deliver.
   const progress = row && usableProgress(row);
   return {
     name,
@@ -204,13 +214,16 @@ export async function proposeWatchChange(
     const current = snapshot(stored.definition, stored, now);
     assertLiveOperation(operation, current.state);
     // An edit card would show rebuilt stand-ins as the settings to save. A
-    // damaged pull request comment or issue Watch's resume card is refused
-    // here too, as nothing could ever approve it; other kinds' resume cards
-    // are refused at execution, before their account proof.
+    // damaged pull request comment, issue or issue comment Watch's resume
+    // card is refused here too, as nothing could ever approve it; other
+    // kinds' resume cards are refused at execution, before their account
+    // proof.
     if (
       operation === "update" ||
       (operation === "resume" &&
-        (isGithubPullRequestCommentWatch(stored) || isGithubIssueWatch(stored)))
+        (isGithubPullRequestCommentWatch(stored) ||
+          isGithubIssueWatch(stored) ||
+          isGithubIssueCommentWatch(stored)))
     )
       assertUsableWatch(operation, stored);
     if (input.operation === "update") {
@@ -271,9 +284,9 @@ function assertTarget(
  * whole saved state usable, progress included, at the proposal and again at
  * execution. Its resume may be proposed, but execution refuses it before
  * the account proof, and checks a healthy one again after that proof. A
- * pull request comment or issue Watch is held the same way, except that its
- * resume is also refused at the proposal, and its resume proves only the
- * account: neither a username nor the issue is read again.
+ * pull request comment, issue or issue comment Watch is held the same way,
+ * except that its resume is also refused at the proposal, and its resume
+ * proves only the account: neither a username nor the issue is read again.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
@@ -292,7 +305,10 @@ function assertUsableWatch(
       "error" in savedPullRequestCommentState(row)) ||
     (isGithubIssueWatch(row) &&
       (operation === "update" || operation === "resume") &&
-      "error" in savedIssueState(row))
+      "error" in savedIssueState(row)) ||
+    (isGithubIssueCommentWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedIssueCommentState(row))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -425,10 +441,13 @@ async function executeWatchChange(
   )
     throw new Error("Invalid Watch approval.");
   const { operation, settings } = body;
-  // An issue Watch's resume, like a create, runs only while its card is still
-  // the executing one: rechecked at every send of its account proof too.
+  // An issue or issue comment Watch's resume, like a create, runs only while
+  // its card is still the executing one: rechecked at every send of its
+  // account proof too.
   const issueResume =
-    operation === "resume" && settings.source.kind === "githubIssueState";
+    operation === "resume" &&
+    (settings.source.kind === "githubIssueState" ||
+      settings.source.kind === "githubIssueComment");
   const assertAllowed = () => {
     assertAuthorized();
     if (
@@ -484,7 +503,8 @@ async function executeWatchChange(
               rootCommentId: source.rootCommentId,
               start: source.start.kind,
             }
-          : source.kind === "githubPullRequestComment"
+          : source.kind === "githubPullRequestComment" ||
+              source.kind === "githubIssueComment"
             ? {
                 ...common,
                 source: source.kind,

@@ -1056,6 +1056,108 @@ it("sends an issue Watch closed from now by default, offers an already closed is
   expect(bySuffix<HTMLSelectElement>("is-event")!.value).toBe("reopened");
 });
 
+it("sends an issue comment Watch with an explicit filter from now only, explains closed issues and self-replies, and keeps its own draft apart from pull request comments", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "issueComments")
+      ?.textContent,
+  ).toBe("GitHub issue comments");
+  select("source", "comments");
+  typeInto(bySuffix<HTMLInputElement>("pc-repo")!, "acme/pr");
+  select("source", "issueComments");
+  expect(bySuffix("pc-repo")).toBeNull();
+  const repo = bySuffix<HTMLInputElement>("ic-repo")!;
+  const number = bySuffix<HTMLInputElement>("ic-number")!;
+  // The pull request comment draft never leaks into the issue's.
+  expect(repo.value).toBe("");
+  const authors = bySuffix<HTMLSelectElement>("ic-authors")!;
+  expect(authors.value).toBe("");
+  expect(
+    [...authors.options].map((option) => [option.textContent, option.disabled]),
+  ).toEqual([
+    ["Choose…", true],
+    ["Everyone", false],
+    ["Bots", false],
+    ["One user", false],
+  ]);
+  expect(form.textContent).toContain("open or closed, not a pull request");
+  expect(form.textContent).toContain("A closed issue stays watched");
+  for (const rule of [
+    "Only new comments by the chosen authors count",
+    "shows more than 1,000 comments",
+    "at most 1,000 comments over its life",
+    "deleted ones included",
+  ])
+    expect(form.textContent).toContain(rule);
+  expect(form.textContent).not.toContain("Every comment on the issue");
+  expect(form.textContent).toContain("closing or reopening it never matches");
+  expect(form.textContent).toContain("closed issue or not");
+  expect(form.textContent).not.toContain("final check");
+  named("name")!.value = "Maintainer reply";
+  named("prompt")!.value = "Answer.";
+  typeInto(repo, " acme/web ");
+  typeInto(number, "#26242");
+  select("ic-authors", "all");
+  expect(form.textContent).toContain("your own included");
+  expect(form.textContent).toContain("Continuous Watch match again");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(number.getAttribute("aria-invalid")).toBe("true");
+  typeInto(number, " 26242 ");
+  select("ic-authors", "user");
+  const login = bySuffix<HTMLInputElement>("ic-login")!;
+  typeInto(login, "  @Ada-Lovelace ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubIssueComment",
+    name: "Maintainer reply",
+    repo: "acme/web",
+    number: 26_242,
+    authors: "user",
+    authorLogin: "Ada-Lovelace",
+    start: "now",
+    frequency: "once",
+    prompt: "Answer.",
+  });
+  // A username typed before switching to bots never travels hidden.
+  select("ic-authors", "bots");
+  expect(bySuffix("ic-login")).toBeNull();
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.not.objectContaining({ authorLogin: expect.anything() }),
+  );
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ source: "githubIssueComment", authors: "bots" }),
+  );
+  // Each source keeps its own draft.
+  select("source", "comments");
+  expect(bySuffix<HTMLInputElement>("pc-repo")!.value).toBe("acme/pr");
+  select("source", "issueComments");
+  expect(bySuffix<HTMLInputElement>("ic-repo")!.value).toBe(" acme/web ");
+});
+
 it("sends a discussion Watch's parsed link fields from now only, refuses another link in place, and states the reply rules", () => {
   render([]);
   act(() => button("Add Watch").click());

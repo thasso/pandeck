@@ -736,7 +736,9 @@ const UserMessage = memo(function UserMessage({
               <span>Resolution observed</span>
               <WatchMatchLinks refs={watch} includeIssue />
             </div>
-          ) : watch && watch.prComments !== undefined ? (
+          ) : watch &&
+            (watch.prComments !== undefined ||
+              watch.issueComments !== undefined) ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>
                 {typeof watch.count === "number" &&
@@ -911,7 +913,7 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
   if (origin.kind === "watch")
-    return `${origin.issue !== undefined ? "GitHub issue" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+    return `${origin.issue !== undefined ? "GitHub issue" : origin.issueComments !== undefined ? "GitHub issue comment" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;

@@ -243,6 +243,29 @@ const issueMatch = {
   matchedAtMs: 42,
   issue: issueRef,
 };
+
+const issueCommentSource = {
+  kind: "githubIssueComment",
+  repo: "acme/web",
+  number: 26_242,
+} as const;
+const issueCommentRef = (commentId: number, createdAtMs: number) => ({
+  ...issueCommentSource,
+  commentId,
+  createdAtMs,
+});
+const issueCommentMatch = {
+  id: "issue-comment-batch",
+  count: 4,
+  matchedAtMs: 42,
+  issueComments: [
+    issueCommentRef(201, 1_000),
+    issueCommentRef(202, 2_000),
+    issueCommentRef(3_520_011_299, 3_000),
+  ],
+};
+const issueCommentHref = (id: number) =>
+  `https://github.com/acme/web/issues/26242#issuecomment-${id}`;
 const issueHref = "https://github.com/acme/web/issues/26242";
 
 const text = () => document.body.textContent ?? "";
@@ -673,6 +696,65 @@ describe("the Watches page", () => {
     ).toEqual(["Closed", "Reopened", "Already closed when the Watch started"]);
   });
 
+  it("identifies an issue comment Watch and links each kept comment on the issue page, never the pull request page", () => {
+    renderPage([
+      summary({
+        id: "w1",
+        source: issueCommentSource,
+        lastMatch: issueCommentMatch,
+      }),
+    ]);
+    expect(text()).toContain("Comments on issue acme/web#26242");
+    for (const id of [201, 202, 3_520_011_299])
+      expect(
+        container
+          .querySelector(`a[href="${issueCommentHref(id)}"]`)
+          ?.textContent?.startsWith("Comment, "),
+      ).toBe(true);
+    expect(container.querySelector('a[href*="/pull/"]')).toBeNull();
+  });
+
+  it("drops a malformed, miscounted or mixed issue comment batch instead of linking it", () => {
+    for (const lastMatch of [
+      { ...issueCommentMatch, count: 2 },
+      {
+        ...issueCommentMatch,
+        issueComments: [{ ...issueCommentRef(201, 1_000), commentId: 0 }],
+        count: 1,
+      },
+      {
+        ...issueCommentMatch,
+        issueComments: [
+          { ...issueCommentRef(201, 1_000), kind: "githubPullRequestComment" },
+        ],
+        count: 1,
+      },
+      {
+        ...issueCommentMatch,
+        issueComments: [
+          { ...issueCommentRef(201, 1_000), url: "https://untrusted.test" },
+        ],
+        count: 1,
+      },
+      { ...issueCommentMatch, prComments: [commentRef(103, 1_000)] },
+      { ...issueCommentMatch, issue: issueRef },
+      { ...issueCommentMatch, issueComments: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: issueCommentSource,
+          lastMatch: lastMatch as unknown as typeof issueCommentMatch,
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.includes("#issuecomment-"),
+        ),
+      ).toEqual([]);
+    }
+  });
+
   it("drops a malformed, foreign, miscounted or mixed issue ref instead of linking it", () => {
     for (const lastMatch of [
       { ...issueMatch, count: 2 },
@@ -688,6 +770,7 @@ describe("the Watches page", () => {
       { ...issueMatch, pullRequest: githubRef },
       { ...issueMatch, prComments: [commentRef(103, 1_000)] },
       { ...issueMatch, threadReplies: [threadRef(9)] },
+      { ...issueMatch, issueComments: [issueCommentRef(201, 1_000)] },
       { ...issueMatch, issue: null },
     ]) {
       renderPage([
@@ -1284,6 +1367,46 @@ describe("a Watch's detail", () => {
       ).not.toBeNull();
     },
   );
+
+  it("shows an issue comment Watch's filter, closed-issue rules and history from its detail, linking the issue", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: issueCommentSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...issueCommentSource,
+            authors: "all",
+            start: { kind: "now" },
+          },
+          history: [issueCommentMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Issue");
+    expect(text()).toContain("Comment authors");
+    expect(text()).toContain("Everyone");
+    expect(text()).toContain("your own included");
+    expect(text()).toContain("With comments first seen after it was created");
+    expect(text()).toContain("A closed issue stays watched");
+    for (const rule of [
+      "Only new comments by the chosen authors count",
+      "shows more than 1,000 comments",
+      "at most 1,000 comments over its life",
+      "deleted ones included",
+    ])
+      expect(text()).toContain(rule);
+    expect(text()).not.toContain("Every comment on the issue");
+    expect(text()).toContain("The issue, comment authors and starting point");
+    expect(text()).not.toContain("final check");
+    expect(
+      container.querySelector(
+        'a[href="https://github.com/acme/web/issues/26242"]',
+      )?.textContent,
+    ).toBe("acme/web#26242");
+    expect(
+      container.querySelector(`a[href="${issueCommentHref(202)}"]`),
+    ).not.toBeNull();
+  });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {
     const watch = summary({

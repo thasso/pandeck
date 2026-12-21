@@ -16,6 +16,9 @@ import {
   githubCiLocator,
   githubCiOutcomeLabel,
   githubCiWatchFields,
+  githubIssueCommentMatchRefs,
+  githubIssueCommentWatchFields,
+  GITHUB_ISSUE_COMMENT_RULES,
   githubIssueEventLabel,
   GITHUB_ISSUE_EVENT_HELP,
   GITHUB_ISSUE_EVENT_LABEL,
@@ -829,6 +832,147 @@ describe("githubPullRequestCommentWatchFields", () => {
         count: 1,
         threadReplies: [],
         prComments: [ref(9)],
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe("githubIssueCommentWatchFields", () => {
+  const draft = {
+    repo: " acme/web ",
+    number: " 2147483647 ",
+    authors: "user" as const,
+    authorLogin: "  @Ada-Lovelace ",
+  };
+
+  it("sends the trimmed repository and issue number, the explicit filter and, for one user, the bare username with its case, always starting now", () => {
+    expect(githubIssueCommentWatchFields(draft)).toEqual({
+      source: "githubIssueComment",
+      repo: "acme/web",
+      number: 2_147_483_647,
+      authors: "user",
+      authorLogin: "Ada-Lovelace",
+      start: "now",
+    });
+    for (const authors of ["all", "bots"] as const)
+      expect(githubIssueCommentWatchFields({ ...draft, authors })).toEqual({
+        source: "githubIssueComment",
+        repo: "acme/web",
+        number: 2_147_483_647,
+        authors,
+        start: "now",
+      });
+  });
+
+  it("assumes no filter and refuses each bad field in place", () => {
+    expect(githubIssueCommentWatchFields({ ...draft, authors: "" })).toEqual({
+      field: "authors",
+      error: expect.any(String),
+    });
+    for (const authorLogin of ["", "@@ada", "ada lovelace", "-ada"])
+      expect(
+        githubIssueCommentWatchFields({ ...draft, authorLogin }),
+      ).toMatchObject({ field: "authorLogin" });
+    for (const repo of ["", "acme", "https://github.com/acme/web"])
+      expect(githubIssueCommentWatchFields({ ...draft, repo })).toMatchObject({
+        field: "repo",
+      });
+    for (const number of ["", "0", "07", "2147483648", "#7"])
+      expect([
+        number,
+        githubIssueCommentWatchFields({ ...draft, number }),
+      ]).toEqual([
+        number,
+        { field: "number", error: "Enter the issue number." },
+      ]);
+  });
+
+  it("labels the source and states the rules: closed issues stay watched, close and reopen never count", () => {
+    const source = {
+      kind: "githubIssueComment",
+      repo: "acme/web",
+      number: 7,
+    } as const;
+    expect(watchSourceLabel(source)).toBe("Comments on issue acme/web#7");
+    expect(watchSourceLabel({ ...source, repo: "", number: 0 })).toBe(
+      "Issue comments with an unreadable saved locator",
+    );
+    // Only the filter's comments match, while both limits count every
+    // comment, whoever wrote it.
+    expect(GITHUB_ISSUE_COMMENT_RULES).not.toContain("Every comment");
+    for (const rule of [
+      "Only new comments by the chosen authors count",
+      "shows more than 1,000 comments",
+      "at most 1,000 comments over its life",
+      "deleted ones included",
+      "create a new Watch",
+      "already there",
+      "edits",
+      "closed issue stays watched",
+      "closing or reopening it never matches",
+      "five minutes",
+    ])
+      expect(GITHUB_ISSUE_COMMENT_RULES).toContain(rule);
+  });
+
+  it("links only exact issue comment refs a check writes, never a mixed, pull request or miscounted match", () => {
+    const ref = (commentId: number, createdAtMs = 1_000) =>
+      ({
+        kind: "githubIssueComment",
+        repo: "acme/web",
+        number: 7,
+        commentId,
+        createdAtMs,
+      }) as const;
+    const three = [ref(3, 1_000), ref(1, 2_000), ref(2, 2_000)];
+    expect(
+      githubIssueCommentMatchRefs({ count: 5, issueComments: three }),
+    ).toEqual(three);
+    for (const match of [
+      undefined,
+      { count: 2, issueComments: [ref(9)] },
+      { count: 1001, issueComments: three },
+      { count: 2, issueComments: [ref(2, 2_000), ref(1, 1_000)] },
+      { count: 1, issueComments: [{ ...ref(9), body: "x" }] },
+      { count: 1, issueComments: [{ ...ref(9), number: 2_147_483_648 }] },
+      {
+        count: 1,
+        issueComments: [{ ...ref(9), kind: "githubPullRequestComment" }],
+      },
+      { count: 1, issueComments: [ref(9)], prComments: [] },
+      { count: 1, issueComments: [ref(9)], issue: {} },
+    ])
+      expect([match, githubIssueCommentMatchRefs(match)]).toEqual([
+        match,
+        undefined,
+      ]);
+    // Each sibling refuses a match that also carries issue comment refs.
+    const prRef = { ...ref(9), kind: "githubPullRequestComment" };
+    expect(
+      githubPullRequestCommentMatchRefs({
+        count: 1,
+        prComments: [prRef],
+        issueComments: [ref(9)],
+      }),
+    ).toBeUndefined();
+    expect(
+      githubIssueMatchRef({
+        count: 1,
+        issue: {
+          kind: "githubIssueState",
+          repo: "acme/web",
+          number: 7,
+          event: "closed",
+          current: false,
+        },
+        issueComments: [ref(9)],
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({
+        count: 1,
+        threadReplies: [],
+        issueComments: [ref(9)],
       }),
     ).toBeUndefined();
   });

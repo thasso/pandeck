@@ -33,6 +33,8 @@ import {
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
   type GithubCiWatchTarget,
+  type GithubIssueCommentEventRef,
+  type GithubIssueCommentWatchCreate,
   type GithubIssueEventRef,
   type GithubIssueWatchCreate,
   type GithubIssueWatchEvent,
@@ -240,6 +242,12 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
     return locator
       ? `Comments on ${locator}`
       : "Pull request comments with an unreadable saved locator";
+  }
+  if (source.kind === "githubIssueComment") {
+    const locator = githubIssueLocator(source);
+    return locator
+      ? `Comments on issue ${locator}`
+      : "Issue comments with an unreadable saved locator";
   }
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
@@ -743,10 +751,12 @@ export function githubThreadReplyMatchRefs(
     threadResolution,
     prComments,
     issue,
+    issueComments,
     count,
   } = match as Record<string, unknown>;
   if (
     issue !== undefined ||
+    issueComments !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -884,10 +894,12 @@ export function githubThreadResolutionMatchRef(
     threadResolution,
     prComments,
     issue,
+    issueComments,
     count,
   } = match as Record<string, unknown>;
   if (
     issue !== undefined ||
+    issueComments !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1035,50 +1047,68 @@ export function githubPullRequestCommentLocator(
 
 const COMMENT_REF_KEYS = ["kind", "repo", "number", "commentId", "createdAtMs"];
 
+/** Every exclusive ref key a match may carry (`WatchEventRefs`). */
+const MATCH_REF_KEYS = [
+  "comments",
+  "replies",
+  "pullRequest",
+  "ci",
+  "reviews",
+  "threadReplies",
+  "threadResolution",
+  "prComments",
+  "issue",
+  "issueComments",
+] as const;
+
 /**
- * A pull request comment match's refs exactly as a check writes them, or
- * undefined: only `prComments` among the ref kinds, one to three refs with
- * exactly their own keys for one pull request, valid comment IDs, whole
- * creation times a `Date` can show, unique and oldest first by creation
- * time then ID, and a count of 1 to 1,000 that they cover (the newest three
- * of a larger count). Imported chat origins may be anything, so nothing
- * else links.
+ * A comment match's refs under `key` exactly as a check writes them, or
+ * undefined: no other ref kind, one to three refs with exactly their own
+ * keys for one pull request or issue, valid comment IDs, whole creation
+ * times a `Date` can show, unique and oldest first by creation time then ID,
+ * and a count of 1 to 1,000 that they cover (the newest three of a larger
+ * count).
  */
-export function githubPullRequestCommentMatchRefs(
+function commentMatchRefs<
+  K extends "githubPullRequestComment" | "githubIssueComment",
+>(
   match: unknown,
-): GithubPullRequestCommentEventRef[] | undefined {
+  key: "prComments" | "issueComments",
+  kind: K,
+  validNumber: (value: unknown) => boolean,
+):
+  | {
+      kind: K;
+      repo: string;
+      number: number;
+      commentId: number;
+      createdAtMs: number;
+    }[]
+  | undefined {
   if (!match || typeof match !== "object") return;
-  const {
-    comments,
-    replies,
-    pullRequest,
-    ci,
-    reviews,
-    threadReplies,
-    threadResolution,
-    prComments,
-    issue,
-    count,
-  } = match as Record<string, unknown>;
+  const fields = match as Record<string, unknown>;
+  const listed = fields[key];
+  const { count } = fields;
   if (
-    issue !== undefined ||
-    comments !== undefined ||
-    replies !== undefined ||
-    pullRequest !== undefined ||
-    ci !== undefined ||
-    reviews !== undefined ||
-    threadReplies !== undefined ||
-    threadResolution !== undefined ||
-    !Array.isArray(prComments) ||
+    MATCH_REF_KEYS.some(
+      (other) => other !== key && fields[other] !== undefined,
+    ) ||
+    !Array.isArray(listed) ||
     typeof count !== "number" ||
     !Number.isSafeInteger(count) ||
     count < 1 ||
     count > 1000 ||
-    prComments.length !== Math.min(count, 3)
+    listed.length !== Math.min(count, 3)
   )
     return;
-  const refs: GithubPullRequestCommentEventRef[] = [];
-  for (const value of prComments as unknown[]) {
+  const refs: {
+    kind: K;
+    repo: string;
+    number: number;
+    commentId: number;
+    createdAtMs: number;
+  }[] = [];
+  for (const value of listed as unknown[]) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const ref = value as Record<string, unknown>;
     const keys = Object.keys(ref);
@@ -1086,10 +1116,10 @@ export function githubPullRequestCommentMatchRefs(
     const before = refs.at(-1);
     if (
       keys.length !== COMMENT_REF_KEYS.length ||
-      !COMMENT_REF_KEYS.every((key) => keys.includes(key)) ||
-      ref.kind !== "githubPullRequestComment" ||
+      !COMMENT_REF_KEYS.every((name) => keys.includes(name)) ||
+      ref.kind !== kind ||
       !githubWatchRepo(ref.repo) ||
-      !isGithubThreadResolutionPullNumber(ref.number) ||
+      !validNumber(ref.number) ||
       !isGithubWatchNumber(ref.commentId) ||
       typeof ref.createdAtMs !== "number" ||
       !Number.isSafeInteger(ref.createdAtMs) ||
@@ -1097,7 +1127,12 @@ export function githubPullRequestCommentMatchRefs(
       ref.createdAtMs > MAX_DATE_MS
     )
       return;
-    const checked = ref as unknown as GithubPullRequestCommentEventRef;
+    const checked = ref as {
+      repo: string;
+      number: number;
+      commentId: number;
+      createdAtMs: number;
+    };
     if (
       (first &&
         (checked.repo !== first.repo || checked.number !== first.number)) ||
@@ -1109,7 +1144,7 @@ export function githubPullRequestCommentMatchRefs(
     )
       return;
     refs.push({
-      kind: "githubPullRequestComment",
+      kind,
       repo: checked.repo,
       number: checked.number,
       commentId: checked.commentId,
@@ -1117,6 +1152,23 @@ export function githubPullRequestCommentMatchRefs(
     });
   }
   return refs;
+}
+
+/**
+ * A pull request comment match's refs exactly as a check writes them, or
+ * undefined: only `prComments` among the ref kinds ({@link
+ * commentMatchRefs}). Imported chat origins may be anything, so nothing
+ * else links.
+ */
+export function githubPullRequestCommentMatchRefs(
+  match: unknown,
+): GithubPullRequestCommentEventRef[] | undefined {
+  return commentMatchRefs(
+    match,
+    "prComments",
+    "githubPullRequestComment",
+    isGithubThreadResolutionPullNumber,
+  );
 }
 
 export const GITHUB_ISSUE_EVENT_LABEL: Record<GithubIssueWatchEvent, string> = {
@@ -1230,6 +1282,7 @@ export function githubIssueMatchRef(
     threadResolution,
     prComments,
     issue,
+    issueComments,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -1241,6 +1294,7 @@ export function githubIssueMatchRef(
     threadReplies !== undefined ||
     threadResolution !== undefined ||
     prComments !== undefined ||
+    issueComments !== undefined ||
     count !== 1 ||
     !issue ||
     typeof issue !== "object" ||
@@ -1265,4 +1319,80 @@ export function githubIssueMatchRef(
   const { repo, number, event, current } =
     ref as unknown as GithubIssueEventRef;
   return { kind: "githubIssueState", repo, number, event, current };
+}
+
+/**
+ * The rules every issue comment Watch surface states (`docs/watches.md`):
+ * every comment on the issue, new ones only, closed issues stay watched,
+ * closing and reopening never count.
+ */
+export const GITHUB_ISSUE_COMMENT_RULES =
+  "Only new comments by the chosen authors count, each the first time a check sees it; comments already there and edits don’t. A closed issue stays watched, so comments after it closes still count, and closing or reopening it never matches. GitHub is checked about every five minutes. Checks fail while the issue shows more than 1,000 comments, and a Watch tracks at most 1,000 comments over its life, every author’s and deleted ones included; after that, create a new Watch. A pull request’s number is refused.";
+
+/** The issue comment fields of the create form, as typed. */
+export type GithubIssueCommentWatchDraft = GithubPullRequestCommentWatchDraft;
+
+/**
+ * The issue comment create fields a draft gives, or the first field that
+ * can't be sent and why, by the pull request comment form's rules
+ * ({@link githubPullRequestCommentWatchFields}) with an issue number.
+ */
+export function githubIssueCommentWatchFields(
+  draft: GithubIssueCommentWatchDraft,
+):
+  | (GithubIssueCommentWatchCreate extends infer C
+      ? C extends GithubIssueCommentWatchCreate
+        ? Pick<
+            C,
+            "source" | "repo" | "number" | "authors" | "authorLogin" | "start"
+          >
+        : never
+      : never)
+  | { error: string; field: "repo" | "number" | "authors" | "authorLogin" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,9}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubIssueWatchNumber(number))
+    return { field: "number", error: "Enter the issue number." };
+  const settings = {
+    source: "githubIssueComment" as const,
+    repo,
+    number,
+    start: "now" as const,
+  };
+  if (draft.authors === "all" || draft.authors === "bots")
+    return { ...settings, authors: draft.authors };
+  if (draft.authors !== "user")
+    return { field: "authors", error: "Choose whose comments count." };
+  const login = draft.authorLogin.trim().replace(/^@/, "");
+  if (!isGithubWatchLogin(login))
+    return {
+      field: "authorLogin",
+      error:
+        "Enter a GitHub username, like octocat: letters, digits, hyphens or underscores.",
+    };
+  return { ...settings, authors: "user", authorLogin: login };
+}
+
+/**
+ * An issue comment match's refs exactly as a check writes them, or
+ * undefined: only `issueComments` among the ref kinds ({@link
+ * commentMatchRefs}). Imported chat origins may be anything, so nothing
+ * else links.
+ */
+export function githubIssueCommentMatchRefs(
+  match: unknown,
+): GithubIssueCommentEventRef[] | undefined {
+  return commentMatchRefs(
+    match,
+    "issueComments",
+    "githubIssueComment",
+    isGithubIssueWatchNumber,
+  );
 }

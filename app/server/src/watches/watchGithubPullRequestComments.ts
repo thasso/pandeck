@@ -55,19 +55,26 @@ const BATCH_REFERENCES = 3;
 
 const commentId = isGithubWatchNumber;
 
+/**
+ * An author filter's own fields, each only as a create writes it: `all` or
+ * `bots` without a username, `user` with a valid one. Shared with an issue
+ * comment Watch (`watchGithubIssueComments.ts`).
+ */
+export function savedCommentFilter(saved: Record<string, unknown>): boolean {
+  return saved.authors === "user"
+    ? isGithubWatchLogin(saved.authorLogin)
+    : (saved.authors === "all" || saved.authors === "bots") &&
+        !("authorLogin" in saved);
+}
+
 /** Its own locator and filter fields, each only as a create writes it. */
 function savedLocator(source: unknown): boolean {
   const saved = record(source);
   if (!saved) return false;
-  const filter =
-    saved.authors === "user"
-      ? isGithubWatchLogin(saved.authorLogin)
-      : (saved.authors === "all" || saved.authors === "bots") &&
-        !("authorLogin" in saved);
   return (
     githubWatchRepo(saved.repo) !== undefined &&
     isGithubThreadResolutionPullNumber(saved.number) &&
-    filter
+    savedCommentFilter(saved)
   );
 }
 
@@ -128,6 +135,21 @@ function savedPullRequestCommentDefinition(
 }
 
 /**
+ * A saved set of seen comment IDs exactly as a check or create writes it:
+ * ascending, unique, positive safe integers, at most 1,000. Anything else is
+ * corrupt and never read as empty. Shared with an issue comment Watch.
+ */
+export function savedCommentIds(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length > MAX_COMMENTS) return;
+  const ids: number[] = [];
+  for (const id of value as unknown[]) {
+    if (!commentId(id) || (ids.length > 0 && id <= ids.at(-1)!)) return;
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
  * The saved cursor in exactly the shape a check or create writes:
  * ascending unique comment IDs, at most 1,000, and a closing state only with
  * its owed match. Anything else is corrupt and never read as empty.
@@ -137,18 +159,13 @@ export function savedPullRequestCommentCursor(
 ): GithubPullRequestCommentWatchCursor | undefined {
   const saved = record(cursor);
   if (!saved || !exactKeys(saved, ["comments"], ["closing"])) return;
-  const { comments, closing } = saved;
+  const { closing } = saved;
+  const ids = savedCommentIds(saved.comments);
   if (
-    !Array.isArray(comments) ||
-    comments.length > MAX_COMMENTS ||
+    !ids ||
     (closing !== undefined && closing !== "merged" && closing !== "closed")
   )
     return;
-  const ids: number[] = [];
-  for (const id of comments as unknown[]) {
-    if (!commentId(id) || (ids.length > 0 && id <= ids.at(-1)!)) return;
-    ids.push(id);
-  }
   return closing === undefined ? { comments: ids } : { comments: ids, closing };
 }
 
@@ -485,12 +502,25 @@ type PullRequestCommentStep =
     }
   | { error: WatchGithubErrorKind };
 
+/** A comment ref of either comment Watch kind, as a check writes it. */
+type CommentRef<K extends string> = {
+  kind: K;
+  repo: string;
+  number: number;
+  commentId: number;
+  createdAtMs: number;
+};
+
+/** What the shared comment rule reads of a comment Watch's definition. */
+interface CommentRule<K extends string> {
+  source: { kind: K; repo: string; number: number; authors: string };
+  frequency: GithubPullRequestCommentWatchDefinition["frequency"];
+  authorAccountId?: number;
+}
+
 /** Whether `comment` is one this Watch's filter counts. */
 function counts(
-  definition: Pick<
-    GithubPullRequestCommentWatchDefinition,
-    "source" | "authorAccountId"
-  >,
+  definition: Pick<CommentRule<string>, "source" | "authorAccountId">,
   comment: GithubPullRequestComment,
 ): boolean {
   const { authors } = definition.source;
@@ -526,16 +556,42 @@ export function githubPullRequestCommentStep(
   const cursor = savedPullRequestCommentCursor(saved);
   // A check never runs with a final match still owed.
   if (!cursor || cursor.closing !== undefined) return { error: "progress" };
-  const seen = new Set(cursor.comments);
+  const step = githubCommentStep(definition, cursor.comments, comments);
+  if (!step) return { error: "prCommentTracked" };
+  if (!step.match) return { cursor: { comments: step.ids } };
+  return {
+    cursor: closing ? { comments: step.ids, closing } : { comments: step.ids },
+    match: { count: step.match.count, prComments: step.match.refs },
+  };
+}
+
+/**
+ * The match rule both comment Watch kinds share (`docs/watches.md`): only a
+ * comment no creation or check of this Watch saw before (`seen`) can match,
+ * and only when its filter counts it; every newly seen comment joins the
+ * set whoever wrote it, and none leaves it, so an edit, a removal or a
+ * reappearance never matches again. Matches go oldest first by creation
+ * time, then ID: Once keeps the earliest, Continuous all of them as its
+ * count with the newest three as refs. The grown set, ascending, or
+ * undefined when it would pass 1,000: never evicted to fit.
+ */
+export function githubCommentStep<K extends string>(
+  definition: CommentRule<K>,
+  seen: readonly number[],
+  comments: readonly GithubPullRequestComment[],
+):
+  | { ids: number[]; match?: { count: number; refs: CommentRef<K>[] } }
+  | undefined {
+  const known = new Set(seen);
   const matched: GithubPullRequestComment[] = [];
   for (const comment of comments) {
-    if (seen.has(comment.id)) continue;
-    seen.add(comment.id);
+    if (known.has(comment.id)) continue;
+    known.add(comment.id);
     if (counts(definition, comment)) matched.push(comment);
   }
-  if (seen.size > MAX_COMMENTS) return { error: "prCommentTracked" };
-  const ids = [...seen].sort((a, b) => a - b);
-  if (!matched.length) return { cursor: { comments: ids } };
+  if (known.size > MAX_COMMENTS) return undefined;
+  const ids = [...known].sort((a, b) => a - b);
+  if (!matched.length) return { ids };
   matched.sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
   const { frequency, source } = definition;
   const kept =
@@ -543,10 +599,10 @@ export function githubPullRequestCommentStep(
       ? matched.slice(0, 1)
       : matched.slice(-BATCH_REFERENCES);
   return {
-    cursor: closing ? { comments: ids, closing } : { comments: ids },
+    ids,
     match: {
       count: frequency === "once" ? 1 : matched.length,
-      prComments: kept.map((comment) => ({
+      refs: kept.map((comment) => ({
         kind: source.kind,
         repo: source.repo,
         number: source.number,
@@ -558,23 +614,35 @@ export function githubPullRequestCommentStep(
 }
 
 /**
+ * Every comment ID a complete list shows, whoever wrote it, ascending: the
+ * set an execution baseline starts from, so none of them ever matches.
+ * Undefined above 1,000. Shared with an issue comment Watch.
+ */
+export function githubCommentBaselineIds(
+  comments: readonly GithubPullRequestComment[],
+): number[] | undefined {
+  const ids = [...new Set(comments.map((comment) => comment.id))].sort(
+    (a, b) => a - b,
+  );
+  return ids.length > MAX_COMMENTS ? undefined : ids;
+}
+
+/**
  * The cursor an execution baseline starts from: every comment the complete
  * list shows, whoever wrote it, so none of them ever matches.
  */
 export function githubPullRequestCommentBaseline(
   comments: readonly GithubPullRequestComment[],
 ): GithubPullRequestCommentWatchCursor | undefined {
-  const ids = [...new Set(comments.map((comment) => comment.id))].sort(
-    (a, b) => a - b,
-  );
-  return ids.length > MAX_COMMENTS ? undefined : { comments: ids };
+  const ids = githubCommentBaselineIds(comments);
+  return ids && { comments: ids };
 }
 
 /** A saved ref exactly as a check of this source writes it, rebuilt. */
-function savedPullRequestCommentRef(
-  source: GithubPullRequestCommentWatchSource,
+function savedCommentRef<K extends string>(
+  source: { kind: K; repo: string; number: number },
   value: unknown,
-): GithubPullRequestCommentEventRef | undefined {
+): CommentRef<K> | undefined {
   const ref = record(value);
   if (
     !ref ||
@@ -593,6 +661,50 @@ function savedPullRequestCommentRef(
     commentId: ref.commentId,
     createdAtMs: ref.createdAtMs,
   };
+}
+
+/** A batch's count as a check writes it: 1 to 1,000. */
+export function savedCommentCount(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_COMMENTS
+  );
+}
+
+/**
+ * A batch's refs exactly as a check of `source` writes them, rebuilt: as
+ * many as the count's newest three, each of this locator with exactly its
+ * own keys, unique and in match order (creation time, then ID). Shared with
+ * an issue comment Watch.
+ */
+export function savedCommentRefs<K extends string>(
+  source: { kind: K; repo: string; number: number },
+  value: unknown,
+  count: number,
+): CommentRef<K>[] | undefined {
+  if (
+    !Array.isArray(value) ||
+    value.length !== Math.min(count, BATCH_REFERENCES)
+  )
+    return;
+  const refs: CommentRef<K>[] = [];
+  for (const item of value as unknown[]) {
+    const ref = savedCommentRef(source, item);
+    const before = refs.at(-1);
+    if (
+      !ref ||
+      refs.some((kept) => kept.commentId === ref.commentId) ||
+      (before &&
+        (before.createdAtMs > ref.createdAtMs ||
+          (before.createdAtMs === ref.createdAtMs &&
+            before.commentId >= ref.commentId)))
+    )
+      return;
+    refs.push(ref);
+  }
+  return refs;
 }
 
 /**
@@ -629,34 +741,16 @@ export function savedPullRequestCommentBatch(
     )
   )
     return;
-  const { id, count, matchedAtMs, prComments } = batch;
+  const { id, count, matchedAtMs } = batch;
   if (
     typeof id !== "string" ||
     !BATCH_ID.test(id) ||
-    typeof count !== "number" ||
-    !Number.isSafeInteger(count) ||
-    count < 1 ||
-    count > MAX_COMMENTS ||
-    !savedMs(matchedAtMs) ||
-    !Array.isArray(prComments) ||
-    prComments.length !== Math.min(count, BATCH_REFERENCES)
+    !savedCommentCount(count) ||
+    !savedMs(matchedAtMs)
   )
     return;
-  const refs: GithubPullRequestCommentEventRef[] = [];
-  for (const value of prComments as unknown[]) {
-    const ref = savedPullRequestCommentRef(source!, value);
-    const before = refs.at(-1);
-    if (
-      !ref ||
-      refs.some((kept) => kept.commentId === ref.commentId) ||
-      (before &&
-        (before.createdAtMs > ref.createdAtMs ||
-          (before.createdAtMs === ref.createdAtMs &&
-            before.commentId >= ref.commentId)))
-    )
-      return;
-    refs.push(ref);
-  }
+  const refs = savedCommentRefs(source!, batch.prComments, count);
+  if (!refs) return;
   const delivery =
     kind === "history" ? savedDelivery(batch.delivery) : undefined;
   return {

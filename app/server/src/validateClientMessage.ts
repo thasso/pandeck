@@ -353,6 +353,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const resolution = command.source === "githubReviewThreadResolved";
   const comment = command.source === "githubPullRequestComment";
   const issue = command.source === "githubIssueState";
+  const issueComment = command.source === "githubIssueComment";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -364,12 +365,13 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !resolution &&
     !comment &&
     !issue &&
+    !issueComment &&
     !mergedBuild
   )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : comment
+    : comment || issueComment
       ? GITHUB_COMMENT_CREATE_KEYS
       : thread || resolution
         ? GITHUB_THREAD_REPLY_CREATE_KEYS
@@ -414,10 +416,12 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     );
   // An explicit author filter, never broadened: a username only with, and
   // always with, one user's comments.
-  if (comment)
+  if (comment || issueComment)
     return (
       githubWatchRepo(command.repo) !== undefined &&
-      isGithubThreadResolutionPullNumber(command.number) &&
+      (issueComment
+        ? isGithubIssueWatchNumber(command.number)
+        : isGithubThreadResolutionPullNumber(command.number)) &&
       (command.authors === "user"
         ? isGithubWatchLogin(command.authorLogin)
         : (command.authors === "all" || command.authors === "bots") &&
