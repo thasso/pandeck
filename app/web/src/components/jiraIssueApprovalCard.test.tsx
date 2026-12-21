@@ -7,6 +7,7 @@ import type {
   ApprovalCard as ApprovalCardData,
   JiraIssueApprovalBody,
 } from "@assistant/shared";
+import { formatFileSize } from "../lib/servedFiles.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 
 /**
@@ -83,6 +84,79 @@ test("renders the create as a ticket: rendered Markdown, fields, links", () => {
   expect(html).toContain("blocks");
   expect(html).toContain("PA-99");
   expect(html).toContain("Read full ticket");
+});
+
+const upload = {
+  clientId: "upload-1",
+  issueKey: "OPS-7",
+  operation: "uploadAttachment",
+  issueUrl: "https://acme.atlassian.net/browse/OPS-7",
+  fieldChanges: [],
+} as const;
+
+test("shows the file and source on the Jira approval without rendering its digest", () => {
+  const sha256 = "0123456789abcdef".repeat(4);
+  const html = renderToStaticMarkup(
+    <ApprovalCard
+      approval={card({
+        title: "Jira change",
+        body: {
+          kind: "jiraIssue",
+          items: [
+            {
+              ...upload,
+              fieldChanges: [],
+              attachment: {
+                fileName: "report.bin",
+                mediaType: "application/octet-stream",
+                size: 3072,
+                source: "/tmp/x/report.bin",
+                stagedAttachmentId: "staged-fixture",
+                sha256,
+                resultId: "10077",
+              },
+              resultIssueUrl: upload.issueUrl,
+            },
+          ],
+        },
+        status: "executed",
+      })}
+    />,
+  );
+  expect(html).toContain("Attach to");
+  expect(html).toContain(`href="${upload.issueUrl}"`);
+  expect(html).toContain(">OPS-7</a>");
+  expect(html).toContain(">report.bin</span>");
+  expect(html).toContain(`${formatFileSize(3072)} · application/octet-stream`);
+  expect(html).toContain("from /tmp/x/report.bin");
+  expect(html).toContain("attached</a>");
+  expect(html).not.toContain(sha256);
+  expect(html).not.toContain("sha256");
+});
+
+test("an upload row without attachment metadata still shows its target and outcome", () => {
+  const html = renderToStaticMarkup(
+    <ApprovalCard
+      approval={card({
+        title: "Jira change",
+        body: {
+          kind: "jiraIssue",
+          items: [
+            {
+              ...upload,
+              fieldChanges: [],
+              error: "The staged file is missing.",
+            },
+          ],
+        },
+        status: "failed",
+      })}
+    />,
+  );
+  expect(html).toContain("Attach to");
+  expect(html).toContain(">OPS-7</a>");
+  expect(html).toContain("The staged file is missing.");
+  expect(html).not.toContain("report.bin");
 });
 
 test("renders a comment body as Markdown too", () => {

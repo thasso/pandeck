@@ -10,7 +10,7 @@
  * @useWhen Rendered by `ApprovalCard` for `body.kind === "jiraIssue"`.
  */
 import { useState } from "react";
-import { ExternalLink, Eye } from "lucide-react";
+import { ExternalLink, Eye, Paperclip } from "lucide-react";
 import type {
   ApprovalCard,
   JiraIssueApprovalBody as JiraIssueApprovalBodyData,
@@ -27,6 +27,7 @@ import {
 } from "./ProposalText.tsx";
 import { Badge } from "@/components/ui/badge";
 import { formatPropertyDate, parsePropertyDate } from "../lib/propertyDates.ts";
+import { formatFileSize } from "../lib/servedFiles.ts";
 import {
   watchReplySeed,
   type WatchRepliesOffer,
@@ -71,6 +72,8 @@ export function JiraIssueApprovalBody({
             <RankItem item={item} />
           ) : item.operation === "sprint" ? (
             <SprintItem item={item} />
+          ) : item.operation === "uploadAttachment" ? (
+            <UploadItem item={item} />
           ) : (
             <EditItem item={item} />
           )}
@@ -87,6 +90,7 @@ function outcomeLabel(item: JiraItem): string {
   if (item.operation === "comment") return "commented";
   if (item.operation === "rank") return "reordered";
   if (item.operation === "sprint") return "sprint updated";
+  if (item.operation === "uploadAttachment") return "attached";
   return "updated";
 }
 
@@ -455,6 +459,44 @@ function IssueKeyLink({ item }: { item: JiraItem }) {
     >
       {item.issueKey}
     </a>
+  );
+}
+
+function UploadItem({ item }: { item: JiraItem }) {
+  const { attachment } = item;
+  const facts = attachment
+    ? [
+        typeof attachment.size === "number"
+          ? formatFileSize(attachment.size)
+          : null,
+        attachment.mediaType,
+      ].filter(Boolean)
+    : [];
+  return (
+    <div className="space-y-1">
+      <div>
+        Attach to <IssueKeyLink item={item} />
+      </div>
+      {attachment ? (
+        <div className="flex flex-col gap-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Paperclip className="size-3 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-all font-mono text-foreground">
+              {attachment.fileName}
+            </span>
+            {facts.length ? (
+              <span className="text-muted-foreground">{facts.join(" · ")}</span>
+            ) : null}
+          </div>
+          {attachment.source ? (
+            <div className="break-all text-muted-foreground">
+              from {attachment.source}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <Outcome item={item} />
+    </div>
   );
 }
 

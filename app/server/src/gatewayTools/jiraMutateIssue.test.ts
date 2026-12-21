@@ -39,9 +39,10 @@ import {
   type FakeJiraOptions,
 } from "../test/jiraMutateFetch.ts";
 import { encodeAtlassianCredential, jiraConfigOf } from "./atlassian.ts";
-import type {
-  AtlassianCredential,
-  AtlassianTokenCredential,
+import {
+  ToolError,
+  type AtlassianCredential,
+  type AtlassianTokenCredential,
 } from "./descriptor.ts";
 import { createToolHost, type ToolCaller } from "./host.ts";
 import { createEdgeTools } from "./index.ts";
@@ -50,11 +51,14 @@ import {
   RESULT_BUDGET,
   RESULT_WITHHELD,
   STOP_TEXT,
+  WRITE_DEADLINE_MS,
+  jiraMutateIssue,
   projectMutationResult,
   type ProjectedResult,
 } from "./jiraMutateIssue.ts";
 import { REDACTED } from "./upstreamText.ts";
 import { EDGE_TOOLS } from "./tools.ts";
+import { createWriteLedger } from "./twoPhase.ts";
 import type { ApplyHooks } from "../writeScope.ts";
 
 const FAKE: AtlassianTokenCredential = {
@@ -147,6 +151,120 @@ function project(
 function mutate(items: unknown[], options: Parameters<typeof caller>[0] = {}) {
   return host().call("jira_mutate_issue", { items }, caller(options));
 }
+
+const UPLOAD = {
+  operation: "uploadAttachment",
+  issue: "OPS-7",
+  sourceAttachmentId: "fixture",
+};
+const CLIENT_UPLOAD_REFUSAL =
+  "Uploading attachments to Jira is not available through this gateway yet; nothing was written to Jira.";
+
+function uploadTestContext() {
+  return {
+    credential: vi.fn(async () => FAKE),
+    signal: new AbortController().signal,
+    deadlineAt: Date.now() + WRITE_DEADLINE_MS,
+  };
+}
+
+test("/mcp accepts the upload schema but refuses the whole call before credentials", async () => {
+  const seen = stubJiraFetch();
+  const who = caller();
+  const credential = vi.fn(who.credential);
+  const answer = await host().call(
+    "jira_mutate_issue",
+    {
+      items: [
+        { operation: "comment", issue: "OPS-7", commentBody: "Done" },
+        UPLOAD,
+      ],
+    },
+    { ...who, credential },
+  );
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message:
+      "Uploading attachments isn't available on this connection; nothing was written to Jira.",
+  });
+  assert.equal(credential.mock.calls.length, 0);
+  assert.deepEqual(seen, []);
+});
+
+test.each([false, true])(
+  "client prepare refuses uploads before credentials (declared sources=%s)",
+  async (declared) => {
+    const seen = stubJiraFetch();
+    const ctx = uploadTestContext();
+    const uploads = new Map([
+      [
+        "fixture",
+        {
+          stagedAttachmentId: "fixture",
+          name: "file.bin",
+          mimeType: "application/octet-stream",
+          size: 3,
+          sha256: "a".repeat(64),
+          source: "session attachment file.bin",
+        },
+      ],
+    ]);
+    await assert.rejects(
+      async () =>
+        jiraMutateIssue.phases!.prepare(
+          { items: [UPLOAD] },
+          {
+            ...ctx,
+            ...(declared ? { uploads } : {}),
+          },
+        ),
+      (error: unknown) =>
+        error instanceof ToolError &&
+        error.code === "tool_error" &&
+        error.message === CLIENT_UPLOAD_REFUSAL,
+    );
+    assert.equal(ctx.credential.mock.calls.length, 0);
+    assert.deepEqual(seen, []);
+  },
+);
+
+test.each([false, true])(
+  "client apply refuses uploads before credentials (sealed bytes=%s)",
+  async (sealed) => {
+    const seen = stubJiraFetch();
+    const ctx = uploadTestContext();
+    const stagedBytes = vi.fn(async () => Uint8Array.of(0, 0xff, 1));
+    const upload = { work: 3, stagedBytes, executionSettled: () => {} };
+    const items = [
+      {
+        clientId: "i1",
+        issueKey: "OPS-7",
+        operation: "uploadAttachment",
+        fieldChanges: [],
+      },
+    ];
+    await assert.rejects(
+      async () =>
+        jiraMutateIssue.phases!.apply(
+          { site: FAKE.site, items },
+          {
+            ...ctx,
+            cancel: new AbortController().signal,
+            ledger: createWriteLedger(),
+            ...(sealed ? { upload } : {}),
+          },
+        ),
+      (error: unknown) =>
+        error instanceof ToolError &&
+        error.code === "tool_error" &&
+        error.message === CLIENT_UPLOAD_REFUSAL,
+    );
+    assert.equal(ctx.credential.mock.calls.length, 0);
+    assert.equal(stagedBytes.mock.calls.length, 0);
+    assert.deepEqual(seen, []);
+  },
+);
 
 /** Every string in `text`'s JSON, keys included, is free of `credential`'s secret. */
 function assertNoSecret(text: string, credential: AtlassianCredential): void {

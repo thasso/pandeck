@@ -1,12 +1,12 @@
 /**
  * Confluence page attachments on this host: reading one into the session
- * attachment store, and the two upload seams the shared mutation core
- * (`../../confluenceAttachmentChange.ts`) takes from the local tool.
+ * attachment store. The local Confluence and Jira tools share the upload
+ * source checks, freeze and staged-byte verification in this module.
  *
  * What uploads is exactly what was approved. The bytes are frozen in the
  * session attachment store when the proposal is staged (`freezeUploadSource`),
  * and apply checks their SHA-256 (`readStagedBytes`), so a host file edited
- * while the card waited is not what lands on the page.
+ * while the card waited is not what lands on the page or issue.
  *
  * A client-mode proposal freezes under a work budget shared by its items
  * (Task-1441 P8a, v03 K4): `freezeUploadSource` takes the bytes still left
@@ -203,7 +203,10 @@ function sha256Of(bytes: Uint8Array): string {
  */
 export async function readStagedBytes(
   sessionId: string,
-  attachment: ConfluenceAttachmentMutationDisplay,
+  attachment: Pick<
+    ConfluenceAttachmentMutationDisplay,
+    "fileName" | "stagedAttachmentId" | "sha256"
+  >,
 ): Promise<Buffer> {
   const staged = attachment.stagedAttachmentId
     ? resolveSessionAttachment(sessionId, attachment.stagedAttachmentId)

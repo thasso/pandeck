@@ -230,9 +230,9 @@ test("jira_mutate_issue is the edge's write tool, with its own deadline", () => 
   assert.equal(jiraMutateIssue.deadlineMs, WRITE_DEADLINE_MS);
   assert.equal(WRITE_DEADLINE_MS, 45_000);
   assert.ok(EDGE_TOOLS.includes(jiraMutateIssue));
-  // Measured: the edge schema is 5,696 characters, the local one 5,819.
-  assert.equal(JSON.stringify(jiraMutateIssue.inputSchema).length, 5_696);
-  assert.equal(JSON.stringify(mutateIssueParamsSchema).length, 5_819);
+  // Measured with the local upload operation and source fields.
+  assert.equal(JSON.stringify(jiraMutateIssue.inputSchema).length, 6_280);
+  assert.equal(JSON.stringify(mutateIssueParamsSchema).length, 6_403);
 });
 
 test("jira_mutate_issue keeps the local schema's structure exactly", () => {
@@ -296,17 +296,20 @@ test("docs/workers.md states A3's interrupt clauses for the edge write (AC16, fi
     assert.ok(docs.includes(clause), clause);
 });
 
-test("the local jira_mutate_issue schema and description stay byte-identical", () => {
-  // Pinned at main 47611df4 (P4b1): the edge builds its own copy by
-  // spreading and never writes into the local objects.
+test("the local Jira schema and both tool descriptions match the approved copy", () => {
+  // The local pins include the upload copy. The edge description is unchanged.
   const sha = (text: string) => createHash("sha256").update(text).digest("hex");
   assert.equal(
     sha(JSON.stringify(mutateIssueParamsSchema)),
-    "6267aecb14fdf06004aecb7f3736bc8ca201e0cc0e418e89d0e70d7aead6a511",
+    "0dabc2fbd358fadcab92466501627324f89b3a4691fc1a47a52c2be1d43150f6",
   );
   assert.equal(
     sha(JIRA_MUTATE_ISSUE_DESCRIPTION),
-    "30ef8a697b876432041e3e23631785fae50bd3b28003c6c76d10d245694d2edd",
+    "9092a8e1bf56f0a5a93d3651d92623454c8937b78e86a13f09d69170f4bee01d",
+  );
+  assert.equal(
+    sha(jiraMutateIssue.description),
+    "e66e32ca2482ca87103616eb87398e2cad9e656e3be1e7b5ba890480b561c8cc",
   );
 });
 

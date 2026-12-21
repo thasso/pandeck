@@ -65,7 +65,7 @@ export interface JiraMutationDeps extends JiraUploadPrepareDeps {
 }
 
 export const JIRA_MUTATE_ISSUE_DESCRIPTION =
-  "Prepare Jira proposals — create tickets/sub-tasks, edit fields and Markdown-formatted content, add Markdown comments, and add/remove native issue links. CommonMark/GFM is converted to Atlassian Document Format. This tool never writes immediately: it validates and persists a pending approval record with an approval button. Set item.operation to edit (default), create, comment, rank, or sprint; rank reorders a backlog through Jira's Agile ranking API (before/after another issue, or top/bottom of a board backlog or a parent's children) instead of writing the opaque rank field; sprint edits a sprint's name, dates or goal, which no issue field reaches. Use it only when the user explicitly asks to change, transition, assign, label, link, create, comment on, or reorder an issue, or to edit a sprint, and ask rather than prepare a proposal when the target issue or value is ambiguous. On create, prefer a project that aligns with our own work — consult the Project Registry when unsure and confirm project and issue type with the user; never set the Cost Center, which Jira automation derives from the ticket.";
+  "Prepare Jira proposals — create tickets/sub-tasks, edit fields and Markdown-formatted content, add Markdown comments, and add/remove native issue links. CommonMark/GFM is converted to Atlassian Document Format. This tool never writes immediately: it validates and persists a pending approval record with an approval button. Set item.operation to edit (default), create, comment, rank, sprint, or uploadAttachment; rank reorders a backlog through Jira's Agile ranking API (before/after another issue, or top/bottom of a board backlog or a parent's children) instead of writing the opaque rank field; sprint edits a sprint's name, dates or goal, which no issue field reaches; uploadAttachment attaches one file to an existing issue. Use it only when the user explicitly asks to change, transition, assign, label, link, create, comment on, attach a file to, or reorder an issue, or to edit a sprint, and ask rather than prepare a proposal when the target issue or value is ambiguous. On create, prefer a project that aligns with our own work — consult the Project Registry when unsure and confirm project and issue type with the user; never set the Cost Center, which Jira automation derives from the ticket.";
 
 export type JiraMutationParams = {
   render?: boolean;
@@ -158,14 +158,21 @@ export const mutateIssueParamsSchema = {
           clientId: { type: "string" },
           operation: {
             type: "string",
-            enum: ["edit", "create", "comment", "rank", "sprint"],
+            enum: [
+              "edit",
+              "create",
+              "comment",
+              "rank",
+              "sprint",
+              "uploadAttachment",
+            ],
             description:
-              "edit (default): transition/field/link an existing issue. create: create a new issue. comment: add a comment to an issue. rank: reorder issues in a backlog using Jira's Agile ranking API. sprint: change a sprint's name, start/end dates or goal (never its state).",
+              "edit (default): transition/field/link an existing issue. create: create a new issue. comment: add a comment to an issue. rank: reorder issues in a backlog using Jira's Agile ranking API. sprint: change a sprint's name, start/end dates or goal (never its state). uploadAttachment: attach one file to an existing issue; Jira keeps same-named files side by side.",
           },
           issue: {
             type: "string",
             description:
-              "Jira issue key or id, for example NEB-441. Required for edit and comment.",
+              "Jira issue key or id, for example NEB-441. Required for edit, comment and uploadAttachment.",
           },
           projectKey: {
             type: "string",
@@ -191,6 +198,21 @@ export const mutateIssueParamsSchema = {
             type: "string",
             description:
               "comment: Markdown body converted to Atlassian Document Format (same CommonMark/GFM support as description).",
+          },
+          fileName: {
+            type: "string",
+            description:
+              "uploadAttachment: the file name the attachment gets on the issue. Defaults to the source's name.",
+          },
+          sourceAttachmentId: {
+            type: "string",
+            description:
+              "uploadAttachment: session attachment id (list_attachments, jira_download_attachment) whose bytes to upload.",
+          },
+          sourcePath: {
+            type: "string",
+            description:
+              "uploadAttachment: absolute path of a file on this host to upload, instead of sourceAttachmentId.",
           },
           transitionId: {
             type: "string",

@@ -15,7 +15,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `githubBranchDelete`      | `github_delete_branch`                                                                                                                     | `githubBranchDelete`                                                                                                              |
 | `forgejoPullRequest`      | `forgejo_{create,edit,review,comment,close}_pull_request`                                                                                  | `forgejo:create` … `forgejo:close`                                                                                                |
 | `forgejoRelease`          | `forgejo_create_release`                                                                                                                   | `forgejoRelease`                                                                                                                  |
-| `jiraIssue`               | `jira_mutate_issue`                                                                                                                        | `jira:edit`, `jira:create`, `jira:comment`, `jira:rank`, `jira:sprint`                                                            |
+| `jiraIssue`               | `jira_mutate_issue`                                                                                                                        | `jira:edit`, `jira:create`, `jira:comment`, `jira:rank`, `jira:sprint`, `jira:uploadAttachment`                                   |
 | `confluencePage`          | `confluence_mutate_page`                                                                                                                   | `confluence:create`, `…:edit`, `…:comment`, `…:delete`                                                                            |
 | `tempoWorklog`            | `tempo_mutate_worklogs`                                                                                                                    | `tempo:create`, `tempo:update`                                                                                                    |
 | `gmailArchive`            | `google_gmail_archive`                                                                                                                     | `gmailArchive`                                                                                                                    |
@@ -219,6 +219,14 @@ upload again unchecked." Three minutes exceeds the gateway's 145 s plus margin.
 Items apply in order. An item that started finishes; once the connection drops
 or the bound expires the edge starts no further item, and the card says it may
 have written.
+
+A `jiraIssue` card with `uploadAttachment` items is local only. It freezes and
+verifies files like a local Confluence upload. If the proposal fails before a
+card is committed, the tool discards the host-path copies it made. Once a card
+exists, it keeps its copies, including if notification of the new card fails.
+Existing session attachments are never discarded by the proposal. Client mode
+refuses before preparing anything: “Jira attachment uploads are not available
+through the gateway yet; nothing was prepared.”
 
 ### Rolling P6b back
 

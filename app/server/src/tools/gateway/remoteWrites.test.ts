@@ -26,6 +26,7 @@ import {
   markDisconnected,
   type RemotePrepareAnswer,
 } from "../../remoteTools.ts";
+import { listSessionAttachments } from "../../sessionAttachments.ts";
 import { confluenceMutatePageTool } from "../confluence/confluenceTools.ts";
 import { jiraMutateIssueTool } from "../jira/jiraTools.ts";
 import { remoteToolsFor } from "./remoteToolGroup.ts";
@@ -182,6 +183,34 @@ test("a proposal becomes the local card with the gateway context, the local text
     },
   ]);
 });
+
+test.each([true, false])(
+  "Jira upload refuses the whole mixed batch before the route fence (connected=%s)",
+  async (connected) => {
+    const tool = remote("jira");
+    if (!connected) markDisconnected();
+    const attachments = listSessionAttachments(sessionId);
+    await fails(
+      tool.execute(
+        {
+          items: [
+            { operation: "comment", issue: "OPS-1", commentBody: "Done" },
+            {
+              operation: "uploadAttachment",
+              issue: "OPS-1",
+              sourcePath: "/fixture/report.bin",
+            },
+          ],
+        },
+        ctx(),
+      ),
+      "Jira attachment uploads are not available through the gateway yet; nothing was prepared.",
+    );
+    assert.deepEqual(prepared, []);
+    assert.deepEqual(applied, []);
+    assert.deepEqual(listSessionAttachments(sessionId), attachments);
+  },
+);
 
 test("approving a gateway card routes it to the gateway's apply, never the local executor", async () => {
   await remote("jira").execute({ items: [] }, ctx());

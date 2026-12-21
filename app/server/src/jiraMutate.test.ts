@@ -1111,11 +1111,9 @@ describe("upload prepare at the Jira client seam (T3)", () => {
   });
 
   test("denied permission stops before the meta read or freeze", async () => {
-    get
-      .mockResolvedValueOnce(issue)
-      .mockResolvedValueOnce({
-        permissions: { CREATE_ATTACHMENTS: { havePermission: false } },
-      });
+    get.mockResolvedValueOnce(issue).mockResolvedValueOnce({
+      permissions: { CREATE_ATTACHMENTS: { havePermission: false } },
+    });
     const freezeUpload = vi.fn(async () => frozen);
     await expect(
       buildJiraMutationItems(config, [request], prepareDeps({ freezeUpload })),
