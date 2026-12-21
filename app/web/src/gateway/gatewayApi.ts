@@ -4,7 +4,7 @@
  * `serverOrigin`. Answers are checked with the shared decoders; any other
  * answer is a `GatewayApiError` carrying the status and the fixed code.
  * Secrets (the Atlassian token, a GitHub personal access token, a Forgejo
- * token, enrollment
+ * token, an OpenAI-compatible account's API key, enrollment
  * codes, MCP tokens) and a machine's
  * user code travel only in POST bodies and their answers, never in a URL.
  */
@@ -13,6 +13,7 @@ import {
   decodeGatewayUiAtlassian,
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
+  decodeGatewayUiCompatSave,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
   decodeGatewayUiApiKey,
@@ -38,6 +39,8 @@ import {
   type GatewayUiAtlassian,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiClient,
+  type GatewayUiCompatSave,
+  type GatewayUiCompatSaveRequest,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -155,6 +158,17 @@ export async function cancelLogin(loginId: string): Promise<void> {
 
 export async function removeAccount(accountId: string): Promise<void> {
   await post("/api/accounts/remove", { accountId });
+}
+
+/**
+ * Creates or edits one of the user's OpenAI-compatible accounts (Task-1617).
+ * The key goes only in this body; the answer is the account's id.
+ */
+export async function saveCompatAccount(
+  request: GatewayUiCompatSaveRequest,
+): Promise<GatewayUiCompatSave> {
+  const response = await post("/api/accounts/compat/save", request);
+  return decoded(decodeGatewayUiCompatSave(await response.json()));
 }
 
 export async function fetchAtlassian(

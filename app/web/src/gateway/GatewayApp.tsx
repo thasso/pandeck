@@ -9,6 +9,7 @@ import {
   GATEWAY_UI_SLACK_CONNECT_CODES,
   type GatewayUiAtlassianConnectCode,
   type GatewayUiAtlassianSetRequest,
+  type GatewayUiCompatSaveRequest,
   type GatewayUiGithubConnectCode,
   type GatewayUiGithubPat,
   type GatewayUiGoogleConnectCode,
@@ -54,6 +55,7 @@ import {
   removeAccount,
   revokeClient,
   revokeMcpToken,
+  saveCompatAccount,
   setApiKey,
   setAtlassian,
   setForgejo,
@@ -448,11 +450,15 @@ export function GatewayApp({
     revokeMcpToken: (clientId: string) => thenReload(revokeMcpToken(clientId)),
     reload: reloadClients,
   };
+  // Every answer reloads the list once, a refusal or an unconfirmed save
+  // too: the page shows what the gateway holds, never a guess.
   const remove = useCallback(
-    async (accountId: string) => {
-      await removeAccount(accountId);
-      reloadAccounts();
-    },
+    (accountId: string) => removeAccount(accountId).finally(reloadAccounts),
+    [reloadAccounts],
+  );
+  const saveCompat = useCallback(
+    (request: GatewayUiCompatSaveRequest) =>
+      saveCompatAccount(request).finally(reloadAccounts),
     [reloadAccounts],
   );
 
@@ -508,7 +514,7 @@ export function GatewayApp({
         state={page}
         onSignOut={signOut}
         signingOut={signingOut}
-        accounts={{ accounts, login, remove }}
+        accounts={{ accounts, login, remove, saveCompat }}
         atlassian={{
           status: atlassian,
           save: saveAtlassian,

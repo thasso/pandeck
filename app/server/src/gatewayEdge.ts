@@ -39,6 +39,11 @@ import type {
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
 import type { GatewayUser } from "./gateway/clientRegistry.ts";
 import type { RunningClientListener } from "./gateway/clientListener.ts";
+import {
+  compatSaveRefusal,
+  decodeCompatSave,
+} from "./gateway/clientMethods.ts";
+import { INVALID_PARAMS } from "./gateway/controlMethods.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
 import type { CodexRenewPort } from "./gateway/renewal.ts";
@@ -193,8 +198,28 @@ function refused<T>(call: () => T): T {
   }
 }
 
-/** The page's accounts over the edge's user-scoped operations. */
-function webAccounts(operations: UserOperations): GatewayWebAccounts {
+/**
+ * A compatible save's refusal as the page's fixed code: a request
+ * `decodeCompatSave` refused is `bad_request` (the page sends no models, so
+ * a models refusal is one too); anything else rethrown.
+ */
+function compatRefused(err: unknown): never {
+  const code = compatSaveRefusal(err);
+  if (code === undefined) throw err;
+  throw new AccountsRefusal(
+    code === INVALID_PARAMS || code === "compat_invalid_models"
+      ? "bad_request"
+      : code,
+  );
+}
+
+/**
+ * The page's accounts over the edge's user-scoped operations. A compatible
+ * account is listed with its endpoint's page fields only, and a save runs
+ * the request through `decodeCompatSave` first, exactly as a client's
+ * `compat.save` does, before the same operation.
+ */
+export function webAccounts(operations: UserOperations): GatewayWebAccounts {
   const actor = ({ actorId, userId, active }: GatewayWebActor): LoginActor => ({
     kind: "session",
     id: actorId,
@@ -202,15 +227,42 @@ function webAccounts(operations: UserOperations): GatewayWebAccounts {
     active,
   });
   return {
-    list: (userId) =>
-      operations.accounts(userId).map(({ id, provider, name, needsLogin }) => ({
+    list: (userId) => [
+      ...operations
+        .accounts(userId)
+        .map(({ id, provider, name, needsLogin }) => ({
+          id,
+          provider,
+          name,
+          needsLogin,
+        })),
+      ...operations.compatAccounts(userId).map(({ id, name, endpoint }) => ({
         id,
-        provider,
+        provider: "openai-compatible" as const,
         name,
-        needsLogin,
+        endpoint: {
+          baseUrl: endpoint.baseUrl,
+          apiKeyConfigured: endpoint.apiKeyConfigured,
+          thinkingFormat: endpoint.thinkingFormat,
+          models: endpoint.models.map(({ id, name, contextWindow }) => ({
+            id,
+            name,
+            contextWindow,
+          })),
+          revision: endpoint.revision,
+        },
       })),
+    ],
     remove: (userId, accountId) =>
       refused(() => operations.removeAccount(userId, accountId)),
+    saveCompat: async (userId, request) => {
+      try {
+        const input = decodeCompatSave({ json: request });
+        return { accountId: await operations.saveCompat(userId, input) };
+      } catch (err) {
+        return compatRefused(err);
+      }
+    },
     start: (session, start) =>
       refused(() => operations.startLogin(actor(session), start)),
     input: (session, loginId, text) =>

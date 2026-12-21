@@ -8,8 +8,11 @@ import {
   decodeGatewayUiApiKey,
   decodeGatewayUiApiKeySetRequest,
   decodeGatewayUiAtlassian,
+  decodeGatewayUiAccounts,
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
+  decodeGatewayUiCompatSave,
+  decodeGatewayUiCompatSaveRequest,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
   decodeGatewayUiGithub,
@@ -25,6 +28,7 @@ import {
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
   GATEWAY_UI_API_KEY_MAX_CHARS,
+  GATEWAY_UI_COMPAT_FIELD_MAX_CHARS,
   GATEWAY_UI_API_KEY_PROBLEMS,
   decodeGatewayUiSlackTokenSetRequest,
   decodeGatewayUiToolSet,
@@ -979,5 +983,143 @@ describe("gateway UI tool switches (Task-1551 V7)", () => {
       { tools: [ROW, null] },
     ])
       expect(decodeGatewayUiTools(bad), JSON.stringify(bad)).toBeUndefined();
+  });
+});
+
+describe("gateway UI compatible accounts (Task-1617)", () => {
+  const LOGIN = {
+    id: "claude-a",
+    provider: "claude",
+    name: "Work",
+    needsLogin: false,
+  };
+  const COMPAT = {
+    id: "openai-compatible-000000000001",
+    provider: "openai-compatible",
+    name: "Local",
+    endpoint: {
+      baseUrl: "http://127.0.0.1:4000/v1",
+      apiKeyConfigured: true,
+      thinkingFormat: "qwen",
+      models: [{ id: "qwen", name: "Qwen", contextWindow: 32_768 }],
+      revision: 2,
+    },
+  };
+
+  test("decodes both kinds; a login entry drops extra members", () => {
+    expect(
+      decodeGatewayUiAccounts({
+        accounts: [{ ...LOGIN, token: "never" }, COMPAT],
+      }),
+    ).toEqual({ accounts: [LOGIN, COMPAT] });
+    const empty = {
+      ...COMPAT,
+      endpoint: { ...COMPAT.endpoint, baseUrl: "", models: [], revision: 0 },
+    };
+    expect(decodeGatewayUiAccounts({ accounts: [empty] })).toEqual({
+      accounts: [empty],
+    });
+  });
+
+  test("refuses the whole list for an unknown provider, a missing endpoint or any key member", () => {
+    const endpoint = COMPAT.endpoint;
+    for (const entry of [
+      { ...LOGIN, provider: "gemini" },
+      { ...COMPAT, provider: "openai" },
+      { id: COMPAT.id, provider: COMPAT.provider, name: COMPAT.name },
+      { ...COMPAT, endpoint: null },
+      { ...COMPAT, apiKey: LEAK_SENTINEL },
+      { ...COMPAT, needsLogin: false },
+      { ...COMPAT, endpoint: { ...endpoint, apiKey: LEAK_SENTINEL } },
+      { ...COMPAT, endpoint: { ...endpoint, revision: undefined } },
+      { ...COMPAT, endpoint: { ...endpoint, revision: -1 } },
+      { ...COMPAT, endpoint: { ...endpoint, apiKeyConfigured: "yes" } },
+      { ...COMPAT, endpoint: { ...endpoint, thinkingFormat: "" } },
+      { ...COMPAT, endpoint: { ...endpoint, models: {} } },
+      {
+        ...COMPAT,
+        endpoint: {
+          ...endpoint,
+          models: [{ id: "m", name: "m", contextWindow: 0 }],
+        },
+      },
+      {
+        ...COMPAT,
+        endpoint: {
+          ...endpoint,
+          models: [
+            { id: "m", name: "m", contextWindow: 1, apiKey: LEAK_SENTINEL },
+          ],
+        },
+      },
+    ])
+      expect(
+        decodeGatewayUiAccounts({ accounts: [LOGIN, entry] }),
+        JSON.stringify(entry),
+      ).toBeUndefined();
+  });
+
+  test("a save request keeps exactly its own members, each typed and bounded", () => {
+    const full = {
+      accountId: COMPAT.id,
+      name: "Local",
+      baseUrl: "https://llm.test/v1",
+      apiKey: "sk-fake",
+      clearApiKey: false,
+      thinkingFormat: "none",
+    };
+    expect(decodeGatewayUiCompatSaveRequest(full)).toEqual(full);
+    expect(decodeGatewayUiCompatSaveRequest({})).toEqual({});
+    // Structure only: the edge judges names, URLs, keys and formats.
+    expect(
+      decodeGatewayUiCompatSaveRequest({ name: " ", thinkingFormat: "x" }),
+    ).toEqual({ name: " ", thinkingFormat: "x" });
+    expect(
+      decodeGatewayUiCompatSaveRequest({
+        apiKey: "k".repeat(GATEWAY_UI_COMPAT_FIELD_MAX_CHARS),
+      }),
+    ).toBeDefined();
+    for (const value of [
+      undefined,
+      null,
+      "x",
+      [],
+      { userId: "u2" },
+      { name: "a", userId: "u2" },
+      { accountId: COMPAT.id, models: { forRevision: 2, list: [] } },
+      { accountId: "" },
+      { accountId: "a".repeat(129) },
+      { accountId: 1 },
+      { name: 1 },
+      { baseUrl: null },
+      { apiKey: 7 },
+      { apiKey: "k".repeat(GATEWAY_UI_COMPAT_FIELD_MAX_CHARS + 1) },
+      { clearApiKey: "true" },
+      { thinkingFormat: false },
+    ])
+      expect(
+        decodeGatewayUiCompatSaveRequest(value),
+        JSON.stringify(value),
+      ).toBeUndefined();
+  });
+
+  test("a save answer is exactly the account's id", () => {
+    expect(decodeGatewayUiCompatSave({ accountId: COMPAT.id })).toEqual({
+      accountId: COMPAT.id,
+    });
+    for (const value of [
+      undefined,
+      null,
+      [],
+      {},
+      { accountId: "" },
+      { accountId: 1 },
+      { accountId: "a".repeat(129) },
+      { accountId: COMPAT.id, apiKey: "sk-fake" },
+    ])
+      expect(
+        decodeGatewayUiCompatSave(value),
+        JSON.stringify(value),
+      ).toBeUndefined();
   });
 });
