@@ -37,6 +37,7 @@ import {
   GITHUB_WEB_BASE,
   githubCommitCiRead,
   GithubGraphqlError,
+  githubGraphqlAnswerError,
   GithubHttpError,
   githubGraphql,
   githubPrincipal,
@@ -79,6 +80,7 @@ import {
   findGithubReviewThreadOfOriginal,
   githubGraphqlData,
   githubGraphqlDataOr,
+  githubGraphqlRateLimitedErrors,
   githubGraphqlRateLimitedText,
   githubReviewThreadResolution,
   type GithubGraphqlRefuse,
@@ -107,13 +109,17 @@ import {
 } from "./githubIssueCommentEvidence.ts";
 import {
   GITHUB_REVIEW_REQUESTS,
+  GITHUB_REVIEW_REQUESTS_DIRECT,
   GITHUB_REVIEW_REQUEST_REPOSITORY,
+  GithubReviewRequestTeamsRefused,
+  GithubReviewRequestTeamsWithdrawn,
   GithubTeamMembershipRefusal,
   collectGithubReviewRequests,
   githubReviewRequestRefuse,
   githubReviewRequestRepositoryOf,
   githubTeamMembershipOf,
   type GithubReviewRequestScan,
+  type GithubReviewRequestSelection,
   type GithubReviewRequestTarget,
   type GithubTeamMembership,
 } from "./githubReviewRequestEvidence.ts";
@@ -188,6 +194,7 @@ import {
 import { errorText } from "./errors.ts";
 import {
   githubGraphqlWithTeams,
+  githubTeamFieldRefusal,
   resetGithubTeamScopeForTests,
 } from "./githubTeamScope.ts";
 import {
@@ -3332,38 +3339,89 @@ export async function githubReviewRequestRepository(
 }
 
 /**
+ * Whether a whole `200` answer to a page with Team fields is GitHub's
+ * refusal of those fields and nothing else: no data, a nonempty `errors`
+ * list whose every error has a whole text naming fields only `read:org`
+ * admits (#564's `githubTeamFieldRefusal`), no rate limit among them and
+ * no exhausted budget. Partial data, any other or cut error, or a rate
+ * limit is not one and fails as it always did.
+ */
+function teamFieldsRefused(answer: GithubGraphqlAnswer): boolean {
+  const body = answer.body;
+  if (body === null || typeof body !== "object" || Array.isArray(body))
+    return false;
+  const { data, errors } = body as Record<string, unknown>;
+  return (
+    !answer.exhausted &&
+    (data === undefined || data === null) &&
+    Array.isArray(errors) &&
+    errors.length > 0 &&
+    !githubGraphqlRateLimitedErrors(errors) &&
+    githubTeamFieldRefusal(githubGraphqlAnswerError(errors))
+  );
+}
+
+/**
  * Every open pull request of one GitHub repository with its outstanding
  * review requests (`githubReviewRequestEvidence.ts`), on `config` with no
  * fallback to another route, no other read and no tool tag: the repository
- * read `GITHUB_REVIEW_REQUESTS` with exactly `owner`, `name` and `after`,
- * one page after another (at most ten), each as
+ * read `GITHUB_REVIEW_REQUESTS`, or `GITHUB_REVIEW_REQUESTS_DIRECT` once
+ * `selection` no longer asks Team fields, with exactly `owner`, `name` and
+ * `after`, one page after another (at most ten), each as
  * {@link githubGraphqlEvidenceRead} sends it, so a failure, a refusal or a
  * guard's throw leaves every later page unsent. Every page must prove the
  * repository, with `target.repositoryNodeId` when given, before the next
  * one is asked for; a page with `errors` counts for nothing. No extra pull
  * request, review or team read. A refusal is a `GithubReviewRequestRefusal`,
  * a provider failure THROWS as from `githubRequest`.
+ *
+ * A page with Team fields leaves only while `selection.teams()` still
+ * holds at its send, after `options.dispatchGuard` (after a queue wait,
+ * before a busy retry): otherwise it stays unsent and is asked without
+ * them. A whole `200` that only refuses the Team fields
+ * ({@link teamFieldsRefused}) is handed to the collector as such; its
+ * content is never read. An account, cancellation or throttle refusal
+ * comes first. Without `selection`, every page asks Team fields and either
+ * case is a `GithubReviewRequestRefusal("evidence")`. Unlike the
+ * inventory's `githubGraphqlWithTeams`, nothing is remembered or cached.
  */
 export async function githubReviewRequests(
   config: GithubApiConfig,
   target: GithubReviewRequestTarget,
   options: GithubThreadReadOptions,
+  selection?: GithubReviewRequestSelection,
 ): Promise<GithubReviewRequestScan> {
-  return collectGithubReviewRequests(async (after) => {
-    const answer = await githubGraphqlEvidenceRead(
-      config,
-      GITHUB_REVIEW_REQUESTS,
-      { owner: target.owner, name: target.repo, after },
-      options,
-      githubReviewRequestRefuse,
-    );
-    return githubGraphqlDataOr(
-      answer.body,
-      answer.exhausted,
-      answer.retryAt,
-      githubReviewRequestRefuse,
-    );
-  }, target);
+  const { dispatchGuard } = options;
+  return collectGithubReviewRequests(
+    async (after, teams) => {
+      const answer = await githubGraphqlEvidenceRead(
+        config,
+        teams ? GITHUB_REVIEW_REQUESTS : GITHUB_REVIEW_REQUESTS_DIRECT,
+        { owner: target.owner, name: target.repo, after },
+        teams && selection
+          ? {
+              ...options,
+              dispatchGuard: () => {
+                dispatchGuard?.();
+                if (!selection.teams())
+                  throw new GithubReviewRequestTeamsWithdrawn();
+              },
+            }
+          : options,
+        githubReviewRequestRefuse,
+      );
+      if (teams && teamFieldsRefused(answer))
+        throw new GithubReviewRequestTeamsRefused();
+      return githubGraphqlDataOr(
+        answer.body,
+        answer.exhausted,
+        answer.retryAt,
+        githubReviewRequestRefuse,
+      );
+    },
+    target,
+    selection,
+  );
 }
 
 /** How long one team membership read may take, queue wait included. */

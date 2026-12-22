@@ -23,6 +23,16 @@
  * are reviewers that never match; a missing reviewer or any other type
  * proves nothing.
  *
+ * Team fields need team access GitHub may not grant (a classic token
+ * without `read:org`): it then refuses the whole document. A Me scan never
+ * asks them ({@link GITHUB_REVIEW_REQUESTS_DIRECT}); there a bare `Team`
+ * type is a reviewer that is not the viewer. GitHub may also answer a
+ * reviewer it won't show as an explicit null: unidentified, never cleared
+ * or matched. Only a scan read with Team fields on every page and without
+ * an unidentified reviewer can match a team choice; GitHub refusing the
+ * Team fields, or hiding a reviewer, leaves the rest of the scan to Me
+ * (`collectGithubReviewRequests`).
+ *
  * Team membership is one REST `/user/teams?per_page=100` page: a complete
  * array of distinct positive numeric team IDs. A next page in any form, or
  * 100 rows or more, is refused, since no second page is read. The result is
@@ -57,6 +67,15 @@ export const GITHUB_REVIEW_REQUEST_REPOSITORY =
  */
 export const GITHUB_REVIEW_REQUESTS =
   "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){id nameWithOwner pullRequests(states:[OPEN],first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{id number state reviewRequests(first:100){totalCount pageInfo{hasNextPage} nodes{id requestedReviewer{__typename ... on User{databaseId} ... on Team{databaseId}}}}}}}}";
+
+/**
+ * {@link GITHUB_REVIEW_REQUESTS} without its Team field: a User's numeric
+ * ID and every reviewer's type name, which GitHub answers without team
+ * access. Me scans with it; a team scan falls back to it, for Me only,
+ * once GitHub refused or hid team detail. Same variables and gateway id.
+ */
+export const GITHUB_REVIEW_REQUESTS_DIRECT =
+  "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){id nameWithOwner pullRequests(states:[OPEN],first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{id number state reviewRequests(first:100){totalCount pageInfo{hasNextPage} nodes{id requestedReviewer{__typename ... on User{databaseId}}}}}}}}";
 
 /** At most this many open pull requests are scanned. */
 const GITHUB_REVIEW_REQUEST_PULLS_MAX = 1_000;
@@ -111,6 +130,30 @@ export class GithubReviewRequestRefusal extends Error {
   }
 }
 
+/**
+ * GitHub refused the Team fields of a {@link GITHUB_REVIEW_REQUESTS} page
+ * (`readPage`'s throw): nothing of that answer counts, and the page may be
+ * asked again without them.
+ */
+export class GithubReviewRequestTeamsRefused extends Error {
+  constructor() {
+    super("GitHub refused the Team fields of a review request page.");
+    this.name = "GithubReviewRequestTeamsRefused";
+  }
+}
+
+/**
+ * No one needed a page's Team fields any more when it was about to leave
+ * (`readPage`'s throw from its send guard): nothing was sent, and the page
+ * is asked again without them.
+ */
+export class GithubReviewRequestTeamsWithdrawn extends Error {
+  constructor() {
+    super("No team choice still needs this review request page.");
+    this.name = "GithubReviewRequestTeamsWithdrawn";
+  }
+}
+
 /** The refusal of a preview or scan page's envelope. */
 export const githubReviewRequestRefuse: GithubGraphqlRefuse = (kind, retryAt) =>
   new GithubReviewRequestRefusal(kind, retryAt);
@@ -144,13 +187,16 @@ export interface GithubReviewRequestTarget {
 }
 
 /**
- * Who a review request asks: a User or Team by numeric ID, or a reviewer
- * that never matches (GitHub's `Bot` or `Mannequin`).
+ * Who a review request asks: a User or Team by numeric ID, a reviewer that
+ * never matches (GitHub's `Bot` or `Mannequin`, or a `Team` known only by
+ * its type), or one GitHub answered as an explicit null (`hidden`): it
+ * never matches and is not cleared either.
  */
 type GithubRequestedReviewer =
   | { kind: "user"; id: number }
   | { kind: "team"; id: number }
-  | { kind: "other" };
+  | { kind: "other" }
+  | { kind: "hidden" };
 
 /** One outstanding review request, transiently. */
 interface GithubReviewRequest {
@@ -172,6 +218,57 @@ export interface GithubReviewRequestScan {
   /** Every open pull request, in GitHub's order (oldest first). */
   pulls: GithubReviewRequestPull[];
 }
+
+/**
+ * The scans {@link collectGithubReviewRequests} read with Team fields on
+ * every page and without an unidentified reviewer: the only ones a team
+ * choice may be matched against. A copy or a hand-made scan is not one.
+ */
+const TEAM_SCANS = new WeakSet<GithubReviewRequestScan>();
+
+/** Whether `scan` can prove a team choice: see {@link TEAM_SCANS}. */
+export function githubReviewRequestScanHasTeams(
+  scan: GithubReviewRequestScan,
+): boolean {
+  return TEAM_SCANS.has(scan);
+}
+
+/**
+ * The request IDs of `scan` whose reviewer GitHub answered as null, each
+ * with its pull request's number: neither matched nor seen gone.
+ */
+export function githubReviewRequestHidden(
+  scan: GithubReviewRequestScan,
+): Map<string, number> {
+  const hidden = new Map<string, number>();
+  for (const pull of scan.pulls)
+    for (const request of pull.requests)
+      if (request.reviewer.kind === "hidden")
+        hidden.set(request.id, pull.number);
+  return hidden;
+}
+
+/**
+ * Which document the next page of a scan asks and what happens once team
+ * detail is gone. `teams` is asked before each page while Team fields are
+ * still asked, and at that page's send (`readPage`'s guard): false, and
+ * the rest of the scan is read without them, unreported. `unavailable` is
+ * called once GitHub refused the Team fields or hid a reviewer on a page
+ * read with them: it may throw to end the scan (unchanged to the caller);
+ * if it returns, the rest is read without Team fields. Without one, every
+ * page asks them and either case is `evidence`.
+ */
+export interface GithubReviewRequestSelection {
+  teams(): boolean;
+  unavailable(): void;
+}
+
+const ALWAYS_TEAMS: GithubReviewRequestSelection = {
+  teams: () => true,
+  unavailable: () => {
+    throw new GithubReviewRequestRefusal("evidence");
+  },
+};
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -229,19 +326,29 @@ export function githubReviewRequestRepositoryOf(
 
 /**
  * A requested reviewer node, which must carry `requestedReviewer`
- * explicitly with a type name. A User or Team needs its selected
- * `databaseId`, a positive safe integer; `Bot` and `Mannequin` are `other`
- * and must not carry one. Null, any other type or a contradicting field is
+ * explicitly: an explicit null is `hidden`, else an object with a type
+ * name. A User needs its `databaseId`, a positive safe integer; so does a
+ * Team when the page asked for it (`teams`), while a page that did not
+ * must carry none and makes it `other`. `Bot` and `Mannequin` are `other`
+ * and must not carry one. Any other type or a contradicting field is
  * `evidence`.
  */
-function reviewerOf(node: Record<string, unknown>): GithubRequestedReviewer {
+function reviewerOf(
+  node: Record<string, unknown>,
+  teams: boolean,
+): GithubRequestedReviewer {
   const refuse = () => new GithubReviewRequestRefusal("evidence");
   if (!Object.hasOwn(node, "requestedReviewer")) throw refuse();
+  if (node.requestedReviewer === null) return { kind: "hidden" };
   const reviewer = record(node.requestedReviewer);
   const type = reviewer?.__typename;
   if (!reviewer || typeof type !== "string" || !TYPE_NAME.test(type))
     throw refuse();
   const hasId = Object.hasOwn(reviewer, "databaseId");
+  if (type === "Team" && !teams) {
+    if (hasId) throw refuse();
+    return { kind: "other" };
+  }
   if (type === "User" || type === "Team") {
     if (!hasId || !positiveSafe(reviewer.databaseId)) throw refuse();
     return { kind: type === "User" ? "user" : "team", id: reviewer.databaseId };
@@ -261,6 +368,7 @@ function reviewerOf(node: Record<string, unknown>): GithubRequestedReviewer {
 function pullOf(
   value: unknown,
   requestIds: Set<string>,
+  teams: boolean,
 ): GithubReviewRequestPull & { nodeId: string } {
   const refuse = () => new GithubReviewRequestRefusal("evidence");
   const node = record(value);
@@ -288,16 +396,28 @@ function pullOf(
     if (!request || !isGithubThreadId(request.id) || requestIds.has(request.id))
       throw refuse();
     requestIds.add(request.id);
-    requests.push({ id: request.id, reviewer: reviewerOf(request) });
+    requests.push({ id: request.id, reviewer: reviewerOf(request, teams) });
   }
   return { nodeId: node.id, number: node.number, requests };
 }
 
 /**
  * Every open pull request of `target` with its review requests, read with
- * `readPage` (the `data` of one whole {@link GITHUB_REVIEW_REQUESTS}
- * answer without `errors`; its `after`: null, then each page's end cursor)
- * one page at a time, at most ten.
+ * `readPage` (the `data` of one whole answer without `errors`; its
+ * `after`: null, then each page's end cursor; `teams`: whether it is
+ * {@link GITHUB_REVIEW_REQUESTS} or {@link GITHUB_REVIEW_REQUESTS_DIRECT})
+ * one page at a time, at most ten, as `selection` chooses.
+ *
+ * A page asked with Team fields may instead throw
+ * {@link GithubReviewRequestTeamsRefused} (GitHub refused them) or
+ * {@link GithubReviewRequestTeamsWithdrawn} (no longer needed at its send,
+ * nothing sent). Either way that page is asked once more without them,
+ * the refusal only after `selection.unavailable` returned. A page with
+ * Team fields that hides a reviewer is kept whole and then reported the
+ * same way. From then on every page goes without Team fields, and the
+ * scan can no longer match a team choice
+ * ({@link githubReviewRequestScanHasTeams}). Checked prefix, pin, totals,
+ * cursors and distinct IDs carry on unchanged.
  *
  * Each page must first name `target`'s repository with one node ID
  * (`evidence` otherwise): with a pin, exactly that node on every page
@@ -316,8 +436,12 @@ function pullOf(
  * scan.
  */
 export async function collectGithubReviewRequests(
-  readPage: (after: string | null) => Promise<Record<string, unknown>>,
+  readPage: (
+    after: string | null,
+    teams: boolean,
+  ) => Promise<Record<string, unknown>>,
   target: GithubReviewRequestTarget,
+  selection: GithubReviewRequestSelection = ALWAYS_TEAMS,
 ): Promise<GithubReviewRequestScan> {
   const refuse = () => new GithubReviewRequestRefusal("evidence");
   const pulls: GithubReviewRequestPull[] = [];
@@ -328,8 +452,31 @@ export async function collectGithubReviewRequests(
   let repositoryNodeId = target.repositoryNodeId;
   let total: number | undefined;
   let after: string | null = null;
-  for (let read = 0; read < PAGES_MAX; read++) {
-    const data = await readPage(after);
+  /** Every page so far asked Team fields and hid no reviewer. */
+  let proven = true;
+  /** This page asks Team fields. */
+  let teams = selection.teams();
+  /** One page: with Team fields while they are still wanted, else without. */
+  const read = async (): Promise<Record<string, unknown>> => {
+    if (teams && !selection.teams()) teams = false;
+    if (!teams) return readPage(after, false);
+    try {
+      return await readPage(after, true);
+    } catch (error) {
+      if (error instanceof GithubReviewRequestTeamsWithdrawn) {
+        teams = false;
+      } else if (error instanceof GithubReviewRequestTeamsRefused) {
+        teams = false;
+        proven = false;
+        selection.unavailable();
+      } else throw error;
+    }
+    return readPage(after, false);
+  };
+  for (let page = 0; page < PAGES_MAX; page++) {
+    if (!teams) proven = false;
+    const data = await read();
+    if (!teams) proven = false;
     const id = repositoryOf(data, target);
     if (repositoryNodeId === undefined) repositoryNodeId = id;
     else if (id !== repositoryNodeId)
@@ -350,16 +497,29 @@ export async function collectGithubReviewRequests(
       list.nodes.length !== Math.min(PULL_PAGE_SIZE, total - pulls.length)
     )
       throw refuse();
+    let hid = false;
     for (const item of list.nodes) {
-      const { nodeId, ...pull } = pullOf(item, requestIds);
+      const { nodeId, ...pull } = pullOf(item, requestIds, teams);
       if (pullIds.has(nodeId) || numbers.has(pull.number)) throw refuse();
       pullIds.add(nodeId);
       numbers.add(pull.number);
       pulls.push(pull);
+      hid ||= pull.requests.some(({ reviewer }) => reviewer.kind === "hidden");
     }
     const more = pulls.length < total;
     if (info.hasNextPage !== more) throw refuse();
-    if (!more) return { repositoryNodeId, pulls };
+    // A whole page with Team fields hid a reviewer: its direct evidence
+    // stands, the rest goes without them, once the caller agrees.
+    if (teams && hid) {
+      teams = false;
+      proven = false;
+      selection.unavailable();
+    }
+    if (!more) {
+      const scan = { repositoryNodeId, pulls };
+      if (proven) TEAM_SCANS.add(scan);
+      return scan;
+    }
     const cursor = info.endCursor;
     if (
       typeof cursor !== "string" ||
@@ -447,11 +607,13 @@ interface GithubReviewRequestMatch {
  * The review requests of `scan` that ask `viewer`: a User request by the
  * viewer's numeric account ID unless the choice is teams only, a Team
  * request by a team the membership holds unless the choice is me only;
- * never a Bot or Mannequin, never a User by a team's ID or a Team by the
- * viewer's. Pull requests with at least one match, ascending by number,
- * each with its matching request IDs in code unit order. A viewer without
- * a positive account ID, or a team choice without a membership this module
- * made, throws before anything is matched.
+ * never a Bot, Mannequin or unidentified reviewer, never a User by a
+ * team's ID or a Team by the viewer's. Pull requests with at least one
+ * match, ascending by number, each with its matching request IDs in code
+ * unit order. A viewer without a positive account ID, or a team choice
+ * without a membership this module made or on a scan that cannot prove one
+ * ({@link githubReviewRequestScanHasTeams}), even an empty one, throws
+ * before anything is matched.
  */
 export function githubReviewRequestMatches(
   scan: GithubReviewRequestScan,
@@ -462,6 +624,10 @@ export function githubReviewRequestMatches(
   const membership = viewer.recipient === "me" ? undefined : viewer.membership;
   if (viewer.recipient !== "me" && !(membership instanceof TeamMembership))
     throw new TypeError("A team review request choice needs its membership.");
+  if (viewer.recipient !== "me" && !TEAM_SCANS.has(scan))
+    throw new TypeError(
+      "A team review request choice needs a scan read with Team fields.",
+    );
   const qualifies = ({ reviewer }: GithubReviewRequest): boolean =>
     reviewer.kind === "user"
       ? viewer.recipient !== "teams" && reviewer.id === viewer.accountId

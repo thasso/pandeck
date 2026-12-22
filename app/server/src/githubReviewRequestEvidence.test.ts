@@ -6,7 +6,7 @@
  * opaque to its holder. Users and Teams are told apart by type, never by a
  * shared number. Synthetic answers only.
  */
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   GITHUB_REVIEW_REQUESTS,
   GithubReviewRequestRefusal,
@@ -782,4 +782,258 @@ test("matching orders by number, then request ID, whatever GitHub's order; a tea
   expect(() =>
     githubReviewRequestMatches(scan, { recipient: "me", accountId: 0 }),
   ).toThrow(TypeError);
+});
+
+/* ------------------------- team detail unavailable ------------------------ */
+
+/**
+ * A fake repository answering both scan documents: `make` builds pull
+ * request `number` for a page read with Team fields (`teams`) or without.
+ * Records every `[after, teams]` it is asked with.
+ */
+function documents(
+  total: number,
+  make: (number: number, teams: boolean) => Node,
+) {
+  const asked: [string | null, unknown][] = [];
+  const readPage = async (after: string | null, teams?: unknown) => {
+    asked.push([after, teams]);
+    const data = await repository(total, (number) =>
+      make(number, teams === true),
+    ).readPage(after);
+    return data;
+  };
+  return { asked, readPage };
+}
+
+/** Whether a read resolved, and to what, or which refusal it threw. */
+const outcome = (promise: Promise<unknown>) =>
+  promise.then(
+    (value) => ({ value }),
+    (error: unknown) => ({
+      error:
+        error instanceof GithubReviewRequestRefusal
+          ? error.kind
+          : error instanceof Error
+            ? error.message
+            : String(error),
+    }),
+  );
+
+const directOnly = () => ({
+  teams: () => false,
+  unavailable: () => {
+    throw new Error("unavailable must not be called");
+  },
+});
+
+test("U8: a Me scan reads every page without Team fields; an explicit null is an unidentified reviewer, a bare Team type a known non-user, a User still needs its ID", async () => {
+  const repo = documents(150, (number, teams) =>
+    teams
+      ? pull(number, [request(`RR_${number}`, team(7))])
+      : number === 2
+        ? pull(number, [request("RR_2", user(42)), request("RR_2n", null)])
+        : number === 120
+          ? pull(number, [request("RR_draft", user(42))], { isDraft: true })
+          : number === 5
+            ? pull(number, [request("RR_5", { __typename: "Team" })])
+            : pull(number),
+  );
+  const result = await outcome(
+    collectGithubReviewRequests(repo.readPage, target, directOnly()),
+  );
+  expect(repo.asked).toEqual([
+    [null, false],
+    ["c1", false],
+  ]);
+  expect(result).toHaveProperty("value");
+  const scan = (result as { value: GithubReviewRequestScan }).value;
+  expect(scan.pulls[1]).toEqual({
+    number: 2,
+    requests: [
+      { id: "RR_2", reviewer: { kind: "user", id: 42 } },
+      { id: "RR_2n", reviewer: { kind: "hidden" } },
+    ],
+  });
+  expect(scan.pulls[4]).toEqual({
+    number: 5,
+    requests: [{ id: "RR_5", reviewer: { kind: "other" } }],
+  });
+  expect(
+    githubReviewRequestMatches(scan, { recipient: "me", accountId: 42 }),
+  ).toEqual([
+    { number: 2, requestIds: ["RR_2"] },
+    { number: 120, requestIds: ["RR_draft"] },
+  ]);
+});
+
+test("U8: without Team fields, null is the only unidentified reviewer; anything missing, malformed or contradicting the document still refuses", async () => {
+  const scanOf = (reviewer: unknown, key = true) =>
+    outcome(
+      collectGithubReviewRequests(
+        documents(1, (number) =>
+          pull(number, [key ? request("RR_1", reviewer) : { id: "RR_1" }]),
+        ).readPage,
+        target,
+        directOnly(),
+      ),
+    );
+  const refused: [string, unknown, boolean?][] = [
+    ["missing reviewer", undefined, false],
+    ["no type", {}],
+    ["no type with an ID", { databaseId: 7 }],
+    ["unknown type", { __typename: "Organization" }],
+    ["User without an ID", { __typename: "User" }],
+    ["User with ID 0", user(0)],
+    ["Team with an ID not asked for", team(7)],
+    ["Team with a null ID", team(null)],
+    ["Bot with an ID", { __typename: "Bot", databaseId: 7 }],
+  ];
+  for (const [name, reviewer, key] of refused)
+    expect([name, await scanOf(reviewer, key)]).toEqual([
+      name,
+      { error: "evidence" },
+    ]);
+  expect(await scanOf(null)).toEqual({
+    value: {
+      repositoryNodeId: REPO_ID,
+      pulls: [
+        { number: 1, requests: [{ id: "RR_1", reviewer: { kind: "hidden" } }] },
+      ],
+    },
+  });
+});
+
+test("U8: a team scan that meets a hidden reviewer keeps that page's direct evidence, reports once and reads on without Team fields; the scan never proves a team choice", async () => {
+  const unavailable = vi.fn();
+  const repo = documents(250, (number, teams) =>
+    number === 2
+      ? pull(number, [request("RR_2", user(42))])
+      : number === 5 && teams
+        ? pull(number, [request("RR_5", team(7))])
+        : number === 9
+          ? pull(number, [request("RR_9", null)])
+          : number === 150 && !teams
+            ? pull(number, [request("RR_150", { __typename: "Team" })])
+            : number === 220
+              ? pull(number, [request("RR_220", user(42))])
+              : pull(number),
+  );
+  const result = await outcome(
+    collectGithubReviewRequests(repo.readPage, target, {
+      teams: () => true,
+      unavailable,
+    }),
+  );
+  expect(repo.asked).toEqual([
+    [null, true],
+    ["c1", false],
+    ["c2", false],
+  ]);
+  expect(unavailable).toHaveBeenCalledTimes(1);
+  const scan = (result as { value: GithubReviewRequestScan }).value;
+  expect(scan.pulls[8]).toEqual({
+    number: 9,
+    requests: [{ id: "RR_9", reviewer: { kind: "hidden" } }],
+  });
+  expect(
+    githubReviewRequestMatches(scan, { recipient: "me", accountId: 42 }),
+  ).toEqual([
+    { number: 2, requestIds: ["RR_2"] },
+    { number: 220, requestIds: ["RR_220"] },
+  ]);
+  const membership = githubTeamMembershipOf(200, [{ id: 7 }], false);
+  for (const recipient of ["teams", "both"] as const)
+    expect(() =>
+      githubReviewRequestMatches(scan, {
+        recipient,
+        accountId: 42,
+        membership,
+      }),
+    ).toThrow(TypeError);
+});
+
+test("U8: a hidden reviewer's report may end the scan: its throw arrives unchanged and no later page is read", async () => {
+  const stop = new Error("no Me demand left");
+  const repo = documents(250, (number) =>
+    number === 150 ? pull(number, [request("RR_150", null)]) : pull(number),
+  );
+  const result = await collectGithubReviewRequests(repo.readPage, target, {
+    teams: () => true,
+    unavailable: () => {
+      throw stop;
+    },
+  }).catch((error: unknown) => error);
+  expect(result).toBe(stop);
+  expect(repo.asked).toEqual([
+    [null, true],
+    ["c1", true],
+  ]);
+});
+
+test("U8: team demand gone between pages turns the rest direct without a report; direct-only evidence never proves a team choice, not even an empty scan", async () => {
+  let teams = true;
+  const repo = documents(250, (number, full) =>
+    number === 5 && full
+      ? pull(number, [request("RR_5", team(7))])
+      : pull(number),
+  );
+  const readPage = async (after: string | null, full?: unknown) => {
+    const data = await repo.readPage(after, full);
+    teams = false;
+    return data;
+  };
+  const unavailable = vi.fn();
+  const scan = (
+    (await outcome(
+      collectGithubReviewRequests(readPage, target, {
+        teams: () => teams,
+        unavailable,
+      }),
+    )) as { value: GithubReviewRequestScan }
+  ).value;
+  expect(repo.asked).toEqual([
+    [null, true],
+    ["c1", false],
+    ["c2", false],
+  ]);
+  expect(unavailable).not.toHaveBeenCalled();
+  const membership = githubTeamMembershipOf(200, [{ id: 7 }], false);
+  expect(() =>
+    githubReviewRequestMatches(scan, {
+      recipient: "teams",
+      accountId: 42,
+      membership,
+    }),
+  ).toThrow(TypeError);
+
+  const empty = documents(0, () => pull(0));
+  const nothing = (
+    (await outcome(
+      collectGithubReviewRequests(empty.readPage, target, directOnly()),
+    )) as { value: GithubReviewRequestScan }
+  ).value;
+  expect(nothing).toEqual({ repositoryNodeId: REPO_ID, pulls: [] });
+  for (const recipient of ["teams", "both"] as const)
+    expect(() =>
+      githubReviewRequestMatches(nothing, {
+        recipient,
+        accountId: 42,
+        membership,
+      }),
+    ).toThrow(TypeError);
+  // A whole scan with Team fields proves a team choice, even an empty one.
+  const full = documents(0, () => pull(0));
+  const proven = await collectGithubReviewRequests(full.readPage, target, {
+    teams: () => true,
+    unavailable,
+  });
+  expect(full.asked).toEqual([[null, true]]);
+  expect(
+    githubReviewRequestMatches(proven, {
+      recipient: "teams",
+      accountId: 42,
+      membership,
+    }),
+  ).toEqual([]);
 });

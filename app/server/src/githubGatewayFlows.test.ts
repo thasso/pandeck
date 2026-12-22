@@ -291,9 +291,18 @@ function issueComments(variables: Record<string, unknown>) {
   };
 }
 
+/** The review request scan without Team fields, as a Me Watch sends it. */
+const DIRECT_REVIEW_REQUESTS = GITHUB_REVIEW_REQUESTS.replace(
+  " ... on Team{databaseId}",
+  "",
+);
+/** Every review request scan document upstream answered, in order. */
+const reviewRequestDocs: string[] = [];
+
 /**
  * A review request Watch's repository preview and scan pages: 101 open
- * pull requests over two pages; the first asks User 7, Team 7 and a Bot.
+ * pull requests over two pages; the first asks User 7, Team 7 and a Bot
+ * (Team 7 by its type alone without Team fields).
  */
 function reviewRequests(query: string, variables: Record<string, unknown>) {
   const repository = {
@@ -302,6 +311,7 @@ function reviewRequests(query: string, variables: Record<string, unknown>) {
   };
   if (query === GITHUB_REVIEW_REQUEST_REPOSITORY)
     return { data: { repository } };
+  reviewRequestDocs.push(query === DIRECT_REVIEW_REQUESTS ? "direct" : "full");
   const from = variables.after === null ? 0 : 100;
   const count = from === 0 ? 100 : 1;
   return {
@@ -320,7 +330,9 @@ function reviewRequests(query: string, variables: Record<string, unknown>) {
               number === 1
                 ? [
                     { __typename: "User", databaseId: 7 },
-                    { __typename: "Team", databaseId: 7 },
+                    query === DIRECT_REVIEW_REQUESTS
+                      ? { __typename: "Team" }
+                      : { __typename: "Team", databaseId: 7 },
                     { __typename: "Bot" },
                   ].map((requestedReviewer, k) => ({
                     id: `RR_${k}`,
@@ -347,7 +359,8 @@ function reviewRequests(query: string, variables: Record<string, unknown>) {
 function graphqlQuery(query: string, variables: Record<string, unknown>) {
   if (
     query === GITHUB_REVIEW_REQUEST_REPOSITORY ||
-    query === GITHUB_REVIEW_REQUESTS
+    query === GITHUB_REVIEW_REQUESTS ||
+    query === DIRECT_REVIEW_REQUESTS
   )
     return reviewRequests(query, variables);
   if (query === PULL_REQUEST_COMMENTS) return generalComments(variables);
@@ -1466,6 +1479,44 @@ test("review request Watch: the repository preview, the scan pages and the team 
       { id: "graphql.query", path: "/graphql", pat },
       { id: "graphql.query", path: "/graphql", pat },
       { id: "user.teams", path: "/user/teams", pat },
+    ]),
+  );
+});
+
+test("U8 review request Watch: a Me scan's team-free pages pass the real edge on both routes as ordinary repository reads, a Team known only by its type", async () => {
+  sent.length = 0;
+  reviewRequestDocs.length = 0;
+  for (const [owner, repo] of [
+    ["acme", "web"],
+    ["gamma", "app"],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    const unavailable = () => {
+      throw new Error("No team detail was asked for.");
+    };
+    const scan = await (
+      githubReviewRequests as (
+        ...args: unknown[]
+      ) => ReturnType<typeof githubReviewRequests>
+    )(config, { owner, repo, repositoryNodeId: "R_kgDOFlows" }, options, {
+      teams: () => false,
+      unavailable,
+    });
+    expect(scan.pulls[0]!.requests.map((request) => request.reviewer)).toEqual([
+      { kind: "user", id: 7 },
+      { kind: "other" },
+      { kind: "other" },
+    ]);
+  }
+  expect(reviewRequestDocs).toEqual(["direct", "direct", "direct", "direct"]);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
     ]),
   );
 });

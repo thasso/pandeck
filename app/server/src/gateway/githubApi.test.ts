@@ -634,10 +634,22 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
     "graphql.query",
     gql(GITHUB_REVIEW_REQUEST_REPOSITORY, { owner: OWNER, name: REPO }),
   ],
-  ...[null, "Y3Vyc29yOnYyOpK5", "c".repeat(512)].map(
-    (after): [string, Request] => [
-      "graphql.query",
-      gql(GITHUB_REVIEW_REQUESTS, { owner: OWNER, name: REPO, after }),
+  ...[null, "Y3Vyc29yOnYyOpK5", "c".repeat(512)].flatMap(
+    (after): [string, Request][] => [
+      [
+        "graphql.query",
+        gql(GITHUB_REVIEW_REQUESTS, { owner: OWNER, name: REPO, after }),
+      ],
+      // A Me scan, and a team scan's re-read once GitHub refused its Team
+      // fields, send the same document without them.
+      [
+        "graphql.query",
+        gql(GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", ""), {
+          owner: OWNER,
+          name: REPO,
+          after,
+        }),
+      ],
     ],
   ),
 ];

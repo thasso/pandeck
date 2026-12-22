@@ -1243,6 +1243,34 @@ export async function readIssueText(
 }
 
 /**
+ * The {@link GithubGraphqlError} of an answer's nonempty `errors` list: its
+ * nonempty text messages as reasons, complete only when every error had
+ * one. The one reading of an `errors` list for every GraphQL caller.
+ */
+export function githubGraphqlAnswerError(
+  errors: readonly unknown[],
+  principal?: string,
+): GithubGraphqlError {
+  const messages = errors.map((item) =>
+    item && typeof item === "object" && "message" in item
+      ? (item as { message?: unknown }).message
+      : undefined,
+  );
+  const texts = messages.filter(
+    (message): message is string =>
+      typeof message === "string" && message.length > 0,
+  );
+  return new GithubGraphqlError(
+    `GitHub GraphQL query failed: ${texts.join("; ") || "unspecified error"}`,
+    texts,
+    {
+      complete: texts.length === errors.length,
+      ...(principal !== undefined ? { principal } : {}),
+    },
+  );
+}
+
+/**
  * One GraphQL query. Its cost is drawn from the SEPARATE GraphQL budget (points,
  * usually 1 per query) rather than the REST one, which is why the background
  * polling paths batch many per-row REST reads into one of these.
@@ -1264,23 +1292,8 @@ export async function githubGraphql<T>(
     body: { query, variables },
     ...(signal !== undefined ? { signal } : {}),
   });
-  if (Array.isArray(res.data.errors) && res.data.errors.length > 0) {
-    const errors: unknown[] = res.data.errors;
-    const messages = errors.map((item) =>
-      item && typeof item === "object" && "message" in item
-        ? (item as { message?: unknown }).message
-        : undefined,
-    );
-    const texts = messages.filter(
-      (message): message is string =>
-        typeof message === "string" && message.length > 0,
-    );
-    throw new GithubGraphqlError(
-      `GitHub GraphQL query failed: ${texts.join("; ") || "unspecified error"}`,
-      texts,
-      { complete: texts.length === errors.length, principal: res.principal },
-    );
-  }
+  if (Array.isArray(res.data.errors) && res.data.errors.length > 0)
+    throw githubGraphqlAnswerError(res.data.errors, res.principal);
   if (!res.data.data)
     throw new GithubGraphqlError("GitHub GraphQL query returned no data.", [], {
       principal: res.principal,
