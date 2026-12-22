@@ -31,7 +31,6 @@ import {
   type ApprovalBody,
   type ApprovalCard,
   type ApprovalResolutionEdits,
-  CLAUDE_SDK_PROVIDER,
   HARNESSES,
   harnessForModelProvider,
   type ModelOption,
@@ -53,10 +52,8 @@ import { sessionStore, type SessionMeta } from "./db/sessionStore.ts";
 import { sourceRequiresEnterprise } from "./sessionEnterprise.ts";
 import { errorText } from "./errors.ts";
 import { getProject } from "./projectRegistry.ts";
-import {
-  piModelForAccount,
-  storedSessionModelOption,
-} from "./harnesses/models.ts";
+import { piModelForAccount } from "./harnesses/models.ts";
+import { prepareNamedRuntime } from "./harnesses/runtimeSession.ts";
 import {
   admitDirectPeerTurns,
   directPeerTurnCapOf,
@@ -156,7 +153,7 @@ interface SpawnFallbackRuntime {
  * The proposer's own runtime, or nothing when its row cannot supply one.
  *
  * A claude-sdk session persists its provider as the account family `claude`,
- * while the model pickers speak {@link CLAUDE_SDK_PROVIDER} — so the harness,
+ * while the model pickers speak `claude-sdk` — so the harness,
  * not the stored string, is what identifies that family here.
  */
 export function fallbackRuntimeOf(
@@ -1042,36 +1039,17 @@ async function spawnOne(
     ...(worktree ? { worktree: { id: worktree.id, path: worktree.path } } : {}),
     ...(agent ? { agent } : {}),
   };
-  let spec: NewSession;
-  let windowModel: { provider: string; contextWindow?: number };
-  if (item.provider === CLAUDE_SDK_PROVIDER) {
-    windowModel = storedSessionModelOption(
-      harnessForModelProvider(item.provider),
-      item.provider,
-      item.modelId,
-    ) ?? { provider: item.provider };
-    spec = {
-      harness: "claude-sdk",
-      id: deps.newSessionId(),
-      modelId: item.modelId,
-      ...start,
-    };
-  } else {
-    const model = await deps.findPiModel(
-      item.credentialProfileId,
-      item.provider,
-      item.modelId,
+  const preparation = prepareNamedRuntime(start, item, deps);
+  const needsLookup = preparation instanceof Promise;
+  const prepared = needsLookup ? await preparation : preparation;
+  if (!prepared)
+    throw new Error(
+      `${item.provider}/${item.modelId} is no longer available on this account.`,
     );
-    if (!model)
-      throw new Error(
-        `${item.provider}/${item.modelId} is no longer available on this account.`,
-      );
-    spec = { harness: "pi", model, ...start };
-    windowModel = model;
-    // A definition deleted, re-pointed or edited during that lookup must not
-    // start as it was read before it.
-    if (agent) await assertAgentUnchanged(agent, item.title);
-  }
+  // A definition deleted, re-pointed or edited during lookup must not start
+  // as it was read before it. Synchronous preparation introduces no such gap.
+  if (needsLookup && agent) await assertAgentUnchanged(agent, item.title);
+  let { spec } = prepared;
   // A card-approved row: the role read last, on the runtime the user approved.
   if (!options.currentRuntime && item.agent !== undefined)
     spec = { ...spec, ...(await approvedAgentOf(item)) };
@@ -1088,7 +1066,7 @@ async function spawnOne(
     const requested = options.rowWindow ?? definitionWindow;
     if (requested !== undefined) {
       item.compactionWindow = decideWindow(
-        windowModel,
+        prepared.windowModel,
         requested,
         options.rowWindow !== undefined ? "row" : "definition",
         "refuse",

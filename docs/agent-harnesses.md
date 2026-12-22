@@ -144,23 +144,22 @@ Four layers, each depending only on the ones below it:
    - `createSession` (`harnesses/create.ts`) is the one place that knows each
      engine's creation sequence; a caller names what the session starts with
      (`NewSession`: persona, model, account, cwd and worktree, prompt evidence,
-     title) and keeps its own admission and model resolution. It calls the
-     stores directly, never `hub.ts`. Every session it creates has its current
-     library skills frozen before its first query, whichever engine runs it. A
-     worktree named without its path runs where its edge resolves, the same for
-     both engines and as a reopen would: in its checkout when that is live, else
-     in the app CWD (a workflow coordinator planning a recovery). A Claude
-     session's id is checked against every other holder right before its
-     registration, with nothing awaited in between: with the disk scan for an id
-     the caller names (a client's, or spawn's and the workflow's minted ones),
-     from memory and the row for one it mints itself. A Claude id that already
-     holds a session reopens it: its stored settings win, while the worktree
-     link and title still apply. Callers keep resolving a pi model handle
-     themselves (`NewSession.model`), so each still branches on the engine for
-     that one step. Spawn reaches `create.ts` through a dynamic import, as it
-     does `hub.ts`, because `create.ts` → the Claude store → the tool catalog →
-     spawn closes a cycle; the worktree merge agent reaches it the same way it
-     reaches `hub.ts`.
+     title) and keeps its own admission. It calls the stores directly, never
+     `hub.ts`. Every session it creates has its current library skills frozen
+     before its first query, whichever engine runs it. A worktree named without
+     its path runs where its edge resolves, the same for both engines and as a
+     reopen would: in its checkout when that is live, else in the app CWD (a
+     workflow coordinator planning a recovery). A Claude session's id is checked
+     against every other holder right before its registration, with nothing
+     awaited in between: with the disk scan for an id the caller names (a
+     client's, or one minted for spawn, a workflow or a schedule), from memory
+     and the row for one it mints itself. A Claude id that already holds a
+     session reopens it: its stored settings win, while the worktree link and
+     title still apply. The session preparation ports resolve pi model handles
+     on the chosen account. Spawn reaches `create.ts` through a dynamic import,
+     as it does `hub.ts`, because `create.ts` → the Claude store → the tool
+     catalog → spawn closes a cycle; the worktree merge agent reaches it the
+     same way it reaches `hub.ts`.
    - `prepareFork` (`harnesses/fork.ts`) is what a fork asks of the engine that
      holds the parent. The client names OUR log entry; each engine translates it
      into its own native cut (Claude slices its transcript inclusively, pi
@@ -379,12 +378,22 @@ Four layers, each depending only on the ones below it:
    - `harnesses/availability.ts` says whether an existing session may be opened
      now (`existingSessionRefusal`): a Claude session waits on the Claude SDK
      setting, a pi session on its persona's availability.
-   - `harnesses/runtimeSession.ts` (`runtimeSessionSpec`) turns a runtime a
-     caller resolved as harness, provider and model id into the engine's
-     `NewSession`: Claude under a freshly minted id and its model id, pi on the
-     model handle its account resolves (none when the account cannot run it). A
-     scheduled new session builds its creation this way and reports a missing
-     model itself.
+   - `harnesses/runtimeSession.ts` prepares a `NewSession` for peer spawn,
+     workflow roles, the Personal Assistant, worktree merge agents and
+     schedules. Schedules use their frozen harness and model; other callers
+     derive the harness from the picker provider. Peers, workflow roles and
+     schedules name the Claude session id. The Personal Assistant and merge
+     agent let creation mint it. Of these paths, only the merge agent normalizes
+     the configured Claude model id to an alias and refuses a disabled Claude
+     integration at this step. Only the Personal Assistant uses the pi slot
+     lookup with helper fallback, including when a Claude slot reaches
+     preparation with the integration disabled. Every other pi lookup here is
+     exact. Claude preparation stays synchronous. Peer spawn rechecks admission
+     after any pending lookup, using the resolved handle or curated option for
+     its creation window. Callers still choose the account and placement and
+     report a missing model. First send, handoff, fork, draft and
+     existing-session flows keep their own preparation; one-shots still use
+     `runOneShot`.
    - `harnesses/handoffSession.ts` (`handoffEngine`) is what a review handoff
      asks of the engine it opens a new session on: whether the persona needs the
      existing-session guard, and the account and model checks before
@@ -450,8 +459,9 @@ session's compaction window (`compactionWindow`, see `compaction-window.md`).
 Its optional `defaultModel` supplies the creation default when no model was
 selected: Claude declares `claude-sdk/sonnet`; otherwise admission uses
 `DEFAULT_HELPER_MODEL`. Callers read this capability rather than branch on a
-harness id. `harnessForModelProvider` names a model's harness. Accounts are not
-a harness fact: an account kind names its harness in `ACCOUNT_KINDS`, and which
+harness id. `harnessForModelProvider` looks up fixed picker providers in that
+same table and defaults absent or upstream providers to pi. Accounts are not a
+harness fact: an account kind names its harness in `ACCOUNT_KINDS`, and which
 account runs a model is `accountServesModel` (`docs/account-routing.md` "Account
 kinds"). Further capabilities join the table when a later step needs them.
 
@@ -477,7 +487,9 @@ kinds"). Further capabilities join the table when a later step needs them.
   strings never count. It does not cover the web client, which reaches no engine
   and reads the shared `HARNESSES` helpers, or scripts outside the server source
   such as `scripts/bun-runtime-probe.mjs`, which imports `piSdk/models.ts` on
-  purpose to probe the packaged runtime.
+  purpose to probe the packaged runtime. The scan also checks that the five
+  callers of `runtimeSession.ts` do not construct specs with a literal harness
+  id.
 - The pins in that test only shrink. A change that removes an engine import or a
   comparison deletes its entry in the same change, and a measurement module that
   needs neither any more leaves `MEASUREMENT_MODULES`; the test fails on a stale

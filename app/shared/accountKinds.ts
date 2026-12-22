@@ -9,7 +9,11 @@
  * {@link accountServesModel}: an OpenAI-compatible model runs only on the one
  * account whose id is its pi provider id.
  */
-import { CLAUDE_SDK_PROVIDER, type Harness } from "./harnesses.ts";
+import {
+  CLAUDE_SDK_PROVIDER,
+  harnessForModelProvider,
+  type Harness,
+} from "./harnesses.ts";
 import type { CredentialProfileProvider } from "./protocol.ts";
 
 /**
@@ -142,9 +146,16 @@ export function accountServesModel(
   if (account.provider === "openai-compatible") return false;
   return (
     ACCOUNT_KINDS[account.provider].harness ===
-    (modelProvider === CLAUDE_SDK_PROVIDER ? "claude-sdk" : "pi")
+    harnessForModelProvider(modelProvider)
   );
 }
+
+const DEFAULT_ACCOUNT_KIND: Readonly<
+  Record<Harness, CredentialProfileProvider>
+> = {
+  pi: "openai-codex",
+  "claude-sdk": "claude",
+};
 
 /**
  * The kind of account that serves a model of `modelProvider`, for labels,
@@ -157,7 +168,7 @@ export function accountKindForModelProvider(
 ): CredentialProfileProvider {
   if (isOpenAiCompatibleModelProvider(modelProvider))
     return OPENAI_COMPATIBLE_PROVIDER_ID;
-  return modelProvider === CLAUDE_SDK_PROVIDER ? "claude" : "openai-codex";
+  return DEFAULT_ACCOUNT_KIND[harnessForModelProvider(modelProvider)];
 }
 
 /**
@@ -168,10 +179,15 @@ export function piAccountServesModel(
   accountId: string,
   modelProvider: string,
 ): boolean {
-  return isOpenAiCompatibleModelProvider(accountId)
-    ? modelProvider === accountId
-    : !isOpenAiCompatibleModelProvider(modelProvider) &&
-        modelProvider !== CLAUDE_SDK_PROVIDER;
+  return accountServesModel(
+    {
+      id: accountId,
+      provider: isOpenAiCompatibleModelProvider(accountId)
+        ? OPENAI_COMPATIBLE_PROVIDER_ID
+        : "openai-codex",
+    },
+    modelProvider,
+  );
 }
 
 /**
