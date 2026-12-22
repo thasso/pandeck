@@ -85,7 +85,11 @@ let answer: (response: PullRequestInventoryResponse) => void = () => {};
 let answerPost: (response: Response) => void = () => {};
 let requests = 0;
 let posts = 0;
-const SYNC_IDLE = { automatic: true, refreshing: false, failed: false };
+const SYNC_IDLE: PullRequestInventoryResponse["sync"] = {
+  automatic: true,
+  refreshing: false,
+  failed: false,
+};
 const SYNC_OFF = { ...SYNC_IDLE, automatic: false };
 
 /**
@@ -105,6 +109,7 @@ function PullRequestRouteHarness({
   const detail = pullRequestDetailState(inventory.state, target);
   const providerRefresh = {
     notice: inventory.notice,
+    detail: inventory.noticeDetail,
     refreshing: inventory.refreshing,
     onRefresh: inventory.refresh,
   };
@@ -141,6 +146,7 @@ function PullRequestRouteHarness({
         onRefresh={inventory.refresh}
         refreshing={inventory.refreshing}
         inventoryNotice={inventory.notice}
+        inventoryNoticeDetail={inventory.noticeDetail}
         showInventoryStatus={dockOpen}
       />
     </>
@@ -256,6 +262,31 @@ describe("Pull Requests route load scenario", () => {
     expect(container!.textContent).not.toContain("No pull requests need you");
     expect(refreshButton()).toBeDefined();
     expect(posts).toBe(0);
+  });
+
+  it("says why a cold build failed when the server knows", async () => {
+    await render(<PullRequestRouteHarness active target={null} />);
+    await settleCold({
+      ...SYNC_IDLE,
+      failed: true,
+      failureReasons: ["The GitHub token lacks the read:org scope."],
+    });
+    expect(container!.textContent).toContain(
+      "Could not load pull requests from providers. The GitHub token lacks the read:org scope.",
+    );
+    expect(refreshButton()).toBeDefined();
+  });
+
+  it("shows what the lists could not read beside the rows, without a failure", async () => {
+    await render(<PullRequestRouteHarness active target={null} />);
+    const limitation =
+      "The GitHub token lacks the read:org scope, so review requests to your teams are not shown.";
+    await settle(ITEMS, { ...SYNC_IDLE, limitations: [limitation] });
+    expect(container!.textContent).toContain(limitation);
+    expect(container!.textContent).not.toContain("Could not");
+    expect(container!.querySelectorAll("[data-pull-request-row]")).toHaveLength(
+      2,
+    );
   });
 
   it("does not spin or claim empty when an enabled server has no build running", async () => {

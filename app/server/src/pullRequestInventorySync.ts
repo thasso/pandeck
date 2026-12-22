@@ -79,6 +79,10 @@ let operations = defaultOperations;
 let inFlight: Promise<PullRequestInventoryResponse> | undefined;
 let explicitRefresh: Promise<PullRequestInventoryResponse> | undefined;
 let lastRefreshFailed = false;
+/** Why the last refresh failed, for the client while it stays failed. */
+let lastFailureReasons: string[] = [];
+/** What the last completed build's lists could not read. */
+let lastLimitations: string[] = [];
 let timer: ReturnType<typeof setTimeout> | undefined;
 let started = false;
 let consecutiveFailures = 0;
@@ -100,6 +104,10 @@ function inventoryAnswer(
     automatic: BACKGROUND_PR_SYNC_ENABLED || started,
     refreshing,
     failed: lastRefreshFailed,
+    ...(lastRefreshFailed && lastFailureReasons.length
+      ? { failureReasons: lastFailureReasons }
+      : {}),
+    ...(lastLimitations.length ? { limitations: lastLimitations } : {}),
   };
   return snapshot
     ? { ...pullRequestInventoryResponse(snapshot), sync }
@@ -127,6 +135,8 @@ export function refreshPullRequestInventorySnapshot(): Promise<PullRequestInvent
       (err) => {
         consecutiveFailures += 1;
         lastRefreshFailed = true;
+        lastFailureReasons =
+          err instanceof InventoryRefreshFailure ? err.reasons : [];
         throw err;
       },
     )
@@ -166,6 +176,7 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
     // its late answer put an open PR or old local join back into the snapshot.
     if (startedAtEpoch !== epoch) continue;
 
+    lastLimitations = build.limitations;
     const snapshot = mergePullRequestInventoryBuild(
       operations.read(),
       build,
@@ -173,7 +184,22 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
     );
     operations.write(snapshot);
     lastRefreshFailed = build.failedProjectIds.length > 0;
+    lastFailureReasons = build.failureReasons;
     return inventoryAnswer(snapshot, false);
+  }
+}
+
+/**
+ * A whole refresh failed for causes the user can be told: `reasons` are
+ * fixed sentences (`gitHostingFailureReason.ts`), never provider text.
+ */
+class InventoryRefreshFailure extends Error {
+  constructor(
+    message: string,
+    readonly reasons: string[],
+  ) {
+    super(message);
+    this.name = "InventoryRefreshFailure";
   }
 }
 
@@ -202,8 +228,9 @@ async function withDeadline<T>(
     timer = setTimeout(
       () =>
         reject(
-          new Error(
+          new InventoryRefreshFailure(
             `Pull request inventory refresh timed out after ${timeoutMs} ms.`,
+            ["The providers took too long to answer."],
           ),
         ),
       timeoutMs,
@@ -262,7 +289,10 @@ export function mergePullRequestInventoryBuild(
     Object.keys(projects).length === 0 &&
     failed.size === build.projectIds.length
   )
-    throw new Error("No pull request provider answered the inventory refresh.");
+    throw new InventoryRefreshFailure(
+      "No pull request provider answered the inventory refresh.",
+      build.failureReasons,
+    );
 
   return { version: 1, builtAt, projects };
 }
@@ -561,6 +591,8 @@ export function resetPullRequestInventorySyncForTests(): void {
   inFlight = undefined;
   explicitRefresh = undefined;
   lastRefreshFailed = false;
+  lastFailureReasons = [];
+  lastLimitations = [];
   runningBuild = undefined;
   epoch = 0;
   consecutiveFailures = 0;

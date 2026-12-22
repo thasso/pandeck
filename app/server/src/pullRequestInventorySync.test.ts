@@ -54,6 +54,8 @@ const emptyBuild = () => ({
   items: [],
   projectIds: [],
   failedProjectIds: [],
+  failureReasons: [],
+  limitations: [],
   unknownStateWorktreeIds: [],
 });
 
@@ -327,7 +329,12 @@ test("a refresh deadline releases a build that never settles", async () => {
       status: "cold",
       items: [],
       fetchedAt: null,
-      sync: { automatic: false, refreshing: false, failed: true },
+      sync: {
+        automatic: false,
+        refreshing: false,
+        failed: true,
+        failureReasons: ["The providers took too long to answer."],
+      },
     });
   } finally {
     vi.useRealTimers();
@@ -342,6 +349,7 @@ test("cold failure recovers to an authoritative empty snapshot on explicit retry
       ...emptyBuild(),
       projectIds: ["pa"],
       failedProjectIds: ["pa"],
+      failureReasons: ["The GitHub token lacks the read:org scope."],
     })
     .mockResolvedValueOnce({ ...emptyBuild(), projectIds: ["pa"] });
   setPullRequestInventorySyncOperationsForTests({
@@ -358,6 +366,10 @@ test("cold failure recovers to an authoritative empty snapshot on explicit retry
   );
   assert.equal(readPullRequestInventory().status, "cold");
   assert.equal(readPullRequestInventory().sync.failed, true);
+  // The cold answer says why, so the client need not show a bare failure.
+  assert.deepEqual(readPullRequestInventory().sync.failureReasons, [
+    "The GitHub token lacks the read:org scope.",
+  ]);
 
   await refreshPullRequestInventoryNow();
   assert.deepEqual(readPullRequestInventory(), {
@@ -388,6 +400,62 @@ test("the deployment gate disables the timer and unsolicited refresh requests", 
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("a partial failure says why, and a limitation rides along until it clears", async () => {
+  let snapshot: PullRequestInventorySnapshot | null = null;
+  const limitation = "Team review requests are not shown.";
+  const build = vi
+    .fn<PullRequestInventorySyncOperations["build"]>()
+    .mockResolvedValueOnce({
+      ...emptyBuild(),
+      items: [item("beta", 1)],
+      projectIds: ["alpha", "beta"],
+      failedProjectIds: ["alpha"],
+      failureReasons: ["GitHub is not answering (HTTP 502)."],
+      limitations: [limitation],
+    })
+    .mockResolvedValueOnce({
+      ...emptyBuild(),
+      items: [item("beta", 1)],
+      projectIds: ["alpha", "beta"],
+      limitations: [limitation],
+    })
+    .mockResolvedValueOnce({
+      ...emptyBuild(),
+      items: [item("beta", 1)],
+      projectIds: ["alpha", "beta"],
+    });
+  setPullRequestInventorySyncOperationsForTests({
+    build,
+    read: () => snapshot,
+    write: (next) => {
+      snapshot = next;
+    },
+    now: () => 300,
+  });
+
+  await refreshPullRequestInventoryNow();
+  assert.deepEqual(readPullRequestInventory().sync, {
+    automatic: false,
+    refreshing: false,
+    failed: true,
+    failureReasons: ["GitHub is not answering (HTTP 502)."],
+    limitations: [limitation],
+  });
+  await refreshPullRequestInventoryNow();
+  assert.deepEqual(readPullRequestInventory().sync, {
+    automatic: false,
+    refreshing: false,
+    failed: false,
+    limitations: [limitation],
+  });
+  await refreshPullRequestInventoryNow();
+  assert.deepEqual(readPullRequestInventory().sync, {
+    automatic: false,
+    refreshing: false,
+    failed: false,
+  });
 });
 
 test("one failed project does not slow healthy projects below the normal cadence", async () => {

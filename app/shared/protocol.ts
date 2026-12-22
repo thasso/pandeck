@@ -6406,6 +6406,18 @@ export type PullRequestInventoryResponse = {
     refreshing: boolean;
     /** The last completed refresh failed in whole or in part. */
     failed: boolean;
+    /**
+     * Why it failed, while {@link failed}: distinct short sentences the user
+     * can act on (e.g. a token missing a scope), never provider text. Absent
+     * or empty = no cause is known.
+     */
+    failureReasons?: string[];
+    /**
+     * What the last refresh's answered lists could not read, as distinct
+     * sentences (e.g. team review requests without GitHub's `read:org`); the
+     * facts themselves are reported unknown on each item. Absent = none.
+     */
+    limitations?: string[];
   };
 } & (
   | {
@@ -6601,8 +6613,16 @@ export interface PullRequestConversationResponse {
   createdAt?: number;
   /** Everyone assigned, by login. */
   assignees?: string[];
-  /** Pending review requests: users by login, teams by name. */
-  requestedReviewers?: { users: string[]; teams: string[] };
+  /**
+   * Pending review requests: users by login, teams by name. `unnamedTeams`
+   * counts team requests the provider would not name to this token (GitHub
+   * without the `read:org` scope); absent when every team is named.
+   */
+  requestedReviewers?: {
+    users: string[];
+    teams: string[];
+    unnamedTeams?: number;
+  };
   /** Comments and submitted reviews, oldest first. */
   timeline?: PullRequestTimelineEntry[];
   /** The provider holds more timeline entries than were read. */

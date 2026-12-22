@@ -2827,6 +2827,7 @@ export function PullRequestInspector({
   onRefresh,
   refreshing,
   inventoryNotice,
+  inventoryNoticeDetail,
   showInventoryStatus = true,
 }: {
   /** This pull request out of the app's inventory, including retained data. */
@@ -2842,6 +2843,7 @@ export function PullRequestInspector({
   /** That refresh is running. */
   refreshing: boolean;
   inventoryNotice?: PullRequestRefreshProps["notice"];
+  inventoryNoticeDetail?: PullRequestRefreshProps["detail"];
   /** The mobile dock owns inventory status only while it covers the page. */
   showInventoryStatus?: boolean;
 }) {
@@ -2894,7 +2896,12 @@ export function PullRequestInspector({
     >
       {showInventoryStatus ? (
         <PullRequestInventoryStatus
-          refresh={{ notice: inventoryNotice, refreshing, onRefresh }}
+          refresh={{
+            notice: inventoryNotice,
+            detail: inventoryNoticeDetail,
+            refreshing,
+            onRefresh,
+          }}
           hasSnapshot={data !== undefined}
           readError={error}
           onReload={onReload}

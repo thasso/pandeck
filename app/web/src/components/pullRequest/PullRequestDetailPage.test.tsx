@@ -364,6 +364,17 @@ describe("the status block", () => {
     });
   });
 
+  it("counts requested teams the provider would not name", () => {
+    const conversation: PullRequestConversationResponse = {
+      number: 7,
+      fetchedAt: 0,
+      body: "",
+      requestedReviewers: { users: ["ada"], teams: ["core"], unnamedTeams: 2 },
+    };
+    const text = render(pr(), {}, ready(conversation)).textContent;
+    expect(text).toContain("Reviewersada, @core, 2 unnamed teams");
+  });
+
   it("states an unread CI as unknown rather than as a pass", () => {
     expect(render(pr()).textContent).toContain("CI unknown");
   });

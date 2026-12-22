@@ -175,6 +175,11 @@ import {
 } from "./forgejoClient.ts";
 import { errorText } from "./errors.ts";
 import {
+  githubGraphqlWithTeams,
+  githubTeamFieldsRefused,
+  resetGithubTeamScopeForTests,
+} from "./githubTeamScope.ts";
+import {
   GITHUB_VIEWER_REVIEW_FIELDS,
   githubViewerReview,
   type GithubReviewConnection,
@@ -680,7 +685,18 @@ export interface GitHostingProvider {
    * or already reset; a provider without a metered budget leaves it out.
    */
   rateLimit?(): { remaining: number; resetAt: number } | null;
+  /**
+   * OPTIONAL: what `listOpenPullRequests` cannot read for this repository's
+   * credential, as one short sentence the user can act on; `undefined` when
+   * it reads everything. The facts it could not read are reported unknown
+   * on each pull request, never as "none".
+   */
+  openListLimitation?(): string | undefined;
 }
+
+/** {@link GitHostingProvider.openListLimitation} for a token without `read:org`. */
+const GITHUB_TEAM_SCOPE_LIMITATION =
+  "The GitHub token lacks the read:org scope, so review requests to your teams are not shown.";
 
 /** How a CI read ({@link GitHostingProvider.ciStatus}, `refChecks`) may be answered. */
 export interface CheckReadOptions {
@@ -701,7 +717,11 @@ interface ProviderPullRequestConversation {
   author?: string;
   createdAt?: number;
   assignees: string[];
-  requestedReviewers: { users: string[]; teams: string[] };
+  requestedReviewers: {
+    users: string[];
+    teams: string[];
+    unnamedTeams?: number;
+  };
   /** Oldest first. */
   timeline: PullRequestTimelineEntry[];
   timelineTruncated?: boolean;
@@ -770,16 +790,18 @@ interface GithubConversationPull {
 }
 
 /**
- * Team reviewers by `slug` only: reading a team's organization needs the
- * `read:org` scope, and one field the token may not read fails the whole
- * GraphQL query.
+ * Team reviewers by `slug` only, and only when `teams`: every Team field needs
+ * the `read:org` scope, and one field the token may not read fails the whole
+ * GraphQL query (`githubTeamScope.ts`).
  */
-const GITHUB_CONVERSATION_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+const githubConversationQuery = (
+  teams: boolean,
+) => `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       body createdAt headRefOid author { login }
       assignees(first: 20) { nodes { login } }
-      reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug } } } }
+      reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login }${teams ? " ... on Team { slug }" : ""} } } }
       comments(last: ${CONVERSATION_ENTRIES}) { totalCount nodes { databaseId author { login } body createdAt url } }
       reviews(last: ${CONVERSATION_ENTRIES}) { totalCount nodes { databaseId author { login } state body submittedAt url comments { totalCount } } }
       reviewThreads(last: ${CONVERSATION_THREADS}) { totalCount nodes { id isResolved isOutdated path line originalLine comments(first: ${THREAD_COMMENTS}) { totalCount nodes { databaseId author { login } body createdAt url diffHunk } } } }
@@ -801,14 +823,26 @@ async function githubPullRequestConversation(
   signal: AbortSignal,
   threadsOnly = false,
 ): Promise<ProviderPullRequestConversation> {
-  const data = await githubGraphql<{
+  type Answer = {
     repository?: { pullRequest?: GithubConversationPull | null } | null;
-  }>(
-    config,
-    threadsOnly ? GITHUB_THREADS_QUERY : GITHUB_CONVERSATION_QUERY,
-    { owner: ref.owner, name: ref.repo, number: prNumber },
-    signal,
-  );
+  };
+  const variables = { owner: ref.owner, name: ref.repo, number: prNumber };
+  const { data, teams: teamsRead } = threadsOnly
+    ? {
+        data: await githubGraphql<Answer>(
+          config,
+          GITHUB_THREADS_QUERY,
+          variables,
+          signal,
+        ),
+        teams: true,
+      }
+    : await githubGraphqlWithTeams<Answer>(
+        config,
+        githubConversationQuery,
+        variables,
+        signal,
+      );
   const pull = data.repository?.pullRequest;
   if (!pull) throw new Error(`Pull request #${prNumber} was not found.`);
   const timeline: PullRequestTimelineEntry[] = [];
@@ -831,12 +865,14 @@ async function githubPullRequestConversation(
   const { threads, threadsTotal } = githubReviewThreadsOf(pull.reviewThreads);
   const users: string[] = [];
   const teams: string[] = [];
+  let unnamedTeams = 0;
   for (const request of pull.reviewRequests?.nodes ?? []) {
     const reviewer = request?.requestedReviewer;
     if (reviewer?.__typename === "User" && reviewer.login)
       users.push(reviewer.login);
-    else if (reviewer?.__typename === "Team" && reviewer.slug)
+    else if (reviewer?.__typename === "Team" && teamsRead && reviewer.slug)
       teams.push(reviewer.slug);
+    else if (reviewer?.__typename === "Team" && !teamsRead) unnamedTeams += 1;
   }
   const entriesTotal =
     (pull.comments?.totalCount ?? 0) + (pull.reviews?.totalCount ?? 0);
@@ -848,7 +884,11 @@ async function githubPullRequestConversation(
     assignees: (pull.assignees?.nodes ?? [])
       .map((node) => node?.login)
       .filter((login): login is string => Boolean(login)),
-    requestedReviewers: { users, teams },
+    requestedReviewers: {
+      users,
+      teams,
+      ...(unnamedTeams > 0 ? { unnamedTeams } : {}),
+    },
     timeline,
     ...((pull.comments?.totalCount ?? 0) >
       (pull.comments?.nodes?.length ?? 0) ||
@@ -2196,36 +2236,44 @@ interface GithubOpenPull
   };
 }
 
-/** What the open list reads per pull request; a direct re-read reads the same. */
-const GITHUB_OPEN_PULL_FIELDS = `number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
+/**
+ * What the open list reads per pull request; a direct re-read reads the same.
+ * Without `teams`, a Team reviewer carries only its `__typename`
+ * (`githubTeamScope.ts`).
+ */
+function githubOpenPullFields(teams: boolean): string {
+  return `number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
         author { login }
         assignees(first: 20) { nodes { login } }
-        reviewRequests(first: 100) { totalCount nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug combinedSlug } } } }
+        reviewRequests(first: 100) { totalCount nodes { requestedReviewer { __typename ... on User { login }${teams ? " ... on Team { slug combinedSlug }" : ""} } } }
         ${GITHUB_REVIEW_FIELDS}
         ${GITHUB_VIEWER_REVIEW_FIELDS}
         commits(last: 1) { nodes { commit { oid ${GITHUB_ROLLUP_FIELDS} } } }`;
+}
 
-const GITHUB_OPEN_PULLS_QUERY = `query($owner: String!, $name: String!) {
+function githubOpenPullsQuery(teams: boolean): string {
+  return `query($owner: String!, $name: String!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: ${MAX_PULL_REQUESTS}, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
-        ${GITHUB_OPEN_PULL_FIELDS}
+        ${githubOpenPullFields(teams)}
       }
     }
   }
 }`;
+}
 
 /**
  * Specific pull requests by number, one alias each, in ONE request. Numbers
  * are validated positive integers before they are spliced in.
  */
-function githubPullsByNumberQuery(numbers: number[]): string {
+function githubPullsByNumberQuery(numbers: number[], teams: boolean): string {
   const aliases = numbers
     .map(
       (number) => `pr${number}: pullRequest(number: ${number}) {
         state
-        ${GITHUB_OPEN_PULL_FIELDS}
+        ${githubOpenPullFields(teams)}
       }`,
     )
     .join("\n    ");
@@ -2288,6 +2336,7 @@ export function resetGithubOpenPullAnnotationsForTests(): void {
   openPullAnnotations.clear();
   openPullAnnotationGenerations.clear();
   viewerTeamsCache.clear();
+  resetGithubTeamScopeForTests();
 }
 
 /** Pages of the REST reviewer list read before giving up as unknown. */
@@ -2390,14 +2439,14 @@ async function githubOpenPullRequests(
 ): Promise<HostedPullRequest[]> {
   const key = githubRepoKey(ref);
   const generation = openPullAnnotationGeneration(key);
-  const data = await githubGraphql<{
+  const { data, teams } = await githubGraphqlWithTeams<{
     viewer?: { login?: string };
     repository?: {
       pullRequests?: { nodes?: Array<GithubOpenPull | null> };
     } | null;
   }>(
     config,
-    GITHUB_OPEN_PULLS_QUERY,
+    githubOpenPullsQuery,
     { owner: ref.owner, name: ref.repo },
     signal,
   );
@@ -2420,7 +2469,7 @@ async function githubOpenPullRequests(
   }
   if (openPullAnnotationGeneration(key) === generation)
     openPullAnnotations.set(key, { at: Date.now(), byNumber });
-  return githubHostedPulls(config, ref, login, pulls, signal);
+  return githubHostedPulls(config, ref, login, pulls, teams, signal);
 }
 
 /**
@@ -2449,7 +2498,7 @@ async function githubPullRequestRechecks(
   const read = async (batch: number[]): Promise<void> => {
     const key = githubRepoKey(ref);
     const generation = openPullAnnotationGeneration(key);
-    const data = await githubGraphql<{
+    const { data, teams } = await githubGraphqlWithTeams<{
       viewer?: { login?: string };
       repository?: Record<
         string,
@@ -2457,7 +2506,7 @@ async function githubPullRequestRechecks(
       > | null;
     }>(
       config,
-      githubPullsByNumberQuery(batch),
+      (teams) => githubPullsByNumberQuery(batch, teams),
       { owner: ref.owner, name: ref.repo },
       signal,
     );
@@ -2470,7 +2519,14 @@ async function githubPullRequestRechecks(
       const pull = data.repository?.[`pr${number}`];
       return pull && pull.number === number ? [pull] : [];
     });
-    const hosted = await githubHostedPulls(config, ref, login, pulls, signal);
+    const hosted = await githubHostedPulls(
+      config,
+      ref,
+      login,
+      pulls,
+      teams,
+      signal,
+    );
     const annotations = new Map<number, OpenPullRequestAnnotation>();
     pulls.forEach((pull, index) => {
       const state = recheckState(pull.state, undefined);
@@ -2601,12 +2657,40 @@ function githubOpenPullAnnotation(
   };
 }
 
+/**
+ * Your teams among this pull request's requested reviewer teams, or
+ * `undefined` = unknown: your membership could not be read, or a team was
+ * requested that the answer does not name (`teamsRead` false: the token lacks
+ * `read:org`, `githubTeamScope.ts`). A pull request with no team request at
+ * all is `[]` either way.
+ */
+function githubTeamReviewRequests(
+  pull: GithubOpenPull,
+  myTeams: Set<string> | null,
+  teamsRead: boolean,
+): string[] | undefined {
+  if (!myTeams) return undefined;
+  const teams = (pull.reviewRequests?.nodes ?? [])
+    .map((node) => node?.requestedReviewer)
+    .filter((reviewer) => reviewer?.__typename === "Team");
+  if (!teamsRead && teams.length > 0) return undefined;
+  return teams
+    .filter(
+      (reviewer) =>
+        reviewer!.slug &&
+        reviewer!.combinedSlug &&
+        myTeams.has(reviewer!.combinedSlug.toLowerCase()),
+    )
+    .map((reviewer) => reviewer!.slug!);
+}
+
 /** GraphQL pull requests as the list-shaped facts, in input order. */
 async function githubHostedPulls(
   config: GithubApiConfig,
   ref: RemoteRepoRef,
   login: string | null,
   pulls: GithubOpenPull[],
+  teamsRead: boolean,
   signal: AbortSignal,
 ): Promise<HostedPullRequest[]> {
   const reviewRequested = new Set<number>();
@@ -2638,43 +2722,37 @@ async function githubHostedPulls(
       }),
     );
   const myTeams = await githubViewerTeams(config, signal);
-  return pulls.map((pull) => ({
-    number: pull.number,
-    url: pull.url,
-    title: pull.title,
-    headBranch: pull.headRefName ?? "",
-    baseBranch: pull.baseRefName ?? "",
-    ...(pull.author?.login ? { author: pull.author.login } : {}),
-    // An unknown identity means NOT mine: claiming ownership we cannot
-    // verify would put someone else's PRs in your "needs you" list.
-    mine: Boolean(login) && pull.author?.login === login,
-    reviewRequested: reviewRequested.has(pull.number),
-    ...(login &&
-    (pull.assignees?.nodes ?? []).some((node) => node?.login === login)
-      ? { assignedToMe: true }
-      : {}),
-    // Unknown membership leaves the field out: absent is unknown, not none.
-    ...(myTeams
-      ? {
-          teamReviewRequests: (pull.reviewRequests?.nodes ?? [])
-            .map((node) => node?.requestedReviewer)
-            .filter(
-              (reviewer) =>
-                reviewer?.__typename === "Team" &&
-                reviewer.slug &&
-                reviewer.combinedSlug &&
-                myTeams.has(reviewer.combinedSlug.toLowerCase()),
-            )
-            .map((reviewer) => reviewer!.slug!),
-        }
-      : {}),
-    ...(pull.isDraft === true ? { draft: true } : {}),
-    ...updatedAtFragment(pull.updatedAt),
-    ...(Array.isArray(pull.latestOpinionatedReviews?.nodes)
-      ? { review: reviewFromGithubGraphql(pull) }
-      : {}),
-    viewerReview: githubViewerReview(pull, login),
-  }));
+  return pulls.map((pull) => {
+    const teamReviewRequests = githubTeamReviewRequests(
+      pull,
+      myTeams,
+      teamsRead,
+    );
+    return {
+      number: pull.number,
+      url: pull.url,
+      title: pull.title,
+      headBranch: pull.headRefName ?? "",
+      baseBranch: pull.baseRefName ?? "",
+      ...(pull.author?.login ? { author: pull.author.login } : {}),
+      // An unknown identity means NOT mine: claiming ownership we cannot
+      // verify would put someone else's PRs in your "needs you" list.
+      mine: Boolean(login) && pull.author?.login === login,
+      reviewRequested: reviewRequested.has(pull.number),
+      ...(login &&
+      (pull.assignees?.nodes ?? []).some((node) => node?.login === login)
+        ? { assignedToMe: true }
+        : {}),
+      // Unknown teams leave the field out: absent is unknown, not none.
+      ...(teamReviewRequests ? { teamReviewRequests } : {}),
+      ...(pull.isDraft === true ? { draft: true } : {}),
+      ...updatedAtFragment(pull.updatedAt),
+      ...(Array.isArray(pull.latestOpinionatedReviews?.nodes)
+        ? { review: reviewFromGithubGraphql(pull) }
+        : {}),
+      viewerReview: githubViewerReview(pull, login),
+    };
+  });
 }
 
 /**
@@ -3747,6 +3825,11 @@ function githubProvider(
     },
     listOpenPullRequests() {
       return githubOpenPullRequests(config, ref, repoWebUrl, signal());
+    },
+    openListLimitation() {
+      return githubTeamFieldsRefused(config)
+        ? GITHUB_TEAM_SCOPE_LIMITATION
+        : undefined;
     },
     readViewerReplies(requests, options) {
       return githubViewerReplyReads(

@@ -255,6 +255,8 @@ interface Props {
   pullRequestsRefreshing: boolean;
   /** Why the inventory needs an explicit refresh, if known. */
   pullRequestInventoryNotice?: PullRequestInventoryNotice | undefined;
+  /** Why, for a failed or limited notice. */
+  pullRequestInventoryNoticeDetail?: string | undefined;
   /** The Pull Requests bar's Refresh: read the providers now. */
   onRefreshPullRequests: () => void;
   /** The cleanup queue, under the pull requests. */
@@ -558,6 +560,7 @@ function SidebarImpl({
   pullRequestsFetchedAt,
   pullRequestsRefreshing,
   pullRequestInventoryNotice,
+  pullRequestInventoryNoticeDetail,
   onRefreshPullRequests,
   worktreeCleanup,
   selectedPullRequest,
@@ -1085,6 +1088,7 @@ function SidebarImpl({
               inventory={pullRequestInventory}
               providerRefresh={{
                 notice: pullRequestInventoryNotice,
+                detail: pullRequestInventoryNoticeDetail,
                 refreshing: pullRequestsRefreshing,
                 onRefresh: onRefreshPullRequests,
               }}

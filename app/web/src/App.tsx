@@ -7405,6 +7405,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           pullRequestsFetchedAt={pullRequestInventory.fetchedAt}
           pullRequestsRefreshing={pullRequestInventory.refreshing}
           pullRequestInventoryNotice={pullRequestInventory.notice}
+          pullRequestInventoryNoticeDetail={pullRequestInventory.noticeDetail}
           onRefreshPullRequests={refreshPullRequests}
           worktreeCleanup={worktreeCleanupProps}
           selectedPullRequest={pullRequestTarget}
@@ -7826,6 +7827,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onRefresh={refreshPullRequests}
           refreshing={pullRequestInventory.refreshing}
           inventoryNotice={pullRequestInventory.notice}
+          inventoryNoticeDetail={pullRequestInventory.noticeDetail}
           showInventoryStatus={pullRequestStatusInDock}
         />
       ) : (
@@ -8521,6 +8523,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                               <PullRequestInventoryStatus
                                 refresh={{
                                   notice: pullRequestInventory.notice,
+                                  detail: pullRequestInventory.noticeDetail,
                                   refreshing: pullRequestInventory.refreshing,
                                   onRefresh: refreshPullRequests,
                                 }}
@@ -8571,6 +8574,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                             showInventoryStatus={!pullRequestStatusInDock}
                             providerRefresh={{
                               notice: pullRequestInventory.notice,
+                              detail: pullRequestInventory.noticeDetail,
                               refreshing: pullRequestInventory.refreshing,
                               onRefresh: refreshPullRequests,
                             }}

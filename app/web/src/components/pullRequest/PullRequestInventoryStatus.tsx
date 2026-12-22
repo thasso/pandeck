@@ -5,6 +5,8 @@ import { Button } from "../ui/button.tsx";
 
 export interface PullRequestRefreshProps {
   notice: PullRequestInventoryNotice | undefined;
+  /** Why, for a `failed` or `limited` notice (`usePullRequestInventory`). */
+  detail?: string | undefined;
   refreshing: boolean;
   onRefresh: () => void;
 }
@@ -26,11 +28,12 @@ export function PullRequestInventoryStatus({
       <ErrorNote
         message={
           <NoticeAction
-            message={
+            message={withDetail(
               hasSnapshot
                 ? "Could not refresh all pull requests. Showing the saved results."
-                : "Could not load pull requests from providers."
-            }
+                : "Could not load pull requests from providers.",
+              refresh.detail,
+            )}
             label="Refresh"
             busy={refresh.refreshing}
             onAction={refresh.onRefresh}
@@ -49,6 +52,12 @@ export function PullRequestInventoryStatus({
     );
   }
   if (!refresh?.notice) return null;
+  if (refresh.notice === "limited")
+    return refresh.detail ? (
+      <Alert role="status">
+        <AlertDescription>{refresh.detail}</AlertDescription>
+      </Alert>
+    ) : null;
   return (
     <Alert role="status">
       <AlertDescription>
@@ -67,6 +76,10 @@ export function PullRequestInventoryStatus({
       </AlertDescription>
     </Alert>
   );
+}
+
+function withDetail(message: string, detail: string | undefined): string {
+  return detail ? `${message} ${detail}` : message;
 }
 
 /** Let the copy wrap beside the button at its actual width, spinner included. */
