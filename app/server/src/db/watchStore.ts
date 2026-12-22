@@ -13,6 +13,7 @@ import {
   type GithubPullRequestCommentWatchSource,
   type GithubIssueWatchSource,
   type GithubIssueCommentWatchSource,
+  type GithubReviewRequestWatchSource,
   type GithubReviewWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
@@ -69,6 +70,14 @@ import {
   savedIssueCommentBatch,
   savedIssueCommentState,
 } from "../watches/watchGithubIssueComments.ts";
+import {
+  publicReviewRequestLocator,
+  publicReviewRequestProgress,
+  publicReviewRequestSource,
+  reviewRequestClaimsOwed,
+  savedReviewRequestBatch,
+  savedReviewRequestState,
+} from "../watches/watchGithubReviewRequests.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
@@ -164,6 +173,17 @@ export type GithubIssueWatchCursor = { issueState: "open" | "closed" };
  * Watch's `issueState`.
  */
 export type GithubIssueCommentWatchCursor = { issueCommentIds: number[] };
+/**
+ * A review request Watch's progress (`docs/watches.md`): the review
+ * requests that counted for it at its last successful check (or its
+ * create), by pull request number ascending, each pull request's request
+ * node IDs ascending, at most 1,000 IDs in all. Every whole scan replaces
+ * it, even with none. Its own key, so it is never read as another kind's.
+ * Private: never in a summary, detail, card, history, log or prompt.
+ */
+export type GithubReviewRequestWatchCursor = {
+  reviewRequests: Array<{ number: number; requestIds: string[] }>;
+};
 export type WatchCursor =
   | JiraWatchCursor
   | SlackWatchCursor
@@ -174,7 +194,8 @@ export type WatchCursor =
   | GithubThreadResolutionWatchCursor
   | GithubPullRequestCommentWatchCursor
   | GithubIssueWatchCursor
-  | GithubIssueCommentWatchCursor;
+  | GithubIssueCommentWatchCursor
+  | GithubReviewRequestWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -288,6 +309,18 @@ export type GithubIssueCommentWatchDefinition = DefinitionSettings & {
   authorAccountId?: number;
 };
 
+/**
+ * A review request Watch's definition: its source, the proven account it
+ * checks with and its repository's node ID, the pin every scan must prove.
+ * Private, like the other pins: never in a summary, detail, card, history,
+ * log or prompt.
+ */
+export type GithubReviewRequestWatchDefinition = DefinitionSettings & {
+  source: GithubReviewRequestWatchSource;
+  authority: GithubWatchAuthority;
+  repositoryNodeId: string;
+};
+
 export type WatchDefinition =
   | JiraWatchDefinition
   | SlackWatchDefinition
@@ -298,7 +331,8 @@ export type WatchDefinition =
   | GithubThreadResolutionWatchDefinition
   | GithubPullRequestCommentWatchDefinition
   | GithubIssueWatchDefinition
-  | GithubIssueCommentWatchDefinition;
+  | GithubIssueCommentWatchDefinition
+  | GithubReviewRequestWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -406,6 +440,15 @@ export type GithubIssueCommentWatchRecord = WatchRecord & {
   progress: Progress & { cursor: GithubIssueCommentWatchCursor };
 };
 
+/**
+ * A review request Watch's record. Its saved state is typed but unchecked:
+ * every consumer reads it strictly (`watchGithubReviewRequests.ts`) first.
+ */
+export type GithubReviewRequestWatchRecord = WatchRecord & {
+  definition: GithubReviewRequestWatchDefinition;
+  progress: Progress & { cursor: GithubReviewRequestWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -494,6 +537,13 @@ export function isGithubIssueCommentWatch(
   return row.definition.source.kind === "githubIssueComment";
 }
 
+/** A review request Watch, by its source alone, like a review Watch. */
+export function isGithubReviewRequestWatch(
+  row: WatchRecord,
+): row is GithubReviewRequestWatchRecord {
+  return row.definition.source.kind === "githubReviewRequest";
+}
+
 /** Any kind of GitHub Watch: all poll, hold and deliver on one arm. */
 export function isGithubSourceWatch(
   row: WatchRecord,
@@ -505,7 +555,8 @@ export function isGithubSourceWatch(
   | GithubThreadResolutionWatchRecord
   | GithubPullRequestCommentWatchRecord
   | GithubIssueWatchRecord
-  | GithubIssueCommentWatchRecord {
+  | GithubIssueCommentWatchRecord
+  | GithubReviewRequestWatchRecord {
   return (
     isGithubWatch(row) ||
     isGithubCiWatch(row) ||
@@ -514,7 +565,8 @@ export function isGithubSourceWatch(
     isGithubThreadResolutionWatch(row) ||
     isGithubPullRequestCommentWatch(row) ||
     isGithubIssueWatch(row) ||
-    isGithubIssueCommentWatch(row)
+    isGithubIssueCommentWatch(row) ||
+    isGithubReviewRequestWatch(row)
   );
 }
 
@@ -593,6 +645,19 @@ function commentMarked(progress: unknown): boolean {
 }
 
 /**
+ * Whether a saved definition or progress carries a review request Watch's
+ * own evidence, whatever its value: its private repository pin
+ * (`repositoryNodeId`) or its cursor marker (`reviewRequests`). Only that
+ * kind writes either.
+ */
+function reviewRequestMarked(definition: unknown, progress: unknown): boolean {
+  return (
+    Object.hasOwn(objectOf(definition) ?? {}, "repositoryNodeId") ||
+    Object.hasOwn(objectOf(objectOf(progress)?.cursor) ?? {}, "reviewRequests")
+  );
+}
+
+/**
  * A stored row as a Watch record. An issue or issue comment Watch whose
  * source, definition or progress can't be read (lost, not an object, naming
  * another or no kind, or JSON that doesn't parse) is still read, so it can't
@@ -606,7 +671,12 @@ function commentMarked(progress: unknown): boolean {
  * when the comment marker alone survives; any other or contradictory
  * evidence stays an issue Watch, which never reads a comment. A kind that
  * names either is kept, its contradictory pins or markers failing its own
- * check. Damage that names neither reads as before.
+ * check. A review request Watch is read the same way: its kind, or its own
+ * repository pin or cursor marker whatever its kind says
+ * ({@link reviewRequestMarked}), is evidence, never authority, and its
+ * stand-in fails `savedReviewRequestState`. A stand-in is one only when no
+ * issue evidence survives beside it. Damage that names none of these reads
+ * as before.
  */
 function record(row: Row): WatchRecord {
   const base = {
@@ -624,6 +694,8 @@ function record(row: Row): WatchRecord {
   const savedProgress = objectOf(progress?.value);
   const kind = objectOf(savedDefinition?.source)?.kind;
   const named = kind === "githubIssueState" || kind === "githubIssueComment";
+  const requestNamed = kind === "githubReviewRequest";
+  const requestMarker = reviewRequestMarked(savedDefinition, savedProgress);
   const cursor = objectOf(savedProgress?.cursor) ?? {};
   const stateMarker = Object.hasOwn(cursor, "issueState");
   const commentMarker = commentMarked(savedProgress);
@@ -634,7 +706,8 @@ function record(row: Row): WatchRecord {
     (!!savedDefinition && Object.hasOwn(savedDefinition, "issueNodeId")) ||
     stateMarker ||
     commentMarker;
-  if (!issue || (named && savedProgress))
+  const requests = requestNamed || requestMarker;
+  if ((!issue && !requests) || ((named || requestNamed) && savedProgress))
     return {
       ...base,
       // What parsed is kept; what didn't throws as it always has.
@@ -646,19 +719,21 @@ function record(row: Row): WatchRecord {
         : JSON.parse(row.progress_json)) as Progress,
     };
   let standIn = savedDefinition as unknown as WatchDefinition;
-  if (!named) {
+  if (!named && !requestNamed) {
     // Its settings shown as stored scalars; never its pins or a locator.
     const {
       source: _source,
       authority: _authority,
       issueNodeId: _pin,
+      repositoryNodeId: _repositoryPin,
       ...settings
     } = savedDefinition ?? {};
     standIn = {
       ...settings,
       source: {
-        kind:
-          commentMarker && !stateMarker
+        kind: !issue
+          ? "githubReviewRequest"
+          : commentMarker && !stateMarker
             ? "githubIssueComment"
             : "githubIssueState",
       },
@@ -804,7 +879,8 @@ function createGithub(
     | GithubThreadResolutionWatchDefinition
     | GithubPullRequestCommentWatchDefinition
     | GithubIssueWatchDefinition
-    | GithubIssueCommentWatchDefinition,
+    | GithubIssueCommentWatchDefinition
+    | GithubReviewRequestWatchDefinition,
   cursor:
     | GithubWatchCursor
     | GithubCiWatchCursor
@@ -813,7 +889,8 @@ function createGithub(
     | GithubThreadResolutionWatchCursor
     | GithubPullRequestCommentWatchCursor
     | GithubIssueWatchCursor
-    | GithubIssueCommentWatchCursor,
+    | GithubIssueCommentWatchCursor
+    | GithubReviewRequestWatchCursor,
   now: number,
   nextCheckAtMs: number,
   match?: WatchMatchBatch,
@@ -847,8 +924,11 @@ function createGithub(
  * request comment Watch is recorded the same way, by its own checks
  * (`savedPullRequestCommentState`), its status with only a fixed detail
  * (`pullRequestCommentStatus`), and so is an issue Watch
- * (`savedIssueState`, `issueStatus`) and an issue comment Watch
- * (`savedIssueCommentState`, `issueStatus`).
+ * (`savedIssueState`, `issueStatus`), an issue comment Watch
+ * (`savedIssueCommentState`, `issueStatus`) and a review request Watch
+ * (`savedReviewRequestState`, `issueStatus`). A record of another kind
+ * carrying review request evidence ({@link reviewRequestMarked}) records
+ * nothing.
  */
 function recordHistory(
   id: string,
@@ -860,40 +940,56 @@ function recordHistory(
   const comments = source.kind === "githubPullRequestComment";
   const issue = source.kind === "githubIssueState";
   const issueComments = source.kind === "githubIssueComment";
+  const reviewRequests = source.kind === "githubReviewRequest";
+  const states = [saved, ...(before ? [before] : [])];
   if (
-    (resolution || comments || issue || issueComments) &&
-    [saved, ...(before ? [before] : [])].some(
+    !reviewRequests &&
+    states.some((state) =>
+      reviewRequestMarked(state.definition, state.progress),
+    )
+  )
+    return;
+  if (
+    (resolution || comments || issue || issueComments || reviewRequests) &&
+    states.some(
       (state) =>
         "error" in
-        (issueComments
-          ? savedIssueCommentState(
+        (reviewRequests
+          ? savedReviewRequestState(
               state as Pick<
-                GithubIssueCommentWatchRecord,
+                GithubReviewRequestWatchRecord,
                 "state" | "definition"
               > & { progress: unknown },
             )
-          : issue
-            ? savedIssueState(
+          : issueComments
+            ? savedIssueCommentState(
                 state as Pick<
-                  GithubIssueWatchRecord,
+                  GithubIssueCommentWatchRecord,
                   "state" | "definition"
-                > & {
-                  progress: unknown;
-                },
+                > & { progress: unknown },
               )
-            : resolution
-              ? savedThreadResolutionState(
+            : issue
+              ? savedIssueState(
                   state as Pick<
-                    GithubThreadResolutionWatchRecord,
+                    GithubIssueWatchRecord,
                     "state" | "definition"
-                  > & { progress: unknown },
+                  > & {
+                    progress: unknown;
+                  },
                 )
-              : savedPullRequestCommentState(
-                  state as Pick<
-                    GithubPullRequestCommentWatchRecord,
-                    "state" | "definition"
-                  > & { progress: unknown },
-                )),
+              : resolution
+                ? savedThreadResolutionState(
+                    state as Pick<
+                      GithubThreadResolutionWatchRecord,
+                      "state" | "definition"
+                    > & { progress: unknown },
+                  )
+                : savedPullRequestCommentState(
+                    state as Pick<
+                      GithubPullRequestCommentWatchRecord,
+                      "state" | "definition"
+                    > & { progress: unknown },
+                  )),
     )
   )
     return;
@@ -905,7 +1001,8 @@ function recordHistory(
           saved.definition as GithubThreadResolutionWatchDefinition,
           progress.delivery,
         )
-      : (comments || issue || issueComments) && progress.delivery
+      : (comments || issue || issueComments || reviewRequests) &&
+          progress.delivery
         ? comments
           ? pullRequestCommentStatus(progress.delivery)
           : issueStatus(progress.delivery)
@@ -918,7 +1015,8 @@ function recordHistory(
     source.kind === "githubReviewThreadResolved" ||
     source.kind === "githubPullRequestComment" ||
     source.kind === "githubIssueState" ||
-    source.kind === "githubIssueComment"
+    source.kind === "githubIssueComment" ||
+    reviewRequests
   ) {
     // Before any lookup: a restored ID no check writes isn't even bindable.
     if (
@@ -940,7 +1038,9 @@ function recordHistory(
                 )
               : source.kind === "githubIssueState"
                 ? !savedIssueBatch(saved.definition, batch, "pending")
-                : !savedIssueCommentBatch(saved.definition, batch, "pending")
+                : source.kind === "githubIssueComment"
+                  ? !savedIssueCommentBatch(saved.definition, batch, "pending")
+                  : !savedReviewRequestBatch(saved.definition, batch, "pending")
     )
       return;
     if (batch.id === previous) {
@@ -1056,6 +1156,28 @@ export function issueCommentsDamaged(row: WatchRecord): boolean {
 }
 
 /**
+ * The one rule for review request damage, as for issue comments: a review
+ * request Watch (or a stand-in for one) whose saved state isn't exactly what
+ * its kind writes (`savedReviewRequestState`), or any other record still
+ * carrying that kind's own repository pin or cursor marker
+ * ({@link reviewRequestMarked}), whatever its value and whatever its kind
+ * says. Such evidence only ever refuses: the record is never polled,
+ * delivered, settled, edited or resumed, and its progress is never
+ * rewritten. It never makes the record a review request Watch.
+ */
+export function reviewRequestsDamaged(row: WatchRecord): boolean {
+  return isGithubReviewRequestWatch(row)
+    ? "error" in
+        savedReviewRequestState(
+          row as Pick<
+            GithubReviewRequestWatchRecord,
+            "state" | "definition"
+          > & { progress: unknown },
+        )
+    : reviewRequestMarked(row.definition, row.progress);
+}
+
+/**
  * A compare-and-swap of state and progress: a check, delivery or toggle that
  * crossed another write (pause/resume, an edit, expiry or removal) fails.
  */
@@ -1065,8 +1187,8 @@ function save(before: WatchRecord, after: WatchRecord): boolean {
   // with damaged issue comment evidence, whatever its kind: a pause,
   // deferral or expiry passes its own object, kept in SQL as stored, never
   // serialized again (a number past JSON's range would change, deep nesting
-  // would throw).
-  const damaged = issueCommentsDamaged(before);
+  // would throw). Damaged review request evidence is kept the same way.
+  const damaged = issueCommentsDamaged(before) || reviewRequestsDamaged(before);
   const kept =
     unreadable.has(after.progress) ||
     (damaged && after.progress === before.progress);
@@ -1172,7 +1294,8 @@ export function watchExpired(row: WatchRecord, now: number): boolean {
       isGithubThreadResolutionWatch(row) ||
       isGithubPullRequestCommentWatch(row) ||
       isGithubIssueWatch(row) ||
-      isGithubIssueCommentWatch(row)) &&
+      isGithubIssueCommentWatch(row) ||
+      isGithubReviewRequestWatch(row)) &&
     !savedMs(expiry)
   )
     return false;
@@ -1205,7 +1328,9 @@ export function hasPending(row: WatchRecord): boolean {
         ? issueClaimsOwed(row.progress)
         : isGithubIssueCommentWatch(row)
           ? issueCommentClaimsOwed(row.progress)
-          : watchHasPendingMatch(row.progress);
+          : isGithubReviewRequestWatch(row)
+            ? reviewRequestClaimsOwed(row.progress)
+            : watchHasPendingMatch(row.progress);
 }
 
 /**
@@ -1214,9 +1339,11 @@ export function hasPending(row: WatchRecord): boolean {
  * exactly what its kind writes (`savedThreadResolutionState`); a damaged one
  * has none, so nothing schedules, delivers, settles or rewrites it, and so
  * does a pull request comment Watch (`savedPullRequestCommentState`). Other
- * kinds keep their own checks.
+ * kinds keep their own checks. Review request damage, whatever the
+ * record's kind ({@link reviewRequestsDamaged}), leaves none either.
  */
 export function usableProgress(row: WatchRecord): Progress | undefined {
+  if (reviewRequestsDamaged(row)) return undefined;
   if (isGithubThreadResolutionWatch(row))
     return "error" in savedThreadResolutionState(row)
       ? undefined
@@ -1326,6 +1453,12 @@ function publicMatch(
       batch,
       delivery === "keep" ? "history" : "pending",
     );
+  if (source.kind === "githubReviewRequest")
+    return savedReviewRequestBatch(
+      definition,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
   const { id, count, matchedAtMs } = batch;
   const facts =
     typeof id === "string" &&
@@ -1340,6 +1473,7 @@ function publicMatch(
     prComments?: unknown;
     issue?: unknown;
     issueComments?: unknown;
+    reviewRequests?: unknown;
   };
   if (
     foreign.reviews !== undefined ||
@@ -1347,7 +1481,8 @@ function publicMatch(
     foreign.threadResolution !== undefined ||
     foreign.prComments !== undefined ||
     foreign.issue !== undefined ||
-    foreign.issueComments !== undefined
+    foreign.issueComments !== undefined ||
+    foreign.reviewRequests !== undefined
   )
     return;
   const ref: unknown = batch.pullRequest;
@@ -1381,6 +1516,7 @@ function publicProgress(
     return publicPullRequestCommentProgress(row);
   if (isGithubIssueWatch(row)) return publicIssueProgress(row);
   if (isGithubIssueCommentWatch(row)) return publicIssueCommentProgress(row);
+  if (isGithubReviewRequestWatch(row)) return publicReviewRequestProgress(row);
   const { definition, progress } = row;
   const lastMatch =
     progress.lastMatch && publicMatch(definition, progress.lastMatch, "drop");
@@ -1405,7 +1541,8 @@ function summaryOf(row: WatchRecord): WatchSummary {
     source.kind === "githubReviewThreadResolved" ||
     source.kind === "githubPullRequestComment" ||
     source.kind === "githubIssueState" ||
-    source.kind === "githubIssueComment"
+    source.kind === "githubIssueComment" ||
+    source.kind === "githubReviewRequest"
       ? publicThreadReplySettings(definition)
       : definition;
   return {
@@ -1443,12 +1580,15 @@ function summaryOf(row: WatchRecord): WatchSummary {
                     : source.kind === "githubIssueComment"
                       ? // Its issue alone, never its author filter.
                         publicIssueCommentLocator(source)
-                      : // A pull request state or review Watch: its pull request.
-                        {
-                          kind: source.kind,
-                          repo: source.repo,
-                          number: source.number,
-                        },
+                      : source.kind === "githubReviewRequest"
+                        ? // Its repository alone, never its recipient.
+                          publicReviewRequestLocator(source)
+                        : // A pull request state or review Watch: its pull request.
+                          {
+                            kind: source.kind,
+                            repo: source.repo,
+                            number: source.number,
+                          },
     frequency,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     ...publicProgress(row),
@@ -1475,11 +1615,12 @@ function detail(id: string): WatchDetail | null {
       )
       .all(id) as Array<{ entry_json: string }>
   ).flatMap((entry) => {
-    // An issue or issue comment Watch's entry that isn't even JSON is left
-    // out, as stored; its other entries still show.
+    // An issue, issue comment or review request Watch's entry that isn't
+    // even JSON is left out, as stored; its other entries still show.
     const stored =
       row.definition.source.kind === "githubIssueState" ||
-      row.definition.source.kind === "githubIssueComment"
+      row.definition.source.kind === "githubIssueComment" ||
+      row.definition.source.kind === "githubReviewRequest"
         ? parsed(entry.entry_json)
         : { value: JSON.parse(entry.entry_json) as unknown };
     const match =
@@ -1517,7 +1658,12 @@ function detail(id: string): WatchDetail | null {
                   ...publicThreadReplySettings(definition),
                   source: publicIssueCommentSource(definition.source),
                 }
-              : { ...definition, prompt: definition.reaction.prompt };
+              : definition.source.kind === "githubReviewRequest"
+                ? {
+                    ...publicThreadReplySettings(definition),
+                    source: publicReviewRequestSource(definition.source),
+                  }
+                : { ...definition, prompt: definition.reaction.prompt };
   return {
     id,
     version: row.version,

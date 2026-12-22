@@ -22,6 +22,8 @@ import {
   githubReviewCommentHref,
   githubReviewEventHolds,
   githubReviewHref,
+  githubReviewRequestMatchRef,
+  GITHUB_REVIEW_REQUEST_RECIPIENTS,
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
@@ -470,6 +472,90 @@ describe("GitHub issue comment helpers", () => {
       expect(githubIssuePageCommentHref(repo, 7, 9)).toBeUndefined();
     for (const number of [0, -3, 1.5, GITHUB_GRAPHQL_INT_MAX + 1, "7", null])
       expect(githubIssuePageCommentHref("acme/web", number, 9)).toBeUndefined();
+  });
+});
+
+describe("GitHub review request match refs", () => {
+  const ref = (numbers: unknown[], extra: Record<string, unknown> = {}) => ({
+    id: "b",
+    count: numbers.length,
+    matchedAtMs: 1,
+    reviewRequests: {
+      kind: "githubReviewRequest",
+      repo: "acme/web",
+      recipient: "both",
+      numbers,
+      current: false,
+      ...extra,
+    },
+  });
+
+  it("returns a fresh exact copy of every recipient, a Once match and the 1,000-number bound", () => {
+    expect(GITHUB_REVIEW_REQUEST_RECIPIENTS).toEqual(["me", "teams", "both"]);
+    for (const recipient of GITHUB_REVIEW_REQUEST_RECIPIENTS) {
+      const match = ref([2, 5, 6], { recipient, current: true });
+      const read = githubReviewRequestMatchRef(match);
+      expect(read).toEqual(match.reviewRequests);
+      expect(read).not.toBe(match.reviewRequests);
+      expect(read!.numbers).not.toBe(match.reviewRequests.numbers);
+    }
+    expect(githubReviewRequestMatchRef(ref([7]))?.numbers).toEqual([7]);
+    const most = Array.from({ length: 1000 }, (_, index) => index + 1);
+    expect(githubReviewRequestMatchRef(ref(most))?.numbers).toHaveLength(1000);
+    expect(githubReviewRequestMatchRef(ref([...most, 1001]))).toBeUndefined();
+    expect(
+      githubReviewRequestMatchRef(ref([GITHUB_GRAPHQL_INT_MAX]))?.numbers,
+    ).toEqual([GITHUB_GRAPHQL_INT_MAX]);
+  });
+
+  it("refuses unsorted, repeated or invalid numbers, a wrong count, extra or missing keys and any other ref kind", () => {
+    for (const numbers of [
+      [],
+      [5, 2],
+      [2, 2],
+      [0],
+      [-1],
+      [1.5],
+      ["3"],
+      [GITHUB_GRAPHQL_INT_MAX + 1],
+      [null],
+    ])
+      expect(githubReviewRequestMatchRef(ref(numbers))).toBeUndefined();
+    expect(
+      githubReviewRequestMatchRef({ ...ref([2, 5]), count: 1 }),
+    ).toBeUndefined();
+    for (const extra of [
+      { recipient: "everyone" },
+      { recipient: undefined },
+      { repo: "acme/../web" },
+      { repo: "https://github.com/acme/web" },
+      { kind: "githubPullRequestState" },
+      { current: "yes" },
+      { url: "https://github.com/acme/web/pull/2" },
+      { requestIds: ["RR_1"] },
+    ])
+      expect(githubReviewRequestMatchRef(ref([2], extra))).toBeUndefined();
+    const { current: _current, ...missing } = ref([2]).reviewRequests;
+    expect(
+      githubReviewRequestMatchRef({ count: 1, reviewRequests: missing }),
+    ).toBeUndefined();
+    for (const other of [
+      "comments",
+      "replies",
+      "pullRequest",
+      "ci",
+      "reviews",
+      "threadReplies",
+      "threadResolution",
+      "prComments",
+      "issue",
+      "issueComments",
+    ])
+      expect(
+        githubReviewRequestMatchRef({ ...ref([2]), [other]: [] }),
+      ).toBeUndefined();
+    for (const value of [null, undefined, "x", 7, [], { count: 1 }])
+      expect(githubReviewRequestMatchRef(value)).toBeUndefined();
   });
 });
 

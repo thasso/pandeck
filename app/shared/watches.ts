@@ -26,7 +26,8 @@ export type WatchSource =
   | GithubReviewThreadResolvedWatchSource
   | GithubPullRequestCommentWatchSource
   | GithubIssueWatchSource
-  | GithubIssueCommentWatchSource;
+  | GithubIssueCommentWatchSource
+  | GithubReviewRequestWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -640,6 +641,133 @@ export function githubIssuePageCommentHref(
   return `${issue}#issuecomment-${commentId}`;
 }
 
+/**
+ * Whose review requests a review request Watch counts: `me` (requests
+ * naming the connected account), `teams` (requests naming a team GitHub
+ * shows that account as a member of) or `both`.
+ */
+export type GithubReviewRequestRecipient = "me" | "teams" | "both";
+
+export const GITHUB_REVIEW_REQUEST_RECIPIENTS: readonly GithubReviewRequestRecipient[] =
+  ["me", "teams", "both"];
+
+/** The most pull requests one review request match can name. */
+export const GITHUB_REVIEW_REQUEST_NUMBERS_MAX = 1_000;
+
+/**
+ * Outstanding review requests on the open pull requests, drafts included,
+ * of one GitHub.com repository, for the connected account (`docs/watches.md`).
+ * The only start is `includeCurrent`: requests already pending when the
+ * Watch is created count at once. A request counts again only after a
+ * check saw it gone. Never a pull request number, a reviewer or a team:
+ * the recipient choice alone says whose requests count.
+ */
+export interface GithubReviewRequestWatchSource {
+  kind: "githubReviewRequest";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+  start: { kind: "includeCurrent" };
+}
+
+/**
+ * The pull requests one observation of a review request Watch matched:
+ * each with at least one request that counts and no check saw before,
+ * ascending and unique, at most {@link GITHUB_REVIEW_REQUEST_NUMBERS_MAX}.
+ * A Once match names one, the lowest. `current` means the creation saw it.
+ * Nothing says who asked, when, or whether the request still stands; links
+ * are built locally ({@link githubPullRequestHref}).
+ */
+export interface GithubReviewRequestEventRef {
+  kind: "githubReviewRequest";
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+  numbers: number[];
+  current: boolean;
+}
+
+/** Every exclusive ref key a match may carry ({@link WatchEventRefs}). */
+const WATCH_REF_KEYS = [
+  "comments",
+  "replies",
+  "pullRequest",
+  "ci",
+  "reviews",
+  "threadReplies",
+  "threadResolution",
+  "prComments",
+  "issue",
+  "issueComments",
+  "reviewRequests",
+] as const;
+
+const REVIEW_REQUEST_REF_KEYS = [
+  "kind",
+  "repo",
+  "recipient",
+  "numbers",
+  "current",
+] as const;
+
+/**
+ * A review request match's ref exactly as a check or create writes it, or
+ * undefined: only `reviewRequests` among the ref kinds, a ref with exactly
+ * its own keys, a valid repository and recipient, one to 1,000 pull
+ * request numbers GraphQL reads as an `Int`, strictly ascending, and a
+ * `count` equal to how many there are. A fresh copy, never the input.
+ * Imported chat origins and restored rows may hold anything, so nothing
+ * else names or links a pull request.
+ */
+export function githubReviewRequestMatchRef(
+  match: unknown,
+): GithubReviewRequestEventRef | undefined {
+  if (!match || typeof match !== "object" || Array.isArray(match)) return;
+  const fields = match as Record<string, unknown>;
+  if (
+    WATCH_REF_KEYS.some(
+      (key) => key !== "reviewRequests" && fields[key] !== undefined,
+    )
+  )
+    return;
+  const ref = fields.reviewRequests;
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const saved = ref as Record<string, unknown>;
+  const keys = Object.keys(saved);
+  const { repo, recipient, numbers, current } = saved;
+  if (
+    keys.length !== REVIEW_REQUEST_REF_KEYS.length ||
+    !REVIEW_REQUEST_REF_KEYS.every((key) => keys.includes(key)) ||
+    saved.kind !== "githubReviewRequest" ||
+    typeof repo !== "string" ||
+    !githubWatchRepo(repo) ||
+    !GITHUB_REVIEW_REQUEST_RECIPIENTS.includes(
+      recipient as GithubReviewRequestRecipient,
+    ) ||
+    typeof current !== "boolean" ||
+    !Array.isArray(numbers) ||
+    numbers.length < 1 ||
+    numbers.length > GITHUB_REVIEW_REQUEST_NUMBERS_MAX ||
+    fields.count !== numbers.length
+  )
+    return;
+  const checked: number[] = [];
+  for (const number of numbers as unknown[]) {
+    if (
+      !isGithubIssueWatchNumber(number) ||
+      (checked.length > 0 && checked.at(-1)! >= number)
+    )
+      return;
+    checked.push(number);
+  }
+  return {
+    kind: "githubReviewRequest",
+    repo,
+    recipient: recipient as GithubReviewRequestRecipient,
+    numbers: checked,
+    current,
+  };
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -763,6 +891,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -775,6 +904,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -787,6 +917,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -799,6 +930,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       /**
@@ -815,6 +947,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       /**
@@ -831,6 +964,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -844,6 +978,7 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       /**
@@ -860,6 +995,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       issue?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       /** One observed close or reopen; its batch's `count` is always 1. */
@@ -873,6 +1009,7 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       /**
@@ -880,6 +1017,7 @@ export type WatchEventRefs =
        * Watch, or a Continuous batch's newest three; `count` is all of them.
        */
       issueComments: GithubIssueCommentEventRef[];
+      reviewRequests?: never;
       comments?: never;
       replies?: never;
       pullRequest?: never;
@@ -889,6 +1027,20 @@ export type WatchEventRefs =
       threadResolution?: never;
       prComments?: never;
       issue?: never;
+    }
+  | {
+      /** Every pull request one observation matched; `count` is how many. */
+      reviewRequests: GithubReviewRequestEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -936,7 +1088,8 @@ export interface WatchSummary {
       >
     | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">
     | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">
-    | Pick<GithubIssueCommentWatchSource, "kind" | "repo" | "number">;
+    | Pick<GithubIssueCommentWatchSource, "kind" | "repo" | "number">
+    | Pick<GithubReviewRequestWatchSource, "kind" | "repo">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -1171,6 +1324,19 @@ export type GithubIssueCommentWatchCreate = WatchCreateSettings & {
     | { authors: "user"; authorLogin: string }
   );
 
+/**
+ * A review request Watch: one repository on GitHub.com and whose requests
+ * count. Its one start, `includeCurrent`, lets requests already pending at
+ * creation match at once; there is no other.
+ */
+export type GithubReviewRequestWatchCreate = WatchCreateSettings & {
+  source: "githubReviewRequest";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+  start: GithubReviewRequestWatchSource["start"]["kind"];
+};
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
@@ -1181,7 +1347,8 @@ export type WatchCreate =
   | GithubReviewThreadResolvedWatchCreate
   | GithubPullRequestCommentWatchCreate
   | GithubIssueWatchCreate
-  | GithubIssueCommentWatchCreate;
+  | GithubIssueCommentWatchCreate
+  | GithubReviewRequestWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge
