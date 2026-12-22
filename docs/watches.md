@@ -943,17 +943,31 @@ lowest-numbered pull request with a new request and completes when its delivery
 settles; Continuous prompts once per check with every such pull request until it
 is paused, removed or expires. A Watch never ends by itself.
 
-Only visible memberships count: a team the account belongs to that GitHub
-doesn't list for it, or a parent team inferred from a child, never matches. A
-choice of My teams or both never narrows to Me. When GitHub denies the team
-list, returns one that isn't usable, or lists 100 teams or more (the edge allows
-one page), the check, or the create, fails with its own text telling the user to
-choose Me, while a Me Watch of the same repository is checked as usual. My teams
-and both state these team limits in the same words, including that choosing Me
-works instead. A throttle, dropped connection or other transport failure keeps
-the ordinary retry text. A check fails while the repository has more than 1,000
-open pull requests or one of them more than 100 pending requests, and a Watch
-tracks at most 1,000 matching requests at once, failing with its own text,
+Me needs no team access: its scan never asks GitHub for team details, so a
+classic token with only `repo` works, and it counts the requests GitHub shows
+are for the account. My teams and both need GitHub to show which team each
+request is for and which teams the account visibly belongs to. Only visible
+memberships count: a team the account belongs to that GitHub doesn't list for
+it, or a parent team inferred from a child, never matches. A choice of My teams
+or both never narrows to Me. When GitHub refuses the team fields (a token
+without `read:org`), answers any reviewer as hidden, denies the team list,
+returns one that isn't usable, or lists 100 teams or more (the edge allows one
+page), the check, or the create, fails with its own text telling the user to
+choose Me, keeping its set and recipient, while a Me Watch of the same
+repository is checked as usual. My teams and both state these conditions in the
+same words, including that choosing Me works instead; Me states that it needs no
+extra access.
+
+GitHub may answer a reviewer it won't show as `null`. Such a request is never a
+match and never proves the account wasn't asked: a Me Watch keeps a request it
+already counted while GitHub hides it on the same pull request, without counting
+it again, and a request first seen hidden counts once GitHub shows it is for the
+account. Each Watch keeps only its own set. A hidden request on another pull
+request than the one it was counted on fails the check with the incomplete-list
+text, keeping the set. A throttle, dropped connection or other transport failure
+keeps the ordinary retry text. A check fails while the repository has more than
+1,000 open pull requests or one of them more than 100 pending requests, and a
+Watch tracks at most 1,000 matching requests at once, failing with its own text,
 keeping its set, when a check would pass that. The create form, detail and
 approval card state the immediate wake, the scope, team visibility and these
 limits before anything is created.
@@ -966,20 +980,26 @@ before approval counts and one gone by then doesn't. Each check proves the
 account with `GET /user`, scans the repository once for every review request
 Watch on the same route, account and repository node, whatever their recipients
 and sessions, and reads the teams once per batch and account, only while a team
-Watch still needs them. A Me check costs `1 + P` requests and a team check
-`2 + P`, where P is the scan's pages of 100 open pull requests, 1 to 10; a
-preview costs 2, and each delivery or agent resume one account proof. Demand is
-checked before each send, after a gateway queue wait and before a busy retry:
-only a Watch that is still current, unexpired, usable as stored and whose
-session still exists needs a read, so the team read never leaves once only Me
-Watches still want the group, and once none needs the scan no further page
-leaves and nothing is committed. A review request Watch whose session, state,
-generation, definition or saved progress changed since its check began, or whose
-saved expiry has passed, is no longer the Watch being checked: its sends stop
-and its row stays as stored, while healthy Watches in the group commit and a
-real throttle still holds only a pin-compatible successor's next check.
-Throttling, backoff, removed sessions and archived sessions follow
-[issue state](#github-issue-state).
+Watch still needs them. The scan asks team details only while a team Watch still
+needs them; a page about to leave, or retried, once none does goes without them.
+When GitHub refuses them, that answer is dropped, the team Watches fail and, if
+a Me Watch still needs the scan, the same page is asked once more without them
+and the rest follows; with no Me Watch left nothing more leaves. A page that
+hides a reviewer is kept for Me the same way. A later failure fails only the Me
+Watches. A Me check costs `1 + P` requests and a team check `2 + P`, where P is
+the scan's pages of 100 open pull requests, 1 to 10; a refusal of team details
+adds at most one request and skips the team read; a preview costs 2, and each
+delivery or agent resume one account proof. Demand is checked before each send,
+after a gateway queue wait and before a busy retry: only a Watch that is still
+current, unexpired, usable as stored and whose session still exists needs a
+read, so the team read never leaves once only Me Watches still want the group,
+and once none needs the scan no further page leaves and nothing is committed. A
+review request Watch whose session, state, generation, definition or saved
+progress changed since its check began, or whose saved expiry has passed, is no
+longer the Watch being checked: its sends stop and its row stays as stored,
+while healthy Watches in the group commit and a real throttle still holds only a
+pin-compatible successor's next check. Throttling, backoff, removed sessions and
+archived sessions follow [issue state](#github-issue-state).
 
 Delivery proves the account again and reads nothing else, admitting each batch
 once (`watch:<batch ID>`). The match and its marked untrusted context name the

@@ -312,7 +312,19 @@ header:
   pull request it asks only the node ID, number, state and
   `reviewRequests(first:100)`. Per request it asks only the request's node ID,
   the reviewer's type and a User's or Team's numeric `databaseId`. No title,
-  author, body, URL, login, slug, review or search.
+  author, body, URL, login, slug, review or search. Its Team field needs
+  `read:org`, so a page asks it only while a My teams or both Watch still needs
+  it, checked again at the page's send; a Me scan never does
+  (`GITHUB_REVIEW_REQUESTS_DIRECT`, the same document without
+  `... on Team{databaseId}`).
+- Unlike the Pull Requests inventory (`githubTeamScope.ts`), the scan never
+  remembers a refusal and never reads teams from a cached or best-effort answer.
+  Only a whole `200` whose every error is a complete `read:org` refusal, without
+  data or a rate limit, counts as GitHub refusing the Team field, after the
+  account, cancellation and throttle checks. Its content is dropped. Team
+  Watches fail with a fixed text offering Me, and the same page is asked once
+  more without the Team field only while a Me Watch still needs it. Any other
+  error answer fails as before, with no second send.
 - Every page must name the requested repository, ignoring ASCII case, with one
   node ID. With a pin, that must be the pinned node. The first page proves the
   repository before any continuation is asked for.
@@ -325,8 +337,14 @@ header:
   repository is a whole, empty scan.
 - A requested reviewer is a User or a Team by type and positive numeric ID,
   never by login, slug or a bare number, so user 7 and team 7 differ. GitHub's
-  `Bot` and `Mannequin` never match. A missing reviewer or another type refuses
-  the scan.
+  `Bot` and `Mannequin` never match. A page without the Team field knows a
+  `Team` only by its type, as a reviewer that is not the viewer. An explicit
+  null reviewer on an otherwise whole answer is unidentified: never a match,
+  never proof of absence, and on a page with the Team field it ends that scan's
+  use for team choices. A missing reviewer, another type, a missing or
+  unselected ID refuses the scan. Only a scan read with the Team field on every
+  page and no unidentified reviewer can match My teams or both, even when it is
+  empty.
 - Team membership is one `user.teams` page, `GET /user/teams?per_page=100`, on
   the same lane and proven account. It counts only as a complete array of fewer
   than 100 distinct positive numeric team IDs. A next page in any form, or 100
@@ -456,8 +474,10 @@ Nothing needs `admin:org`, `user`, `delete_repo` or any
 no field of a requested reviewer TEAM (not even its name) without it, so a token
 lacking it still lists every pull request, but review requests to your teams are
 unknown, and the Pull Requests view says so (`pull-requests.md`, "Team review
-requests"). Your team membership itself is read through REST `/user/teams`,
-which `repo` covers.
+requests"). A review request Watch for Me works without it; one for My teams or
+both fails with a text offering Me
+([GitHub review requests](watches.md#github-review-requests)). Your team
+membership itself is read through REST `/user/teams`, which `repo` covers.
 
 The link preselects the scopes; it grants nothing. The user can uncheck one
 whose features they will not use, and should set an expiration. A token for an

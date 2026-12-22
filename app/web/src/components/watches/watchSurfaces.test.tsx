@@ -1466,6 +1466,45 @@ describe("a Watch's detail", () => {
     ).not.toBeNull();
   });
 
+  it("U8: a My teams Watch GitHub hid team detail from shows the fixed reason and the visibility rule, its recipient unchanged; a Me Watch says it needs no extra access", () => {
+    const reason =
+      "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.";
+    renderDetail({
+      watch: summary({ id: "w1", source: requestSource, checkError: reason }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...requestSource,
+            recipient: "teams",
+            start: { kind: "includeCurrent" },
+          },
+          history: [],
+        }),
+      ),
+    });
+    expect(text()).toContain(reason);
+    expect(text()).toContain("My teams");
+    expect(text()).not.toContain("Me and my teams");
+    expect(text()).toContain("GitHub must show which team each request is for");
+    expect(text()).not.toContain("read:org");
+
+    renderDetail({
+      watch: summary({ id: "w1", source: requestSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...requestSource,
+            recipient: "me",
+            start: { kind: "includeCurrent" },
+          },
+          history: [],
+        }),
+      ),
+    });
+    expect(text()).toContain("no extra GitHub access");
+    expect(text()).not.toContain("GitHub must show which team");
+  });
+
   it("shows a both review request Watch's team ceiling, failure and Me alternative", () => {
     renderDetail({
       watch: summary({ id: "w1", source: requestSource }),

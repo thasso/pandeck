@@ -1421,19 +1421,20 @@ export const GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL: Record<
 };
 
 /**
- * The team-read limits, said once for every choice that reads teams: only
- * memberships GitHub shows count, at most 99 teams, and past that checks
- * fail rather than narrow.
+ * The team-read conditions, said once for every choice that reads teams:
+ * GitHub must show which team each request is for and which teams the
+ * account visibly belongs to (at most 99), and otherwise checks fail rather
+ * than narrow, with Me as the way out.
  */
 const TEAM_READ_LIMITS =
-  "Only teams GitHub shows you visibly belong to count, at most 99 of them. If GitHub won't list your teams or you belong to more, checks fail instead of counting fewer requests; choosing Me works instead.";
+  "GitHub must show which team each request is for, and only teams it shows you visibly belong to count, at most 99 of them. If GitHub hides that, won't list your teams or you belong to more, checks fail instead of counting fewer requests; choosing Me works instead.";
 
-/** What each recipient choice counts and costs (`docs/watches.md`). */
+/** What each recipient choice counts and needs (`docs/watches.md`). */
 export const GITHUB_REVIEW_REQUEST_RECIPIENT_HELP: Record<
   GithubReviewRequestRecipient,
   string
 > = {
-  me: "Requests that name you.",
+  me: "Requests that name you. Only requests GitHub shows are for you count, with no extra GitHub access.",
   teams: `Requests that name a team you visibly belong to. ${TEAM_READ_LIMITS}`,
   both: `Requests that name you or a team you visibly belong to. ${TEAM_READ_LIMITS}`,
 };

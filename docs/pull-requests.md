@@ -2057,8 +2057,8 @@ Selection has two halves, and they come from different reads:
   Forgejo `/user/teams`), cached 15 minutes and shared by every repository; it
   needs only `repo`. The GitHub list reads each requested team's
   `slug`/`combinedSlug` and matches those against the membership. Unknown
-  membership leaves `teamReviewRequests` ABSENT, never empty.
-  A [review request Watch](watches.md#github-review-requests) never uses this
+  membership leaves `teamReviewRequests` ABSENT, never empty. A
+  [review request Watch](watches.md#github-review-requests) never uses this
   cache. For My teams and Both it reads numeric team IDs on each check.
 - Team review requests are proven before they are "none": `[]` only when the
   request connection is complete (`totalCount` within the page, every reviewer
@@ -2067,17 +2067,20 @@ Selection has two halves, and they come from different reads:
   even on a partial page; anything else leaves `teamReviewRequests` ABSENT.
 - Team review requests without `read:org`: GitHub serves NO field of a `Team`
   (`slug`, `combinedSlug`, even `id`) to a token without `read:org` (or
-  `read:discussion`), and refuses the WHOLE query that selects one. Every GitHub
-  query that selects Team fields — the open list, the follow rechecks, the
-  conversation — goes through `githubTeamScope.ts`: on that refusal it asks
-  again without the Team selection, and remembers the refusal for an hour under
-  the principal that ANSWERED it (through the gateway the login can change
-  between asking and answering), so a token without the scope costs one refused
-  query an hour and a token later granted it heals without a restart. It retries
-  only when every error of the answer is a `read:org` scope refusal and none was
-  lost (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by
-  the diagnostic bounds); a mixed or incomplete answer throws. The team-free
-  answer names users, but GitHub answers each TEAM request in it as a NULL
+  `read:discussion`), and refuses the WHOLE query that selects one. Every
+  inventory query that selects Team fields — the open list, the follow rechecks,
+  the conversation — goes through `githubTeamScope.ts`. The review request
+  Watch's scan does not: it reads only through its own guarded evidence path,
+  never this cache, and fails a team choice instead of omitting teams
+  (`github.md`, the review request reads). On that refusal the helper asks again
+  without the Team selection, and remembers the refusal for an hour under the
+  principal that ANSWERED it (through the gateway the login can change between
+  asking and answering), so a token without the scope costs one refused query an
+  hour and a token later granted it heals without a restart. It retries only
+  when every error of the answer is a `read:org` scope refusal and none was lost
+  (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by the
+  diagnostic bounds); a mixed or incomplete answer throws. The team-free answer
+  names users, but GitHub answers each TEAM request in it as a NULL
   `requestedReviewer` (verified live: no error, no `__typename`), so a pull
   request with a null or `Team` reviewer leaves `teamReviewRequests` ABSENT
   (unknown, never "no team of yours"), and the inbox then says "Your direct

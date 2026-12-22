@@ -1047,6 +1047,23 @@ describe("githubReviewRequestWatchFields", () => {
     expect(GITHUB_REVIEW_REQUEST_RECIPIENT_HELP.both).toContain("name you");
   });
 
+  it("U8: each recipient states what GitHub must show for it; Me needs no extra access and the team choices offer Me when team detail is hidden", () => {
+    expect(GITHUB_REVIEW_REQUEST_RECIPIENT_HELP.me).toContain(
+      "Requests that name you.",
+    );
+    expect(GITHUB_REVIEW_REQUEST_RECIPIENT_HELP.me).toContain(
+      "no extra GitHub access",
+    );
+    expect(GITHUB_REVIEW_REQUEST_RECIPIENT_HELP.me).not.toContain("team");
+    for (const recipient of ["teams", "both"] as const)
+      for (const rule of [
+        "GitHub must show which team each request is for",
+        "If GitHub hides that",
+        "choosing Me works instead",
+      ])
+        expect(GITHUB_REVIEW_REQUEST_RECIPIENT_HELP[recipient]).toContain(rule);
+  });
+
   it("only an exact review request match links, and every sibling refuses a match carrying one", () => {
     const reviewRequests = {
       kind: "githubReviewRequest",
