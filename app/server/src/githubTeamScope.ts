@@ -5,9 +5,11 @@
  * Every field of a `Team` object — even `id` — needs `read:org` (or
  * `read:discussion`), and GitHub refuses the WHOLE query when one selected
  * field is out of scope: a classic token with only `repo` could not list a
- * single pull request. Only the team's `__typename` stays readable, so a
- * refused read is asked again without the Team selection: the answer still
- * tells a team request from a user request, just not WHICH team. Callers then
+ * single pull request. A refused read is asked again without the Team
+ * selection. In that answer GitHub returns each team request as a NULL
+ * `requestedReviewer`, with no `__typename` (verified live), so it cannot be
+ * told apart from any other reviewer the token cannot see: never test for
+ * `__typename === "Team"` there. Callers count those unnamed reviewers and
  * report team requests as unknown, never as "no team".
  *
  * The refusal is remembered per principal for {@link TEAM_FIELDS_REFUSED_MS},
@@ -97,7 +99,8 @@ function githubTeamFieldsRefused(config: GithubApiConfig): boolean {
 /**
  * One GraphQL read whose document selects Team fields when `query(true)` and
  * none when `query(false)`. `teams` says which document answered: false means
- * every `Team` node carries only its `__typename`. Any failure other than the
+ * every team request came back as a NULL `requestedReviewer` without a
+ * `__typename`, so team requests are unknown. Any failure other than the
  * Team-field scope refusal throws as from `githubGraphql`, and so does one of
  * the team-free document.
  */

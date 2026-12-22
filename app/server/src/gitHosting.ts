@@ -2243,8 +2243,8 @@ interface GithubOpenPull
 
 /**
  * What the open list reads per pull request; a direct re-read reads the same.
- * Without `teams`, a Team reviewer carries only its `__typename`
- * (`githubTeamScope.ts`).
+ * Without `teams`, GitHub returns a team request as a NULL `requestedReviewer`
+ * with no `__typename` (`githubTeamScope.ts`).
  */
 function githubOpenPullFields(teams: boolean): string {
   return `number title url isDraft updatedAt mergeable headRefName headRefOid baseRefName
