@@ -2674,7 +2674,8 @@ function githubOpenPullAnnotation(
  * Your teams among this pull request's requested reviewer teams. `teams` is
  * `undefined` = unknown, never "none of yours":
  * - `[]` needs proof: the connection is complete (every request on this page,
- *   each with a typed reviewer) and holds no team, or you are in no team.
+ *   each with a typed reviewer) and none is to a team of yours (no team at
+ *   all, or only named other teams), or you are in no team.
  * - A named team of yours is positive evidence, even on a partial page.
  * - Otherwise unknown: your membership could not be read, the page is
  *   partial, or a reviewer the answer does not name.

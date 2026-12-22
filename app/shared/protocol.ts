@@ -6098,7 +6098,8 @@ export interface HostedPullRequest {
    * = unknown, never "none requested": team membership could not be read, the
    * provider's page of requests was partial, or on GitHub a team was
    * requested that the token (without `read:org`) may not name. `[]` is
-   * proven: no team requested at all, or you are in no team.
+   * proven: every request was read and named, and none is to a team of yours
+   * (none to a team at all, or only to other teams), or you are in no team.
    */
   teamReviewRequests?: string[];
   draft?: boolean;

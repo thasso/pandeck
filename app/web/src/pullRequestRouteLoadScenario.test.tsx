@@ -291,6 +291,17 @@ describe("Pull Requests route load scenario", () => {
     );
   });
 
+  it("does not claim nothing needs you when the lists could not read everything", async () => {
+    await render(<PullRequestRouteHarness active target={null} />);
+    const limitation = "Team review requests are not shown.";
+    await settle([], { ...SYNC_IDLE, limitations: [limitation] });
+    expect(container!.textContent).toContain(
+      "No pull requests in the available results.",
+    );
+    expect(container!.textContent).not.toContain("need you right now");
+    expect(container!.textContent).toContain(limitation);
+  });
+
   it("keeps the limitation beside the sync-off note and its Refresh", async () => {
     await render(<PullRequestRouteHarness active target={null} />);
     const limitation = "Team review requests are not shown.";

@@ -2057,9 +2057,9 @@ Selection has two halves, and they come from different reads:
   membership leaves `teamReviewRequests` ABSENT, never empty.
 - Team review requests are proven before they are "none": `[]` only when the
   request connection is complete (`totalCount` within the page, every reviewer
-  typed) and holds no team, or when you are in no team; a named team of yours
-  counts even on a partial page; anything else leaves `teamReviewRequests`
-  ABSENT.
+  typed) and no request in it is to a team of yours (no team at all, or only
+  named other teams), or when you are in no team; a named team of yours counts
+  even on a partial page; anything else leaves `teamReviewRequests` ABSENT.
 - Team review requests without `read:org`: GitHub serves NO field of a `Team`
   (`slug`, `combinedSlug`, even `id`) to a token without `read:org` (or
   `read:discussion`), and refuses the WHOLE query that selects one. Every GitHub
