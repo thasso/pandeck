@@ -110,6 +110,7 @@ function PullRequestRouteHarness({
   const providerRefresh = {
     notice: inventory.notice,
     detail: inventory.noticeDetail,
+    limitation: inventory.limitation,
     refreshing: inventory.refreshing,
     onRefresh: inventory.refresh,
   };
@@ -147,6 +148,7 @@ function PullRequestRouteHarness({
         refreshing={inventory.refreshing}
         inventoryNotice={inventory.notice}
         inventoryNoticeDetail={inventory.noticeDetail}
+        inventoryLimitation={inventory.limitation}
         showInventoryStatus={dockOpen}
       />
     </>
@@ -287,6 +289,33 @@ describe("Pull Requests route load scenario", () => {
     expect(container!.querySelectorAll("[data-pull-request-row]")).toHaveLength(
       2,
     );
+  });
+
+  it("keeps the limitation beside the sync-off note and its Refresh", async () => {
+    await render(<PullRequestRouteHarness active target={null} />);
+    const limitation = "Team review requests are not shown.";
+    await settle(ITEMS, { ...SYNC_OFF, limitations: [limitation] });
+    expect(container!.textContent).toContain(
+      "Automatic pull request refresh is off.",
+    );
+    expect(container!.textContent).toContain(limitation);
+    expect(refreshButton()).toBeDefined();
+  });
+
+  it("keeps the limitation beside a failure elsewhere, with its reason", async () => {
+    await render(<PullRequestRouteHarness active target={null} />);
+    const limitation = "Team review requests are not shown.";
+    await settle(ITEMS, {
+      ...SYNC_IDLE,
+      failed: true,
+      failureReasons: ["GitHub is not answering (HTTP 502)."],
+      limitations: [limitation],
+    });
+    expect(container!.textContent).toContain(
+      "Could not refresh all pull requests. Showing the saved results. GitHub is not answering (HTTP 502).",
+    );
+    expect(container!.textContent).toContain(limitation);
+    expect(refreshButton()).toBeDefined();
   });
 
   it("does not spin or claim empty when an enabled server has no build running", async () => {

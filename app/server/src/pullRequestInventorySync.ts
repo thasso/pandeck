@@ -176,13 +176,14 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
     // its late answer put an open PR or old local join back into the snapshot.
     if (startedAtEpoch !== epoch) continue;
 
-    lastLimitations = build.limitations;
     const snapshot = mergePullRequestInventoryBuild(
       operations.read(),
       build,
       operations.now(),
     );
     operations.write(snapshot);
+    // Only a build whose snapshot landed speaks for what is served.
+    lastLimitations = build.limitations;
     lastRefreshFailed = build.failedProjectIds.length > 0;
     lastFailureReasons = build.failureReasons;
     return inventoryAnswer(snapshot, false);

@@ -30,12 +30,7 @@ const COLD_REFRESH_POLL_MS = 2_000;
 /** One inventory, fetched once for the whole app. */
 const INVENTORY_KEY = "pull-requests";
 
-/**
- * `limited`: the lists answered, but could not read everything (the server's
- * `sync.limitations`); those facts are unknown on the rows.
- */
-export type PullRequestInventoryNotice =
-  "idle" | "disabled" | "failed" | "limited";
+export type PullRequestInventoryNotice = "idle" | "disabled" | "failed";
 
 export interface PullRequestInventory {
   /** The listed pull requests, in the five-state model. */
@@ -43,10 +38,16 @@ export interface PullRequestInventory {
   /** A provider-side condition the visible surface can act on. */
   notice: PullRequestInventoryNotice | undefined;
   /**
-   * Why, for a `failed` or `limited` notice, as the server's sentences; a
-   * string so the props carrying it stay stable while it does.
+   * Why, for a `failed` notice, as the server's sentences; a string so the
+   * props carrying it stay stable while it does.
    */
   noticeDetail: string | undefined;
+  /**
+   * What the answered lists could not read (the server's
+   * `sync.limitations`), shown whatever the notice; those facts are unknown
+   * on the rows. A string, for stable props.
+   */
+  limitation: string | undefined;
   /** Oldest project refresh represented. Absent until a snapshot lands. */
   fetchedAt: number | undefined;
   /** Refetch now, keeping what is on screen (R2) — the retry behind an `ErrorNote`. */
@@ -123,15 +124,13 @@ export function usePullRequestInventory(active: boolean): PullRequestInventory {
           ? "disabled"
           : cold
             ? "idle"
-            : response?.sync.limitations?.length
-              ? "limited"
-              : undefined;
+            : undefined;
   const noticeDetail =
     notice === "failed" && response?.sync.failed
       ? response.sync.failureReasons?.join(" ") || undefined
-      : notice === "limited"
-        ? response?.sync.limitations?.join(" ")
-        : undefined;
+      : undefined;
+  const limitation =
+    (active && response?.sync.limitations?.join(" ")) || undefined;
 
   // Only watch closely when a cold response actually reports work. Wait for
   // each GET to answer before scheduling another, so a slow local read is not
@@ -200,6 +199,7 @@ export function usePullRequestInventory(active: boolean): PullRequestInventory {
     state: items,
     notice,
     noticeDetail,
+    limitation,
     fetchedAt,
     reload,
     refresh,

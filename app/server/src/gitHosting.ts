@@ -176,7 +176,6 @@ import {
 import { errorText } from "./errors.ts";
 import {
   githubGraphqlWithTeams,
-  githubTeamFieldsRefused,
   resetGithubTeamScopeForTests,
 } from "./githubTeamScope.ts";
 import {
@@ -686,10 +685,10 @@ export interface GitHostingProvider {
    */
   rateLimit?(): { remaining: number; resetAt: number } | null;
   /**
-   * OPTIONAL: what `listOpenPullRequests` cannot read for this repository's
-   * credential, as one short sentence the user can act on; `undefined` when
-   * it reads everything. The facts it could not read are reported unknown
-   * on each pull request, never as "none".
+   * OPTIONAL: what THIS provider's latest `listOpenPullRequests` answer could
+   * not read for lack of credential scope, as one short sentence the user can
+   * act on; `undefined` when nothing of it was hidden that way. Those facts
+   * are reported unknown on each pull request, never as "none".
    */
   openListLimitation?(): string | undefined;
 }
@@ -720,7 +719,7 @@ interface ProviderPullRequestConversation {
   requestedReviewers: {
     users: string[];
     teams: string[];
-    unnamedTeams?: number;
+    unnamedReviewers?: number;
   };
   /** Oldest first. */
   timeline: PullRequestTimelineEntry[];
@@ -865,14 +864,20 @@ async function githubPullRequestConversation(
   const { threads, threadsTotal } = githubReviewThreadsOf(pull.reviewThreads);
   const users: string[] = [];
   const teams: string[] = [];
-  let unnamedTeams = 0;
+  // Requests the answer does not name: without `read:org` GitHub answers a
+  // team request as a null reviewer (`githubTeamReviewRequests`).
+  let unnamedReviewers = 0;
   for (const request of pull.reviewRequests?.nodes ?? []) {
     const reviewer = request?.requestedReviewer;
     if (reviewer?.__typename === "User" && reviewer.login)
       users.push(reviewer.login);
     else if (reviewer?.__typename === "Team" && teamsRead && reviewer.slug)
       teams.push(reviewer.slug);
-    else if (reviewer?.__typename === "Team" && !teamsRead) unnamedTeams += 1;
+    else if (
+      typeof reviewer?.__typename !== "string" ||
+      (reviewer.__typename === "Team" && !teamsRead)
+    )
+      unnamedReviewers += 1;
   }
   const entriesTotal =
     (pull.comments?.totalCount ?? 0) + (pull.reviews?.totalCount ?? 0);
@@ -887,7 +892,7 @@ async function githubPullRequestConversation(
     requestedReviewers: {
       users,
       teams,
-      ...(unnamedTeams > 0 ? { unnamedTeams } : {}),
+      ...(unnamedReviewers > 0 ? { unnamedReviewers } : {}),
     },
     timeline,
     ...((pull.comments?.totalCount ?? 0) >
@@ -2436,7 +2441,7 @@ async function githubOpenPullRequests(
   ref: RemoteRepoRef,
   repoWebUrl: string,
   signal: AbortSignal,
-): Promise<HostedPullRequest[]> {
+): Promise<{ pulls: HostedPullRequest[]; teamsHidden: boolean }> {
   const key = githubRepoKey(ref);
   const generation = openPullAnnotationGeneration(key);
   const { data, teams } = await githubGraphqlWithTeams<{
@@ -2469,7 +2474,15 @@ async function githubOpenPullRequests(
   }
   if (openPullAnnotationGeneration(key) === generation)
     openPullAnnotations.set(key, { at: Date.now(), byNumber });
-  return githubHostedPulls(config, ref, login, pulls, teams, signal);
+  const { hosted, teamsHidden } = await githubHostedPulls(
+    config,
+    ref,
+    login,
+    pulls,
+    teams,
+    signal,
+  );
+  return { pulls: hosted, teamsHidden };
 }
 
 /**
@@ -2519,7 +2532,7 @@ async function githubPullRequestRechecks(
       const pull = data.repository?.[`pr${number}`];
       return pull && pull.number === number ? [pull] : [];
     });
-    const hosted = await githubHostedPulls(
+    const { hosted } = await githubHostedPulls(
       config,
       ref,
       login,
@@ -2658,23 +2671,42 @@ function githubOpenPullAnnotation(
 }
 
 /**
- * Your teams among this pull request's requested reviewer teams, or
- * `undefined` = unknown: your membership could not be read, or a team was
- * requested that the answer does not name (`teamsRead` false: the token lacks
- * `read:org`, `githubTeamScope.ts`). A pull request with no team request at
- * all is `[]` either way.
+ * Your teams among this pull request's requested reviewer teams. `teams` is
+ * `undefined` = unknown, never "none of yours":
+ * - `[]` needs proof: the connection is complete (every request on this page,
+ *   each with a typed reviewer) and holds no team, or you are in no team.
+ * - A named team of yours is positive evidence, even on a partial page.
+ * - Otherwise unknown: your membership could not be read, the page is
+ *   partial, or a reviewer the answer does not name.
+ *
+ * Without the Team selection (`teamsRead` false: the token lacks `read:org`,
+ * `githubTeamScope.ts`) GitHub answers a team request as a NULL
+ * `requestedReviewer` — not as a `Team` — so a null or `Team` reviewer there
+ * is a team this token may not see, and sets `scopeHidden`.
  */
 function githubTeamReviewRequests(
   pull: GithubOpenPull,
   myTeams: Set<string> | null,
   teamsRead: boolean,
-): string[] | undefined {
-  if (!myTeams) return undefined;
-  const teams = (pull.reviewRequests?.nodes ?? [])
-    .map((node) => node?.requestedReviewer)
-    .filter((reviewer) => reviewer?.__typename === "Team");
-  if (!teamsRead && teams.length > 0) return undefined;
-  return teams
+): { teams: string[] | undefined; scopeHidden: boolean } {
+  const nodes = pull.reviewRequests?.nodes;
+  const reviewers = (nodes ?? []).map((node) => node?.requestedReviewer);
+  const totalCount = pull.reviewRequests?.totalCount;
+  const unnamed = reviewers.filter(
+    (reviewer) => typeof reviewer?.__typename !== "string",
+  ).length;
+  const complete =
+    Array.isArray(nodes) &&
+    typeof totalCount === "number" &&
+    totalCount <= nodes.length &&
+    unnamed === 0;
+  const teams = reviewers.filter((reviewer) => reviewer?.__typename === "Team");
+  if ((complete && teams.length === 0) || myTeams?.size === 0)
+    return { teams: [], scopeHidden: false };
+  if (!teamsRead && (teams.length > 0 || unnamed > 0))
+    return { teams: undefined, scopeHidden: true };
+  if (!myTeams) return { teams: undefined, scopeHidden: false };
+  const mine = teams
     .filter(
       (reviewer) =>
         reviewer!.slug &&
@@ -2682,9 +2714,17 @@ function githubTeamReviewRequests(
         myTeams.has(reviewer!.combinedSlug.toLowerCase()),
     )
     .map((reviewer) => reviewer!.slug!);
+  return {
+    teams: mine.length > 0 || complete ? mine : undefined,
+    scopeHidden: false,
+  };
 }
 
-/** GraphQL pull requests as the list-shaped facts, in input order. */
+/**
+ * GraphQL pull requests as the list-shaped facts, in input order, and
+ * whether any of them has team requests the answer could not name
+ * (`githubTeamReviewRequests`'s `scopeHidden`).
+ */
 async function githubHostedPulls(
   config: GithubApiConfig,
   ref: RemoteRepoRef,
@@ -2692,7 +2732,7 @@ async function githubHostedPulls(
   pulls: GithubOpenPull[],
   teamsRead: boolean,
   signal: AbortSignal,
-): Promise<HostedPullRequest[]> {
+): Promise<{ hosted: HostedPullRequest[]; teamsHidden: boolean }> {
   const reviewRequested = new Set<number>();
   if (login)
     await Promise.all(
@@ -2722,12 +2762,14 @@ async function githubHostedPulls(
       }),
     );
   const myTeams = await githubViewerTeams(config, signal);
-  return pulls.map((pull) => {
-    const teamReviewRequests = githubTeamReviewRequests(
+  let teamsHidden = false;
+  const hosted = pulls.map((pull): HostedPullRequest => {
+    const { teams: teamReviewRequests, scopeHidden } = githubTeamReviewRequests(
       pull,
       myTeams,
       teamsRead,
     );
+    if (scopeHidden) teamsHidden = true;
     return {
       number: pull.number,
       url: pull.url,
@@ -2753,6 +2795,7 @@ async function githubHostedPulls(
       viewerReview: githubViewerReview(pull, login),
     };
   });
+  return { hosted, teamsHidden };
 }
 
 /**
@@ -3345,6 +3388,8 @@ function githubProvider(
   const repoApi = `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}`;
   const repoWebUrl = `${GITHUB_WEB_BASE}/${ref.owner}/${ref.repo}`;
   const signal = () => requestSignal(parentSignal);
+  /** The latest list's own answer could not name a requested team. */
+  let listTeamsHidden = false;
   // The pull-request writes and their reads are `githubPullRequestWrites.ts`'s,
   // each request under its own timeout; this provider maps and evicts.
   /** Open pull requests based on `branch`, which keep it from being deleted. */
@@ -3823,13 +3868,18 @@ function githubProvider(
         githubReviewApp(review.user?.login, false),
       );
     },
-    listOpenPullRequests() {
-      return githubOpenPullRequests(config, ref, repoWebUrl, signal());
+    async listOpenPullRequests() {
+      const { pulls, teamsHidden } = await githubOpenPullRequests(
+        config,
+        ref,
+        repoWebUrl,
+        signal(),
+      );
+      listTeamsHidden = teamsHidden;
+      return pulls;
     },
     openListLimitation() {
-      return githubTeamFieldsRefused(config)
-        ? GITHUB_TEAM_SCOPE_LIMITATION
-        : undefined;
+      return listTeamsHidden ? GITHUB_TEAM_SCOPE_LIMITATION : undefined;
     },
     readViewerReplies(requests, options) {
       return githubViewerReplyReads(

@@ -369,10 +369,16 @@ describe("the status block", () => {
       number: 7,
       fetchedAt: 0,
       body: "",
-      requestedReviewers: { users: ["ada"], teams: ["core"], unnamedTeams: 2 },
+      requestedReviewers: {
+        users: ["ada"],
+        teams: ["core"],
+        unnamedReviewers: 2,
+      },
     };
     const text = render(pr(), {}, ready(conversation)).textContent;
-    expect(text).toContain("Reviewersada, @core, 2 unnamed teams");
+    expect(text).toContain(
+      "Reviewersada, @core, 2 not visible to the token (likely teams)",
+    );
   });
 
   it("states an unread CI as unknown rather than as a pass", () => {

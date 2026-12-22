@@ -6095,7 +6095,10 @@ export interface HostedPullRequest {
   assignedToMe?: boolean;
   /**
    * Requested reviewer TEAMS the authenticated user belongs to, by name. Absent
-   * = unknown (team membership could not be read), never "none requested".
+   * = unknown, never "none requested": team membership could not be read, the
+   * provider's page of requests was partial, or on GitHub a team was
+   * requested that the token (without `read:org`) may not name. `[]` is
+   * proven: no team requested at all, or you are in no team.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
@@ -6324,8 +6327,10 @@ export interface PullRequestInventoryItem {
   assignedToMe?: boolean;
   /**
    * Your teams whose review was requested (open pull requests only). Absent
-   * means unknown, not "no team": membership could not be read, or on GitHub
-   * the open-list answer does not name the login proven now.
+   * means unknown, not "no team": membership could not be read, the requests
+   * were read only in part, the token (GitHub without `read:org`) may not name
+   * a requested team, or on GitHub the open-list answer does not name the
+   * login proven now.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
@@ -6614,14 +6619,15 @@ export interface PullRequestConversationResponse {
   /** Everyone assigned, by login. */
   assignees?: string[];
   /**
-   * Pending review requests: users by login, teams by name. `unnamedTeams`
-   * counts team requests the provider would not name to this token (GitHub
-   * without the `read:org` scope); absent when every team is named.
+   * Pending review requests: users by login, teams by name.
+   * `unnamedReviewers` counts requests the provider would not name to this
+   * token — on GitHub without the `read:org` scope, every team request;
+   * absent when every request is named.
    */
   requestedReviewers?: {
     users: string[];
     teams: string[];
-    unnamedTeams?: number;
+    unnamedReviewers?: number;
   };
   /** Comments and submitted reviews, oldest first. */
   timeline?: PullRequestTimelineEntry[];

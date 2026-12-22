@@ -43,8 +43,10 @@ import {
   type GitHostingProvider,
 } from "../gitHosting.ts";
 import { resolvePushTarget } from "../pushWorkflow.ts";
-import { errorText } from "../errors.ts";
-import { pullRequestProviderFailureReason } from "../gitHostingFailureReason.ts";
+import {
+  pullRequestProviderFailureLog,
+  pullRequestProviderFailureReason,
+} from "../gitHostingFailureReason.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
 import { isMainWorktreeId } from "./worktreeResolve.ts";
 
@@ -316,11 +318,6 @@ const prCache = new Map<
  */
 let loggedListFailures = new Set<string>();
 
-/** The log's copy of a cause: one line, bounded. */
-function logCause(err: unknown): string {
-  return errorText(err).replace(/\s+/g, " ").slice(0, 500);
-}
-
 /**
  * Bumped by every {@link invalidateProjectPullRequests}. A list read that
  * STARTED before an invalidation describes the repository from before the
@@ -424,7 +421,7 @@ export async function projectPullRequestsWithFailures(
           payload = null;
           failure = {
             reason: pullRequestProviderFailureReason(err),
-            cause: logCause(err),
+            cause: pullRequestProviderFailureLog(err),
           };
         }
         if (generation === prCacheGeneration)

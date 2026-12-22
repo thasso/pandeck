@@ -5,8 +5,13 @@ import { Button } from "../ui/button.tsx";
 
 export interface PullRequestRefreshProps {
   notice: PullRequestInventoryNotice | undefined;
-  /** Why, for a `failed` or `limited` notice (`usePullRequestInventory`). */
+  /** Why, for a `failed` notice (`usePullRequestInventory`). */
   detail?: string | undefined;
+  /**
+   * What the answered lists could not read, whatever the notice: a failure
+   * elsewhere or sync being off does not make it less true.
+   */
+  limitation?: string | undefined;
   refreshing: boolean;
   onRefresh: () => void;
 }
@@ -23,6 +28,24 @@ export function PullRequestInventoryStatus({
   readError: string | undefined;
   onReload: () => void;
 }) {
+  const note = inventoryNote(refresh, hasSnapshot, readError, onReload);
+  if (!refresh?.limitation) return note;
+  return (
+    <>
+      {note}
+      <Alert role="status">
+        <AlertDescription>{refresh.limitation}</AlertDescription>
+      </Alert>
+    </>
+  );
+}
+
+function inventoryNote(
+  refresh: PullRequestRefreshProps | undefined,
+  hasSnapshot: boolean,
+  readError: string | undefined,
+  onReload: () => void,
+) {
   if (refresh?.notice === "failed") {
     return (
       <ErrorNote
@@ -52,12 +75,6 @@ export function PullRequestInventoryStatus({
     );
   }
   if (!refresh?.notice) return null;
-  if (refresh.notice === "limited")
-    return refresh.detail ? (
-      <Alert role="status">
-        <AlertDescription>{refresh.detail}</AlertDescription>
-      </Alert>
-    ) : null;
   return (
     <Alert role="status">
       <AlertDescription>

@@ -458,6 +458,26 @@ test("a partial failure says why, and a limitation rides along until it clears",
   });
 });
 
+test("a build whose snapshot write fails publishes none of its limitations", async () => {
+  setPullRequestInventorySyncOperationsForTests({
+    build: async () => ({
+      ...emptyBuild(),
+      items: [item("pa", 1)],
+      projectIds: ["pa"],
+      limitations: ["Team review requests are not shown."],
+    }),
+    read: () => null,
+    write: () => {
+      throw new Error("disk full");
+    },
+    now: () => 400,
+  });
+
+  await assert.rejects(refreshPullRequestInventoryNow(), /disk full/);
+
+  assert.equal(readPullRequestInventory().sync.limitations, undefined);
+});
+
 test("one failed project does not slow healthy projects below the normal cadence", async () => {
   vi.useFakeTimers();
   try {

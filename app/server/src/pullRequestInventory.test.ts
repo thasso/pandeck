@@ -738,7 +738,13 @@ test("a failed list says why, and logs each distinct cause once", async () => {
   const revoked = "revoked";
   const unscoped = "unscoped";
   const limited = "limited";
-  const unauthorized = new GithubHttpError(401, "GitHub 401 (test cause)");
+  // The provider (or a proxy) echoes a credential into its answer: it may
+  // reach neither the log nor the wire.
+  const unauthorized = new GithubHttpError(
+    401,
+    "GitHub 401: Bad credentials for token ghp_echoedSecret123",
+    '{"message":"Bad credentials ghp_echoedSecret123"}',
+  );
   serveProviders({
     [mainPath(revoked)]: provider(revoked, {
       listOpenPullRequests: async () => {
@@ -769,10 +775,18 @@ test("a failed list says why, and logs each distinct cause once", async () => {
     ]);
     const logged = () =>
       warn.mock.calls.filter((call) =>
-        String(call[1]).includes("(test cause)"),
+        String(call[1]).includes("(GithubHttpError 401)"),
       );
     assert.equal(logged().length, 1);
     assert.match(String(logged()[0]![0]), /revoked, unscoped/);
+    assert.equal(
+      String(logged()[0]![1]),
+      "GitHub rejected the token; it may have expired or been revoked. (GithubHttpError 401)",
+    );
+    assert.doesNotMatch(
+      JSON.stringify([warn.mock.calls, build.failureReasons]),
+      /echoedSecret/,
+    );
 
     // The same cause on the next refresh (cached or read again) is not news.
     await buildPullRequestInventory(rows);

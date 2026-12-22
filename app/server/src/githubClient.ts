@@ -172,31 +172,59 @@ export class GithubHttpError extends Error {
 const MAX_GRAPHQL_REASON_COUNT = 32;
 const MAX_GRAPHQL_REASON_CHARS = 16 * 1024;
 
-function boundedGraphqlReasons(reasons: readonly string[]): string[] {
+function boundedGraphqlReasons(reasons: readonly string[]): {
+  bounded: string[];
+  /** Every reason was kept, whole. */
+  whole: boolean;
+} {
   const bounded: string[] = [];
   let chars = 0;
+  let whole = true;
   for (const reason of reasons) {
-    if (!reason) continue;
-    if (bounded.length >= MAX_GRAPHQL_REASON_COUNT) break;
+    if (!reason) {
+      whole = false;
+      continue;
+    }
+    if (bounded.length >= MAX_GRAPHQL_REASON_COUNT)
+      return { bounded, whole: false };
     const remaining = MAX_GRAPHQL_REASON_CHARS - chars;
-    if (remaining <= 0) break;
+    if (remaining <= 0) return { bounded, whole: false };
     const retained = reason.slice(0, remaining);
+    if (retained.length < reason.length) whole = false;
     bounded.push(retained);
     chars += retained.length;
   }
-  return bounded;
+  return { bounded, whole };
 }
 
 export class GithubGraphqlError extends Error {
   /** Bounded untrusted upstream strings, separate from the legacy diagnostic message. */
   declare readonly reasons: readonly string[];
+  /**
+   * {@link reasons} holds EVERY error of the answer, whole: none lacked a
+   * text message, none was cut by the bounds. Only then may a caller decide
+   * from what all of them say. False unless the caller vouched for the list.
+   */
+  declare readonly reasonsComplete: boolean;
+  /**
+   * Who the refused answer was made as ({@link githubPrincipal}'s form), when
+   * it was one: through the gateway, the login it answered under.
+   */
+  declare readonly principal: string | undefined;
 
-  constructor(message: string, reasons: readonly string[] = []) {
+  constructor(
+    message: string,
+    reasons: readonly string[] = [],
+    answer: { complete?: boolean; principal?: string } = {},
+  ) {
     super(message);
     this.name = "GithubGraphqlError";
-    Object.defineProperty(this, "reasons", {
-      value: boundedGraphqlReasons(reasons),
+    const { bounded, whole } = boundedGraphqlReasons(reasons);
+    Object.defineProperty(this, "reasons", { value: bounded });
+    Object.defineProperty(this, "reasonsComplete", {
+      value: answer.complete === true && whole && bounded.length > 0,
     });
+    Object.defineProperty(this, "principal", { value: answer.principal });
   }
 }
 
@@ -1216,18 +1244,26 @@ export async function githubGraphql<T>(
     ...(signal !== undefined ? { signal } : {}),
   });
   if (Array.isArray(res.data.errors) && res.data.errors.length > 0) {
-    const messages = res.data.errors
-      .map((item) => item?.message)
-      .filter(Boolean);
+    const errors: unknown[] = res.data.errors;
+    const messages = errors.map((item) =>
+      item && typeof item === "object" && "message" in item
+        ? (item as { message?: unknown }).message
+        : undefined,
+    );
+    const texts = messages.filter(
+      (message): message is string =>
+        typeof message === "string" && message.length > 0,
+    );
     throw new GithubGraphqlError(
-      `GitHub GraphQL query failed: ${messages.join("; ") || "unspecified error"}`,
-      messages.filter(
-        (message): message is string => typeof message === "string",
-      ),
+      `GitHub GraphQL query failed: ${texts.join("; ") || "unspecified error"}`,
+      texts,
+      { complete: texts.length === errors.length, principal: res.principal },
     );
   }
   if (!res.data.data)
-    throw new GithubGraphqlError("GitHub GraphQL query returned no data.");
+    throw new GithubGraphqlError("GitHub GraphQL query returned no data.", [], {
+      principal: res.principal,
+    });
   return res.data.data;
 }
 

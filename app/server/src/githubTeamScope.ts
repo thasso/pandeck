@@ -47,10 +47,12 @@ function refusedScopes(reason: string): string[] {
 /**
  * The scopes a GraphQL refusal says the token lacks, when EVERY error of the
  * answer is a missing-scope refusal: each refused field's admitting scopes,
- * deduplicated. `undefined` for any other failure, or a mixed one.
+ * deduplicated. `undefined` for any other failure, a mixed one, or one whose
+ * errors were not all kept whole (`reasonsComplete`): an error the list lost
+ * could be of another kind.
  */
 export function githubMissingScopes(err: unknown): string[][] | undefined {
-  if (!(err instanceof GithubGraphqlError) || err.reasons.length === 0)
+  if (!(err instanceof GithubGraphqlError) || !err.reasonsComplete)
     return undefined;
   const seen = new Map<string, string[]>();
   for (const reason of err.reasons) {
@@ -82,7 +84,7 @@ function remembers(config: GithubApiConfig): boolean {
  * Whether GitHub refused this config's Team fields within the last hour, so
  * its reads leave them out (team review requests unknown).
  */
-export function githubTeamFieldsRefused(config: GithubApiConfig): boolean {
+function githubTeamFieldsRefused(config: GithubApiConfig): boolean {
   if (!remembers(config)) return false;
   const principal = githubPrincipal(config);
   const at = teamFieldsRefused.get(principal);
@@ -113,8 +115,12 @@ export async function githubGraphqlWithTeams<T>(
       };
     } catch (err) {
       if (!isTeamFieldRefusal(err)) throw err;
-      if (remembers(config))
-        teamFieldsRefused.set(githubPrincipal(config), Date.now());
+      // Remembered for whoever ANSWERED the refusal: through the gateway the
+      // login can change between asking and answering, and another
+      // account's refusal must not hide this one's teams.
+      const principal = (err as GithubGraphqlError).principal;
+      if (remembers(config) && principal !== undefined)
+        teamFieldsRefused.set(principal, Date.now());
     }
   }
   return {

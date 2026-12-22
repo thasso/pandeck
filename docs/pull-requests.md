@@ -2055,21 +2055,32 @@ Selection has two halves, and they come from different reads:
   needs only `repo`. The GitHub list reads each requested team's
   `slug`/`combinedSlug` and matches those against the membership. Unknown
   membership leaves `teamReviewRequests` ABSENT, never empty.
+- Team review requests are proven before they are "none": `[]` only when the
+  request connection is complete (`totalCount` within the page, every reviewer
+  typed) and holds no team, or when you are in no team; a named team of yours
+  counts even on a partial page; anything else leaves `teamReviewRequests`
+  ABSENT.
 - Team review requests without `read:org`: GitHub serves NO field of a `Team`
   (`slug`, `combinedSlug`, even `id`) to a token without `read:org` (or
   `read:discussion`), and refuses the WHOLE query that selects one. Every GitHub
   query that selects Team fields — the open list, the follow rechecks, the
-  conversation — goes through `githubTeamScope.ts`: on that refusal (and only
-  when every error of the answer is a `read:org` scope refusal) it asks again
-  without the Team selection, and remembers the refusal per principal for an
-  hour, so a token without the scope costs one refused query an hour and a token
-  later granted it heals without a restart. The team-free answer still carries
-  each requested reviewer's `__typename`: a pull request with a `Team` request
-  leaves `teamReviewRequests` ABSENT (unknown, never "no team of yours"); one
-  with no team request at all keeps `[]`. The provider reports the gap through
-  `openListLimitation()`, which reaches the client as `sync.limitations`
-  (below); the conversation counts the teams it could not name as
-  `requestedReviewers.unnamedTeams`.
+  conversation — goes through `githubTeamScope.ts`: on that refusal it asks
+  again without the Team selection, and remembers the refusal for an hour under
+  the principal that ANSWERED it (through the gateway the login can change
+  between asking and answering), so a token without the scope costs one refused
+  query an hour and a token later granted it heals without a restart. It retries
+  only when every error of the answer is a `read:org` scope refusal and none was
+  lost (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by
+  the diagnostic bounds); a mixed or incomplete answer throws. The team-free
+  answer names users, but GitHub answers each TEAM request in it as a NULL
+  `requestedReviewer` (verified live: no error, no `__typename`), so a pull
+  request with a null or `Team` reviewer leaves `teamReviewRequests` ABSENT
+  (unknown, never "no team of yours"), and the inbox then says "Your direct
+  review is no longer requested · team requests unknown" rather than claiming no
+  request at all. When the list's OWN answer hid a team that way, the provider
+  says so through `openListLimitation()`, which reaches the client as
+  `sync.limitations` (below); the conversation counts the requests it could not
+  name as `requestedReviewers.unnamedReviewers`.
 - An open pull request you FOLLOW is inventoried too, whether or not the list
   still names it for you (see [Follows](#follows)).
 - A MERGED or CLOSED pull request is inventoried while a local active worktree
@@ -2567,15 +2578,18 @@ While `sync.failed`, `sync.failureReasons` says why, as distinct short sentences
 the user can act on ("The GitHub token lacks the read:org scope.", "GitHub
 rejected the token; …", a rate limit, SAML single sign-on, a timeout).
 `gitHostingFailureReason.ts` owns them: every text is fixed there, and a
-provider answer is only matched, never passed on — the one value read out of one
-is a scope name that must look like one — so no token or upstream message
-reaches the wire. `sync.limitations` carries what the last build's answered
-lists could not read (`GitHostingProvider.openListLimitation`, today only the
-missing `read:org`); the client shows it as a status note beside the rows, and
-the failure note appends the reasons. The server log gets the underlying error
-of a failed project list ONCE per distinct cause, naming the projects, for as
-long as that cause persists: a cause that clears and comes back is logged again,
-one that persists is not re-logged every five minutes.
+provider answer is only matched, never passed on — the one value taken from one
+is a scope name, and only one of GitHub's literal scope names — so no token or
+upstream message (which a provider or proxy may echo a credential into) reaches
+the wire OR the log. `sync.limitations` carries what the last build whose
+snapshot was written could not read (`GitHostingProvider.openListLimitation`,
+today only the missing `read:org`); the client shows it as its own status note
+beside the rows whatever else the notice says (a failure elsewhere, sync off),
+and the failure note appends the reasons. The server log gets a failed project
+list ONCE per distinct cause — the same fixed sentence plus the error class and
+HTTP status, naming the projects — for as long as that cause persists: a cause
+that clears and comes back is logged again, one that persists is not re-logged
+every five minutes.
 
 Every key in this projection is a REPOSITORY and a number, never a number alone
 (`pullRequestIdentity.ts`: `<provider>#<owner>/<repo>#<number>`, derived from

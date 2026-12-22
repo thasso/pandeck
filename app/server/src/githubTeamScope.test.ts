@@ -63,6 +63,10 @@ interface Call {
 function stubGithub(
   graphql: (query: string) => unknown,
   refuseTeams = true,
+  /** `/user/teams`'s answer; `null` = it fails (403). */
+  myTeams: Array<Record<string, unknown>> | null = [
+    { slug: "core", organization: { login: "acme" } },
+  ],
 ): Call[] {
   const calls: Call[] = [];
   globalThis.fetch = (async (
@@ -80,9 +84,13 @@ function stubGithub(
       query: body.query ?? "",
       token: headers.get("authorization"),
     });
+    if (path === "/user/teams" && myTeams === null)
+      return new Response("{}", { status: 403 });
+    if (path.endsWith("/requested_reviewers"))
+      return Response.json({ users: [], teams: [] });
     const answer =
       path === "/user/teams"
-        ? [{ slug: "core", organization: { login: "acme" } }]
+        ? myTeams
         : refuseTeams && /on Team/.test(body.query ?? "")
           ? REFUSED
           : graphql(body.query ?? "");
@@ -99,7 +107,7 @@ const graphqlCalls = (calls: Call[]) =>
 
 function pullNode(
   number: number,
-  reviewers: Array<Record<string, unknown>>,
+  reviewers: Array<Record<string, unknown> | null>,
 ): Record<string, unknown> {
   return {
     number,
@@ -136,7 +144,9 @@ function openList(teamsNamed: boolean) {
                     slug: "core",
                     combinedSlug: "acme/core",
                   }
-                : { __typename: "Team" },
+                : // What GitHub really answers for a team request when
+                  // the query selects no Team field: a null reviewer.
+                  null,
             ]),
             pullNode(2, [{ __typename: "User", login: "me" }]),
             pullNode(3, []),
@@ -233,7 +243,7 @@ test("rechecks without read:org answer from the team-free query", async () => {
             `pr${number}`,
             {
               state: number === 4 ? "OPEN" : "MERGED",
-              ...pullNode(number, [{ __typename: "Team" }]),
+              ...pullNode(number, [null]),
             },
           ]),
       ),
@@ -266,7 +276,7 @@ test("the conversation without read:org counts the teams it cannot name", async 
           reviewRequests: {
             nodes: [
               { requestedReviewer: { __typename: "User", login: "ada" } },
-              { requestedReviewer: { __typename: "Team" } },
+              { requestedReviewer: null },
               { requestedReviewer: { __typename: "Team" } },
             ],
           },
@@ -283,7 +293,7 @@ test("the conversation without read:org counts the teams it cannot name", async 
   assert.deepEqual(conversation.requestedReviewers, {
     users: ["ada"],
     teams: [],
-    unnamedTeams: 2,
+    unnamedReviewers: 2,
   });
   assert.equal(graphqlCalls(calls).length, 2);
 });
@@ -306,12 +316,93 @@ test("a refusal mixed with another error is not retried without teams", async ()
   assert.equal(graphqlCalls(calls).length, 1);
 });
 
+test("without read:org, a user in no team is proven unasked and sees no note", async () => {
+  stubGithub(() => openList(false), true, []);
+  const provider = githubProvider();
+
+  const pulls = await provider.listOpenPullRequests();
+
+  assert.deepEqual(pulls![0]!.teamReviewRequests, []);
+  assert.equal(provider.openListLimitation!(), undefined);
+});
+
+test("no team request is proven only by a complete, typed connection", async () => {
+  // Membership unreadable, but a complete answer with no team needs none.
+  stubGithub(() => openList(true), false, null);
+  const unread = await githubProvider().listOpenPullRequests();
+  assert.deepEqual(unread![1]!.teamReviewRequests, []);
+  assert.equal("teamReviewRequests" in unread![0]!, false);
+
+  // A partial page, or an untyped reviewer, proves nothing.
+  resetGithubOpenPullAnnotationsForTests();
+  const partial = pullNode(4, [{ __typename: "User", login: "ada" }]);
+  (partial.reviewRequests as { totalCount: number }).totalCount = 101;
+  const untyped = pullNode(5, []);
+  (untyped.reviewRequests as { nodes: unknown[] }).nodes = [
+    { requestedReviewer: null },
+  ];
+  (untyped.reviewRequests as { totalCount: number }).totalCount = 1;
+  stubGithub(
+    () => ({
+      data: {
+        viewer: { login: "me" },
+        repository: { pullRequests: { nodes: [partial, untyped] } },
+      },
+    }),
+    false,
+  );
+  const pulls = await githubProvider().listOpenPullRequests();
+  assert.equal("teamReviewRequests" in pulls![0]!, false);
+  assert.equal("teamReviewRequests" in pulls![1]!, false);
+});
+
+test("the note comes from the list's own answer, not the remembered refusal", async () => {
+  vi.useFakeTimers({ now: Date.parse("2026-12-01T00:00:00Z") });
+  stubGithub(() => openList(false));
+  const provider = githubProvider();
+  await provider.listOpenPullRequests();
+  assert.match(provider.openListLimitation!() ?? "", /read:org/);
+
+  // The memory expires; until this provider lists again, its note still
+  // describes the answer it served.
+  vi.setSystemTime(Date.parse("2026-12-01T01:00:01Z"));
+  assert.match(provider.openListLimitation!() ?? "", /read:org/);
+  // A list whose answer hides no team carries no note, refusal or not.
+  stubGithub(() => ({
+    data: {
+      viewer: { login: "me" },
+      repository: { pullRequests: { nodes: [pullNode(3, [])] } },
+    },
+  }));
+  await provider.listOpenPullRequests();
+  assert.equal(provider.openListLimitation!(), undefined);
+});
+
+test("a refusal beside an error with no text, or past the bounds, is not retried", async () => {
+  for (const errors of [
+    [{ message: refusal("slug") }, { type: "SOMETHING_ELSE" }],
+    Array.from({ length: 33 }, () => ({ message: refusal("slug") })),
+  ]) {
+    resetGithubOpenPullAnnotationsForTests();
+    const calls = stubGithub(() => ({ errors }), false);
+    await assert.rejects(
+      githubProvider().listOpenPullRequests(),
+      GithubGraphqlError,
+    );
+    assert.equal(graphqlCalls(calls).length, 1);
+  }
+});
+
 /* ------------------------------ failure reasons ---------------------------- */
 
 test("failure reasons are fixed sentences, never provider text", () => {
-  const scope = new GithubGraphqlError("GitHub GraphQL query failed: …", [
-    `Your token has not been granted the required scopes to execute this query. The 'login' field requires one of the following scopes: ['read:org'], but your token has only been granted the: ['repo'] scopes.`,
-  ]);
+  const scope = new GithubGraphqlError(
+    "GitHub GraphQL query failed: …",
+    [
+      `Your token has not been granted the required scopes to execute this query. The 'login' field requires one of the following scopes: ['read:org'], but your token has only been granted the: ['repo'] scopes.`,
+    ],
+    { complete: true },
+  );
   assert.equal(
     pullRequestProviderFailureReason(scope),
     "The GitHub token lacks the read:org scope.",
@@ -337,6 +428,19 @@ test("failure reasons are fixed sentences, never provider text", () => {
       new GithubHttpError(403, "GitHub 403", undefined, undefined, true),
     ),
     /rate limit/,
+  );
+  // A scope that is not one of GitHub's is not echoed, however it looks.
+  assert.equal(
+    pullRequestProviderFailureReason(
+      new GithubGraphqlError(
+        "x",
+        [
+          "Your token has not been granted the required scopes to execute this query. The 'x' field requires one of the following scopes: ['secret:abc'], but",
+        ],
+        { complete: true },
+      ),
+    ),
+    "The GitHub token lacks a scope this read needs.",
   );
   // An unrecognized failure names no upstream text, token or URL.
   const opaque = pullRequestProviderFailureReason(
