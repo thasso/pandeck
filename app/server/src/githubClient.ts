@@ -491,16 +491,15 @@ export async function githubRequest<T>(
   const overtaken = !fresh && sent.seen !== null && current !== undefined;
   const rateRemaining = numberOrNull(header("x-ratelimit-remaining"));
   const rateExhausted = wholeOrNull(header("x-ratelimit-remaining")) === 0;
-  const rateReset = numberOrNull(header("x-ratelimit-reset"));
-  if (!stateless && rateRemaining !== null && rateReset !== null)
+  if (!stateless)
     recordCoreRateLimit(
       principal,
       header("x-ratelimit-resource") ??
         (/^(\/api(\/v3)?)?\/(graphql|search)(\/|$)/.test(url.pathname)
           ? "other"
           : "core"),
-      rateRemaining,
-      rateReset * 1_000,
+      header("x-ratelimit-remaining"),
+      header("x-ratelimit-reset"),
     );
   if (!stateless && GRAPHQL_PATH.test(url.pathname))
     recordGraphqlRateLimit(
@@ -917,17 +916,37 @@ function parseBody(text: string, ok: boolean): unknown {
 }
 
 /**
+ * The latest reset a REST core window may name, in epoch seconds: the last
+ * second of the year 9999. Any later value cannot be epoch seconds of a
+ * calendar date, and every epoch-milliseconds timestamp since 1978 lies
+ * beyond it, so a reset sent in the wrong unit is never trusted as seconds.
+ * Unlike GraphQL's, a far but real deadline (`4102444800`) still counts.
+ */
+const MAX_CORE_RESET_SECONDS = 253_402_300_799;
+
+/**
  * Responses to parallel requests land in completion order, not budget order,
  * so within one window the LOWEST remainder wins; a later window replaces it
- * and a late answer from an earlier one is ignored.
+ * and a late answer from an earlier one is ignored. Only a usable window
+ * counts: a whole, non-negative decimal remainder and a reset in whole epoch
+ * seconds that lies ahead and at most {@link MAX_CORE_RESET_SECONDS}. Any
+ * other answer (a blank, fractional, signed or exponent remainder; a reset
+ * that is malformed, ended, in milliseconds or unsafe) records nothing and
+ * displaces no window; it is never clamped into a deadline.
  */
 function recordCoreRateLimit(
   principal: string,
   resource: string,
-  remaining: number,
-  resetAt: number,
+  remainingHeader: string | null,
+  resetHeader: string | null,
 ): void {
   if (resource !== "core") return;
+  const remaining = wholeOrNull(remainingHeader);
+  const reset = wholeOrNull(resetHeader);
+  if (remaining === null || reset === null || reset > MAX_CORE_RESET_SECONDS)
+    return;
+  const resetAt = reset * 1_000;
+  if (resetAt <= Date.now()) return;
   const entry = rateLimits.get(principal);
   if (!entry || resetAt > entry.resetAt)
     rateLimits.set(principal, { remaining, resetAt });
@@ -1103,14 +1122,16 @@ export class GithubAccountUnproven extends Error {
  * The account `config` authenticates as, from a fresh `GET /user`, or a THROW:
  * a {@link GithubHttpError} (no body in its message) for a GitHub status, and
  * {@link GithubAccountUnproven} for a body that is not JSON or lacks a
- * positive safe integer `id` and a login. Nothing is cached. Through the
+ * positive safe integer `id` and a login. Nothing is cached. A redirect is
+ * never followed: it fails as its status, with no second send. Through the
  * gateway the request goes straight to the transport, without `If-None-Match`,
  * so no 304 answers from another login's body, and the body's login must
  * equal, ignoring case, the login the gateway answered under. Its rate
- * headers are recorded as {@link githubRequest} records them. A stateless
- * config is refused: it has no principal to bind. `dispatchGuard` is
- * {@link githubRequest}'s. An answer that arrives once `signal` fired
- * rejects with its reason.
+ * headers are recorded, and a status error's
+ * {@link GithubHttpError.rateExhausted} read, as {@link githubRequest} does
+ * both. A stateless config is refused: it has no principal to bind.
+ * `dispatchGuard` is {@link githubRequest}'s. An answer that arrives once
+ * `signal` fired rejects with its reason.
  */
 export async function readAuthenticatedAccount(
   config: GithubApiConfig,
@@ -1123,6 +1144,7 @@ export async function readAuthenticatedAccount(
     try {
       body = (
         await githubRequest<unknown>(config, "GET", "/user", {
+          refuseRedirects: true,
           ...(signal !== undefined ? { signal } : {}),
           ...(dispatchGuard !== undefined ? { dispatchGuard } : {}),
         })
@@ -1141,21 +1163,20 @@ export async function readAuthenticatedAccount(
       Object.hasOwn(answer.headers, name)
         ? (answer.headers[name] ?? null)
         : null;
-    const remaining = numberOrNull(header("x-ratelimit-remaining"));
-    const reset = numberOrNull(header("x-ratelimit-reset"));
-    if (remaining !== null && reset !== null)
-      recordCoreRateLimit(
-        gatewayPrincipal(config, answer.login),
-        header("x-ratelimit-resource") ?? "core",
-        remaining,
-        reset * 1_000,
-      );
+    recordCoreRateLimit(
+      gatewayPrincipal(config, answer.login),
+      header("x-ratelimit-resource") ?? "core",
+      header("x-ratelimit-remaining"),
+      header("x-ratelimit-reset"),
+    );
     signal?.throwIfAborted();
     if (answer.status < 200 || answer.status >= 300)
       throw new GithubHttpError(
         answer.status,
         `GitHub API returned HTTP ${answer.status} for GET /user`,
         answer.body,
+        undefined,
+        wholeOrNull(header("x-ratelimit-remaining")) === 0,
       );
     try {
       body = JSON.parse(answer.body) as unknown;

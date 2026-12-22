@@ -106,6 +106,18 @@ import {
   type GithubIssueCommentTarget,
 } from "./githubIssueCommentEvidence.ts";
 import {
+  GITHUB_REVIEW_REQUESTS,
+  GITHUB_REVIEW_REQUEST_REPOSITORY,
+  GithubTeamMembershipRefusal,
+  collectGithubReviewRequests,
+  githubReviewRequestRefuse,
+  githubReviewRequestRepositoryOf,
+  githubTeamMembershipOf,
+  type GithubReviewRequestScan,
+  type GithubReviewRequestTarget,
+  type GithubTeamMembership,
+} from "./githubReviewRequestEvidence.ts";
+import {
   applyMarkReady,
   applyReviewThreadResolution,
   commentPullRequest,
@@ -3283,6 +3295,116 @@ export async function githubIssueComments(
     },
     target,
     observe,
+  );
+}
+
+/**
+ * The node ID of one GitHub repository for a review request Watch's
+ * preview (`githubReviewRequestEvidence.ts`), on `config` with no fallback
+ * to another route, no other read and no tool tag: the repository read
+ * `GITHUB_REVIEW_REQUEST_REPOSITORY` with exactly `owner` and `name`, sent
+ * and checked as {@link githubGraphqlEvidenceRead} sends it, its `data`
+ * counting only for a whole answer without `errors`. No pull request is
+ * listed. A refusal is a `GithubReviewRequestRefusal`, a provider failure
+ * THROWS as from `githubRequest`.
+ */
+export async function githubReviewRequestRepository(
+  config: GithubApiConfig,
+  target: GithubReviewRequestTarget,
+  options: GithubThreadReadOptions,
+): Promise<string> {
+  const answer = await githubGraphqlEvidenceRead(
+    config,
+    GITHUB_REVIEW_REQUEST_REPOSITORY,
+    { owner: target.owner, name: target.repo },
+    options,
+    githubReviewRequestRefuse,
+  );
+  return githubReviewRequestRepositoryOf(
+    githubGraphqlDataOr(
+      answer.body,
+      answer.exhausted,
+      answer.retryAt,
+      githubReviewRequestRefuse,
+    ),
+    target,
+  );
+}
+
+/**
+ * Every open pull request of one GitHub repository with its outstanding
+ * review requests (`githubReviewRequestEvidence.ts`), on `config` with no
+ * fallback to another route, no other read and no tool tag: the repository
+ * read `GITHUB_REVIEW_REQUESTS` with exactly `owner`, `name` and `after`,
+ * one page after another (at most ten), each as
+ * {@link githubGraphqlEvidenceRead} sends it, so a failure, a refusal or a
+ * guard's throw leaves every later page unsent. Every page must prove the
+ * repository, with `target.repositoryNodeId` when given, before the next
+ * one is asked for; a page with `errors` counts for nothing. No extra pull
+ * request, review or team read. A refusal is a `GithubReviewRequestRefusal`,
+ * a provider failure THROWS as from `githubRequest`.
+ */
+export async function githubReviewRequests(
+  config: GithubApiConfig,
+  target: GithubReviewRequestTarget,
+  options: GithubThreadReadOptions,
+): Promise<GithubReviewRequestScan> {
+  return collectGithubReviewRequests(async (after) => {
+    const answer = await githubGraphqlEvidenceRead(
+      config,
+      GITHUB_REVIEW_REQUESTS,
+      { owner: target.owner, name: target.repo, after },
+      options,
+      githubReviewRequestRefuse,
+    );
+    return githubGraphqlDataOr(
+      answer.body,
+      answer.exhausted,
+      answer.retryAt,
+      githubReviewRequestRefuse,
+    );
+  }, target);
+}
+
+/** How long one team membership read may take, queue wait included. */
+const TEAM_MEMBERSHIP_READ_MS = 15_000;
+
+/**
+ * The authenticated user's visible team memberships as an opaque set of
+ * numeric team IDs (`githubTeamMembershipOf`), on `config` with no fallback
+ * to another route and no tool tag: one `GET /user/teams?per_page=100`,
+ * never a second page or a returned URL, bounded to 15 seconds including
+ * any gateway queue wait and the caller's own deadline, guarded by
+ * `dispatchGuard` at each actual send and following no redirect. Unlike
+ * the pull-request view's 15-minute slug cache (`githubViewerTeams`),
+ * nothing is kept here; an unchanged answer may be served by the client's
+ * ETag revalidation under the same principal. The answer counts only when
+ * `answeredBy` accepts its principal (`GithubTeamMembershipRefusal`
+ * `account` otherwise; `answeredBy` also sees an error's or revalidation's
+ * principal as it arrives, refusing with `GithubPrincipalChanged`). A
+ * provider failure THROWS as from `githubRequest`, a rate limit included.
+ */
+export async function githubTeamMembership(
+  config: GithubApiConfig,
+  options: GithubThreadReadOptions,
+): Promise<GithubTeamMembership> {
+  const signal = requestSignal(options.signal, TEAM_MEMBERSHIP_READ_MS);
+  const res = await githubRequest<unknown>(config, "GET", "/user/teams", {
+    query: { per_page: 100 },
+    signal,
+    ...(options.dispatchGuard !== undefined
+      ? { dispatchGuard: options.dispatchGuard }
+      : {}),
+    answeredBy: options.answeredBy,
+    refuseRedirects: true,
+  });
+  signal.throwIfAborted();
+  if (!options.answeredBy(res.principal))
+    throw new GithubTeamMembershipRefusal("account");
+  return githubTeamMembershipOf(
+    res.status,
+    res.data,
+    res.nextLinked || res.nextUrl !== null,
   );
 }
 

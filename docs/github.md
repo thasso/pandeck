@@ -295,6 +295,59 @@ An issue comment Watch
 `GET /user` and the issue state read, looks a username up only while it is
 proposed and created, and never writes to GitHub.
 
+The review request reads (`githubReviewRequestEvidence.ts`, sent by
+`gitHosting.ts`, guarded by `reviewRequestRepository`, `reviewRequests` and
+`teamMembership` in `watches/watchGithub.ts`) serve only the review request
+Watch ([GitHub review requests](watches.md#github-review-requests)): its
+proposal reads the repository preview, its creation, execution and checks the
+scan and, for My teams or both, the team read. They use the same lane and routes
+the edge already allows, and add no route, scope, gateway policy or forwarded
+header:
+
+- The repository preview is one `graphql.query` repository read asking only the
+  repository's node ID and `nameWithOwner`. It lists no pull request and reads
+  no team.
+- The scan is a `graphql.query` repository read of open pull requests, drafts
+  included, oldest first: `pullRequests(states:[OPEN], first:100, after:…)`. Per
+  pull request it asks only the node ID, number, state and
+  `reviewRequests(first:100)`. Per request it asks only the request's node ID,
+  the reviewer's type and a User's or Team's numeric `databaseId`. No title,
+  author, body, URL, login, slug, review or search.
+- Every page must name the requested repository, ignoring ASCII case, with one
+  node ID. With a pin, that must be the pinned node. The first page proves the
+  repository before any continuation is asked for.
+- At most ten pages of 100. Only a whole scan counts: one total, exact page
+  lengths, fresh cursors, literal `OPEN`, distinct pull request node IDs and
+  numbers, distinct request node IDs, and every inner list complete on its page
+  with no next page. Over 1,000 open pull requests are refused on the first
+  page. A pull request with more than 100 requests is refused when it is seen.
+  An answer with GraphQL errors, partial data included, proves nothing. An empty
+  repository is a whole, empty scan.
+- A requested reviewer is a User or a Team by type and positive numeric ID,
+  never by login, slug or a bare number, so user 7 and team 7 differ. GitHub's
+  `Bot` and `Mannequin` never match. A missing reviewer or another type refuses
+  the scan.
+- Team membership is one `user.teams` page, `GET /user/teams?per_page=100`, on
+  the same lane and proven account. It counts only as a complete array of fewer
+  than 100 distinct positive numeric team IDs. A next page in any form, or 100
+  rows or more, is refused because the edge allows no second page. Zero rows is
+  an empty visible membership. Only visible memberships count, never inferred
+  parent teams. The result is opaque: it answers whether one team ID is visible
+  and holds no names, slugs or records. It is never cached beyond the client's
+  ordinary same-account ETag revalidation. It is separate from the pull-request
+  view's 15-minute slug cache ([Pull requests](pull-requests.md)), which never
+  serves it.
+- A choice of Me needs only the viewer's proven numeric account ID, never the
+  team read. One batch shares the team read among checks on the same proof (lane
+  and account), never across batches or accounts. It leaves, and is retried
+  after a busy answer, only while at least one waiting check is still current
+  and wanted. Refusals carry fixed texts. A team read GitHub denies, one that
+  isn't a usable list, and one with 100 rows or more each have their own text
+  telling the user to choose Me; a throttle, a dropped connection or another
+  transport failure keeps the ordinary retry text and never suggests Me.
+
+They never write to GitHub.
+
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
 GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up

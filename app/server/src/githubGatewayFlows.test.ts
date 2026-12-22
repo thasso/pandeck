@@ -30,6 +30,9 @@ import {
   githubIssueState,
   githubPullRequestComments,
   githubPullRequestReviewComments,
+  githubReviewRequestRepository,
+  githubReviewRequests,
+  githubTeamMembership,
   githubUserAccountId,
   hostingProviderFor,
   repositoryCapabilitiesFor,
@@ -48,6 +51,10 @@ import {
   GithubIssueRefusal,
 } from "./githubIssueEvidence.ts";
 import { GITHUB_ISSUE_COMMENTS } from "./githubIssueCommentEvidence.ts";
+import {
+  GITHUB_REVIEW_REQUESTS,
+  GITHUB_REVIEW_REQUEST_REPOSITORY,
+} from "./githubReviewRequestEvidence.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
   githubConfigForRepo,
@@ -284,7 +291,65 @@ function issueComments(variables: Record<string, unknown>) {
   };
 }
 
+/**
+ * A review request Watch's repository preview and scan pages: 101 open
+ * pull requests over two pages; the first asks User 7, Team 7 and a Bot.
+ */
+function reviewRequests(query: string, variables: Record<string, unknown>) {
+  const repository = {
+    id: "R_kgDOFlows",
+    nameWithOwner: `${String(variables.owner)}/${String(variables.name)}`,
+  };
+  if (query === GITHUB_REVIEW_REQUEST_REPOSITORY)
+    return { data: { repository } };
+  const from = variables.after === null ? 0 : 100;
+  const count = from === 0 ? 100 : 1;
+  return {
+    data: {
+      repository: {
+        ...repository,
+        pullRequests: {
+          totalCount: 101,
+          pageInfo: {
+            hasNextPage: from === 0,
+            endCursor: from === 0 ? "Y3Vyc29yOnYyOpK5" : null,
+          },
+          nodes: Array.from({ length: count }, (_, i) => {
+            const number = from + i + 1;
+            const nodes =
+              number === 1
+                ? [
+                    { __typename: "User", databaseId: 7 },
+                    { __typename: "Team", databaseId: 7 },
+                    { __typename: "Bot" },
+                  ].map((requestedReviewer, k) => ({
+                    id: `RR_${k}`,
+                    requestedReviewer,
+                  }))
+                : [];
+            return {
+              id: `PR_${number}`,
+              number,
+              state: "OPEN",
+              reviewRequests: {
+                totalCount: nodes.length,
+                pageInfo: { hasNextPage: false },
+                nodes,
+              },
+            };
+          }),
+        },
+      },
+    },
+  };
+}
+
 function graphqlQuery(query: string, variables: Record<string, unknown>) {
+  if (
+    query === GITHUB_REVIEW_REQUEST_REPOSITORY ||
+    query === GITHUB_REVIEW_REQUESTS
+  )
+    return reviewRequests(query, variables);
   if (query === PULL_REQUEST_COMMENTS) return generalComments(variables);
   if (query === GITHUB_ISSUE_COMMENTS) return issueComments(variables);
   if (query === GITHUB_ISSUE_STATE) return issueState(variables);
@@ -535,7 +600,7 @@ function github(match: GithubApiMatch, body: unknown): Answer {
         { html_url: "https://github.com/acme/web/pull/13#issuecomment-1" },
       ];
     case "user.teams":
-      return [200, [{ slug: "core", organization: { login: "acme" } }]];
+      return [200, [{ id: 11, slug: "core", organization: { login: "acme" } }]];
     case "user.installations":
       return page === 1
         ? [
@@ -1362,6 +1427,46 @@ test("issue comment Watch: the issue comment pages pass the real edge on the App
         pat,
       })),
     ),
+  );
+});
+
+test("review request Watch: the repository preview, the scan pages and the team page pass the real edge on the App user route and the PAT-request route, exactly as sent; nothing else is read", async () => {
+  sent.length = 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    expect(
+      await githubReviewRequestRepository(config, { owner, repo }, options),
+    ).toBe("R_kgDOFlows");
+    const scan = await githubReviewRequests(
+      config,
+      { owner, repo, repositoryNodeId: "R_kgDOFlows" },
+      options,
+    );
+    expect(scan.pulls).toHaveLength(101);
+    expect(scan.pulls[0]!.requests.map((request) => request.reviewer)).toEqual([
+      { kind: "user", id: 7 },
+      { kind: "team", id: 7 },
+      { kind: "other" },
+    ]);
+    const membership = await githubTeamMembership(config, options);
+    expect([membership.has(11), membership.has(7)]).toEqual([true, false]);
+  }
+  // One preview, two scan pages and one team page on each route.
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "user.teams", path: "/user/teams", pat },
+    ]),
   );
 });
 
