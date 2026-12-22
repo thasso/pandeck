@@ -59,6 +59,8 @@ import {
   githubWatchStartAllowed,
   isGithubThreadPullNumber,
   isGithubIssueWatchNumber,
+  GITHUB_REVIEW_REQUEST_RECIPIENTS,
+  type GithubReviewRequestRecipient,
   isGithubThreadResolutionPullNumber,
   isGithubWatchLogin,
   isGithubWatchNumber,
@@ -335,6 +337,13 @@ const GITHUB_COMMENT_CREATE_KEYS = new Set([
   "authorLogin",
   "start",
 ]);
+const GITHUB_REVIEW_REQUEST_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "recipient",
+  "start",
+]);
 const MERGED_BUILD_CREATE_KEYS = new Set([
   ...CREATE_SETTINGS,
   "source",
@@ -354,6 +363,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const comment = command.source === "githubPullRequestComment";
   const issue = command.source === "githubIssueState";
   const issueComment = command.source === "githubIssueComment";
+  const reviewRequest = command.source === "githubReviewRequest";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -366,22 +376,25 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !comment &&
     !issue &&
     !issueComment &&
+    !reviewRequest &&
     !mergedBuild
   )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : comment || issueComment
-      ? GITHUB_COMMENT_CREATE_KEYS
-      : thread || resolution
-        ? GITHUB_THREAD_REPLY_CREATE_KEYS
-        : ci
-          ? GITHUB_CI_CREATE_KEYS
-          : github || review || issue
-            ? GITHUB_CREATE_KEYS
-            : slack
-              ? SLACK_CREATE_KEYS
-              : JIRA_CREATE_KEYS;
+    : reviewRequest
+      ? GITHUB_REVIEW_REQUEST_CREATE_KEYS
+      : comment || issueComment
+        ? GITHUB_COMMENT_CREATE_KEYS
+        : thread || resolution
+          ? GITHUB_THREAD_REPLY_CREATE_KEYS
+          : ci
+            ? GITHUB_CI_CREATE_KEYS
+            : github || review || issue
+              ? GITHUB_CREATE_KEYS
+              : slack
+                ? SLACK_CREATE_KEYS
+                : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -427,6 +440,15 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         : (command.authors === "all" || command.authors === "bots") &&
           !("authorLogin" in command)) &&
       command.start === "now"
+    );
+  // An explicit recipient, never defaulted, and the one start.
+  if (reviewRequest)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      GITHUB_REVIEW_REQUEST_RECIPIENTS.includes(
+        command.recipient as GithubReviewRequestRecipient,
+      ) &&
+      command.start === "includeCurrent"
     );
   // includeCurrent only for closed: a reopen needs a closed issue seen first.
   if (issue)

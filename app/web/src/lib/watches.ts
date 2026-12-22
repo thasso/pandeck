@@ -46,6 +46,8 @@ import {
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchEvent,
   type GithubPullRequestWatchSource,
+  type GithubReviewRequestRecipient,
+  type GithubReviewRequestWatchCreate,
   type GithubReviewThreadReplyEventRef,
   type GithubReviewThreadReplyWatchCreate,
   type GithubReviewThreadReplyWatchSource,
@@ -249,6 +251,10 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
       ? `Comments on issue ${locator}`
       : "Issue comments with an unreadable saved locator";
   }
+  if (source.kind === "githubReviewRequest")
+    return githubWatchRepo(source.repo)
+      ? `Review requests in ${source.repo}`
+      : "Review requests with an unreadable saved repository";
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -752,11 +758,13 @@ export function githubThreadReplyMatchRefs(
     prComments,
     issue,
     issueComments,
+    reviewRequests,
     count,
   } = match as Record<string, unknown>;
   if (
     issue !== undefined ||
     issueComments !== undefined ||
+    reviewRequests !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -895,11 +903,13 @@ export function githubThreadResolutionMatchRef(
     prComments,
     issue,
     issueComments,
+    reviewRequests,
     count,
   } = match as Record<string, unknown>;
   if (
     issue !== undefined ||
     issueComments !== undefined ||
+    reviewRequests !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1059,6 +1069,7 @@ const MATCH_REF_KEYS = [
   "prComments",
   "issue",
   "issueComments",
+  "reviewRequests",
 ] as const;
 
 /**
@@ -1283,6 +1294,7 @@ export function githubIssueMatchRef(
     prComments,
     issue,
     issueComments,
+    reviewRequests,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -1295,6 +1307,7 @@ export function githubIssueMatchRef(
     threadResolution !== undefined ||
     prComments !== undefined ||
     issueComments !== undefined ||
+    reviewRequests !== undefined ||
     count !== 1 ||
     !issue ||
     typeof issue !== "object" ||
@@ -1395,4 +1408,76 @@ export function githubIssueCommentMatchRefs(
     "githubIssueComment",
     isGithubIssueWatchNumber,
   );
+}
+
+/** Whose review requests count, as the create form and detail name it. */
+export const GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL: Record<
+  GithubReviewRequestRecipient,
+  string
+> = {
+  me: "Me",
+  teams: "My teams",
+  both: "Me and my teams",
+};
+
+/**
+ * The team-read limits, said once for every choice that reads teams: only
+ * memberships GitHub shows count, at most 99 teams, and past that checks
+ * fail rather than narrow.
+ */
+const TEAM_READ_LIMITS =
+  "Only teams GitHub shows you visibly belong to count, at most 99 of them. If GitHub won't list your teams or you belong to more, checks fail instead of counting fewer requests; choosing Me works instead.";
+
+/** What each recipient choice counts and costs (`docs/watches.md`). */
+export const GITHUB_REVIEW_REQUEST_RECIPIENT_HELP: Record<
+  GithubReviewRequestRecipient,
+  string
+> = {
+  me: "Requests that name you.",
+  teams: `Requests that name a team you visibly belong to. ${TEAM_READ_LIMITS}`,
+  both: `Requests that name you or a team you visibly belong to. ${TEAM_READ_LIMITS}`,
+};
+
+/**
+ * The rules every review request Watch surface states (`docs/watches.md`):
+ * pending requests count at once, every open pull request including drafts,
+ * the observation gap and the scan limits.
+ */
+export const GITHUB_REVIEW_REQUEST_RULES =
+  "Review requests already pending count as soon as the Watch is created, so it can wake the session right away. After that, a request counts the first time a check sees it, and one that a check saw gone counts again when it returns; new requests on one pull request in a check count as that pull request once. Every open pull request counts, drafts included; reviews, comments and closed pull requests don’t. GitHub is checked about every five minutes, so a request made and removed in between can be missed, and nothing says who asked or when. Checks fail while the repository has more than 1,000 open pull requests or one has more than 100 pending requests, and a Watch tracks at most 1,000 requests at once.";
+
+/** The review request fields of the create form, as typed. */
+export interface GithubReviewRequestWatchDraft {
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+}
+
+/**
+ * The review request create fields a draft gives, or the first field that
+ * can't be sent and why: exactly `owner/repo`, a link refused rather than
+ * taken apart, and one of the recipients. Pending requests always count.
+ */
+export function githubReviewRequestWatchFields(
+  draft: GithubReviewRequestWatchDraft,
+):
+  | Pick<
+      GithubReviewRequestWatchCreate,
+      "source" | "repo" | "recipient" | "start"
+    >
+  | { error: string; field: "repo" | "recipient" } {
+  const repo = draft.repo.trim();
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!Object.hasOwn(GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL, draft.recipient))
+    return { field: "recipient", error: "Choose whose review requests count." };
+  return {
+    source: "githubReviewRequest",
+    repo,
+    recipient: draft.recipient,
+    start: "includeCurrent",
+  };
 }

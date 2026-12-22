@@ -9,6 +9,7 @@ import {
 import {
   GITHUB_COMMENT_AUTHORS,
   GITHUB_ISSUE_WATCH_EVENTS,
+  GITHUB_REVIEW_REQUEST_RECIPIENTS,
   GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubIssueWatchStartAllowed,
@@ -27,12 +28,16 @@ import {
   GITHUB_PULL_REQUEST_COMMENT_RULES,
   GITHUB_REVIEW_EVENT_HELP,
   GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_REQUEST_RECIPIENT_HELP,
+  GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL,
+  GITHUB_REVIEW_REQUEST_RULES,
   GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
   githubIssueCommentWatchFields,
   githubIssueWatchFields,
   githubPullRequestCommentWatchFields,
+  githubReviewRequestWatchFields,
   githubReviewWatchFields,
   GITHUB_THREAD_REPLY_RULES,
   GITHUB_THREAD_RESOLUTION_RULES,
@@ -48,6 +53,7 @@ import {
   type GithubIssueCommentWatchDraft,
   type GithubIssueWatchDraft,
   type GithubPullRequestCommentWatchDraft,
+  type GithubReviewRequestWatchDraft,
   type GithubReviewWatchDraft,
   type GithubThreadReplyWatchDraft,
   type GithubThreadResolutionWatchDraft,
@@ -101,13 +107,15 @@ type SourceKind =
   | "resolution"
   | "comments"
   | "issue"
-  | "issueComments";
+  | "issueComments"
+  | "requests";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
 type ReviewField = "repo" | "number";
 type CommentField = "repo" | "number" | "authors" | "authorLogin";
 type IssueField = "repo" | "number" | "start";
+type RequestField = "repo" | "recipient";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
@@ -125,6 +133,7 @@ const SOURCE_FIELDS = {
   comments: [],
   issue: [],
   issueComments: [],
+  requests: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -302,6 +311,19 @@ export function WatchCreateDialog({
     setIssueComments((draft) => ({ ...draft, ...change }));
     setIssueCommentsError(undefined);
   };
+  // Requests for you by default: team reads can fail where yours can't.
+  const [requests, setRequests] = useState<GithubReviewRequestWatchDraft>({
+    repo: "",
+    recipient: "me",
+  });
+  const [requestsError, setRequestsError] = useState<{
+    field: RequestField;
+    error: string;
+  }>();
+  const editRequests = (change: Partial<GithubReviewRequestWatchDraft>) => {
+    setRequests((draft) => ({ ...draft, ...change }));
+    setRequestsError(undefined);
+  };
   const editIssue = (change: Partial<GithubIssueWatchDraft>) => {
     setIssue((draft) => ({ ...draft, ...change }));
     setIssueError(undefined);
@@ -348,6 +370,17 @@ export function WatchCreateDialog({
       setIssueError(undefined);
       setSentFor("issue");
       onCreate({ ...settings, ...fieldsIssue });
+      return;
+    }
+    if (source === "requests") {
+      const fieldsRequests = githubReviewRequestWatchFields(requests);
+      if ("error" in fieldsRequests) {
+        setRequestsError(fieldsRequests);
+        return;
+      }
+      setRequestsError(undefined);
+      setSentFor("requests");
+      onCreate({ ...settings, ...fieldsRequests });
       return;
     }
     if (source === "issueComments") {
@@ -545,6 +578,23 @@ export function WatchCreateDialog({
         {issueCommentsError.error}
       </FieldError>
     ) : null;
+  const requestsInvalid = (name: RequestField, help?: string) =>
+    requestsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-rr-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const requestsFieldError = (name: RequestField) =>
+    requestsError?.field === name ? (
+      <FieldError id={`${id}-rr-${name}-error`}>
+        {requestsError.error}
+      </FieldError>
+    ) : null;
   const issueInvalid = (name: IssueField, help?: string) =>
     issueError?.field === name
       ? {
@@ -627,7 +677,8 @@ export function WatchCreateDialog({
                         next === "resolution" ||
                         next === "comments" ||
                         next === "issue" ||
-                        next === "issueComments"
+                        next === "issueComments" ||
+                        next === "requests"
                         ? next
                         : "jira",
                     );
@@ -641,6 +692,7 @@ export function WatchCreateDialog({
                     setCommentsError(undefined);
                     setIssueError(undefined);
                     setIssueCommentsError(undefined);
+                    setRequestsError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -673,6 +725,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="issueComments">
                     GitHub issue comments
+                  </NativeSelectOption>
+                  <NativeSelectOption value="requests">
+                    GitHub review requests
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -988,6 +1043,60 @@ export function WatchCreateDialog({
                     {commentsFieldError("authorLogin")}
                   </Field>
                 ) : null}
+              </Fragment>
+            ) : source === "requests" ? (
+              <Fragment key="requests">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rr-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-rr-repo`}
+                    value={requests.repo}
+                    onChange={(event) =>
+                      editRequests({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...requestsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    One repository on GitHub.com, as owner/repo. Every open pull
+                    request in it is checked, drafts included.
+                  </FieldDescription>
+                  {requestsFieldError("repo")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-rr-recipient`}>
+                    Requested from
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-rr-recipient`}
+                    value={requests.recipient}
+                    required
+                    onChange={(event) =>
+                      editRequests({
+                        recipient:
+                          GITHUB_REVIEW_REQUEST_RECIPIENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "me",
+                      })
+                    }
+                    {...requestsInvalid("recipient", `${id}-rr-recipient-help`)}
+                  >
+                    {GITHUB_REVIEW_REQUEST_RECIPIENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-rr-recipient-help`}>
+                    {`${GITHUB_REVIEW_REQUEST_RECIPIENT_HELP[requests.recipient]} `}
+                    {GITHUB_REVIEW_REQUEST_RULES}
+                  </FieldDescription>
+                  {requestsFieldError("recipient")}
+                </Field>
               </Fragment>
             ) : source === "issueComments" ? (
               <Fragment key="issueComments">
@@ -1578,6 +1687,13 @@ export function WatchCreateDialog({
                   On the first match prompts once, for the earliest new comment.
                   On new matches prompts once per check with every new comment
                   it found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "requests" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the lowest-numbered pull
+                  request with a new request, then ends. On new matches prompts
+                  once per check with every pull request that has new requests,
+                  until you pause or remove the Watch.
                 </FieldDescription>
               ) : source === "issueComments" ? (
                 <FieldDescription>
