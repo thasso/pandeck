@@ -39,6 +39,7 @@ const { getComment, getWorktree, updateWorktree } =
 const { projectStore } = await import("../db/projectStore.ts");
 const { worktreeIdForSession } = await import("../db/worktreeStore.ts");
 const settings = await import("../settings.ts");
+const slots = await import("../settingsModelSlots.ts");
 const { claudeSdkStore } = await import("../claudeSdk/claudeSdkStore.ts");
 const piModels = await import("../piSdk/models.ts");
 const { piStore } = await import("../piSdk/piStore.ts");
@@ -272,15 +273,25 @@ async function conflictWithAgent(name: string, file: string) {
   vi.spyOn(settings, "getSettings").mockReturnValue({
     ...real,
     claudeSdk: { ...real.claudeSdk, enabled: true },
+    worktrees: {
+      ...real.worktrees,
+      mergeAgent: {
+        ...real.worktrees.mergeAgent,
+        provider: "claude-sdk",
+        modelId: "claude-opus-legacy",
+      },
+    },
   });
   const agent: {
     id?: string;
     cwd?: string | undefined;
+    modelId?: string | undefined;
     linkedTo?: string | undefined;
   } = {};
   vi.spyOn(claudeSdkStore, "acquire").mockImplementation((id, opts) => {
     agent.id = id;
     agent.cwd = opts?.cwd;
+    agent.modelId = opts?.modelId;
     agent.linkedTo = worktreeIdForSession(id);
     return { sessionId: id } as never;
   });
@@ -291,6 +302,7 @@ test("a merge agent for the main checkout runs there and is linked to no worktre
   const { record, agent } = await conflictWithAgent("agentmain", "a.md");
   await mergeWorktree(record.id, "merge");
   assert.equal(agent.cwd, repoPath);
+  assert.equal(agent.modelId, "opus");
   assert.equal(agent.linkedTo, undefined);
   // Nor afterwards: the edge would reopen it in the wrong directory.
   assert.equal(worktreeIdForSession(agent.id!), undefined);
@@ -340,6 +352,61 @@ test("a pi merge agent is recorded as pi and linked like a Claude one", async ()
   sh(record.path, "rebase", "--abort");
   updateWorktree(record.id, { mergeStateJson: null });
 });
+
+test.each(["disabled Claude", "missing pi"] as const)(
+  "%s merge models leave the conflict for manual resolution",
+  async (kind) => {
+    const disabled = kind === "disabled Claude";
+    const { record, agent } = await conflictWithAgent(
+      disabled ? "disabledclaude" : "missingpi",
+      disabled ? "disabled-claude.md" : "missing-pi.md",
+    );
+    const real = settings.getSettings();
+    vi.mocked(settings.getSettings).mockReturnValue({
+      ...real,
+      claudeSdk: { ...real.claudeSdk, enabled: false },
+      worktrees: {
+        ...real.worktrees,
+        mergeAgent: disabled
+          ? real.worktrees.mergeAgent
+          : {
+              ...real.worktrees.mergeAgent,
+              provider: "openai-codex",
+              modelId: "missing",
+            },
+      },
+    });
+    // Exercise preparation even if account selection would refuse earlier.
+    const chosen = disabled ? "claude-default" : "default";
+    const account = vi.spyOn(slots, "accountForSlot").mockResolvedValue(chosen);
+    const lookup = vi
+      .spyOn(piModels, "findModelForProfile")
+      .mockResolvedValue(undefined);
+    const acquireNew = vi
+      .spyOn(piStore, "acquireNew")
+      .mockRejectedValue(new Error("Unexpected engine creation"));
+    try {
+      await mergeWorktree(record.id, "rebase");
+      assert.equal(mergePhase(record.id), "conflicts");
+      assert.match(
+        getWorktree(record.id)?.mergeStateJson ?? "",
+        disabled
+          ? /Claude SDK is disabled; configure a pi model for the merge agent/
+          : /Merge-agent model openai-codex\/missing is not available/,
+      );
+      assert.equal(account.mock.calls.length, 1);
+      assert.deepEqual(
+        lookup.mock.calls,
+        disabled ? [] : [[chosen, "openai-codex", "missing"]],
+      );
+      assert.equal(agent.id, undefined);
+      assert.equal(acquireNew.mock.calls.length, 0);
+    } finally {
+      sh(record.path, "rebase", "--abort");
+      updateWorktree(record.id, { mergeStateJson: null });
+    }
+  },
+);
 
 /* ---------------- checkout reads (`docs/workers.md`, W3b) ----------------- */
 

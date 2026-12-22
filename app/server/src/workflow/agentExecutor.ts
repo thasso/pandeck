@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
   accountPinForModel,
-  CLAUDE_SDK_PROVIDER,
   compareReviewFindings,
   REVIEW_REPORT_CONVENTION,
   REVIEW_RESPONSE_CONVENTION,
@@ -40,6 +39,7 @@ import {
 } from "../harnesses/create.ts";
 import { hub } from "../hub.ts";
 import { piModelForAccount } from "../harnesses/models.ts";
+import { prepareNamedRuntime } from "../harnesses/runtimeSession.ts";
 import type { SessionPromptEvidence } from "../promptConditions.ts";
 import {
   InactiveSessionError,
@@ -566,24 +566,14 @@ async function createRoleSession(
       ? { worktree: { id: run.worktreeId } }
       : {}),
   } as const;
-  if (config.provider === CLAUDE_SDK_PROVIDER)
-    return deps.create({
-      harness: "claude-sdk",
-      id: deps.newSessionId(),
-      modelId: config.modelId,
-      ...start,
-    });
-
-  const model = await deps.findPiModel(
-    config.credentialProfileId,
-    config.provider,
-    config.modelId,
-  );
-  if (!model)
+  const preparation = prepareNamedRuntime(start, config, deps);
+  const prepared =
+    preparation instanceof Promise ? await preparation : preparation;
+  if (!prepared)
     throw new Error(
       `workflow model ${config.provider}:${config.modelId} is no longer available`,
     );
-  return deps.create({ harness: "pi", model, ...start });
+  return deps.create(prepared.spec);
 }
 
 /**

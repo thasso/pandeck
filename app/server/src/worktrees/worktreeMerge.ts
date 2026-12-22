@@ -20,7 +20,6 @@
 import { join } from "node:path";
 import {
   boundMergeMessage,
-  CLAUDE_SDK_PROVIDER,
   type WorktreeMergePhase,
   type WorktreeMergeStrategy,
 } from "@assistant/shared";
@@ -32,7 +31,7 @@ import {
   formatCommitMessage,
   generateCommitMessageJson,
 } from "../commitAgent.ts";
-import { claudeModelAlias } from "../harnesses/curatedModels.ts";
+import { prepareMergeRuntime } from "../harnesses/runtimeSession.ts";
 import {
   getWorktree,
   listWorktrees,
@@ -454,30 +453,14 @@ async function spawnMergeAgent(
         ? { worktree: { id: row.id, path: row.path } }
         : { cwd: conflictCwd }),
     } as const;
-    let driver: import("../harness.ts").LiveSession;
-    if (settings.provider === CLAUDE_SDK_PROVIDER) {
-      if (!getSettings().claudeSdk.enabled)
-        throw new Error(
-          "Claude SDK is disabled; configure a pi model for the merge agent.",
-        );
-      driver = await createSession({
-        harness: "claude-sdk",
-        modelId: claudeModelAlias(settings.modelId),
-        ...start,
-      });
-    } else {
-      const { piModelForAccount } = await import("../harnesses/models.ts");
-      const model = await piModelForAccount(
-        credentialProfileId,
-        settings.provider,
-        settings.modelId,
+    const preparation = prepareMergeRuntime(start, settings);
+    const prepared =
+      preparation instanceof Promise ? await preparation : preparation;
+    if (!prepared)
+      throw new Error(
+        `Merge-agent model ${settings.provider}/${settings.modelId} is not available.`,
       );
-      if (!model)
-        throw new Error(
-          `Merge-agent model ${settings.provider}/${settings.modelId} is not available.`,
-        );
-      driver = await createSession({ harness: "pi", model, ...start });
-    }
+    const driver = await createSession(prepared.spec);
     const sessionId = driver.sessionId;
     watchMergeAgent(row.id, sessionId);
     setMergeState(row.id, {

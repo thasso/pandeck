@@ -1,5 +1,4 @@
 import type { DisplayMessage } from "@assistant/shared";
-import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
 import {
   permanentAssistantStore,
   type PermanentAssistantQueueItem,
@@ -16,7 +15,7 @@ import { createSession } from "./harnesses/create.ts";
 import { harnessRegistry } from "./harnesses/registry.ts";
 import type { HarnessDriver } from "./harness.ts";
 import { hub } from "./hub.ts";
-import { piModelForSlot } from "./harnesses/models.ts";
+import { prepareAssistantRuntime } from "./harnesses/runtimeSession.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import {
   promptRuntimeSession,
@@ -286,37 +285,24 @@ async function acquireOrCreatePermanentAssistant(
   // Frozen with the session: only a singleton created during first-run guided
   // setup carries the setup section and finish tool (`docs/onboarding.md`).
   const promptEvidence = { guidedSetup: onboardingState() === "setup" };
-  let driver: PermanentAssistantDriver;
-  if (
-    profile.provider === CLAUDE_SDK_PROVIDER &&
-    getSettings().claudeSdk.enabled
-  ) {
-    driver = await createSession({
-      harness: "claude-sdk",
+  const preparation = prepareAssistantRuntime(
+    {
       agentType: "personal-assistant",
       cwd,
-      modelId: profile.modelId,
-      thinkingLevel: profile.thinkingLevel,
-      additionalSystemPrompt: profileInstructions,
-      credentialProfileId,
-      promptEvidence,
-    });
-  } else {
-    const model = await piModelForSlot(profile, credentialProfileId);
-    if (!model)
-      throw new Error(
-        "No model is available for the permanent Personal Assistant",
-      );
-    driver = await createSession({
-      harness: "pi",
-      agentType: "personal-assistant",
-      cwd,
-      model,
       thinkingLevel: profile.thinkingLevel,
       credentialProfileId,
       promptEvidence,
-    });
-  }
+    },
+    profile,
+    profileInstructions,
+  );
+  const prepared =
+    preparation instanceof Promise ? await preparation : preparation;
+  if (!prepared)
+    throw new Error(
+      "No model is available for the permanent Personal Assistant",
+    );
+  const driver = await createSession(prepared.spec);
   if (rotated()) return acquirePermanentAssistant();
   if (notice) {
     try {
