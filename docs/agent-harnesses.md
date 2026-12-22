@@ -518,6 +518,25 @@ kinds"). Further capabilities join the table when a later step needs them.
   listing so its up-front registration holds them (`docs/workers.md` "Client
   mode").
 
+## Antigravity ACP pilot client
+
+`app/server/src/antigravity/profile.ts` is an internal library, not a registered
+harness. A trusted caller binds one profile key to an isolated home and the
+absolute path of the official CLI. The caller supplies a duplex launcher and,
+for `agy usage --json`, a separate bounded executor with an exit receipt. Both
+must use the supplied replacement environment and no shell. The caller owns
+workspace and mount validation, isolation and descendant cleanup.
+
+The client opens or resumes one ACP v1 session per child with exact model and
+effort in default mode. It streams text and tool status for one turn at a time,
+denies ACP permission requests, and bounds I/O, deadlines and shutdown. Resume
+IDs cannot cross profile keys. Turn token counts and independent subscription
+quota readings do not enter the app's usage cache.
+
+Before activation, verify isolation with two distinct logins and enforce host,
+workspace, configuration, native-tool and MCP policy outside this client. A
+separate `HOME` is not a sandbox, and ACP denial only covers actions that ask.
+
 ## Status
 
 | Step | Change                                                                        | State  |
