@@ -22,6 +22,20 @@ function absolute(value: unknown): value is string {
   );
 }
 
+export function antigravityCommand(
+  cli: string,
+  home: string,
+  cwd: string,
+  ...args: string[]
+): Command {
+  return Object.freeze({
+    file: cli,
+    args: Object.freeze(args),
+    cwd,
+    env: Object.freeze({ HOME: home }),
+  });
+}
+
 /**
  * Internal only. The trusted host supplies real isolation, command and mount
  * validation, and owns descendant termination. Neither function may inherit
@@ -36,14 +50,8 @@ export function bindAntigravityProfile(context: {
   if (!opaqueId(profileKey) || !absolute(home) || !absolute(cli)) {
     throw new Error("Invalid Antigravity profile binding.");
   }
-  function command(cwd: string, ...args: string[]): Command {
-    return Object.freeze({
-      file: cli,
-      args: Object.freeze(args),
-      cwd,
-      env: Object.freeze({ HOME: home }),
-    });
-  }
+  const command = (cwd: string, ...args: string[]) =>
+    antigravityCommand(cli, home, cwd, ...args);
   return Object.freeze({
     async open(options: Parameters<typeof openAcpSession>[1], launch: Launch) {
       return openAcpSession(profileKey, options, (cwd) => {
