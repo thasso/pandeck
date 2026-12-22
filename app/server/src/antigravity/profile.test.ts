@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -224,7 +225,8 @@ rl.on('line', (raw) => {
 `;
 
 function testRig() {
-  const root = mkdtempSync(join(tmpdir(), "antigravity-fake-"));
+  // Child cwd uses the physical path (macOS spells the temp dir via /var).
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "antigravity-fake-"));
   const cli = join(root, "peer.cjs");
   writeFileSync(cli, PEER);
   const children: ChildProcess[] = [];
