@@ -1,5 +1,5 @@
 {
-  "@anthropic-ai/claude-agent-sdk": { "version": "0.3.348", "cli": "2.1.348" },
-  "@earendil-works/pi-ai": { "version": "1.10.0" },
-  "@earendil-works/pi-coding-agent": { "version": "1.10.0" }
+  "@anthropic-ai/claude-agent-sdk": { "version": "0.3.355", "cli": "2.1.355" },
+  "@earendil-works/pi-ai": { "version": "1.11.0" },
+  "@earendil-works/pi-coding-agent": { "version": "1.11.0" }
 }

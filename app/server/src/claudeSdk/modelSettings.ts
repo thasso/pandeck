@@ -72,15 +72,16 @@ export type CuratedClaudeModel = ModelOption & {
  * haiku/fable/mythos); each run resolves the concrete id on its account.
  */
 export const CLAUDE_SDK_MODELS: CuratedClaudeModel[] = [
-  // Opus 5.5: same adaptive-thinking surface as Opus 5, a larger real context
-  // window, and cheaper per token ($4/$20 per MTok against $5/$25). Like the
-  // `fable` entry below, `opus` is an ALIAS re-resolved on every run, so
-  // repointing it moves existing opus sessions onto 5.5 on their next turn —
-  // accepted on resume with history retained, but the first turn re-reads the
-  // transcript uncached because the prompt cache is per-model.
+  // Opus 5.6, else 5.5: same adaptive-thinking surface, 1M context, 128k
+  // output and $4/$20 per MTok (pi 1.11.0's registry). Like the `fable` entry
+  // below, `opus` is an ALIAS re-resolved on every run: an account runs 5.6
+  // where it lists it and 5.5 where it does not yet, and existing opus sessions
+  // move on their next turn — accepted on resume with history retained, but the
+  // first turn re-reads the transcript uncached because the prompt cache is
+  // per-model.
   //
-  // Opus 5.5 runs with a 1M window under the plain id: sessions report 1M, so
-  // the compaction-window range reaches 1M before the first `result`. A session
+  // Opus runs with a 1M window under the plain id: sessions report 1M, so the
+  // compaction-window range reaches 1M before the first `result`. A session
   // that learns a different window reports it through `claudeSdkModelOption`.
   {
     provider: CLAUDE_SDK_PROVIDER,
@@ -89,10 +90,10 @@ export const CLAUDE_SDK_MODELS: CuratedClaudeModel[] = [
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"],
     contextWindow: 1_000_000,
-    sdkModelIds: ["claude-opus-5-5"],
+    sdkModelIds: ["claude-opus-5-6", "claude-opus-5-5"],
     offeredWhenUnknown: true,
   },
-  // Sonnet 5.5 and Haiku 5.5 are alias repoints like Opus above: existing
+  // Sonnet (5.6, else 5.5) and Haiku 5.5 are aliases like Opus above: existing
   // sessions move on their next turn and re-read history uncached. Both reject
   // the API's `{type:"disabled"}` (Sonnet always, Haiku above `high`), but the
   // bundled CLI translates `--thinking=disabled` per model, so `off` stays.
@@ -103,7 +104,7 @@ export const CLAUDE_SDK_MODELS: CuratedClaudeModel[] = [
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"],
     contextWindow: 200_000,
-    sdkModelIds: ["claude-sonnet-5-5"],
+    sdkModelIds: ["claude-sonnet-5-6", "claude-sonnet-5-5"],
     offeredWhenUnknown: true,
   },
   {
