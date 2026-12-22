@@ -7,6 +7,7 @@ import {
   type CertificatePair,
 } from "./certificateAuthority.ts";
 import {
+  parseConnectTarget,
   startPackageProxy,
   type ProxyCredentialProvider,
   type RunningPackageProxy,
@@ -279,6 +280,118 @@ describe("package proxy", () => {
     await new Promise<void>((resolve) => echo.close(() => resolve()));
   });
 
+  test("tunnels a bracketed IPv6 literal target", async (ctx) => {
+    // Android emulators CONNECT to IPv6 literals; naive `split(":")` turned
+    // `[2001:4860::…]:443` into host `[2001` and an arbitrary port.
+    const echo = net.createServer((socket) => socket.pipe(socket));
+    const listening = await new Promise<boolean>((resolve, reject) => {
+      echo.once("error", (err: NodeJS.ErrnoException) => {
+        // Only a host without IPv6 loopback skips; anything else is a failure.
+        if (err.code === "EADDRNOTAVAIL" || err.code === "EAFNOSUPPORT") {
+          resolve(false);
+        } else reject(err);
+      });
+      echo.listen(0, "::1", () => resolve(true));
+    });
+    if (!listening) ctx.skip("no IPv6 loopback on this host");
+    const echoPort = (echo.address() as net.AddressInfo).port;
+    const proxy = await startProxy(
+      new Map([[REGISTRY_HOST, credentialProvider]]),
+    );
+
+    const { status, socket } = await connectThroughProxy(
+      proxy,
+      `[::1]:${echoPort}`,
+      { secret: null },
+    );
+    expect(status).toBe(200);
+    const roundTrip = await new Promise<string>((resolve) => {
+      socket.once("data", (chunk: Buffer) => resolve(chunk.toString("utf8")));
+      socket.write("over-ipv6");
+    });
+
+    expect(roundTrip).toBe("over-ipv6");
+    expect(proxy.stats.tunneled).toBe(1);
+    socket.destroy();
+    await new Promise<void>((resolve) => echo.close(() => resolve()));
+  });
+
+  test("answers 400 to a malformed CONNECT target and keeps serving", async () => {
+    const echo = net.createServer((socket) => socket.pipe(socket));
+    await new Promise<void>((resolve) =>
+      echo.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const echoPort = (echo.address() as net.AddressInfo).port;
+    const proxy = await startProxy(
+      new Map([[REGISTRY_HOST, credentialProvider]]),
+    );
+
+    // `4e42` is the IPv6 segment that once reached `net.connect` as port
+    // 4e+42 and crashed the server with an uncaught ERR_SOCKET_BAD_PORT.
+    for (const target of [
+      "example.com:4e42",
+      "example.com:70000",
+      "example.com:0",
+      "[2001:db8::4e42:1",
+      "[not-an-ip]:443",
+    ]) {
+      const { status } = await connectThroughProxy(proxy, target, {
+        secret: null,
+      });
+      expect(status, target).toBe(400);
+    }
+    expect(proxy.stats.rejected).toBe(5);
+
+    const { status, socket } = await connectThroughProxy(
+      proxy,
+      `127.0.0.1:${echoPort}`,
+      { secret: null },
+    );
+    expect(status).toBe(200);
+    socket.destroy();
+    await new Promise<void>((resolve) => echo.close(() => resolve()));
+  });
+
+  test("survives a client that resets after the CONNECT answer", async () => {
+    // Node's HTTP server detaches its socket error listener before emitting
+    // `connect`, so an unhandled ECONNRESET here would kill the server.
+    const proxy = await startProxy(
+      new Map([[REGISTRY_HOST, credentialProvider]]),
+    );
+    for (const [request, expected] of [
+      ["CONNECT example.com:4e42 HTTP/1.1\r\n", 400],
+      [`CONNECT ${REGISTRY_HOST}:443 HTTP/1.1\r\n`, 407],
+      [
+        `CONNECT ${REGISTRY_HOST}:443 HTTP/1.1\r\nProxy-Authorization: Bearer ${SECRET}\r\n`,
+        200, // intercepted
+      ],
+    ] as const) {
+      const statusLine = await new Promise<string>((resolve, reject) => {
+        const socket = net.connect(proxy.port, "127.0.0.1", () =>
+          socket.write(`${request}Host: x\r\n\r\n`),
+        );
+        socket.once("error", reject);
+        socket.once("data", (chunk: Buffer) => {
+          socket.removeListener("error", reject);
+          socket.on("error", () => {});
+          socket.write("not-tls");
+          socket.resetAndDestroy();
+          const line = chunk.toString("latin1").split("\r\n")[0] ?? "";
+          setTimeout(() => resolve(line), 20);
+        });
+      });
+      expect(statusLine).toMatch(new RegExp(`^HTTP/1\\.1 ${expected} `));
+    }
+
+    const { status, body } = await fetchThroughProxy(
+      proxy,
+      REGISTRY_HOST,
+      "/after-reset",
+    );
+    expect(status).toBe(200);
+    expect(body).toBe("artifact-bytes");
+  });
+
   test("rejects an intercepted CONNECT without the proxy secret", async () => {
     const proxy = await startProxy(
       new Map([[REGISTRY_HOST, credentialProvider]]),
@@ -337,5 +450,43 @@ describe("package proxy", () => {
     expect(res.status).toBe(200);
     // No credential available: the request still goes out, just unauthenticated.
     expect(registryRequests[0]?.authorization).toBeUndefined();
+  });
+});
+
+describe("parseConnectTarget", () => {
+  test.each([
+    ["Registry.Test:443", { host: "registry.test", port: 443 }],
+    ["example.com", { host: "example.com", port: 443 }],
+    ["127.0.0.1:8443", { host: "127.0.0.1", port: 8443 }],
+    [
+      "[2001:4860:4802:32::4e42]:443",
+      { host: "2001:4860:4802:32::4e42", port: 443 },
+    ],
+    ["[::1]:65535", { host: "::1", port: 65535 }],
+    // An interface zone is case-sensitive: an IPv6 literal is not lowercased.
+    ["[FE80::1%EN0]:443", { host: "FE80::1%EN0", port: 443 }],
+    ["example.com:000443", { host: "example.com", port: 443 }],
+  ])("accepts %s", (authority, expected) => {
+    expect(parseConnectTarget(authority)).toEqual(expected);
+  });
+
+  test.each([
+    "",
+    ":443",
+    "example.com:",
+    "example.com:4e42",
+    "example.com:0",
+    "example.com:65536",
+    "example.com:443:1",
+    "2001:4860::1:443",
+    "[2001:4860::1",
+    "[example.com]:443",
+    "user@example.com:443",
+    "example.com/path:443",
+    "example.com?q:443",
+    "example.com#f:443",
+    "example.com:99999999999999999999",
+  ])("rejects %j", (authority) => {
+    expect(parseConnectTarget(authority)).toBeNull();
   });
 });
