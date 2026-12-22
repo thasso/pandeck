@@ -163,6 +163,8 @@ test("POST refresh builds once with automatic sync off; GET only observes progre
       items: [item()],
       projectIds: ["pa"],
       failedProjectIds: [],
+      failureReasons: [],
+      limitations: [],
       unknownStateWorktreeIds: [],
     };
   });
@@ -203,6 +205,8 @@ test("a refresh no provider answered is a failure, not an empty inventory", asyn
       items: [],
       projectIds: ["pa"],
       failedProjectIds: ["pa"],
+      failureReasons: [],
+      limitations: [],
       unknownStateWorktreeIds: [],
     }),
     read: () => null,

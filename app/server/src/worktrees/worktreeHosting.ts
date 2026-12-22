@@ -43,6 +43,10 @@ import {
   type GitHostingProvider,
 } from "../gitHosting.ts";
 import { resolvePushTarget } from "../pushWorkflow.ts";
+import {
+  pullRequestProviderFailureLog,
+  pullRequestProviderFailureReason,
+} from "../gitHostingFailureReason.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
 import { isMainWorktreeId } from "./worktreeResolve.ts";
 
@@ -301,9 +305,18 @@ const prCache = new Map<
     /** When the provider was asked: what the list's facts are as of. */
     readAt: number;
     payload: ProjectPullRequests | null;
-    failed: boolean;
+    /** Why the read failed (`gitHostingFailureReason.ts`); absent = it did not. */
+    failure?: { reason: string; cause: string };
+    /** What the list could not read (`openListLimitation`). */
+    limitation?: string;
   }
 >();
+
+/**
+ * Failure causes already logged, kept for as long as some project still fails
+ * with them: each distinct cause reaches the log once, not every refresh.
+ */
+let loggedListFailures = new Set<string>();
 
 /**
  * Bumped by every {@link invalidateProjectPullRequests}. A list read that
@@ -336,6 +349,10 @@ export interface ProjectPullRequestRead {
   lists: ProjectPullRequests[];
   /** Projects whose provider read failed; their persisted inventory stays put. */
   failedProjectIds: string[];
+  /** Why each failed project's read failed, for the user; never provider text. */
+  failureReasons: Record<string, string>;
+  /** What a listed project's list could not read (`openListLimitation`). */
+  limitations: Record<string, string>;
   /**
    * When each listed project's provider was asked — the time its facts are as
    * of, which a cached list keeps (`pullRequestFollows.ts` orders reads by it).
@@ -348,7 +365,24 @@ export async function projectPullRequestsWithFailures(
 ): Promise<ProjectPullRequestRead> {
   const out: ProjectPullRequests[] = [];
   const failedProjectIds = new Set<string>();
+  const failureReasons: Record<string, string> = {};
+  const limitations: Record<string, string> = {};
+  const causes = new Map<string, string[]>();
   const readAt: Record<string, number> = {};
+  const settle = (
+    projectId: string,
+    failure: { reason: string; cause: string } | undefined,
+    limitation: string | undefined,
+  ): void => {
+    if (limitation) limitations[projectId] = limitation;
+    if (!failure) return;
+    failedProjectIds.add(projectId);
+    failureReasons[projectId] = failure.reason;
+    causes.set(failure.cause, [
+      ...(causes.get(failure.cause) ?? []),
+      projectId,
+    ]);
+  };
   const queue = mains.filter((row) => isMainWorktreeId(row.id));
   const workers = Array.from(
     { length: Math.min(BULK_CONCURRENCY, queue.length) },
@@ -360,13 +394,14 @@ export async function projectPullRequestsWithFailures(
             out.push(cached.payload);
             readAt[row.projectId] = cached.readAt;
           }
-          if (cached.failed) failedProjectIds.add(row.projectId);
+          settle(row.projectId, cached.failure, cached.limitation);
           continue;
         }
         const generation = prCacheGeneration;
         const askedAt = Date.now();
         let payload: ProjectPullRequests | null = null;
-        let failed = false;
+        let failure: { reason: string; cause: string } | undefined;
+        let limitation: string | undefined;
         try {
           const provider = await hostingProviderForRepo(
             checkoutSideOf(row),
@@ -380,28 +415,46 @@ export async function projectPullRequestsWithFailures(
               repoWebUrl: provider.repoWebUrl,
               pullRequests: pulls,
             };
+            limitation = provider.openListLimitation?.();
           }
-        } catch {
+        } catch (err) {
           payload = null;
-          failed = true;
+          failure = {
+            reason: pullRequestProviderFailureReason(err),
+            cause: pullRequestProviderFailureLog(err),
+          };
         }
         if (generation === prCacheGeneration)
           prCache.set(row.projectId, {
             at: Date.now(),
             readAt: askedAt,
             payload,
-            failed,
+            ...(failure ? { failure } : {}),
+            ...(limitation ? { limitation } : {}),
           });
         if (payload) {
           out.push(payload);
           readAt[row.projectId] = askedAt;
         }
-        if (failed) failedProjectIds.add(row.projectId);
+        settle(row.projectId, failure, limitation);
       }
     },
   );
   await Promise.all(workers);
-  return { lists: out, failedProjectIds: [...failedProjectIds], readAt };
+  for (const [cause, projectIds] of causes)
+    if (!loggedListFailures.has(cause))
+      console.warn(
+        `[pull-requests] could not list pull requests for ${projectIds.sort().join(", ")}:`,
+        cause,
+      );
+  loggedListFailures = new Set(causes.keys());
+  return {
+    lists: out,
+    failedProjectIds: [...failedProjectIds],
+    failureReasons,
+    limitations,
+    readAt,
+  };
 }
 
 /**
@@ -421,6 +474,8 @@ export interface WorktreeHostingStatusRead {
   statuses: WorktreeHostingStatusResponse[];
   /** Worktrees whose provider identity or pull-request lookup failed. */
   failedWorktreeIds: string[];
+  /** Why each failed worktree's read failed, for the user; never provider text. */
+  failureReasons: Record<string, string>;
   /** Failed rows for which the provider returned an unrecognized lifecycle. */
   unknownStateWorktreeIds: string[];
   /** When each answered worktree's provider was asked, by worktree id. */
@@ -439,6 +494,7 @@ export async function worktreeHostingStatusesWithFailures(
   const out: WorktreeHostingStatusResponse[] = [];
   const readAt: Record<string, number> = {};
   const failedWorktreeIds = new Set<string>();
+  const failureReasons: Record<string, string> = {};
   const unknownStateWorktreeIds = new Set<string>();
   const misses: WorktreeRow[] = [];
   for (const row of rows) {
@@ -456,8 +512,9 @@ export async function worktreeHostingStatusesWithFailures(
       for (let row = queue.shift(); row; row = queue.shift()) {
         try {
           resolved.push(await resolveRow(row));
-        } catch {
+        } catch (err) {
           failedWorktreeIds.add(row.id);
+          failureReasons[row.id] = pullRequestProviderFailureReason(err);
         }
       }
     },
@@ -473,12 +530,14 @@ export async function worktreeHostingStatusesWithFailures(
       // an outage from an explicit answer with an unrecognized lifecycle.
       const { id } = resolved[index]!.row;
       failedWorktreeIds.add(id);
+      failureReasons[id] = pullRequestProviderFailureReason(answer.reason);
       if (answer.unknownState) unknownStateWorktreeIds.add(id);
     }
   });
   return {
     statuses: out,
     failedWorktreeIds: [...failedWorktreeIds],
+    failureReasons,
     unknownStateWorktreeIds: [...unknownStateWorktreeIds],
     readAt,
   };

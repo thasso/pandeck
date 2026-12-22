@@ -25,6 +25,7 @@ import {
   invalidateRepositoryCapabilities,
   type GitHostingProvider,
 } from "./gitHosting.ts";
+import { GithubHttpError } from "./githubClient.ts";
 import {
   createPullRequestCard,
   resetPullRequestCardsStoreForTests,
@@ -729,6 +730,87 @@ test("a project whose list cannot be read never drops another's", async () => {
   );
   assert.deepEqual(build.projectIds, [broken, healthy]);
   assert.deepEqual(build.failedProjectIds, [broken]);
+});
+
+// The cause of a failed list reaches the user as a fixed sentence, and the log
+// once per distinct cause — not on every five-minute refresh.
+test("a failed list says why, and logs each distinct cause once", async () => {
+  const revoked = "revoked";
+  const unscoped = "unscoped";
+  const limited = "limited";
+  // The provider (or a proxy) echoes a credential into its answer: it may
+  // reach neither the log nor the wire.
+  const unauthorized = new GithubHttpError(
+    401,
+    "GitHub 401: Bad credentials for token ghp_echoedSecret123",
+    '{"message":"Bad credentials ghp_echoedSecret123"}',
+  );
+  serveProviders({
+    [mainPath(revoked)]: provider(revoked, {
+      listOpenPullRequests: async () => {
+        throw unauthorized;
+      },
+    }),
+    [mainPath(unscoped)]: provider(unscoped, {
+      listOpenPullRequests: async () => {
+        throw unauthorized;
+      },
+    }),
+    [mainPath(limited)]: provider(limited, {
+      listOpenPullRequests: async () => [pull(limited, 51, { mine: true })],
+      openListLimitation: () => "Team review requests are not shown.",
+    }),
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const rows = [mainRow(revoked), mainRow(unscoped), mainRow(limited)];
+    const build = await buildPullRequestInventory(rows);
+
+    assert.deepEqual(build.failedProjectIds, [revoked, unscoped]);
+    assert.deepEqual(build.failureReasons, [
+      "GitHub rejected the token; it may have expired or been revoked.",
+    ]);
+    assert.deepEqual(build.limitations, [
+      "Team review requests are not shown.",
+    ]);
+    const logged = () =>
+      warn.mock.calls.filter((call) =>
+        String(call[1]).includes("(GithubHttpError 401)"),
+      );
+    assert.equal(logged().length, 1);
+    assert.match(String(logged()[0]![0]), /revoked, unscoped/);
+    assert.equal(
+      String(logged()[0]![1]),
+      "GitHub rejected the token; it may have expired or been revoked. (GithubHttpError 401)",
+    );
+    assert.doesNotMatch(
+      JSON.stringify([warn.mock.calls, build.failureReasons]),
+      /echoedSecret/,
+    );
+
+    // The same cause on the next refresh (cached or read again) is not news.
+    await buildPullRequestInventory(rows);
+    invalidateProjectPullRequests();
+    await buildPullRequestInventory(rows);
+    assert.equal(logged().length, 1);
+
+    // Once it clears, its return is logged again.
+    serveProviders({});
+    invalidateProjectPullRequests();
+    await buildPullRequestInventory(rows);
+    serveProviders({
+      [mainPath(revoked)]: provider(revoked, {
+        listOpenPullRequests: async () => {
+          throw unauthorized;
+        },
+      }),
+    });
+    invalidateProjectPullRequests();
+    await buildPullRequestInventory(rows);
+    assert.equal(logged().length, 2);
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 // A failed CI or review read leaves its field absent rather than inventing a

@@ -6095,7 +6095,11 @@ export interface HostedPullRequest {
   assignedToMe?: boolean;
   /**
    * Requested reviewer TEAMS the authenticated user belongs to, by name. Absent
-   * = unknown (team membership could not be read), never "none requested".
+   * = unknown, never "none requested": team membership could not be read, the
+   * provider's page of requests was partial, or on GitHub a team was
+   * requested that the token (without `read:org`) may not name. `[]` is
+   * proven: every request was read and named, and none is to a team of yours
+   * (none to a team at all, or only to other teams), or you are in no team.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
@@ -6324,8 +6328,10 @@ export interface PullRequestInventoryItem {
   assignedToMe?: boolean;
   /**
    * Your teams whose review was requested (open pull requests only). Absent
-   * means unknown, not "no team": membership could not be read, or on GitHub
-   * the open-list answer does not name the login proven now.
+   * means unknown, not "no team": membership could not be read, the requests
+   * were read only in part, the token (GitHub without `read:org`) may not name
+   * a requested team, or on GitHub the open-list answer does not name the
+   * login proven now.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
@@ -6406,6 +6412,18 @@ export type PullRequestInventoryResponse = {
     refreshing: boolean;
     /** The last completed refresh failed in whole or in part. */
     failed: boolean;
+    /**
+     * Why it failed, while {@link failed}: distinct short sentences the user
+     * can act on (e.g. a token missing a scope), never provider text. Absent
+     * or empty = no cause is known.
+     */
+    failureReasons?: string[];
+    /**
+     * What the last refresh's answered lists could not read, as distinct
+     * sentences (e.g. team review requests without GitHub's `read:org`); the
+     * facts themselves are reported unknown on each item. Absent = none.
+     */
+    limitations?: string[];
   };
 } & (
   | {
@@ -6601,8 +6619,17 @@ export interface PullRequestConversationResponse {
   createdAt?: number;
   /** Everyone assigned, by login. */
   assignees?: string[];
-  /** Pending review requests: users by login, teams by name. */
-  requestedReviewers?: { users: string[]; teams: string[] };
+  /**
+   * Pending review requests: users by login, teams by name.
+   * `unnamedReviewers` counts requests the provider would not name to this
+   * token — on GitHub without the `read:org` scope, every team request;
+   * absent when every request is named.
+   */
+  requestedReviewers?: {
+    users: string[];
+    teams: string[];
+    unnamedReviewers?: number;
+  };
   /** Comments and submitted reviews, oldest first. */
   timeline?: PullRequestTimelineEntry[];
   /** The provider holds more timeline entries than were read. */

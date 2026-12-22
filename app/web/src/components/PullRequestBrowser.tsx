@@ -611,6 +611,7 @@ export function PullRequestBrowser({
               providerRefresh?.notice !== "failed" && !errorOf(inventory)
             }
             saved={providerRefresh?.notice === "disabled"}
+            limited={Boolean(providerRefresh?.limitation)}
             projectsById={projectsById}
             selected={selected}
             density={density}
@@ -655,6 +656,7 @@ function InventoryRows({
   foldedCleanup,
   showEmpty,
   saved,
+  limited,
   projectsById,
   selected,
   density,
@@ -674,6 +676,11 @@ function InventoryRows({
   /** An incomplete refresh cannot establish an empty inventory. */
   showEmpty: boolean;
   saved: boolean;
+  /**
+   * The lists could not read everything (`sync.limitations`): an empty list
+   * proves nothing needs you only within what was read.
+   */
+  limited: boolean;
   projectsById: ReadonlyMap<string, RowProject>;
   selected: PullRequestTarget | null | undefined;
   density: RowDensity;
@@ -696,7 +703,9 @@ function InventoryRows({
               ? "No pull requests match these filters."
               : saved
                 ? "No pull requests in the saved results."
-                : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
+                : limited
+                  ? "No pull requests in the available results."
+                  : "No pull requests need you right now. Ones you open, are assigned, asked to review (yourself or through a team) or reviewed, and merged ones still checked out locally appear here."}
         </EmptyBox>
       ) : null}
 

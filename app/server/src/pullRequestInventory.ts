@@ -420,6 +420,16 @@ export interface PullRequestInventoryBuild {
   projectIds: string[];
   /** Projects whose provider-backed source failed during this build. */
   failedProjectIds: string[];
+  /**
+   * Why those sources failed, distinct and sorted: short fixed sentences for
+   * the user (`gitHostingFailureReason.ts`), never provider text.
+   */
+  failureReasons: string[];
+  /**
+   * What answered lists could not read, distinct and sorted
+   * (`GitHostingProvider.openListLimitation`).
+   */
+  limitations: string[];
   /** Worktrees whose provider reported an unrecognized lifecycle. */
   unknownStateWorktreeIds: string[];
 }
@@ -538,10 +548,16 @@ export async function buildPullRequestInventory(
     const projectId = projectByWorktree.get(worktreeId);
     if (projectId) failedProjectIds.add(projectId);
   }
+  const distinct = (texts: string[]): string[] => [...new Set(texts)].sort();
   return {
     items,
     projectIds: [...new Set(rows.map((row) => row.projectId))].sort(),
     failedProjectIds: [...failedProjectIds].sort(),
+    failureReasons: distinct([
+      ...Object.values(listRead.failureReasons),
+      ...Object.values(hostingRead.failureReasons),
+    ]),
+    limitations: distinct(Object.values(listRead.limitations)),
     unknownStateWorktreeIds: hostingRead.unknownStateWorktreeIds,
   };
 }

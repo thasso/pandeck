@@ -37,6 +37,17 @@ export interface PullRequestInventory {
   state: LoadState<PullRequestInventoryItem[]>;
   /** A provider-side condition the visible surface can act on. */
   notice: PullRequestInventoryNotice | undefined;
+  /**
+   * Why, for a `failed` notice, as the server's sentences; a string so the
+   * props carrying it stay stable while it does.
+   */
+  noticeDetail: string | undefined;
+  /**
+   * What the answered lists could not read (the server's
+   * `sync.limitations`), shown whatever the notice; those facts are unknown
+   * on the rows. A string, for stable props.
+   */
+  limitation: string | undefined;
   /** Oldest project refresh represented. Absent until a snapshot lands. */
   fetchedAt: number | undefined;
   /** Refetch now, keeping what is on screen (R2) — the retry behind an `ErrorNote`. */
@@ -114,6 +125,12 @@ export function usePullRequestInventory(active: boolean): PullRequestInventory {
           : cold
             ? "idle"
             : undefined;
+  const noticeDetail =
+    notice === "failed" && response?.sync.failed
+      ? response.sync.failureReasons?.join(" ") || undefined
+      : undefined;
+  const limitation =
+    (active && response?.sync.limitations?.join(" ")) || undefined;
 
   // Only watch closely when a cold response actually reports work. Wait for
   // each GET to answer before scheduling another, so a slow local read is not
@@ -181,6 +198,8 @@ export function usePullRequestInventory(active: boolean): PullRequestInventory {
   return {
     state: items,
     notice,
+    noticeDetail,
+    limitation,
     fetchedAt,
     reload,
     refresh,

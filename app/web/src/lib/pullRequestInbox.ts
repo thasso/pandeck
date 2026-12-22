@@ -576,10 +576,14 @@ function reviewerTurn(item: PullRequestInventoryItem): PullRequestTurn {
         review,
       );
     if (team) return teamTurn(item);
+    // Absent team requests are unknown, not none: a team of yours may still
+    // be asked (e.g. a GitHub token without `read:org` cannot name it).
     return turn(
       "other",
       "no-longer-requested",
-      "Your review is no longer requested",
+      "teamReviewRequests" in item
+        ? "Your review is no longer requested"
+        : "Your direct review is no longer requested · team requests unknown",
       item,
     );
   }

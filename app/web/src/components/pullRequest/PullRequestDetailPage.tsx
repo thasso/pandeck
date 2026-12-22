@@ -786,10 +786,15 @@ export function PullRequestDetailPage({
     viewer,
     item.viewerReview?.login,
   );
+  const unnamed = talk?.requestedReviewers?.unnamedReviewers ?? 0;
   const reviewers = talk?.requestedReviewers
     ? [
         ...talk.requestedReviewers.users,
         ...talk.requestedReviewers.teams.map((team) => `@${team}`),
+        // The provider would not name them to this token (no `read:org`).
+        ...(unnamed > 0
+          ? [`${unnamed} not visible to the token (likely teams)`]
+          : []),
       ]
     : [];
 

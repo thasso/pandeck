@@ -5,6 +5,13 @@ import { Button } from "../ui/button.tsx";
 
 export interface PullRequestRefreshProps {
   notice: PullRequestInventoryNotice | undefined;
+  /** Why, for a `failed` notice (`usePullRequestInventory`). */
+  detail?: string | undefined;
+  /**
+   * What the answered lists could not read, whatever the notice: a failure
+   * elsewhere or sync being off does not make it less true.
+   */
+  limitation?: string | undefined;
   refreshing: boolean;
   onRefresh: () => void;
 }
@@ -21,16 +28,35 @@ export function PullRequestInventoryStatus({
   readError: string | undefined;
   onReload: () => void;
 }) {
+  const note = inventoryNote(refresh, hasSnapshot, readError, onReload);
+  if (!refresh?.limitation) return note;
+  return (
+    <>
+      {note}
+      <Alert role="status">
+        <AlertDescription>{refresh.limitation}</AlertDescription>
+      </Alert>
+    </>
+  );
+}
+
+function inventoryNote(
+  refresh: PullRequestRefreshProps | undefined,
+  hasSnapshot: boolean,
+  readError: string | undefined,
+  onReload: () => void,
+) {
   if (refresh?.notice === "failed") {
     return (
       <ErrorNote
         message={
           <NoticeAction
-            message={
+            message={withDetail(
               hasSnapshot
                 ? "Could not refresh all pull requests. Showing the saved results."
-                : "Could not load pull requests from providers."
-            }
+                : "Could not load pull requests from providers.",
+              refresh.detail,
+            )}
             label="Refresh"
             busy={refresh.refreshing}
             onAction={refresh.onRefresh}
@@ -67,6 +93,10 @@ export function PullRequestInventoryStatus({
       </AlertDescription>
     </Alert>
   );
+}
+
+function withDetail(message: string, detail: string | undefined): string {
+  return detail ? `${message} ${detail}` : message;
 }
 
 /** Let the copy wrap beside the button at its actual width, spinner included. */

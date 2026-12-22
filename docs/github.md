@@ -398,9 +398,13 @@ classic token form with them preselected:
 | `read:packages` | Pulling private GHCR images and private packages through the package proxy. The connection test reports whether the token has it.                                                                                                                                                                                        |
 | `notifications` | Reading the user's notification inbox (`github_list_notifications`) and the signals built on it.                                                                                                                                                                                                                         |
 
-Nothing needs `read:org`, `admin:org`, `user`, `delete_repo` or any
-`write:packages`/`delete:packages` scope. Team review requests are read through
-REST `/user/teams`, which `repo` covers (`pull-requests.md`).
+Nothing needs `admin:org`, `user`, `delete_repo` or any
+`write:packages`/`delete:packages` scope. `read:org` is optional: GitHub serves
+no field of a requested reviewer TEAM (not even its name) without it, so a token
+lacking it still lists every pull request, but review requests to your teams are
+unknown, and the Pull Requests view says so (`pull-requests.md`, "Team review
+requests"). Your team membership itself is read through REST `/user/teams`,
+which `repo` covers.
 
 The link preselects the scopes; it grants nothing. The user can uncheck one
 whose features they will not use, and should set an expiration. A token for an
