@@ -186,17 +186,28 @@ export async function startPackageProxy(
     res.writeHead(501).end("package proxy: only CONNECT (https) is supported");
   });
 
-  proxy.on("connect", (req, rawSocket, head) => {
-    // Node types the CONNECT socket as Duplex; it is always a net.Socket here.
-    const clientSocket = rawSocket as net.Socket;
-    const [rawHost = "", rawPort = "443"] = (req.url ?? "").split(":");
-    const host = rawHost.toLowerCase();
-    sockets.add(clientSocket);
-    clientSocket.once("close", () => sockets.delete(clientSocket));
-    clientSocket.setTimeout(TUNNEL_TIMEOUT_MS, () => clientSocket.destroy());
+  /**
+   * Routes one CONNECT. It runs inside the `connect` event, where ANY
+   * synchronous throw is an uncaught exception that kills the whole server, so
+   * the caller contains it to this client.
+   */
+  const handleConnect = (
+    req: http.IncomingMessage,
+    clientSocket: net.Socket,
+    head: Buffer,
+  ): void => {
+    const target = parseConnectTarget(req.url ?? "");
+    if (!target) {
+      // Refuse before `net.connect`, which throws on a bad port.
+      stats.rejected += 1;
+      log("rejected malformed CONNECT target");
+      clientSocket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    const { host } = target;
 
     if (!options.credentialHosts.has(host)) {
-      tunnel(host, Number(rawPort), clientSocket, head, stats);
+      tunnel(host, target.port, clientSocket, head, stats);
       return;
     }
 
@@ -225,6 +236,26 @@ export async function startPackageProxy(
     );
     if (head.length) tlsSocket.unshift(head);
     interceptor.emit("connection", tlsSocket);
+  };
+
+  proxy.on("connect", (req, rawSocket, head) => {
+    // Node types the CONNECT socket as Duplex; it is always a net.Socket here.
+    const clientSocket = rawSocket as net.Socket;
+    // The HTTP server detaches its own error listener before emitting
+    // `connect`; without one, a client reset (ECONNRESET) is an uncaught
+    // exception that kills the server.
+    clientSocket.on("error", () => clientSocket.destroy());
+    try {
+      sockets.add(clientSocket);
+      clientSocket.once("close", () => sockets.delete(clientSocket));
+      clientSocket.setTimeout(TUNNEL_TIMEOUT_MS, () => clientSocket.destroy());
+      handleConnect(req, clientSocket, head);
+    } catch (err) {
+      // No raw target here or below: an untrusted authority may carry
+      // userinfo (e.g. the proxy secret) that the redactor cannot recognise.
+      log(`CONNECT failed: ${errorText(err)}`);
+      clientSocket.destroy();
+    }
   });
 
   proxy.on("clientError", (_err, socket) => {
@@ -259,6 +290,27 @@ export async function startPackageProxy(
       );
     },
   };
+}
+
+const CONNECT_TARGET = /^(?:\[([^\]]+)\]|([^[\]:\s/?#@]+))(?::(\d+))?$/;
+
+/**
+ * Parses a CONNECT authority — `host:port` or `[ipv6]:port` — into the host
+ * `net.connect` expects and a valid TCP port. A name is lowercased so it
+ * matches the credentialed hosts; an IPv6 literal is only unbracketed, since
+ * its `%zone` suffix names an interface case-sensitively. A missing port means
+ * 443. Returns null for anything malformed.
+ */
+export function parseConnectTarget(
+  authority: string,
+): { host: string; port: number } | null {
+  const match = CONNECT_TARGET.exec(authority);
+  if (!match) return null;
+  const [, bracketed, name = "", rawPort] = match;
+  if (bracketed !== undefined && !net.isIPv6(bracketed)) return null;
+  const port = rawPort === undefined ? 443 : Number(rawPort);
+  if (port < 1 || port > 65_535) return null;
+  return { host: bracketed ?? name.toLowerCase(), port };
 }
 
 /** Blind CONNECT tunnel: we never see plaintext for these hosts. */

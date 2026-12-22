@@ -81,6 +81,15 @@ itself (any local process can already emit a CONNECT or make a direct socket).
 Plain HTTP through the proxy is deliberately unsupported and returns `501` for
 all hosts.
 
+**CONNECT targets** are `host:port` or a bracketed IPv6 literal `[addr]:port`
+(Android emulators tunnel to Google's IPv6 literals); a missing port means 443.
+Any other authority — a non-numeric port or one outside 1–65535, an unbracketed
+IPv6 address, a non-IPv6 value inside brackets, a host containing userinfo,
+path, query or fragment delimiters — is answered `400`, and the log names no
+part of it. The proxy runs inside the server process: a malformed target, a
+client reset, and a synchronous failure while routing one CONNECT close only
+that connection.
+
 For an intercepted host, the request's own `Authorization`/`Proxy-*` headers are
 **replaced**, never merged, with `Basic <username>:<token>` built from the
 GitHub integration credential.
