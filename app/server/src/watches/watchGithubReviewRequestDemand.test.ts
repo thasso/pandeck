@@ -57,6 +57,18 @@ const USER = "/user";
 const TEAMS = "/user/teams";
 /** One scan page, by its position: 1 first. */
 const SCAN = (page: number) => `/graphql:scan:${page}`;
+/** One scan page sent without Team fields, by its position. */
+const DIRECT_SCAN = (page: number) => `/graphql:direct:${page}`;
+/** The scan document without Team fields, as a Me scan sends it. */
+const DIRECT = GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", "");
+/** The fixed reason a team choice fails with when GitHub hides team detail. */
+const TEAM_DETAIL =
+  "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.";
+const SCOPE_ERROR = {
+  type: "INSUFFICIENT_SCOPES",
+  message:
+    "Your token has not been granted the required scopes to execute this query. The 'databaseId' field requires one of the following scopes: ['read:org', 'read:discussion'], but your token has only been granted the: ['repo'] scopes. Please modify your token's scopes at: https://github.com/settings/tokens.",
+};
 const AUTHORITY = {
   route: "gateway-app",
   accountId: 42,
@@ -88,7 +100,7 @@ function ok(body: unknown, status = 200): RemoteGithubResult {
 }
 
 /** 150 open pull requests over two pages; only #120 has a request. */
-function scanAnswer(page: number): RemoteGithubResult {
+function scanAnswer(page: number, full = true): RemoteGithubResult {
   const all = Array.from({ length: 150 }, (_, index) => index + 1);
   const from = (page - 1) * 100;
   const slice = all.slice(from, from + 100);
@@ -113,10 +125,9 @@ function scanAnswer(page: number): RemoteGithubResult {
                   ? [
                       {
                         id: "RR_120a",
-                        requestedReviewer: {
-                          __typename: "Team",
-                          databaseId: 7,
-                        },
+                        requestedReviewer: full
+                          ? { __typename: "Team", databaseId: 7 }
+                          : null,
                       },
                     ]
                   : [],
@@ -134,6 +145,8 @@ function edgeDefault(path: string): RemoteGithubResult {
   if (path === TEAMS) return ok([{ id: 7 }]);
   const scan = /^\/graphql:scan:(\d+)$/.exec(path);
   if (scan) return scanAnswer(Number(scan[1]));
+  const direct = /^\/graphql:direct:(\d+)$/.exec(path);
+  if (direct) return scanAnswer(Number(direct[1]), false);
   throw new Error(`Unexpected GitHub request: ${path}`);
 }
 
@@ -144,9 +157,11 @@ function pathOf(request: GithubGatewayRequest): string {
     query?: string;
     variables?: { after?: unknown };
   };
-  if (body.query !== GITHUB_REVIEW_REQUESTS) return "/graphql:other";
+  if (body.query !== GITHUB_REVIEW_REQUESTS && body.query !== DIRECT)
+    return "/graphql:other";
   const after = body.variables?.after;
-  return SCAN(after ? Number(String(after).slice(1)) + 1 : 1);
+  const page = after ? Number(String(after).slice(1)) + 1 : 1;
+  return body.query === DIRECT ? DIRECT_SCAN(page) : SCAN(page);
 }
 
 /** Client mode with an edge whose App covers every repository of `acme`. */
@@ -209,13 +224,17 @@ function plainSession(): string {
   return id;
 }
 
-function teamWatch(sessionId: string, name = "Team reviews"): string {
+function teamWatch(
+  sessionId: string,
+  name = "Team reviews",
+  recipient: "me" | "teams" | "both" = "teams",
+): string {
   const definition: GithubReviewRequestWatchDefinition = {
     name,
     source: {
       kind: "githubReviewRequest",
       repo: "acme/web",
-      recipient: "teams",
+      recipient,
       start: { kind: "includeCurrent" },
     },
     reaction: { kind: "promptSession", prompt: "Review it." },
@@ -411,5 +430,154 @@ describe("two team Watches sharing the reads", () => {
     await tick();
     expect(edge).toEqual([USER, SCAN(1), SCAN(2), TEAMS]);
     expect(row(id).progress.lastMatch).toBeUndefined();
+  });
+});
+
+describe("U8: a Me and a team Watch sharing one scan, counted at the edge", () => {
+  const pair = () => {
+    const s = plainSession();
+    return {
+      mine: teamWatch(s, "Mine", "me"),
+      teams: teamWatch(s, "Teams", "teams"),
+    };
+  };
+  const refusedAt = (page: number, after?: () => void) => {
+    answer = async (_request, path) => {
+      if (path === SCAN(page)) {
+        after?.();
+        return ok({ errors: [SCOPE_ERROR] });
+      }
+      return edgeDefault(path);
+    };
+  };
+
+  it("with Team access one full scan and one team read serve both", async () => {
+    await gateway({});
+    const { mine, teams } = pair();
+    await tick();
+    expect(edge).toEqual([USER, SCAN(1), SCAN(2), TEAMS]);
+    expect(row(teams).progress.lastMatch).toMatchObject({
+      reviewRequests: { numbers: [REQUESTED] },
+    });
+    expect(row(mine).progress.lastMatch).toBeUndefined();
+    expect(row(mine).progress.lastCheckedAtMs).toBe(now);
+  });
+
+  it.each([
+    [1, [USER, SCAN(1), DIRECT_SCAN(1), DIRECT_SCAN(2)]],
+    [2, [USER, SCAN(1), SCAN(2), DIRECT_SCAN(2)]],
+  ] as const)(
+    "a refusal of page %i costs one extra send: that page again without Team fields, no team read; the team Watch fails once with the fixed reason, Me commits",
+    async (page, expected) => {
+      await gateway({});
+      const { mine, teams } = pair();
+      refusedAt(page);
+      await tick();
+      expect(edge).toEqual(expected);
+      expect(row(teams).progress.checkError).toBe(TEAM_DETAIL);
+      expect(row(teams).progress.failures).toBe(1);
+      expect(row(teams).progress.cursor).toEqual({ reviewRequests: [] });
+      expect(row(mine).progress.checkError).toBeUndefined();
+      expect(row(mine).progress.lastCheckedAtMs).toBe(now);
+    },
+  );
+
+  it("a failed or throttled team-free re-read fails only Me with its own reason; the team Watch keeps the team reason", async () => {
+    for (const [result, mineText] of [
+      [ok({}, 502), "Couldn't read GitHub"],
+      [ok({}, 429), "rate limited"],
+    ] as const) {
+      resetGithubWatchCooldown();
+      getDb().exec(
+        "DELETE FROM session_watch_history; DELETE FROM session_watches;",
+      );
+      await gateway({});
+      const { mine, teams } = pair();
+      answer = async (_request, path) =>
+        path === SCAN(1)
+          ? ok({ errors: [SCOPE_ERROR] })
+          : path === DIRECT_SCAN(1)
+            ? result
+            : edgeDefault(path);
+      await tick();
+      expect(edge).toEqual([USER, SCAN(1), DIRECT_SCAN(1)]);
+      expect(row(mine).progress.checkError).toContain(mineText);
+      expect(row(teams).progress.checkError).toBe(TEAM_DETAIL);
+      expect(row(teams).progress.failures).toBe(1);
+      handle?.uninstall();
+      handle = undefined;
+    }
+  });
+
+  it("a refusal beside a rate limit is a throttle: no team-free re-read and no team reason", async () => {
+    await gateway({});
+    const { mine, teams } = pair();
+    answer = async (_request, path) =>
+      path === SCAN(1)
+        ? ok({
+            errors: [SCOPE_ERROR, { type: "RATE_LIMITED", message: "x" }],
+          })
+        : edgeDefault(path);
+    await tick();
+    expect(edge).toEqual([USER, SCAN(1)]);
+    for (const id of [mine, teams])
+      expect(row(id).progress.checkError ?? "").not.toContain("Choose Me");
+  });
+
+  it("with the Me Watch gone at the refusal there is no team-free re-read; the team Watch fails and Me is left as stored", async () => {
+    await gateway({});
+    const { mine, teams } = pair();
+    let stored: unknown;
+    refusedAt(1, () => {
+      replace(
+        mine,
+        (d) => void (d.repositoryNodeId = "R_kgDOAnotherRepository"),
+      );
+      stored = rawOf(mine);
+    });
+    await tick();
+    expect(edge).toEqual([USER, SCAN(1)]);
+    expect(row(teams).progress.checkError).toBe(TEAM_DETAIL);
+    expect(rawOf(mine)).toEqual(stored);
+  });
+
+  it("the team Watch gone between pages: the next page leaves without Team fields, no team read, the team Watch left as stored", async () => {
+    await gateway({});
+    const { mine, teams } = pair();
+    let stored: unknown;
+    onFirst(SCAN(1), () => {
+      replace(teams, (d) => void (d.expiresAtMs = now - 1));
+      stored = rawOf(teams);
+    });
+    await tick();
+    expect(edge).toEqual([USER, SCAN(1), DIRECT_SCAN(2)]);
+    expect(rawOf(teams)).toEqual(stored);
+    expect(row(mine).progress.lastCheckedAtMs).toBe(now);
+  });
+
+  it("the team Watch gone while a full page is busy: the retry leaves without Team fields, never the stale document", async () => {
+    await gateway({ busyRetryMs: [1] });
+    const { mine, teams } = pair();
+    let stored: unknown;
+    onFirst(
+      SCAN(1),
+      () => {
+        replace(teams, (d) => void (d.expiresAtMs = now - 1));
+        stored = rawOf(teams);
+      },
+      BUSY,
+    );
+    await tick();
+    expect(edge).toEqual([USER, SCAN(1), DIRECT_SCAN(1), DIRECT_SCAN(2)]);
+    expect(rawOf(teams)).toEqual(stored);
+    expect(row(mine).progress.lastCheckedAtMs).toBe(now);
+  });
+
+  it("a lone Me Watch never sends Team fields", async () => {
+    await gateway({});
+    const id = teamWatch(plainSession(), "Mine", "me");
+    await tick();
+    expect(edge).toEqual([USER, DIRECT_SCAN(1), DIRECT_SCAN(2)]);
+    expect(row(id).progress.lastCheckedAtMs).toBe(now);
   });
 });

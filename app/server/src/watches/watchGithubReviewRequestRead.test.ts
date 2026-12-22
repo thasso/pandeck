@@ -48,6 +48,26 @@ import {
 const TOKEN = "fake-watch-token-0001";
 const SENTINEL = "SENTINEL-UPSTREAM-TEXT";
 const REPO_ID = "R_kgDOReviewReq01";
+/** The scan document without Team fields, as a Me scan sends it. */
+const DIRECT = GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", "");
+/** The fixed reason a team choice fails with when GitHub hides team detail. */
+const TEAM_DETAIL =
+  "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.";
+/** GitHub's refusal of one Team field to a token without `read:org`. */
+const scopeError = (
+  field = "databaseId",
+  scopes = "'read:org', 'read:discussion'",
+) => ({
+  type: "INSUFFICIENT_SCOPES",
+  message: `Your token has not been granted the required scopes to execute this query. The '${field}' field requires one of the following scopes: [${scopes}], but your token has only been granted the: ['repo'] scopes. Please modify your token's scopes at: https://github.com/settings/tokens.`,
+});
+const TEAM_FIELDS_REFUSED = { errors: [scopeError()] };
+/** Whether GitHub refuses the full document's page at `after`. */
+let refuseFull: (after: unknown) => boolean;
+/** Whether a page without Team fields still names a Team's type. */
+let teamTypes: boolean;
+/** Pull requests whose one request GitHub answers with a null reviewer. */
+let hiddenNumbers: Set<number>;
 
 interface Reply {
   status?: number;
@@ -100,6 +120,7 @@ function scanData(
   total: number,
   repo = "acme/web",
   id = REPO_ID,
+  full = true,
 ): Record<string, unknown> {
   const index = after === null ? 0 : Number(/^c(\d+)$/.exec(String(after))![1]);
   const from = index * 100;
@@ -118,8 +139,9 @@ function scanData(
           },
           nodes: Array.from({ length: count }, (_, i) => {
             const number = from + i + 1;
-            const requests =
-              number === 2
+            const requests = hiddenNumbers.has(number)
+              ? [{ id: `RR_${number}`, requestedReviewer: null }]
+              : number === 2
                 ? [
                     {
                       id: "RR_2",
@@ -130,10 +152,11 @@ function scanData(
                   ? [
                       {
                         id: "RR_5",
-                        requestedReviewer: {
-                          __typename: "Team",
-                          databaseId: 7,
-                        },
+                        requestedReviewer: full
+                          ? { __typename: "Team", databaseId: 7 }
+                          : teamTypes
+                            ? { __typename: "Team" }
+                            : null,
                       },
                     ]
                   : [];
@@ -172,8 +195,18 @@ function defaultReply(path: string, body: unknown): Reply {
           },
         },
       };
-    if (query === GITHUB_REVIEW_REQUESTS)
-      return { body: scanData(variables.after, total, repo) };
+    if (query === GITHUB_REVIEW_REQUESTS && refuseFull(variables.after))
+      return { body: TEAM_FIELDS_REFUSED };
+    if (query === GITHUB_REVIEW_REQUESTS || query === DIRECT)
+      return {
+        body: scanData(
+          variables.after,
+          total,
+          repo,
+          REPO_ID,
+          query === GITHUB_REVIEW_REQUESTS,
+        ),
+      };
   }
   return { status: 400, body: { message: SENTINEL } };
 }
@@ -181,6 +214,9 @@ function defaultReply(path: string, body: unknown): Reply {
 beforeEach(() => {
   calls = [];
   total = 250;
+  refuseFull = () => false;
+  teamTypes = true;
+  hiddenNumbers = new Set();
   deliverDespiteAbort = false;
   reply = async (path, _signal, _url, body) => defaultReply(path, body);
   updateGithubSettings({ enabled: true, token: TOKEN });
@@ -288,7 +324,7 @@ test("local preview: one exact repository read after the account proof, no pull 
 
 test("local scan: every page in order with the exact document and variables, POST, no redirect followed, no team or pull request read; a pin proves each page; a fresh whole scan each call", async () => {
   const github = await connect();
-  const scan = await github.reviewRequests();
+  const scan = await github.reviewRequests(undefined, { teams: () => true });
   expect(scan.repositoryNodeId).toBe(REPO_ID);
   expect(scan.pulls).toHaveLength(250);
   expect(scan.pulls[1]).toEqual({
@@ -316,7 +352,7 @@ test("local scan: every page in order with the exact document and variables, POS
       `Bearer ${TOKEN}`,
     ]);
   }
-  const again = await github.reviewRequests(REPO_ID);
+  const again = await github.reviewRequests(REPO_ID, { teams: () => true });
   expect(again).toEqual(scan);
   expect(again).not.toBe(scan);
   expect(graphqlCalls()).toHaveLength(6);
@@ -717,6 +753,223 @@ test("a teams read a guard refused before sending is not inherited: a later chec
 
 /* -------------------------------- gateway -------------------------------- */
 
+/* ------------------------- U8: team detail unavailable ------------------------- */
+
+const queries = () =>
+  graphqlCalls().map((call) => {
+    const body = call.body as GraphqlBody;
+    return `${body.query === DIRECT ? "direct" : body.query === GITHUB_REVIEW_REQUESTS ? "full" : "other"}:${String(body.variables.after)}`;
+  });
+
+/** Whether a read resolved, or which kind (or own error) it failed with. */
+const settle = (promise: Promise<unknown>) =>
+  promise.then(
+    (value) => ({ value }),
+    (error: unknown) => ({
+      error: error instanceof WatchGithubError ? error.kind : error,
+    }),
+  );
+
+test("U8 local: a Me scan sends only the team-free document, every page through the edge's allowlist, and works without Team access; a hidden reviewer is unidentified", async () => {
+  refuseFull = () => true;
+  teamTypes = false;
+  const github = await connect();
+  const result = await settle(github.reviewRequests());
+  expect(queries()).toEqual(["direct:null", "direct:c1", "direct:c2"]);
+  expect(paths()).not.toContain("/user/teams");
+  for (const call of graphqlCalls()) {
+    expect(call.body).toEqual({
+      query: DIRECT,
+      variables: {
+        owner: "acme",
+        name: "web",
+        after: (call.body as GraphqlBody).variables.after,
+      },
+    });
+    expect(
+      edgeIdOf({ method: "POST", path: "/graphql", body: call.body }),
+    ).toBe("graphql.query");
+  }
+  expect(DIRECT).toContain("... on User{databaseId}");
+  expect(DIRECT).not.toContain("Team");
+  const scan = (result as { value: { pulls: unknown[] } }).value;
+  expect(scan.pulls[1]).toEqual({
+    number: 2,
+    requests: [{ id: "RR_2", reviewer: { kind: "user", id: 42 } }],
+  });
+  expect(scan.pulls[4]).toEqual({
+    number: 5,
+    requests: [{ id: "RR_5", reviewer: { kind: "hidden" } }],
+  });
+});
+
+test.each([
+  ["first", null, ["full:null", "direct:null", "direct:c1", "direct:c2"]],
+  ["second", "c1", ["full:null", "full:c1", "direct:c1", "direct:c2"]],
+] as const)(
+  "U8 local: GitHub refusing Team fields on the %s page: that answer is dropped, the caller hears the fixed reason once, and only that page is asked again without Team fields",
+  async (_name, refusedAt, expected) => {
+    refuseFull = (after) => after === refusedAt;
+    teamTypes = false;
+    const reasons: unknown[] = [];
+    const github = await connect();
+    const result = await settle(
+      github.reviewRequests(REPO_ID, {
+        teams: () => true,
+        teamsUnavailable: (error: unknown) => void reasons.push(error),
+      } as never),
+    );
+    expect(queries()).toEqual(expected);
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toBeInstanceOf(WatchGithubError);
+    expect((reasons[0] as WatchGithubError).kind).toBe("teamDetail");
+    expect((reasons[0] as WatchGithubError).message).toBe(TEAM_DETAIL);
+    expect(result).toHaveProperty("value.pulls.length", 250);
+  },
+);
+
+test("U8 local: without a way to go on, a refusal fails as teamDetail after one send; the caller's own throw arrives unchanged; a failed re-read keeps its own reason", async () => {
+  refuseFull = () => true;
+  const github = await connect();
+  expect(
+    await settle(
+      github.reviewRequests(undefined, { teams: () => true } as never),
+    ),
+  ).toEqual({ error: "teamDetail" });
+  expect(queries()).toEqual(["full:null"]);
+
+  calls = [];
+  const stop = new Error("no Me demand left");
+  expect(
+    await settle(
+      github.reviewRequests(undefined, {
+        teams: () => true,
+        teamsUnavailable: () => {
+          throw stop;
+        },
+      } as never),
+    ),
+  ).toEqual({ error: stop });
+  expect(queries()).toEqual(["full:null"]);
+
+  calls = [];
+  const reasons: unknown[] = [];
+  reply = async (path, _signal, _url, body) =>
+    path === "/graphql" && (body as GraphqlBody).query === DIRECT
+      ? { status: 502, body: SENTINEL }
+      : defaultReply(path, body);
+  expect(
+    await settle(
+      github.reviewRequests(undefined, {
+        teams: () => true,
+        teamsUnavailable: (error: unknown) => void reasons.push(error),
+      } as never),
+    ),
+  ).toEqual({ error: "failed" });
+  expect(queries()).toEqual(["full:null", "direct:null"]);
+  expect(reasons).toHaveLength(1);
+});
+
+test("U8 local: only a whole answer of Team-field refusals counts as one; partial data, other errors, cut texts, rate limits and other scopes fail as before with no second send", async () => {
+  const cases: [string, Reply, WatchGithubErrorKind][] = [
+    [
+      "partial data",
+      {
+        body: {
+          ...scanData(null, 250),
+          errors: [scopeError()],
+        },
+      },
+      "reviewRequestEvidence",
+    ],
+    [
+      "another error beside it, with null data",
+      { body: { data: null, errors: [scopeError(), { message: SENTINEL }] } },
+      "reviewRequestEvidence",
+    ],
+    [
+      "an error without a message",
+      { body: { errors: [scopeError(), { type: "INSUFFICIENT_SCOPES" }] } },
+      "reviewRequestEvidence",
+    ],
+    [
+      "another scope",
+      { body: { errors: [scopeError("isDraft", "'repo'")] } },
+      "reviewRequestEvidence",
+    ],
+    ["an empty error list", { body: { errors: [] } }, "reviewRequestEvidence"],
+    [
+      "a rate limit beside it",
+      {
+        body: {
+          errors: [scopeError(), { type: "RATE_LIMITED", message: SENTINEL }],
+        },
+      },
+      "throttled",
+    ],
+    [
+      "a 403 with the scope text",
+      { status: 403, body: TEAM_FIELDS_REFUSED },
+      "denied",
+    ],
+  ];
+  for (const [name, answer, kind] of cases) {
+    calls = [];
+    const reasons: unknown[] = [];
+    reply = async (path, _signal, _url, body) =>
+      path === "/graphql" &&
+      (body as GraphqlBody).query === GITHUB_REVIEW_REQUESTS
+        ? answer
+        : defaultReply(path, body);
+    const github = await connect();
+    const result = await settle(
+      github.reviewRequests(undefined, {
+        teams: () => true,
+        teamsUnavailable: (error: unknown) => void reasons.push(error),
+      } as never),
+    );
+    expect([name, result, queries(), reasons]).toEqual([
+      name,
+      { error: kind },
+      ["full:null"],
+      [],
+    ]);
+  }
+});
+
+test("U8 local: a reviewer hidden on a page with Team fields reports once after that page and the rest is read without them; team demand gone between pages turns the rest direct with no report", async () => {
+  hiddenNumbers = new Set([9]);
+  const reasons: unknown[] = [];
+  const github = await connect();
+  const result = await settle(
+    github.reviewRequests(undefined, {
+      teams: () => true,
+      teamsUnavailable: (error: unknown) => void reasons.push(error),
+    } as never),
+  );
+  expect(queries()).toEqual(["full:null", "direct:c1", "direct:c2"]);
+  expect(reasons).toHaveLength(1);
+  expect(result).toHaveProperty("value.pulls.length", 250);
+
+  calls = [];
+  hiddenNumbers = new Set();
+  reasons.length = 0;
+  let teams = true;
+  reply = async (path, _signal, _url, body) => {
+    const answer = defaultReply(path, body);
+    if (path === "/graphql") teams = false;
+    return answer;
+  };
+  await settle(
+    github.reviewRequests(undefined, {
+      teams: () => teams,
+      teamsUnavailable: (error: unknown) => void reasons.push(error),
+    } as never),
+  );
+  expect(queries()).toEqual(["full:null", "direct:c1", "direct:c2"]);
+  expect(reasons).toEqual([]);
+});
+
 let edge: GithubGatewayRequest[];
 let answer: (request: GithubGatewayRequest) => Promise<RemoteGithubResult>;
 
@@ -815,7 +1068,9 @@ test.each(["app", "pat"] as const)(
     const owner = lane === "pat" ? "beta" : "acme";
     const github = await connect(owner, "web");
     expect(await github.reviewRequestRepository()).toBe(REPO_ID);
-    expect((await github.reviewRequests(REPO_ID)).pulls).toHaveLength(250);
+    expect(
+      (await github.reviewRequests(REPO_ID, { teams: () => true })).pulls,
+    ).toHaveLength(250);
     expect((await github.teamMembership()).has(7)).toBe(true);
     const credential = lane === "pat" ? { credential: "pat" } : {};
     expect(edge).toEqual([
@@ -1717,3 +1972,147 @@ test.each(["local", "gateway"] as const)(
     expect(outcomes).toEqual(expected);
   },
 );
+
+test("U8 gateway: a full page whose team demand is gone while queued leaves as the team-free document, never the stale one", async () => {
+  await clientMode({ inFlight: 1 });
+  const github = await connect("acme", "web");
+  const slot = await holdTheSlot();
+  let teams = true;
+  const reasons: unknown[] = [];
+  const reading = settle(
+    github.reviewRequests(REPO_ID, {
+      teams: () => teams,
+      teamsUnavailable: (error: unknown) => void reasons.push(error),
+    } as never),
+  );
+  teams = false;
+  slot.release();
+  await slot.done;
+  expect(await reading).toHaveProperty("value.pulls.length", 250);
+  const sent = edge
+    .filter((request) => request.path === "/graphql")
+    .map((request) => (request.body as GraphqlBody).query);
+  expect(sent).toEqual([DIRECT, DIRECT, DIRECT]);
+  expect(reasons).toEqual([]);
+});
+
+test("U8 gateway: a busy full page whose team demand went meanwhile is retried as the team-free document, guarded again; Me demand gone too, nothing more leaves", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let busy = 0;
+  let onBusy = (): void => {};
+  answer = async (request) => {
+    if (
+      request.path === "/graphql" &&
+      (request.body as GraphqlBody).query === GITHUB_REVIEW_REQUESTS &&
+      busy++ === 0
+    ) {
+      onBusy();
+      return { ok: false, code: "github_busy" };
+    }
+    return edgeDefault(request);
+  };
+  let guards = 0;
+  const options = {
+    beforeDispatch: (_budget: unknown, resource: string) => {
+      if (resource === "graphql") guards += 1;
+    },
+  };
+  let teams = true;
+  onBusy = () => {
+    teams = false;
+  };
+  const github = await connect("acme", "web", options);
+  expect(
+    await settle(
+      github.reviewRequests(REPO_ID, {
+        teams: () => teams,
+        teamsUnavailable: () => {},
+      } as never),
+    ),
+  ).toHaveProperty("value.pulls.length", 250);
+  const sent = () =>
+    edge
+      .filter((request) => request.path === "/graphql")
+      .map((request) => {
+        const body = request.body as GraphqlBody;
+        return `${body.query === DIRECT ? "direct" : "full"}:${String(body.variables.after)}`;
+      });
+  expect(sent()).toEqual([
+    "full:null",
+    "direct:null",
+    "direct:c1",
+    "direct:c2",
+  ]);
+  // The busy send, the retry's guard that switched it, then three pages.
+  expect(guards).toBe(5);
+
+  edge = [];
+  busy = 0;
+  teams = true;
+  let wanted = true;
+  const gone = new Error("gone");
+  onBusy = () => {
+    teams = false;
+    wanted = false;
+  };
+  const again = await connect("acme", "web");
+  expect(
+    await settle(
+      again.reviewRequests(REPO_ID, {
+        teams: () => teams,
+        teamsUnavailable: () => {},
+        demand: () => {
+          if (!wanted) throw gone;
+        },
+      } as never),
+    ),
+  ).toEqual({ error: gone });
+  expect(sent()).toEqual(["full:null"]);
+});
+
+test("U8 gateway: the team-free re-read after a refusal goes through the edge's allowlist; a refusal answered under another login ends the proof with no re-read", async () => {
+  await clientMode();
+  refuseFull = (after) => after === null;
+  const reasons: unknown[] = [];
+  const github = await connect("acme", "web");
+  expect(
+    await settle(
+      github.reviewRequests(REPO_ID, {
+        teams: () => true,
+        teamsUnavailable: (error: unknown) => void reasons.push(error),
+      } as never),
+    ),
+  ).toHaveProperty("value.pulls.length", 250);
+  const graphql = edge.filter((request) => request.path === "/graphql");
+  expect(graphql.map((request) => (request.body as GraphqlBody).query)).toEqual(
+    [GITHUB_REVIEW_REQUESTS, DIRECT, DIRECT, DIRECT],
+  );
+  for (const request of graphql)
+    expect(edgeIdOf(request as Parameters<typeof edgeIdOf>[0])).toBe(
+      "graphql.query",
+    );
+  expect(reasons).toHaveLength(1);
+
+  edge = [];
+  reasons.length = 0;
+  answer = async (request) =>
+    request.path === "/graphql" &&
+    (request.body as GraphqlBody).query === GITHUB_REVIEW_REQUESTS
+      ? ok(TEAM_FIELDS_REFUSED, "mallory")
+      : edgeDefault(request);
+  const other = await connect("acme", "web");
+  expect(
+    await settle(
+      other.reviewRequests(REPO_ID, {
+        teams: () => true,
+        teamsUnavailable: (error: unknown) => void reasons.push(error),
+      } as never),
+    ),
+  ).toEqual({ error: "account" });
+  expect(
+    edge
+      .filter((request) => request.path === "/graphql")
+      .map((request) => (request.body as GraphqlBody).query),
+  ).toEqual([GITHUB_REVIEW_REQUESTS]);
+  expect(reasons).toEqual([]);
+});

@@ -98,6 +98,21 @@ const UNREADABLE_TEXT =
   "This Watch's saved progress can't be read. Create a new Watch.";
 
 type Reviewer = { type: "User" | "Team"; id: number };
+/** The scan document without Team fields, as a Me scan sends it. */
+const DIRECT = GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", "");
+/** The fixed reason a team choice fails with when GitHub hides team detail. */
+const TEAM_DETAIL =
+  "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.";
+/** GitHub's refusal of the Team field to a token without `read:org`. */
+const TEAM_FIELDS_REFUSED = {
+  errors: [
+    {
+      type: "INSUFFICIENT_SCOPES",
+      message:
+        "Your token has not been granted the required scopes to execute this query. The 'databaseId' field requires one of the following scopes: ['read:org', 'read:discussion'], but your token has only been granted the: ['repo'] scopes. Please modify your token's scopes at: https://github.com/settings/tokens.",
+    },
+  ],
+};
 let now: number;
 /** Every request GitHub saw, in order, by path. */
 let calls: string[];
@@ -107,11 +122,24 @@ let repositoryId: string;
 let pulls: Array<{ number: number; requests: Array<[string, Reviewer]> }>;
 /** The account's visible teams. */
 let teamIds: number[];
+/** Every scan page sent, as `full:<after>` or `direct:<after>`. */
+let docs: string[];
+/** Whether GitHub refuses the Team fields of the full document's page. */
+let teamFieldsRefused: (after: unknown) => boolean;
+/** Whether a page without Team fields still names a Team's type. */
+let teamTypes: boolean;
+/** Request IDs GitHub answers with an explicit null reviewer. */
+let hidden: Set<string>;
+/** A token without Team access: the full document is refused, Teams are null. */
+const withoutTeamAccess = () => {
+  teamFieldsRefused = () => true;
+  teamTypes = false;
+};
 let override:
   ((path: string) => Response | Promise<Response> | undefined) | undefined;
 const signal = () => new AbortController().signal;
 
-function scanAnswer(after: unknown, repo = "acme/web"): Response {
+function scanAnswer(after: unknown, repo = "acme/web", full = true): Response {
   const index = after === null ? 0 : Number(/^c(\d+)$/.exec(String(after))![1]);
   const from = index * 100;
   const page = pulls.slice(from, from + 100);
@@ -137,10 +165,13 @@ function scanAnswer(after: unknown, repo = "acme/web"): Response {
               pageInfo: { hasNextPage: false },
               nodes: pull.requests.map(([id, reviewer]) => ({
                 id,
-                requestedReviewer: {
-                  __typename: reviewer.type,
-                  databaseId: reviewer.id,
-                },
+                requestedReviewer: hidden.has(id)
+                  ? null
+                  : full || reviewer.type === "User"
+                    ? { __typename: reviewer.type, databaseId: reviewer.id }
+                    : teamTypes
+                      ? { __typename: "Team" }
+                      : null,
               })),
             },
           })),
@@ -161,6 +192,10 @@ beforeEach(() => {
   repositoryId = REPO_ID;
   pulls = [];
   teamIds = [7];
+  docs = [];
+  teamFieldsRefused = () => false;
+  teamTypes = true;
+  hidden = new Set();
   override = undefined;
   updateGithubSettings({ enabled: true, token: TOKEN });
   vi.stubGlobal(
@@ -171,8 +206,12 @@ beforeEach(() => {
       let body: { query?: string; variables?: Record<string, unknown> } = {};
       if (path === "/graphql") {
         body = JSON.parse(String(init?.body)) as typeof body;
+        if (body.query === GITHUB_REVIEW_REQUESTS || body.query === DIRECT)
+          docs.push(
+            `${body.query === DIRECT ? "direct" : "full"}:${String(body.variables?.after ?? null)}`,
+          );
         path =
-          body.query === GITHUB_REVIEW_REQUESTS
+          body.query === GITHUB_REVIEW_REQUESTS || body.query === DIRECT
             ? SCAN
             : body.query === GITHUB_REVIEW_REQUEST_REPOSITORY
               ? REPO
@@ -185,10 +224,14 @@ beforeEach(() => {
       const custom = await override?.(path);
       if (custom) return custom;
       if (path === "/user") return Response.json({ ...user, name: SENTINEL });
+      if (path === SCAN && body.query === GITHUB_REVIEW_REQUESTS)
+        if (teamFieldsRefused(body.variables?.after ?? null))
+          return Response.json(TEAM_FIELDS_REFUSED);
       if (path === SCAN)
         return scanAnswer(
           body.variables?.after ?? null,
           `${String(body.variables?.owner)}/${String(body.variables?.name)}`,
+          body.query === GITHUB_REVIEW_REQUESTS,
         );
       if (path === TEAMS)
         return Response.json(
@@ -281,6 +324,7 @@ async function tick(): Promise<void> {
 async function next(ids: string[]): Promise<void> {
   now += GITHUB_WATCH_INTERVAL_MS;
   calls = [];
+  docs = [];
   await tick();
   await until(() => ids.every((id) => !owed(id)));
 }
@@ -940,6 +984,319 @@ describe("the step's own limits", () => {
     expect(step).toMatchObject({
       match: { count: 2, reviewRequests: ref("me", [4, 7], true) },
     });
+  });
+});
+
+describe("U8: hidden team detail", () => {
+  const defs = (recipient: GithubReviewRequestRecipient) => ({
+    source: {
+      kind: "githubReviewRequest" as const,
+      repo: "acme/web",
+      recipient,
+      start: { kind: "includeCurrent" as const },
+    },
+    frequency: "continuous" as const,
+  });
+
+  it("without Team access Me counts 2 and 6 from the team-free re-read of the same page; My teams and Both fail with the fixed reason, keep their sets and read no team; access back, they recover", async () => {
+    const f = fixture();
+    const mine = requestWatch(f.id, "me");
+    const teams = requestWatch(f.id, "teams");
+    const both = requestWatch(f.id, "both");
+    const ids = [mine, teams, both];
+    pulls = ORACLE();
+    withoutTeamAccess();
+    await tick();
+    await until(() => ids.every((id) => !owed(id)));
+    expect(docs).toEqual(["full:null", "direct:null"]);
+    expect(calls.filter((path) => path !== "/user")).toEqual([SCAN, SCAN]);
+    expect(matchOf(mine)).toMatchObject({
+      count: 2,
+      reviewRequests: ref("me", [2, 6]),
+    });
+    for (const id of [teams, both]) {
+      expect(row(id).progress.checkError).toBe(TEAM_DETAIL);
+      expect(row(id).progress.failures).toBe(1);
+      expect(matchOf(id)).toBeUndefined();
+      expect(cursorOf(id)).toEqual({ reviewRequests: [] });
+    }
+    expect(row(mine).progress.checkError).toBeUndefined();
+    expect(f.driver.promptTexts).toHaveLength(1);
+    expectNoPrivateValues(
+      ids.map((id) => watchStore.summary(id)),
+      PRIVATE,
+    );
+
+    teamFieldsRefused = () => false;
+    teamTypes = true;
+    const first = matchOf(mine)!.id;
+    await next(ids);
+    expect(docs).toEqual(["full:null"]);
+    expect(calls).toEqual(["/user", SCAN, TEAMS, "/user", "/user"]);
+    expect(matchOf(mine)!.id).toBe(first);
+    expect(matchOf(teams)).toMatchObject({
+      count: 2,
+      reviewRequests: ref("teams", [5, 6]),
+    });
+    expect(matchOf(both)).toMatchObject({
+      count: 3,
+      reviewRequests: ref("both", [2, 5, 6]),
+    });
+    expect(row(teams).progress.checkError).toBeUndefined();
+  });
+
+  it("a refusal on a later page re-reads only that page without Team fields: one extra call, Me from every page, no team read", async () => {
+    const s = plainSession();
+    const mine = requestWatch(s, "me");
+    const both = requestWatch(s, "both");
+    pulls = Array.from({ length: 250 }, (_, i) => {
+      const number = i + 1;
+      return {
+        number,
+        requests:
+          number === 2 || number === 150 || number === 220
+            ? [me(`RR_${number}`)]
+            : number === 5 || number === 160
+              ? [team(`RR_${number}`)]
+              : [],
+      };
+    });
+    teamFieldsRefused = (after) => after === "c1";
+    await tick();
+    expect(docs).toEqual(["full:null", "full:c1", "direct:c1", "direct:c2"]);
+    expect(calls).not.toContain(TEAMS);
+    expect(matchOf(mine)).toMatchObject({
+      reviewRequests: ref("me", [2, 150, 220]),
+    });
+    expect(row(both).progress.checkError).toBe(TEAM_DETAIL);
+    expect(matchOf(both)).toBeUndefined();
+  });
+
+  it("with no Me Watch a refusal stops at once: no team-free re-read, no team read", async () => {
+    const s = plainSession();
+    const teams = requestWatch(s, "teams");
+    pulls = ORACLE();
+    withoutTeamAccess();
+    await tick();
+    expect(docs).toEqual(["full:null"]);
+    expect(calls).toEqual(["/user", SCAN]);
+    expect(row(teams).progress.checkError).toBe(TEAM_DETAIL);
+  });
+
+  it("a Me Watch alone reads only the team-free document, even with Team access", async () => {
+    const s = plainSession();
+    const mine = requestWatch(s, "me");
+    pulls = ORACLE();
+    await tick();
+    expect(docs).toEqual(["direct:null"]);
+    expect(matchOf(mine)).toMatchObject({ reviewRequests: ref("me", [2, 6]) });
+  });
+
+  it("a failed team-free re-read fails Me with its own reason; the team Watch keeps the team reason, failed once", async () => {
+    const s = plainSession();
+    const mine = requestWatch(s, "me");
+    const teams = requestWatch(s, "teams");
+    pulls = ORACLE();
+    withoutTeamAccess();
+    override = (path) =>
+      path === SCAN && docs.at(-1)?.startsWith("direct:")
+        ? new Response("{}", { status: 502 })
+        : undefined;
+    await tick();
+    expect(docs).toEqual(["full:null", "direct:null"]);
+    expect(row(mine).progress.checkError).toBe(
+      new WatchGithubError("failed").message,
+    );
+    expect(row(teams).progress.checkError).toBe(TEAM_DETAIL);
+    expect(row(teams).progress.failures).toBe(1);
+  });
+
+  it("a reviewer hidden on a page with Team fields fails the team choice and reads on without them; Me commits and no team is read", async () => {
+    const s = plainSession();
+    const mine = requestWatch(s, "me");
+    const teams = requestWatch(s, "teams");
+    pulls = Array.from({ length: 150 }, (_, i) => ({
+      number: i + 1,
+      requests:
+        i + 1 === 2
+          ? [me("RR_2")]
+          : i + 1 === 9
+            ? [team("RR_9")]
+            : i + 1 === 120
+              ? [me("RR_120")]
+              : [],
+    }));
+    hidden = new Set(["RR_9"]);
+    await tick();
+    expect(docs).toEqual(["full:null", "direct:c1"]);
+    expect(calls).not.toContain(TEAMS);
+    expect(matchOf(mine)).toMatchObject({
+      reviewRequests: ref("me", [2, 120]),
+    });
+    expect(row(teams).progress.checkError).toBe(TEAM_DETAIL);
+    expect(cursorOf(teams)).toEqual({ reviewRequests: [] });
+  });
+
+  it("a counted request GitHub then hides stays counted, without a match, per Watch and through restarts; a second Watch counts it only once seen", async () => {
+    const f = fixture();
+    pulls = [{ number: 3, requests: [me("RR_X")] }];
+    withoutTeamAccess();
+    const a = requestWatch(f.id, "me");
+    await tick();
+    await until(() => !owed(a));
+    expect(matchOf(a)).toMatchObject({ reviewRequests: ref("me", [3]) });
+    const firstA = matchOf(a)!.id;
+
+    hidden = new Set(["RR_X"]);
+    await next([a]);
+    expect(matchOf(a)!.id).toBe(firstA);
+    expect(cursorOf(a)).toEqual({
+      reviewRequests: [{ number: 3, requestIds: ["RR_X"] }],
+    });
+    const b = requestWatch(f.id, "me");
+    // A fresh poller each tick: nothing survives in memory between checks.
+    await next([a, b]);
+    expect(cursorOf(a)).toEqual({
+      reviewRequests: [{ number: 3, requestIds: ["RR_X"] }],
+    });
+    expect(cursorOf(b)).toEqual({ reviewRequests: [] });
+    expect(matchOf(b)).toBeUndefined();
+
+    hidden = new Set();
+    await next([a, b]);
+    expect(matchOf(a)!.id).toBe(firstA);
+    expect(matchOf(b)).toMatchObject({ reviewRequests: ref("me", [3]) });
+    expect(promptFor(f.driver.promptTexts, "Review for me.")).toHaveLength(2);
+
+    // A new visible request beside the hidden one counts.
+    hidden = new Set(["RR_X"]);
+    pulls = [{ number: 3, requests: [me("RR_X"), me("RR_Y")] }];
+    await next([a, b]);
+    expect(matchOf(a)!.id).not.toBe(firstA);
+    expect(matchOf(a)).toMatchObject({
+      count: 1,
+      reviewRequests: ref("me", [3]),
+    });
+    expect(cursorOf(a)).toEqual({
+      reviewRequests: [{ number: 3, requestIds: ["RR_X", "RR_Y"] }],
+    });
+
+    // Seen gone, then back: it counts again.
+    const beforeGone = matchOf(a)!.id;
+    hidden = new Set();
+    pulls = [{ number: 3, requests: [me("RR_Y")] }];
+    await next([a, b]);
+    expect(cursorOf(a)).toEqual({
+      reviewRequests: [{ number: 3, requestIds: ["RR_Y"] }],
+    });
+    expect(matchOf(a)!.id).toBe(beforeGone);
+    pulls = [{ number: 3, requests: [me("RR_X"), me("RR_Y")] }];
+    await next([a, b]);
+    expect(matchOf(a)!.id).not.toBe(beforeGone);
+    expect(f.errors).toEqual([]);
+  });
+
+  it("a hidden request that moved to another pull request fails the Watch and keeps its set; a visible non-match clears it", async () => {
+    const s = plainSession();
+    const id = requestWatch(s, "me", {
+      reviewRequests: [{ number: 3, requestIds: ["RR_X"] }],
+    });
+    pulls = [{ number: 4, requests: [me("RR_X")] }];
+    hidden = new Set(["RR_X"]);
+    await tick();
+    expect(row(id).progress.checkError).toBe(
+      new WatchGithubError("reviewRequestEvidence").message,
+    );
+    expect(cursorOf(id)).toEqual({
+      reviewRequests: [{ number: 3, requestIds: ["RR_X"] }],
+    });
+    hidden = new Set();
+    pulls = [{ number: 3, requests: [["RR_X", { type: "User", id: 7 }]] }];
+    await next([id]);
+    expect(cursorOf(id)).toEqual({ reviewRequests: [] });
+    expect(matchOf(id)).toBeUndefined();
+  });
+
+  it("the step keeps only saved IDs hidden on the same pull request, sorted and unique, within the 1,000 cap; a relocation fails; creation starts empty", () => {
+    const saved = {
+      reviewRequests: [
+        { number: 3, requestIds: ["RR_b", "RR_gone"] },
+        { number: 8, requestIds: ["RR_h"] },
+      ],
+    };
+    const hiddenIds = new Map([
+      ["RR_b", 3],
+      ["RR_h", 8],
+      ["RR_new", 9],
+    ]);
+    const step = githubReviewRequestStep(
+      defs("me"),
+      saved,
+      [{ number: 3, requestIds: ["RR_c", "RR_a"] }],
+      false,
+      hiddenIds,
+    );
+    expect(step).toEqual({
+      cursor: {
+        reviewRequests: [
+          { number: 3, requestIds: ["RR_a", "RR_b", "RR_c"] },
+          { number: 8, requestIds: ["RR_h"] },
+        ],
+      },
+      match: {
+        count: 1,
+        reviewRequests: ref("me", [3]),
+      },
+    });
+    expect(
+      githubReviewRequestStep(defs("me"), saved, [], false, hiddenIds),
+    ).toEqual({
+      cursor: {
+        reviewRequests: [
+          { number: 3, requestIds: ["RR_b"] },
+          { number: 8, requestIds: ["RR_h"] },
+        ],
+      },
+    });
+    expect(
+      githubReviewRequestStep(
+        defs("me"),
+        saved,
+        [],
+        false,
+        new Map([["RR_h", 9]]),
+      ),
+    ).toEqual({ error: "reviewRequestEvidence" });
+    const retained = Array.from({ length: 999 }, (_, i) => `RR_${1000 + i}`);
+    const full = { reviewRequests: [{ number: 1, requestIds: retained }] };
+    const allHidden = new Map(retained.map((id) => [id, 1]));
+    expect(
+      githubReviewRequestStep(
+        defs("me"),
+        full,
+        [{ number: 2, requestIds: ["RR_a"] }],
+        false,
+        allHidden,
+      ),
+    ).toMatchObject({ match: { count: 1 } });
+    expect(
+      githubReviewRequestStep(
+        defs("me"),
+        full,
+        [{ number: 2, requestIds: ["RR_a", "RR_b"] }],
+        false,
+        allHidden,
+      ),
+    ).toEqual({ error: "reviewRequestTracked" });
+    expect(
+      githubReviewRequestStep(
+        defs("me"),
+        { reviewRequests: [] },
+        [],
+        true,
+        hiddenIds,
+      ),
+    ).toEqual({ cursor: { reviewRequests: [] } });
   });
 });
 

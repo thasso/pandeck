@@ -93,6 +93,7 @@ import {
 import { wakeSessionDelivery } from "../deliveryWake.ts";
 import { baseKeyOf, isGithubNodeId } from "../githubPullRequestLifecycle.ts";
 import { isGithubThreadId } from "../githubThreadResolutionEvidence.ts";
+import { githubReviewRequestScanHasTeams } from "../githubReviewRequestEvidence.ts";
 import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
@@ -2506,10 +2507,17 @@ async function resolveGithubReviewRequestCreate(
       };
       return { plan, github };
     }
-    const scan = await github.reviewRequests(binding?.repositoryNodeId);
+    // Me reads no Team field and no team. A team choice needs them all:
+    // GitHub refusing them or hiding a reviewer fails it (`teamDetail`),
+    // never falling back to Me.
+    const scan = await github.reviewRequests(
+      binding?.repositoryNodeId,
+      source.recipient === "me" ? {} : { teams: () => true },
+    );
     github.assertCurrent();
     allowed();
-    // Me never reads a team; a team choice never falls back to Me.
+    if (source.recipient !== "me" && !githubReviewRequestScanHasTeams(scan))
+      throw new WatchGithubError("teamDetail");
     const membership =
       source.recipient === "me" ? undefined : await github.teamMembership();
     github.assertCurrent();

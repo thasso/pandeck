@@ -80,9 +80,11 @@ import {
   reviewRequestMatchesFor,
   savedReviewRequestState,
 } from "./watchGithubReviewRequests.ts";
-import type {
-  GithubReviewRequestScan,
-  GithubTeamMembership,
+import {
+  githubReviewRequestHidden,
+  githubReviewRequestScanHasTeams,
+  type GithubReviewRequestScan,
+  type GithubTeamMembership,
 } from "../githubReviewRequestEvidence.ts";
 import {
   githubThreadReplyStep,
@@ -967,9 +969,12 @@ async function checkGithubIssueRows(
  * (`githubReviewRequestStep`): the requests that count for its recipient
  * now replace its saved set, with a match pending in the same revision,
  * before any wake. `membership` is the proven one for a choice including
- * teams, never consulted for Me. A corrupt cursor or too many requests
- * counting fails only this Watch and keeps its set; a state damaged since
- * the check began is never rewritten.
+ * teams, never consulted for Me. A Me Watch keeps the saved requests
+ * GitHub now answers with a hidden reviewer on the same pull request
+ * (`githubReviewRequestHidden`), from its own set only. A corrupt cursor,
+ * a hidden request on another pull request or too many requests counting
+ * fails only this Watch and keeps its set; a state damaged since the check
+ * began is never rewritten.
  */
 function saveGithubReviewRequestCheck(
   row: GithubReviewRequestWatchRecord,
@@ -987,6 +992,10 @@ function saveGithubReviewRequestCheck(
       accountId,
       membership,
     ),
+    false,
+    row.definition.source.recipient === "me"
+      ? githubReviewRequestHidden(scan)
+      : undefined,
   );
   if ("error" in step) {
     failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
@@ -1032,13 +1041,23 @@ class GithubReviewRequestDemandGone extends Error {}
  * same proof. Only a Watch still wanted counts ({@link issueStillWanted}),
  * each at every send and retry (`demand`) and before each save.
  *
+ * The scan asks Team fields only while a team or both Watch is still
+ * wanted; otherwise, a Me group included, it reads without them. Once
+ * GitHub refuses the Team fields or hides a reviewer (`teamDetail`), every
+ * team or both Watch still wanted fails at once with that fixed reason,
+ * keeping its set and never narrowed; the scan then goes on without Team
+ * fields for the Me Watches alone (the refused page asked once more), or
+ * stops with none left. A later failure of that scan fails only the Me
+ * Watches, never a team Watch twice.
+ *
  * The Me Watches commit from the scan alone, before the membership read
  * leaves, so its failure never touches them. A team or both Watch commits
- * only with that membership: a failed or refused membership read fails
- * them all with its fixed reason and keeps their sets, never narrowed to
- * the requests naming the account alone. A failed scan is thrown to the
- * group's handler and fails every Watch still wanted. The tick's deadline
- * or a cooldown that began meanwhile leaves the team Watches due, unsent.
+ * only with that membership, read only after a scan that proved team
+ * detail: a failed or refused membership read fails them all with its
+ * fixed reason and keeps their sets, never narrowed to the requests naming
+ * the account alone. Any other failed scan is thrown to the group's
+ * handler and fails every Watch still wanted. The tick's deadline or a
+ * cooldown that began meanwhile leaves the team Watches due, unsent.
  */
 async function checkGithubReviewRequestRows(
   github: WatchGithubCheck,
@@ -1050,18 +1069,36 @@ async function checkGithubReviewRequestRows(
   if (!head) return;
   const direct = rows.filter((row) => row.definition.source.recipient === "me");
   const teams = rows.filter((row) => row.definition.source.recipient !== "me");
-  const wanted = (group: readonly GithubReviewRequestWatchRecord[]) => () => {
-    if (!group.some((row) => issueStillWanted(row, now())))
-      throw new GithubReviewRequestDemandGone();
+  const live = (group: readonly GithubReviewRequestWatchRecord[]) => {
+    const at = now();
+    return group.some((row) => issueStillWanted(row, at));
   };
+  const wanted = (group: readonly GithubReviewRequestWatchRecord[]) => () => {
+    if (!live(group)) throw new GithubReviewRequestDemandGone();
+  };
+  /** GitHub withheld team detail: the team Watches already failed. */
+  let teamFailed = false;
   let scan: GithubReviewRequestScan;
   try {
     scan = await github.reviewRequests(head.definition.repositoryNodeId, {
-      demand: wanted(rows),
+      // Once the team Watches failed, only a Me Watch keeps it going.
+      demand: () => {
+        if (!live(direct) && (teamFailed || !live(teams)))
+          throw new GithubReviewRequestDemandGone();
+      },
+      teams: () => !teamFailed && live(teams),
+      teamsUnavailable: (error) => {
+        teamFailed = true;
+        if (!control.cancelled()) control.fail(teams, error);
+        if (!live(direct)) throw new GithubReviewRequestDemandGone();
+      },
     });
   } catch (error) {
     if (error instanceof GithubReviewRequestDemandGone) return;
-    throw error;
+    if (!teamFailed) throw error;
+    // The rest was read for the Me Watches alone.
+    if (!control.cancelled()) control.fail(direct, error);
+    return;
   }
   const { accountId } = github.binding;
   // Synchronous from here to every save of the Me Watches.
@@ -1070,12 +1107,11 @@ async function checkGithubReviewRequestRows(
   for (const row of direct)
     if (issueStillWanted(row, at))
       saveGithubReviewRequestCheck(row, scan, accountId, undefined, at);
-  if (
-    control.cancelled() ||
-    control.stopped() ||
-    !teams.some((row) => issueStillWanted(row, now()))
-  )
+  if (teamFailed || control.cancelled() || control.stopped() || !live(teams))
     return;
+  // No team Watch was wanted when a page left, so the scan proves no team
+  // choice: they stay due, saved as they were.
+  if (!githubReviewRequestScanHasTeams(scan)) return;
   let membership: GithubTeamMembership;
   try {
     membership = await github.teamMembership({ demand: wanted(teams) });

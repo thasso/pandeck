@@ -74,6 +74,27 @@ const PRIVATE = {
 };
 
 type Reviewer = { type: "User" | "Team"; id: number };
+/** The scan document without Team fields, as a Me create sends it. */
+const DIRECT = GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", "");
+/** The fixed reason a team choice fails with when GitHub hides team detail. */
+const TEAM_DETAIL =
+  "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.";
+/** GitHub's refusal of the Team field to a token without `read:org`. */
+const TEAM_FIELDS_REFUSED = {
+  errors: [
+    {
+      type: "INSUFFICIENT_SCOPES",
+      message:
+        "Your token has not been granted the required scopes to execute this query. The 'databaseId' field requires one of the following scopes: ['read:org', 'read:discussion'], but your token has only been granted the: ['repo'] scopes. Please modify your token's scopes at: https://github.com/settings/tokens.",
+    },
+  ],
+};
+/** Every scan page sent, as `full:<after>` or `direct:<after>`. */
+let docs: string[];
+/** A token without Team access: the full document is refused, Teams are null. */
+let teamAccess: boolean;
+/** Request IDs GitHub answers with an explicit null reviewer. */
+let hidden: Set<string>;
 const sessions: string[] = [];
 let caller: string;
 let connection: Connection;
@@ -109,7 +130,7 @@ const TOOL_CREATE = {
   frequency: "continuous",
 } as const;
 
-function scanAnswer(after: unknown): Response {
+function scanAnswer(after: unknown, full = true): Response {
   const index = after === null ? 0 : Number(/^c(\d+)$/.exec(String(after))![1]);
   const from = index * 100;
   const page = pulls.slice(from, from + 100);
@@ -135,10 +156,13 @@ function scanAnswer(after: unknown): Response {
               pageInfo: { hasNextPage: false },
               nodes: pull.requests.map(([id, reviewer]) => ({
                 id,
-                requestedReviewer: {
-                  __typename: reviewer.type,
-                  databaseId: reviewer.id,
-                },
+                requestedReviewer:
+                  hidden.has(id) ||
+                  (!full && !teamAccess && reviewer.type === "Team")
+                    ? null
+                    : full || reviewer.type === "User"
+                      ? { __typename: reviewer.type, databaseId: reviewer.id }
+                      : { __typename: "Team" },
               })),
             },
           })),
@@ -184,6 +208,9 @@ beforeEach(() => {
     { number: 6, requests: [me("RR_6a"), team("RR_6b")] },
   ];
   teamIds = [7];
+  docs = [];
+  teamAccess = true;
+  hidden = new Set();
   onPath = undefined;
   wakes = [];
   updateGithubSettings({ enabled: true, token: TOKEN });
@@ -195,8 +222,12 @@ beforeEach(() => {
       let body: { query?: string; variables?: Record<string, unknown> } = {};
       if (path === "/graphql") {
         body = JSON.parse(String(init?.body)) as typeof body;
+        if (body.query === GITHUB_REVIEW_REQUESTS || body.query === DIRECT)
+          docs.push(
+            `${body.query === DIRECT ? "direct" : "full"}:${String(body.variables?.after ?? null)}`,
+          );
         path =
-          body.query === GITHUB_REVIEW_REQUESTS
+          body.query === GITHUB_REVIEW_REQUESTS || body.query === DIRECT
             ? SCAN
             : body.query === GITHUB_REVIEW_REQUEST_REPOSITORY
               ? REPO
@@ -216,7 +247,13 @@ beforeEach(() => {
             },
           },
         });
-      if (path === SCAN) return scanAnswer(body.variables?.after ?? null);
+      if (path === SCAN && body.query === GITHUB_REVIEW_REQUESTS && !teamAccess)
+        return Response.json(TEAM_FIELDS_REFUSED);
+      if (path === SCAN)
+        return scanAnswer(
+          body.variables?.after ?? null,
+          body.query === GITHUB_REVIEW_REQUESTS,
+        );
       if (path === TEAMS)
         return Response.json(teamIds.map((id) => ({ id, name: SENTINEL })));
       return Response.json({ message: SENTINEL }, { status: 404 });
@@ -428,6 +465,98 @@ it.each([
     expect(watchStore.list()).toEqual([]);
   },
 );
+
+it("U8: without Team access a Me create reads only the team-free document on every page, counts a page-two request beside a hidden reviewer and reads no team", async () => {
+  teamAccess = false;
+  pulls = Array.from({ length: 120 }, (_, i) => {
+    const number = i + 1;
+    return {
+      number,
+      requests:
+        number === 5
+          ? [team("RR_5a")]
+          : number === 110
+            ? [me("RR_110a"), ["RR_110h", { type: "User", id: 9 }]]
+            : [],
+    } as { number: number; requests: Array<[string, Reviewer]> };
+  });
+  hidden = new Set(["RR_110h"]);
+  expect(await create()).toBeUndefined();
+  expect(docs).toEqual(["direct:null", "direct:c1"]);
+  expect(calls).toEqual(["/user", SCAN, SCAN]);
+  const row = only();
+  expect(row.progress.cursor).toEqual({
+    reviewRequests: [{ number: 110, requestIds: ["RR_110a"] }],
+  });
+  expect(row.progress.lastMatch).toMatchObject({
+    count: 1,
+    reviewRequests: { numbers: [110], current: true },
+  });
+  expect(wakes).toEqual([caller]);
+});
+
+it.each(["teams", "both"] as const)(
+  "U8: without Team access a %s create fails with the fixed reason after one refused page, writing nothing and reading no team",
+  async (recipient) => {
+    teamAccess = false;
+    const error = await create({ recipient });
+    expect(error).toMatchObject({
+      message: expect.stringContaining(TEAM_DETAIL),
+    });
+    expect(docs).toEqual(["full:null"]);
+    expect(calls).toEqual(["/user", SCAN]);
+    expect(watchStore.list()).toEqual([]);
+    expect(wakes).toEqual([]);
+  },
+);
+
+it.each(["teams", "both"] as const)(
+  "U8: a %s create meeting a hidden reviewer beside a visible one fails with the fixed reason, never narrowed, writing nothing",
+  async (recipient) => {
+    pulls = [
+      { number: 2, requests: [me("RR_2a")] },
+      { number: 5, requests: [team("RR_5a"), team("RR_5h")] },
+    ];
+    hidden = new Set(["RR_5h"]);
+    const error = await create({ recipient });
+    expect(error).toMatchObject({
+      message: expect.stringContaining(TEAM_DETAIL),
+    });
+    expect(docs).toEqual(["full:null"]);
+    expect(calls).not.toContain(TEAMS);
+    expect(watchStore.list()).toEqual([]);
+  },
+);
+
+it("U8: an approved Me create without Team access reads only the team-free document", async () => {
+  teamAccess = false;
+  pulls = [
+    { number: 6, requests: [me("RR_6a")] },
+    { number: 11, requests: [team("RR_11a")] },
+  ];
+  const mine = await propose({ ...TOOL_CREATE, recipient: "me" });
+  calls = [];
+  docs = [];
+  expect((await approve(mine)).card.status).toBe("executed");
+  expect(docs).toEqual(["direct:null"]);
+  expect(calls).toEqual(ME_EXECUTION);
+  expect(only().progress.cursor).toEqual({
+    reviewRequests: [{ number: 6, requestIds: ["RR_6a"] }],
+  });
+});
+
+it("U8: an approved My teams create without Team access fails with the fixed reason and writes nothing", async () => {
+  teamAccess = false;
+  const teams = await propose();
+  calls = [];
+  docs = [];
+  const result = await approve(teams);
+  expect(result.card.status).toBe("failed");
+  expect(approvalForId(teams.id)?.error).toContain(TEAM_DETAIL);
+  expect(docs).toEqual(["full:null"]);
+  expect(calls).not.toContain(TEAMS);
+  expect(watchStore.forSession(caller)).toEqual([]);
+});
 
 it("a connection failure says so, never naming teams", async () => {
   onPath = (path) =>

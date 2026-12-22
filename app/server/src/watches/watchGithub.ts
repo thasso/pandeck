@@ -264,6 +264,8 @@ const MESSAGES = {
     "A pull request in this repository has more review requests than a Watch can check (at most 100).",
   reviewRequestTracked:
     "More review requests in this repository count for this Watch than it can track (at most 1,000).",
+  teamDetail:
+    "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.",
   teamEvidence:
     "GitHub didn't return a usable list of your teams. Choose Me to watch only requests for you.",
   teamLimit:
@@ -495,10 +497,14 @@ interface WatchGithub {
   reviewRequestRepository(options?: WatchGithubReadOptions): Promise<string>;
   /**
    * Every open pull request of this repository with its outstanding review
-   * requests: at most 1,000 in ten pages of `GITHUB_REVIEW_REQUESTS`
-   * (`githubReviewRequests`), each page guarded at its send with the
+   * requests: at most 1,000 in ten pages (`githubReviewRequests`), of
+   * `GITHUB_REVIEW_REQUESTS` while `options.teams` holds, else of
+   * `GITHUB_REVIEW_REQUESTS_DIRECT`, each page guarded at its send with the
    * GraphQL budget and `demand`, each answer checked against the proven
-   * login and proving the repository before the next page leaves. With
+   * login and proving the repository before the next page leaves. GitHub
+   * refusing the Team fields or hiding a reviewer is `teamDetail`, handed
+   * to `options.teamsUnavailable` when given (the refused page is asked
+   * once more without Team fields if it returns), else the failure. With
    * `repositoryNodeId` (the gateway's node ID grammar, `invalid` otherwise
    * before any send), every page must name that node (`repository`
    * otherwise, from the first page on). More open pull requests fail as
@@ -511,7 +517,7 @@ interface WatchGithub {
    */
   reviewRequests(
     repositoryNodeId?: string,
-    options?: WatchGithubReadOptions,
+    options?: WatchGithubReviewRequestOptions,
   ): Promise<GithubReviewRequestScan>;
   /**
    * The proven account's visible team memberships, opaque
@@ -568,6 +574,24 @@ interface WatchGithubReadOptions {
    * Without it, the read is always needed.
    */
   demand?: () => void;
+}
+
+/** How a review request scan is read. */
+interface WatchGithubReviewRequestOptions extends WatchGithubReadOptions {
+  /**
+   * Whether a team choice still needs the scan's Team fields: asked before
+   * each page and again at its send. Without it, or once false, pages go
+   * without them (Me alone, never a team match).
+   */
+  teams?: () => boolean;
+  /**
+   * Called once GitHub refused the Team fields or hid a reviewer, with the
+   * fixed `teamDetail` error, after the currency check. Returning reads the
+   * rest of the scan without Team fields, the refused page again first; a
+   * throw ends the scan and arrives unchanged. Without it, the scan fails
+   * with that error.
+   */
+  teamsUnavailable?: (error: WatchGithubError) => void;
 }
 
 /** How one review discussion read is guarded. */
@@ -1607,6 +1631,24 @@ export function watchGithubBatch(
             !isGithubThreadId(repositoryNodeId)
           )
             throw new WatchGithubError("invalid");
+          const { teams, teamsUnavailable } = readOptions;
+          // What the caller's callback (or this check's currency) threw:
+          // it arrives unchanged, never classified.
+          const owned = new Set<unknown>();
+          const selection = {
+            teams: () => teams?.() ?? false,
+            unavailable: () => {
+              try {
+                assertCurrent();
+                const error = new WatchGithubError("teamDetail");
+                if (!teamsUnavailable) throw error;
+                teamsUnavailable(error);
+              } catch (error) {
+                owned.add(error);
+                throw error;
+              }
+            },
+          };
           return guardedRead(
             "reviewRequests",
             (guard) =>
@@ -1620,8 +1662,10 @@ export function watchGithubBatch(
                     : {}),
                 },
                 threadReadOptions(guard),
+                selection,
               ),
             readOptions.demand,
+            (error) => owned.has(error),
           );
         },
         async teamMembership(readOptions = {}) {

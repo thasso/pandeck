@@ -476,7 +476,8 @@ export function savedReviewRequestBatch(
  * The review requests of a whole scan that count for `recipient`, matched
  * by the proven account ID and, for a choice including teams, the proven
  * membership (`githubReviewRequestMatches`). A team choice without a
- * membership throws; Me never needs one.
+ * membership, or on a scan read without Team fields, throws; Me never
+ * needs one.
  */
 export function reviewRequestMatchesFor(
   scan: GithubReviewRequestScan,
@@ -497,7 +498,7 @@ type ReviewRequestStep =
       cursor: GithubReviewRequestWatchCursor;
       match?: { reviewRequests: GithubReviewRequestEventRef; count: number };
     }
-  | { error: "progress" | "reviewRequestTracked" };
+  | { error: "progress" | "reviewRequestTracked" | "reviewRequestEvidence" };
 
 /**
  * Compare the requests that count in one whole scan with the set the last
@@ -505,20 +506,36 @@ type ReviewRequestStep =
  * matches, on whatever pull request, even beside another still pending;
  * several on one pull request make one. The whole scan replaces the set,
  * even when nothing counts now, so a request seen gone counts again when it
- * returns. A Continuous match names every such pull request, ascending; a
- * Once match the lowest. More than 1,000 request IDs counting at once fails
- * this Watch with its set kept. `current` marks a creation's match.
+ * returns. A saved request the scan answered with a hidden reviewer
+ * (`hidden`: its ID and pull request number) on the same pull request
+ * stays in the set without counting; on another pull request it fails this
+ * Watch (`reviewRequestEvidence`), set kept. A Continuous match names every
+ * such pull request, ascending; a Once match the lowest. More than 1,000
+ * request IDs in the next set, kept ones included, fail this Watch with
+ * its set kept. `current` marks a creation's match.
  */
 export function githubReviewRequestStep(
   definition: Pick<GithubReviewRequestWatchDefinition, "source" | "frequency">,
   saved: unknown,
   matches: ReadonlyArray<{ number: number; requestIds: readonly string[] }>,
   current = false,
+  hidden: ReadonlyMap<string, number> = new Map(),
 ): ReviewRequestStep {
   const cursor = savedReviewRequestCursor(saved);
   if (!cursor) return { error: "progress" };
-  const tracked = matches.reduce(
-    (total, pull) => total + pull.requestIds.length,
+  const merged = new Map<number, Set<string>>();
+  for (const pull of matches) merged.set(pull.number, new Set(pull.requestIds));
+  for (const pull of cursor.reviewRequests)
+    for (const id of pull.requestIds) {
+      const at = hidden.get(id);
+      if (at === undefined) continue;
+      if (at !== pull.number) return { error: "reviewRequestEvidence" };
+      const ids = merged.get(at) ?? new Set<string>();
+      ids.add(id);
+      merged.set(at, ids);
+    }
+  const tracked = [...merged.values()].reduce(
+    (total, ids) => total + ids.size,
     0,
   );
   if (tracked > TRACKED_MAX) return { error: "reviewRequestTracked" };
@@ -528,10 +545,10 @@ export function githubReviewRequestStep(
     ),
   );
   const next: GithubReviewRequestWatchCursor = {
-    reviewRequests: matches
-      .map((pull) => ({
-        number: pull.number,
-        requestIds: [...pull.requestIds].sort(byCodeUnit),
+    reviewRequests: [...merged]
+      .map(([number, ids]) => ({
+        number,
+        requestIds: [...ids].sort(byCodeUnit),
       }))
       .sort((a, b) => a.number - b.number),
   };
