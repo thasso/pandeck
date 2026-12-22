@@ -520,22 +520,60 @@ kinds"). Further capabilities join the table when a later step needs them.
 
 ## Antigravity ACP pilot client
 
-`app/server/src/antigravity/profile.ts` is an internal library, not a registered
-harness. A trusted caller binds one profile key to an isolated home and the
-absolute path of the official CLI. The caller supplies a duplex launcher and,
-for `agy usage --json`, a separate bounded executor with an exit receipt. Both
-must use the supplied replacement environment and no shell. The caller owns
-workspace and mount validation, isolation and descendant cleanup.
+`app/server/src/antigravity/accounts.ts` is an internal account library, not a
+registered harness. One trusted coordinator supplies each slot once: a canonical
+isolation ID for the private home, the absolute official CLI path, a fixed
+synthetic workspace and bound host callbacks. The host verifies real mounts and
+executable trust, prevents aliases and other writers, and provides OS isolation.
+A separate `HOME` is not a sandbox. The home and workspace must be disjoint, and
+the CLI must be outside both. Every command uses a replacement `HOME`-only
+environment and no shell. ACP runs in the workspace; status, login, logout and
+quota run in the home. No caller can override that authority on a connected
+view.
 
-The client opens or resumes one ACP v1 session per child with exact model and
-effort in default mode. It streams text and tool status for one turn at a time,
-denies ACP permission requests, and bounds I/O, deadlines and shutdown. Resume
-IDs cannot cross profile keys. Turn token counts and independent subscription
-quota readings do not enter the app's usage cache.
+`adopt` verifies an existing login without prompting. `login` requires a fresh
+host-provisioned slot and explicit absence, then runs `login --no-browser` in
+the host's private operator terminal. Pandeck sees only the exit code, never
+terminal input or output. A successful exit must be followed by a fresh positive
+`login --status`. The parser accepts only the observed CLI 1.6.2 Google OAuth
+success and explicit empty-home result, with exact exit, channel and line shape.
+An offline exit or an unfamiliar response is unavailable, not signed out. The
+reported email is compared exactly in private memory; it is not an immutable
+OAuth subject. Diagnostics omit it, host paths and command output.
 
-Before activation, verify isolation with two distinct logins and enforce host,
-workspace, configuration, native-tool and MCP policy outside this client. A
-separate `HOME` is not a sandbox, and ACP denial only covers actions that ask.
+An idle account can explicitly re-login in a fresh slot for the same identity.
+Only a verified replacement retires the old view. Within an owner's lifetime, a
+different identity needs a different account ID, even after retirement. Before
+opening ACP, reading quota or logging out, the owner checks the current login
+again. Unavailable status blocks that call; explicit absence or drift retires
+the view. A local `disconnect` starts no process. `logout` retires the view
+before dispatch and requires fresh signed-out evidence after a successful exit.
+An uncertain logout never restores the view and a confirmed local logout does
+not prove provider revocation. The owner never deletes or reads saved
+credentials.
+
+The host enforces command deadlines (20 seconds for status and logout, ten
+minutes for private login) and bounds captured status and logout output to 32
+KiB per pipe. It provides a separate receipt that no processes remain. The owner
+refuses concurrent operations for the same account, including while setup fails
+or a cancelled command exits. An open session holds admission between turns and
+after Stop, until awaited disposal and host cleanup. A missing cleanup receipt
+permanently fences that slot. The host must independently fence and recover
+uncertain children and keep failed or retired slots inaccessible to the pilot.
+Different accounts with isolated slots can proceed independently.
+
+The underlying client opens or resumes one ACP v1 session per child with exact
+model and effort in default mode. It streams text and tool status, denies ACP
+permission requests, and bounds I/O, deadlines and shutdown. Resume handles are
+scoped to a fresh in-memory generation. After restart the coordinator must
+explicitly adopt a safely recovered login, and old handles cannot resume. Turn
+counts and `usage --json` readings do not enter the app's usage cache; missing
+quota buckets are not login evidence.
+
+Before activation, verify isolation with two distinct real identities. Two homes
+signed into one identity are not that proof. Enforce host, workspace,
+configuration, native-tool and MCP policy outside this client: ACP denial covers
+only actions that ask for permission.
 
 ## Status
 

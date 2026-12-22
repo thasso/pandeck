@@ -134,6 +134,15 @@ function abortError(): Error {
   return new Error("Antigravity ACP open was aborted.");
 }
 
+export function acpDeadlines(deadlines: OpenOptions["deadlines"]) {
+  return {
+    setupMs: duration(deadlines?.setupMs, 30_000),
+    turnMs: duration(deadlines?.turnMs, 120_000),
+    controlMs: duration(deadlines?.controlMs, 5_000),
+    graceMs: duration(deadlines?.graceMs, 2_000),
+  };
+}
+
 export async function openAcpSession(
   profileKey: string,
   options: OpenOptions,
@@ -145,10 +154,7 @@ export async function openAcpSession(
     throw new Error("Invalid Antigravity resume binding.");
   }
   if (!opaqueId(model) || !opaqueId(effort)) throw exactSettingsError();
-  const setupMs = duration(deadlines?.setupMs, 30_000);
-  const turnMs = duration(deadlines?.turnMs, 120_000);
-  const controlMs = duration(deadlines?.controlMs, 5_000);
-  const graceMs = duration(deadlines?.graceMs, 2_000);
+  const { setupMs, turnMs, controlMs, graceMs } = acpDeadlines(deadlines);
   if (signal?.aborted) throw abortError();
 
   let sessionId: string | undefined;
@@ -159,7 +165,14 @@ export async function openAcpSession(
   let active: Turn | undefined;
   let disposing: Promise<void> | undefined;
   // The trusted launcher returns fresh piped streams with Node child semantics.
-  const stdio = new AcpStdio(launch(cwd), controlMs, graceMs, incoming);
+  const child = launch(cwd);
+  let stdio: AcpStdio;
+  try {
+    stdio = new AcpStdio(child, controlMs, graceMs, incoming);
+  } catch {
+    // Do not surface exceptions from host-provided streams.
+    throw new Error("Antigravity ACP transport failed.");
+  }
   const abort = () => stdio.retire(abortError());
   const abortListener = signal ? addAbortListener(signal, abort) : undefined;
   if (signal?.aborted) abort();
