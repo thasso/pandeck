@@ -1,0 +1,188 @@
+// Standalone .cjs script written under the test temp root with a Node shebang.
+// This peer intentionally shares no code with the ACP codec or Worker bridge.
+export const workerFixture = String.raw`
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const home = process.env.HOME;
+const config = JSON.parse(fs.readFileSync(path.join(home, "fixture.json")));
+const argv = process.argv.slice(2);
+const cwd = process.cwd();
+const env = Object.keys(process.env);
+const trace = (value) =>
+  fs.appendFileSync(path.join(home, "trace"), JSON.stringify(value) + "\n");
+trace({ argv, cwd, env, pid: process.pid });
+assert.deepEqual(env, ["HOME"]);
+if (argv[0] === "login") {
+  assert.deepEqual(argv, ["login", "--status"]);
+  assert.equal(cwd, home);
+  process.stdout.write("Signed in as " + config.email + " (Google OAuth).\n");
+  return;
+}
+assert.deepEqual(argv, ["acp", "--disable-telemetry", "--process-per-session"]);
+assert.equal(cwd, config.workspace);
+const sessionId = "synthetic-native-session";
+const send = (msg) =>
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+const result = (id, value) => send({ id, result: value });
+const fail = (id) => {
+  process.stderr.write("synthetic-private-diagnostic\n");
+  send({
+    id,
+    error: {
+      code: -32002,
+      message: "synthetic-private-diagnostic",
+      data: "synthetic-private-diagnostic",
+    },
+  });
+};
+const select = (id, currentValue, ...options) => ({
+  id,
+  currentValue,
+  type: "select",
+  options: options.map((value) => ({ value })),
+});
+let model = "default-model";
+let effort = "default-effort";
+const settings = () => [
+  select("mode", "default", "default"),
+  select("model", model, "default-model", "exact-model"),
+  select("thought_level", effort, "default-effort", "exact-effort"),
+];
+let turn;
+const finish = (stopReason, usage) => {
+  assert.ok(turn);
+  result(turn.id, { stopReason, ...(usage ? { usage } : {}) });
+  turn = undefined;
+};
+const chunk = (text, id = sessionId) =>
+  send({
+    method: "session/update",
+    params: {
+      sessionId: id,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+        messageId: "not-an-anchor",
+      },
+    },
+  });
+const readline = require("node:readline").createInterface({
+  input: process.stdin,
+});
+readline.on("line", (raw) => {
+  const msg = JSON.parse(raw);
+  assert.equal(msg.jsonrpc, "2.0");
+  const { id, method, params } = msg;
+  if (id === "deny-me") {
+    trace({ permission: msg.result });
+    assert.deepEqual(msg.result, {
+      outcome: { outcome: "selected", optionId: "reject" },
+    });
+    finish("end_turn");
+    return;
+  }
+  trace({ method, params });
+  switch (method) {
+    case "initialize":
+      assert.deepEqual(params, { protocolVersion: 1, clientCapabilities: {} });
+      result(id, {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+      });
+      return;
+    case "session/new":
+    case "session/resume": {
+      const resume = method === "session/resume";
+      assert.deepEqual(params, {
+        cwd,
+        mcpServers: [],
+        _meta: { antigravity: { turnUsage: true } },
+        ...(resume ? { sessionId: params.sessionId } : {}),
+      });
+      if (resume && params.sessionId !== sessionId) fail(id);
+      else result(id, { sessionId, configOptions: settings() });
+      return;
+    }
+    case "session/set_config_option":
+      assert.equal(params.sessionId, sessionId);
+      if (params.configId === "model") {
+        assert.equal(params.value, "exact-model");
+        model = params.value;
+      } else {
+        assert.equal(params.configId, "thought_level");
+        assert.equal(params.value, "exact-effort");
+        effort = params.value;
+      }
+      result(id, { configOptions: settings() });
+      return;
+    case "session/prompt": {
+      assert.equal(model, "exact-model");
+      assert.equal(effort, "exact-effort");
+      const text = params.prompt[0]?.text;
+      assert.deepEqual(params, { sessionId, prompt: [{ type: "text", text }] });
+      assert.equal(typeof text, "string");
+      assert.equal(turn, undefined);
+      turn = { id, text };
+      if (text === "deny") {
+        send({
+          id: "deny-me",
+          method: "session/request_permission",
+          params: {
+            sessionId,
+            toolCall: { toolCallId: "synthetic-tool" },
+            options: [
+              { kind: "allow_once", optionId: "allow" },
+              { kind: "reject_once", optionId: "reject" },
+            ],
+          },
+        });
+      } else if (text === "flood") {
+        chunk("accepted prefix");
+        for (let i = 0; i < 4096; i++) chunk("");
+        finish("end_turn");
+      } else if (text === "failure") {
+        chunk("partial");
+        fail(id);
+        turn = undefined;
+      } else if (
+        [
+          "hold",
+          "timeout",
+          "max_tokens",
+          "max_turn_requests",
+          "refusal",
+          "cancelled",
+        ].includes(text)
+      ) {
+        chunk("partial");
+        if (text !== "hold" && text !== "timeout") finish(text);
+      } else {
+        chunk("🪶 ");
+        chunk("foreign text", "foreign-session");
+        chunk("β!");
+        finish("end_turn", {
+          inputTokens: 7,
+          outputTokens: 2,
+          cachedReadTokens: 0,
+          cachedWriteTokens: 1,
+          totalTokens: 99,
+          thoughtTokens: 42,
+        });
+      }
+      return;
+    }
+    case "session/cancel":
+      assert.deepEqual(params, { sessionId });
+      if (turn && turn.text !== "timeout") finish("cancelled");
+      return;
+    case "session/close":
+      assert.deepEqual(params, { sessionId });
+      assert.equal(turn, undefined);
+      result(id, {});
+      return;
+    default:
+      assert.fail("Unexpected synthetic ACP call");
+  }
+});
+`;
