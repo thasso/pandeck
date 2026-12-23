@@ -96,6 +96,10 @@ describe("welcomeGreeting", () => {
     expect(welcomeGreeting("Larry", "here")).toContain(
       "connect one below, and it is kept on your gateway",
     );
+    const connecting = welcomeGreeting("Larry", "connecting");
+    expect(connecting).toContain("I have to reach it first");
+    // The card under it has nothing to connect yet.
+    expect(connecting).not.toContain("below");
     expect(welcomeGreeting("Larry")).not.toContain("gateway");
   });
 });

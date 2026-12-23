@@ -142,7 +142,13 @@ export function FirstRunWelcome({
           kind: "text",
           text: welcomeGreeting(
             assistantName,
-            gateway === null ? undefined : pageOrigin ? "page" : "here",
+            gateway === null
+              ? undefined
+              : !gateway.connected
+                ? "connecting"
+                : pageOrigin
+                  ? "page"
+                  : "here",
           ),
         },
       ],

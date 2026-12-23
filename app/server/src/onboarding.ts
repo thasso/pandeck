@@ -509,7 +509,8 @@ async function pinAssistantIfUnrunnable(
  * account when its slot cannot run (a no-op once it can), name it (a no-op
  * once named), retire a Personal Assistant conversation started before setup
  * so the next one carries the setup prompt, persist `setup`, then take it in
- * memory and tell the browsers, once.
+ * memory and tell the browsers, once. A gateway settings profile no box has
+ * initialized is seeded last, from what these steps saved.
  *
  * The pin goes first: a leaf write carries the whole current section, so the
  * name write would otherwise store the default slot as if the user chose it.
@@ -533,6 +534,8 @@ async function beginSetup(
   writeState("setup");
   state = "setup";
   broadcast?.({ type: "onboarding", state });
+  const { initializeAfterFirstRun } = await import("./gatewaySettingsSync.ts");
+  initializeAfterFirstRun();
 }
 
 let checking: Promise<void> | undefined;

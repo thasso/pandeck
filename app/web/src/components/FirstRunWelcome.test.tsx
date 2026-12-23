@@ -105,6 +105,7 @@ describe("FirstRunWelcome", () => {
         "Connecting to your Pandeck gateway",
       );
       expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+      expect(container.textContent).toContain("I have to reach it first");
       expect(container.querySelectorAll("button")).toHaveLength(0);
       act(() => {
         vi.advanceTimersByTime(GATEWAY_SLOW_MS);

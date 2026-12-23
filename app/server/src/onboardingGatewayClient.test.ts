@@ -12,8 +12,12 @@ import { afterAll, beforeEach, test, vi } from "vitest";
 const tmp = mkdtempSync(join(tmpdir(), "onboarding-gateway-"));
 process.env.ASSISTANT_CWD = tmp;
 process.env.DATA_DIR = join(tmp, "data");
-const { checkOnboarding, initOnboarding, onboardingState } =
-  await import("./onboarding.ts");
+const {
+  checkOnboarding,
+  initOnboarding,
+  onboardingState,
+  persistFirstRunMemoryOptOut,
+} = await import("./onboarding.ts");
 const { APP_SETTINGS_PATH, readStoredAppSettings } =
   await import("./appSettingsFile.ts");
 const { saveSettings, settingsPatchForWrites } =
@@ -24,6 +28,8 @@ const { setGatewayClientMode } = await import("./gatewayStatus.ts");
 const { installGatewayLink } = await import("./gatewayLink.ts");
 type GatewayLink = import("./gatewayLink.ts").GatewayLink;
 type GatewayConnectionState = import("./gatewayLink.ts").GatewayConnectionState;
+type GatewaySettingsPort =
+  import("./gatewaySettingsResolution.ts").GatewaySettingsPort;
 
 /** A link with only a connection state, which a test moves. */
 function fakeLink(initial: GatewayConnectionState) {
@@ -132,6 +138,80 @@ test("with the gateway's shared settings active, the Claude SDK switch is the pr
     assert.equal(readStoredAppSettings().claudeSdk, undefined);
     // The profile leaves the switch off, so the Claude account offers nothing.
     assert.equal(onboardingState(), "pending");
+  } finally {
+    uninstall();
+  }
+});
+
+/** A settings profile no box has initialized yet; it takes an initialize. */
+function freshProfile() {
+  let entries = new Map<string, { revision: number; value: unknown }>();
+  const listeners = new Set<() => void>();
+  const seeds: Record<string, unknown>[] = [];
+  const port: GatewaySettingsPort = {
+    view: () => ({
+      capability: "supported",
+      state: "current",
+      namespace: "ns",
+      userId: "u1",
+      connectedUserId: "u1",
+      generation: 1,
+      receivedAt: undefined,
+      entries,
+    }),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async write(upserts, options) {
+      assert.equal(options?.mode, "initialize");
+      const seed = Object.fromEntries(upserts.map((u) => [u.id, u.value]));
+      seeds.push(seed);
+      entries = new Map(
+        Object.entries({ "@profile": { initialized: true }, ...seed }).map(
+          ([id, value]) => [id, { revision: 1, value }],
+        ),
+      );
+      for (const listener of listeners) listener();
+      return { applied: true };
+    },
+  };
+  return { port, seeds };
+}
+
+test("a fresh box seeds a fresh profile with what first run chose, not before it chose", async () => {
+  const { installGatewaySettings } = await import("./gatewaySettingsSync.ts");
+  const { settingsResolutionActive } =
+    await import("./gatewaySettingsResolution.ts");
+  const { getSettings } = await import("./settings.ts");
+  const profile = freshProfile();
+  initOnboarding(() => FRESH);
+  // Boot order: the memory opt-out is saved, then the link brings the profile.
+  await persistFirstRunMemoryOptOut();
+  const uninstall = installGatewaySettings(profile.port);
+  try {
+    await checkOnboarding();
+    assert.equal(onboardingState(), "pending");
+    assert.deepEqual(profile.seeds, [], "nothing to seed while pending");
+
+    mirrorRemoteCredentialProfiles([GATEWAY_CLAUDE]);
+    await checkOnboarding();
+    assert.equal(onboardingState(), "setup");
+    await vi.waitFor(() => assert.equal(settingsResolutionActive(), true));
+    assert.equal(profile.seeds.length, 1);
+    const seed = profile.seeds[0]!;
+    assert.equal(seed["claudeSdk.enabled"], true);
+    assert.equal(seed["permanentAssistant.name"], "Larry");
+    assert.equal(
+      seed["permanentAssistant.credentialProfileId"],
+      GATEWAY_CLAUDE.id,
+    );
+    assert.equal(seed["memory.loadingEnabled"], false);
+    // What the assistant now resolves is the account the user connected.
+    assert.equal(
+      getSettings().permanentAssistant.credentialProfileId,
+      GATEWAY_CLAUDE.id,
+    );
   } finally {
     uninstall();
   }

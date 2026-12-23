@@ -107,9 +107,10 @@ export function welcomeGreeting(
   savedName: string,
   /**
    * On a gateway client: whether the way on is the gateway's page (it named
-   * one) or this screen's own sign-in (it did not). Absent otherwise.
+   * one) or this screen's own sign-in (it did not), or that there is none yet
+   * because the link is not connected. Absent otherwise.
    */
-  gateway?: "page" | "here",
+  gateway?: "page" | "here" | "connecting",
 ): string {
   const name = markdownPlain(firstRunAssistantName(savedName));
   const why =
@@ -117,7 +118,9 @@ export function welcomeGreeting(
       ? "To reply at all, I need an AI account to run on. This Pandeck uses the AI accounts on your Pandeck gateway, and none is ready yet: open your gateway’s page below and sign in to Claude or OpenAI there. I’ll pick it up as soon as it is ready."
       : gateway === "here"
         ? "To reply at all, I need an AI account to run on. This Pandeck uses the AI accounts on your Pandeck gateway, and none is ready yet: connect one below, and it is kept on your gateway."
-        : "To reply at all, I need an AI account to run on. Connect one below: sign in with Claude or OpenAI (ChatGPT), or use an OpenAI-compatible endpoint. Sign-in happens outside this chat, and you can add or switch accounts later in Settings.";
+        : gateway === "connecting"
+          ? "To reply at all, I need an AI account to run on. This Pandeck uses the AI accounts on your Pandeck gateway, so I have to reach it first."
+          : "To reply at all, I need an AI account to run on. Connect one below: sign in with Claude or OpenAI (ChatGPT), or use an OpenAI-compatible endpoint. Sign-in happens outside this chat, and you can add or switch accounts later in Settings.";
   return [
     `Hi, I’m ${name}, your Personal Assistant in Pandeck. I’ll help you get settled in, and then we can get to work.`,
     why,

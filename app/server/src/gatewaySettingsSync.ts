@@ -31,7 +31,8 @@
  * - **Automatic initialization** (AC6). An *identity* is the installation,
  *   the mirror's generation, and the copy's namespace and user. A copy that
  *   is current, of the connected user, against a supported edge, and lacks
- *   `@profile` queues one attempt per identity. The attempt runs only if the
+ *   `@profile` queues one attempt per identity, once first run is past
+ *   `pending`. The attempt runs only if the
  *   copy is still that identity; it sends the seed (`gatewaySettingsSeed.ts`)
  *   as `initialize`, fenced to the identity. Only a confirmed echo under the
  *   same identity, with `@profile` held, allows the one follow-up: the leaves
@@ -88,6 +89,7 @@ import {
   seedChanges,
 } from "./gatewaySettingsSeed.ts";
 import { invalidateKnowledgeBaseSettingsCache } from "./knowledgeBaseSettings.ts";
+import { onboardingState } from "./onboarding.ts";
 import { normalizeScheduleSettings } from "@assistant/shared/schedules";
 import {
   appSectionsFromStored,
@@ -379,9 +381,12 @@ function identityNow(owner: object): Identity | undefined {
 
 /**
  * The identity to initialize: a current copy of the connected user, against
- * a supported edge, without `@profile`.
+ * a supported edge, without `@profile`. None while first run is `pending`: a
+ * seed taken before the box has an account would fix the profile without the
+ * model, name and switches first run is about to choose.
  */
 function uninitializedIdentity(owner: object): Identity | undefined {
+  if (onboardingState() === "pending") return undefined;
   const identity = identityNow(owner);
   if (!identity) return undefined;
   const view = installedPort!.view();
@@ -408,6 +413,11 @@ function requestInitialize(owner: object): void {
   void enqueue(() => initialize(identity)).catch((err: unknown) =>
     log(`initializing the settings profile failed: ${errorText(err)}`),
   );
+}
+
+/** First run has saved its choices: seeds the profile that waited for them. */
+export function initializeAfterFirstRun(): void {
+  if (installation) requestInitialize(installation);
 }
 
 async function initialize(identity: Identity): Promise<void> {
