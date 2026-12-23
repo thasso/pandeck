@@ -33,7 +33,7 @@ test("a known account runs the first candidate it lists", () => {
 
 test("an unknown account runs the newest candidate of an alias offered without a listing", () => {
   assert.equal(resolveClaudeSdkModel("fable", undefined), "claude-fable-5-2");
-  assert.equal(resolveClaudeSdkModel("opus", undefined), "claude-opus-5-5");
+  assert.equal(resolveClaudeSdkModel("opus", undefined), "claude-opus-5-6");
   assert.equal(resolveClaudeSdkModel("mythos", undefined), undefined);
 });
 

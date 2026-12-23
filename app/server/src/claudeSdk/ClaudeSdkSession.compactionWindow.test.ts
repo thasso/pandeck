@@ -568,7 +568,7 @@ test("a model switch on a retained process keeps the stored window and restarts 
   try {
     assert.equal(startWindow(h.query), 900_000);
     await h.session.setModel("sonnet");
-    assert.deepEqual(h.query.modelCalls, ["claude-sonnet-5-5"]);
+    assert.deepEqual(h.query.modelCalls, ["claude-sonnet-5-6"]);
     assert.equal(sessionStore.get(h.id)?.compactionWindow, 900_000);
     assert.equal(window(h.session)?.effectiveTokens, 200_000);
     assert.equal(window(h.session)?.pendingReason, "process-restart");
@@ -578,7 +578,7 @@ test("a model switch on a retained process keeps the stored window and restarts 
     const next = h.adapter.prompt("on the smaller model");
     await until(() => h.queries.length === 2);
     const fresh = h.queries[1]!;
-    assert.equal(fresh.params.options?.model, "claude-sonnet-5-5");
+    assert.equal(fresh.params.options?.model, "claude-sonnet-5-6");
     assert.equal(startWindow(fresh), 200_000);
     assert.equal(window(h.session)?.applied, "confirmed");
     fresh.output.emit(result("smaller-model"));
@@ -607,8 +607,8 @@ test("F001: after a retained switch, the epoch's cumulative report keeps the new
     h.query.output.emit({
       ...result("mixed-models"),
       modelUsage: {
-        "claude-opus-5-5": usageEntry(100_000, 1_000_000),
-        "claude-sonnet-5-5": usageEntry(1_000, 200_000),
+        "claude-opus-5-6": usageEntry(100_000, 1_000_000),
+        "claude-sonnet-5-6": usageEntry(1_000, 200_000),
       },
     } as unknown as ClaudeSdkMessage);
     await next;
@@ -697,10 +697,10 @@ test("F002: a change queues behind one in flight and applies to the new model", 
     const first = h.session.setModel("sonnet");
     const second = h.session.setThinkingLevel("high");
     await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual(controls, ["model claude-sonnet-5-5"], "second waits");
+    assert.deepEqual(controls, ["model claude-sonnet-5-6"], "second waits");
     ack.resolve();
     await Promise.all([first, second]);
-    assert.deepEqual(controls, ["model claude-sonnet-5-5", "effort high"]);
+    assert.deepEqual(controls, ["model claude-sonnet-5-6", "effort high"]);
     assert.equal(h.session.toRecord().modelId, "sonnet");
     assert.equal(h.session.toRecord().thinkingLevel, "high");
   } finally {
@@ -2370,7 +2370,7 @@ const compactSignals = [
     output: "Request failed.",
     expect: {
       kind: "model_unavailable",
-      unavailableModelId: "claude-opus-5-5",
+      unavailableModelId: "claude-opus-5-6",
     },
   },
   {
@@ -2554,7 +2554,7 @@ for (const path of ["retained", "standalone"] as const) {
       assert.equal(isError, true);
       assert.partialDeepStrictEqual(failure, {
         kind: "model_unavailable",
-        unavailableModelId: "claude-opus-5-5",
+        unavailableModelId: "claude-opus-5-6",
       });
     } finally {
       await c.dispose();
