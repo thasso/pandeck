@@ -7,6 +7,13 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  GITHUB_ACTIONS_RUN_CONCLUSIONS,
+  GITHUB_ACTIONS_RUN_ID_MAX,
+  githubActionsRunHref,
+  githubActionsRunLocator,
+  githubActionsRunMatchRef,
+  parseGithubActionsRunId,
+  parseGithubActionsRunUrl,
   GITHUB_COMMENT_AUTHORS,
   GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
@@ -550,12 +557,220 @@ describe("GitHub review request match refs", () => {
       "prComments",
       "issue",
       "issueComments",
+      "actionsRun",
     ])
       expect(
         githubReviewRequestMatchRef({ ...ref([2]), [other]: [] }),
       ).toBeUndefined();
     for (const value of [null, undefined, "x", 7, [], { count: 1 }])
       expect(githubReviewRequestMatchRef(value)).toBeUndefined();
+  });
+});
+
+describe("GitHub Actions run locators", () => {
+  const RUN = 51288089270;
+  const URL = `https://github.com/acme/web/actions/runs/${RUN}`;
+
+  it("reads only the exact run link GitHub shows, as typed", () => {
+    expect(parseGithubActionsRunUrl(URL)).toEqual({
+      repo: "acme/web",
+      runId: RUN,
+    });
+    expect(
+      parseGithubActionsRunUrl(
+        "https://github.com/Octo-Org/web.site_x/actions/runs/1",
+      ),
+    ).toEqual({ repo: "Octo-Org/web.site_x", runId: 1 });
+    expect(
+      parseGithubActionsRunUrl(
+        "https://github.com/acme/web/actions/runs/999999999999",
+      ),
+    ).toEqual({ repo: "acme/web", runId: 999_999_999_999 });
+    for (const url of [
+      `${URL}/`,
+      `${URL}/attempts/2`,
+      `${URL}/job/7`,
+      `${URL}?pr=1`,
+      `${URL}#x`,
+      ` ${URL}`,
+      `${URL}\n`,
+      `http://github.com/acme/web/actions/runs/${RUN}`,
+      `https://GITHUB.com/acme/web/actions/runs/${RUN}`,
+      `https://www.github.com/acme/web/actions/runs/${RUN}`,
+      `https://github.com:443/acme/web/actions/runs/${RUN}`,
+      `https://u:p@github.com/acme/web/actions/runs/${RUN}`,
+      `https://github.com//acme/web/actions/runs/${RUN}`,
+      `https://github.com/acme/web/actions/runs/0${RUN}`,
+      "https://github.com/acme/web/actions/runs/0",
+      "https://github.com/acme/web/actions/runs/1000000000000",
+      "https://github.com/acme/web/actions/runs/-1",
+      "https://github.com/acme/%77eb/actions/runs/1",
+      "https://github.com/acme/../actions/runs/1",
+      "https://github.com/./web/actions/runs/1",
+      "https://github.com/acme/web/actions/workflows/ci.yml",
+      "https://github.com/acme/web/pull/5",
+      "",
+      7,
+      null,
+    ])
+      expect([url, parseGithubActionsRunUrl(url)]).toEqual([url, undefined]);
+  });
+
+  it("reads run IDs only as canonical decimal from 1 to the twelve-digit bound", () => {
+    expect(GITHUB_ACTIONS_RUN_ID_MAX).toBe(999_999_999_999);
+    expect(parseGithubActionsRunId("1")).toBe(1);
+    expect(parseGithubActionsRunId(String(RUN))).toBe(RUN);
+    for (const text of [
+      "0",
+      "01",
+      " 1",
+      "1 ",
+      "1.0",
+      "1e3",
+      "+1",
+      "-1",
+      "0x10",
+      "1000000000000",
+      "",
+      1,
+    ])
+      expect([text, parseGithubActionsRunId(text)]).toEqual([text, undefined]);
+  });
+
+  it("takes exactly one of a link, or a repository and run ID together", () => {
+    expect(githubActionsRunLocator({ url: URL })).toEqual({
+      repo: "acme/web",
+      runId: RUN,
+    });
+    expect(githubActionsRunLocator({ repo: "acme/web", runId: RUN })).toEqual({
+      repo: "acme/web",
+      runId: RUN,
+    });
+    for (const fields of [
+      {},
+      { url: URL, repo: "acme/web" },
+      { url: URL, runId: RUN },
+      { url: URL, repo: "acme/web", runId: RUN },
+      { repo: "acme/web" },
+      { runId: RUN },
+      { repo: "acme/web", runId: 0 },
+      { repo: "acme/web", runId: 1.5 },
+      { repo: "acme/web", runId: String(RUN) },
+      { repo: "acme/web", runId: GITHUB_ACTIONS_RUN_ID_MAX + 1 },
+      { repo: "https://github.com/acme/web", runId: RUN },
+      { repo: "acme/web/x", runId: RUN },
+      { url: "" },
+    ])
+      expect([fields, githubActionsRunLocator(fields)]).toEqual([
+        fields,
+        undefined,
+      ]);
+  });
+
+  it("builds a run link only from a checked repository and run ID", () => {
+    expect(githubActionsRunHref("acme/web", RUN)).toBe(URL);
+    for (const [repo, runId] of [
+      ["acme/web", 0],
+      ["acme/web", "1"],
+      ["acme/../web", 1],
+      ["evil.com/x/y", 1],
+      [undefined, 1],
+    ])
+      expect(githubActionsRunHref(repo, runId)).toBeUndefined();
+  });
+});
+
+describe("GitHub Actions run match refs", () => {
+  const ref = (extra: Record<string, unknown> = {}, count: unknown = 1) => ({
+    id: "b",
+    count,
+    matchedAtMs: 1,
+    actionsRun: {
+      kind: "githubActionsRun",
+      repo: "acme/web",
+      runId: 51288089270,
+      attempt: 2,
+      conclusion: "failure",
+      current: false,
+      ...extra,
+    },
+  });
+
+  it("returns a fresh exact copy for every conclusion", () => {
+    expect(GITHUB_ACTIONS_RUN_CONCLUSIONS).toEqual([
+      "success",
+      "failure",
+      "cancelled",
+      "timed_out",
+      "action_required",
+      "neutral",
+      "skipped",
+      "stale",
+      "startup_failure",
+      "other",
+      "unavailable",
+    ]);
+    for (const conclusion of GITHUB_ACTIONS_RUN_CONCLUSIONS) {
+      const match = ref({ conclusion, current: true });
+      const read = githubActionsRunMatchRef(match);
+      expect(read).toEqual({
+        kind: "githubActionsRun",
+        repo: "acme/web",
+        runId: 51288089270,
+        attempt: 2,
+        conclusion,
+        current: true,
+      });
+      expect(read).not.toBe(match.actionsRun);
+    }
+  });
+
+  it("refuses a wrong count, invalid or extra or missing keys and any other ref kind", () => {
+    for (const count of [0, 2, "1", null])
+      expect(githubActionsRunMatchRef(ref({}, count))).toBeUndefined();
+    for (const extra of [
+      { kind: "githubCi" },
+      { repo: "acme/../web" },
+      { repo: "https://github.com/acme/web" },
+      { runId: 0 },
+      { runId: "51288089270" },
+      { runId: 1_000_000_000_000 },
+      { attempt: 0 },
+      { attempt: 1.5 },
+      { conclusion: "SUCCESS" },
+      { conclusion: "in_progress" },
+      { conclusion: null },
+      { current: "yes" },
+      { url: "https://github.com/acme/web/actions/runs/1" },
+      { nodeId: "WFR_x" },
+      { workflow: "CI" },
+    ])
+      expect([extra, githubActionsRunMatchRef(ref(extra))]).toEqual([
+        extra,
+        undefined,
+      ]);
+    const { current: _current, ...missing } = ref().actionsRun;
+    expect(
+      githubActionsRunMatchRef({ count: 1, actionsRun: missing }),
+    ).toBeUndefined();
+    for (const other of [
+      "comments",
+      "replies",
+      "pullRequest",
+      "ci",
+      "reviews",
+      "threadReplies",
+      "threadResolution",
+      "prComments",
+      "issue",
+      "issueComments",
+      "reviewRequests",
+    ])
+      expect(
+        githubActionsRunMatchRef({ ...ref(), [other]: [] }),
+      ).toBeUndefined();
+    for (const value of [null, undefined, "x", 7, [], { count: 1 }])
+      expect(githubActionsRunMatchRef(value)).toBeUndefined();
   });
 });
 

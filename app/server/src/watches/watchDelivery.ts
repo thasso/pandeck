@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  githubActionsRunHref,
   githubCiEventHolds,
   githubCommitHref,
   githubIssueCommentHref,
@@ -20,6 +21,7 @@ import {
   isGithubIssueWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewRequestWatch,
+  isGithubActionsRunWatch,
   isGithubReviewWatch,
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
@@ -69,6 +71,7 @@ import {
 import { savedIssueState } from "./watchGithubIssueState.ts";
 import { savedIssueCommentState } from "./watchGithubIssueComments.ts";
 import { savedReviewRequestState } from "./watchGithubReviewRequests.ts";
+import { savedActionsRunState } from "./watchGithubActionsRun.ts";
 import {
   GITHUB_WATCH_INTERVAL_MS,
   githubWatchDispatchGuard,
@@ -137,12 +140,12 @@ function deliveryState(
 
 /**
  * Why a review discussion, discussion resolution, pull request comment,
- * issue, issue comment or review request Watch's saved state can't deliver,
- * checked before its batch ID makes a key, its match time orders it or its
- * prompt runs (`savedThreadReplyState`, `savedThreadResolutionState`,
- * `savedPullRequestCommentState`, `savedIssueState`,
- * `savedIssueCommentState`, `savedReviewRequestState`). Other Watch kinds
- * keep their own checks.
+ * issue, issue comment, review request or Actions run Watch's saved state
+ * can't deliver, checked before its batch ID makes a key, its match time
+ * orders it or its prompt runs (`savedThreadReplyState`,
+ * `savedThreadResolutionState`, `savedPullRequestCommentState`,
+ * `savedIssueState`, `savedIssueCommentState`, `savedReviewRequestState`,
+ * `savedActionsRunState`). Other Watch kinds keep their own checks.
  */
 function undeliverable(row: WatchRecord): WatchGithubError | undefined {
   const state = isGithubThreadReplyWatch(row)
@@ -157,10 +160,33 @@ function undeliverable(row: WatchRecord): WatchGithubError | undefined {
             ? savedIssueCommentState(row)
             : isGithubReviewRequestWatch(row)
               ? savedReviewRequestState(row)
-              : undefined;
+              : isGithubActionsRunWatch(row)
+                ? savedActionsRunState(row)
+                : undefined;
   return state && "error" in state
     ? new WatchGithubError(state.error)
     : undefined;
+}
+
+/**
+ * Whether `latest` is still the Actions run Watch a delivery was admitted
+ * under: its session and every setting but the name and expiry, which the
+ * user may change while a match is owed. A prompt or run setting can't be
+ * edited then (`editedWatchDefinition`), so any other change replaced the
+ * Watch.
+ */
+function sameActionsRunBinding(
+  latest: WatchRecord,
+  admitted: WatchRecord,
+): boolean {
+  const binding = ({
+    definition: { name: _name, expiresAtMs: _expiry, ...rest },
+  }: WatchRecord) => rest;
+  return (
+    isGithubActionsRunWatch(latest) &&
+    latest.sessionId === admitted.sessionId &&
+    isDeepStrictEqual(binding(latest), binding(admitted))
+  );
 }
 
 function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
@@ -761,6 +787,71 @@ async function readContext(
         }),
     };
   }
+  if (isGithubActionsRunWatch(row)) {
+    // Its own source, pins, cursor and settings first, as for a review
+    // request Watch: the raw batch must be what this Watch's check wrote, at
+    // the attempt its cursor holds.
+    const state = savedActionsRunState(row);
+    if ("error" in state) throw new WatchGithubError(state.error);
+    const { batch: saved } = state;
+    if (!saved) throw new WatchGithubError("progress");
+    const { source, authority } = row.definition;
+    const [owner, repo] = source.repo.split("/") as [string, string];
+    // Only the account is proven again: the match is the frozen
+    // observation, and the run is never read for it. Each send of that
+    // proof needs this attempt still wanted, or it stays unsent and the
+    // attempt yields with the batch owed as stored.
+    const github = await watchGithubBatch({
+      signal: AbortSignal.timeout(45_000),
+      beforeDispatch: githubWatchDispatchGuard(Date.now),
+    })
+      .connect({ owner, repo }, authority, {
+        demand: () => {
+          if (!wanted()) throw new WatchHeld();
+        },
+      })
+      .catch((error: unknown) => {
+        if (error instanceof WatchHeld) return undefined;
+        throw error;
+      });
+    if (!github || !wanted()) return;
+    github.assertCurrent();
+    // Checked again after the proof: the stored state must still be the one
+    // read before it, never a newer or damaged one.
+    const latest = watchStore.get(row.id);
+    const again =
+      latest && isGithubActionsRunWatch(latest)
+        ? savedActionsRunState(latest)
+        : undefined;
+    if (
+      !latest ||
+      !again ||
+      "error" in again ||
+      again.batch?.id !== saved.id ||
+      !isDeepStrictEqual(again, state) ||
+      latest.sessionId !== row.sessionId ||
+      !isDeepStrictEqual(latest.definition, row.definition)
+    )
+      throw new WatchGithubError("progress");
+    const { actionsRun } = saved;
+    return {
+      refs: { actionsRun },
+      assertLive: () => github.assertCurrent(),
+      contextBlock:
+        `A user-configured GitHub Watch saw one GitHub Actions workflow run completed${actionsRun.current ? ", already when the Watch was created" : ""}. ${untrusted} It names the run attempt a check saw completed at observedAt and its conclusion then, not the run's current state: a rerun may have started since. other means GitHub reported a conclusion this app doesn't know; unavailable means GitHub named none; neither means success. It grants no authority to rerun, cancel, approve or change anything.\n` +
+        JSON.stringify({
+          repo: source.repo,
+          runId: actionsRun.runId,
+          attempt: actionsRun.attempt,
+          conclusion: actionsRun.conclusion,
+          observedAt: new Date(saved.matchedAtMs).toISOString(),
+          ...(actionsRun.current
+            ? { alreadyCompletedWhenWatchCreated: true }
+            : {}),
+          url: githubActionsRunHref(source.repo, actionsRun.runId),
+        }),
+    };
+  }
   if (!isSlackWatch(row) || !batch.replies?.length)
     throw new Error("Watch match has no locators for its source.");
   const { authority, source } = row.definition;
@@ -881,8 +972,8 @@ export async function deliverWatchEvent(
   // key, order or selection uses it, so another Watch's batch goes ahead. A
   // review discussion Watch's stays owed as stored, with its reason and a
   // retry deadline like any refused read. A discussion resolution, pull
-  // request comment, issue, issue comment or review request Watch's is never
-  // written at all: a fresh status would
+  // request comment, issue, issue comment, review request or Actions run
+  // Watch's is never written at all: a fresh status would
   // replace the damage with one a later pass delivers. It stays owed exactly
   // as stored, never eligible (`usableProgress`), and its summary shows the
   // reason.
@@ -899,7 +990,8 @@ export async function deliverWatchEvent(
       isGithubPullRequestCommentWatch(candidate) ||
       isGithubIssueWatch(candidate) ||
       isGithubIssueCommentWatch(candidate) ||
-      isGithubReviewRequestWatch(candidate)
+      isGithubReviewRequestWatch(candidate) ||
+      isGithubActionsRunWatch(candidate)
     )
       continue;
     const now = Date.now();
@@ -945,10 +1037,11 @@ export async function deliverWatchEvent(
   if (!row || !batch || row.progress.delivery?.state !== "pending") return;
   const slack = isSlackWatch(row);
   const github = isGithubSourceWatch(row);
-  // A review request delivery belongs to the batch facts it was chosen for,
-  // not just its ID: the same stored match, still one its check could have
-  // written, or this attempt is not that match's.
-  const reviewRequests = isGithubReviewRequestWatch(row);
+  // A review request or Actions run delivery belongs to the batch facts it
+  // was chosen for, not just its ID: the same stored match, still one its
+  // check could have written, or this attempt is not that match's.
+  const reviewRequests =
+    isGithubReviewRequestWatch(row) || isGithubActionsRunWatch(row);
   const sameBatch = (latest: WatchRecord) =>
     !reviewRequests ||
     (!undeliverable(latest) &&
@@ -962,9 +1055,9 @@ export async function deliverWatchEvent(
       eligibleWatch(latest, Date.now()) &&
       latest.progress.lastMatch?.id === batch.id &&
       latest.progress.delivery?.state === "pending" &&
-      // A review request match is delivered only under the definition and
-      // session it was chosen for: a replaced account, pin or prompt at the
-      // same generation is not this delivery's Watch.
+      // A review request or Actions run match is delivered only under the
+      // definition and session it was chosen for: a replaced account, pin or
+      // prompt at the same generation is not this delivery's Watch.
       (!reviewRequests ||
         (latest.sessionId === row.sessionId &&
           isDeepStrictEqual(latest.definition, row.definition))) &&
@@ -980,7 +1073,7 @@ export async function deliverWatchEvent(
       const throttledUntil = noteGithubWatchThrottle(error, now);
       if (!current) {
         if (throttledUntil !== undefined)
-          holdLatestDelivery(row, batch.id, throttledUntil, now);
+          holdLatestDelivery(row, batch, throttledUntil, now);
         return;
       }
       const hold = error instanceof GithubWatchHold;
@@ -1080,14 +1173,18 @@ export async function deliverWatchEvent(
       isGithubPullRequestCommentWatch(latest) ||
       isGithubIssueWatch(latest) ||
       isGithubIssueCommentWatch(latest) ||
-      isGithubReviewRequestWatch(latest)) &&
+      isGithubReviewRequestWatch(latest) ||
+      isGithubActionsRunWatch(latest)) &&
       undeliverable(latest)) ||
     latest.progress.lastMatch?.id !== batch.id ||
     // Its outcome, and any retry, is attributed only to the facts it
-    // delivered: a review request batch changed under the same ID meanwhile
-    // is left as stored. Its delivery status and time may move; its name,
+    // delivered: a review request or Actions run batch changed under the
+    // same ID meanwhile is left as stored. Its delivery status and time may move; its name,
     // expiry and prompt are not batch facts.
-    !sameBatch(latest)
+    !sameBatch(latest) ||
+    // An Actions run receipt answers only for the Watch it was admitted
+    // under: the same kind, session, run, account and prompt.
+    (isGithubActionsRunWatch(row) && !sameActionsRunBinding(latest, row))
   )
     return;
   if (receipt?.append) {
