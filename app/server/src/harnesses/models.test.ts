@@ -760,7 +760,7 @@ test("D-2: marks survive the background refreshes and clear on the user's Refres
   );
 });
 
-test("each alias names the version it runs, and the pickers offer its newest exact versions", async () => {
+test("each alias names the version it runs, and the pickers offer every exact version it runs", async () => {
   const opus = ["claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-7"];
   // A plausible listing names at least one curated id.
   const extra = ["claude-opus-5-8", "claude-sonnet-5-6"];
@@ -776,7 +776,8 @@ test("each alias names the version it runs, and the pickers offer its newest exa
     name: "Opus-5.8",
     latest: true,
   });
-  // The newest three over all accounts, each a version of its alias.
+  // Every version over all accounts, newest first, each a version of its
+  // alias: none ages out while an account still runs it.
   assert.deepEqual(
     claude
       .filter((model) => model.versionOf === "opus")
@@ -785,13 +786,19 @@ test("each alias names the version it runs, and the pickers offer its newest exa
       ["claude-opus-5-8", "Opus-5.8"],
       ["claude-opus-5-7", "Opus-5.7"],
       ["claude-opus-5-6", "Opus-5.6"],
+      ["claude-opus-5-5", "Opus-5.5"],
     ],
   );
-  // One account names only what it runs.
+  // One account names only what it runs, and what checks a saved runtime
+  // against it reads the same list.
   const c1 = await modelsForAccount({ id: "c1", provider: "claude" });
   assert.equal(
     c1.find((model) => model.id === "opus")?.follows?.id,
     "claude-opus-5-7",
+  );
+  assert.deepEqual(
+    c1.filter((model) => model.versionOf === "opus").map((model) => model.id),
+    ["claude-opus-5-7", "claude-opus-5-6", "claude-opus-5-5"],
   );
 
   // A version fixed in Settings is what the alias follows where it runs.

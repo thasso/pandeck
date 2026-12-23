@@ -72,9 +72,6 @@ function claudeOption({
   return model;
 }
 
-/** How many exact versions of each alias the pickers offer, newest first. */
-const OFFERED_VERSIONS_PER_ALIAS = 3;
-
 /**
  * What the resolution knows of one Claude account: its listing (undefined
  * while unknown) and the ids the provider refused to run on it.
@@ -134,7 +131,10 @@ function aliasVersionsOn(
  * The options the accounts (`undefined`: an unknown account) offer, alias by
  * alias: the alias, carrying the version it runs (the one fixed in
  * `claudeSdk.aliasVersions` where an account runs it, else the newest any
- * account runs), then its newest exact versions.
+ * account runs), then every exact version of it they run, newest first. The
+ * alias's oldest curated candidate bounds that list (`claudeAliasCandidates`),
+ * so it stays short; it is not cut further, because what checks a saved
+ * runtime against an account reads this same list.
  */
 function claudeOptionsOn(
   settings: AppSettings,
@@ -163,9 +163,7 @@ function claudeOptionsOn(
     };
     return [
       alias,
-      ...aliasVersionsOn(model, accounts)
-        .slice(0, OFFERED_VERSIONS_PER_ALIAS)
-        .map((id) => claudeSdkModelOption(id)),
+      ...aliasVersionsOn(model, accounts).map((id) => claudeSdkModelOption(id)),
     ];
   });
 }

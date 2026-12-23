@@ -1,9 +1,7 @@
 /** Account selection at session/run start; usage reads never fetch. */
 import {
-  CLAUDE_SDK_PROVIDER,
   accountKindForModelProvider,
   accountServesModel,
-  isClaudeExactVersion,
   isSubscriptionAccountKind,
   supportedThinkingLevelsForModel,
   type AccountPickPreviewResult,
@@ -169,17 +167,6 @@ function rankingUsage(
   };
 }
 
-/** Whether the request names one exact Claude version (`claude-opus-5-5`). */
-function isClaudeSdkExactVersion(model: {
-  provider: string;
-  modelId: string;
-}): boolean {
-  return (
-    model.provider === CLAUDE_SDK_PROVIDER &&
-    isClaudeExactVersion(model.modelId)
-  );
-}
-
 /**
  * One account's routing facts for a model: whether its official model snapshot
  * offers the model (and the thinking level), whether its known listing lacks
@@ -202,21 +189,16 @@ export async function gatherAccountCandidate(
       : {}),
   };
   // A pinned session is offered by its pin, never by whether the account
-  // also lists the alias's current candidate. An exact Claude version is its
-  // own pin: the picker lists only an alias's newest few.
-  const offeredBy =
-    pin.pinnedModelId === undefined && isClaudeSdkExactVersion(request.model)
-      ? { ...pin, pinnedModelId: request.model.modelId }
-      : pin;
+  // also lists the alias's current candidate.
   const [model, lacksModel] = await Promise.all([
     !profile.enabled
       ? undefined
-      : offeredBy.pinnedModelId !== undefined
+      : pin.pinnedModelId !== undefined
         ? pinnedModelOption(
             profile.id,
             request.model.provider,
             request.model.modelId,
-            offeredBy,
+            pin,
           ).catch(() => undefined)
         : modelsForAccount(profile)
             .catch(() => [])

@@ -296,8 +296,8 @@ Four layers, each depending only on the ones below it:
      thinking); a session restored on it before any listing named it since boot
      runs nowhere, never as Sonnet. An exact version id (`claude-opus-5-5`,
      displayed "Opus-5.5") is a model a session can run: it pins itself and the
-     session stays on it. Pickers offer an alias's newest three versions, but
-     routing and moves judge a version by whether the account runs it.
+     session stays on it. Pickers, and every check of a saved runtime against an
+     account, list each version an account runs from the alias's oldest seed up.
      `claudeSdk.aliasVersions` fixes the version an alias runs (`opus` →
      `claude-opus-5-5`) wherever an account runs it, the newest otherwise. The
      pure rule `resolveClaudeSdkModel` (`claudeSdk/modelResolution.ts`) picks

@@ -24,8 +24,6 @@
  */
 import {
   accountPinForModel,
-  CLAUDE_SDK_PROVIDER,
-  isClaudeExactVersion,
   accountServesModel,
   isTerminalWorkflowRunLifecycle,
   normalizeWorkflowRunLimits,
@@ -56,7 +54,7 @@ import {
 } from "../db/workflowStore.ts";
 import { errorText } from "../errors.ts";
 import { checkoutGitOn } from "../gitExec.ts";
-import { modelsForAccount, pinnedModelOption } from "../harnesses/models.ts";
+import { modelsForAccount } from "../harnesses/models.ts";
 import { getProject, type ProjectRecord } from "../projectRegistry.ts";
 import { getSettings } from "../settings.ts";
 import { readTask } from "../tasks.ts";
@@ -437,18 +435,11 @@ async function resolveRoleConfig(
       `The ${role} account "${profile.name}" does not serve ${provider}:${modelId}; pick an account that does.`,
     );
 
-  // The same list the sheet's picker offers for that account, resolved fresh;
-  // an exact Claude version by whether the account runs it, since the list
-  // holds only an alias's newest few.
-  const model =
-    provider === CLAUDE_SDK_PROVIDER && isClaudeExactVersion(modelId)
-      ? await pinnedModelOption(profile.id, provider, modelId, {
-          pinnedModelId: modelId,
-        })
-      : (await modelsForAccount(profile)).find(
-          (candidate) =>
-            candidate.provider === provider && candidate.id === modelId,
-        );
+  // The same list the sheet's picker offers for that account, resolved fresh.
+  const models = await modelsForAccount(profile);
+  const model = models.find(
+    (candidate) => candidate.provider === provider && candidate.id === modelId,
+  );
   if (!model)
     throw new Error(
       `Model ${provider}:${modelId} is not available on the ${role} account "${profile.name}".`,

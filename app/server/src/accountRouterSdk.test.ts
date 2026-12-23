@@ -615,7 +615,7 @@ test("real port: a healthy account listing a session's exact legacy pin is a ful
     }
   }));
 
-test("real port: an exact version older than the picker's newest three runs where it is listed", () =>
+test("real port: an exact version runs where it is listed, newer versions or not", () =>
   withClaudeSdk(async () => {
     const target = healthyClaude("Many versions");
     resetClaudeAccountModelsForTests({
@@ -633,9 +633,9 @@ test("real port: an exact version older than the picker's newest three runs wher
     };
     try {
       const profile = listCredentialProfiles().find(({ id }) => id === target)!;
-      // The picker lists 5.8, 5.7 and 5.6 only; eligibility is not the picker's.
+      // The account's list holds every version it runs, the oldest too.
       assert.ok(
-        !(await modelsForAccount(profile)).some(
+        (await modelsForAccount(profile)).some(
           (model) => model.id === "claude-opus-5-5",
         ),
       );
