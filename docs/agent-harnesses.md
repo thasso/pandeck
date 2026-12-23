@@ -1,9 +1,9 @@
 # Agent harnesses
 
-A harness is the engine that runs a session: `pi` (the `@earendil-works/*` SDK)
-or `claude-sdk` (`@anthropic-ai/claude-agent-sdk`). This document is the
-contract for how app code reaches a harness, and the migration that moves the
-server from two hand-wired engines to one seam with two backends behind it.
+Pandeck runs sessions on `pi` (the `@earendil-works/*` SDK) and `claude-sdk`
+(`@anthropic-ai/claude-agent-sdk`). Antigravity is registered but unavailable.
+This document defines how app code reaches an engine and distinguishes engine
+bindings from registration.
 
 The migration landed as a series of small pull requests: the "Target" section
 describes the architecture they produced, and "Status" records the steps.
@@ -15,6 +15,9 @@ describes the architecture they produced, and "Status" records the steps.
   "Engine bindings"), projected onto the session row. A session starts on one
   harness; a runtime switch the user or a coordinator chooses (Task-1485) moves
   it to the other under a new binding.
+- **Registered harness** (`RegisteredHarness`): a known identity and its
+  availability. Registration alone does not grant an engine binding, an account,
+  or a model offer.
 - **Persona** (`AgentType` in `app/shared/protocol.ts`, field `agentType`): the
   system prompt and toolset a session presents (`assistant`, `developer`, …).
   Independent of the harness: every persona runs on either engine.
@@ -473,18 +476,21 @@ Four layers, each depending only on the ones below it:
    `session/planHint.ts` keeps each engine's Plan reminder in a table keyed by
    harness rather than branching on one.
 
-`HARNESSES` in `app/shared/harnesses.ts` is the one table that maps a harness to
-its model-picker provider (Claude only; pi models keep their upstream provider)
-and its capabilities: the background-work backends it may own, and how it maps a
-session's compaction window (`compactionWindow`, see `compaction-window.md`).
-Its optional `defaultModel` supplies the creation default when no model was
-selected: Claude declares `claude-sdk/sonnet`; otherwise admission uses
-`DEFAULT_HELPER_MODEL`. Callers read this capability rather than branch on a
-harness id. `harnessForModelProvider` looks up fixed picker providers in that
-same table and defaults absent or upstream providers to pi. Accounts are not a
-harness fact: an account kind names its harness in `ACCOUNT_KINDS`, and which
-account runs a model is `accountServesModel` (`docs/account-routing.md` "Account
-kinds"). Further capabilities join the table when a later step needs them.
+`REGISTERED_HARNESSES` in `app/shared/harnesses.ts` contains the executable
+`HARNESSES` table and the unavailable Antigravity registration. The executable
+entries declare capabilities, including their background-work backends and
+compaction window mapping (`compaction-window.md`). Only those entries can own
+session bindings. Claude declares the creation default `claude-sdk/sonnet`;
+otherwise admission uses `DEFAULT_HELPER_MODEL` when no model was selected.
+
+`harnessForModelProvider` looks up exact fixed picker providers, including the
+reserved `antigravity`, and defaults absent or other upstream providers to pi.
+`registeredHarness` looks up an untrusted harness id without a default. Run
+admission refuses either unavailable identity before choosing an account or
+engine, even if a request pairs it with an executable identity. Pickers omit
+unavailable models. An unavailable target already saved as pending holds the
+next turn until the user changes or resets it. It never runs the old target. See
+[account kinds](account-routing.md#account-kinds) for account eligibility.
 
 ## Rules
 
@@ -541,12 +547,12 @@ kinds"). Further capabilities join the table when a later step needs them.
 
 ## Antigravity ACP pilot client
 
-`app/server/src/antigravity/accounts.ts` is an internal account library, not a
-registered harness. `localHost.ts` is an explicit local execution option, not a
-fallback for managed accounts. It has no production callers. It runs on Node on
-Linux and macOS and belongs on a standalone execution side, never in the running
-server or its request path. Production placement and Bun compatibility are not
-established.
+Antigravity's registration is unavailable. It does not use the internal ACP
+client or account library in `app/server/src/antigravity/`. The pilot has no
+production callers. Its `localHost.ts` is an explicit local execution option,
+not a fallback for managed accounts. The pilot runs on Node on Linux and macOS
+and belongs on a standalone execution side, outside the server's request path.
+Production placement and Bun compatibility are not established.
 
 The trusted operator supplies the absolute path to the installed official CLI
 and an existing private profile root intended for `DATA_DIR`. One local host and

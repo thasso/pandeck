@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, expect, test, vi } from "vitest";
 import type { DisplayMessage } from "@assistant/shared";
 import type { PermanentAssistantDelivery } from "./permanentAssistant.ts";
+import type { WebSocket } from "ws";
 import { PromptDeliveryReceipt } from "./session/runtime/promptDelivery.ts";
 
 vi.mock("./session/runtimePrompt.ts", async (original) => ({
@@ -111,6 +112,131 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+const unavailableAssistant = "Antigravity is not available in Pandeck yet.";
+
+async function withStaleAssistantBinding(
+  check: () => Promise<void>,
+): Promise<void> {
+  const { getSettings, updateSettings } = await import("./settings.ts");
+  setup();
+  const before = getSettings().permanentAssistant;
+  // Write settings without the normal rotation to model an interrupted save.
+  updateSettings({
+    permanentAssistant: {
+      ...before,
+      provider: "antigravity",
+      modelId: "gemini-fixture",
+    },
+  });
+  try {
+    await check();
+  } finally {
+    updateSettings({ permanentAssistant: before });
+  }
+}
+
+function nextTerminalDelivery(): Promise<PermanentAssistantDelivery> {
+  return new Promise((resolve) => {
+    off = assistant.subscribePermanentAssistant((delivery) => {
+      if (delivery.state === "completed" || delivery.state === "failed")
+        resolve(delivery);
+    });
+  });
+}
+
+test.each(["web", "slack"] as const)(
+  "%s intake refuses the stale binding without opening or prompting it",
+  async (source) => {
+    await withStaleAssistantBinding(async () => {
+      const before = sessionStore.get(id);
+      const terminal = nextTerminalDelivery();
+      const key = `stale-${source}`;
+      enqueue(source, key);
+      const delivery = await terminal;
+      expect(promptRuntimeSession).not.toHaveBeenCalled();
+      expect(hub.acquireById).not.toHaveBeenCalled();
+      expect(delivery.state).toBe("failed");
+      expect(delivery.error).toBe(unavailableAssistant);
+      expect(delivery.acknowledgeSlackDelivery).toBeUndefined();
+      expect(permanentAssistantStore.find(key)?.status).toBe("failed");
+      expect(permanentAssistantStore.sessionId()).toBe(id);
+      expect(assistant.permanentAssistantViewableId()).toBe(id);
+      expect(sessionStore.get(id)).toEqual(before);
+    });
+  },
+);
+
+test("a browser prompt on a storage-backed Assistant reaches the same refusal without a view-driven open", async () => {
+  await withStaleAssistantBinding(async () => {
+    const { Connection } = await import("./connection.ts");
+    const conn = new Connection({
+      OPEN: 1,
+      readyState: 1,
+      send() {},
+    } as unknown as WebSocket);
+    const view = conn as unknown as {
+      viewing?: { sessionId: string; id: string };
+      ensureViewingDriver(): Promise<undefined>;
+    };
+    view.viewing = { sessionId: id, id };
+    const open = vi
+      .spyOn(view, "ensureViewingDriver")
+      .mockResolvedValue(undefined);
+    try {
+      const terminal = nextTerminalDelivery();
+      await conn.handle({
+        type: "prompt",
+        text: "Fixture prompt",
+        clientRequestId: "stale-cold-view",
+      });
+      expect(open).not.toHaveBeenCalled();
+      const delivery = await terminal;
+      expect(delivery.state).toBe("failed");
+      expect(delivery.error).toBe(unavailableAssistant);
+      expect(delivery.item.sourceMetadata).toEqual({
+        sessionId: id,
+        clientRequestId: "stale-cold-view",
+      });
+      expect(hub.acquireById).not.toHaveBeenCalled();
+      expect(promptRuntimeSession).not.toHaveBeenCalled();
+    } finally {
+      delete view.viewing;
+      conn.dispose();
+    }
+  });
+});
+
+test("a profile made unavailable while acquisition was in flight refuses at the prompt door", async () => {
+  const { getSettings, updateSettings } = await import("./settings.ts");
+  setup();
+  const before = getSettings().permanentAssistant;
+  const acquire = vi.mocked(hub.acquireById);
+  const acquired = await hub.acquireById(id);
+  acquire.mockClear();
+  acquire.mockImplementationOnce(async () => {
+    updateSettings({
+      permanentAssistant: {
+        ...before,
+        provider: "antigravity",
+        modelId: "gemini-fixture",
+      },
+    });
+    return acquired;
+  });
+  try {
+    const terminal = nextTerminalDelivery();
+    enqueue("slack", "change-during-acquire");
+    const delivery = await terminal;
+    expect(acquire).toHaveBeenCalledOnce();
+    expect(promptRuntimeSession).not.toHaveBeenCalled();
+    expect(delivery.state).toBe("failed");
+    expect(delivery.error).toBe(unavailableAssistant);
+    expect(permanentAssistantStore.sessionId()).toBe(id);
+  } finally {
+    updateSettings({ permanentAssistant: before });
+  }
+});
 
 test("only Slack completion carries an acknowledgement and a hung delivery never blocks web intake", async () => {
   setup();

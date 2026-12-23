@@ -12,7 +12,9 @@
  */
 import {
   accountServesModel,
+  isHarness,
   sessionModeOrDefault,
+  unavailableHarnessReason,
   type Harness,
   type SessionPendingRuntime,
   type ThinkingLevel,
@@ -263,6 +265,12 @@ export async function prepareEngineSwitch(
   pending: SessionPendingRuntime,
   admit: () => void,
 ): Promise<PreparedEngineSwitch> {
+  const unavailable = unavailableHarnessReason(
+    target.harness,
+    target.model.provider,
+  );
+  if (unavailable) throw new Error(unavailable);
+  if (!isHarness(target.harness)) throw new Error("Unknown session harness.");
   // Read before anything moves: a session without a worktree edge keeps the
   // directory its old engine ran in.
   const cwd = harnessRegistry.cwdForSession(sessionId);

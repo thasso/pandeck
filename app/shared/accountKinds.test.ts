@@ -126,9 +126,29 @@ test("a model's account kind follows its provider, and runs on that kind's harne
   expect(accountKindForModelProvider("openai-compatible-0123456789AB")).toBe(
     "openai-codex",
   );
-  for (const provider of [CLAUDE_SDK_PROVIDER, "openai", NEW_COMPATIBLE])
+  for (const provider of [CLAUDE_SDK_PROVIDER, "openai", NEW_COMPATIBLE]) {
+    const kind = accountKindForModelProvider(provider);
+    expect(kind).toBeDefined();
+    expect(kind && HARNESSES[ACCOUNT_KINDS[kind].harness].id).toBe(
+      provider === CLAUDE_SDK_PROVIDER ? "claude-sdk" : "pi",
+    );
+  }
+});
+
+test("no account kind or Worker account id serves the reserved provider", () => {
+  for (const provider of [
+    "openai-codex",
+    "claude",
+    "openai-compatible",
+  ] as const)
     expect(
-      HARNESSES[ACCOUNT_KINDS[accountKindForModelProvider(provider)].harness]
-        .id,
-    ).toBe(provider === CLAUDE_SDK_PROVIDER ? "claude-sdk" : "pi");
+      accountServesModel({ id: NEW_COMPATIBLE, provider }, "antigravity"),
+    ).toBe(false);
+  for (const id of ["default", NEW_COMPATIBLE, "unknown", "antigravity"])
+    expect(piAccountServesModel(id, "antigravity")).toBe(false);
+  expect(accountKindForModelProvider("antigravity")).toBeUndefined();
+  expect(accountKindForModelProvider("google-antigravity")).toBe(
+    "openai-codex",
+  );
+  expect(piAccountServesModel("default", "Antigravity")).toBe(true);
 });

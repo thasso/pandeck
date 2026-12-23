@@ -31,7 +31,7 @@ type EngineSource = {
   readonly provider?: string;
   readonly model?: string;
   readonly thinkingLevel?: string;
-  readonly credentialProfileId?: string;
+  readonly credentialProfileId?: string | undefined;
 };
 
 export function activeEngine(source: EngineSource): ActiveEngine {

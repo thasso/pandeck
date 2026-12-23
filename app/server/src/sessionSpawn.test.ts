@@ -373,13 +373,13 @@ beforeEach(() => {
   duringPiLookup = undefined;
   duringIdAllocation = undefined;
   beforeCreate = undefined;
-  const standIn = (sessionId: string) =>
-    ({ sessionId, setTitle() {}, rename() {} }) as never;
+  const standIn = (sessionId: string, harness: "pi" | "claude-sdk") =>
+    ({ sessionId, harness, setTitle() {}, rename() {} }) as never;
   vi.spyOn(claudeSdkStore, "acquire").mockImplementation((id: string) =>
-    standIn(id),
+    standIn(id, "claude-sdk"),
   );
   vi.spyOn(piStore, "acquireNew").mockImplementation(async () =>
-    standIn(`pi-session-${(counter += 1)}`),
+    standIn(`pi-session-${(counter += 1)}`, "pi"),
   );
   setSessionSpawnDepsForTests({
     newSessionId: () => {
@@ -625,6 +625,26 @@ test("a thinking hint the model cannot do is lowered, never raised", async () =>
   const { card } = await propose([row({ thinkingLevel: "max" })]);
 
   expect(bodyOf(card).items[0]?.thinkingLevel).toBe("high");
+});
+
+test("an explicit unavailable provider hint never inherits or chooses a first available runtime", async () => {
+  const picker = vi
+    .spyOn(accountRouter, "pickAccount")
+    .mockResolvedValue({ profileId: "default" });
+  for (const hint of [
+    { provider: " antigravity " },
+    {
+      provider: "antigravity",
+      modelId: "gemini-fixture",
+      requiresEnterprise: true,
+    },
+  ]) {
+    await expect(
+      buildSpawnProposal({ senderSessionId: SENDER, rows: [row(hint)] }),
+    ).rejects.toThrow("Antigravity is not available in Pandeck yet.");
+  }
+  expect(picker).not.toHaveBeenCalled();
+  expect(recorded.events).toEqual([]);
 });
 
 test("an unavailable model hint becomes a note, not a refusal", async () => {
@@ -1573,6 +1593,35 @@ test.each(
     } finally {
       setCredentialProfileEnabled(target.id, false);
     }
+  },
+);
+
+test.each([undefined, "default"])(
+  "a reserved peer row refuses before routing or creating (pin %s)",
+  async (credentialProfileId) => {
+    approveRuntimes([
+      {
+        id: "pr_unavailable",
+        provider: "antigravity",
+        modelId: "gemini-fixture",
+        thinkingLevel: "medium",
+        enabled: true,
+        ...(credentialProfileId ? { credentialProfileId } : {}),
+      },
+    ]);
+    const picker = vi
+      .spyOn(accountRouter, "pickAccount")
+      .mockResolvedValue({ profileId: "default" });
+    const [result] = await spawnApprovedPeers({
+      senderSessionId: SENDER,
+      rows: [{ ...row(), profileId: "pr_unavailable" }],
+    });
+    expect(result?.error).toContain(
+      "Antigravity is not available in Pandeck yet.",
+    );
+    expect(result?.sessionId).toBeUndefined();
+    expect(picker).not.toHaveBeenCalled();
+    expect(recorded.events).toEqual([]);
   },
 );
 

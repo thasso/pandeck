@@ -10,6 +10,7 @@ import {
   accountServesModel,
   harnessForModelProvider,
   isSubscriptionAccountKind,
+  unavailableHarnessReason,
   type CredentialProfileProvider,
   type CredentialProfileSummary,
   type Harness,
@@ -73,11 +74,13 @@ export function sessionRuntimeControl(input: {
   const { sessionId, harness, account, actions } = input;
   if (!sessionId || !input.started) return undefined;
   // This engine's models first, then the ones a switch moves to.
-  const models = [...input.models].sort(
-    (a, b) =>
-      Number(crossesEngines(a, harness, account)) -
-      Number(crossesEngines(b, harness, account)),
-  );
+  const models = input.models
+    .filter((model) => !unavailableHarnessReason(undefined, model.provider))
+    .sort(
+      (a, b) =>
+        Number(crossesEngines(a, harness, account)) -
+        Number(crossesEngines(b, harness, account)),
+    );
   const target = input.pending?.model ?? input.model;
   const cross =
     input.pending !== undefined &&
@@ -105,13 +108,12 @@ export function sessionRuntimeControl(input: {
               input.accounts.find((candidate) => candidate.id === id)?.name,
           }
         : undefined,
-    ...(cross && target
+    ...(cross && target && targetKind
       ? {
           engineSwitch: {
-            kindLabel:
-              ACCOUNT_KINDS[accountKindForModelProvider(target.provider)].label,
+            kindLabel: ACCOUNT_KINDS[targetKind].label,
             // An endpoint model runs only on the account it belongs to.
-            ...(targetKind && !isSubscriptionAccountKind(targetKind)
+            ...(!isSubscriptionAccountKind(targetKind)
               ? {
                   fixedAccountName: input.accounts.find(
                     (candidate) => candidate.id === target.provider,

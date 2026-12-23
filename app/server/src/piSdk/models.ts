@@ -17,6 +17,7 @@ import {
   ACCOUNT_KINDS,
   accountServesModel,
   isOpenAiCompatibleModelProvider,
+  unavailableHarnessReason,
   loginStuckText,
   THINKING_LEVELS,
   type ModelOption,
@@ -451,6 +452,7 @@ export function listModels(): ModelOption[] {
     ...listRegistryModels(
       modelRegistry,
       (provider) =>
+        !unavailableHarnessReason(undefined, provider) &&
         !isOpenAiCompatibleModelProvider(provider) &&
         (legacyPiProfileId !== undefined || provider !== "openai-codex"),
       hasCodexCredential,
@@ -472,6 +474,7 @@ export function listModels(): ModelOption[] {
  * `provider`. An unknown account is left to its runtime, which refuses it.
  */
 function gateAdmits(profileId: string, provider: string): boolean {
+  if (unavailableHarnessReason(undefined, provider)) return false;
   const profile = credentialProfileById(profileId);
   return !profile || accountServesModel(profile, provider);
 }
@@ -980,6 +983,7 @@ export async function findModelForProfile(
  * Codex union, or a compatible account's key-less catalog. Runs never resolve here.
  */
 export function findModel(provider: string, id: string) {
+  if (unavailableHarnessReason(undefined, provider)) return undefined;
   if (provider === "openai-codex" && legacyPiProfileId === undefined)
     return freshInstallCodexModels().models.find((model) => model.id === id);
   if (!isOpenAiCompatibleModelProvider(provider))

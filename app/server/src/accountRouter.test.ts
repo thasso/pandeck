@@ -66,6 +66,25 @@ function account(
     },
   };
 }
+test("Automatic and its disabled-default policy do not read candidates for the reserved provider", async () => {
+  const profiles = vi.mocked(listCredentialProfiles);
+  profiles.mockClear().mockReturnValue([account("default").profile] as never);
+  for (const enterprise of [false, true])
+    assert.deepEqual(
+      await pickAccount({
+        model: { provider: "antigravity", modelId: "gemini-fixture" },
+        requiresEnterprise: enterprise,
+        allowDisabledDefault: true,
+      }),
+      {
+        profileId: null,
+        degraded: enterprise ? "no-enterprise-account" : "no-enabled-account",
+      },
+    );
+  assert.equal(profiles.mock.calls.length, 0);
+  profiles.mockReset();
+});
+
 test("applicable benches are hard-filtered despite better usage", () => {
   const benched = {
     ...account("limited", 0, 0),

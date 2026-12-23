@@ -135,6 +135,40 @@ beforeEach(async () => {
   vi.mocked(selectPiModelWithFallback).mockResolvedValue(piModel as never);
 });
 
+test("unavailable helpers refuse before provenance, account lookup, attempts or accounting", async () => {
+  const model = { provider: "antigravity", modelId: "gemini-fixture" };
+  const automatic = request({
+    model,
+    requiresEnterprise: true,
+    sourceSessionIds: ["source"],
+  });
+  delete automatic.credentialProfileId;
+  for (const req of [
+    request({ model }),
+    automatic,
+    request({ model, modelFallback: "none" }),
+  ])
+    await assert.rejects(
+      runOneShot(req),
+      /Antigravity is not available in Pandeck yet/,
+    );
+  for (const spy of [
+    resolveSlotAccount,
+    pickAccount,
+    credentialProfileById,
+    selectPiModelWithFallback,
+    findPiModelExact,
+    runPiOneShot,
+    runClaudeSdkOneShot,
+    observeAccountHealth,
+    reportAccountRunWorking,
+    reportAccountRunFailure,
+    sessionStore.getIncludingDeleted,
+    sessionStore.createInternalUsageSession,
+  ])
+    assert.equal(vi.mocked(spy).mock.calls.length, 0);
+});
+
 test.each(["success", "returned-failure", "thrown-failure"] as const)(
   "health registry errors cannot replace a one-shot %s",
   async (outcome) => {

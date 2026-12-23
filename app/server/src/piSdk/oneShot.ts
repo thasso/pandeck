@@ -10,7 +10,11 @@
  * direct AgentTool adapter, keeps the final answer's streamed text, races a
  * timeout, and disposes the session.
  */
-import { DEFAULT_HELPER_MODEL, type ThinkingLevel } from "@assistant/shared";
+import {
+  DEFAULT_HELPER_MODEL,
+  unavailableHarnessReason,
+  type ThinkingLevel,
+} from "@assistant/shared";
 import type { AgentUsage } from "@assistant/shared/session";
 import { CWD } from "../config.ts";
 import { piAgentDir } from "../credentialProfiles.ts";
@@ -92,6 +96,8 @@ export async function selectPiModelWithFallback(
   settings: { provider: string; modelId: string },
   credentialProfileId: string,
 ): Promise<PiRegistryModel | undefined> {
+  const unavailable = unavailableHarnessReason(undefined, settings.provider);
+  if (unavailable) throw new Error(unavailable);
   const { availableModelsForProfile, findModelForProfile } = await loadPi();
   const configured = await findModelForProfile(
     credentialProfileId,

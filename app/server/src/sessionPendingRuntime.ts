@@ -21,6 +21,8 @@ import {
   accountServesModel,
   clampThinkingLevelForModel,
   harnessForModelProvider,
+  executableHarnessForModelProvider,
+  unavailableHarnessReason,
   isSubscriptionAccountKind,
   samePendingRuntime,
   type ModelOption,
@@ -114,6 +116,7 @@ function modelOption(model: {
   provider: string;
   id: string;
 }): ModelOption | undefined {
+  if (unavailableHarnessReason(undefined, model.provider)) return undefined;
   return pickerModels().find(
     (option) => option.provider === model.provider && option.id === model.id,
   );
@@ -167,6 +170,8 @@ async function crossTargetRefusal(
   model: { provider: string; id: string },
   thinkingLevel: SessionPendingRuntime["thinkingLevel"],
 ): Promise<string | undefined> {
+  const kind = accountKindForModelProvider(model.provider);
+  if (!kind) return unavailableHarnessReason(undefined, model.provider);
   const candidates = listCredentialProfiles().filter(
     (profile) =>
       accountServesModel(profile, model.provider) &&
@@ -184,7 +189,7 @@ async function crossTargetRefusal(
     )
       return undefined;
   }
-  return `No enabled ${row.requiresEnterprise ? "enterprise " : ""}${ACCOUNT_KINDS[accountKindForModelProvider(model.provider)].label} account offers ${modelName(model)}${candidates.length ? " at that effort" : ""}.`;
+  return `No enabled ${row.requiresEnterprise ? "enterprise " : ""}${ACCOUNT_KINDS[kind].label} account offers ${modelName(model)}${candidates.length ? " at that effort" : ""}.`;
 }
 
 function accountServesModelById(id: string, modelProvider: string): boolean {
@@ -299,6 +304,11 @@ async function pendingTarget(
     throw new Error("Only a user session can change its model or account.");
   if (!change.model && !change.thinkingLevel && !change.account)
     throw new Error("Nothing to change.");
+  const unavailable = unavailableHarnessReason(
+    undefined,
+    (change.model ?? row.pendingRuntime?.model)?.provider,
+  );
+  if (unavailable) throw new Error(unavailable);
   const current = await sessionSelection(row);
   if (!current?.model)
     throw new Error("This session has no model to change from yet.");
@@ -591,6 +601,16 @@ export async function applyPendingRuntime(
   const row = sessionStore.get(id);
   const pending = row?.pendingRuntime;
   if (!row || !pending) return undefined;
+  const couldNot = (reason: string, account?: CredentialProfile) =>
+    hold(
+      id,
+      `Couldn't switch to ${targetText(pending, account)}: ${reason.replace(/\.$/, "")}. The change is still pending; change or reset it to continue.`,
+    );
+  const unavailable = unavailableHarnessReason(
+    undefined,
+    pending.model.provider,
+  );
+  if (unavailable) throw couldNot(unavailable);
   const source = boundAccount(row, driver);
   const unchanged = () => {
     if (!samePendingRuntime(sessionStore.get(id)?.pendingRuntime, pending))
@@ -600,11 +620,6 @@ export async function applyPendingRuntime(
       );
   };
   const option = modelOption(pending.model);
-  const couldNot = (reason: string, account?: CredentialProfile) =>
-    hold(
-      id,
-      `Couldn't switch to ${targetText(pending, account)}: ${reason.replace(/\.$/, "")}. The change is still pending; change or reset it to continue.`,
-    );
   if (crossesEngines(row, source, pending.model))
     return applyEngineSwitch(
       row,
@@ -823,6 +838,8 @@ async function applyEngineSwitch(
   const id = row.id;
   const disabled = engineDisabledRefusal(pending.model.provider);
   if (disabled) throw couldNot(disabled);
+  const harness = executableHarnessForModelProvider(pending.model.provider);
+  if (!harness) throw couldNot("No executable harness serves this model");
   if (!modelOption(pending.model))
     throw couldNot(`${pending.model.id} is no longer available`);
   const { target, refusal, named } = await resolveEngineAccount(row, pending);
@@ -837,7 +854,7 @@ async function applyEngineSwitch(
     prepared = await prepareEngineSwitch(
       id,
       {
-        harness: harnessForModelProvider(pending.model.provider),
+        harness,
         model: pending.model,
         thinkingLevel: pending.thinkingLevel,
         credentialProfileId: target.id,
@@ -966,7 +983,9 @@ export async function pendingSwitchHandoffTokens(
   const row = sessionStore.get(sessionId);
   if (!row) throw new Error("Session does not exist or was deleted.");
   const pending = row.pendingRuntime;
-  if (!pending || !crossesEngines(row, boundAccount(row), pending.model))
+  if (!pending) return null;
+  const harness = executableHarnessForModelProvider(pending.model.provider);
+  if (!harness || !crossesEngines(row, boundAccount(row), pending.model))
     return null;
   // The account the switch would pick now; Automatic may have none yet, and
   // the estimate then names the kind's accounts generally.
@@ -974,7 +993,6 @@ export async function pendingSwitchHandoffTokens(
     pending.account.kind === "account"
       ? credentialProfileById(pending.account.id)
       : (await resolveEngineAccount(row, pending)).target;
-  const harness = harnessForModelProvider(pending.model.provider);
   const { bindingSwitchWouldResume } =
     await import("./harnesses/engineSwitch.ts");
   const resumed = await bindingSwitchWouldResume(

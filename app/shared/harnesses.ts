@@ -15,8 +15,8 @@ import {
 import type { BackgroundWorkBackend } from "./protocol.ts";
 
 /**
- * Which engine actually runs a session. Persisted on the session row and fixed
- * for the session's lifetime.
+ * Which engine actually runs a session. Only executable harnesses can own an
+ * engine binding.
  */
 export type Harness = "pi" | "claude-sdk";
 
@@ -25,6 +25,7 @@ export const CLAUDE_SDK_PROVIDER = "claude-sdk";
 
 export interface HarnessDescriptor {
   readonly id: Harness;
+  readonly availability: "executable";
   /**
    * The one picker provider every model of this harness carries, when there is
    * one. pi models keep their upstream provider (`github-copilot`, …).
@@ -59,6 +60,7 @@ export interface HarnessDescriptor {
 export const HARNESSES: Readonly<Record<Harness, HarnessDescriptor>> = {
   pi: {
     id: "pi",
+    availability: "executable",
     backgroundWorkBackends: ["host-process", "server-task"],
     compactionWindow: {
       mapping: "reserve",
@@ -68,6 +70,7 @@ export const HARNESSES: Readonly<Record<Harness, HarnessDescriptor>> = {
   },
   "claude-sdk": {
     id: "claude-sdk",
+    availability: "executable",
     modelProvider: CLAUDE_SDK_PROVIDER,
     defaultModel: { provider: CLAUDE_SDK_PROVIDER, modelId: "sonnet" },
     backgroundWorkBackends: ["claude-query", "server-task"],
@@ -75,6 +78,69 @@ export const HARNESSES: Readonly<Record<Harness, HarnessDescriptor>> = {
     compactionWindow: { mapping: "window", min: 100_000, max: 1_000_000 },
   },
 };
+
+const antigravity = {
+  id: "antigravity",
+  modelProvider: "antigravity",
+  availability: "unavailable",
+  label: "Antigravity",
+  reason: "Antigravity is not available in Pandeck yet.",
+} as const;
+
+type RegisteredHarnessDescriptor = HarnessDescriptor | typeof antigravity;
+export type RegisteredHarness = RegisteredHarnessDescriptor["id"];
+
+export const REGISTERED_HARNESSES = {
+  ...HARNESSES,
+  [antigravity.id]: antigravity,
+} as const;
+
+const registeredHarnesses = new Map<string, RegisteredHarnessDescriptor>(
+  Object.values(REGISTERED_HARNESSES).map((entry) => [entry.id, entry]),
+);
+const harnessByModelProvider = new Map<string, RegisteredHarnessDescriptor>();
+for (const entry of registeredHarnesses.values()) {
+  if (entry.modelProvider !== undefined)
+    harnessByModelProvider.set(entry.modelProvider, entry);
+}
+
+/** Nonthrowing lookup of an untrusted harness id, including unavailable ones. */
+export function registeredHarness(id: string | undefined) {
+  return id === undefined ? undefined : registeredHarnesses.get(id);
+}
+
+function registrationForModelProvider(provider: string | undefined) {
+  return (
+    (provider === undefined
+      ? undefined
+      : harnessByModelProvider.get(provider)) ?? HARNESSES.pi
+  );
+}
+
+/** Fixed picker providers have an owner; any upstream pi provider keeps its id. */
+export function harnessForModelProvider(
+  provider: string | undefined,
+): RegisteredHarness {
+  return registrationForModelProvider(provider).id;
+}
+
+export function executableHarnessForModelProvider(
+  provider: string | undefined,
+): Harness | undefined {
+  const entry = registrationForModelProvider(provider);
+  return entry.availability === "executable" ? entry.id : undefined;
+}
+
+/** Either explicit identity can prohibit a run, even if the pair disagrees. */
+export function unavailableHarnessReason(
+  harness: string | undefined,
+  provider?: string,
+): string | undefined {
+  const entry = registeredHarness(harness);
+  if (entry?.availability === "unavailable") return entry.reason;
+  const owner = registrationForModelProvider(provider);
+  return owner.availability === "unavailable" ? owner.reason : undefined;
+}
 
 /**
  * A model's compaction-window range before any session runs it: its context
@@ -86,8 +152,10 @@ export function modelCompactionWindowRange(model: {
   provider: string;
   contextWindow?: number | undefined;
 }): CompactionWindowRangeResult {
-  const capability =
-    HARNESSES[harnessForModelProvider(model.provider)].compactionWindow;
+  const entry = registrationForModelProvider(model.provider);
+  if (entry.availability === "unavailable")
+    return { unavailable: entry.reason };
+  const capability = entry.compactionWindow;
   if (!capability)
     return { unavailable: "This harness has no compaction window." };
   return compactionWindowRange(capability, {
@@ -105,8 +173,9 @@ export function estimateSpawnCompactionWindow(
   model: { provider: string; contextWindow?: number },
   request: SpawnCompactionWindowRequest,
 ): (CompactionWindowEstimate & { estimated?: true }) | { refused: string } {
-  const capability =
-    HARNESSES[harnessForModelProvider(model.provider)].compactionWindow;
+  const entry = registrationForModelProvider(model.provider);
+  if (entry.availability === "unavailable") return { refused: entry.reason };
+  const capability = entry.compactionWindow;
   if (!capability) return { refused: "This harness has no compaction window." };
   const decision = spawnCompactionWindow(
     modelCompactionWindowRange(model),
@@ -131,26 +200,14 @@ export function isHarness(value: string): value is Harness {
   return Object.hasOwn(HARNESSES, value);
 }
 
-const harnessByModelProvider = new Map<string, Harness>();
-for (const { id, modelProvider } of Object.values(HARNESSES)) {
-  if (modelProvider !== undefined)
-    harnessByModelProvider.set(modelProvider, id);
-}
-
-/** Fixed picker providers have an owner; any upstream pi provider keeps its id. */
-export function harnessForModelProvider(provider: string | undefined): Harness {
-  if (provider === undefined) return "pi";
-  return harnessByModelProvider.get(provider) ?? "pi";
-}
-
 export function backgroundWorkBackendsForHarness(
-  harness: Harness,
+  harness: RegisteredHarness,
 ): readonly BackgroundWorkBackend[] {
-  return HARNESSES[harness].backgroundWorkBackends;
+  return isHarness(harness) ? HARNESSES[harness].backgroundWorkBackends : [];
 }
 
 export function harnessSupportsBackgroundWorkBackend(
-  harness: Harness,
+  harness: RegisteredHarness,
   backend: BackgroundWorkBackend,
 ): boolean {
   return backgroundWorkBackendsForHarness(harness).includes(backend);
