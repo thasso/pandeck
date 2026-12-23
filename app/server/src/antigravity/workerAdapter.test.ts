@@ -16,7 +16,13 @@ import type {
 import { SessionLogStore } from "../session/log/store.ts";
 import { SessionBusyError } from "../session/runtime/errors.ts";
 import type { RuntimeEvent } from "../session/runtime/events.ts";
-import type { PromptDeliveryReceipt } from "../session/runtime/promptDelivery.ts";
+import {
+  setHumanPromptHook,
+  setSessionIdleHook,
+  subscribeSessionRunStarted,
+  subscribeSessionUserEntry,
+} from "../session/runtime/liveSession.ts";
+import { PromptDeliveryReceipt } from "../session/runtime/promptDelivery.ts";
 import { SessionRuntime } from "../session/runtime/runtime.ts";
 import { deferred } from "../test/deferred.ts";
 import { startWorker } from "../worker/worker.ts";
@@ -1102,6 +1108,325 @@ test("an undelivered terminal answer cannot replace the aborted handoff", async 
   ]);
   expect(log()[2]).not.toHaveProperty("usage");
   expect(link.worker.engines()).toBe(0);
+});
+
+test.each([
+  ["ordinary", "end", "running", true],
+  ["ordinary", "end", "running", false],
+  ["max_tokens", "error", "running", true],
+  ["cancelled", "aborted", "running", true],
+  ["deny", "error", "running", true],
+  ["ordinary", "end", "started", true],
+] as const)(
+  "F002: prior %s (%s) cannot answer a prompt closed at %s (nested=%s)",
+  async (text, stopReason, edge, nested) => {
+    const r = await local();
+    const link = wire(r.factory);
+    const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+    const { runtime, session, log } = runtimeOn(adapter);
+    let starts = 0;
+    let running = 0;
+    let second: PromptDeliveryReceipt | undefined;
+    const send = () => {
+      second = runtime.prompt(APP_ID, "never sent");
+    };
+    session.subscribeRuns((event) => {
+      if (event.type === "started" && ++starts === 2 && edge === "started")
+        runtime.closeForTeardown(APP_ID);
+    });
+    runtime.openSessionStream(APP_ID, (event) => {
+      if (event.type !== "runStateChanged") return;
+      if (event.runState === "running") {
+        if (++running === 2 && edge === "running")
+          runtime.closeForTeardown(APP_ID);
+      } else if (running === 1 && nested && !second) send();
+    });
+    const first = runtime.prompt(APP_ID, text);
+    if (stopReason === "error")
+      await expect(first).rejects.toThrow(
+        text === "deny"
+          ? "Antigravity returned no reply text."
+          : "Antigravity did not complete the reply.",
+      );
+    else await first;
+    if (!nested) send();
+    await second;
+    await runtime.releaseHarness(APP_ID);
+    expect(await r.view.status()).toBe("connected");
+    expect(
+      r.trace().filter((row) => row.method === "session/prompt"),
+    ).toMatchObject([{ params: { prompt: [{ type: "text", text }] } }]);
+    expect(first.runId).toBeTruthy();
+    expect(second?.runId).toBeTruthy();
+    expect(second?.runId).not.toBe(first.runId);
+    const messages = log().flatMap((row) =>
+      row.type === "message"
+        ? [
+            {
+              role: row.role,
+              content: row.content,
+              usage: row.role === "assistant" ? row.usage : undefined,
+            },
+          ]
+        : [],
+    );
+    const user = (input: string) => ({
+      role: "user",
+      content: [{ type: "text", text: input }],
+      usage: undefined,
+    });
+    const reply =
+      text === "deny"
+        ? []
+        : [
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: text === "ordinary" ? "🪶 β!" : "partial",
+                },
+              ],
+              usage:
+                text === "ordinary"
+                  ? {
+                      inputTokens: 7,
+                      outputTokens: 2,
+                      cacheReadTokens: 0,
+                      cacheCreationTokens: 1,
+                    }
+                  : undefined,
+            },
+          ];
+    expect({ first: first.outcome, second: second?.outcome, messages }).toEqual(
+      {
+        first: { runId: first.runId, stopReason, abortRequested: false },
+        second: {
+          runId: second?.runId,
+          stopReason: "aborted",
+          abortRequested: true,
+        },
+        messages: [user(text), ...reply, user("never sent")],
+      },
+    );
+    expect(second).toMatchObject({ provider: "not-called", exposure: "none" });
+    expect(
+      log().map((row) =>
+        row.type === "message"
+          ? row.role
+          : [row.type, "runId" in row ? row.runId : undefined],
+      ),
+    ).toEqual([
+      ["run.started", first.runId],
+      "user",
+      ...(text === "deny" ? [] : ["assistant"]),
+      [stopReason === "aborted" ? "run.aborted" : "run.ended", first.runId],
+      ["run.started", second?.runId],
+      "user",
+      ["run.aborted", second?.runId],
+    ]);
+  },
+);
+
+test.each([
+  ["local started", "release"],
+  ["global started", "dispose"],
+  ["visible user", "dispose"],
+  ["global user", "release"],
+  ["human prompt hook", "dispose"],
+  ["receipt append", "release"],
+  ["running", "release"],
+] as const)(
+  "F003: %s can close during admission before %s",
+  async (edge, mode) => {
+    const r = await local();
+    const link = wire(r.factory);
+    const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+    const { runtime, session, log } = runtimeOn(adapter);
+    const close = vi.fn(() => {
+      if (mode === "release") runtime.closeForTeardown(APP_ID);
+      return mode === "dispose" ? runtime.disposeSession(APP_ID) : undefined;
+    });
+    let disposing: Promise<void> | undefined;
+    let admitted: ReturnType<typeof log> | undefined;
+    const stop = () => {
+      admitted = log().slice();
+      disposing = close();
+    };
+    const userNotice = vi.fn();
+    cleanup.push(
+      subscribeSessionUserEntry((id) => {
+        if (id === APP_ID) userNotice();
+      }),
+    );
+    const idle = vi.fn();
+    setSessionIdleHook(idle);
+    cleanup.push(() => setSessionIdleHook(undefined));
+    if (edge === "local started")
+      session.subscribeRuns((event) => {
+        if (event.type === "started") stop();
+      });
+    if (edge === "global started")
+      cleanup.push(
+        subscribeSessionRunStarted((id) => {
+          if (id === APP_ID) stop();
+        }),
+      );
+    if (edge === "global user")
+      cleanup.push(
+        subscribeSessionUserEntry((id) => {
+          if (id === APP_ID) stop();
+        }),
+      );
+    if (edge === "human prompt hook") {
+      setHumanPromptHook(stop);
+      cleanup.push(() => setHumanPromptHook(undefined));
+    }
+    runtime.openSessionStream(APP_ID, (event) => {
+      if (
+        (edge === "visible user" &&
+          event.type === "entryAppended" &&
+          event.entry.role === "user") ||
+        (edge === "running" &&
+          event.type === "runStateChanged" &&
+          event.runState === "running")
+      )
+        stop();
+    });
+    const states: string[] = [];
+    runtime.openSessionStream(APP_ID, (event) => {
+      if (event.type === "runStateChanged") states.push(event.runState);
+    });
+    const events: string[] = [];
+    const receipt = new PromptDeliveryReceipt((opened) => {
+      if (edge === "receipt append")
+        opened.observe((event) => {
+          if (event.type === "appended") stop();
+        });
+      opened.observe((event) => events.push(event.type));
+      return runtime.deliverPrompt(APP_ID, "never sent", {}, opened);
+    });
+    await receipt;
+    const running = session.isRunning;
+    await disposing;
+    await runtime.releaseHarness(APP_ID);
+    expect(await r.view.status()).toBe("connected");
+    expect(r.trace().filter((row) => row.method === "session/prompt")).toEqual(
+      [],
+    );
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(userNotice).toHaveBeenCalledTimes(1);
+    expect(admitted).toMatchObject([
+      { type: "run.started", runId: receipt.runId },
+      { type: "message", role: "user", id: receipt.append?.entryId },
+    ]);
+    expect(idle).not.toHaveBeenCalled();
+    expect({
+      running,
+      outcome: receipt.outcome,
+      order: log().map((row) => (row.type === "message" ? row.role : row.type)),
+    }).toEqual({
+      running: false,
+      outcome: {
+        runId: receipt.runId,
+        stopReason: "aborted",
+        abortRequested: true,
+      },
+      order: ["run.started", "user", "run.aborted"],
+    });
+    expect(receipt).toMatchObject({ provider: "not-called", exposure: "none" });
+    expect(receipt.runId).toBeTruthy();
+    expect(log()).toMatchObject([
+      { type: "run.started", runId: receipt.runId },
+      {
+        type: "message",
+        role: "user",
+        id: receipt.append?.entryId,
+        content: [{ type: "text", text: "never sent" }],
+      },
+      { type: "run.aborted", runId: receipt.runId },
+    ]);
+    expect(events).toEqual(["appended", "run-ended", "settled"]);
+    expect(states).toEqual(edge === "running" ? ["idle"] : []);
+  },
+);
+
+test("F003: an append hook failure does not consume another prompt's admission", async () => {
+  const r = await local();
+  const link = wire(r.factory);
+  const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+  const { runtime, session, log } = runtimeOn(adapter);
+  let duplicate: PromptDeliveryReceipt | undefined;
+  let nested: PromptDeliveryReceipt | undefined;
+  let nestedResult: Promise<unknown> | undefined;
+  const off = session.subscribeRuns((event) => {
+    if (event.type !== "started") return;
+    off();
+    duplicate = runtime.prompt(APP_ID, "duplicate", { clientRequestId: "one" });
+    nested = runtime.prompt(APP_ID, "nested", { clientRequestId: "two" });
+    nestedResult = nested.catch((error: unknown) => error);
+  });
+  cleanup.push(() => setHumanPromptHook(undefined));
+  setHumanPromptHook(() => {
+    throw new Error("fixture human prompt hook failed");
+  });
+  const failed = runtime.prompt(APP_ID, "recorded", { clientRequestId: "one" });
+  await expect(failed).rejects.toThrow("fixture human prompt hook failed");
+  expect(failed).toMatchObject({
+    provider: "not-called",
+    exposure: "none",
+    outcome: {
+      runId: failed.runId,
+      stopReason: "error",
+      abortRequested: false,
+    },
+    append: { runId: failed.runId },
+  });
+  await duplicate;
+  expect(duplicate).toMatchObject({ duplicate: true, provider: "not-called" });
+  expect(await nestedResult).toBeInstanceOf(SessionBusyError);
+  expect(nested).toMatchObject({
+    refusedBeforeAppend: true,
+    provider: "not-called",
+  });
+  expect(session.isRunning).toBe(false);
+  setHumanPromptHook(undefined);
+  const next = runtime.prompt(APP_ID, "ordinary", { clientRequestId: "two" });
+  await next;
+  await runtime.releaseHarness(APP_ID);
+  expect(next).toMatchObject({
+    provider: "called",
+    exposure: "accepted",
+    outcome: { stopReason: "end" },
+  });
+  expect(next.runId).not.toBe(failed.runId);
+  expect(
+    r.trace().filter((row) => row.method === "session/prompt"),
+  ).toMatchObject([
+    { params: { prompt: [{ type: "text", text: "ordinary" }] } },
+  ]);
+  expect(log()).toMatchObject([
+    { type: "run.started", runId: failed.runId },
+    {
+      type: "message",
+      role: "user",
+      content: [{ type: "text", text: "recorded" }],
+    },
+    { type: "run.ended", runId: failed.runId },
+    { type: "run.started", runId: next.runId },
+    {
+      type: "message",
+      role: "user",
+      content: [{ type: "text", text: "ordinary" }],
+    },
+    {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "🪶 β!" }],
+      usage: { outputTokens: 2 },
+    },
+    { type: "run.ended", runId: next.runId },
+  ]);
 });
 
 test.each([

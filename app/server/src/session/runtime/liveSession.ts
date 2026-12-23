@@ -255,8 +255,10 @@ function emitRunStarted(
   runId: string,
   modelProvider: string | undefined,
   modelId: string | undefined,
+  stillOpen?: () => boolean,
 ): void {
   for (const listener of runStartedListeners) {
+    if (stillOpen && !stillOpen()) break;
     try {
       listener(sessionId, runId, modelProvider, modelId);
     } catch {
@@ -436,6 +438,8 @@ export class LiveRuntimeSession {
 
   private emitRun(event: SessionRunEvent): void {
     for (const listener of this.runSubscribers) {
+      if (event.type === "started" && this.admittingPrompt && this.tornDown)
+        break;
       try {
         listener(event);
       } catch {
@@ -561,6 +565,8 @@ export class LiveRuntimeSession {
     | undefined;
   /** Idempotency: request ids accepted by THIS live session (checked before the busy gate). */
   private readonly handledRequestIds = new Set<string>();
+  /** An opting-in prompt owns admission, but has not reached the adapter. */
+  private admittingPrompt = false;
   private unsubscribeAdapter: () => void;
   private config: SessionConfig = {};
   private availableModels: SessionConfigModel[] | undefined;
@@ -608,7 +614,11 @@ export class LiveRuntimeSession {
   private turnProviderRun: ProviderRunId | undefined;
   /** An opted-in adapter can hand this same completion back during teardown. */
   private completedAssistantStream: string | undefined;
-  private teardownAnswer: { runId: string; result: AgentRunResult } | undefined;
+  /** Sealed answers for prompts still awaiting settlement, keyed by app run. */
+  private readonly teardownAnswers = new Map<
+    string,
+    AgentRunResult | undefined
+  >();
   /** The newest provider run known to be over; nothing at or below it is open. */
   private lastClosedProviderRun: ProviderRunId = 0;
   /** An abort was asked of the open turn: how it ends is the abort's doing. */
@@ -690,7 +700,7 @@ export class LiveRuntimeSession {
     if (!isDetachedAdapter(detached))
       throw new Error("Only a detached adapter can replace an open harness.");
     if (this.isDetached) return;
-    if (this.isRunning)
+    if (this.isRunning || this.admittingPrompt)
       throw new Error(
         `Session ${this.sessionId} is running; its harness cannot leave it.`,
       );
@@ -736,6 +746,16 @@ export class LiveRuntimeSession {
     if (this.turnOpen) return;
     // A failure nothing could store yet gets another attempt.
     this.retryUnrecordedFailures();
+    this.openTurn(origin, continuation);
+    this.turnEngine = this.adapter.runEngine?.();
+    this.publishTurnStarted();
+    this.appendTurnStarted(this.turnRunId!);
+  }
+
+  private openTurn(
+    origin: PromptOrigin | undefined,
+    continuation: boolean,
+  ): string {
     this.turnProviderRun = undefined;
     this.completedAssistantStream = undefined;
     this.abortRequested = false;
@@ -745,22 +765,33 @@ export class LiveRuntimeSession {
     this.turnContinuation = continuation;
     this.turnOrigin = origin;
     this.turnOpen = true;
-    this.turnRunId = randomUUID();
-    this.turnEngine = this.adapter.runEngine?.();
+    return (this.turnRunId = randomUUID());
+  }
+
+  private publishTurnStarted(): void {
+    const runId = this.turnRunId!;
+    const stillOpen = this.admittingPrompt
+      ? () => !this.tornDown && this.openRunId() === runId
+      : undefined;
     emitRunStarted(
       this.sessionId,
-      this.turnRunId,
+      runId,
       this.adapter.modelProvider?.(),
       this.adapter.modelId?.(),
+      stillOpen,
     );
+    if (stillOpen && !stillOpen()) return;
     this.emitRun({
       type: "started",
-      runId: this.turnRunId,
+      runId: this.turnRunId!,
       modelProvider: this.adapter.modelProvider?.(),
     });
+  }
+
+  private appendTurnStarted(runId: string): void {
     this.log.append({
       type: "run.started",
-      runId: this.turnRunId,
+      runId,
       ...(this.turnEngine ? { engine: this.turnEngine } : {}),
     });
   }
@@ -797,6 +828,8 @@ export class LiveRuntimeSession {
     const runId = this.turnRunId;
     this.turnRunId = undefined;
     if (!runId) return;
+    if (this.adapter.prepareForTeardown && this.turnProviderRun !== undefined)
+      this.lastClosedProviderRun = this.turnProviderRun;
     this.retryUnrecordedFailures();
     const outcome: RunOutcome = {
       runId,
@@ -1027,15 +1060,20 @@ export class LiveRuntimeSession {
     options: RuntimePromptOptions,
     receipt: PromptDeliveryReceipt,
   ): Promise<void> {
+    let admissionOutcome: RunOutcome | undefined;
     const unsubscribe = subscribeSessionRunEnded((sessionId, outcome) => {
       if (sessionId !== this.sessionId || outcome.runId !== receipt.runId)
         return;
-      receipt.runEnded(outcome);
+      // A reentrant close already knows the run, but its receipt should
+      // publish the append first, even to observers later in the fan-out.
+      if (this.admittingPrompt) admissionOutcome = outcome;
+      else receipt.runEnded(outcome);
       unsubscribe();
     });
     try {
       await this.performPrompt(text, options, receipt);
     } finally {
+      if (admissionOutcome) receipt.runEnded(admissionOutcome);
       if (!receipt.runId || receipt.outcome) unsubscribe();
     }
   }
@@ -1064,7 +1102,7 @@ export class LiveRuntimeSession {
       this.runState === "running" &&
       options.steer === true &&
       this.adapter.capabilities.steer === true;
-    if (this.runState === "running" && !steering)
+    if (this.admittingPrompt || (this.runState === "running" && !steering))
       throw new SessionBusyError(this.sessionId);
     // "Steer or nothing" with no turn to steer is nothing — never a fresh turn.
     // The caller sampled a running session a moment ago; this is the same race
@@ -1270,36 +1308,44 @@ export class LiveRuntimeSession {
     // The durable app log + client projection get ONLY the clean human text;
     // model-only memory and structured context are prepended only to provider
     // input so the visible transcript never presents them as user-authored.
-    this.beginTurn(turnOrigin, options.continuation === true);
-    // The run this prompt belongs to. A late result of it must neither fail
-    // nor close a turn that opened after it.
-    const ownRunId = this.turnRunId;
-    if (options.continuation) receipt.runId = ownRunId;
-    let entryId: string;
-    try {
-      entryId = options.continuation
-        ? ""
-        : this.appendUserEntry(text, options, steering ? "steer" : undefined);
-    } catch (error) {
-      // The entry may be on disk already — the append persists it before its
-      // own bookkeeping — but the provider never got it: this prompt's run
-      // ends here, failed, rather than stay open for the next prompt to join.
-      if (!steering) {
-        try {
-          this.endTurn("error", ownRunId);
-        } catch {
-          /* the log refusing again leaves the bracket for boot to see */
-        }
+    const atomicAdmission = !steering && !!this.adapter.prepareForTeardown;
+    // A late result must neither fail nor close a turn opened after this one.
+    let ownRunId: string | undefined;
+    let entryId = "";
+    if (atomicAdmission) {
+      this.admittingPrompt = true;
+      try {
+        ownRunId = this.admitTeardownAwarePrompt(
+          text,
+          options,
+          turnOrigin,
+          receipt,
+        );
+        if (!this.tornDown) this.setRunning(true);
+      } finally {
+        this.admittingPrompt = false;
       }
-      throw error;
+      if (this.tornDown) return;
+    } else {
+      this.beginTurn(turnOrigin, options.continuation === true);
+      ownRunId = this.turnRunId;
+      if (options.continuation) receipt.runId = ownRunId;
+      try {
+        entryId = options.continuation
+          ? ""
+          : this.appendUserEntry(text, options, steering ? "steer" : undefined);
+      } catch (error) {
+        if (!steering) this.failPromptAppend(ownRunId);
+        throw error;
+      }
+      if (entryId)
+        receipt.appended({
+          entryId,
+          runId: steering ? this.openRunId() : ownRunId,
+          accepted: !steering,
+          joined: steering,
+        });
     }
-    if (entryId)
-      receipt.appended({
-        entryId,
-        runId: steering ? this.openRunId() : ownRunId,
-        accepted: !steering,
-        joined: steering,
-      });
 
     if (steering) {
       // Only a steering prompt the provider TOOK belongs to the running turn:
@@ -1339,15 +1385,16 @@ export class LiveRuntimeSession {
 
     // The turn's own prompt. A provider that refuses it throws below and no scan
     // ever arrives for this turn, so claiming it here cannot mis-bind anything.
-    if (entryId) this.turnPromptEntryIds.add(entryId);
-    // Recovery may defer this run's final outcome until its continuation ends.
-    this.setRunning(true);
-    // A synchronous running-state observer may have closed admission already.
-    if (this.tornDown && this.adapter.prepareForTeardown) return;
+    if (!atomicAdmission) {
+      if (entryId) this.turnPromptEntryIds.add(entryId);
+      this.setRunning(true);
+    }
     // How this prompt saw its run end; a throw is a failed run.
     let settled: RunOutcome["stopReason"] = "error";
     let thrown: unknown;
     let didThrow = false;
+    if (atomicAdmission && ownRunId !== undefined)
+      this.teardownAnswers.set(ownRunId, undefined);
     try {
       let result: AgentRunResult;
       try {
@@ -1363,9 +1410,8 @@ export class LiveRuntimeSession {
           }),
           tornDown,
         );
-        const answer = this.teardownAnswer;
-        if (result === tornDown && answer?.runId === ownRunId && answer)
-          result = answer.result;
+        if (result === tornDown && ownRunId !== undefined)
+          result = this.teardownAnswers.get(ownRunId) ?? result;
       } catch (error) {
         // The prompt is already in the log, so a harness that throws instead
         // of answering ended this turn as surely as a failed run does.
@@ -1393,6 +1439,7 @@ export class LiveRuntimeSession {
       didThrow = true;
       thrown = error;
     } finally {
+      if (ownRunId !== undefined) this.teardownAnswers.delete(ownRunId);
       // A no-op when the completion event already closed the run; otherwise
       // the adapter's own answer is how it ended.
       this.endTurn(settled, ownRunId);
@@ -1421,11 +1468,70 @@ export class LiveRuntimeSession {
       throw thrown instanceof Error ? thrown : new Error(String(thrown));
   }
 
+  private failPromptAppend(runId: string | undefined): void {
+    // The entry may already be durable even if its bookkeeping threw. Bracket
+    // it as failed rather than letting the next prompt join its open run.
+    try {
+      this.endTurn("error", runId);
+    } catch {
+      /* the log refusing again leaves the bracket for boot to see */
+    }
+  }
+
+  private admitTeardownAwarePrompt(
+    text: string,
+    options: RuntimePromptOptions,
+    origin: PromptOrigin | undefined,
+    receipt: PromptDeliveryReceipt,
+  ): string | undefined {
+    this.retryUnrecordedFailures();
+    const engine = this.adapter.runEngine?.();
+    if (this.tornDown) return;
+    const runId = this.openTurn(origin, options.continuation === true);
+    this.turnEngine = engine;
+    receipt.runId = runId;
+    try {
+      // Commit the bracket and the clean user text before any start or user
+      // observer can close the run, dispose the session or evict the log.
+      this.appendTurnStarted(runId);
+      const user = options.continuation
+        ? undefined
+        : this.writeUserEntry(text, options);
+      if (user) this.turnPromptEntryIds.add(user.id);
+      try {
+        this.publishTurnStarted();
+        if (user) this.publishUserEntry(user, options);
+      } finally {
+        if (user)
+          receipt.appended({
+            entryId: user.id,
+            runId,
+            accepted: true,
+            joined: false,
+          });
+      }
+      return runId;
+    } catch (error) {
+      this.failPromptAppend(runId);
+      throw error;
+    }
+  }
+
   private appendUserEntry(
     text: string,
     options: RuntimePromptOptions,
     delivery?: PromptDelivery,
   ): string {
+    const user = this.writeUserEntry(text, options, delivery);
+    this.publishUserEntry(user, options);
+    return user.id;
+  }
+
+  private writeUserEntry(
+    text: string,
+    options: RuntimePromptOptions,
+    delivery?: PromptDelivery,
+  ): ConversationRawEntry {
     const { clientRequestId, origin } = options;
     // Attachments are recorded as content blocks on the durable user entry ONLY
     // when the adapter forwards them to the model, so the durable entry never
@@ -1448,7 +1554,7 @@ export class LiveRuntimeSession {
     }
     if (content.length === 0) content.push({ type: "text", text });
 
-    const userRaw = this.log.append({
+    return this.log.append({
       type: "message",
       role: "user",
       origin: origin ?? { kind: "human" },
@@ -1461,7 +1567,13 @@ export class LiveRuntimeSession {
       content,
       ...(clientRequestId ? { clientRequestId } : {}),
     } as LogEntryDraft) as ConversationRawEntry;
+  }
 
+  private publishUserEntry(
+    userRaw: ConversationRawEntry,
+    options: RuntimePromptOptions,
+  ): void {
+    const { clientRequestId, origin } = options;
     // Hidden prompts are kept durably for replay/fork/provenance but omitted from
     // the client timeline delta; snapshots also skip them during display mapping.
     if (!options.hidden)
@@ -1476,7 +1588,6 @@ export class LiveRuntimeSession {
     this.noteTurnOrigin(promptOrigin, options.hidden === true);
     if (promptOrigin.kind === "human") humanPromptHook?.(this.sessionId);
     emitUserEntry(this.sessionId);
-    return userRaw.id;
   }
 
   /** Mark the next assistant entry as provider-initiated without inventing a user row. */
@@ -1696,7 +1807,10 @@ export class LiveRuntimeSession {
         // A straggler of a run that is already over neither fails nor ends
         // the turn open now.
         if (this.isStaleRun(event.run, event.unowned)) return;
-        if (event.run !== undefined)
+        // A callback in failure or status delivery can still close THIS run.
+        // Its handoff is live until the transcript bracket actually closes.
+        if (teardownAware) this.turnProviderRun ??= event.run;
+        else if (event.run !== undefined)
           this.lastClosedProviderRun = Math.max(
             this.lastClosedProviderRun,
             event.run,
@@ -1730,6 +1844,7 @@ export class LiveRuntimeSession {
         const origin = this.turnOrigin;
         const engine = this.turnEngine;
         const completedRunId = this.turnRunId;
+        this.rememberTeardownAnswer(event, event.stopReason);
         this.endTurn(
           event.stopReason,
           undefined,
@@ -1970,11 +2085,13 @@ export class LiveRuntimeSession {
 
   /** Best-effort outward delivery — a throwing subscriber is isolated and never corrupts state. */
   private deliver(event: RuntimeEvent): void {
-    const streaming =
-      event.type === "messageStarted" || event.type === "messageDelta";
+    const liveEdge =
+      event.type === "messageStarted" ||
+      event.type === "messageDelta" ||
+      (event.type === "runStateChanged" && event.runState === "running");
     for (const listener of this.subscribers) {
-      // An earlier subscriber may have closed and replaced this stream.
-      if (streaming && this.tornDown && this.adapter.prepareForTeardown) break;
+      // An earlier subscriber may have closed the stream or run.
+      if (liveEdge && this.tornDown && this.adapter.prepareForTeardown) break;
       try {
         listener(event);
       } catch {
@@ -2069,7 +2186,18 @@ export class LiveRuntimeSession {
       // A broken handoff cannot keep the turn or its waiters open.
     }
     if (this.turnOpen) {
-      const { assistant, terminal } = handoff ?? {};
+      const { assistant, terminal } =
+        !this.admittingPrompt &&
+        !this.isStaleRun(
+          handoff?.assistant?.run,
+          handoff?.assistant?.unowned,
+        ) &&
+        !this.isStaleRun(handoff?.terminal?.run, handoff?.terminal?.unowned) &&
+        (handoff?.assistant?.run === undefined ||
+          handoff.terminal?.run === undefined ||
+          handoff.assistant.run === handoff.terminal.run)
+          ? (handoff ?? {})
+          : {};
       if (
         terminal?.stopReason === "error" &&
         !terminal.abortRequested &&
@@ -2093,20 +2221,7 @@ export class LiveRuntimeSession {
       const stopReason = this.turnFailed
         ? "error"
         : (terminal?.stopReason ?? "aborted");
-      if (terminal && this.turnRunId) {
-        this.teardownAnswer = {
-          runId: this.turnRunId,
-          result: {
-            stopReason,
-            ...(terminal.errorMessage !== undefined
-              ? { errorMessage: terminal.errorMessage }
-              : {}),
-            ...(terminal.failure !== undefined
-              ? { failure: terminal.failure }
-              : {}),
-          },
-        };
-      }
+      if (terminal) this.rememberTeardownAnswer(terminal, stopReason);
       this.streaming.clear();
       this.endTurn(
         stopReason,
@@ -2137,6 +2252,23 @@ export class LiveRuntimeSession {
     }
     for (const wake of [...this.teardownWaiters]) wake();
     this.teardownWaiters.clear();
+  }
+
+  private rememberTeardownAnswer(
+    terminal: Extract<AdapterEvent, { type: "runCompleted" }>,
+    stopReason: AgentRunResult["stopReason"],
+  ): void {
+    const runId = this.openRunId();
+    if (runId === undefined || !this.teardownAnswers.has(runId)) return;
+    // Idle listeners can tear down a later turn before this prompt resolves.
+    // The stand-in answer must not erase a result the runtime already closed.
+    this.teardownAnswers.set(runId, {
+      stopReason,
+      ...(terminal.errorMessage !== undefined
+        ? { errorMessage: terminal.errorMessage }
+        : {}),
+      ...(terminal.failure !== undefined ? { failure: terminal.failure } : {}),
+    });
   }
 
   /** `work`'s answer, or `onTeardown` if the session is torn down first. */
