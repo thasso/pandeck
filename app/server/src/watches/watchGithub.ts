@@ -72,6 +72,13 @@
  * that no longer needs it or is no longer current neither keeps it going
  * nor ends it for a waiter that does. A review request check that needs no
  * teams never reads it.
+ *
+ * A GitHub Actions workflow run (`actionsRun`) is one REST core read under
+ * the same rules, needing no pull request: guarded at each send with the
+ * core budget and the caller's demand, checked against the proven login,
+ * answered only by that run in that repository and, with pins, only by that
+ * exact run and repository node. Nothing is shared or kept; grouping
+ * consumers of one run is the caller's.
  */
 import {
   GITHUB_API_BASE,
@@ -85,6 +92,7 @@ import {
   type GithubApiConfig,
 } from "../githubClient.ts";
 import {
+  githubActionsRun,
   githubCommitCiEvidence,
   githubIssueComments,
   githubIssueState,
@@ -99,6 +107,14 @@ import {
   githubTeamMembership,
   githubUserAccountId,
 } from "../gitHosting.ts";
+import {
+  GithubActionsRunRefusal,
+  isGithubActionsRunId,
+  isGithubActionsRunPins,
+  isSameGithubActionsRun,
+  type GithubActionsRunEvidence,
+  type GithubActionsRunPins,
+} from "../githubActionsRunEvidence.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
 import {
   GithubIssueRefusal,
@@ -272,6 +288,13 @@ const MESSAGES = {
     "Your account belongs to more teams than a Watch can check (at most 99). Choose Me to watch only requests for you.",
   teamDenied:
     "GitHub didn't let the connected account list its teams. Choose Me to watch only requests for you.",
+  invalidRun: "The GitHub Actions run locator isn't valid.",
+  runEvidence:
+    "GitHub returned an incomplete or inconsistent answer for this workflow run.",
+  runNotFound:
+    "GitHub couldn't find the workflow run, or it isn't visible to the connected account.",
+  runReplaced:
+    "This run ID no longer names the workflow run the Watch was created for. Create a new Watch.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -538,6 +561,26 @@ interface WatchGithub {
   teamMembership(
     options?: WatchGithubReadOptions,
   ): Promise<GithubTeamMembership>;
+  /**
+   * One GitHub Actions workflow run of this repository by `runId`
+   * (`isGithubActionsRunId`): a single REST core
+   * `GET /repos/{owner}/{repo}/actions/runs/{run_id}` (`githubActionsRun`),
+   * refused before any send once the batch is not current or `demand`
+   * throws, and guarded at each send (and busy retry) with the core budget
+   * and `demand`. Never shared or kept: each call reads anew. With `pins`
+   * (`isGithubActionsRunPins`), only that exact run node in that exact
+   * repository counts (`runReplaced` otherwise); a malformed ID or pins is
+   * `invalidRun` before any send. A run GitHub does not show fails as
+   * `runNotFound`; any answer that does not prove this run's identity and
+   * completion, an unknown status included, as `runEvidence`: it never
+   * advances or retargets anything. A fresh copy, never shown as is;
+   * current when it resolves, assert again synchronously before any effect.
+   */
+  actionsRun(
+    runId: number,
+    pins?: GithubActionsRunPins,
+    options?: WatchGithubReadOptions,
+  ): Promise<GithubActionsRunEvidence>;
 }
 
 /** How one issue comment list is guarded and what it reports on the way. */
@@ -741,7 +784,8 @@ type WatchGithubRead =
   | "issueComments"
   | "repository"
   | "reviewRequests"
-  | "teams";
+  | "teams"
+  | "run";
 
 /** The GraphQL reads; every other read is REST core. */
 const isGraphqlRead = (what: WatchGithubRead): boolean =>
@@ -764,6 +808,14 @@ function classify(
   if (signal?.aborted) return new WatchGithubError("aborted");
   if (err instanceof GithubLifecycleRefusal)
     return new WatchGithubError(err.kind);
+  if (err instanceof GithubActionsRunRefusal)
+    return new WatchGithubError(
+      err.kind === "account"
+        ? "account"
+        : err.kind === "locator"
+          ? "invalidRun"
+          : "runEvidence",
+    );
   if (err instanceof GithubCiRefusal)
     return new WatchGithubError(
       err.kind === "account" ? "account" : "ciEvidence",
@@ -882,8 +934,12 @@ function classify(
   if (err instanceof GithubPrincipalChanged)
     return new WatchGithubError("account");
   // The review comment route is newer than some edges; an edge refusing a
-  // discussion read is answered the same way, never by another route.
-  if ((what === "comments" || graphql) && isGithubGatewayNotAllowed(err))
+  // discussion or workflow run read is answered the same way, never by
+  // another route.
+  if (
+    (what === "comments" || what === "run" || graphql) &&
+    isGithubGatewayNotAllowed(err)
+  )
     return new WatchGithubError("unsupported");
   if (err instanceof SyntaxError)
     return new WatchGithubError(
@@ -909,7 +965,9 @@ function classify(
                           ? "reviewRequestEvidence"
                           : what === "teams"
                             ? "teamEvidence"
-                            : "identity",
+                            : what === "run"
+                              ? "runEvidence"
+                              : "identity",
     );
   if (err instanceof GithubHttpError) {
     // The answer's own whole-zero remainder is a throttle even with no usable
@@ -928,6 +986,8 @@ function classify(
       (what === "pull" || what === "reviews" || what === "comments")
     )
       return new WatchGithubError("notFound");
+    if (err.status === 404 && what === "run")
+      return new WatchGithubError("runNotFound");
     // GitHub answers an unknown commit with 422 ("No commit found").
     if ((err.status === 404 || err.status === 422) && what === "checks")
       return new WatchGithubError("commitNotFound");
@@ -1692,6 +1752,41 @@ export function watchGithubBatch(
           }
           assertCurrent();
           return membership;
+        },
+        async actionsRun(runId, pins, readOptions = {}) {
+          if (
+            !isGithubActionsRunId(runId) ||
+            (pins !== undefined && !isGithubActionsRunPins(pins))
+          )
+            throw new WatchGithubError("invalidRun");
+          const { demand } = readOptions;
+          // Refuse before any send, as for a pull request read.
+          assertCurrent();
+          demand?.();
+          let run: GithubActionsRunEvidence;
+          try {
+            run = await dispatch(
+              pinned,
+              assertCurrent,
+              "run",
+              (guard) =>
+                githubActionsRun(
+                  pinned,
+                  { owner, repo },
+                  runId,
+                  threadReadOptions(guard),
+                ),
+              demand,
+            );
+          } catch (err) {
+            if (err instanceof WatchGithubError && err.kind === "account")
+              proof.accountChanged = true;
+            throw err;
+          }
+          assertCurrent();
+          if (pins !== undefined && !isSameGithubActionsRun(run, pins))
+            throw new WatchGithubError("runReplaced");
+          return { ...run };
         },
       };
     },

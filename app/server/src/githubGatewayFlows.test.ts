@@ -26,6 +26,7 @@ import {
 import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
+  githubActionsRun,
   githubIssueComments,
   githubIssueState,
   githubPullRequestComments,
@@ -120,7 +121,6 @@ const WRITE_TOOL_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
   "issues.labelRemove",
   "repo.labels",
   "branches.get",
-  "actions.run",
   "actions.job",
   "actions.rerun",
   "graphql.reviewThread",
@@ -130,11 +130,13 @@ const WRITE_TOOL_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
 /**
  * Ids added after Task-1450 that the pull-request provider sends: the reply
  * Watch's review comment pages and the comment Watch's username read, each
- * hit by its own flow below.
+ * hit by its own flow below; and a write tool's id the provider now also
+ * sends, the workflow run read (`githubActionsRun`).
  */
 const LATER_PROVIDER_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
   "pulls.reviewComments",
   "graphql.watchUser",
+  "actions.run",
 ]);
 const refusals: string[] = [];
 /** Each admitted request: its repository path and whether it asked for the PAT. */
@@ -701,6 +703,27 @@ function github(match: GithubApiMatch, body: unknown): Answer {
         { data: { user: { login: named.toLowerCase(), databaseId: 9_001 } } },
       ];
     }
+    case "actions.run": {
+      const [, owner, repo, id] =
+        /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)$/.exec(match.path)!;
+      return [
+        200,
+        {
+          id: Number(id),
+          node_id: "WFR_kwLOFlows",
+          name: "CI",
+          status: "completed",
+          conclusion: "timed_out",
+          run_attempt: 3,
+          html_url: `https://github.com/${owner}/${repo}/actions/runs/${id}`,
+          repository: {
+            id: 4_001,
+            node_id: "R_kgDOFlows",
+            full_name: `${owner}/${repo}`,
+          },
+        },
+      ];
+    }
     case "user.get":
     case "pulls.reviewCreate":
     case "pulls.commentReply":
@@ -712,7 +735,6 @@ function github(match: GithubApiMatch, body: unknown): Answer {
     case "issues.labelRemove":
     case "repo.labels":
     case "branches.get":
-    case "actions.run":
     case "actions.job":
     case "actions.rerun":
     case "graphql.reviewThread":
@@ -1521,23 +1543,65 @@ test("U8 review request Watch: a Me scan's team-free pages pass the real edge on
   );
 });
 
+test("Actions run read: the one run GET passes the real edge on the App user route and the PAT-request route, exactly as sent, with no query; nothing else is read", async () => {
+  sent.length = 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const run = await githubActionsRun(
+      config,
+      { owner, repo },
+      999_999_999_999,
+      {
+        answeredBy: (principal: string) =>
+          githubAnswerIsFrom(config, principal, login),
+      },
+    );
+    expect(run).toEqual({
+      runId: 999_999_999_999,
+      nodeId: "WFR_kwLOFlows",
+      repositoryId: 4_001,
+      repositoryNodeId: "R_kgDOFlows",
+      attempt: 3,
+      status: "completed",
+      conclusion: "timed_out",
+    });
+  }
+  expect(sent).toEqual([
+    {
+      id: "actions.run",
+      path: "/repos/acme/web/actions/runs/999999999999",
+      pat: false,
+    },
+    {
+      id: "actions.run",
+      path: "/repos/gamma/app/actions/runs/999999999999",
+      pat: true,
+    },
+  ]);
+});
+
 // --- the verdict ------------------------------------------------------------
 
 test("no request was refused, and every allowlist id was hit", () => {
   expect(refusals).toEqual([]);
   // PR5's 22 ids and the later provider ids, each hit here; the write
-  // tools' 17 belong to their V2.
-  expect(WRITE_TOOL_IDS.size).toBe(17);
+  // tools' other 16 belong to their V2.
+  expect(WRITE_TOOL_IDS.size).toBe(16);
   expect([...LATER_PROVIDER_IDS]).toEqual([
     "pulls.reviewComments",
     "graphql.watchUser",
+    "actions.run",
   ]);
   expect(
     GITHUB_API_IDS.filter(
       (id) => !WRITE_TOOL_IDS.has(id) && !LATER_PROVIDER_IDS.has(id),
     ),
   ).toHaveLength(22);
-  expect(GITHUB_API_IDS).toHaveLength(22 + 17 + 2);
+  expect(GITHUB_API_IDS).toHaveLength(22 + 16 + 3);
   expect(
     GITHUB_API_IDS.filter((id) => !hits.has(id) && !WRITE_TOOL_IDS.has(id)),
   ).toEqual([]);
