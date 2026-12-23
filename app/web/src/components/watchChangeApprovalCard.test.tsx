@@ -855,3 +855,47 @@ it("shows a CI create's full commit or followed pull request, outcome and limits
       ?.href,
   ).toBe("https://github.com/acme/web/pull/7");
 });
+
+it("shows an Actions run create with its run link, any outcome and the immediate wake when already finished, and a resume that checks the run again", () => {
+  const run: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    frequency: "once",
+    pendingMatch: false,
+    source: { kind: "githubActionsRun", repo: "acme/web", runId: 51288089270 },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: run },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Actions runacme/web run 51288089270");
+  expect(text).toContain("OutcomeFinished, whatever the conclusion");
+  expect(text).toContain("Including a run already finished when approved");
+  for (const rule of [
+    "it must be the same run that was proposed, or nothing is created",
+    "If it has already finished then, approving prompts the session right away, once, whatever the conclusion",
+    "the latest attempt counts",
+    "grants no authority to rerun, cancel or approve the run",
+  ])
+    expect(text).toContain(rule);
+  expect(
+    [...host.querySelectorAll('a[href^="https://github.com/"]')].map((link) =>
+      link.getAttribute("href"),
+    ),
+  ).toEqual(["https://github.com/acme/web/actions/runs/51288089270"]);
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...run, state: "paused" },
+  });
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "Resuming checks the run again. If it finished during the pause, the next check prompts the session once.",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+});

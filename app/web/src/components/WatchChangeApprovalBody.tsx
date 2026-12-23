@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import type { WatchChangeApprovalBody as WatchChangeBody } from "@assistant/shared";
 import {
+  githubActionsRunHref,
+  githubActionsRunLocator,
   githubCommitHref,
   githubIssueHref,
   githubPullRequestHref,
@@ -70,6 +72,9 @@ const ISSUE_RESUME =
 const REVIEW_REQUEST_RESUME =
   "Resuming compares the next check with the review requests the Watch last saw, so a request made during the pause still counts if it's still pending, and one already counted doesn't count again. It does not restore an archived session.";
 
+const ACTIONS_RUN_RESUME =
+  "Resuming checks the run again. If it finished during the pause, the next check prompts the session once. It does not restore an archived session.";
+
 const SLACK_RESUME =
   "Resuming catches up from the existing checkpoint, including replies posted during the pause. It does not restore an archived session.";
 
@@ -116,6 +121,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const issue = source.kind === "githubIssueState";
   const issueComments = source.kind === "githubIssueComment";
   const requests = source.kind === "githubReviewRequest";
+  const run = source.kind === "githubActionsRun";
   const pinned = ci && source.sha !== undefined;
   // A review request Watch names a repository, not one page to link.
   const sourceHref =
@@ -150,7 +156,9 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                   ? githubPullRequestHref(source.repo, source.number)
                   : slack
                     ? slackThreadHref(source.channelId, source.threadTs)
-                    : jiraIssueHref(source.site, source.issueKey);
+                    : run
+                      ? githubActionsRunHref(source.repo, source.runId)
+                      : jiraIssueHref(source.site, source.issueKey);
   // A pinned commit shows its full SHA: the reviewed target is exact.
   const sourceText =
     source.kind === "githubReviewRequest"
@@ -175,7 +183,11 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                   ? githubWatchLocator(source)
                   : slack
                     ? `${source.channelId} / ${source.threadTs}`
-                    : `${source.site} / ${source.issueKey}`;
+                    : run
+                      ? githubActionsRunLocator(source)
+                        ? `${source.repo} run ${source.runId}`
+                        : "Unreadable saved locator"
+                      : `${source.site} / ${source.issueKey}`;
   const filter =
     source.kind === "githubReviewRequest"
       ? (GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[source.recipient] ??
@@ -198,7 +210,9 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                       "Unknown event")
                     : slack
                       ? (source.actorUserId ?? "Any other Slack user")
-                      : (source.authorAccountId ?? "Any other Jira account");
+                      : run
+                        ? "Finished, whatever the conclusion"
+                        : (source.authorAccountId ?? "Any other Jira account");
   const start = requests
     ? operation === "create"
       ? "Including requests already pending when approved"
@@ -241,33 +255,39 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                     : operation === "create"
                       ? "From approval"
                       : "From the original creation"
-                  : source.start.kind === "afterComment"
-                    ? `After comment ${source.start.commentId}`
-                    : operation === "create"
-                      ? "From creation"
-                      : "From the original creation";
+                  : run
+                    ? operation === "create"
+                      ? "Including a run already finished when approved"
+                      : "From the original creation"
+                    : source.start.kind === "afterComment"
+                      ? `After comment ${source.start.commentId}`
+                      : operation === "create"
+                        ? "From creation"
+                        : "From the original creation";
   const expiry = (ms: number | undefined) =>
     ms === undefined ? "No expiry" : formatWatchTime(ms);
   const effect =
-    operation === "resume" && requests
-      ? REVIEW_REQUEST_RESUME
-      : operation === "resume" && reviews
-        ? REVIEW_RESUME
-        : operation === "resume" && thread
-          ? THREAD_RESUME
-          : operation === "resume" && resolution
-            ? RESOLUTION_RESUME
-            : operation === "resume" && (comments || issueComments)
-              ? COMMENT_RESUME
-              : operation === "resume" && issue
-                ? ISSUE_RESUME
-                : operation === "resume" && ci
-                  ? CI_RESUME
-                  : operation === "resume" && github
-                    ? GITHUB_RESUME
-                    : slack && operation === "resume"
-                      ? SLACK_RESUME
-                      : EFFECT[operation];
+    operation === "resume" && run
+      ? ACTIONS_RUN_RESUME
+      : operation === "resume" && requests
+        ? REVIEW_REQUEST_RESUME
+        : operation === "resume" && reviews
+          ? REVIEW_RESUME
+          : operation === "resume" && thread
+            ? THREAD_RESUME
+            : operation === "resume" && resolution
+              ? RESOLUTION_RESUME
+              : operation === "resume" && (comments || issueComments)
+                ? COMMENT_RESUME
+                : operation === "resume" && issue
+                  ? ISSUE_RESUME
+                  : operation === "resume" && ci
+                    ? CI_RESUME
+                    : operation === "resume" && github
+                      ? GITHUB_RESUME
+                      : slack && operation === "resume"
+                        ? SLACK_RESUME
+                        : EFFECT[operation];
   return (
     <div className="flex flex-col gap-2">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -302,7 +322,9 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                       ? "Pull request"
                       : slack
                         ? "Slack thread"
-                        : "Jira issue"
+                        : run
+                          ? "Actions run"
+                          : "Jira issue"
           }
         >
           {sourceHref ? (
@@ -332,7 +354,9 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                       ? "Event"
                       : slack
                         ? "Slack user filter"
-                        : "Author filter"
+                        : run
+                          ? "Outcome"
+                          : "Author filter"
           }
         >
           {filter}
@@ -436,6 +460,16 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
           ; the repository must be the one proposed. Otherwise nothing is
           created. {GITHUB_REVIEW_REQUEST_RULES} It grants no authority to
           review, comment or merge.
+        </p>
+      ) : null}
+      {operation === "create" && run ? (
+        <p>
+          Approving reads the run again: it must be the same run that was
+          proposed, or nothing is created. If it has already finished then,
+          approving prompts the session right away, once, whatever the
+          conclusion. Otherwise a check about every five minutes prompts once
+          when it sees the run finished, and the latest attempt counts. It
+          grants no authority to rerun, cancel or approve the run.
         </p>
       ) : null}
       {operation === "create" && issue ? (

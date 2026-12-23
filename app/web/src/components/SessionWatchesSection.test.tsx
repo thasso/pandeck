@@ -1305,3 +1305,109 @@ it("sends a review request Watch for Me by default, explains the immediate wake,
   expect(bySuffix<HTMLInputElement>("rr-repo")!.value).toBe(" acme/web ");
   expect(bySuffix<HTMLSelectElement>("rr-recipient")!.value).toBe("teams");
 });
+
+it("sends an Actions run Watch by link or by repository and run ID, always Once even after Continuous elsewhere, refuses bad fields in place and states the immediate wake", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "run")?.textContent,
+  ).toBe("GitHub Actions run finished");
+  select("source", "requests");
+  select("frequency", "continuous");
+  expect(bySuffix<HTMLSelectElement>("frequency")!.value).toBe("continuous");
+  select("source", "run");
+  const frequency = bySuffix<HTMLSelectElement>("frequency")!;
+  expect(frequency.value).toBe("once");
+  expect([...frequency.options].map((option) => option.value)).toEqual([
+    "once",
+  ]);
+  expect(form.textContent).toContain(
+    "Prompts once, when a check sees the run finished, then ends.",
+  );
+  const mode = bySuffix<HTMLSelectElement>("run-mode")!;
+  expect(mode.value).toBe("url");
+  expect([...mode.options].map((option) => option.textContent)).toEqual([
+    "By its link",
+    "By repository and run ID",
+  ]);
+  for (const rule of [
+    "One workflow run on GitHub.com.",
+    "whatever its conclusion",
+    "wakes the session right away",
+    "latest attempt counts",
+  ])
+    expect(form.textContent).toContain(rule);
+  named("name")!.value = "Release build";
+  named("prompt")!.value = "Report the outcome.";
+  const url = bySuffix<HTMLInputElement>("run-url")!;
+  typeInto(
+    url,
+    "https://github.com/acme/web/actions/runs/51288089270/attempts/2",
+  );
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(url.getAttribute("aria-invalid")).toBe("true");
+  expect(url.getAttribute("aria-describedby")).toMatch(
+    /run-url-error .*run-help$/,
+  );
+  expect(form.textContent).toContain("without an attempt or job");
+  typeInto(url, " https://github.com/acme/web/actions/runs/51288089270 ");
+  expect(url.getAttribute("aria-invalid")).toBeNull();
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubActionsRun",
+    name: "Release build",
+    url: "https://github.com/acme/web/actions/runs/51288089270",
+    frequency: "once",
+    prompt: "Report the outcome.",
+  });
+  select("run-mode", "id");
+  expect(bySuffix("run-url")).toBeNull();
+  const repo = bySuffix<HTMLInputElement>("run-repo")!;
+  const runId = bySuffix<HTMLInputElement>("run-id")!;
+  typeInto(repo, "acme/web");
+  typeInto(runId, "051288089270");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(runId.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("without leading zeros");
+  typeInto(runId, " 51288089270 ");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(2);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubActionsRun",
+    name: "Release build",
+    repo: "acme/web",
+    runId: 51288089270,
+    frequency: "once",
+    prompt: "Report the outcome.",
+  });
+  // Each source keeps its own draft.
+  select("source", "requests");
+  select("source", "run");
+  expect(bySuffix<HTMLSelectElement>("run-mode")!.value).toBe("id");
+  expect(bySuffix<HTMLInputElement>("run-id")!.value).toBe(" 51288089270 ");
+});
