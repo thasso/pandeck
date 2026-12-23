@@ -62,6 +62,7 @@ import {
   type GatewayUiClients,
   type GatewayUiCompatSave,
   type GatewayUiCompatTest,
+  type GatewayUiCoderConnection,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -86,6 +87,7 @@ import {
   decodeGatewayUiAccounts,
   decodeGatewayUiCompatSaveRequest,
   decodeGatewayUiCompatTestRequest,
+  decodeGatewayUiCoderConnection,
   decodeGatewayUiForgejo,
   decodeGatewayUiApiKey,
   decodeGatewayUiApiKeySetRequest,
@@ -109,6 +111,7 @@ import {
   decodeInputRequest,
   decodeLoginRequest,
   decodeStartRequest,
+  isRecord,
   parseJson,
   type AccountsRefusalCode,
   type GatewayWebAccounts,
@@ -122,6 +125,15 @@ import {
   decodeEnrollmentLookup,
   type GatewayWebClients,
 } from "./clients.ts";
+import {
+  CODER_PATH,
+  CODER_CONNECTION_PATH,
+  coderBodyLimit,
+  coderWorkspaceReply,
+  isCoderPath,
+  type CoderPageReply,
+  type GatewayWebCoder,
+} from "./coder.ts";
 import { EnrollmentBudget } from "./enrollmentBudget.ts";
 import { decodeRequestsQuery, type GatewayWebRequests } from "./requests.ts";
 import { ToolsRefusal, type GatewayWebTools } from "./tools.ts";
@@ -272,6 +284,8 @@ const INTEGRATION_STATUS: Record<IntegrationsRefusalCode, number> = {
   github_pat_other_user: 409,
   github_identity_unproven: 409,
   vault_unsealed: 503,
+  coder_not_configured: 404,
+  coder_forbidden: 403,
 };
 
 /** A connect refusal as the callback's `?atlassian=` code. */
@@ -363,6 +377,7 @@ export interface GatewayWebOptions {
   users: GatewayWebUsers;
   accounts: GatewayWebAccounts;
   integrations: GatewayWebIntegrations;
+  coder?: GatewayWebCoder;
   clients: GatewayWebClients;
   requests: GatewayWebRequests;
   /** The tool exposure policy (Task-1551); without it `/api/tools*` is 404. */
@@ -575,6 +590,8 @@ export async function startGatewayWeb(
       | GatewayUiApiKey
       | GatewayUiGithubCheck
       | GatewayUiTools
+      | GatewayUiCoderConnection
+      | CoderPageReply
       | GatewayUiPandeck,
     headers: Record<string, string> = {},
   ): void =>
@@ -1597,6 +1614,42 @@ export async function startGatewayWeb(
           if (!githubPats) return text(res, 404, "not found");
           return await githubPat(method, path, body, userId, res, held);
         }
+        if (isCoderPath(path, CODER_CONNECTION_PATH)) {
+          const port = integrations.coder;
+          if (!port) return json(res, 503, { error: "unavailable" });
+          const answer = (value: unknown) => {
+            const status = decodeGatewayUiCoderConnection(value);
+            if (!status) throw new Error("Invalid Coder connection status");
+            return json(res, 200, status);
+          };
+          if (method === "GET" && path === CODER_CONNECTION_PATH)
+            return answer(
+              await held(() => port.status(userId, { check: false })),
+            );
+          if (method !== "POST") return text(res, 404, "not found");
+          if (path === `${CODER_CONNECTION_PATH}/set`) {
+            const value = parseJson(body);
+            if (
+              !isRecord(value) ||
+              Object.keys(value).length !== 1 ||
+              !Object.hasOwn(value, "token") ||
+              typeof value.token !== "string" ||
+              !/^[\x21-\x7e]{1,255}(?![\s\S])/.test(value.token)
+            )
+              return badRequest();
+            const { token } = value;
+            return answer(await held(() => port.set(userId, token)));
+          }
+          if (path === `${CODER_CONNECTION_PATH}/check`)
+            return answer(
+              await held(() => port.status(userId, { check: true })),
+            );
+          if (path === `${CODER_CONNECTION_PATH}/clear`) {
+            await held(() => port.clear(userId));
+            return noContent(res);
+          }
+          return text(res, 404, "not found");
+        }
         if (path === FORGEJO_PATH || path.startsWith(`${FORGEJO_PATH}/`)) {
           // No instance: 404 after the session check, before the body is
           // parsed or the vault is asked.
@@ -1890,6 +1943,34 @@ export async function startGatewayWeb(
       }
     }
     sessions.sweep();
+    const coderWorkspace = isCoderPath(path, CODER_PATH);
+    if (coderWorkspace || isCoderPath(path, CODER_CONNECTION_PATH)) {
+      const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
+      if (!session || !config.coderWorkspaces) {
+        req.resume();
+        if (!session) return json(res, 401, { error: "signed_out" });
+        return text(res, 404, "not found");
+      }
+      const body = await readBody(req, coderBodyLimit(path));
+      if (!body) {
+        res.setHeader("connection", "close");
+        return text(res, 413, "request body too large");
+      }
+      if (!coderWorkspace)
+        return settingsApi(req, method, path, body, session.userId, res);
+      if (!options.coder) return json(res, 503, { error: "unavailable" });
+      const answer = await coderWorkspaceReply(
+        options.coder,
+        session.userId,
+        req,
+        res,
+        path,
+        body,
+      );
+      if (res.destroyed) return;
+      if (!answer) return text(res, 404, "not found");
+      return json(res, answer.status, answer.body);
+    }
     const body = await readBody(
       req,
       method === "POST" && path === INPUT_PATH

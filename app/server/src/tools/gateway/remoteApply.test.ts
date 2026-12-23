@@ -623,6 +623,25 @@ test("a card that is no valid proposal, or not for an Atlassian site, is never s
   );
 });
 
+test("an incomplete Jira upload card is refused before transfer", async () => {
+  const card = jiraCard([
+    {
+      clientId: "upload-1",
+      operation: "uploadAttachment",
+      issueKey: "OPS-1",
+      fieldChanges: [],
+      attachment: {
+        fileName: "report.bin",
+        mediaType: null,
+        size: 3,
+        source: "session attachment report.bin",
+        stagedAttachmentId: "fixture",
+      },
+    },
+  ]);
+  assert.equal(await refusedBeforeSend(card), CANNOT_SEND);
+});
+
 test("an approval waits for a boot's first listing, and gives up after 15 s with nothing written", async () => {
   install(); // a fresh boot: no listing yet
   const waiting = approve(jiraCard());

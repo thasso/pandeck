@@ -231,8 +231,9 @@ export const PULL_REQUEST_GROUPS: readonly PullRequestGroupMeta[] = [
 
 /**
  * Every reason filter this pull request matches. A terminal pull request is
- * listed for its checkout alone. An open one with none of the reasons the
- * server selects on comes from an older snapshot, which listed it as yours.
+ * listed for its checkout alone. Keep open rows with no reason visible under
+ * "Yours": the snapshot may lack a reason or the server may no longer be able
+ * to bind its selection flags to the current account.
  */
 export function pullRequestReasonFilters(
   item: PullRequestInventoryItem,
@@ -575,10 +576,14 @@ function reviewerTurn(item: PullRequestInventoryItem): PullRequestTurn {
         review,
       );
     if (team) return teamTurn(item);
+    // Absent team requests are unknown, not none: a team of yours may still
+    // be asked (e.g. a GitHub token without `read:org` cannot name it).
     return turn(
       "other",
       "no-longer-requested",
-      "Your review is no longer requested",
+      "teamReviewRequests" in item
+        ? "Your review is no longer requested"
+        : "Your direct review is no longer requested · team requests unknown",
       item,
     );
   }
@@ -930,7 +935,7 @@ function formatAge(ms: number): string {
  * This is also the React key and the `data-list-row-id`, so a restore cannot
  * drift onto another repository's row.
  */
-export function pullRequestRowId(item: PullRequestInventoryItem): string {
+export function pullRequestRowId(item: PullRequestTarget): string {
   return `${item.projectId}#${item.provider}#${item.repositoryKey}#${item.number}`;
 }
 
@@ -1407,7 +1412,7 @@ export function pullRequestDetailState(
   inventory: LoadState<PullRequestInventoryItem[]>,
   target: PullRequestTarget | null,
 ): LoadState<PullRequestInventoryItem | null> {
-  if (!target) return idle();
+  if (!target || inventory.status === "idle") return idle();
   const items = dataOf(inventory);
   if (items === undefined)
     return inventory.status === "error" ? failed(inventory.error) : loading();

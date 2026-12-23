@@ -1184,6 +1184,15 @@ see the same socket as the agent. Leave `PrivateTmp` off when using the default
 path. No user token or Coder CLI is needed. Leave the slug unset on any other
 instance, including previews and checkout servers.
 
+For [Schedule wake](schedules.md#schedule-wake), also run that instance in
+[gateway client mode](workers.md#client-mode). Use a client and edge that speak
+`gateway-client/1.23` or later, preserve the relay identity across ordinary
+stop/start, and enroll as `<coder username>/<workspace name>`. Follow the
+[Coder connection setup](coder-workspaces.md#set-up-the-connection) for the
+upstream origin and token permissions. The vault must be unlocked when the wake
+fires. The token stays in the gateway vault; local activity reporting still uses
+the agent socket.
+
 ### Default Claude transcript import
 
 Every boot runs the one-time import of Default Claude's transcripts from

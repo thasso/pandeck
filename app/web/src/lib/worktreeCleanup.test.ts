@@ -80,8 +80,8 @@ describe("worktree cleanup shaping", () => {
     ).toEqual(["c"]);
   });
 
-  it("states the first reason, or what preserved a Ready row", () => {
-    expect(cleanupSummary(items[0]!)).toBe("Merged into main");
+  it("states the first reason and qualifies cached Ready evidence", () => {
+    expect(cleanupSummary(items[0]!)).toBe("In local main at last check");
     expect(cleanupSummary(items[2]!)).toBe(
       "2 uncommitted files would be lost. (+1)",
     );
@@ -92,8 +92,7 @@ describe("worktree cleanup shaping", () => {
           preservedBy: "remote-branch",
         }),
       ),
-    ).toBe("Review finished; the author's branch keeps the work");
-    // A feature tree is nobody's review: its own pull request merged.
+    ).toBe("Matches cached upstream; open to verify");
     expect(
       cleanupSummary(
         item("f", "ready", [], {
@@ -101,7 +100,17 @@ describe("worktree cleanup shaping", () => {
           pullRequest: { state: "merged", number: 9 },
         }),
       ),
-    ).toBe("Its pull request merged; its remote branch keeps the work");
+    ).toBe("Matches cached upstream; open to verify");
+    expect(
+      cleanupSummary({
+        ...items[1]!,
+        reasons: [
+          { code: "closed-unmerged", text: "Its work is only on origin/old." },
+        ],
+      }),
+    ).toBe(
+      "Pull request last seen closed without merging; matches cached upstream.",
+    );
   });
 
   it("states quiet time in minutes, hours, then days", () => {

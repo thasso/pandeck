@@ -24,12 +24,12 @@ import {
 test("curated model ids map aliases to concrete --model strings", () => {
   assert.equal(
     claudeSdkModelId("opus"),
-    "claude-opus-5-5",
+    "claude-opus-5-6",
     "opus points at the current generation",
   );
   assert.equal(
     claudeSdkModelId("sonnet"),
-    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "sonnet points at the current generation",
   );
   assert.equal(
@@ -63,8 +63,16 @@ test("fable and mythos carry ordered candidates; mythos is offered only where li
     "high",
     "xhigh",
   ]);
-  for (const alias of ["opus", "sonnet", "haiku"])
-    assert.equal(byId.get(alias)?.sdkModelIds.length, 1, alias);
+  // Opus and Sonnet 5.6 keep 5.5 as fallback while accounts roll over.
+  assert.deepEqual(byId.get("opus")?.sdkModelIds, [
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+  ]);
+  assert.deepEqual(byId.get("sonnet")?.sdkModelIds, [
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+  ]);
+  assert.equal(byId.get("haiku")?.sdkModelIds.length, 1);
   assert.equal(knownClaudeSdkModelAlias("claude-mythos-5-2"), "mythos");
   assert.equal(knownClaudeSdkModelAlias("claude-mythos-5-1"), "mythos");
 });

@@ -267,6 +267,7 @@ function scanModule(
   engineTestSeamReferences: number;
   piSessionConstructions: string[];
   valueImports: string[];
+  literalHarnessProperties: number;
 } {
   const parsed = parseSync(file, source, { lang: "ts", sourceType: "module" });
   assert.deepEqual(
@@ -284,6 +285,7 @@ function scanModule(
   let engineTestSeamReferences = 0;
   const piSessionConstructions: string[] = [];
   const valueImports = new Set<string>();
+  let literalHarnessProperties = 0;
   const notePiSessionType = (binding: unknown) => {
     const name = isNode(binding) ? (binding.name ?? binding.value) : undefined;
     if (typeof name === "string" && PI_SESSION_TYPES.has(name))
@@ -495,6 +497,14 @@ function scanModule(
       case "SwitchCase":
         if (isHarnessId(node.test)) harnessComparisons++;
         break;
+      case "Property":
+        if (
+          isHarnessId(node.value) &&
+          (constantString(node.key) === "harness" ||
+            (!node.computed && isNode(node.key) && node.key.name === "harness"))
+        )
+          literalHarnessProperties++;
+        break;
     }
     for (const value of Object.values(node))
       if (Array.isArray(value)) {
@@ -512,6 +522,7 @@ function scanModule(
     engineTestSeamReferences,
     piSessionConstructions: piSessionConstructions.sort(),
     valueImports: [...valueImports].sort(),
+    literalHarnessProperties,
   };
 }
 
@@ -602,6 +613,28 @@ test("app code compares harness ids only where pinned", () => {
     actual,
     HARNESS_LITERAL_EXCEPTIONS,
     "Harness-id comparisons changed. Branch on a capability instead of adding one; lower or delete the entry in HARNESS_LITERAL_EXCEPTIONS when removing one (docs/agent-harnesses.md).",
+  );
+});
+
+test("programmatic creation callers leave engine-specific spec construction to the harness", () => {
+  for (const name of [
+    "sessionSpawn.ts",
+    "workflow/agentExecutor.ts",
+    "permanentAssistant.ts",
+    "worktrees/worktreeMerge.ts",
+    "schedules/scheduledSessions.ts",
+  ]) {
+    const file = join(SRC_ROOT, name);
+    assert.equal(
+      scanModule(file, readFileSync(file, "utf8")).literalHarnessProperties,
+      0,
+      name,
+    );
+  }
+  const fixture = `create({ harness: "pi", model }); create({ ["harness"]: "claude-sdk", modelId });`;
+  assert.equal(
+    scanModule(join(SRC_ROOT, "fixture.ts"), fixture).literalHarnessProperties,
+    2,
   );
 });
 

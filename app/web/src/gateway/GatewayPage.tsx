@@ -25,6 +25,7 @@ import {
 import type { GatewayAtlassianProps } from "./GatewayAtlassian.tsx";
 import type { GatewayApiKeyProps } from "./GatewayApiKey.tsx";
 import type { GatewayForgejoProps } from "./GatewayForgejo.tsx";
+import type { GatewayCoderProps } from "./GatewayCoder.tsx";
 import { GatewayClients, type GatewayClientsProps } from "./GatewayClients.tsx";
 import type { GatewayPandeckProps } from "./GatewayPandeck.tsx";
 import {
@@ -68,6 +69,9 @@ const GatewayGoogle = lazy(() =>
 );
 const GatewayForgejo = lazy(() =>
   import("./GatewayForgejo.tsx").then((m) => ({ default: m.GatewayForgejo })),
+);
+const GatewayCoder = lazy(() =>
+  import("./GatewayCoder.tsx").then((m) => ({ default: m.GatewayCoder })),
 );
 const GatewayApiKey = lazy(() =>
   import("./GatewayApiKey.tsx").then((m) => ({ default: m.GatewayApiKey })),
@@ -168,6 +172,7 @@ export interface GatewayPageProps {
   google?: GatewayGoogleProps | undefined;
   /** The signed-in user's Forgejo token (Task-1607). */
   forgejo?: GatewayForgejoProps | undefined;
+  coder?: GatewayCoderProps | undefined;
   /** The signed-in user's Context7, Brave Search (Task-1609) and Tempo (Task-1608) API keys. */
   apiKeys?: GatewayApiKeyProps[] | undefined;
   /** The signed-in user's clients and MCP tokens (Task-1405). */
@@ -200,6 +205,7 @@ export function GatewayPage({
   github,
   google,
   forgejo,
+  coder,
   apiKeys,
   clients,
   requests,
@@ -320,6 +326,11 @@ export function GatewayPage({
               {github ? <GatewayGithub {...github} /> : null}
               {google ? <GatewayGoogle {...google} /> : null}
               {forgejo ? <GatewayForgejo {...forgejo} /> : null}
+              {coder &&
+              (coder.status.status === "error" ||
+                ("data" in coder.status && coder.status.data)) ? (
+                <GatewayCoder key={state.me.userId} {...coder} />
+              ) : null}
               {apiKeys?.map((props) => (
                 <GatewayApiKey key={props.service} {...props} />
               ))}

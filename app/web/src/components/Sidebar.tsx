@@ -26,6 +26,7 @@ import {
   PullRequestListToolbar,
   type WorktreeCleanupProps,
 } from "./PullRequestBrowser.tsx";
+import type { PullRequestInventoryNotice } from "../hooks/usePullRequestInventory.ts";
 import { Badge } from "@/components/ui/badge";
 import { ListRow } from "./common/ListRow.tsx";
 import type {
@@ -252,6 +253,12 @@ interface Props {
   pullRequestsFetchedAt: number | undefined;
   /** An explicit provider refresh is running. */
   pullRequestsRefreshing: boolean;
+  /** Why the inventory needs an explicit refresh, if known. */
+  pullRequestInventoryNotice?: PullRequestInventoryNotice | undefined;
+  /** Why, for a failed notice. */
+  pullRequestInventoryNoticeDetail?: string | undefined;
+  /** What the answered lists could not read, whatever the notice. */
+  pullRequestInventoryLimitation?: string | undefined;
   /** The Pull Requests bar's Refresh: read the providers now. */
   onRefreshPullRequests: () => void;
   /** The cleanup queue, under the pull requests. */
@@ -554,6 +561,9 @@ function SidebarImpl({
   onRetryPullRequestReviewJob,
   pullRequestsFetchedAt,
   pullRequestsRefreshing,
+  pullRequestInventoryNotice,
+  pullRequestInventoryNoticeDetail,
+  pullRequestInventoryLimitation,
   onRefreshPullRequests,
   worktreeCleanup,
   selectedPullRequest,
@@ -1079,6 +1089,14 @@ function SidebarImpl({
           ) : section === "pull-requests" ? (
             <PullRequestBrowser
               inventory={pullRequestInventory}
+              providerRefresh={{
+                notice: pullRequestInventoryNotice,
+                detail: pullRequestInventoryNoticeDetail,
+                limitation: pullRequestInventoryLimitation,
+                refreshing: pullRequestsRefreshing,
+                onRefresh: onRefreshPullRequests,
+              }}
+              showInventoryStatus={!selectedPullRequest}
               onReload={onReloadPullRequests}
               projects={projects}
               selected={selectedPullRequest}

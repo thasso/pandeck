@@ -507,6 +507,62 @@ test("the coder preset: absent leaves coder undefined; given, both keys load", (
   );
 });
 
+test("coderWorkspaces pins an HTTPS origin independently of Google enrollment", () => {
+  assert.equal(loadGatewayWebConfig(fixture().file).coderWorkspaces, undefined);
+  const independent = loadGatewayWebConfig(
+    fixture((c) => {
+      c.coderWorkspaces = { url: "https://Coder.Example.test:8443/" };
+    }).file,
+  );
+  assert.equal(independent.coder, undefined);
+  assert.deepEqual(independent.coderWorkspaces, {
+    url: "https://coder.example.test:8443",
+  });
+  const both = loadGatewayWebConfig(
+    fixture((c) => {
+      (c.oidc as Record<string, unknown>).issuer = GOOGLE;
+      c.coder = {
+        googleClientId: FAKE_CODER_CLIENT_ID,
+        automaticApproval: true,
+      };
+      c.coderWorkspaces = { url: "https://Coder.Example.test:443" };
+    }).file,
+  );
+  assert.deepEqual(both.coder, {
+    googleClientId: FAKE_CODER_CLIENT_ID,
+    automaticApproval: true,
+  });
+  assert.deepEqual(both.coderWorkspaces, { url: "https://coder.example.test" });
+});
+
+test("coderWorkspaces refuses more than an HTTPS origin without echoing any value", () => {
+  const host = "coder.example.test";
+  for (const value of [
+    null,
+    [],
+    {},
+    { url: `http://${host}` },
+    { url: `https://${host}/path` },
+    { url: `https://${host}/path/..` },
+    { url: `https://${host}?` },
+    { url: `https://${host}/#` },
+    { url: `https://@${host}` },
+    { url: `https://${host}:0` },
+    { url: `https://${host}\n` },
+    { url: `https://${host}\u0000` },
+    { url: `https://${host}`, token: FAKE_CODER_API_TOKEN },
+  ]) {
+    const message = refusal(
+      fixture((c) => {
+        c.coderWorkspaces = value;
+      }).file,
+    );
+    assert.match(message, /^gateway UI config: coderWorkspaces/);
+    assert.ok(!message.includes(host));
+    assert.ok(!message.includes(FAKE_CODER_API_TOKEN));
+  }
+});
+
 test("the coder preset refuses a missing or empty id, a non-boolean switch, an unknown key and a non-Google issuer, naming the field and no value", () => {
   const valid = {
     googleClientId: FAKE_CODER_CLIENT_ID,

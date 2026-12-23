@@ -168,6 +168,11 @@ export const GRANTABLE_OPERATIONS: readonly GrantableOperation[] = [
     "Jira: edit sprints",
     "Change a sprint's name, dates or goal.",
   ),
+  op(
+    "jira:uploadAttachment",
+    "Jira: upload attachments",
+    "Attach files to issues.",
+  ),
   op("confluence:create", "Confluence: create pages", "Create new pages."),
   op("confluence:edit", "Confluence: edit pages", "Change existing pages."),
   op(
@@ -313,6 +318,9 @@ export function approvalGrantKeys(body: ApprovalBody): string[] {
     case "settingsInput":
       // Never granted: only the user can type the secret or connect the
       // account, so no earlier decision may answer a later card.
+      break;
+    case "coderWorkspace":
+      // Never granted: each card is one exact Coder target and choice set.
       break;
     case "managedCommitOverride":
       // Never granted: overriding a blocked commit review answers those exact

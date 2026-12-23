@@ -25,9 +25,14 @@
  * (`worktrees.ts` `deriveSubmoduleForce`), which deletes everything in it.
  */
 import { join, relative } from "node:path";
+import type {
+  CleanupEvidenceSample,
+  WorktreeCleanupReport,
+} from "@assistant/shared";
 import { checkoutFailureOf, checkoutFilesOn } from "../checkoutFileAccess.ts";
 import { checkoutGitOn } from "../gitExec.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
+import type { CleanupReadScope } from "./cleanupReadScope.ts";
 
 /**
  * Directory names whose contents a build or install recreates. Only a WHOLE
@@ -124,16 +129,36 @@ interface GitlinkWalk {
 async function walkGitlinks(
   side: CheckoutSide,
   root: string,
+  report?: {
+    signal: AbortSignal;
+    env: NodeJS.ProcessEnv;
+    walk: GitlinkWalk;
+    scope: CleanupReadScope;
+  },
 ): Promise<GitlinkWalk> {
-  const { gitOptionalExit } = checkoutGitOn(side);
-  const files = checkoutFilesOn(side);
-  const walk: GitlinkWalk = { populated: [], unaccounted: [] };
+  const { gitOptionalExit, gitReadOnlyOptionalExit } = checkoutGitOn(side);
+  const files = report
+    ? report.scope.files(side, report.signal)
+    : checkoutFilesOn(side);
+  const reportGit = (
+    args: string[],
+    path: string,
+    context: NonNullable<typeof report>,
+  ) =>
+    context.scope.wait(context.signal, () =>
+      gitReadOnlyOptionalExit(args, path, context.signal, context.env),
+    );
+  const walk: GitlinkWalk = report?.walk ?? { populated: [], unaccounted: [] };
   const pending = [root];
+  const visited = new Set([root]);
   while (pending.length) {
     const dir = pending.shift()!;
     // `-z` so a path Git would otherwise quote still resolves on disk.
-    const staged = await gitOptionalExit(["ls-files", "--stage", "-z"], dir);
-    if (staged.code !== 0)
+    const args = ["ls-files", "--stage", "-z"];
+    const staged = report
+      ? await reportGit(args, dir, report)
+      : await gitOptionalExit(args, dir);
+    if (staged.code !== 0 || (report && staged.stderr))
       throw new CheckoutContentUnverifiableError(
         relative(root, dir),
         "its index could not be read",
@@ -141,7 +166,36 @@ async function walkGitlinks(
     for (const entry of staged.stdout.split("\0")) {
       if (!entry.startsWith("160000 ")) continue;
       const path = join(dir, entry.slice(entry.indexOf("\t") + 1));
+      if (report) {
+        report.signal.throwIfAborted();
+        if (visited.has(path)) continue;
+        if (visited.size > 64)
+          throw new CheckoutContentUnverifiableError(
+            relative(root, dir),
+            "submodule scan limit reached",
+          );
+        visited.add(path);
+      }
       if (await files.pathExists(root, join(path, ".git"))) {
+        if (report) {
+          const physical = await files.realpath(root, path);
+          const relativePath = relative(root, path);
+          const expected = join(await files.realpath(root, root), relativePath);
+          const top = await reportGit(
+            ["rev-parse", "--show-toplevel"],
+            path,
+            report,
+          );
+          if (
+            physical !== expected ||
+            top.code !== 0 ||
+            (await files.realpath(root, top.stdout.trim())) !== physical
+          )
+            throw new CheckoutContentUnverifiableError(
+              relativePath,
+              "submodule checkout identity changed",
+            );
+        }
         walk.populated.push(path);
         pending.push(path);
         continue;
@@ -242,20 +296,45 @@ async function indexFlagged(
   side: CheckoutSide,
   root: string,
   listed: string,
+  report?: { signal: AbortSignal; scope: CleanupReadScope },
 ): Promise<string[]> {
   const flagged: string[] = [];
+  let probes = 0;
   for (const entry of listed.split("\0")) {
     if (entry.length < 3 || entry[1] !== " ") continue;
     const tag = entry[0]!;
     const file = entry.slice(2);
     if (tag === "S" || tag === "s") {
-      if (await skipWorktreeEntryPresent(side, root, join(root, file)))
+      if (report && ++probes > 64)
+        throw new CheckoutContentUnverifiableError(
+          "",
+          "index flag scan limit reached",
+        );
+      const probe = () =>
+        skipWorktreeEntryPresent(side, root, join(root, file));
+      if (await (report ? report.scope.wait(report.signal, probe) : probe()))
         flagged.push(`${file} (skip-worktree)`);
     } else if (tag !== tag.toUpperCase())
       flagged.push(`${file} (assume-unchanged)`);
   }
   return flagged;
 }
+
+const CONTENT_STATUS_ARGS = [
+  "status",
+  "--porcelain=v1",
+  "-uall",
+  "--ignore-submodules=none",
+  "-z",
+];
+const CONTENT_IGNORED_ARGS = [
+  "ls-files",
+  "--others",
+  "--ignored",
+  "--exclude-standard",
+  "--directory",
+  "-z",
+];
 
 /**
  * Scan the checkout at `path`: its status, its ignored files, the tracked
@@ -297,27 +376,14 @@ export async function scanCheckoutContent(
       await read(["ls-files", "-v", "-z"], root),
     ))
       unaccounted.push(`${prefix}${file}`);
-    const status = await read(
-      ["status", "--porcelain=v1", "-uall", "--ignore-submodules=none", "-z"],
-      root,
-    );
+    const status = await read(CONTENT_STATUS_ARGS, root);
     // The superproject reports a dirty submodule as one entry; a submodule's
     // own entries count only when that report is missing, so nothing doubles.
     const entries = status.split("\0").filter((entry) => entry.length > 0);
     if (root === path || changes === 0) changes += entries.length;
     // `--directory` reports an ignored directory once instead of walking into
     // it, so a large cache costs one line.
-    const listed = await read(
-      [
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "--directory",
-        "-z",
-      ],
-      root,
-    );
+    const listed = await read(CONTENT_IGNORED_ARGS, root);
     for (const entry of listed.split("\0"))
       if (entry && !isRebuildableIgnoredPath(entry)) {
         ignored.push(`${prefix}${entry}`);
@@ -331,4 +397,91 @@ export async function scanCheckoutContent(
     unaccounted: answerOf(unaccounted),
     hasSubmoduleCheckout: walk.populated.length > 0,
   };
+}
+
+/** Same probes as removal, with samples, read-only Git and per-category failures. */
+export async function inspectCleanupContent(
+  side: CheckoutSide,
+  path: string,
+  signal: AbortSignal,
+  env: NodeJS.ProcessEnv,
+  scope: CleanupReadScope,
+): Promise<
+  NonNullable<
+    Extract<WorktreeCleanupReport, { status: "inspected" }>["content"]
+  >
+> {
+  const { gitReadOnlyOptionalExit } = checkoutGitOn(side);
+  const walk: GitlinkWalk = { populated: [], unaccounted: [] };
+  let partial = false;
+  try {
+    await walkGitlinks(side, path, { signal, env, walk, scope });
+  } catch {
+    partial = true;
+  }
+  const bucket = (): CleanupEvidenceSample<string> => ({
+    count: 0,
+    sample: [],
+    ...(partial ? { partial } : {}),
+  });
+  const content = {
+    tracked: bucket(),
+    untracked: bucket(),
+    ignored: bucket(),
+    unaccounted: bucket(),
+    submodules: bucket(),
+  };
+  const add = (bucket: CleanupEvidenceSample<string>, value: string) => {
+    bucket.count += 1;
+    if (bucket.sample.length < SAMPLE) bucket.sample.push(value.slice(0, 512));
+  };
+  for (const dir of walk.unaccounted)
+    add(content.unaccounted, `${relative(path, dir)}/`);
+  for (const dir of walk.populated)
+    add(content.submodules, relative(path, dir));
+  for (const root of [path, ...walk.populated]) {
+    const prefix = root === path ? "" : `${relative(path, root)}/`;
+    const read = async (args: string[]) => {
+      const answer = await scope.wait(signal, () =>
+        gitReadOnlyOptionalExit(args, root, signal, env),
+      );
+      if (answer.code !== 0 || answer.stderr)
+        throw new Error("Incomplete git read");
+      return answer.stdout;
+    };
+    try {
+      const entries = (await read(CONTENT_STATUS_ARGS)).split("\0");
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        if (!entry) continue;
+        const xy = entry.slice(0, 2);
+        const name = `${prefix}${entry.slice(3)}`;
+        if (xy === "??") add(content.untracked, name);
+        else if (/[RC]/.test(xy))
+          add(content.tracked, `${prefix}${entries[++i] ?? "?"} → ${name}`);
+        else add(content.tracked, name);
+      }
+    } catch {
+      content.tracked.partial = content.untracked.partial = true;
+    }
+    try {
+      for (const entry of (await read(CONTENT_IGNORED_ARGS)).split("\0"))
+        if (entry && !isRebuildableIgnoredPath(entry))
+          add(content.ignored, `${prefix}${entry}`);
+    } catch {
+      content.ignored.partial = true;
+    }
+    try {
+      for (const entry of await indexFlagged(
+        side,
+        root,
+        await read(["ls-files", "-v", "-z"]),
+        { signal, scope },
+      ))
+        add(content.unaccounted, `${prefix}${entry}`);
+    } catch {
+      content.unaccounted.partial = true;
+    }
+  }
+  return content;
 }

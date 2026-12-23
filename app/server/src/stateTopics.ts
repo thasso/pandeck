@@ -48,6 +48,21 @@ export function stateTopicFor(
   return topics.get(topic);
 }
 
+const committedObservers = new Set<{
+  topics: ReadonlySet<BroadcastTopic>;
+  sample: () => void;
+}>();
+
+/** Read-only observers see each commit, before any debounce can hide an edge. */
+export function onStateTopicCommitted(
+  topics: readonly BroadcastTopic[],
+  sample: () => void,
+): () => void {
+  const observer = { topics: new Set(topics), sample };
+  committedObservers.add(observer);
+  return () => committedObservers.delete(observer);
+}
+
 /**
  * Start publishing: every kernel sends through `broadcast`, and every
  * committed change set reports into its topic's kernel. Called once, by the
@@ -64,7 +79,19 @@ export function attachStateTopics(
   schedules.attach(broadcast);
   watches.attach(broadcast);
   reviewJobs.attach(broadcast);
-  setStateChangeSink((topic, ids) => topics.get(topic)?.report(ids));
+  setStateChangeSink((topic, ids) => {
+    topics.get(topic)?.report(ids);
+    for (const observer of [...committedObservers]) {
+      if (!observer.topics.has(topic)) continue;
+      try {
+        // touchStateTopic can report inside a non-change-set transaction.
+        // That report schedules a flush, but it is not an observed commit.
+        if (!getDb().isTransaction) observer.sample();
+      } catch {
+        console.warn(`[${topic}] committed observer failed`);
+      }
+    }
+  });
 }
 
 /** Test seam: run every kernel's SCHEDULED flush now, and nothing more. */

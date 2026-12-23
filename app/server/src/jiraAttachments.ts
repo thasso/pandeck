@@ -1,35 +1,44 @@
 /**
- * Jira issue attachments (Task-1704): the `jira_lookup kind=attachments`
- * listing and the download core Pandeck's local `jira_download_attachment`
- * and the edge's share, with the tool's definition both show.
- * Boundary-clean: it imports only the Atlassian transport, the Jira client
- * and the shared read helpers, so the edge's tools may use it
- * (`workerBoundary.test.ts`).
+ * Jira issue attachments (Task-1704): shared list and download, and the
+ * prepare/apply core for local uploads. Boundary-clean for the edge tools
+ * (`workerBoundary.test.ts`); the caller supplies the upload file access.
  *
- * Every request path is built from the issue key or the numeric attachment
- * id, never from a URL Jira returned. Every JSON read is bounded and carries
- * the call's signal. Bytes never travel through the gateway's `jira.api`
- * (the gateway config variant): both entry points refuse it. Each refusal
- * carries a reason the edge maps to its fixed text without reading the
- * message.
+ * Request paths use the issue key or numeric attachment id, never URLs Jira
+ * returned. JSON reads are bounded and carry the call's signal. All entry
+ * points refuse the gateway's `jira.api` config. Read refusals carry a reason
+ * the edge maps to fixed text.
  */
+import type {
+  JiraAttachmentUploadDisplay,
+  JiraIssueMutationItemDisplay,
+} from "@assistant/shared/jiraMutation";
 import {
   AtlassianReadLimitError,
   atlassianDownload,
 } from "./atlassian/atlassianFetch.ts";
+import { multipartUpload } from "./atlassian/multipartUpload.ts";
+import type {
+  AttachmentChangeRequest,
+  FrozenUpload,
+} from "./confluenceAttachmentChange.ts";
 import {
   atlassianConfigOf,
   jiraGet,
   jiraIssueUrl,
+  jiraPost,
   normalizeIssueInput,
   type JiraConfig,
 } from "./jiraClient.ts";
+import { JiraMutationError, jiraWrite } from "./jiraMutationErrors.ts";
+import { assertIssuePermission } from "./jiraPermissions.ts";
 import {
   JiraReadRefusal,
   clampDesiredResults,
   clampStartAt,
+  stopIfAborted,
   withSignal,
 } from "./jiraRead.ts";
+import type { WriteScope } from "./writeScope.ts";
 
 /** Upper bound for one attachment downloaded (Q8; Task-1705 lifts it). */
 export const JIRA_ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
@@ -77,7 +86,7 @@ export const JIRA_DOWNLOAD_LABEL = "Jira: Download Attachment";
 export const JIRA_DOWNLOAD_SEARCH_HINT =
   "jira attachment download file image pdf spreadsheet issue fetch";
 export const JIRA_DOWNLOAD_DESCRIPTION =
-  "Download one Jira issue attachment into this session's attachment store. The bytes never enter your context: the result names a session attachment id and its path on this host. Inspect it with read_attachment, convert_pdf or convert_xlsx, read the path in parts, or copy it into the KB with kb_write (sourceAttachmentId).";
+  "Download one Jira issue attachment into this session's attachment store. The bytes never enter your context: the result names a session attachment id and its path on this host. Inspect it with read_attachment, convert_pdf or convert_xlsx, read the path in parts, copy it into the KB with kb_write (sourceAttachmentId), or change the file and attach it back with jira_mutate_issue operation=uploadAttachment.";
 
 export const JIRA_DOWNLOAD_SCHEMA = {
   type: "object",
@@ -140,7 +149,7 @@ type RawAttachment = {
 
 type IssueAttachmentsResponse = {
   key?: unknown;
-  fields?: { attachment?: unknown } | null;
+  fields?: { attachment?: unknown; summary?: unknown } | null;
 };
 
 function refuseGatewayConfig(
@@ -201,7 +210,7 @@ function newestFirst(a: JiraAttachmentEntry, b: JiraAttachmentEntry): number {
 /** A bounded read's overflow as the caller's refusal; anything else as is. */
 async function boundedRead<T>(
   read: () => Promise<T>,
-  refusal: () => JiraAttachmentReadError,
+  refusal: () => Error,
 ): Promise<T> {
   try {
     return await read();
@@ -356,4 +365,217 @@ export async function downloadJiraAttachment(
     signal ? { signal } : {},
   );
   return { metadata, bytes, contentType };
+}
+
+type JiraUploadSource = Pick<
+  AttachmentChangeRequest,
+  "sourceAttachmentId" | "sourcePath" | "fileName"
+>;
+
+export interface JiraUploadPrepareDeps {
+  signal?: AbortSignal | undefined;
+  /** The local tool's signal, for upload preparation only. */
+  uploadSignal?: AbortSignal | undefined;
+  statUpload?(request: JiraUploadSource): { size: number };
+  /** Freeze within the byte limit before writing any copy to the store. */
+  freezeUpload?(
+    request: JiraUploadSource,
+    limitBytes: number | undefined,
+  ): Promise<FrozenUpload | "overLimit">;
+}
+
+const UPLOAD_PRECHECK_READ_BYTES = 64 * 1024;
+const UPLOAD_ANSWER_READ_BYTES = 256 * 1024;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const BODY_NOT_COMPLETED =
+  "Jira answered before the whole file was sent, so this upload may be incomplete. Check the issue before trying again.";
+
+/** Validate the issue and the site's limits before freezing any bytes. */
+export async function stageJiraAttachmentUpload(
+  config: JiraConfig,
+  clientId: string,
+  raw: JiraUploadSource & { issue?: string },
+  deps: JiraUploadPrepareDeps,
+): Promise<{ item: JiraIssueMutationItemDisplay; warning?: string }> {
+  if (!raw.issue?.trim())
+    throw new JiraMutationError(
+      `uploadAttachment item ${clientId} requires issue.`,
+    );
+  const key = normalizeIssueInput(raw.issue).toUpperCase();
+  if (!deps.freezeUpload)
+    throw new JiraMutationError("uploadAttachment is not available here.");
+  refuseGatewayConfig(config);
+  const signal = deps.signal ?? deps.uploadSignal;
+  stopIfAborted(signal);
+
+  const issue = await boundedRead(
+    () =>
+      jiraGet<IssueAttachmentsResponse>(
+        config,
+        `/rest/api/3/issue/${encodeURIComponent(key)}`,
+        { fields: "summary,attachment" },
+        withSignal(signal, { maxResponseBytes: LIST_READ_BYTES }),
+      ),
+    () =>
+      new JiraMutationError(
+        `The attachment list of ${key} is larger than the 4 MiB read limit; nothing was prepared.`,
+      ),
+  );
+  await boundedRead(
+    () =>
+      assertIssuePermission(
+        config,
+        key,
+        "CREATE_ATTACHMENTS",
+        "attach files to",
+        signal,
+        UPLOAD_PRECHECK_READ_BYTES,
+      ),
+    () =>
+      new JiraMutationError(
+        `Jira's permission answer for ${key} is larger than the 64 KiB read limit; nothing was prepared.`,
+      ),
+  );
+  const meta = await boundedRead(
+    () =>
+      jiraGet<{ enabled?: unknown; uploadLimit?: unknown } | null>(
+        config,
+        "/rest/api/3/attachment/meta",
+        undefined,
+        withSignal(signal, { maxResponseBytes: UPLOAD_PRECHECK_READ_BYTES }),
+      ),
+    () =>
+      new JiraMutationError(
+        "Jira's attachment settings are larger than the 64 KiB read limit; nothing was prepared.",
+      ),
+  );
+  if (meta?.enabled === false)
+    throw new JiraMutationError(
+      "Attachments are turned off on this Jira site; nothing was prepared.",
+    );
+  const limit = meta?.uploadLimit;
+  const uploadLimit =
+    typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0
+      ? limit
+      : undefined;
+  const overLimit = () =>
+    new JiraMutationError(
+      `The file for uploadAttachment item ${clientId} is larger than this Jira site's ${uploadLimit}-byte attachment limit; nothing was prepared.`,
+    );
+  const stat = deps.statUpload?.(raw);
+  if (stat && uploadLimit !== undefined && stat.size > uploadLimit)
+    throw overLimit();
+  stopIfAborted(signal);
+  const frozen = await deps.freezeUpload(
+    raw,
+    uploadLimit !== undefined && uploadLimit < JIRA_ATTACHMENT_MAX_BYTES
+      ? uploadLimit
+      : undefined,
+  );
+  if (
+    frozen === "overLimit" ||
+    (uploadLimit !== undefined && frozen.size > uploadLimit)
+  )
+    throw overLimit();
+  stopIfAborted(signal);
+
+  const fileName = raw.fileName?.trim() || frozen.name;
+  const attachments: unknown = issue?.fields?.attachment;
+  const sameName =
+    Array.isArray(attachments) &&
+    (attachments as (RawAttachment | null)[]).some(
+      (entry) => entry?.filename === fileName,
+    );
+  const summary = issue?.fields?.summary;
+  return {
+    item: {
+      clientId,
+      issueKey: key,
+      operation: "uploadAttachment",
+      issueUrl: jiraIssueUrl(config.jiraHost, key),
+      issueSummary: typeof summary === "string" ? summary : null,
+      fieldChanges: [],
+      attachment: {
+        fileName,
+        mediaType: frozen.mimeType || null,
+        size: frozen.size,
+        source: frozen.source,
+        stagedAttachmentId: frozen.stagedAttachmentId,
+        sha256: frozen.sha256,
+      },
+    },
+    ...(sameName
+      ? {
+          warning: `${fileName} already exists on ${key}; Jira keeps both files.`,
+        }
+      : {}),
+  };
+}
+
+export interface JiraUploadApplyDeps extends WriteScope {
+  /** Read the staged file and verify its approved digest before returning any bytes. */
+  stagedBytes?(attachment: JiraAttachmentUploadDisplay): Promise<Uint8Array>;
+}
+
+/** Send the verified file once, and only count a completed body as sent. */
+export async function executeJiraAttachmentUpload(
+  config: JiraConfig,
+  item: JiraIssueMutationItemDisplay,
+  deps: JiraUploadApplyDeps,
+): Promise<void> {
+  const { attachment, issueKey } = item;
+  if (!attachment || !issueKey)
+    throw new JiraMutationError(
+      "This attachment proposal names no issue or file.",
+    );
+  refuseGatewayConfig(config);
+  if (!deps.stagedBytes)
+    throw new JiraMutationError(
+      "uploadAttachment is not available here; nothing was uploaded.",
+    );
+  const bytes = await deps.stagedBytes(attachment);
+  stopIfAborted(deps.signal);
+  const { fileName, mediaType, sha256 } = attachment;
+  if (typeof sha256 !== "string" || !SHA256_HEX.test(sha256))
+    throw new JiraMutationError(
+      `The proposal for ${fileName} recorded no valid file digest, so it cannot be uploaded safely. Propose the upload again.`,
+    );
+  delete attachment.resultId;
+  const upload = multipartUpload({
+    bytes,
+    sha256,
+    fileName,
+    mediaType,
+    fields: [],
+  });
+  let response: unknown;
+  let answerTooLarge = false;
+  try {
+    response = await jiraWrite(
+      () =>
+        jiraPost<unknown>(
+          config,
+          `/rest/api/3/issue/${encodeURIComponent(issueKey)}/attachments`,
+          upload,
+          undefined,
+          withSignal(deps.signal, {
+            maxResponseBytes: UPLOAD_ANSWER_READ_BYTES,
+          }),
+        ),
+      deps,
+    );
+  } catch (err) {
+    if (deps.signal?.aborted || !(err instanceof AtlassianReadLimitError))
+      throw err;
+    answerTooLarge = true;
+  } finally {
+    upload.retire();
+  }
+  if (upload.state !== "completed")
+    throw new JiraMutationError(BODY_NOT_COMPLETED);
+  const first: unknown = Array.isArray(response) ? response[0] : undefined;
+  const id = (first as { id?: unknown } | null | undefined)?.id;
+  attachment.resultId = isJiraAttachmentId(id) ? id : null;
+  if (answerTooLarge)
+    item.warning = `Jira accepted ${fileName}, but its answer was too large to read the new attachment's id.`;
 }

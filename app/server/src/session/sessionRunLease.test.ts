@@ -9,6 +9,7 @@ import { afterEach, test } from "vitest";
 import {
   assertSessionRunnable,
   beginPromptRun,
+  beginWorktreeFork,
   reserveWorktreeForMutation,
   reserveWorktreeForRemoval,
   resetSessionRunLeasesForTests,
@@ -93,6 +94,30 @@ test("a run in flight refuses a removal of its worktree, which must then stop", 
   const release = reserveWorktreeForRemoval("wt-1", "cleanup");
   assert.ok(release, "released again once the run finished");
   release!();
+});
+
+test("forks count against removal only, until every fork releases", () => {
+  const wt = "wt-1";
+  sessionsIn({ caller: wt });
+  const first = beginWorktreeFork(wt);
+  const second = beginWorktreeFork(wt);
+  assert.doesNotThrow(() => assertSessionRunnable("caller"));
+  assert.equal(reserveWorktreeForRemoval(wt, "cleanup"), undefined);
+  const removeOther = reserveWorktreeForRemoval("wt-other", "cleanup");
+  assert.ok(removeOther);
+  removeOther();
+  const prompt = beginPromptRun("caller");
+  const mutation = reserveWorktreeForMutation(wt, "caller", "checked delivery");
+  assert.ok(mutation, "a fork must not count as another prompt");
+  mutation();
+  prompt();
+  first();
+  first();
+  assert.equal(reserveWorktreeForRemoval(wt, "cleanup"), undefined);
+  second();
+  const release = reserveWorktreeForRemoval(wt, "cleanup");
+  assert.ok(release);
+  release();
 });
 
 test("a caller may reserve its own running worktree but no peer may write or start", () => {

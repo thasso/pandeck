@@ -256,3 +256,160 @@ describe("AssistantSocket presence", () => {
     ]);
   });
 });
+
+describe("AssistantSocket deliberate input", () => {
+  const interactions = (ws: FakeSocket) =>
+    ws.sent.filter((msg) => msg.type === "userInteraction");
+
+  function inputFixture() {
+    // jsdom's dispatchEvent cannot generate trusted input. Use the actual
+    // registered listener for those positives and normal dispatch for negatives.
+    socket.dispose();
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    socket.connect();
+    const listeners = add.mock.calls.filter(
+      ([type]) => type === "pointerdown" || type === "keydown",
+    );
+    expect(listeners.map(([type, , capture]) => [type, capture])).toEqual([
+      ["pointerdown", true],
+      ["keydown", true],
+    ]);
+    return {
+      input(type: "keydown" | "pointerdown") {
+        const listener = listeners.find(([name]) => name === type)?.[1];
+        if (typeof listener !== "function")
+          throw new Error("missing input listener");
+        listener.call(document, { type, isTrusted: true } as Event);
+      },
+      assertRemoved() {
+        for (const [type, listener] of listeners)
+          expect(remove).toHaveBeenCalledWith(type, listener, true);
+      },
+    };
+  }
+
+  it("never reports on restore, open, watched presence, programmatic input or reconnect", () => {
+    const f = inputFixture();
+    const ws = latest();
+    socket.send(loadSession);
+    ws.accept();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    resume();
+    ws.receive({ type: "pong", id: pingId(ws) });
+    document.dispatchEvent(new Event("keydown"));
+    document.dispatchEvent(new Event("pointerdown"));
+    expect(interactions(ws)).toEqual([]);
+    f.input("pointerdown");
+    f.input("keydown");
+    expect(interactions(ws)).toEqual([{ type: "userInteraction" }]);
+    ws.drop();
+    vi.advanceTimersByTime(1000);
+    const next = latest();
+    next.accept();
+    expect(interactions(next)).toEqual([]);
+    f.input("keydown");
+    expect(interactions(next)).toEqual([{ type: "userInteraction" }]);
+    socket.dispose();
+    f.assertRemoved();
+  });
+
+  it("reports trusted input on the matching resume pong before held navigation", () => {
+    const { input } = inputFixture();
+    const ws = latest();
+    ws.accept();
+    resume();
+    const id = pingId(ws);
+    input("pointerdown");
+    socket.send(loadSession);
+    input("keydown");
+    ws.receive({ type: "pong", id: `${id}-stale` });
+    expect(ws.sent).toEqual([{ type: "ping", id }]);
+    ws.receive({ type: "pong", id });
+    expect(ws.sent).toEqual([
+      { type: "ping", id },
+      { type: "userInteraction" },
+      loadSession,
+    ]);
+    ws.receive({ type: "pong", id });
+    resume();
+    input("pointerdown");
+    ws.receive({ type: "pong", id: pingId(ws) });
+    expect(interactions(ws)).toEqual([{ type: "userInteraction" }]);
+  });
+
+  it.each(["timeout", "close", "dispose"] as const)(
+    "drops the probe's input evidence on %s and never sends it on replacement",
+    (end) => {
+      const { input } = inputFixture();
+      const old = latest();
+      old.accept();
+      resume();
+      const id = pingId(old);
+      input("pointerdown");
+      socket.send(loadSession);
+      if (end === "timeout") vi.advanceTimersByTime(1500);
+      else if (end === "close") {
+        old.drop();
+        vi.advanceTimersByTime(1000);
+      } else {
+        socket.dispose();
+        socket.connect();
+      }
+      old.receive({ type: "pong", id });
+      expect(interactions(old)).toEqual([]);
+      const fresh = latest();
+      expect(fresh).not.toBe(old);
+      fresh.accept();
+      expect(fresh.sent).toEqual([loadSession]);
+      resume();
+      fresh.receive({ type: "pong", id });
+      document.dispatchEvent(new Event("pointerdown"));
+      fresh.receive({ type: "pong", id: pingId(fresh) });
+      expect(interactions(fresh)).toEqual([]);
+    },
+  );
+
+  it("a failed interaction write on pong does not block navigation or retry before another input", () => {
+    const { input } = inputFixture();
+    const ws = latest();
+    ws.accept();
+    resume();
+    const id = pingId(ws);
+    input("pointerdown");
+    socket.send(loadSession);
+    const send = vi.spyOn(ws, "send").mockImplementationOnce(() => {
+      throw new Error("write failed");
+    });
+    ws.receive({ type: "pong", id });
+    ws.receive({ type: "pong", id });
+    expect(send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+      { type: "userInteraction" },
+      loadSession,
+    ]);
+    expect(ws.sent).toEqual([{ type: "ping", id }, loadSession]);
+    input("keydown");
+    input("pointerdown");
+    expect(interactions(ws)).toEqual([{ type: "userInteraction" }]);
+  });
+
+  it("marks only a successful open-socket write and never queues a gesture", () => {
+    const { input } = inputFixture();
+    const ws = latest();
+    input("keydown"); // connecting
+    ws.accept();
+    ws.readyState = FakeSocket.CLOSING;
+    input("pointerdown");
+    ws.readyState = FakeSocket.OPEN;
+    expect(interactions(ws)).toEqual([]);
+    vi.spyOn(ws, "send").mockImplementationOnce(() => {
+      throw new Error("write failed");
+    });
+    input("keydown");
+    expect(interactions(ws)).toEqual([]);
+    input("pointerdown");
+    input("keydown");
+    expect(interactions(ws)).toEqual([{ type: "userInteraction" }]);
+  });
+});

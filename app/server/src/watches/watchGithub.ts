@@ -41,6 +41,37 @@
  * request's general comments (`pullRequestComments`) and the account a
  * username names (`userAccountId`); a gateway too old to forward the
  * username read fails it as `unsupported`, never through a broader read.
+ *
+ * An issue's state (`issue`) is one GraphQL read under the same rules,
+ * needing no pull request: guarded at its send with the GraphQL budget,
+ * checked against the proven login, answered only by a literal issue of
+ * exactly that number in exactly that repository, and, with a pin, only by
+ * that same issue node. A number naming a pull request is refused as such;
+ * no pull request is read for it and nothing is shared or kept.
+ *
+ * An issue's comments (`issueComments`) are read the same way by the
+ * validated number and the exact pinned issue node, every page proving that
+ * issue again: no pull request, no separate issue read. The first page's
+ * proven state may be handed to the caller once, after that page's whole
+ * envelope, its account, the batch's currency and the pin are proven,
+ * without waiting for later pages and kept whatever they bring. An issue
+ * this batch proved (`issue`) is also what authorizes a username read
+ * (`userAccountId`) for an issue Watch's creation, as a proven pull request
+ * does for a pull request Watch.
+ *
+ * A repository's open pull requests and their outstanding review requests
+ * (`reviewRequests`) are GraphQL reads under the same rules, needing no
+ * pull request proof: at most ten pages, each guarded at its send with the
+ * GraphQL budget and the caller's demand, each answer checked against the
+ * proven login and proving the repository (and its pinned node, with a pin)
+ * before the next page leaves. Only a whole scan counts. A preview proves
+ * the repository's node alone (`reviewRequestRepository`), listing nothing.
+ * The viewer's team membership (`teamMembership`) is one REST core read,
+ * shared within the batch by every check on the same proof (route and
+ * account) that still needs it, never across batches or proofs; a waiter
+ * that no longer needs it or is no longer current neither keeps it going
+ * nor ends it for a waiter that does. A review request check that needs no
+ * teams never reads it.
  */
 import {
   GITHUB_API_BASE,
@@ -55,19 +86,38 @@ import {
 } from "../githubClient.ts";
 import {
   githubCommitCiEvidence,
+  githubIssueComments,
+  githubIssueState,
   githubPullRequestComments,
   githubPullRequestLifecycle,
   githubPullRequestReviewComments,
   githubPullRequestReviews,
   githubReviewThreadOfOriginal,
+  githubReviewRequestRepository,
+  githubReviewRequests,
   githubReviewThreadResolved,
+  githubTeamMembership,
   githubUserAccountId,
 } from "../gitHosting.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
 import {
+  GithubIssueRefusal,
+  type GithubIssueObservation,
+} from "../githubIssueEvidence.ts";
+import {
+  GithubIssueCommentRefusal,
+  type GithubIssueComment,
+} from "../githubIssueCommentEvidence.ts";
+import {
   GithubReviewRefusal,
   type GithubReview,
 } from "../githubReviewEvidence.ts";
+import {
+  GithubReviewRequestRefusal,
+  GithubTeamMembershipRefusal,
+  type GithubReviewRequestScan,
+  type GithubTeamMembership,
+} from "../githubReviewRequestEvidence.ts";
 import {
   GithubReviewCommentRefusal,
   type GithubReviewComment,
@@ -191,6 +241,37 @@ const MESSAGES = {
     "GitHub has no user with this username, or the connected account can't see it.",
   userSelf:
     "This username is the GitHub account the Watch checks with. Name another user, or watch all comments.",
+  invalidIssue: "The GitHub issue number isn't valid.",
+  issueEvidence:
+    "GitHub didn't show this issue's state. Check the repository and number, and that the connected account can see the issue.",
+  issuePullRequest:
+    "This number is a pull request, not an issue. Watch it as a pull request instead.",
+  issueReplaced:
+    "This issue number no longer names the issue the Watch was created for. Create a new Watch.",
+  issueCommentEvidence:
+    "GitHub returned an incomplete or inconsistent list of this issue's comments.",
+  issueCommentLimit:
+    "This issue has more comments than a Watch can check (at most 1,000).",
+  issueCommentTracked:
+    "This issue has had more comments than a Watch can track (at most 1,000). Create a new Watch.",
+  repositoryEvidence:
+    "GitHub didn't show this repository. Check the owner and name, and that the connected account can see it.",
+  reviewRequestEvidence:
+    "GitHub returned an incomplete or inconsistent list of this repository's open pull requests and review requests.",
+  reviewRequestPullLimit:
+    "This repository has more open pull requests than a Watch can check (at most 1,000).",
+  reviewRequestLimit:
+    "A pull request in this repository has more review requests than a Watch can check (at most 100).",
+  reviewRequestTracked:
+    "More review requests in this repository count for this Watch than it can track (at most 1,000).",
+  teamDetail:
+    "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.",
+  teamEvidence:
+    "GitHub didn't return a usable list of your teams. Choose Me to watch only requests for you.",
+  teamLimit:
+    "Your account belongs to more teams than a Watch can check (at most 99). Choose Me to watch only requests for you.",
+  teamDenied:
+    "GitHub didn't let the connected account list its teams. Choose Me to watch only requests for you.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -349,8 +430,11 @@ interface WatchGithub {
   ): Promise<GithubPullRequestComment[]>;
   /**
    * The numeric account ID of the GitHub user `login` (`WATCH_USER_LOGIN`,
-   * `invalidUser` otherwise, before any send), for a Watch on `pull`
-   * (proven as for {@link reviewThreadOf}): one exact username read
+   * `invalidUser` otherwise, before any send), for a Watch on `subject`:
+   * a pull request proven as for {@link reviewThreadOf}, or an issue this
+   * batch's {@link issue} returned on the same route and account for this
+   * repository, by that very object (`invalid` otherwise, before any send;
+   * a copy or a caller's edit proves nothing new). One exact username read
    * (`githubUserAccountId`) guarded at its send, never cached. No such user
    * fails as `userNotFound`, this binding's own account as `userSelf`, any
    * other answer that is not that login (ignoring ASCII case) with a
@@ -359,13 +443,128 @@ interface WatchGithub {
    * synchronously before any effect.
    */
   userAccountId(
-    pull: GithubPullRequestLifecycle,
+    subject: GithubPullRequestLifecycle | GithubIssueObservation,
     login: string,
     options?: WatchGithubThreadOptions,
   ): Promise<number>;
+  /**
+   * Whether issue `number` (a GraphQL `Int`) of this repository is open or
+   * closed, from one `GITHUB_ISSUE_STATE` read (`githubIssueState`) guarded
+   * at each send with the GraphQL budget and `demand`; no pull request is
+   * read or needed. With `nodeId` (the gateway's node ID grammar), only
+   * that exact issue node counts (`issueReplaced` otherwise). A malformed
+   * number or pin is `invalidIssue` before any send. A pull request of that
+   * number fails as `issuePullRequest`, any answer that does not prove that
+   * issue's state (missing, not visible, moved, malformed, GraphQL errors)
+   * as `issueEvidence`: never closed by default. A fresh copy, never shown,
+   * that {@link userAccountId} accepts for this repository; current when it
+   * resolves, assert again synchronously before any effect.
+   */
+  issue(
+    number: number,
+    nodeId?: string,
+    options?: WatchGithubReadOptions,
+  ): Promise<GithubIssueObservation>;
+  /**
+   * Every comment of issue `number` (a GraphQL `Int`) of this repository,
+   * whose node ID must be exactly `nodeId` (the gateway's node ID grammar,
+   * from an earlier proof of this issue): at most 1,000 in ten pages of
+   * `GITHUB_ISSUE_COMMENTS` (`githubIssueComments`), each page guarded at
+   * its send with the GraphQL budget and `demand`, each answer checked
+   * against the proven login and proving that issue again. A malformed
+   * number or pin is `invalidIssue` before any send. A pull request of that
+   * number fails as `issuePullRequest`, another node as `issueReplaced`, a
+   * page that does not prove the issue as `issueEvidence`, a longer list as
+   * `issueCommentLimit`, contradictory, partial or malformed pages as
+   * `issueCommentEvidence`. Only the whole list, never part of one; read
+   * anew on every call, nothing shared or kept. Never shown; current when it
+   * resolves, assert again synchronously before any effect.
+   */
+  issueComments(
+    number: number,
+    nodeId: string,
+    options?: WatchGithubIssueCommentOptions,
+  ): Promise<GithubIssueComment[]>;
+  /**
+   * For a review request Watch's preview: the private node ID of this
+   * repository, from one `GITHUB_REVIEW_REQUEST_REPOSITORY` read
+   * (`githubReviewRequestRepository`) guarded at its send with the GraphQL
+   * budget and `demand`. Lists no pull request and reads no team. An answer
+   * that is not exactly this repository (ignoring ASCII case) with a valid
+   * node ID fails as `repositoryEvidence`. Never shown; current when it
+   * resolves, assert again synchronously before any effect.
+   */
+  reviewRequestRepository(options?: WatchGithubReadOptions): Promise<string>;
+  /**
+   * Every open pull request of this repository with its outstanding review
+   * requests: at most 1,000 in ten pages (`githubReviewRequests`), of
+   * `GITHUB_REVIEW_REQUESTS` while `options.teams` holds, else of
+   * `GITHUB_REVIEW_REQUESTS_DIRECT`, each page guarded at its send with the
+   * GraphQL budget and `demand`, each answer checked against the proven
+   * login and proving the repository before the next page leaves. GitHub
+   * refusing the Team fields or hiding a reviewer is `teamDetail`, handed
+   * to `options.teamsUnavailable` when given (the refused page is asked
+   * once more without Team fields if it returns), else the failure. With
+   * `repositoryNodeId` (the gateway's node ID grammar, `invalid` otherwise
+   * before any send), every page must name that node (`repository`
+   * otherwise, from the first page on). More open pull requests fail as
+   * `reviewRequestPullLimit` on the first page, a pull request with more
+   * than 100 requests as `reviewRequestLimit`, any partial, contradictory
+   * or malformed page as `reviewRequestEvidence`. Only a whole scan, a
+   * fresh copy, never part of one; read anew on every call, nothing shared
+   * or kept. Never shown; current when it resolves, assert again
+   * synchronously before any effect.
+   */
+  reviewRequests(
+    repositoryNodeId?: string,
+    options?: WatchGithubReviewRequestOptions,
+  ): Promise<GithubReviewRequestScan>;
+  /**
+   * The proven account's visible team memberships, opaque
+   * (`githubTeamMembership`): one REST `GET /user/teams?per_page=100`,
+   * guarded at each send with the core budget, never a second page. Shared
+   * by every check of this batch on the same proof (route and account),
+   * whatever its repository, its answer and failure included: it leaves,
+   * and is retried after a busy answer, only while at least one waiting
+   * check is current and its `demand` holds, so a waiter that has gone
+   * neither keeps it going nor fails it for one that still needs it. Once
+   * none does it stays unsent, each waiter fails with its own reason and
+   * it leaves the batch, so a later check reads anew; so does a read that
+   * a guard refused before anything was sent. Never shared across batches
+   * or proofs. A next page or 100 teams or more fail as `teamLimit`, a
+   * malformed list as `teamEvidence`, a denial as `teamDenied`. Current when
+   * it resolves; assert again synchronously before any effect.
+   */
+  teamMembership(
+    options?: WatchGithubReadOptions,
+  ): Promise<GithubTeamMembership>;
 }
 
-/** How an automatic pull request read or account proof is guarded. */
+/** How one issue comment list is guarded and what it reports on the way. */
+interface WatchGithubIssueCommentOptions {
+  /**
+   * Runs synchronously before the first page and right before each page
+   * actually leaves (after a gateway queue wait, before every busy retry),
+   * after the currency check and before `beforeDispatch`. A throw leaves
+   * that page and every later one unsent and reaches the caller unchanged:
+   * the place to stop once no Watch still needs the list.
+   */
+  demand?: () => void;
+  /**
+   * Gets the issue the first page proved (number, pinned node ID, state), a
+   * fresh copy, synchronously and at most once: after that page's whole
+   * GraphQL envelope (no `errors`), its account, the batch's currency
+   * (cancellation, route, login) and the pin are proven, before its
+   * comments are parsed and without waiting for any later page. Whatever
+   * the list then brings, its own failure or size included, this state was
+   * proven. Never called for a page that proves less, so never from partial
+   * data. Not a handle for {@link WatchGithub.userAccountId}. A throw leaves
+   * every later page unsent and reaches the caller unchanged.
+   */
+  observe?: (issue: GithubIssueObservation) => void;
+}
+
+/** How an automatic pull request or issue read or account proof is guarded. */
 interface WatchGithubReadOptions {
   /**
    * Runs synchronously before the read and right before it actually leaves
@@ -375,6 +574,24 @@ interface WatchGithubReadOptions {
    * Without it, the read is always needed.
    */
   demand?: () => void;
+}
+
+/** How a review request scan is read. */
+interface WatchGithubReviewRequestOptions extends WatchGithubReadOptions {
+  /**
+   * Whether a team choice still needs the scan's Team fields: asked before
+   * each page and again at its send. Without it, or once false, pages go
+   * without them (Me alone, never a team match).
+   */
+  teams?: () => boolean;
+  /**
+   * Called once GitHub refused the Team fields or hid a reviewer, with the
+   * fixed `teamDetail` error, after the currency check. Returning reads the
+   * rest of the scan without Team fields, the refused page again first; a
+   * throw ends the scan and arrives unchanged. Without it, the scan fails
+   * with that error.
+   */
+  teamsUnavailable?: (error: WatchGithubError) => void;
 }
 
 /** How one review discussion read is guarded. */
@@ -407,11 +624,14 @@ export interface WatchGithubBatch {
    * Prove the route serving `owner/repo` and its account. With `expected`,
    * refuses (`account`) unless the proof is that route and account ID; no
    * pull request is read then. Compatible connects of one batch share one
-   * identity read, its answer and failure included. Its `demand` is that of
-   * every connect still waiting for it: at each send it leaves while any of
-   * them needs it. Once none does, it stays unsent, each waiting connect
-   * fails with its own demand's throw (or the first one seen), and it leaves
-   * the batch at once, so a later connect proves the route anew.
+   * identity read, its answer and failure included. At each send (and busy
+   * retry) it leaves while any connect still waiting for it is both current
+   * (its own repository still on that route) and needs it by its `demand`;
+   * whichever connect started it has no special role. Once none does, it
+   * stays unsent, each waiting connect fails with its own reason (or the
+   * first one seen), and it leaves the batch at once, so a later connect
+   * proves the route anew. A connect whose own repository left the route
+   * fails as `changed`, whatever the shared answer.
    */
   connect(
     locator: { owner: string; repo: string },
@@ -424,12 +644,19 @@ interface Proof {
   config: GithubApiConfig;
   promise: Promise<WatchGithubBinding>;
   /**
-   * Each connect still waiting for the identity answer, with its demand;
-   * one without demand always needs it.
+   * Each connect still waiting for the identity answer: its own currency
+   * assertion (its repository's sticky route fence) and demand; one without
+   * demand needs it while it is current.
    */
-  waiting: Set<{ demand: (() => void) | undefined }>;
-  /** Refused unsent because no waiting connect still needed it. */
+  waiting: Set<{ assertCurrent: () => void; demand: (() => void) | undefined }>;
+  /** Refused unsent because no waiting connect was current and needed it. */
   abandoned: boolean;
+  /**
+   * A guard's throw (cancellation or the caller's `beforeDispatch`) that
+   * left a send of the identity read unsent: it reaches every waiting
+   * connect unchanged.
+   */
+  refusal: { error: unknown } | undefined;
   /** An answer came from another account: nothing of this route is current. */
   accountChanged: boolean;
   /**
@@ -449,6 +676,28 @@ interface Proof {
     GithubPullRequestLifecycle,
     { repo: string; number: number; nodeId: string }
   >;
+  /**
+   * Each issue observation this route's `issue` reads returned, with its
+   * repository (`owner/repo`, lowercase), number and node ID as proven.
+   */
+  issues: WeakMap<
+    GithubIssueObservation,
+    { repo: string; number: number; nodeId: string }
+  >;
+  /** This batch's team membership read on the route, while shared. */
+  teams: SharedTeams | undefined;
+}
+
+/** One team membership read shared by the checks waiting for it. */
+interface SharedTeams {
+  promise: Promise<GithubTeamMembership>;
+  /**
+   * Each check still waiting for the answer: its own currency assertion
+   * and demand; one without demand needs it while it is current.
+   */
+  waiting: Set<{ assertCurrent: () => void; demand: (() => void) | undefined }>;
+  /** Refused unsent because no waiting check was current and needed it. */
+  abandoned: boolean;
 }
 
 function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
@@ -487,14 +736,23 @@ type WatchGithubRead =
   | "threads"
   | "thread"
   | "prComments"
-  | "user";
+  | "user"
+  | "issue"
+  | "issueComments"
+  | "repository"
+  | "reviewRequests"
+  | "teams";
 
 /** The GraphQL reads; every other read is REST core. */
 const isGraphqlRead = (what: WatchGithubRead): boolean =>
   what === "threads" ||
   what === "thread" ||
   what === "prComments" ||
-  what === "user";
+  what === "user" ||
+  what === "issue" ||
+  what === "issueComments" ||
+  what === "repository" ||
+  what === "reviewRequests";
 
 function classify(
   err: unknown,
@@ -568,6 +826,57 @@ function classify(
           what === "user" ? "userEvidence" : "prCommentEvidence",
         );
     }
+  if (err instanceof GithubIssueCommentRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "size":
+        return new WatchGithubError("issueCommentLimit");
+      case "replaced":
+        return new WatchGithubError("issueReplaced");
+      default:
+        return new WatchGithubError("issueCommentEvidence");
+    }
+  if (err instanceof GithubIssueRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "pullRequest":
+        return new WatchGithubError("issuePullRequest");
+      default:
+        return new WatchGithubError("issueEvidence");
+    }
+  if (err instanceof GithubReviewRequestRefusal)
+    switch (err.kind) {
+      case "throttled":
+        return throttled(err.retryAt);
+      case "account":
+        return new WatchGithubError("account");
+      case "repository":
+        return new WatchGithubError("repository");
+      case "pullLimit":
+        return new WatchGithubError("reviewRequestPullLimit");
+      case "requestLimit":
+        return new WatchGithubError("reviewRequestLimit");
+      default:
+        return new WatchGithubError(
+          what === "repository"
+            ? "repositoryEvidence"
+            : "reviewRequestEvidence",
+        );
+    }
+  if (err instanceof GithubTeamMembershipRefusal)
+    return new WatchGithubError(
+      err.kind === "account"
+        ? "account"
+        : err.kind === "size"
+          ? "teamLimit"
+          : "teamEvidence",
+    );
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
@@ -590,13 +899,26 @@ function classify(
                 ? "prCommentEvidence"
                 : what === "user"
                   ? "userEvidence"
-                  : "identity",
+                  : what === "issue"
+                    ? "issueEvidence"
+                    : what === "issueComments"
+                      ? "issueCommentEvidence"
+                      : what === "repository"
+                        ? "repositoryEvidence"
+                        : what === "reviewRequests"
+                          ? "reviewRequestEvidence"
+                          : what === "teams"
+                            ? "teamEvidence"
+                            : "identity",
     );
   if (err instanceof GithubHttpError) {
+    // The answer's own whole-zero remainder is a throttle even with no usable
+    // reset: without a deadline the caller's cooldown fallback applies.
     if (
       err.status === 429 ||
       (err.status === 403 &&
-        (reset !== undefined ||
+        (err.rateExhausted ||
+          reset !== undefined ||
           err.retryAt !== undefined ||
           /rate limit/i.test(err.responseText ?? "")))
     )
@@ -609,6 +931,11 @@ function classify(
     // GitHub answers an unknown commit with 422 ("No commit found").
     if ((err.status === 404 || err.status === 422) && what === "checks")
       return new WatchGithubError("commitNotFound");
+    if (
+      what === "teams" &&
+      (err.status === 401 || err.status === 403 || err.status === 404)
+    )
+      return new WatchGithubError("teamDenied");
     if (err.status === 401 || err.status === 403)
       return new WatchGithubError("denied");
   }
@@ -629,6 +956,7 @@ export function watchGithubBatch(
    * caller unchanged and the request stays unsent. An answer that arrives
    * once the batch is cancelled is refused. A guard is not rerun on the
    * answer: a cooldown that starts while it is in flight does not discard it.
+   * A throw `own` claims (the caller's own callback's) also arrives unchanged.
    */
   const dispatch = async <T>(
     config: GithubApiConfig,
@@ -636,6 +964,7 @@ export function watchGithubBatch(
     what: WatchGithubRead,
     send: (guard: () => void) => Promise<T>,
     demand?: () => void,
+    own?: (error: unknown) => boolean,
   ): Promise<T> => {
     let refused: { error: unknown } | undefined;
     const guard = () => {
@@ -654,7 +983,7 @@ export function watchGithubBatch(
     try {
       result = await send(guard);
     } catch (err) {
-      if (refused && err === refused.error) throw err;
+      if ((refused && err === refused.error) || own?.(err)) throw err;
       const error = classify(err, config, signal, what);
       // A failure of a check that is no longer current reports why it is not.
       if (error.kind !== "account" && error.kind !== "aborted") assertCurrent();
@@ -687,15 +1016,13 @@ export function watchGithubBatch(
   };
 
   /**
-   * The batch's proof for `config`'s route, started by `owner/repo`, with
-   * `waiter` among those waiting for it.
+   * The batch's proof for `config`'s route, with `waiter` among those
+   * waiting for it.
    */
   const proofFor = (
-    owner: string,
-    repo: string,
     config: GithubApiConfig,
     route: WatchGithubRoute,
-    waiter: { demand: (() => void) | undefined },
+    waiter: { assertCurrent: () => void; demand: (() => void) | undefined },
   ): Proof => {
     const shared = proofs.find((proof) => sameRoute(proof.config, config));
     if (shared) {
@@ -707,30 +1034,37 @@ export function watchGithubBatch(
       promise: undefined as unknown as Promise<WatchGithubBinding>,
       waiting: new Set([waiter]),
       abandoned: false,
+      refusal: undefined,
       accountChanged: false,
       loginChanged: false,
       ci: new Map(),
       pulls: new WeakMap(),
+      issues: new WeakMap(),
+      teams: undefined,
     };
-    const routeCurrent = routeFence(owner, repo, config);
-    // Needed while any waiting connect needs it. Once none does, it leaves
-    // the batch before its refusal settles: a connect from then on starts a
-    // new proof instead of sharing the abandoned one.
+    // Needed while any waiting connect is current and needs it: the starter's
+    // own route or demand never fails a peer that still needs it, nor does a
+    // stale peer keep it going. Once none does, it leaves the batch before
+    // its refusal settles: a connect from then on starts a new proof instead
+    // of sharing the abandoned one.
     const needed = () => {
-      let gone: unknown;
-      for (const { demand } of proof.waiting) {
-        if (!demand) return;
+      // The first waiter's own refusal, kept as thrown, boxed so its type
+      // stays `unknown`; a nullish throw names none, as before.
+      let gone: { error: unknown } | undefined;
+      for (const waiting of proof.waiting) {
         try {
-          demand();
+          waiting.assertCurrent();
+          waiting.demand?.();
           return;
         } catch (error) {
-          gone ??= error;
+          if (!gone && error != null) gone = { error };
         }
       }
       proof.abandoned = true;
       const at = proofs.indexOf(proof);
       if (at >= 0) proofs.splice(at, 1);
-      throw gone;
+      if (gone) throw gone.error;
+      throw new WatchGithubError("changed");
     };
     // Listed before its first guard can run, so an abandonment unlists it.
     proofs.push(proof);
@@ -738,14 +1072,20 @@ export function watchGithubBatch(
       config,
       () => {
         if (signal?.aborted) throw new WatchGithubError("aborted");
-        if (!routeCurrent()) throw new WatchGithubError("changed");
       },
       "identity",
       (guard) =>
         readAuthenticatedAccount(
           config,
           requestSignal(signal, IDENTITY_READ_MS),
-          guard,
+          () => {
+            try {
+              guard();
+            } catch (error) {
+              proof.refusal = { error };
+              throw error;
+            }
+          },
         ),
       needed,
     ).then((account) => ({
@@ -779,15 +1119,33 @@ export function watchGithubBatch(
       const route = config ? routeOf(config) : null;
       if (!config || !route) throw new WatchGithubError("unavailable");
       const pinned = config;
-      const waiter = { demand: connectOptions.demand };
-      const proof = proofFor(owner, repo, pinned, route, waiter);
+      // This connect's own fence, from before it joins until it ends.
       const routeCurrent = routeFence(owner, repo, pinned);
+      const waiter = {
+        assertCurrent: () => {
+          if (signal?.aborted) throw new WatchGithubError("aborted");
+          if (!routeCurrent()) throw new WatchGithubError("changed");
+        },
+        demand: connectOptions.demand,
+      };
+      const proof = proofFor(pinned, route, waiter);
       let binding: WatchGithubBinding;
       try {
         binding = await proof.promise;
       } catch (err) {
         // Abandoned unsent: this connect's own reason when it has one.
-        if (proof.abandoned) waiter.demand?.();
+        if (proof.abandoned) {
+          waiter.assertCurrent();
+          waiter.demand?.();
+        } else if (
+          err !== proof.refusal?.error &&
+          !(
+            err instanceof WatchGithubError &&
+            (err.kind === "account" || err.kind === "aborted")
+          )
+        )
+          // A sent failure of a connect that is no longer current reports why.
+          waiter.assertCurrent();
         throw err;
       } finally {
         proof.waiting.delete(waiter);
@@ -881,7 +1239,7 @@ export function watchGithubBatch(
        */
       const provenThreadRead = async <T>(
         pull: GithubPullRequestLifecycle,
-        what: "threads" | "thread" | "prComments" | "user",
+        what: "threads" | "thread" | "prComments",
         valid: boolean,
         read: (
           proven: { number: number; nodeId: string },
@@ -896,7 +1254,30 @@ export function watchGithubBatch(
           !isGithubGraphqlNumber(proven.number)
         )
           throw new WatchGithubError("invalid");
-        const { demand } = threadOptions;
+        return guardedRead(
+          what,
+          (guard) => read(proven, guard),
+          threadOptions.demand,
+        );
+      };
+      /**
+       * One GraphQL read of this route, refused before any send once the
+       * batch is not current or `demand` throws, guarded at each send and
+       * current when it resolves; another account's answer ends the proof.
+       */
+      const guardedRead = async <T>(
+        what:
+          | "threads"
+          | "thread"
+          | "prComments"
+          | "user"
+          | "issueComments"
+          | "repository"
+          | "reviewRequests",
+        read: (guard: () => void) => Promise<T>,
+        demand: (() => void) | undefined,
+        own?: (error: unknown) => boolean,
+      ): Promise<T> => {
         assertCurrent();
         demand?.();
         try {
@@ -904,8 +1285,9 @@ export function watchGithubBatch(
             pinned,
             assertCurrent,
             what,
-            (guard) => read(proven, guard),
+            read,
             demand,
+            own,
           );
           assertCurrent();
           return result;
@@ -920,6 +1302,71 @@ export function watchGithubBatch(
         answeredBy,
         dispatchGuard: guard,
       });
+      /**
+       * The proof's shared team membership read, started for `first`. Each
+       * send (and busy retry) leaves only while the batch is not cancelled,
+       * no other account answered and at least one waiting check is current
+       * with its demand holding: the starter's own currency or demand never
+       * fails a peer that still needs it. Once none does, it stays unsent and
+       * leaves the proof at once; so does one a guard refused before any
+       * send, so a later check reads anew instead of inheriting it.
+       */
+      const startTeams = (first: {
+        assertCurrent: () => void;
+        demand: (() => void) | undefined;
+      }): SharedTeams => {
+        const shared: SharedTeams = {
+          promise: undefined as unknown as Promise<GithubTeamMembership>,
+          waiting: new Set([first]),
+          abandoned: false,
+        };
+        let sent = false;
+        const leave = () => {
+          if (proof.teams === shared) proof.teams = undefined;
+        };
+        const needed = () => {
+          // The first waiter's own refusal, kept as thrown (see `proofFor`).
+          let gone: { error: unknown } | undefined;
+          for (const waiting of shared.waiting) {
+            try {
+              waiting.assertCurrent();
+              waiting.demand?.();
+              return;
+            } catch (error) {
+              if (!gone && error != null) gone = { error };
+            }
+          }
+          shared.abandoned = true;
+          leave();
+          if (gone) throw gone.error;
+          throw new WatchGithubError("changed");
+        };
+        // Listed before its first guard can run, so an abandonment unlists it.
+        proof.teams = shared;
+        shared.promise = dispatch(
+          pinned,
+          () => {
+            if (signal?.aborted) throw new WatchGithubError("aborted");
+            if (proof.accountChanged) throw new WatchGithubError("account");
+          },
+          "teams",
+          (guard) =>
+            githubTeamMembership(
+              pinned,
+              threadReadOptions(() => {
+                guard();
+                sent = true;
+              }),
+            ),
+          needed,
+        ).catch((err: unknown) => {
+          if (err instanceof WatchGithubError && err.kind === "account")
+            proof.accountChanged = true;
+          if (!sent) leave();
+          throw err;
+        });
+        return shared;
+      };
       assertCurrent();
       if (
         expected &&
@@ -1058,28 +1505,193 @@ export function watchGithubBatch(
               ),
             commentOptions,
           ),
-        userAccountId: async (pull, login, userOptions) => {
+        userAccountId: async (subject, login, userOptions = {}) => {
+          // A pull request or an issue this route's checks proved, by the
+          // very object they returned: never a copy or a caller's fields.
+          const proven =
+            proof.pulls.get(subject as GithubPullRequestLifecycle) ??
+            proof.issues.get(subject as GithubIssueObservation);
           // A malformed name is the caller's, refused before any send; a
-          // pull request this batch did not prove stays `invalid`.
-          const proven = proof.pulls.get(pull);
+          // subject this batch did not prove stays `invalid`.
           if (
             proven?.repo === repoKey &&
             (typeof login !== "string" || !WATCH_USER_LOGIN.test(login))
           )
             throw new WatchGithubError("invalidUser");
-          return provenThreadRead(
-            pull,
+          if (proven?.repo !== repoKey || !isGithubGraphqlNumber(proven.number))
+            throw new WatchGithubError("invalid");
+          return guardedRead(
             "user",
-            true,
-            (_proven, guard) =>
+            (guard) =>
               githubUserAccountId(
                 pinned,
                 login,
                 binding.accountId,
                 threadReadOptions(guard),
               ),
-            userOptions,
+            userOptions.demand,
           );
+        },
+        async issue(number, nodeId, readOptions = {}) {
+          if (
+            !isGithubGraphqlNumber(number) ||
+            (nodeId !== undefined && !isGithubThreadId(nodeId))
+          )
+            throw new WatchGithubError("invalidIssue");
+          const { demand } = readOptions;
+          // Refuse before any send, as for a pull request read.
+          assertCurrent();
+          demand?.();
+          let observed: GithubIssueObservation;
+          try {
+            observed = await dispatch(
+              pinned,
+              assertCurrent,
+              "issue",
+              (guard) =>
+                githubIssueState(
+                  pinned,
+                  { owner, repo, number },
+                  threadReadOptions(guard),
+                ),
+              demand,
+            );
+          } catch (err) {
+            if (err instanceof WatchGithubError && err.kind === "account")
+              proof.accountChanged = true;
+            throw err;
+          }
+          assertCurrent();
+          if (nodeId !== undefined && observed.nodeId !== nodeId)
+            throw new WatchGithubError("issueReplaced");
+          const issue: GithubIssueObservation = {
+            number: observed.number,
+            nodeId: observed.nodeId,
+            state: observed.state,
+          };
+          proof.issues.set(issue, {
+            repo: repoKey,
+            number: issue.number,
+            nodeId: issue.nodeId,
+          });
+          return issue;
+        },
+        async issueComments(number, nodeId, listOptions = {}) {
+          if (!isGithubGraphqlNumber(number) || !isGithubThreadId(nodeId))
+            throw new WatchGithubError("invalidIssue");
+          const { demand, observe } = listOptions;
+          let observed = false;
+          let observerThrew: { error: unknown } | undefined;
+          // The collector calls this once, for the first page, after its
+          // envelope, account and pin are proven; the batch must still be
+          // current before the caller hears of it.
+          const onFirstIssue = (issue: GithubIssueObservation) => {
+            assertCurrent();
+            if (!observe || observed) return;
+            observed = true;
+            try {
+              observe({
+                number: issue.number,
+                nodeId: issue.nodeId,
+                state: issue.state,
+              });
+            } catch (error) {
+              observerThrew = { error };
+              throw error;
+            }
+          };
+          return guardedRead(
+            "issueComments",
+            (guard) =>
+              githubIssueComments(
+                pinned,
+                { owner, repo, number, nodeId },
+                threadReadOptions(guard),
+                onFirstIssue,
+              ),
+            demand,
+            (error) =>
+              observerThrew !== undefined && error === observerThrew.error,
+          );
+        },
+        reviewRequestRepository: (readOptions = {}) =>
+          guardedRead(
+            "repository",
+            (guard) =>
+              githubReviewRequestRepository(
+                pinned,
+                { owner, repo },
+                threadReadOptions(guard),
+              ),
+            readOptions.demand,
+          ),
+        async reviewRequests(repositoryNodeId, readOptions = {}) {
+          if (
+            repositoryNodeId !== undefined &&
+            !isGithubThreadId(repositoryNodeId)
+          )
+            throw new WatchGithubError("invalid");
+          const { teams, teamsUnavailable } = readOptions;
+          // What the caller's callback (or this check's currency) threw:
+          // it arrives unchanged, never classified.
+          const owned = new Set<unknown>();
+          const selection = {
+            teams: () => teams?.() ?? false,
+            unavailable: () => {
+              try {
+                assertCurrent();
+                const error = new WatchGithubError("teamDetail");
+                if (!teamsUnavailable) throw error;
+                teamsUnavailable(error);
+              } catch (error) {
+                owned.add(error);
+                throw error;
+              }
+            },
+          };
+          return guardedRead(
+            "reviewRequests",
+            (guard) =>
+              githubReviewRequests(
+                pinned,
+                {
+                  owner,
+                  repo,
+                  ...(repositoryNodeId !== undefined
+                    ? { repositoryNodeId }
+                    : {}),
+                },
+                threadReadOptions(guard),
+                selection,
+              ),
+            readOptions.demand,
+            (error) => owned.has(error),
+          );
+        },
+        async teamMembership(readOptions = {}) {
+          const { demand } = readOptions;
+          // Refuse before joining or starting anything.
+          assertCurrent();
+          demand?.();
+          const waiter = { assertCurrent, demand };
+          let shared = proof.teams;
+          if (shared) shared.waiting.add(waiter);
+          else shared = startTeams(waiter);
+          let membership: GithubTeamMembership;
+          try {
+            membership = await shared.promise;
+          } catch (err) {
+            // Abandoned unsent: this check's own reason when it has one.
+            if (shared.abandoned) {
+              assertCurrent();
+              demand?.();
+            }
+            throw err;
+          } finally {
+            shared.waiting.delete(waiter);
+          }
+          assertCurrent();
+          return membership;
         },
       };
     },

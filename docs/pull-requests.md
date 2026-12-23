@@ -422,39 +422,42 @@ credential: the edge may answer it with the user's connection (`docs/github.md`,
 "The personal access token on the gateway"). It sends no tool tag.
 
 Before any pull-request read, a fresh `GET /user` proves the route's account
-(numeric ID and login). Through the gateway that read is never conditional, and
-the body's login must match the login the gateway answered under. Compatible
-checks in one batch share this proof. Nothing caches it across batches. The pull
-request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
-answer must come from the same route under the proven login. ETag revalidation
-under that principal may serve it. A 304 under another login is refused as an
-account change and not asked again, and so is a 304 with no cached answer to
-validate (a plain failure). Every answer's login is checked the moment the
-gateway transport records it, whatever its status or body: an answer under
-another login, even a 404, a 403 or an unparsable one, is refused as an account
-change and ends the proof for every check of the batch sharing it before any
-later request can leave, even if another answer restores the lane's latest login
-right after. The answer must name the number, the base repository (ignoring
-case) and a node ID. `state`, `merged` and `merged_at` must read
-`open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
-timestamp a real UTC calendar instant (no rolled-over date such as February 29
-of a common year). Anything else is refused, as is a 404; the read never falls
-back to a card, the merge commit or the general pull-request detail. An open
-answer also carries its `head.sha` when that is 40 hex, lowercased. A missing or
-malformed head is left out and does not refuse the lifecycle state. With a valid
-head, the same answer also carries merge-conflict evidence when `base.ref` is a
-plain branch name (1–255 characters, no surrounding space or control character)
-and `mergeable` is present as exactly `true`, `false` or `null`: the verdict,
-plus a SHA-256 key of the base branch name (case-sensitive) so a retarget is
-recognized without storing the name. `base.sha` plays no part. Missing or
-malformed evidence is left out, again without refusing the state. A closed or
-merged answer carries neither head nor evidence. Only for **Watch the resulting
-build** ([Watches](watches.md#watch-the-resulting-build)), a merged answer may
-carry merged-result evidence instead: `merge_commit_sha` (the commit the merge
-landed: merge commit, squashed commit or rebased tip) and `head.sha`, each 40
-hex and not all zeros, lowercased, the base repository's numeric ID and the base
-branch key. Any part missing or malformed leaves it all out without refusing the
-state; open-head and conflict evidence never use it.
+(numeric ID and login). It follows no redirect. Through the gateway that read is
+never conditional, and the body's login must match the login the gateway
+answered under. Compatible checks in one batch share this proof. It leaves, and
+is retried after a busy answer, only while a waiting check's own repository is
+still on that route and the check still wants it. Nothing caches it across
+batches. The pull request comes from exactly one
+`GET /repos/{owner}/{repo}/pulls/{number}`. Its answer must come from the same
+route under the proven login. ETag revalidation under that principal may serve
+it. A 304 under another login is refused as an account change and not asked
+again, and so is a 304 with no cached answer to validate (a plain failure).
+Every answer's login is checked the moment the gateway transport records it,
+whatever its status or body: an answer under another login, even a 404, a 403 or
+an unparsable one, is refused as an account change and ends the proof for every
+check of the batch sharing it before any later request can leave, even if
+another answer restores the lane's latest login right after. The answer must
+name the number, the base repository (ignoring case) and a node ID. `state`,
+`merged` and `merged_at` must read `open,false,null`, `closed,false,null` or
+`closed,true,<timestamp>`, the timestamp a real UTC calendar instant (no
+rolled-over date such as February 29 of a common year). Anything else is
+refused, as is a 404; the read never falls back to a card, the merge commit or
+the general pull-request detail. An open answer also carries its `head.sha` when
+that is 40 hex, lowercased. A missing or malformed head is left out and does not
+refuse the lifecycle state. With a valid head, the same answer also carries
+merge-conflict evidence when `base.ref` is a plain branch name (1–255
+characters, no surrounding space or control character) and `mergeable` is
+present as exactly `true`, `false` or `null`: the verdict, plus a SHA-256 key of
+the base branch name (case-sensitive) so a retarget is recognized without
+storing the name. `base.sha` plays no part. Missing or malformed evidence is
+left out, again without refusing the state. A closed or merged answer carries
+neither head nor evidence. Only for **Watch the resulting build**
+([Watches](watches.md#watch-the-resulting-build)), a merged answer may carry
+merged-result evidence instead: `merge_commit_sha` (the commit the merge landed:
+merge commit, squashed commit or rebased tip) and `head.sha`, each 40 hex and
+not all zeros, lowercased, the base repository's numeric ID and the base branch
+key. Any part missing or malformed leaves it all out without refusing the state;
+open-head and conflict evidence never use it.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
@@ -2020,6 +2023,19 @@ whatever its base looks like. The provider therefore maps a draft's `false` onto
 `null` (a draft says nothing about mergeability), and a non-draft `false` is
 still only a candidate conflict until the watcher's second read confirms it.
 
+Lifecycle is separate from mergeability. A read projects only explicit open,
+closed or merged evidence. An unrecognized or missing lifecycle without merge
+evidence throws `PullRequestStateUnknownError`; it is never read as closed.
+Forgejo's detail `merged` flag comes from the validated state, so a non-boolean
+provider flag cannot mark the pull request merged. Branch lookups and native
+stack members follow the same rule. The newest-terminal lookup validates all its
+own-branch candidates before picking one. A GitHub branch-status batch still
+answers all or nothing; its error identifies only the branches proven to have an
+unrecognized lifecycle, even if another branch failed for another reason. An
+ordinary card merge refuses on this error even though it can normally tolerate
+an unavailable detail read. A successful creation reports open if its response
+did not state a recognized lifecycle.
+
 ## The Pull Requests inventory
 
 `GET /api/pull-requests` (`pullRequestHttp.ts` → `pullRequestInventory.ts`)
@@ -2038,22 +2054,50 @@ Selection has two halves, and they come from different reads:
   `teamReviewRequests`), because the view states every reason, not only the
   strongest.
 - Team membership is one REST read per provider token (GitHub `/user/teams`,
-  Forgejo `/user/teams`), cached 15 minutes and shared by every repository. It
-  is REST because GitHub's GraphQL `Team.organization` needs the `read:org`
-  scope, and one unreadable field fails the whole list query; the list reads
-  only each team's `slug`/`combinedSlug` and matches those against the
-  membership. Unknown membership leaves `teamReviewRequests` ABSENT, never
-  empty.
+  Forgejo `/user/teams`), cached 15 minutes and shared by every repository; it
+  needs only `repo`. The GitHub list reads each requested team's
+  `slug`/`combinedSlug` and matches those against the membership. Unknown
+  membership leaves `teamReviewRequests` ABSENT, never empty. A
+  [review request Watch](watches.md#github-review-requests) never uses this
+  cache. For My teams and Both it reads numeric team IDs on each check.
+- Team review requests are proven before they are "none": `[]` only when the
+  request connection is complete (`totalCount` within the page, every reviewer
+  typed) and no request in it is to a team of yours (no team at all, or only
+  named other teams), or when you are in no team; a named team of yours counts
+  even on a partial page; anything else leaves `teamReviewRequests` ABSENT.
+- Team review requests without `read:org`: GitHub serves NO field of a `Team`
+  (`slug`, `combinedSlug`, even `id`) to a token without `read:org` (or
+  `read:discussion`), and refuses the WHOLE query that selects one. Every
+  inventory query that selects Team fields — the open list, the follow rechecks,
+  the conversation — goes through `githubTeamScope.ts`. The review request
+  Watch's scan does not: it reads only through its own guarded evidence path,
+  never this cache, and fails a team choice instead of omitting teams
+  (`github.md`, the review request reads). On that refusal the helper asks again
+  without the Team selection, and remembers the refusal for an hour under the
+  principal that ANSWERED it (through the gateway the login can change between
+  asking and answering), so a token without the scope costs one refused query an
+  hour and a token later granted it heals without a restart. It retries only
+  when every error of the answer is a `read:org` scope refusal and none was lost
+  (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by the
+  diagnostic bounds); a mixed or incomplete answer throws. The team-free answer
+  names users, but GitHub answers each TEAM request in it as a NULL
+  `requestedReviewer` (verified live: no error, no `__typename`), so a pull
+  request with a null or `Team` reviewer leaves `teamReviewRequests` ABSENT
+  (unknown, never "no team of yours"), and the inbox then says "Your direct
+  review is no longer requested · team requests unknown" rather than claiming no
+  request at all. When the list's OWN answer hid a team that way, the provider
+  says so through `openListLimitation()`, which reaches the client as
+  `sync.limitations` (below); the conversation counts the requests it could not
+  name as `requestedReviewers.unnamedReviewers`.
 - An open pull request you FOLLOW is inventoried too, whether or not the list
   still names it for you (see [Follows](#follows)).
 - A MERGED or CLOSED pull request is inventoried while a local active worktree
-  still holds its head branch. That is the **Needs cleanup** group: the checkout
-  is the thing left to deal with, and this is what keeps a merged pull request
-  visible until it is gone. The same checkout is also a row of the worktree
-  cleanup queue (`docs/worktree-ownership.md`), where its row's Remove opens the
-  single-item removal (bulk removal is deferred to C1b); a review checkout
-  records its pull request's identity, so the queue joins it to this inventory.
-  It is derived from the per-worktree hosting projection
+  still holds its head branch. The browser shows **Needs cleanup** only when the
+  checkout id is not covered by the Worktree cleanup shortlist. Otherwise the
+  checkout's report provides access to the full PR identity. Removal stays on
+  the report and requires its own verification (`docs/worktree-ownership.md`); a
+  review checkout records its PR identity so the queue can join it to this
+  inventory. It is derived from the per-worktree hosting projection
   (`worktreeHostingStatuses`, 15 s cache), which already reads a branch's latest
   pull request in whatever state — never from a second list call.
 
@@ -2062,21 +2106,25 @@ the worktree surfaces, so an open worktree page and the background refresh
 coalesce rather than doubling them. Mergeability, the exact head and that head's
 CI live in neither, so they are read per LISTED pull request —
 `pullRequestDetail`, `ciStatus` for the head it reported, and
-`pullRequestReview` unless the worktree projection already answered it — with
-bounded concurrency. On GitHub the open list is ONE GraphQL query that also
-reads each pull request's mergeability, head, head CI and review, and those
-annotations answer the inventory directly (`openPullRequestAnnotation`) for two
-minutes or until any write through the provider drops them; the per-pull-request
-reads remain for Forgejo and for a GitHub pull request whose listed commit was
-not its head. Each of those reads has its OWN TTL cache (the sync period) with
-in-flight coalescing, so overlapping refresh requests are one provider
+`pullRequestReview` unless the list entry or worktree projection already
+answered it — with bounded concurrency. On GitHub the open list is ONE GraphQL
+query that also reads each pull request's mergeability, head, head CI and
+review. The list entry carries the aggregate review from the same GraphQL node
+as `viewerReview`. The inventory prefers that aggregate over the worktree
+projection and the shared annotation for both review attribution and CI review
+gates. The shared annotations (`openPullRequestAnnotation`) can come from a
+different read and last two minutes or until a provider write drops them.
+Without a paired aggregate, review still falls back to the projection, shared
+annotation or per-pull-request read in that order. Per-pull-request detail and
+CI reads remain for Forgejo and for a GitHub pull request whose listed commit
+was not its head. Each of those reads has its OWN TTL cache (the sync period)
+with in-flight coalescing, so overlapping refresh requests are one provider
 conversation, and only an ANSWER is ever cached: a CI outage neither pins an
 absent CI onto a pull request whose detail answered nor is retried before the
 detail is. A provider `null` where the seam documents it as "could not be
 determined" (detail, review) counts as a failed read; `ciStatus`'s `null` is the
-real answer "this head has no checks" and is cached as one. Skipping the review
-read because the worktree projection has one writes nothing, so a later build
-without that projection still performs it.
+real answer "this head has no checks" and is cached as one. Skipping a review
+read does not write to its cache.
 
 ### Follows
 
@@ -2124,16 +2172,16 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   previous items. Leaving the list never retires a follow.
 - **Retire.** Only a CONFIRMED merged or closed state ends a follow — every
   account's, with every unfollow of it: a direct re-read's answer with an
-  explicit state, or the worktree projection's terminal pull request for the
-  same identity. A re-read whose state the provider did not state, or states in
-  a way not known here, is left unanswered (`failed`), never read as closed. The
-  confirmation carries its READ time — the re-read's, or the time the worktree
-  projection asked the provider (kept by its 15 s cache) — and ends only records
-  that have seen nothing newer: a record whose `since` or `observedAt` is later
-  (a reopened pull request observed open since) is kept, and so is an unfollow
-  seen since. Each record is judged against the store as it is when the build
-  records. A terminal re-read older than the record shows the item last-known
-  (`skipped`). Checkout cleanup is separate and unchanged.
+  explicit state, or the worktree projection's explicit terminal state for the
+  same identity. An unrecognized state fails the worktree projection and retires
+  nothing. A direct re-read with an unrecognized state is left unanswered
+  (`failed`). The confirmation carries its READ time — the re-read's, or the
+  time the worktree projection asked the provider (kept by its 15 s cache) — and
+  ends only records that have seen nothing newer: a record whose `since` or
+  `observedAt` is later (a reopened pull request observed open since) is kept,
+  and so is an unfollow seen since. Each record is judged against the store as
+  it is when the build records. A terminal re-read older than the record shows
+  the item last-known (`skipped`). Checkout cleanup is separate and unchanged.
 - **Time decides what is new.** Every observation carries the time the provider
   was READ — the open list's request time (kept by its 60 s cache) or the
   re-read's — not the time it is recorded. A read older than a record's
@@ -2151,7 +2199,9 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   the unfollow, and an older or the same review, prove nothing. The snapshot is
   rewritten at once with no provider read: an item only the follow kept
   (unlisted, or listed for nobody but your old review) leaves, any other loses
-  `followed`; then the epoch is bumped and a rebuild requested.
+  `followed`; then the epoch is bumped and a rebuild requested. If the server
+  cannot write the unfollow, it answers an error and leaves the follow, snapshot
+  and epoch unchanged.
 - **Account scope.** "You" on GitHub are the login `currentGithubViewerLogin`
   proves now — the source that binds your review evidence on every answer (see
   [Your own review](#your-own-review)). Records and unfollows are keyed by
@@ -2169,11 +2219,13 @@ answers — used to leave the inventory at exactly that moment. A FOLLOW keeps i
   account's (`unlisted` is the build's list fact), a last-known item is rebuilt
   from that record whole — title, request flag, review, head and
   `stale.observedAt`, keeping only the stale reason and local joins — and an
-  open item the build left unmarked is marked. So a snapshot kept through failed
-  refreshes never shows another account's follows, nor why another account
-  follows. Forgejo states no viewer, so its follows carry no account and apply
-  to any; its review EVIDENCE is bound instead, so a follow starts on it only
-  for the account proven now.
+  open item the build left unmarked is marked. This step uses the snapshot's raw
+  selection flags to decide whether a row would be listed without the follow.
+  Only after that decision does the inventory bind GitHub selection flags to the
+  current login. So a snapshot kept through failed refreshes never shows another
+  account's follows, nor why another account follows. Forgejo states no viewer,
+  so its follows carry no account and apply to any; its review EVIDENCE is bound
+  instead, so a follow starts on it only for the account proven now.
 - **Your stored review.** A record keeps `viewerReview` WHOLE — `latest`,
   `standing` and `incomplete` from one read. A read proving `latest` replaces
   it; one proving only a standing review replaces it unless the kept `latest` is
@@ -2266,6 +2318,12 @@ Reading never crashes the build and never wipes data:
   `follows.json.corrupt-<ms>` first, the readable entries kept and rewritten; if
   the copy fails the store stays read-only;
 - a NEWER `version`: left untouched, read-only for this process.
+
+On a writable store, updates to follows and unfollow entries reach memory only
+once the file holds them. If a write fails, a later write does not carry the
+failed change. The next build derives observations and retirements again. On a
+read-only store, builds can still apply automatic changes in memory for this
+process, but nothing is written and user unfollows are refused.
 
 ### Your own review
 
@@ -2364,6 +2422,14 @@ a gateway coverage change also announces) additionally drops the project lists
 and rebuilds the inventory (`rereadPullRequestsForGithubIdentity`), so the new
 identity's evidence arrives at once rather than at the next cadence.
 
+The GitHub selection flags use the same `viewerReview.login` witness. With no
+matching proven login, the answer serves `mine` and `reviewRequested` as false
+and omits `assignedToMe` and `teamReviewRequests`. Merged and closed rows carry
+no witness. Last-known rows instead keep the request flag from the current
+account's follow record. This changes neither row membership nor the raw flags
+on disk. Once the login is proven, a snapshot read as that login can serve its
+flags again without a new build.
+
 Forgejo evidence is bound the same way (`bindForgejoViewerReviews`, in the same
 answer path) against `currentForgejoViewerLogin(repoWebUrl)`: the `/user` login
 `resolveForgejoLogin` last proved under exactly the configured principal
@@ -2403,15 +2469,20 @@ fills it, as does an answer under a login other than the one asked, which proves
 no overlap. The client also records each token's CORE REST budget from
 `x-ratelimit-remaining`/`-reset` (`githubRateLimit`) — GraphQL and search
 answers carry budgets of their own and are skipped — keeping the lowest
-remainder per window, since parallel reads answer out of order. The GitHub
-provider exposes it as `rateLimit()`. The GraphQL budget is recorded apart
-(`githubGraphqlRateLimit`), under the same window rules and the answering
-principal, only from `/graphql` answers whose resource is `graphql` or unnamed
-and whose headers are whole numbers; never for a stateless config, in memory
-only, for at most 32 principals. Its reset must be epoch seconds that, in safe
-milliseconds, lie ahead by at most 2^31−1 ms (the longest timer delay); an
-answer with any other reset, such as milliseconds sent as seconds, records
-nothing, keeps the prior window, evicts no principal and names no deadline.
+remainder per window, since parallel reads answer out of order. Both headers
+must be whole, non-negative decimals, and the reset epoch seconds that lie ahead
+and no later than the last second of the year 9999, so a far but real reset such
+as `4102444800` counts. Any other answer, milliseconds sent as seconds included,
+records nothing, keeps the prior window, never keeps a later one out and names
+no deadline. The GitHub provider exposes it as `rateLimit()`. The GraphQL budget
+is recorded apart (`githubGraphqlRateLimit`), under the same window rules and
+the answering principal, only from `/graphql` answers whose resource is
+`graphql` or unnamed and whose headers are whole numbers; never for a stateless
+config, in memory only, for at most 32 principals. Its reset must be epoch
+seconds that, in safe milliseconds, lie ahead by at most 2^31−1 ms (the longest
+timer delay); an answer with any other reset, such as milliseconds sent as
+seconds, records nothing, keeps the prior window, evicts no principal and names
+no deadline.
 
 Observers of one exact commit's CI share the check-runs and commit-status pair
 (`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of
@@ -2481,18 +2552,24 @@ one more deadline) instead of running beside it. Repeated whole-build failures
 back off to fifteen and then thirty minutes. A completed partial build keeps the
 normal cadence so one failed project cannot slow healthy ones. The production
 service is the single timer owner (`ASSISTANT_BACKGROUND_PR_SYNC=1`); previews
-cannot multiply provider traffic, while the ordinary development server enables
-the loop by default.
+cannot multiply provider traffic. The dev supervisor defaults the flag to `1`
+for the server child reached by `pnpm run dev`, `dev:server`, and `dev:sandbox`,
+including with `NODE_ENV` unset. Explicit `0` and `1` win. Other entrypoints do
+not infer ownership from `NODE_ENV`. Automatic `git fetch` has its own flag.
 
 A completed build is merged per project into the versioned, private cache file
 `DATA_DIR/cache/pull-requests/inventory.json`, written by tmp+rename. This is
 derived provider state rather than durable user-authored data, so a corrupt or
 old-version file is a cold cache. A project whose provider read failed retains
-its older items and timestamp; a successful empty answer removes them. Projects
-with no registered worktrees are swept. A mutation bumps the snapshot epoch, so
-a build that started before it cannot overwrite the newer state and runs again.
-Removing a worktree — every path: the panel's Remove, an agent's
-`worktree_remove`, a retirement, a run's cleanup — calls
+its older items and timestamp, except that a worktree whose provider reported an
+unrecognized lifecycle loses its cached merged and closed items. Open items keep
+their worktree links. Ordinary outages keep the older items, including for other
+worktrees in a failed batch that did not report an unrecognized lifecycle. The
+pruned cache is saved across restarts. A successful empty answer removes the
+older items. Projects with no registered worktrees are swept. A mutation bumps
+the snapshot epoch, so a build that started before it cannot overwrite the newer
+state and runs again. Removing a worktree — every path: the panel's Remove, an
+agent's `worktree_remove`, a retirement, a run's cleanup — calls
 `forgetWorktreeInPullRequestInventory` once the removal succeeded
 (`worktreeRemoval.ts`). It rewrites the snapshot at once, with no provider read:
 a merged or closed item listed for that checkout is dropped, an open one loses
@@ -2501,10 +2578,31 @@ that started before the removal cannot write the checkout back. Without this a
 cleaned-up pull request stayed in Needs cleanup until the next five-minute
 build.
 
-`GET /api/pull-requests` reads only this local snapshot. With a cold cache it
-answers `status: "cold"`; the client keeps the surface in its loading state
-until one provider-backed build lands rather than rendering an error or claiming
-the inventory is empty.
+`GET /api/pull-requests` reads the local snapshot and process-local `sync`
+state; it never starts a build. A cold response has no snapshot, even when
+`items` is empty. `sync.automatic` says whether the server is configured to
+refresh automatically, `sync.refreshing` means a refresh is in flight, and
+`sync.failed` reflects the last completed attempt, including a partial build,
+whole-build failure or timeout. These flags are not stored in the cache. A cold
+all-provider failure leaves the cache cold. A later successful build clears the
+failure flag and may establish a ready empty snapshot.
+
+While `sync.failed`, `sync.failureReasons` says why, as distinct short sentences
+the user can act on ("The GitHub token lacks the read:org scope.", "GitHub
+rejected the token; …", a rate limit, SAML single sign-on, a timeout).
+`gitHostingFailureReason.ts` owns them: every text is fixed there, and a
+provider answer is only matched, never passed on — the one value taken from one
+is a scope name, and only one of GitHub's literal scope names — so no token or
+upstream message (which a provider or proxy may echo a credential into) reaches
+the wire OR the log. `sync.limitations` carries what the last build whose
+snapshot was written could not read (`GitHostingProvider.openListLimitation`,
+today only the missing `read:org`); the client shows it as its own status note
+beside the rows whatever else the notice says (a failure elsewhere, sync off),
+and the failure note appends the reasons. The server log gets a failed project
+list ONCE per distinct cause — the same fixed sentence plus the error class and
+HTTP status, naming the projects — for as long as that cause persists: a cause
+that clears and comes back is logged again, one that persists is not re-logged
+every five minutes.
 
 Every key in this projection is a REPOSITORY and a number, never a number alone
 (`pullRequestIdentity.ts`: `<provider>#<owner>/<repo>#<number>`, derived from
@@ -2729,13 +2827,23 @@ open-list annotations and the per-pull-request reads — marks an in-flight buil
 obsolete because it may already have read them, joins the one coalesced refresh
 and answers with the snapshot it wrote (the `GET` body). It runs regardless of
 `ASSISTANT_BACKGROUND_PR_SYNC`, which decides who owns the timer; one explicit
-request cannot multiply provider traffic. The client then refetches through the
-same keyed read as the poll, also reloads the worktree cleanup queue, and an
-open detail page re-reads its conversation with `fresh=1`: a new comment need
-not change anything the inventory carries. While it runs the rows stay under the
-bar's refresh indicator and the action is busy; a failure is an error toast and
-the shown inventory stays. The action's hint is the shown answer's age
-(`fetchedAt`), which is what decides whether to press it.
+request cannot multiply provider traffic. Concurrent explicit requests share the
+same cache invalidation and refresh. The client then refetches through the same
+keyed read as the poll, also reloads the worktree cleanup queue, and an open
+detail page re-reads its conversation with `fresh=1`: a new comment need not
+change anything the inventory carries.
+
+The list and direct detail routes offer inline **Refresh** when the inventory is
+cold and idle, automatic refresh is off, or a refresh failed. A local GET retry
+remains separate. Only a pending read or active first refresh shows a loading
+placeholder; while that first provider refresh runs the client checks local
+status more frequently. A failed refresh keeps any saved rows without presenting
+an incomplete result as empty or missing. A whole POST failure returns a generic
+error, never a provider diagnostic. The active surface owns the failure note; a
+requested refresh that fails after leaving the section uses a toast instead. The
+action stays busy while its POST runs. The toolbar's hint is the shown
+snapshot's age (`fetchedAt`). Cleanup has its own read and stays visible
+independently of the PR inventory.
 
 **Grouping, ordering and the row vocabulary are pure**
 (`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By turn
@@ -2770,7 +2878,8 @@ marks read). The groups, in order:
    `incomplete`, or a reviewed commit or head that was not read. It starts
    folded and is never counted as yours. Unknown is never drawn as done.
 6. **Needs cleanup** — merged or closed with a local worktree still holding the
-   head branch, unchanged.
+   head branch, when the cleanup section cannot cover that id. Covered checkouts
+   appear once under **Worktree cleanup**.
 
 A request is only a RE-request when the provider proves it: GitHub clears a
 direct request when you submit a review, and the request and `viewerReview` come
@@ -3020,8 +3129,8 @@ own words, and whether the checkout was retired, refused with its `refusalKind`,
 failed, absent or not asked for), plus the Task suggestions the projection
 reports it actually WROTE. Merging a pull request with no local worktree works;
 the cleanup half is simply absent. A pull request that is already terminal
-performs no second merge and runs the cleanup alone — that is the Needs cleanup
-group's own button, and it is what makes a refused cleanup retryable.
+performs no second merge and runs the cleanup alone. The cleanup report offers
+the separate verified removal action for the surviving checkout.
 
 That rule reaches back into the shared seam: once the provider has ACCEPTED,
 every local projection is best-effort. The card patches are wrapped per card
@@ -3082,12 +3191,12 @@ request.
 Failures stay INLINE on the object: the dialog holds the refusal that it asked
 for — and keeps it across a close, since the dialog is the flow that issued the
 write and the one place it is retried — and there is no banner. Success is
-silent while the object survives — a merge that keeps the checkout leaves the
-pull request listed under Needs cleanup, where the state change speaks for
-itself. Only when the pull request LEAVES the inventory with its checkout does
-the sanctioned toast speak, naming it and reporting the server's own account of
-each phase. The inventory is refetched after every attempt rather than patched
-locally.
+silent while the object survives. A merge that keeps the checkout leaves its
+pull request in the inventory and linked from the cleanup report or, if
+uncovered, the Needs cleanup group. Only when the pull request LEAVES the
+inventory with its checkout does the sanctioned toast speak, naming it and
+reporting the server's own account of each phase. The inventory is refetched
+after every attempt rather than patched locally.
 
 **A failure the server ANSWERED and one that never came back are different
 facts**, and the surface says so. An answered refusal (`PullRequestApiError`)

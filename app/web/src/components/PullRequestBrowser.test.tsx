@@ -11,9 +11,10 @@ const { PullRequestBrowser, PullRequestListToolbar } =
   await import("./PullRequestBrowser.tsx");
 import {
   DEFAULT_PULL_REQUEST_VIEW,
+  type PullRequestListView,
   type PullRequestTarget,
 } from "../lib/pullRequestInbox.ts";
-import { failed, loading, ready, refreshing } from "../lib/loadState.ts";
+import { failed, idle, loading, ready, refreshing } from "../lib/loadState.ts";
 
 /**
  * What the browser DRAWS for each of the five states, and in what order.
@@ -649,11 +650,166 @@ function cleanupItem(
 }
 
 describe("PullRequestBrowser worktree cleanup", () => {
-  it("shows the cleanup queue even when the pull-request inventory failed", () => {
+  const worktrees = [
+    cleanupItem("wt", "ready"),
+    cleanupItem("other", "blocked", "Still in use."),
+  ];
+  const joined = [
+    pr({ number: 31, state: "merged", worktreeId: "wt" }),
+    pr({
+      number: 31,
+      state: "closed",
+      worktreeId: "wt",
+      provider: "github",
+      repositoryKey: "fork/pa",
+    }),
+    pr({
+      number: 32,
+      state: "closed",
+      worktreeId: "not-listed",
+      headBranch: "wt-branch",
+    }),
+    pr({ number: 33, state: "open", worktreeId: "wt" }),
+  ];
+  const cleanup = {
+    state: ready(worktrees),
+    fetchedAt: 86_400_000,
+    onReload: NOOP,
+    onOpenReport: NOOP,
+    selectedId: "wt",
+  };
+  const props = {
+    inventory: ready(joined),
+    onReload: NOOP,
+    projects: PROJECTS,
+    onOpen: NOOP,
+    density: "tight" as const,
+    cleanup,
+  };
+  const ids = (el: HTMLElement) =>
+    [...el.querySelectorAll("[data-pull-request-row]")].map((r) =>
+      r.getAttribute("data-list-row-id"),
+    );
+
+  it.each(["turn", "project", "date"] as const)(
+    "folds only covered terminal rows before counting, grouped by %s",
+    (groupBy) => {
+      const listView = { ...DEFAULT_PULL_REQUEST_VIEW, groupBy };
+      const el = render(<PullRequestBrowser {...props} listView={listView} />);
+      expect(ids(el).sort()).toEqual([
+        "pa#forgejo#acme/pa#32",
+        "pa#forgejo#acme/pa#33",
+      ]);
+      expect(
+        el.querySelectorAll('[data-list-row-id="worktree-cleanup:wt"]'),
+      ).toHaveLength(1);
+      const active = el.querySelector(
+        '[data-cleanup-row][aria-current="page"]',
+      );
+      expect(active).not.toBeNull();
+      if (groupBy === "turn")
+        expect(el.textContent).toContain("Needs cleanup1");
+      else expect([...el.querySelectorAll("h2")].slice(0, -1)).toHaveLength(1);
+      render(
+        <PullRequestBrowser
+          {...props}
+          listView={listView}
+          cleanup={{ ...cleanup, state: refreshing([...worktrees]) }}
+        />,
+      );
+      expect(el.querySelector('[data-cleanup-row][aria-current="page"]')).toBe(
+        active,
+      );
+    },
+  );
+
+  it("keeps terminal details reachable when cleanup is cold, failed or not covered", () => {
+    for (const state of [
+      loading<WorktreeCleanupItem[]>(),
+      failed<WorktreeCleanupItem[]>("cleanup failed"),
+      failed("cleanup refresh failed", worktrees),
+      ready(worktrees.slice(1)),
+    ]) {
+      const el = render(
+        <PullRequestBrowser {...props} cleanup={{ ...cleanup, state }} />,
+      );
+      expect(ids(el)).toContain("pa#forgejo#acme/pa#31");
+      expect(ids(el)).toContain("pa#github#fork/pa#31");
+    }
+  });
+
+  it("applies project and cleanup reason filters consistently and explains folded results", () => {
+    const renderFiltered = (overrides: Partial<PullRequestListView>) =>
+      render(
+        <PullRequestBrowser
+          {...props}
+          inventory={ready(joined.slice(0, 2))}
+          listView={{ ...DEFAULT_PULL_REQUEST_VIEW, ...overrides }}
+        />,
+      );
+    const el = renderFiltered({ reasons: ["cleanup"], projectId: "pa" });
+    expect(el.textContent).toContain(
+      "Finished pull requests with a checkout are listed under Worktree cleanup.",
+    );
+    expect(el.querySelectorAll("[data-cleanup-row]")).toHaveLength(2);
+    renderFiltered({ reasons: ["cleanup"], projectId: "wrong-project" });
+    expect(el.textContent).toContain("No pull requests match these filters.");
+    expect(el.querySelectorAll("[data-cleanup-row]")).toHaveLength(0);
+    renderFiltered({ reasons: ["yours"] });
+    expect(el.querySelectorAll("[data-cleanup-row]")).toHaveLength(0);
+  });
+
+  it("moves between PR and cleanup rows from rows and their actions and opens only the focused object", async () => {
+    const openReport = vi.fn();
+    const openPr = vi.fn();
+    const el = render(
+      <PullRequestBrowser
+        {...props}
+        onOpen={openPr}
+        cleanup={{ ...cleanup, onOpenReport: openReport }}
+      />,
+    );
+    const terminal = el.querySelector<HTMLElement>(
+      '[data-list-row-id$="acme/pa#32"]',
+    )!;
+    const first = el.querySelector<HTMLElement>(
+      '[data-list-row-id="worktree-cleanup:wt"]',
+    )!;
+    const second = el.querySelector<HTMLElement>(
+      '[data-list-row-id="worktree-cleanup:other"]',
+    )!;
+    const inspect = first.querySelector<HTMLButtonElement>("button")!;
+    async function key(target: HTMLElement, key: string) {
+      await act(async () => {
+        target.focus();
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", { key, bubbles: true }),
+        );
+      });
+    }
+    await key(terminal.querySelector("button")!, "ArrowDown");
+    expect(document.activeElement).toBe(first);
+    await key(inspect, "ArrowDown");
+    expect(document.activeElement).toBe(second);
+    await key(second, "ArrowUp");
+    expect(document.activeElement).toBe(first);
+    await key(inspect, "ArrowUp");
+    expect(document.activeElement).toBe(terminal);
+    await key(first, "Enter");
+    await key(inspect, "Enter");
+    act(() => inspect.click());
+    expect(openReport.mock.calls).toEqual([["wt"], ["wt"]]);
+    expect(openPr).not.toHaveBeenCalled();
+  });
+  it("opens the selected cleanup report and retries a failed inventory read independently", async () => {
+    const onReload = vi.fn();
+    const onRefresh = vi.fn();
+    const open = vi.fn();
     const el = render(
       <PullRequestBrowser
         inventory={failed("inventory read failed")}
-        onReload={NOOP}
+        providerRefresh={{ notice: "disabled", onRefresh, refreshing: false }}
+        onReload={onReload}
         projects={PROJECTS}
         onOpen={NOOP}
         density="tight"
@@ -663,13 +819,100 @@ describe("PullRequestBrowser worktree cleanup", () => {
           ]),
           fetchedAt: 86_400_000,
           onReload: NOOP,
-          onOpenWorktree: NOOP,
-          onRemoveWorktree: NOOP,
+          onOpenReport: open,
+          selectedId: "wt",
         }}
       />,
     );
     expect(el.textContent).toContain("inventory read failed");
     expect(el.textContent).toContain("Worktree cleanup1");
+    expect(el.textContent).toContain("wt-branch");
+    const row = el.querySelector<HTMLElement>("[data-cleanup-row]")!;
+    expect(row.getAttribute("aria-current")).toBe("page");
+    expect(row.tabIndex).toBe(0);
+    const inspect = row.querySelector<HTMLButtonElement>(
+      'button[aria-label="Inspect wt-branch"]',
+    )!;
+    act(() => inspect.click());
+    act(() => row.click());
+    await act(async () =>
+      row.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      ),
+    );
+    expect(open.mock.calls).toEqual([["wt"], ["wt"], ["wt"]]);
+    expect(el.textContent).not.toContain("Remove worktree");
+    const retry = el.querySelector<HTMLButtonElement>('[role="alert"] button');
+    expect(retry?.textContent).toBe("Retry");
+    act(() => retry!.click());
+    expect(onReload).toHaveBeenCalledOnce();
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it("keeps cleanup mounted through a disabled cold start and an incomplete refresh", () => {
+    const onRefresh = vi.fn();
+    const item = pr({ number: 17 });
+    const selected = {
+      projectId: item.projectId,
+      provider: item.provider,
+      repositoryKey: item.repositoryKey,
+      number: item.number,
+    };
+    function view(
+      inventory = idle<PullRequestInventoryItem[]>(),
+      notice: "disabled" | "failed" = "disabled",
+      showInventoryStatus = true,
+    ) {
+      return (
+        <PullRequestBrowser
+          inventory={inventory}
+          providerRefresh={{ notice, onRefresh, refreshing: false }}
+          showInventoryStatus={showInventoryStatus}
+          onReload={NOOP}
+          projects={PROJECTS}
+          onOpen={NOOP}
+          selected={selected}
+          density="tight"
+          cleanup={{
+            state: ready([cleanupItem("wt", "blocked", "Still in use.")]),
+            fetchedAt: 86_400_000,
+            onReload: NOOP,
+            onOpenReport: NOOP,
+          }}
+        />
+      );
+    }
+    const el = render(view());
+    const heading = [...el.querySelectorAll("h2")].find(
+      (node) => node.textContent === "Worktree cleanup1",
+    );
+    expect(heading).toBeDefined();
+    expect(el.textContent).toContain("Automatic pull request refresh is off");
+    expect(el.textContent).not.toContain("No pull requests need you");
+    act(() =>
+      [...el.querySelectorAll("button")]
+        .find((button) => button.textContent === "Refresh")!
+        .click(),
+    );
+    expect(onRefresh).toHaveBeenCalledOnce();
+
+    render(view(ready([item]), "failed"));
+    expect(el.querySelector("[role=alert]")?.textContent).toContain(
+      "saved results",
+    );
+    expect(
+      el
+        .querySelector("[data-pull-request-row]")
+        ?.getAttribute("data-pull-request-row-active"),
+    ).toBe("true");
+    render(view(ready([item]), "failed", false));
+    expect(el.querySelector("[role=alert]")).toBeNull();
+    expect(
+      el
+        .querySelector("[data-pull-request-row]")
+        ?.getAttribute("data-pull-request-row-active"),
+    ).toBe("true");
+    expect(heading?.isConnected).toBe(true);
     expect(el.textContent).toContain("wt-branch");
   });
 });

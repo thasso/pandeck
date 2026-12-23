@@ -12,6 +12,11 @@ import type {
 } from "./runtimeEvents.ts";
 import type { BuildInfo } from "./buildInfo.ts";
 import type {
+  CoderFailureCode,
+  CoderProposal,
+  CoderWorkspaceStatus,
+} from "./gatewayUi.ts";
+import type {
   SpeechSynthesisSettings,
   SpeechSynthesisStatus,
 } from "./speechSynthesis.ts";
@@ -57,6 +62,7 @@ import type {
 import type {
   ReviewFinding,
   WorkflowCeilingRaise,
+  WorkflowRunLifecycle,
   WorkflowRunLimits,
   WorkflowRunSummary,
 } from "./workflow.ts";
@@ -454,6 +460,36 @@ export interface InstanceActivityReasons {
 export type CoderAppStatus = "working" | "idle";
 export type CoderReportFailure =
   "unavailable" | "timeout" | "rejected" | "invalid response";
+
+/** The Schedules page's current knowledge, not the gateway's persisted due. */
+export type ScheduleWakeStatus = (
+  | { state: "available" }
+  | {
+      state: "unavailable";
+      reason:
+        | "not_client_mode"
+        | "old_gateway"
+        | "gateway_unavailable"
+        | "client_revoked"
+        | "local_state"
+        | "not_configured"
+        | "not_connected"
+        | "reconnect"
+        | "vault_unavailable"
+        | "not_bound"
+        | "conflict"
+        | "rebind_needed"
+        | "state_write";
+      remembered: boolean;
+    }
+) & {
+  lastWake?: {
+    dueAtMs: number;
+    outcome: "failed" | "uncertain" | "missing";
+    code?: CoderFailureCode | "client_online" | "state_write";
+    workspaceStatus?: CoderWorkspaceStatus | "dormant";
+  };
+};
 
 export interface CoderActivityStatus {
   busy: boolean;
@@ -3853,6 +3889,7 @@ export interface TempoWorklogMutationItemDisplay {
 }
 
 export type {
+  JiraAttachmentUploadDisplay,
   JiraIssueMutationFieldChangeDisplay,
   JiraIssueLinkChangeDisplay,
   JiraIssueMutationOperation,
@@ -3911,6 +3948,7 @@ export type ApprovalKind =
   | "jiraIssue"
   | "confluencePage"
   | "tempoWorklog"
+  | "coderWorkspace"
   | "gmailArchive"
   | "commit"
   | "sessionSpawn"
@@ -4553,6 +4591,11 @@ export interface WatchChangeApprovalBody {
   settings: WatchChangeSnapshot;
 }
 
+/** The exact edge-prepared proposal. Resolution cannot edit it. */
+export type CoderWorkspaceApprovalBody = {
+  kind: "coderWorkspace";
+} & CoderProposal;
+
 export type ApprovalBody =
   | GithubPullRequestApprovalBody
   | GithubIssueApprovalBody
@@ -4563,6 +4606,7 @@ export type ApprovalBody =
   | JiraIssueApprovalBody
   | ConfluencePageApprovalBody
   | TempoWorklogApprovalBody
+  | CoderWorkspaceApprovalBody
   | GmailArchiveApprovalBody
   | CommitApprovalBody
   | SessionSpawnApprovalBody
@@ -6051,11 +6095,17 @@ export interface HostedPullRequest {
   assignedToMe?: boolean;
   /**
    * Requested reviewer TEAMS the authenticated user belongs to, by name. Absent
-   * = unknown (team membership could not be read), never "none requested".
+   * = unknown, never "none requested": team membership could not be read, the
+   * provider's page of requests was partial, or on GitHub a team was
+   * requested that the token (without `read:org`) may not name. `[]` is
+   * proven: every request was read and named, and none is to a team of yours
+   * (none to a team at all, or only to other teams), or you are in no team.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
   updatedAt?: number;
+  /** GitHub aggregate review from the same node as {@link viewerReview}, if read with the list. */
+  review?: WorktreePullRequestReview;
   /**
    * The authenticated user's OWN reviews. Absent = no such evidence was read
    * (e.g. Forgejo does not read it for your own pull requests), which is
@@ -6263,21 +6313,25 @@ export interface PullRequestInventoryItem {
   baseBranch: string;
   author?: string;
   /**
-   * Opened by the authenticated user. False when the identity is unknown — and
-   * a merged/closed cleanup-queue entry is derived from the local branch rather
-   * than from the open-PR list, so it can no longer state this either.
+   * Opened by the authenticated user. On GitHub, false unless the open-list
+   * answer names the login proven now. Merged and closed rows have no witness.
    */
   mine: boolean;
   /**
-   * The authenticated user's review was requested DIRECTLY (open pull requests
-   * only). A request to one of your teams is {@link teamReviewRequests}.
+   * The authenticated user's review was requested directly. A request to one
+   * of your teams is {@link teamReviewRequests}. On GitHub, false unless the
+   * open-list answer names the login proven now, or the current account's
+   * follow record says it was requested on a last-known row.
    */
   reviewRequested: boolean;
-  /** You are an assignee (open pull requests only). */
+  /** You are an assignee. On GitHub, absent unless read as the proven current login. */
   assignedToMe?: boolean;
   /**
-   * Your teams whose review was requested (open pull requests only). Absent =
-   * unknown: team membership could not be read, which is not "no team".
+   * Your teams whose review was requested (open pull requests only). Absent
+   * means unknown, not "no team": membership could not be read, the requests
+   * were read only in part, the token (GitHub without `read:org`) may not name
+   * a requested team, or on GitHub the open-list answer does not name the
+   * login proven now.
    */
   teamReviewRequests?: string[];
   draft?: boolean;
@@ -6291,8 +6345,9 @@ export interface PullRequestInventoryItem {
   /** Combined CI status for the pull request's head commit. */
   ci?: WorktreeCiStatus;
   /**
-   * Review state, read only for an OPEN pull request. AGGREGATE: your own
-   * change request counts here too; {@link viewerReview} tells it apart.
+   * Aggregate review state for an open pull request. Your own change request
+   * counts here too; {@link viewerReview} tells it apart. On GitHub this comes
+   * from the same list answer as your review when available.
    */
   review?: WorktreePullRequestReview;
   /**
@@ -6348,9 +6403,31 @@ export interface PullRequestInventoryItem {
  * A project whose provider could not be reached during a completed build keeps
  * its last persisted items rather than turning an outage into an empty answer.
  */
-export type PullRequestInventoryResponse =
+export type PullRequestInventoryResponse = {
+  /** Process-local refresh state, independent of the persisted snapshot. */
+  sync: {
+    /** This server is configured to run automatic refreshes. */
+    automatic: boolean;
+    /** A provider refresh is in progress, not merely scheduled. */
+    refreshing: boolean;
+    /** The last completed refresh failed in whole or in part. */
+    failed: boolean;
+    /**
+     * Why it failed, while {@link failed}: distinct short sentences the user
+     * can act on (e.g. a token missing a scope), never provider text. Absent
+     * or empty = no cause is known.
+     */
+    failureReasons?: string[];
+    /**
+     * What the last refresh's answered lists could not read, as distinct
+     * sentences (e.g. team review requests without GitHub's `read:org`); the
+     * facts themselves are reported unknown on each item. Absent = none.
+     */
+    limitations?: string[];
+  };
+} & (
   | {
-      /** No provider-backed snapshot has landed yet. This is loading, not empty. */
+      /** No provider-backed snapshot has landed yet, even if no refresh is running. */
       status: "cold";
       items: [];
       fetchedAt: null;
@@ -6360,7 +6437,8 @@ export type PullRequestInventoryResponse =
       items: PullRequestInventoryItem[];
       /** Oldest project refresh represented here, for staleness display. */
       fetchedAt: number;
-    };
+    }
+);
 
 /**
  * POST /api/pull-requests/merge — the Pull Requests view's ONE "Merge & clean
@@ -6541,8 +6619,17 @@ export interface PullRequestConversationResponse {
   createdAt?: number;
   /** Everyone assigned, by login. */
   assignees?: string[];
-  /** Pending review requests: users by login, teams by name. */
-  requestedReviewers?: { users: string[]; teams: string[] };
+  /**
+   * Pending review requests: users by login, teams by name.
+   * `unnamedReviewers` counts requests the provider would not name to this
+   * token — on GitHub without the `read:org` scope, every team request;
+   * absent when every request is named.
+   */
+  requestedReviewers?: {
+    users: string[];
+    teams: string[];
+    unnamedReviewers?: number;
+  };
   /** Comments and submitted reviews, oldest first. */
   timeline?: PullRequestTimelineEntry[];
   /** The provider holds more timeline entries than were read. */
@@ -6682,7 +6769,7 @@ export interface PullRequestViewCheckoutRequest {
 export type PullRequestUnfollowRequest = PullRequestViewCheckoutRequest;
 
 export interface PullRequestUnfollowResponse {
-  /** False when there was no follow to drop. */
+  /** False when there was no follow to drop. An unwritable unfollow answers an error instead. */
   unfollowed: boolean;
 }
 
@@ -7051,6 +7138,171 @@ export interface WorktreeCleanupPreflightResponse {
       }
   >;
   checkedAt: number;
+}
+
+/** A bounded sample. A partial read is a lower bound, never an empty answer. */
+export interface CleanupEvidenceSample<T> {
+  count: number;
+  sample: T[];
+  partial?: boolean;
+}
+
+export interface CleanupReportRef {
+  ref: string;
+  tip?: string;
+  relation: "contains" | "behind" | "diverged" | "unreadable" | "absent";
+}
+
+export interface CleanupReportRemote {
+  name: string;
+  state:
+    | "checked"
+    | "unreachable"
+    | "self"
+    | "shared-objects"
+    | "inside-checkout"
+    | "limited";
+  /** A file remote on the checkout's side, not an off-machine backup. */
+  local?: boolean;
+  checkedAt: number;
+  /** Remote ref selected for the configured/default base, when on this remote. */
+  baseRef?: string;
+  /** Configured base/upstream and managed branch, plus useful other advertised refs. */
+  refs: CleanupReportRef[];
+  /** Additional advertised heads not expanded in refs, not necessarily unverified. */
+  otherHeads?: number;
+  unreadableHeads?: number;
+}
+
+export interface CleanupReportPullRequest {
+  provider?: GitHostingProviderKind;
+  number?: number;
+  repositoryKey?: string;
+  url?: string;
+  source: "card" | "inventory" | "purpose";
+  state: PullRequestCardStatus | "unknown";
+  observedAt?: number;
+  observedHead?: string;
+  baseBranch?: string;
+  /** Fresh identity-bound provider read, not the inventory/card observation. */
+  current?: {
+    state: "open" | "closed" | "merged";
+    at: number;
+    head: string;
+    baseBranch?: string;
+  };
+  currentUnavailable?: boolean;
+  /** A verified merged card covers this exact checkout tip or its history. */
+  delivered?: "exact" | "earlier";
+  viaBaseCheckout?: boolean;
+}
+
+export interface CleanupReportSession {
+  id: string;
+  title?: string;
+  creator: boolean;
+  role: "holder" | "coordinator";
+  state: "live" | "settled" | "archived" | "unknown";
+  updatedAt?: number;
+}
+
+export interface CleanupReportReviewNote {
+  id: string;
+  path?: string;
+  line?: number;
+}
+
+export interface CleanupReportDetails {
+  projectId: string;
+  path: string;
+  branch: string;
+  baseBranch: string;
+  purpose: WorktreeCleanupFacts["purpose"];
+  purposeRecorded: boolean;
+  purposeSource?: WorktreePurposeSource;
+  creatorId?: string;
+  createdAt: number;
+  lastActivityAt: number;
+  mergePhase?: WorktreeMergePhase;
+  blockers: string[];
+  sessions: CleanupEvidenceSample<CleanupReportSession>;
+  tasks: CleanupEvidenceSample<string>;
+  workflows: CleanupEvidenceSample<{
+    id: number;
+    taskId: number;
+    recipe: string;
+    state: WorkflowRunLifecycle;
+  }>;
+  pullRequests: CleanupEvidenceSample<CleanupReportPullRequest>;
+  inventoryObservedAt?: number;
+  notes?: {
+    threads: CleanupEvidenceSample<CleanupReportReviewNote>;
+    reviewSets: CleanupEvidenceSample<CleanupReportReviewNote>;
+    mainThreads: CleanupEvidenceSample<CleanupReportReviewNote>;
+  };
+}
+
+/** GET /api/worktrees/:id/cleanup-report. Advisory evidence, never removal consent. */
+export type WorktreeCleanupReport = {
+  worktreeId: string;
+  checkedAt: number;
+} & (
+  | { status: "unavailable" }
+  | { status: "changed" }
+  | {
+      status: "inspected";
+      /** Ephemeral evidence identity for Ask AI, never for a removal request. */
+      evidenceId?: string;
+      details: CleanupReportDetails;
+      checkout: "on-branch" | "off-branch" | "missing" | "unknown";
+      head?: string;
+      headRef?: string;
+      branchTip?: string;
+      content?: {
+        tracked: CleanupEvidenceSample<string>;
+        untracked: CleanupEvidenceSample<string>;
+        ignored: CleanupEvidenceSample<string>;
+        unaccounted: CleanupEvidenceSample<string>;
+        submodules: CleanupEvidenceSample<string>;
+      };
+      preservation:
+        | "remote-history"
+        | "delivered"
+        | "local-base"
+        | "partial"
+        | "unverified-copy"
+        | "unknown";
+      localBase?: CleanupReportRef;
+      remotes?: CleanupEvidenceSample<CleanupReportRemote>;
+      /** Exact commits outside the local base; a missing count is not zero. */
+      commits?: CleanupEvidenceSample<string>;
+      /** Comparison with readable advertised refs only, scoped to commits outside the local base. */
+      outsideCheckedRefs?: number;
+    }
+);
+
+export const CLEANUP_ASSESSMENT_QUESTION_MAX = 800;
+export const CLEANUP_REPORT_MAX_AGE_MS = 60_000;
+
+/** POST /api/worktrees/:id/cleanup-assessment. Facts and settings are server-owned. */
+export interface CleanupAssessmentRequest {
+  evidenceId: string;
+  question: string;
+}
+
+export interface CleanupAssessmentResponse {
+  worktreeId: string;
+  evidenceId: string;
+  recommendation: "keep" | "investigate" | "remove";
+  /** Advisory judgment with plain-text reasons resolved from checked evidence. */
+  completion: {
+    state: "appears-finished" | "unfinished" | "unknown";
+    reasons: string[];
+  };
+  /** Application-written facts and limits, independent of the model's judgment. */
+  reasons: string[];
+  nextStep: string;
+  missingEvidence: string[];
 }
 
 /** POST /api/worktrees/:id/create-pr body. */
@@ -8827,6 +9079,8 @@ export type ClientMessage =
    * client shows in a visible, focused window (`docs/notifications.md`).
    */
   | { type: "clientPresence"; visible: boolean; focused: boolean }
+  /** Deliberate input on this socket. Connection and passive presence do not count. */
+  | { type: "userInteraction" }
   /** Resolve compact metadata for generic pa:// object links. */
   | { type: "resolveObjectLinks"; requestId: string; uris: string[] }
   | { type: "deleteSession"; id: string; requestId?: string }
@@ -10261,6 +10515,7 @@ export type ServerMessage =
    */
   | { type: "gatewayStatus"; state: GatewayStatusState }
   | { type: "coderActivity"; status: CoderActivityStatus }
+  | { type: "scheduleWake"; status: ScheduleWakeStatus | null }
   /** The install's first-run state changed (`pending` → `complete`, once). */
   | { type: "onboarding"; state: OnboardingState }
   /** Invalidate account cards/previews without raising a login alert. */

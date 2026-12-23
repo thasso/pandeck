@@ -46,6 +46,7 @@ import {
   sessionIdFromFile,
 } from "./sessionOpen.ts";
 import {
+  CheckoutEdgeChangedError,
   withCheckedCheckout,
   worktreeCwdForSession,
 } from "../worktrees/sessionCwd.ts";
@@ -709,6 +710,8 @@ class PiSessionStore {
        * being cut, in place of the row's (the active binding's).
        */
       credentialProfileId?: string | undefined;
+      /** The owner's captured edge. Present `undefined` expects no edge. */
+      expectedWorktreeId?: string | undefined;
       /**
        * The owner starts the child unlinked (`harnesses/fork.ts`: the parent's
        * worktree is already removed), so without a live edge cwd it runs in
@@ -753,7 +756,14 @@ class PiSessionStore {
     const edgeCwd = await withCheckedCheckout(
       parentSessionId,
       undefined,
-      (checked) => worktreeCwdForSession(parentSessionId, checked),
+      (checked) => {
+        if (
+          "expectedWorktreeId" in options &&
+          checked.worktreeId !== options.expectedWorktreeId
+        )
+          throw new CheckoutEdgeChangedError();
+        return worktreeCwdForSession(parentSessionId, checked);
+      },
     );
     ensureEnterpriseAccount();
 

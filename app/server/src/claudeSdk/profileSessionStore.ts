@@ -133,14 +133,52 @@ export function claudeProfileSessionStore(profileId: string | undefined) {
   };
 }
 
+/**
+ * The SDK keys a fork's read and write by the destination cwd. Keep its writes
+ * there; only the main source transcript may be read from a different key in
+ * the same profile. A missing or ambiguous source cannot name a cut.
+ */
+export function claudeForkSourceStore(
+  profileId: string | undefined,
+  sourceId: string,
+) {
+  const store = claudeProfileSessionStore(profileId);
+  return {
+    ...store,
+    async load(key: SessionKeyLike): Promise<StoreEntry[] | null> {
+      const entries = await store.load(key);
+      if (
+        entries?.length ||
+        key.sessionId !== sourceId ||
+        key.subpath !== undefined
+      )
+        return entries;
+      const matches = await transcriptProjectKeys(store.root, sourceId).catch(
+        (error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+          throw error;
+        },
+      );
+      if (matches.length > 1)
+        throw new Error(
+          "Cannot fork: the Claude source transcript is ambiguous in its account.",
+        );
+      const projectKey = matches[0];
+      return projectKey !== undefined && projectKey !== key.projectKey
+        ? store.load({ ...key, projectKey })
+        : null;
+    },
+  };
+}
+
 /** The account's project directories holding the native transcript `providerSessionId`. */
 async function transcriptProjectKeys(
-  profileId: string,
+  root: string,
   providerSessionId: string,
 ): Promise<string[]> {
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(providerSessionId))
     throw new Error("The Claude session id cannot name a transcript.");
-  const source = join(claudeConfigDir(profileId), "projects");
+  const source = join(root, "projects");
   const matches: string[] = [];
   for (const key of await readdir(source, { withFileTypes: true })) {
     if (!key.isDirectory()) continue;
@@ -168,7 +206,12 @@ export async function claudeTranscriptResumable(
 ): Promise<boolean> {
   try {
     return (
-      (await transcriptProjectKeys(profileId, providerSessionId)).length === 1
+      (
+        await transcriptProjectKeys(
+          claudeConfigDir(profileId),
+          providerSessionId,
+        )
+      ).length === 1
     );
   } catch {
     return false;
@@ -202,7 +245,10 @@ export async function copyClaudeSessionForAccount(
   next: string,
   providerSessionId: string,
 ): Promise<{ commit: () => Promise<void>; rollback: () => Promise<void> }> {
-  const matches = await transcriptProjectKeys(previous, providerSessionId);
+  const matches = await transcriptProjectKeys(
+    claudeConfigDir(previous),
+    providerSessionId,
+  );
   if (matches.length !== 1)
     throw new Error(
       "Cannot locate the complete Claude transcript for this account switch.",

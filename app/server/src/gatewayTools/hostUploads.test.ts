@@ -3,7 +3,7 @@
  * sources reach prepare only as a host option, apply consumes the
  * connection's upload synchronously before its timer and only with an output
  * seam (P4), the deadline grows with the bytes (N1), the execution hold is
- * the tool's own promise, and Confluence's apply uploads exactly the
+ * the tool's own promise, and Confluence and Jira upload exactly the
  * consumed bytes. Every value is fake.
  */
 import { createHash } from "node:crypto";
@@ -13,6 +13,8 @@ import {
   type SeenConfluenceWrite,
 } from "../test/confluenceMutateFetch.ts";
 import { assertNoCredential } from "../test/credentialOracle.ts";
+import { stubJiraFetch } from "../test/jiraEdgeFetch.ts";
+import { fakeJiraAnswer, isWrite } from "../test/jiraMutateFetch.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import {
   MCP_UPLOAD_UNAVAILABLE,
@@ -335,11 +337,12 @@ function sealedUpload(
   scope: UploadScope,
   bytes = SOURCE,
   work = bytes.byteLength,
+  stagedAttachmentId = ENTRY.stagedAttachmentId,
 ) {
   const opened = scope.open({
     streams: [
       {
-        stagedAttachmentId: ENTRY.stagedAttachmentId,
+        stagedAttachmentId,
         size: bytes.byteLength,
         sha256: sha(bytes),
       },
@@ -350,7 +353,7 @@ function sealedUpload(
   const put = scope.put(
     {
       uploadId: opened.uploadId,
-      stagedAttachmentId: ENTRY.stagedAttachmentId,
+      stagedAttachmentId,
       offset: 0,
     },
     bytes,
@@ -361,6 +364,98 @@ function sealedUpload(
 
 const writesOf = (seen: SeenConfluenceWrite[]) =>
   seen.filter((request) => request.method !== "GET");
+
+test("Jira prepares and consumes a sealed binary upload through the host", async () => {
+  const set = edge();
+  const bytes = Uint8Array.of(0, 0xff, 1, 0x80);
+  const source = {
+    stagedAttachmentId: "jira-stage-1",
+    name: "file.bin",
+    mimeType: "application/octet-stream",
+    size: bytes.byteLength,
+    sha256: sha(bytes),
+    source: "/fixture/file.bin",
+  };
+  const who = client();
+  const seen = stubJiraFetch((request) => fakeJiraAnswer(request));
+  const proposal = await set.host.prepare(
+    "jira_mutate_issue",
+    {
+      items: [
+        {
+          operation: "uploadAttachment",
+          issue: "OPS-7",
+          sourceAttachmentId: source.stagedAttachmentId,
+          fileName: "renamed.bin",
+        },
+      ],
+    },
+    who.caller,
+    { uploads: [source] },
+  );
+  if (!proposal.ok) throw new Error(proposal.message);
+  expect(proposal.items).toMatchObject([
+    {
+      attachment: {
+        fileName: "renamed.bin",
+        size: source.size,
+        sha256: source.sha256,
+        stagedAttachmentId: source.stagedAttachmentId,
+        mediaType: source.mimeType,
+        source: source.source,
+      },
+    },
+  ]);
+  expect(seen.filter(isWrite)).toEqual([]);
+
+  const scope = set.uploads.scope("user-1");
+  const uploadId = sealedUpload(
+    scope,
+    bytes,
+    bytes.byteLength,
+    source.stagedAttachmentId,
+  );
+  try {
+    const answer = await set.host.apply(
+      "jira_mutate_issue",
+      { site: proposal.site, items: proposal.items },
+      who.caller,
+      { upload: { id: uploadId, scope } },
+    );
+    expect(answer).toEqual({
+      ok: true,
+      effects: "possible",
+      results: [
+        {
+          effects: "possible",
+          resultIssueUrl: `https://${FAKE.site}/browse/OPS-7`,
+          attachment: { resultId: "10077" },
+        },
+      ],
+    });
+    expect(seen.filter(isWrite)).toMatchObject([
+      {
+        method: "POST",
+        path: "/rest/api/3/issue/OPS-7/attachments",
+        upload: {
+          atlassianTokenHeader: "no-check",
+          fileName: "renamed.bin",
+          mediaType: source.mimeType,
+          bytes: Buffer.from(bytes),
+          fields: [],
+        },
+      },
+    ]);
+    assertNoCredential(JSON.stringify(answer), FAKE);
+    expect(who.reads()).toBe(2);
+    expect(set.fileBudget.reserved).toBeGreaterThan(0);
+    who.settleOutput();
+    expect(set.fileBudget.reserved).toBe(0);
+  } finally {
+    who.settleOutput();
+    scope.end();
+  }
+});
 
 describe("confluence_mutate_page with a client's upload", () => {
   test("prepare freezes the declared source: nothing is read and the card keeps its text", async () => {

@@ -127,6 +127,10 @@ import {
 } from "./worktree/WorktreeDelivery.tsx";
 import { usePullRequestActions } from "./pullRequest/PullRequestActions.tsx";
 import {
+  PullRequestInventoryStatus,
+  type PullRequestRefreshProps,
+} from "./pullRequest/PullRequestInventoryStatus.tsx";
+import {
   hostingProviderLabel,
   pullRequestMergeBlockedReason,
   pullRequestRowId,
@@ -2822,31 +2826,33 @@ export function PullRequestInspector({
   onReload,
   onRefresh,
   refreshing,
+  inventoryNotice,
+  inventoryNoticeDetail,
+  inventoryLimitation,
+  showInventoryStatus = true,
 }: {
-  /**
-   * This pull request out of the app's inventory, WITH what is known about the
-   * read: `ready(null)` is the authoritative "not in the inventory", `loading`
-   * is the inventory not having answered, and an error with nothing retained
-   * is neither — the panel renders the three apart (R1), as the page does.
-   */
+  /** This pull request out of the app's inventory, including retained data. */
   state: LoadState<PullRequestInventoryItem | null>;
   projects: ProjectRecord[];
   joins: PullRequestJoinSources;
   worktreeStatuses?: Record<string, WorktreeGitStatus>;
   openers: ObjectOpeners;
   onStartSession: (worktreeId: string) => void;
-  /** Retry a failed inventory read. */
   onReload: () => void;
   /** The Refresh action: read the providers now. */
   onRefresh: () => void;
   /** That refresh is running. */
   refreshing: boolean;
+  inventoryNotice?: PullRequestRefreshProps["notice"];
+  inventoryNoticeDetail?: PullRequestRefreshProps["detail"];
+  inventoryLimitation?: PullRequestRefreshProps["limitation"];
+  /** The mobile dock owns inventory status only while it covers the page. */
+  showInventoryStatus?: boolean;
 }) {
-  const item = dataOf(state) ?? null;
+  const data = dataOf(state);
+  const item = data ?? null;
   const error = errorOf(state);
-  // R1/R4: only a read that has not answered reserves the panel. A retained
-  // item stays through a refresh or a failed one (R2).
-  const loading = item === null && state.status === "loading";
+  const loading = showInventoryStatus && state.status === "loading";
   const acts = usePullRequestActions(item);
   const actions: InspectorAction[] =
     item && acts
@@ -2890,11 +2896,24 @@ export function PullRequestInspector({
       actions={actions}
       sectionStorageScope={`pull-request:${item ? pullRequestRowId(item) : "loading"}`}
     >
-      {/* R2: a failed read is stated whether or not an item was retained —
-          beside the retained content, which stays actionable, or as the
-          panel's whole answer when there is nothing else. */}
-      {error ? <ErrorNote message={error} onRetry={onReload} /> : null}
-      {!item && !loading && !error ? (
+      {showInventoryStatus ? (
+        <PullRequestInventoryStatus
+          refresh={{
+            notice: inventoryNotice,
+            detail: inventoryNoticeDetail,
+            limitation: inventoryLimitation,
+            refreshing,
+            onRefresh,
+          }}
+          hasSnapshot={data !== undefined}
+          readError={error}
+          onReload={onReload}
+        />
+      ) : null}
+      {showInventoryStatus &&
+      data === null &&
+      !error &&
+      inventoryNotice !== "failed" ? (
         <EmptyBox>This pull request is not in your inventory.</EmptyBox>
       ) : null}
     </Inspector>

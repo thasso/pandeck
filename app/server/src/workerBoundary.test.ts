@@ -104,6 +104,7 @@ const MIGRATED_CHECKOUT_READERS = [
   "workflow/operationTriage.ts",
   "workflow/rebaseRepair.ts",
   "worktrees/checkoutPresence.ts",
+  "worktrees/localRemoteStorage.ts",
   "worktrees/sessionCwd.ts",
   "worktrees/worktreeCleanup.ts",
   "worktrees/worktreeComments.ts",
@@ -378,6 +379,7 @@ const scans = new Map(
     resolve(SRC_ROOT, "../../shared/openAiCompatibleModels.ts"),
     resolve(SRC_ROOT, "../../shared/accountRanking.ts"),
     resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
+    resolve(SRC_ROOT, "../../shared/gatewayUi.ts"),
   ].map((file) => [relative(SRC_ROOT, file), scanModule(file)]),
 );
 
@@ -469,6 +471,10 @@ const GATEWAY_ALLOWED = new Set([
   // The `/models` entry mapper Pandeck's Test and the page's discovery share
   // (Task-1617).
   "../../shared/openAiCompatibleModels.ts",
+  // The Coder proposal/reply contract is an import-free shared leaf.
+  "../../shared/gatewayUi.ts",
+  // Coder's closed client wire, importing only the shared display types.
+  "coderWire.ts",
   // Exact byte matching for credential echoes in collected answers.
   "credentialEcho.ts",
   "errors.ts",
@@ -519,6 +525,11 @@ test("the gateway reaches no server state", () => {
     pending.push(...(scans.get(target)?.imports ?? []));
   }
   assert.deepEqual([...reached].sort(), [...GATEWAY_ALLOWED].sort());
+  for (const [module, scan] of modules)
+    assert.ok(
+      !scan.valueImports.has("../../shared/gatewayUi.ts"),
+      `${module} must import only Coder types from gatewayUi`,
+    );
   // The ranking Pandeck and the gateway share imports nothing, not even a
   // type, so it can never pull server code into the gateway's closure.
   assert.deepEqual(
@@ -587,6 +598,16 @@ const GATEWAY_EDGE = [
   "clientListener",
   "clientMethods",
   "clientRegistry",
+  // Task-1695: only the edge probes Coder identity, projects reads and sends workspace actions.
+  "coderActions",
+  "coderApi",
+  "coderConfig",
+  "coderHttp",
+  "coderProjection",
+  "coderProposal",
+  "coderReads",
+  "coderRequest",
+  "coderToken",
   // Edge-owned compatible accounts: lane, fences, vault key record (Task-1610).
   "compatAccounts",
   // The page's bounded `/models` discovery, refused on a credential echo
@@ -643,6 +664,8 @@ const GATEWAY_EDGE = [
   // The client model port's request log and its credential classes (Task-1430).
   "requestCredential",
   "requestLog",
+  // The edge's authenticated Schedule wake bindings and attempts (Task-1696).
+  "scheduleWakes",
   // Each user's non-secret settings profile (Task-1652): opaque values.
   "settingsProfiles",
   // The user's pasted Slack user token: shape, record and `auth.test`
@@ -1038,6 +1061,20 @@ test("only the server links and the error classifier import the gateway", () => 
       "gatewayLink.ts",
       "providerErrors.ts",
     ],
+  );
+});
+
+test("only the client link composes Coder approval and request ports", () => {
+  assert.deepEqual(
+    importersOf((target) => target === "remoteCoder.ts", "valueImports"),
+    ["gatewayClientLink.ts"],
+  );
+  assert.deepEqual(
+    importersOf((target) => target === "coderApproval.ts", "valueImports"),
+    ["index.ts"],
+  );
+  assert.ok(
+    !scans.get("coderWire.ts")!.valueImports.has("../../shared/gatewayUi.ts"),
   );
 });
 
@@ -1452,6 +1489,7 @@ test("literal CommonJS loads count as imports, into and out of the Worker side",
  */
 const SIDE_BOUND_MODULES = [
   "documentGrantTargets.ts",
+  "worktrees/localRemoteStorage.ts",
   "worktrees/worktreeDiff.ts",
   "worktrees/worktreeFetch.ts",
   "worktrees/worktreeRemote.ts",

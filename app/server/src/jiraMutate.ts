@@ -16,7 +16,12 @@ import {
   type JiraIssueLinkChangeDisplay,
   type JiraIssueMutationFieldChangeDisplay,
   type JiraIssueMutationItemDisplay,
+  type JiraIssueMutationOperation,
 } from "@assistant/shared/jiraMutation";
+import {
+  stageJiraAttachmentUpload,
+  type JiraUploadPrepareDeps,
+} from "./jiraAttachments.ts";
 import {
   jiraBaseUrl,
   jiraGet,
@@ -45,7 +50,7 @@ import { resolveJiraFieldInputs } from "./jiraSearch.ts";
 import { buildJiraSprintItem, type JiraSprintItemInput } from "./jiraSprint.ts";
 
 /** What prepare needs besides the config and its input. */
-export interface JiraMutationDeps {
+export interface JiraMutationDeps extends JiraUploadPrepareDeps {
   /** Carried by every request; prepare stops before each item once it aborts, and never wraps the abort. */
   signal?: AbortSignal | undefined;
   fieldMap(): Promise<JiraFieldMap>;
@@ -60,7 +65,7 @@ export interface JiraMutationDeps {
 }
 
 export const JIRA_MUTATE_ISSUE_DESCRIPTION =
-  "Prepare Jira proposals — create tickets/sub-tasks, edit fields and Markdown-formatted content, add Markdown comments, and add/remove native issue links. CommonMark/GFM is converted to Atlassian Document Format. This tool never writes immediately: it validates and persists a pending approval record with an approval button. Set item.operation to edit (default), create, comment, rank, or sprint; rank reorders a backlog through Jira's Agile ranking API (before/after another issue, or top/bottom of a board backlog or a parent's children) instead of writing the opaque rank field; sprint edits a sprint's name, dates or goal, which no issue field reaches. Use it only when the user explicitly asks to change, transition, assign, label, link, create, comment on, or reorder an issue, or to edit a sprint, and ask rather than prepare a proposal when the target issue or value is ambiguous. On create, prefer a project that aligns with our own work — consult the Project Registry when unsure and confirm project and issue type with the user; never set the Cost Center, which Jira automation derives from the ticket.";
+  "Prepare Jira proposals — create tickets/sub-tasks, edit fields and Markdown-formatted content, add Markdown comments, and add/remove native issue links. CommonMark/GFM is converted to Atlassian Document Format. This tool never writes immediately: it validates and persists a pending approval record with an approval button. Set item.operation to edit (default), create, comment, rank, sprint, or uploadAttachment; rank reorders a backlog through Jira's Agile ranking API (before/after another issue, or top/bottom of a board backlog or a parent's children) instead of writing the opaque rank field; sprint edits a sprint's name, dates or goal, which no issue field reaches; uploadAttachment attaches one file to an existing issue. Use it only when the user explicitly asks to change, transition, assign, label, link, create, comment on, attach a file to, or reorder an issue, or to edit a sprint, and ask rather than prepare a proposal when the target issue or value is ambiguous. On create, prefer a project that aligns with our own work — consult the Project Registry when unsure and confirm project and issue type with the user; never set the Cost Center, which Jira automation derives from the ticket.";
 
 export type JiraMutationParams = {
   render?: boolean;
@@ -70,8 +75,7 @@ export type JiraMutationParams = {
 type JiraMutationItemInput = JiraRankItemInput &
   JiraSprintItemInput & {
     clientId?: string;
-    /** edit (default) = mutate an existing issue; create = new issue; comment = add a comment; rank = reorder a backlog; sprint = edit a sprint. */
-    operation?: "edit" | "create" | "comment" | "rank" | "sprint";
+    operation?: JiraIssueMutationOperation;
     issue?: string;
     // create:
     projectKey?: string;
@@ -80,6 +84,10 @@ type JiraMutationItemInput = JiraRankItemInput &
     description?: string | null;
     // comment:
     commentBody?: string;
+    // uploadAttachment:
+    fileName?: string;
+    sourceAttachmentId?: string;
+    sourcePath?: string;
     transitionId?: string;
     transitionName?: string;
     targetStatus?: string;
@@ -150,14 +158,21 @@ export const mutateIssueParamsSchema = {
           clientId: { type: "string" },
           operation: {
             type: "string",
-            enum: ["edit", "create", "comment", "rank", "sprint"],
+            enum: [
+              "edit",
+              "create",
+              "comment",
+              "rank",
+              "sprint",
+              "uploadAttachment",
+            ],
             description:
-              "edit (default): transition/field/link an existing issue. create: create a new issue. comment: add a comment to an issue. rank: reorder issues in a backlog using Jira's Agile ranking API. sprint: change a sprint's name, start/end dates or goal (never its state).",
+              "edit (default): transition/field/link an existing issue. create: create a new issue. comment: add a comment to an issue. rank: reorder issues in a backlog using Jira's Agile ranking API. sprint: change a sprint's name, start/end dates or goal (never its state). uploadAttachment: attach one file to an existing issue; Jira keeps same-named files side by side.",
           },
           issue: {
             type: "string",
             description:
-              "Jira issue key or id, for example NEB-441. Required for edit and comment.",
+              "Jira issue key or id, for example NEB-441. Required for edit, comment and uploadAttachment.",
           },
           projectKey: {
             type: "string",
@@ -183,6 +198,21 @@ export const mutateIssueParamsSchema = {
             type: "string",
             description:
               "comment: Markdown body converted to Atlassian Document Format (same CommonMark/GFM support as description).",
+          },
+          fileName: {
+            type: "string",
+            description:
+              "uploadAttachment: the file name the attachment gets on the issue. Defaults to the source's name.",
+          },
+          sourceAttachmentId: {
+            type: "string",
+            description:
+              "uploadAttachment: session attachment id (list_attachments, jira_download_attachment) whose bytes to upload.",
+          },
+          sourcePath: {
+            type: "string",
+            description:
+              "uploadAttachment: absolute path of a file on this host to upload, instead of sourceAttachmentId.",
           },
           transitionId: {
             type: "string",
@@ -388,7 +418,11 @@ export async function buildJiraMutationItems(
       const description = normalizeOptionalMarkdown(raw.description);
       const fieldChanges: JiraIssueMutationFieldChangeDisplay[] = [];
       addKnownFieldChange(fieldChanges, raw, { fields: {} });
-      await addAdvancedFieldChanges(deps, fieldChanges, raw.fields, {});
+      addAdvancedFieldChanges(
+        fieldChanges,
+        await resolveAdvancedFields(deps, raw.fields),
+        {},
+      );
       await assertCreateFieldsAvailable(
         config,
         projectKey,
@@ -461,14 +495,32 @@ export async function buildJiraMutationItems(
       continue;
     }
 
+    if (operation === "uploadAttachment") {
+      const built = await stageJiraAttachmentUpload(
+        config,
+        clientId,
+        raw,
+        deps,
+      );
+      items.push(built.item);
+      if (built.warning !== undefined) warnings.push(built.warning);
+      continue;
+    }
+
     if (!raw.issue?.trim())
       throw new JiraMutationError(`edit item ${clientId} requires issue.`);
     const issue = normalizeIssueInput(raw.issue).toUpperCase();
+    const advanced = await resolveAdvancedFields(deps, raw.fields);
+    // The read names every advanced field too: Jira returns only the fields
+    // asked for, and a field left out would show as empty before the edit.
     const current = await jiraGet<JiraIssueResponse>(
       config,
       `/rest/api/3/issue/${encodeURIComponent(issue)}`,
       {
-        fields: "summary,description,status,assignee,labels,components,parent",
+        fields: [
+          "summary,description,status,assignee,labels,components,parent",
+          ...advanced.map((field) => field.fieldId),
+        ].join(","),
         expand: "names",
       },
       ...signalOptions(deps.signal),
@@ -528,12 +580,7 @@ export async function buildJiraMutationItems(
         value: description ?? null,
       });
     }
-    await addAdvancedFieldChanges(
-      deps,
-      fieldChanges,
-      raw.fields,
-      current.fields ?? {},
-    );
+    addAdvancedFieldChanges(fieldChanges, advanced, current.fields ?? {});
     await assertEditableContentFields(config, key, fieldChanges, deps.signal);
     const linkChanges = await buildLinkChanges(
       config,
@@ -879,39 +926,50 @@ function addKnownFieldChange(
   );
 }
 
-async function addAdvancedFieldChanges(
+interface AdvancedField {
+  fieldId: string;
+  label: string;
+  rawValue: unknown;
+}
+
+/** The advanced fields an item writes, as Jira ids with Jira's names. */
+async function resolveAdvancedFields(
   deps: Pick<JiraMutationDeps, "fieldMap">,
-  changes: JiraIssueMutationFieldChangeDisplay[],
   fields: Record<string, unknown> | undefined,
-  currentFields: Record<string, unknown>,
-): Promise<void> {
+): Promise<AdvancedField[]> {
   const rawFieldNames = Object.keys(fields ?? {});
-  if (rawFieldNames.length === 0) return;
-  const resolution = resolveJiraFieldInputs(
-    await deps.fieldMap(),
-    rawFieldNames,
-  );
+  if (rawFieldNames.length === 0) return [];
+  const fieldMap = await deps.fieldMap();
+  const resolution = resolveJiraFieldInputs(fieldMap, rawFieldNames);
   if (resolution.unresolved.length > 0)
     throw new JiraMutationError(
       `Could not resolve Jira field(s): ${resolution.unresolved.join(", ")}`,
     );
-  for (
-    let fieldIndex = 0;
-    fieldIndex < resolution.requested.length;
-    fieldIndex += 1
-  ) {
-    const requested = resolution.requested[fieldIndex]!;
+  return resolution.requested.map((requested, fieldIndex) => {
     const fieldId = resolution.apiFieldIds[fieldIndex] ?? requested;
-    const rawValue = fields?.[rawFieldNames[fieldIndex]!];
+    return {
+      fieldId,
+      // Jira's own name, so a card never shows `customfield_12942`.
+      label: fieldMap.byId.get(fieldId)?.name ?? requested,
+      rawValue: fields?.[rawFieldNames[fieldIndex]!],
+    };
+  });
+}
+
+function addAdvancedFieldChanges(
+  changes: JiraIssueMutationFieldChangeDisplay[],
+  advanced: AdvancedField[],
+  currentFields: Record<string, unknown>,
+): void {
+  for (const { fieldId, label, rawValue } of advanced)
     changes.push({
       fieldId,
-      label: requested,
+      label,
       from: valueToText(currentFields[fieldId]) ?? null,
       to: valueToText(rawValue) ?? null,
       operation: "set",
       value: rawValue,
     });
-  }
 }
 
 function addCollectionChange(

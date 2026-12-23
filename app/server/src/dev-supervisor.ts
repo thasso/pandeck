@@ -33,6 +33,12 @@ function spawnChild(): void {
   reloadRequested = false;
   child = spawn(process.execPath, ["--import", "tsx", indexPath], {
     stdio: "inherit",
+    env: {
+      ...process.env,
+      // pnpm and dev:sandbox both reach this child without setting NODE_ENV.
+      ASSISTANT_BACKGROUND_PR_SYNC:
+        process.env.ASSISTANT_BACKGROUND_PR_SYNC ?? "1",
+    },
   });
   child.on("exit", (code, signal) => {
     if (shuttingDown) return;

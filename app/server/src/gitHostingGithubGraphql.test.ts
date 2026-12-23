@@ -14,6 +14,7 @@ vi.mock("./githubSettings.ts", async (importActual) => ({
   getGithubToolConfig: vi.fn(),
 }));
 import {
+  PullRequestStateUnknownError,
   hostingProviderFor,
   type GitHostingProvider,
   type RemoteRepoRef,
@@ -456,6 +457,7 @@ test("the open list reads ownership, review requests and annotations in one quer
       mine: true,
       reviewRequested: false,
       updatedAt: Date.parse("2026-09-01T00:00:00Z"),
+      review: { changesRequested: false },
       viewerReview: { login: "me", latest: null, standing: null },
     },
     {
@@ -468,6 +470,7 @@ test("the open list reads ownership, review requests and annotations in one quer
       mine: false,
       reviewRequested: true,
       draft: true,
+      review: { changesRequested: true },
       viewerReview: {
         login: "me",
         latest: {
@@ -515,6 +518,26 @@ test("the open list reads ownership, review requests and annotations in one quer
   assert.equal(provider.openPullRequestAnnotation!(8), undefined);
   // Another provider object for the same repository shares the annotations.
   assert.ok(githubProvider(ref, config).openPullRequestAnnotation!(7));
+});
+
+test("an unread review connection does not attest to an aggregate list review", async () => {
+  stubFetch((request) => {
+    if (request.path !== "/graphql") return [];
+    const answer = openListAnswer();
+    const nodes = answer.data.repository.pullRequests.nodes;
+    const { latestOpinionatedReviews: _unread, ...withoutReviews } = nodes[0]!;
+    return {
+      data: {
+        ...answer.data,
+        repository: { pullRequests: { nodes: [withoutReviews] } },
+      },
+    };
+  });
+  const pull = (await githubProvider(ref, config).listOpenPullRequests())?.[0];
+
+  assert.ok(pull);
+  assert.equal(pull.viewerReview?.login, "me");
+  assert.equal("review" in pull, false);
 });
 
 test("a write drops the repository's annotations", async () => {
@@ -768,6 +791,159 @@ test("a full branch page crowded by forks falls back to the REST lookup", async 
     review: null,
   });
 });
+
+function branchNode(state: unknown, owner = "acme") {
+  return {
+    number: 12,
+    title: "test pull",
+    url: `https://github.com/${owner}/repo/pull/12`,
+    state,
+    headRepository: { nameWithOwner: `${owner}/repo` },
+  };
+}
+
+const branchTarget = (branch: string) => ({ branch, headSha: null });
+
+test("GitHub GraphQL still projects explicit CLOSED, ignoring a fork's unknown state", async () => {
+  const calls = stubFetch(() => ({
+    data: {
+      repository: {
+        b0: {
+          nodes: [branchNode("FUTURE_STATE", "fork"), branchNode("CLOSED")],
+          pageInfo: { hasNextPage: false },
+        },
+      },
+    },
+  }));
+  const [answer] = await githubProvider(ref, config).branchStatuses!([
+    branchTarget("alpha"),
+  ]);
+  assert.equal(answer?.pr?.state, "closed");
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    ["/graphql"],
+  );
+});
+
+// A batch never answers partially, but its error preserves which branch
+// actually reported a lifecycle we could not read.
+test.each([
+  "healthy",
+  "malformed page",
+  "REST outage",
+  "REST unknown lifecycle",
+  "same branch REST outage",
+])(
+  "GitHub preserves unknown lifecycle evidence beside %s",
+  async (scenario) => {
+    const rawState = "SOMETHING_NEW";
+    const restFailure = new Error("HTTP 502 " + "x".repeat(2048));
+    const calls = stubFetch((request) => {
+      if (request.path !== "/graphql") {
+        if (scenario !== "REST unknown lifecycle") throw restFailure;
+        return [
+          {
+            number: 31,
+            title: "REST pull",
+            state: rawState,
+            html_url: "https://github.com/acme/repo/pull/31",
+            head: { ref: "beta", repo: { full_name: "acme/repo" } },
+          },
+        ];
+      }
+      return {
+        data: {
+          repository: {
+            b0: {
+              nodes:
+                scenario === "same branch REST outage"
+                  ? [branchNode(rawState), branchNode("OPEN", "fork")]
+                  : [branchNode(rawState)],
+              pageInfo: { hasNextPage: scenario === "same branch REST outage" },
+            },
+            b1: scenario.startsWith("REST")
+              ? {
+                  nodes: [branchNode("OPEN", "fork")],
+                  pageInfo: { hasNextPage: true },
+                }
+              : {
+                  nodes: [branchNode("CLOSED")],
+                  ...(scenario === "malformed page"
+                    ? {}
+                    : { pageInfo: { hasNextPage: false } }),
+                },
+          },
+        },
+      };
+    });
+    await assert.rejects(
+      githubProvider(ref, config).branchStatuses!([
+        branchTarget("alpha"),
+        branchTarget("beta"),
+      ]),
+      (error: unknown) => {
+        assert.ok(error instanceof PullRequestStateUnknownError);
+        assert.deepEqual(
+          error.branches,
+          scenario === "REST unknown lifecycle" ? ["alpha", "beta"] : ["alpha"],
+        );
+        assert.ok(!error.message.includes(rawState));
+        assert.ok(error.message.length < 512);
+        if (scenario === "healthy" || scenario === "REST unknown lifecycle")
+          assert.equal(error.cause, undefined);
+        else if (scenario === "malformed page")
+          assert.match(String(error.cause), /without page information/);
+        else assert.equal(error.cause, restFailure);
+        return true;
+      },
+    );
+    assert.deepEqual(
+      calls.map((call) => call.path),
+      scenario.includes("REST")
+        ? ["/graphql", "/repos/acme/repo/pulls"]
+        : ["/graphql"],
+    );
+  },
+);
+
+test.each([true, false])(
+  "GitHub stops issuing chunks on ordinary failure (prior unknown: %s)",
+  async (hasUnknown) => {
+    let requests = 0;
+    const outage = new Error("HTTP 502");
+    stubFetch(() => {
+      if (++requests > 1 || !hasUnknown) throw outage;
+      return {
+        data: {
+          repository: Object.fromEntries(
+            Array.from({ length: 10 }, (_, index) => [
+              `b${index}`,
+              {
+                nodes: [branchNode(index === 0 ? null : "CLOSED")],
+                pageInfo: { hasNextPage: false },
+              },
+            ]),
+          ),
+        },
+      };
+    });
+    const targets = Array.from({ length: 21 }, (_, index) =>
+      branchTarget(`feature-${index}`),
+    );
+    await assert.rejects(
+      githubProvider(ref, config).branchStatuses!(targets),
+      (error: Error & { branches?: string[] }) => {
+        if (hasUnknown) {
+          assert.equal(error.name, "PullRequestStateUnknownError");
+          assert.deepEqual(error.branches, ["feature-0"]);
+          assert.equal(error.cause, outage);
+        } else assert.equal(error, outage);
+        return true;
+      },
+    );
+    assert.equal(requests, hasUnknown ? 2 : 1);
+  },
+);
 
 test("a branch answer without a node list is unknown, not empty", async () => {
   stubFetch(() => ({ data: { repository: { b0: {} } } }));
@@ -1118,6 +1294,9 @@ test("followed pull requests are re-read by number in one query, whatever their 
   // The same list-shaped facts the open list gives, your review included.
   assert.equal(answers.get(8)?.pull.reviewRequested, true);
   assert.equal(answers.get(8)?.pull.viewerReview?.latest?.id, "PRR_2");
+  assert.equal(answers.get(8)?.pull.viewerReview?.standing?.id, "PRR_1");
+  assert.deepEqual(answers.get(7)?.pull.review, { changesRequested: false });
+  assert.deepEqual(answers.get(8)?.pull.review, { changesRequested: true });
   // An OPEN answer annotates like the list, so the inventory reads no more.
   assert.equal(
     provider.openPullRequestAnnotation!(7)?.detail.headSha,

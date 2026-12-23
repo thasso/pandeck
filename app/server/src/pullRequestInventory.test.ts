@@ -21,18 +21,23 @@ import {
   type WorktreeRow,
 } from "./db/worktreeStore.ts";
 import {
+  PullRequestStateUnknownError,
   invalidateRepositoryCapabilities,
   type GitHostingProvider,
 } from "./gitHosting.ts";
+import { GithubHttpError } from "./githubClient.ts";
 import {
   createPullRequestCard,
   resetPullRequestCardsStoreForTests,
   setPullRequestCardBroadcastForTests,
 } from "./pullRequestCards.ts";
 import {
+  bindFollowsToViewer,
   listPullRequestFollows,
+  observePullRequestFollows,
   resetPullRequestFollowsForTests,
   unfollowPullRequest,
+  unloadPullRequestFollowsForTests,
 } from "./pullRequestFollows.ts";
 import {
   listRepliesSeenForTests,
@@ -84,8 +89,19 @@ const {
   setFollowViewerLoginForTests,
   setForgejoViewerLoginForTests,
 } = await import("./pullRequestInventory.ts");
-const { pullRequestInventoryResponse } =
-  await import("./pullRequestInventorySnapshot.ts");
+const {
+  pullRequestInventoryResponse,
+  readPullRequestInventorySnapshot,
+  resetPullRequestInventorySnapshotForTests,
+  unloadPullRequestInventorySnapshotForTests,
+  writePullRequestInventorySnapshot,
+} = await import("./pullRequestInventorySnapshot.ts");
+const {
+  readPullRequestInventory,
+  refreshPullRequestInventorySnapshot,
+  resetPullRequestInventorySyncForTests,
+  setPullRequestInventorySyncOperationsForTests,
+} = await import("./pullRequestInventorySync.ts");
 const { invalidateFollowRechecks } =
   await import("./pullRequestFollowRecheck.ts");
 
@@ -361,6 +377,95 @@ test("a review bot's failing check is left out of CI", async () => {
   }
 });
 
+test("a list entry's review stays paired with its viewer evidence despite newer annotations", async () => {
+  const projectId = "paired-review";
+  const number = 23;
+  const row = spawnedRow(projectId, "wt-paired-review", `feature-${number}`);
+  const entry = {
+    ...githubPull(projectId, number, { mine: true }),
+    review: { changesRequested: false },
+    viewerReview: { login: "me", latest: null, standing: null },
+  };
+  const newerReview = { changesRequested: true };
+  const projectedReview = vi.fn(async () => newerReview);
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () => [entry],
+      openPullRequestAnnotation: () => ({
+        detail: detail(number, { headSha: "c".repeat(40) }),
+        ci: { state: "success", total: 1 },
+        review: newerReview,
+      }),
+    }),
+    [row.path]: githubProvider(projectId, {
+      findPullRequestForBranch: async () => ({
+        number,
+        url: entry.url,
+        title: entry.title,
+        state: "open",
+      }),
+      pullRequestReview: projectedReview,
+    }),
+  });
+
+  const [item] = await pullRequestInventory([mainRow(projectId), row]);
+
+  assert.equal(projectedReview.mock.calls.length, 1);
+  assert.equal(item?.worktreeId, row.id);
+  assert.equal(item?.headSha, "c".repeat(40));
+  assert.deepEqual(item?.viewerReview, entry.viewerReview);
+  assert.deepEqual(item?.review, { changesRequested: false });
+});
+
+test.each(["annotation", "per-request reads"] as const)(
+  "the list review gates CI from %s",
+  async (source) => {
+    const projectId = `paired-ci-${source === "annotation" ? "annotated" : "direct"}`;
+    const number = 24;
+    const ci = {
+      state: "failure" as const,
+      total: 2,
+      failedApps: ["cl-percy"],
+      besideFailures: { state: "success" as const },
+    };
+    const review = {
+      changesRequested: true,
+      changesRequestedByApps: ["cl-percy"],
+    };
+    const otherReview = { changesRequested: true };
+    const entry = {
+      ...githubPull(projectId, number, { mine: true }),
+      review,
+      viewerReview: { login: "me", latest: null, standing: null },
+    };
+    const ciStatus = vi.fn(async () => ci);
+    const pullRequestReview = vi.fn(async () => otherReview);
+    serveProviders({
+      [mainPath(projectId)]: githubProvider(projectId, {
+        listOpenPullRequests: async () => [entry],
+        ...(source === "annotation"
+          ? {
+              openPullRequestAnnotation: () => ({
+                detail: detail(number),
+                ci,
+                review: otherReview,
+              }),
+            }
+          : {}),
+        ciStatus,
+        pullRequestReview,
+      }),
+    });
+
+    const [item] = await pullRequestInventory([mainRow(projectId)]);
+
+    assert.equal(ciStatus.mock.calls.length, source === "annotation" ? 0 : 1);
+    assert.deepEqual(item?.ci, { state: "success", total: 2 });
+    assert.deepEqual(item?.review, review);
+    assert.equal(pullRequestReview.mock.calls.length, 0);
+  },
+);
+
 // A merged pull request is inventoried for the checkout it leaves behind: it
 // stays visible exactly as long as that worktree does.
 test("a merged pull request is listed while its worktree exists", async () => {
@@ -625,6 +730,87 @@ test("a project whose list cannot be read never drops another's", async () => {
   );
   assert.deepEqual(build.projectIds, [broken, healthy]);
   assert.deepEqual(build.failedProjectIds, [broken]);
+});
+
+// The cause of a failed list reaches the user as a fixed sentence, and the log
+// once per distinct cause — not on every five-minute refresh.
+test("a failed list says why, and logs each distinct cause once", async () => {
+  const revoked = "revoked";
+  const unscoped = "unscoped";
+  const limited = "limited";
+  // The provider (or a proxy) echoes a credential into its answer: it may
+  // reach neither the log nor the wire.
+  const unauthorized = new GithubHttpError(
+    401,
+    "GitHub 401: Bad credentials for token ghp_echoedSecret123",
+    '{"message":"Bad credentials ghp_echoedSecret123"}',
+  );
+  serveProviders({
+    [mainPath(revoked)]: provider(revoked, {
+      listOpenPullRequests: async () => {
+        throw unauthorized;
+      },
+    }),
+    [mainPath(unscoped)]: provider(unscoped, {
+      listOpenPullRequests: async () => {
+        throw unauthorized;
+      },
+    }),
+    [mainPath(limited)]: provider(limited, {
+      listOpenPullRequests: async () => [pull(limited, 51, { mine: true })],
+      openListLimitation: () => "Team review requests are not shown.",
+    }),
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const rows = [mainRow(revoked), mainRow(unscoped), mainRow(limited)];
+    const build = await buildPullRequestInventory(rows);
+
+    assert.deepEqual(build.failedProjectIds, [revoked, unscoped]);
+    assert.deepEqual(build.failureReasons, [
+      "GitHub rejected the token; it may have expired or been revoked.",
+    ]);
+    assert.deepEqual(build.limitations, [
+      "Team review requests are not shown.",
+    ]);
+    const logged = () =>
+      warn.mock.calls.filter((call) =>
+        String(call[1]).includes("(GithubHttpError 401)"),
+      );
+    assert.equal(logged().length, 1);
+    assert.match(String(logged()[0]![0]), /revoked, unscoped/);
+    assert.equal(
+      String(logged()[0]![1]),
+      "GitHub rejected the token; it may have expired or been revoked. (GithubHttpError 401)",
+    );
+    assert.doesNotMatch(
+      JSON.stringify([warn.mock.calls, build.failureReasons]),
+      /echoedSecret/,
+    );
+
+    // The same cause on the next refresh (cached or read again) is not news.
+    await buildPullRequestInventory(rows);
+    invalidateProjectPullRequests();
+    await buildPullRequestInventory(rows);
+    assert.equal(logged().length, 1);
+
+    // Once it clears, its return is logged again.
+    serveProviders({});
+    invalidateProjectPullRequests();
+    await buildPullRequestInventory(rows);
+    serveProviders({
+      [mainPath(revoked)]: provider(revoked, {
+        listOpenPullRequests: async () => {
+          throw unauthorized;
+        },
+      }),
+    });
+    invalidateProjectPullRequests();
+    await buildPullRequestInventory(rows);
+    assert.equal(logged().length, 2);
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 // A failed CI or review read leaves its field absent rather than inventing a
@@ -1271,6 +1457,191 @@ test("a terminal branch projection retires the follow too", async () => {
   assert.deepEqual(listPullRequestFollows(), []);
 });
 
+test.each([
+  { batch: false, unknown: true },
+  { batch: true, unknown: true },
+  { batch: false, unknown: false },
+  { batch: true, unknown: false },
+])(
+  "inventory sync and reload (batch=$batch, unrecognized lifecycle=$unknown)",
+  async ({ batch, unknown }) => {
+    const p = "retained-lifecycle";
+    const q = "unrelated-lifecycle";
+    const a = spawnedRow(p, `lifecycle-a-${batch}-${unknown}`, "feature-1");
+    const b = spawnedRow(p, `lifecycle-b-${batch}-${unknown}`, "feature-2");
+    const c = spawnedRow(q, `lifecycle-c-${batch}-${unknown}`, "feature-5");
+    const rows = [mainRow(p), a, b, mainRow(q), c];
+    const cached = (
+      projectId: string,
+      number: number,
+      state: PullRequestInventoryItem["state"],
+      worktreeId?: string,
+    ): PullRequestInventoryItem => ({
+      ...pull(projectId, number, { mine: true }),
+      projectId,
+      provider: "forgejo",
+      repositoryKey: `acme/${projectId}`,
+      repoWebUrl: repoWebUrl(projectId),
+      state,
+      ...(worktreeId ? { worktreeId } : {}),
+      sessionIds: [],
+      taskIds: [],
+    });
+    const seeded = [
+      cached(p, 1, "merged", a.id),
+      cached(p, 3, "open", a.id),
+      cached(p, 2, "closed", b.id),
+      cached(p, 4, "open"),
+    ];
+    const terminal = (
+      projectId: string,
+      number: number,
+      state: "closed" | "merged",
+    ) => ({
+      number,
+      url: pullUrl(projectId, number),
+      title: `Pull ${number}`,
+      state,
+    });
+    const recheck = vi.fn(async (_numbers: number[]) => new Map());
+    const outage = new Error("HTTP 502");
+    const refusal = unknown
+      ? new PullRequestStateUnknownError(
+          batch ? { branches: [a.branch], cause: outage } : { number: 1 },
+        )
+      : outage;
+    let recovered = false;
+    const perRow = provider(p, {
+      findPullRequestForBranch: async (branch) => {
+        if (branch === b.branch) return terminal(p, 2, "closed");
+        if (recovered) return terminal(p, 1, "merged");
+        throw refusal;
+      },
+    });
+    const batchProvider = provider(p, {
+      branchStatuses: async () => {
+        throw refusal;
+      },
+    });
+    serveProviders({
+      [mainPath(p)]: provider(p, {
+        listOpenPullRequests: async () =>
+          [3, 4].map((number) => pull(p, number, { mine: true })),
+        readPullRequests: recheck,
+      }),
+      [a.path]: batch ? batchProvider : perRow,
+      [b.path]: batch ? batchProvider : perRow,
+      [mainPath(q)]: provider(q),
+      [c.path]: provider(q, {
+        findPullRequestForBranch: async () => terminal(q, 5, "merged"),
+      }),
+    });
+    const expireReads = () => {
+      for (const row of rows) invalidateWorktreeHosting(row.id);
+      invalidateProjectPullRequests();
+      resetPullRequestInventoryCacheForTests();
+    };
+    const hasFollow = () =>
+      listPullRequestFollows().some(
+        (follow) => follow.projectId === p && follow.number === 1,
+      );
+    let now = 200;
+    setForgejoViewerLoginForTests(() => "me");
+    setPullRequestInventorySyncOperationsForTests({
+      build: (current) => buildPullRequestInventory(rows, { current }),
+      read: readPullRequestInventorySnapshot,
+      write: writePullRequestInventorySnapshot,
+      now: () => now,
+    });
+    try {
+      writePullRequestInventorySnapshot({
+        version: 1,
+        builtAt: 100,
+        projects: {
+          [p]: { items: seeded, fetchedAt: 100 },
+          [q]: { items: [cached(q, 5, "merged", c.id)], fetchedAt: 100 },
+        },
+      });
+      observePullRequestFollows([
+        {
+          identity: {
+            projectId: p,
+            provider: "forgejo",
+            repositoryKey: `acme/${p}`,
+            number: 1,
+          },
+          repoWebUrl: repoWebUrl(p),
+          // Forgejo follows use the unbound account key.
+          viewer: undefined,
+          at: 100,
+          pull: {
+            ...cached(p, 1, "open"),
+            mine: false,
+            reviewRequested: true,
+            viewerReview: myReview,
+          },
+        },
+      ]);
+      assert.equal(hasFollow(), true);
+
+      const answer = await refreshPullRequestInventorySnapshot();
+      assert.equal(answer.sync.failed, true);
+      assert.deepEqual(
+        recheck.mock.calls.map(([numbers]) => numbers),
+        [[1]],
+      );
+      const stored = readPullRequestInventorySnapshot();
+      assert.deepEqual(stored?.projects[p], {
+        items: unknown ? seeded.slice(1) : seeded,
+        fetchedAt: 100,
+      });
+      assert.equal(stored?.projects[q]?.fetchedAt, 200);
+      assert.deepEqual(
+        stored?.projects[q]?.items.map((item) => [
+          item.number,
+          item.state,
+          item.worktreeId,
+        ]),
+        [[5, "merged", c.id]],
+      );
+      assert.equal(hasFollow(), true);
+
+      unloadPullRequestInventorySnapshotForTests();
+      unloadPullRequestFollowsForTests();
+      assert.deepEqual(readPullRequestInventorySnapshot(), stored);
+      assert.equal(hasFollow(), true);
+      assert.deepEqual(
+        readPullRequestInventory()
+          .items.map((item) => item.number)
+          .sort(),
+        unknown ? [2, 3, 4, 5] : [1, 2, 3, 4, 5],
+      );
+
+      if (!batch && unknown) {
+        expireReads();
+        recovered = true;
+        now = 300;
+        const recovery = await refreshPullRequestInventorySnapshot();
+        assert.equal(recovery.sync.failed, false);
+        assert.equal(
+          readPullRequestInventorySnapshot()?.projects[p]?.fetchedAt,
+          300,
+        );
+        const merged = recovery.items.find(
+          (item) => item.projectId === p && item.number === 1,
+        );
+        assert.equal(merged?.state, "merged");
+        assert.equal(merged?.worktreeId, a.id);
+        assert.equal(hasFollow(), false);
+      }
+    } finally {
+      expireReads();
+      resetPullRequestInventorySyncForTests();
+      resetPullRequestInventorySnapshotForTests();
+    }
+  },
+);
+
 /* ------------------- follows: bound to the current GitHub viewer ------------------ */
 
 // "You" on GitHub are the login `currentGithubViewerLogin` proves NOW — the same
@@ -1481,6 +1852,58 @@ test("A2-F1: a served snapshot shows follows only to the account that owns them"
   // all, and the listed one loses its follow marker.
   assert.deepEqual(answerAs("bob"), [[71, null]]);
   assert.deepEqual(answerAs(null), [[71, null]]);
+});
+
+test("selection binding preserves follow membership and the current account's stale request", async () => {
+  const projectId = "follow-gh-selection";
+  setFollowViewerLoginForTests(() => "alice");
+  let firstList = true;
+  const requested = (number: number) =>
+    githubPull(projectId, number, {
+      reviewRequested: true,
+      viewerReview: { login: "alice", latest: null },
+    });
+  serveProviders({
+    [mainPath(projectId)]: githubProvider(projectId, {
+      listOpenPullRequests: async () =>
+        firstList ? [requested(74), requested(75)] : [requested(75)],
+      readPullRequests: async () => {
+        throw new Error("GitHub is down");
+      },
+    }),
+  });
+  await buildPullRequestInventory([mainRow(projectId)]);
+  firstList = false;
+  const { items } = await rebuild(projectId);
+  const snapshot = {
+    version: 1 as const,
+    builtAt: 1,
+    projects: { [projectId]: { items, fetchedAt: 1 } },
+  };
+  const alice = pullRequestInventoryResponse(snapshot, () => "alice").items;
+  const stale = alice.find((item) => item.number === 74);
+  assert.equal(stale?.stale?.reason, "failed");
+  assert.equal(stale?.reviewRequested, true);
+
+  const identities = (rows: PullRequestInventoryItem[]) =>
+    rows.map((item) => [
+      item.projectId,
+      item.provider,
+      item.repositoryKey,
+      item.number,
+    ]);
+  for (const login of ["bob", null]) {
+    const viewer = () => login;
+    const served = pullRequestInventoryResponse(snapshot, viewer).items;
+    assert.deepEqual(
+      identities(served),
+      identities(bindFollowsToViewer(items, viewer)),
+    );
+    assert.deepEqual(
+      served.map((item) => [item.number, item.reviewRequested]),
+      [[75, false]],
+    );
+  }
 });
 
 test("A2-F4: a build that is no longer current writes nothing to the follow store", async () => {

@@ -4,6 +4,7 @@ import { updateGithubSettings } from "../githubSettings.ts";
 import { updateForgejoSettings } from "../forgejoSettings.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import {
+  PullRequestStateUnknownError,
   invalidateRepositoryCapabilities,
   hostingProviderFor,
   type GitHostingProvider,
@@ -377,22 +378,55 @@ test("rows of one repository share one batched provider read", async () => {
   assert.equal(branchStatuses.mock.calls.length, 1);
 });
 
-test("a failed batched read omits every row it covered", async () => {
-  hoisted.resolvePushTarget.mockResolvedValue({
-    repoRoot: "/repo",
-    remote: "origin",
-    upstream: { remote: "origin", branch: row.branch },
+test("a typed per-row lifecycle failure identifies only that worktree", async () => {
+  hoisted.provider.mockImplementation(async (_side: unknown, path: string) => {
+    if (path === sibling.path) throw new Error("host resolution failed");
+    return {
+      ...provider(),
+      findPullRequestForBranch: async () => {
+        throw new PullRequestStateUnknownError({ number: 12 });
+      },
+    };
   });
-  hoisted.provider.mockResolvedValue({
-    ...provider(),
-    branchStatuses: async () => {
-      throw new Error("GitHub GraphQL query failed");
-    },
-  } as unknown as GitHostingProvider);
-
   const read = await worktreeHostingStatusesWithFailures([row, sibling]);
-
   assert.deepEqual(read.statuses, []);
   assert.deepEqual(read.failedWorktreeIds.sort(), [row.id, sibling.id].sort());
-  await assert.rejects(worktreeHostingStatus(row), /GraphQL query failed/);
+  assert.deepEqual(read.unknownStateWorktreeIds, [row.id]);
 });
+
+test.each([false, true])(
+  "a failed batch withholds all rows (lifecycle evidence: %s)",
+  async (unknown) => {
+    hoisted.resolvePushTarget.mockResolvedValue({
+      repoRoot: "/repo",
+      remote: "origin",
+      upstream: { remote: "origin", branch: row.branch },
+    });
+    const outage = new Error("GitHub GraphQL query failed");
+    const failure = unknown
+      ? new PullRequestStateUnknownError({
+          branches: [row.branch],
+          cause: outage,
+        })
+      : outage;
+    hoisted.provider.mockResolvedValue({
+      ...provider(),
+      branchStatuses: async () => {
+        throw failure;
+      },
+    } satisfies GitHostingProvider);
+
+    const read = await worktreeHostingStatusesWithFailures([row, sibling]);
+
+    assert.deepEqual(read.statuses, []);
+    assert.deepEqual(
+      read.failedWorktreeIds.sort(),
+      [row.id, sibling.id].sort(),
+    );
+    assert.deepEqual(read.unknownStateWorktreeIds, unknown ? [row.id] : []);
+    await assert.rejects(
+      worktreeHostingStatus(row),
+      (error) => error === failure,
+    );
+  },
+);

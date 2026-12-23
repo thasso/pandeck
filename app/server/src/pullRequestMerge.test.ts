@@ -17,9 +17,10 @@ import type {
   PullRequestMergeResult,
   PullRequestRepositoryCapabilities,
 } from "@assistant/shared";
-import type {
-  GitHostingProvider,
-  PullRequestStackMembers,
+import {
+  PullRequestStateUnknownError,
+  type GitHostingProvider,
+  type PullRequestStackMembers,
 } from "./gitHosting.ts";
 import {
   beginPullRequestCardObservation,
@@ -1204,6 +1205,48 @@ test("a card click is refused by a contradicting answer and tolerates none", asy
   assert.equal(merged, 1);
   assert.equal(projection.result.number, 42);
 });
+
+test.each(["card click", "conflict retry", "ordinary outage"])(
+  "merge detail read: %s",
+  async (scenario) => {
+    let merged = 0;
+    let reads = 0;
+    const retry = scenario === "conflict retry";
+    const fixture = retargetingProvider({ mergeable: false }, () => {
+      merged += 1;
+    });
+    const provider: GitHostingProvider = {
+      ...fixture,
+      pullRequestDetail: async (number) => {
+        reads += 1;
+        if (retry && reads === 1) return fixture.pullRequestDetail(number);
+        if (scenario === "ordinary outage") throw new Error("HTTP 502");
+        throw new PullRequestStateUnknownError({ number });
+      },
+    };
+    const result = mergePullRequestAndProject({
+      side: DEFAULT_WORKER_SIDE,
+      provider,
+      repoPath: repo(),
+      number: 42,
+      headBranch: "feature",
+      baseBranch: "main",
+      method: "squash",
+      ...(retry ? { expectedHeadSha: REVIEWED } : {}),
+    });
+    if (scenario === "ordinary outage") {
+      assert.equal((await result).result.number, 42);
+      assert.equal(merged, 1);
+    } else {
+      await assert.rejects(
+        result,
+        /provider reported a state this app cannot read; nothing was merged/,
+      );
+      assert.equal(merged, 0);
+    }
+    assert.equal(reads, retry ? 2 : 1);
+  },
+);
 
 // A caller that accepted an exact head demands the current answer; merging
 // without it would be merging blind under the lock.

@@ -131,9 +131,16 @@ export function isHarness(value: string): value is Harness {
   return Object.hasOwn(HARNESSES, value);
 }
 
-/** The harness that runs a model of this picker provider. */
+const harnessByModelProvider = new Map<string, Harness>();
+for (const { id, modelProvider } of Object.values(HARNESSES)) {
+  if (modelProvider !== undefined)
+    harnessByModelProvider.set(modelProvider, id);
+}
+
+/** Fixed picker providers have an owner; any upstream pi provider keeps its id. */
 export function harnessForModelProvider(provider: string | undefined): Harness {
-  return provider === CLAUDE_SDK_PROVIDER ? "claude-sdk" : "pi";
+  if (provider === undefined) return "pi";
+  return harnessByModelProvider.get(provider) ?? "pi";
 }
 
 export function backgroundWorkBackendsForHarness(

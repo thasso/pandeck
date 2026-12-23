@@ -3,7 +3,9 @@
 A Pandeck instance can report its own activity to Coder so quiet work gets the
 same opportunity to keep a workspace awake as work that uses CPU. This is
 opt-in. Without the app slug there is no activity polling, socket access, status
-message or About card.
+message or About card. [Gateway workspace management](coder-workspaces.md) is
+separate. It uses a per-user Coder token and does not enable local activity
+reporting.
 
 ## Enable on one instance
 
@@ -54,4 +56,6 @@ deadline moved. Coder decides bumps and honors its template and mandatory
 limits. It can apply one more bump when leaving working. Idle does not stop the
 workspace or shorten its existing deadline. After enabling for the first time,
 check the card during a real turn to confirm the installed agent accepts the
-report. This feature does not change the workspace's stop policy.
+report. Reporting does not change the workspace's stop policy. The separate
+[Schedule wake](schedules.md#schedule-wake) controller uses the same activity
+read for its idle check without changing how reports reach Coder.

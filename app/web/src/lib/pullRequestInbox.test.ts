@@ -603,11 +603,22 @@ describe("whose turn", () => {
       "a request withdrawn before you reviewed",
       theirs({
         followed: { since: 1, reasons: ["review-requested"] },
+        teamReviewRequests: [],
         viewerReview: { login: "me", latest: null, standing: null },
       }),
       "other",
       "no-longer-requested",
       "Your review is no longer requested",
+    ],
+    [
+      "a request withdrawn before you reviewed, team requests unknown",
+      theirs({
+        followed: { since: 1, reasons: ["review-requested"] },
+        viewerReview: { login: "me", latest: null, standing: null },
+      }),
+      "other",
+      "no-longer-requested",
+      "Your direct review is no longer requested · team requests unknown",
     ],
     [
       "a team-only request",

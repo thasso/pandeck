@@ -10,6 +10,7 @@ import { FakeRuntimeDriver } from "../test/fakeRuntimeDriver.ts";
 import { deferred } from "../test/fakeLoginHoldLink.ts";
 import type { updateAppStatus } from "./agentSocket.ts";
 import { followCoderActivity } from "./coderActivityReporter.ts";
+import { publishScheduleWakeStatus } from "../schedules/scheduleWakeStatus.ts";
 
 function connection() {
   const conn = new Connection({
@@ -40,6 +41,41 @@ test("an ordinary server's ready sends no Coder status", async () => {
     expect(browser.activity()).toEqual([]);
   } finally {
     browser.conn.dispose();
+  }
+});
+
+test("Schedule wake status broadcasts only changes and replays after ready", async () => {
+  const live = connection();
+  const joined = connection();
+  const status = {
+    state: "unavailable",
+    reason: "state_write",
+    remembered: false,
+  } as const;
+  try {
+    await live.conn.init();
+    const wakeMessages = () =>
+      live.messages().filter(({ type }) => type === "scheduleWake");
+    expect(wakeMessages()).toEqual([]);
+    publishScheduleWakeStatus(status);
+    publishScheduleWakeStatus({ ...status });
+    expect(wakeMessages()).toEqual([{ type: "scheduleWake", status }]);
+    await joined.conn.init();
+    const messages = joined.messages();
+    const replay = messages.findIndex(({ type }) => type === "scheduleWake");
+    expect(replay).toBeGreaterThan(
+      messages.findIndex(({ type }) => type === "ready"),
+    );
+    expect(messages[replay]).toEqual({ type: "scheduleWake", status });
+    publishScheduleWakeStatus(null);
+    expect(wakeMessages().at(-1)).toEqual({
+      type: "scheduleWake",
+      status: null,
+    });
+  } finally {
+    live.conn.dispose();
+    joined.conn.dispose();
+    publishScheduleWakeStatus(null);
   }
 });
 

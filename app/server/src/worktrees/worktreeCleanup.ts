@@ -1,9 +1,8 @@
 /**
  * The cleanup queue (`docs/worktree-ownership.md`, The cleanup queue): every
  * spawned worktree, keyed by its checkout id, classified Ready, Blocked or
- * Needs inspection from facts the user can read. It removes nothing: each row's
- * Remove is the worktree's own single removal (`retireWorktree`) and its
- * consent ladder. Bulk removal is deferred (C1b).
+ * Needs inspection from facts the user can read. It removes nothing: each row
+ * opens a separate decision report. Bulk removal is deferred (C1b).
  *
  * The rules, in the order they are asked:
  * - LIVE work blocks: a live holder (its creator or a session running in it), a
@@ -150,7 +149,7 @@ function liveGates(
  * A `failed` merge counts — it can stop after a rebase already rewrote the
  * branch, which is a person's to look at.
  */
-function mergeActive(row: WorktreeRow): boolean {
+export function mergeActive(row: WorktreeRow): boolean {
   try {
     const phase = (JSON.parse(row.mergeStateJson ?? "{}") as { phase?: string })
       .phase;
@@ -308,23 +307,23 @@ function pullRequestFact(
 }
 
 /** Recorded purpose, else what its creator, holders and cards show. */
-function purposeFact(
+export function purposeFact(
   record: WorktreeRecord,
-  gates: LiveGates,
+  everHeld: boolean,
 ): Pick<WorktreeCleanupFacts, "purpose" | "purposeRecorded"> {
   if (record.purpose)
     return { purpose: record.purpose.kind, purposeRecorded: true };
   // Never inferred as a review checkout: treating a feature tree as
   // review-only would let closed-but-unmerged work through. A session that
   // worked there, an agent that created it, or a card makes it a feature.
-  if (record.createdBySessionId || record.pullRequest || gates.everHeld)
+  if (record.createdBySessionId || record.pullRequest || everHeld)
     return { purpose: "feature", purposeRecorded: false };
   return { purpose: "unknown", purposeRecorded: false };
 }
 
 /**
- * What removal deletes: its own threads and sets, and — because the cleanup
- * deletes the branch — the main checkout's threads owned by that branch
+ * What removal deletes: its own threads and sets, and, if the user deletes
+ * the branch, the main checkout's threads owned by that branch
  * (`purgeMainCommentsForBranchSubject`).
  */
 function reviewNotesOf(
@@ -357,7 +356,7 @@ async function gatherFacts(
   const gates = liveGates(record, row, runWorktreeIds);
   const pullRequest = pullRequestFact(record, gates, inventory);
   const facts: WorktreeCleanupFacts = {
-    ...purposeFact(record, gates),
+    ...purposeFact(record, gates.everHeld),
     liveSessions: gates.liveSessions,
     liveCoordinators: gates.liveCoordinators,
     openRun: gates.openRun,

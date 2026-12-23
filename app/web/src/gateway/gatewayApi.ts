@@ -15,6 +15,7 @@ import {
   decodeGatewayUiClients,
   decodeGatewayUiCompatSave,
   decodeGatewayUiCompatTest,
+  decodeGatewayUiCoderConnection,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
   decodeGatewayUiApiKey,
@@ -44,6 +45,7 @@ import {
   type GatewayUiCompatSave,
   type GatewayUiCompatSaveRequest,
   type GatewayUiCompatTest,
+  type GatewayUiCoderConnection,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -325,6 +327,36 @@ export async function checkGithubPat(): Promise<GatewayUiGithubPat> {
 
 export async function clearGithubPat(): Promise<void> {
   await post("/api/integrations/github-pat/clear", {});
+}
+
+/** The user's Coder connection status, or `null` if the integration is off. */
+export async function fetchCoderConnection(
+  _key: string,
+  signal?: AbortSignal,
+): Promise<GatewayUiCoderConnection | null> {
+  try {
+    return decoded(
+      decodeGatewayUiCoderConnection(
+        await get("/api/integrations/coder", signal),
+      ),
+    );
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function coderConnectionAction(
+  action: "set" | "check" | "clear",
+  token?: string,
+): Promise<GatewayUiCoderConnection> {
+  const response = await post(
+    `/api/integrations/coder/${action}`,
+    action === "set" ? { token } : {},
+  );
+  return action === "clear"
+    ? { configured: false }
+    : decoded(decodeGatewayUiCoderConnection(await response.json()));
 }
 
 /**

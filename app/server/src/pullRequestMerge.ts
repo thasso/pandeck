@@ -43,6 +43,7 @@ import type { WorktreeRow } from "./db/worktreeStore.ts";
 import { checkoutGitOn } from "./gitExec.ts";
 import { errorText } from "./errors.ts";
 import {
+  PullRequestStateUnknownError,
   hostingProviderForRepo,
   repositoryCapabilitiesFor,
   samePullRequestStack,
@@ -419,11 +420,19 @@ async function mergeAndProject(
   // retry fails — would merge on a stack nobody saw.
   const lastReadRequired =
     Boolean(expectedHeadCommit) || Boolean(stackEvidence);
+  const readIfAvailable = () =>
+    input.provider.pullRequestDetail(input.number).catch((err: unknown) => {
+      if (err instanceof PullRequestStateUnknownError)
+        throw new Error(
+          `Pull request #${input.number}: the provider reported a state this app cannot read; nothing was merged. Refresh and try again.`,
+          { cause: err },
+        );
+      return null;
+    });
   // A required read that answers NOTHING is the same refusal as one that
   // throws: either way there is no current answer to bind.
   const readDetail = async (): Promise<PullRequestDetail | null> => {
-    if (!lastReadRequired)
-      return input.provider.pullRequestDetail(input.number).catch(() => null);
+    if (!lastReadRequired) return readIfAvailable();
     let read: PullRequestDetail | null;
     try {
       read = await input.provider.pullRequestDetail(input.number);
@@ -447,7 +456,7 @@ async function mergeAndProject(
     expectedHeadCommit && first?.mergeable === false
       ? stackEvidence
         ? await readDetail()
-        : await input.provider.pullRequestDetail(input.number).catch(() => null)
+        : await readIfAvailable()
       : null;
   // On a stacked provider a retry that ran never answers null (it throws
   // above), so `first` stands in only where no retry ran.

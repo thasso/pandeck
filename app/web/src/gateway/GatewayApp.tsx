@@ -38,6 +38,7 @@ import {
   fetchApiKey,
   fetchAtlassian,
   fetchClients,
+  fetchCoderConnection,
   fetchForgejo,
   fetchGithub,
   fetchGithubPat,
@@ -279,6 +280,10 @@ export function GatewayApp({
   const { state: forgejo, reload: reloadForgejo } = useFetchState(
     signedIn ? "forgejo" : null,
     fetchForgejo,
+  );
+  const { state: coder, reload: reloadCoder } = useFetchState(
+    signedIn ? "coder-connection" : null,
+    fetchCoderConnection,
   );
   const { state: context7, reload: reloadContext7 } = useFetchState(
     signedIn ? "context7" : null,
@@ -570,6 +575,7 @@ export function GatewayApp({
           callback: googleConnectCode,
         }}
         forgejo={forgejoProps}
+        coder={{ status: coder, reloadStatus: reloadCoder }}
         apiKeys={apiKeyProps}
         clients={clientsProps}
         requests={{ fetchRequests }}

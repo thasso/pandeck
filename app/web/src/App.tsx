@@ -162,6 +162,7 @@ import {
   PERMANENT_ASSISTANT_PATH,
   projectPath,
   pullRequestPath,
+  worktreeCleanupPath,
   routeInspectsSession,
   settingsPath,
   taskPath,
@@ -246,6 +247,7 @@ import { rowWorktreeStatus } from "./lib/worktreeRowStatuses.ts";
 import { taskRowsHaveMeta } from "./lib/taskRowMeta.ts";
 import { useWorktreeHosting } from "./hooks/useWorktreeHosting.ts";
 import { useWorktreeCleanup } from "./hooks/useWorktreeCleanup.ts";
+import { cleanupStateLabel } from "./lib/worktreeCleanup.ts";
 import { usePullRequestInventory } from "./hooks/usePullRequestInventory.ts";
 import {
   pullRequestDetailState,
@@ -286,6 +288,7 @@ import {
   type SessionActionInputs,
 } from "./components/objectInspectors.tsx";
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
+import { PullRequestInventoryStatus } from "./components/pullRequest/PullRequestInventoryStatus.tsx";
 import { PullRequestReviewPreparationNote } from "./components/pullRequest/PullRequestReviewPreparationNote.tsx";
 import { usePullRequestReviewPreparation } from "./components/pullRequest/usePullRequestReviewPreparation.ts";
 import {
@@ -624,6 +627,11 @@ const SessionArtifactViewer = lazy(() =>
 const PullRequestDetailPage = lazy(() =>
   import("./components/pullRequest/PullRequestDetailPage.tsx").then(
     (module) => ({ default: module.PullRequestDetailRoute }),
+  ),
+);
+const WorktreeCleanupReportScreen = lazy(() =>
+  import("./components/worktree/WorktreeCleanupReportPage.tsx").then(
+    (module) => ({ default: module.WorktreeCleanupReportScreen }),
   ),
 );
 const WorktreeDetailPage = lazy(
@@ -1734,10 +1742,27 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         : null,
     [route],
   );
+  const cleanupReportId =
+    route.name === "pullRequests" ? route.cleanupId : undefined;
+  const cleanupRegistryEntry = cleanupReportId
+    ? state.worktrees?.find(
+        (row) => row.id === cleanupReportId && row.status === "active",
+      )
+    : undefined;
   const pullRequestsActive =
     route.name === "pullRequests" ||
     (sidebarPanelOpen && sidebarSection === "pull-requests");
   const pullRequestInventory = usePullRequestInventory(pullRequestsActive);
+  const cleanupInventoryLinks = useMemo(
+    () =>
+      cleanupReportId
+        ? dataOf(pullRequestInventory.state)?.filter(
+            (item) =>
+              item.worktreeId === cleanupReportId && item.state !== "open",
+          )
+        : undefined,
+    [cleanupReportId, pullRequestInventory.state],
+  );
   // A worktree created or removed changes what the inventory joins (a merged
   // pull request leaves Needs cleanup with its checkout), and the server
   // already pruned its snapshot — so ask again now, not at the next poll.
@@ -1759,7 +1784,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     if (seenWorktreeKey.current === activeWorktreeKey) return;
     seenWorktreeKey.current = activeWorktreeKey;
     if (!pullRequestsActive) return;
-    // A removal from a cleanup row lands here too: its row leaves now.
+    // A removal from a cleanup report lands here too: its row leaves now.
     reloadInventoryOnWorktreeChange();
     reloadCleanupOnWorktreeChange();
   }, [
@@ -1985,12 +2010,13 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // followed content link returns to the browser the user left. ONE definition,
   // rendered either in the dock's action row or — on the screens that have no
   // dock — in the surface's own header (`screenBack`).
+  const backSection = cleanupReportId ? "pull-requests" : sidebarSection;
   const backToSection = useMemo(
     () => ({
-      label: PRIMARY_NAV_SLOTS[sidebarSection].label,
-      onClick: () => navigate(sectionIndexPath(sidebarSection)),
+      label: PRIMARY_NAV_SLOTS[backSection].label,
+      onClick: () => navigate(sectionIndexPath(backSection)),
     }),
-    [sidebarSection, navigate],
+    [backSection, navigate],
   );
   const screenBack: PageHeaderBack | undefined =
     mobileLayout && !dockCarriesBack ? backToSection : undefined;
@@ -2007,7 +2033,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const backHref = backEntryHref();
   const backIsObjectScreen =
     backHref !== undefined && !isSectionIndexRoute(parseRoute(backHref));
-  const sectionPath = sectionIndexPath(sidebarSection);
+  const sectionPath = sectionIndexPath(backSection);
   const documentClose = documentNavigation?.close;
   const edgeSwipe = useMemo(
     () =>
@@ -2993,6 +3019,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             listError={state.scheduleListError}
             onRetry={actions.retrySchedules}
             paused={state.settings.schedules.paused}
+            scheduleWake={state.scheduleWake}
             mutations={state.scheduleMutations}
             attempts={state.scheduleAttempts}
             onSetPaused={actions.setSchedulesPaused}
@@ -3010,6 +3037,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       schedulesAnswered,
       state.scheduleListError,
       state.settings.schedules.paused,
+      state.scheduleWake,
       state.scheduleMutations,
       state.scheduleAttempts,
       actions,
@@ -4515,23 +4543,29 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     });
   }, []);
 
-  // One stable object for the memoized sidebar. A row's Remove opens the
-  // same removal dialog as the worktree's own page; the queue refetches when
-  // the worktree list changes.
+  const openCleanupReport = useCallback(
+    (id: string) => navigate(worktreeCleanupPath(id)),
+    [navigate],
+  );
+  const queueReportRow = cleanupReportId
+    ? dataOf(worktreeCleanupQueue.state)?.find(
+        (item) => item.worktree.id === cleanupReportId,
+      )
+    : undefined;
   const worktreeCleanupProps = useMemo(
     () => ({
       state: worktreeCleanupQueue.state,
       fetchedAt: worktreeCleanupQueue.fetchedAt,
       onReload: reloadWorktreeCleanup,
-      onOpenWorktree: openWorktree,
-      onRemoveWorktree: requestRemoveWorktree,
+      onOpenReport: openCleanupReport,
+      selectedId: cleanupReportId,
     }),
     [
       worktreeCleanupQueue.state,
       worktreeCleanupQueue.fetchedAt,
       reloadWorktreeCleanup,
-      openWorktree,
-      requestRemoveWorktree,
+      openCleanupReport,
+      cleanupReportId,
     ],
   );
 
@@ -7370,6 +7404,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onReloadPullRequests={pullRequestInventory.reload}
           pullRequestsFetchedAt={pullRequestInventory.fetchedAt}
           pullRequestsRefreshing={pullRequestInventory.refreshing}
+          pullRequestInventoryNotice={pullRequestInventory.notice}
+          pullRequestInventoryNoticeDetail={pullRequestInventory.noticeDetail}
+          pullRequestInventoryLimitation={pullRequestInventory.limitation}
           onRefreshPullRequests={refreshPullRequests}
           worktreeCleanup={worktreeCleanupProps}
           selectedPullRequest={pullRequestTarget}
@@ -7637,6 +7674,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       )}
     </TaskInspector>
   );
+  // The expanded mobile dock covers the PR page. Only the visible surface
+  // announces inventory failures and offers the inline retry.
+  const pullRequestStatusInDock =
+    mobileLayout &&
+    inspectorOpen &&
+    !dockSuppressed &&
+    !composerOwnsBottomEdge &&
+    !focusedShell;
   const rightPanelContent =
     route.name === "tasks" && route.id ? (
       taskInspectorFor(inspectedTask, {
@@ -7782,6 +7827,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onReload={pullRequestInventory.reload}
           onRefresh={refreshPullRequests}
           refreshing={pullRequestInventory.refreshing}
+          inventoryNotice={pullRequestInventory.notice}
+          inventoryNoticeDetail={pullRequestInventory.noticeDetail}
+          inventoryLimitation={pullRequestInventory.limitation}
+          showInventoryStatus={pullRequestStatusInDock}
         />
       ) : (
         <Inspector relations={[]} actions={[]} />
@@ -8316,6 +8365,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           listError={state.scheduleListError}
                           onRetry={actions.retrySchedules}
                           paused={state.settings.schedules.paused}
+                          scheduleWake={state.scheduleWake}
                           mutations={state.scheduleMutations}
                           attempts={state.scheduleAttempts}
                           onSetPaused={actions.setSchedulesPaused}
@@ -8460,7 +8510,56 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         <LazySurfaceFallback label="Opening Pull Requests…" />
                       }
                     >
-                      {pullRequestTarget ? (
+                      {cleanupReportId ? (
+                        <WorktreeCleanupReportScreen
+                          key={cleanupReportId}
+                          back={screenBack}
+                          worktreeId={cleanupReportId}
+                          inventoryLinks={cleanupInventoryLinks}
+                          observedHead={queueReportRow?.facts.head}
+                          observedHeadAt={worktreeCleanupQueue.fetchedAt}
+                          inventoryStatus={
+                            !focusedShell &&
+                            sidebarPanelOpen &&
+                            sidebarSection === "pull-requests" ? null : (
+                              <PullRequestInventoryStatus
+                                refresh={{
+                                  notice: pullRequestInventory.notice,
+                                  detail: pullRequestInventory.noticeDetail,
+                                  limitation: pullRequestInventory.limitation,
+                                  refreshing: pullRequestInventory.refreshing,
+                                  onRefresh: refreshPullRequests,
+                                }}
+                                hasSnapshot={
+                                  dataOf(pullRequestInventory.state) !==
+                                  undefined
+                                }
+                                readError={errorOf(pullRequestInventory.state)}
+                                onReload={pullRequestInventory.reload}
+                              />
+                            )
+                          }
+                          advisory={
+                            queueReportRow
+                              ? cleanupStateLabel(queueReportRow.state)
+                              : undefined
+                          }
+                          registryMarker={
+                            cleanupRegistryEntry
+                              ? JSON.stringify([
+                                  cleanupRegistryEntry.path,
+                                  cleanupRegistryEntry.branch,
+                                  cleanupRegistryEntry.baseBranch,
+                                ])
+                              : state.worktrees === null
+                                ? "loading"
+                                : "absent"
+                          }
+                          sessions={state.sessions}
+                          sessionsFresh={state.sessionListFresh}
+                          navigate={navigate}
+                        />
+                      ) : pullRequestTarget ? (
                         // The page lists sessions with the inspector's rows,
                         // which read their worktree and account from here.
                         <SessionRowDetailsContext.Provider
@@ -8475,6 +8574,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                             target={pullRequestTarget}
                             state={pullRequestDetail}
                             onReload={pullRequestInventory.reload}
+                            showInventoryStatus={!pullRequestStatusInDock}
+                            providerRefresh={{
+                              notice: pullRequestInventory.notice,
+                              detail: pullRequestInventory.noticeDetail,
+                              limitation: pullRequestInventory.limitation,
+                              refreshing: pullRequestInventory.refreshing,
+                              onRefresh: refreshPullRequests,
+                            }}
                             refreshCount={pullRequestInventory.refreshCount}
                             projects={projects}
                             // ONE mapping, in a tested pure function: the lists AND what is

@@ -606,6 +606,8 @@ export interface ClaudeSdkSessionDeps {
   additionalSystemPrompt?: string;
   /** Where the session executes (its worktree path); defaults to the app CWD. */
   cwd?: string;
+  /** Keep an explicit cwd in the record even when it equals the app default. */
+  persistCwd?: boolean;
   /** Test seam for the provider task-output root; production derives one from TMPDIR. */
   backgroundOutputRoot?: string;
   credentialProfileId?: string;
@@ -681,6 +683,7 @@ export class ClaudeSdkSession implements LiveSession {
   private frozenPromptConditions: PromptConditions | undefined;
   /** Where this session executes: its worktree path, else the app CWD. */
   readonly cwd: string;
+  private readonly persistCwd: boolean;
   /**
    * Cumulative token/cost usage across the whole session, surviving a reload via
    * the persisted record. A `result` reports the RUNNING TOTAL for its `query()`
@@ -941,6 +944,7 @@ export class ClaudeSdkSession implements LiveSession {
     this.additionalSystemPrompt =
       deps.additionalSystemPrompt?.trim() || undefined;
     this.cwd = deps.cwd ?? CWD;
+    this.persistCwd = deps.persistCwd ?? false;
     this.profileId = deps.credentialProfileId;
     this.kind = this.agentType;
     this.key = id;
@@ -5309,7 +5313,7 @@ export class ClaudeSdkSession implements LiveSession {
       ...(this.additionalSystemPrompt
         ? { additionalSystemPrompt: this.additionalSystemPrompt }
         : {}),
-      ...(this.cwd !== CWD ? { cwd: this.cwd } : {}),
+      ...(this.persistCwd || this.cwd !== CWD ? { cwd: this.cwd } : {}),
       ...(this.credentialProfileId
         ? { credentialProfileId: this.credentialProfileId }
         : {}),

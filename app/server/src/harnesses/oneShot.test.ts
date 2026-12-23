@@ -573,7 +573,7 @@ test("a failed run with no text throws naming the model and the failure, with it
       err instanceof OneShotError &&
       !(err instanceof EmptyAnswerError) &&
       err.message ===
-        "claude-sdk/sonnet (claude-sonnet-5-5) stopped without an answer: upstream disconnected" &&
+        "claude-sdk/sonnet (claude-sonnet-5-6) stopped without an answer: upstream disconnected" &&
       err.usage.outputTokens === 7,
   );
 });
@@ -655,7 +655,7 @@ test("a run that finished without any text throws naming the model, with its usa
     (err: unknown) =>
       err instanceof EmptyAnswerError &&
       err.message.startsWith(
-        "claude-sdk/sonnet (claude-sonnet-5-5) finished its answer",
+        "claude-sdk/sonnet (claude-sonnet-5-6) finished its answer",
       ) &&
       err.usage.outputTokens === 3,
   );
@@ -1668,7 +1668,7 @@ test("AC13: with the switch off the engines get exactly today's inputs", async (
   await runOneShot(request());
   assert.deepEqual(vi.mocked(runClaudeSdkOneShot).mock.calls[0]?.[0], {
     modelId: "s",
-    sdkModelId: "claude-sonnet-5-5",
+    sdkModelId: "claude-sonnet-5-6",
     thinkingLevel: "low",
     credentialProfileId: "profile-1",
     systemPrompt: "system",

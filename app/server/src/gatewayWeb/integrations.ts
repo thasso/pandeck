@@ -24,6 +24,7 @@ import {
   type GatewayUiApiKey,
   type GatewayUiAtlassian,
   type GatewayUiAtlassianSetRequest,
+  type GatewayUiCoderConnection,
   type GatewayUiForgejo,
   type GatewayUiGithub,
   type GatewayUiGithubCheckRequest,
@@ -50,7 +51,9 @@ export type IntegrationsRefusalCode =
   | "integration_denied"
   | "github_pat_other_user"
   | "github_identity_unproven"
-  | "vault_unsealed";
+  | "vault_unsealed"
+  | "coder_not_configured"
+  | "coder_forbidden";
 
 export class IntegrationsRefusal extends Error {
   constructor(readonly code: IntegrationsRefusalCode) {
@@ -193,6 +196,15 @@ export interface GatewayWebIntegrations {
   /** Checks the token's shape and owner with the instance, then stores it. */
   setForgejo(userId: string, token: string): Promise<GatewayUiForgejo>;
   clearForgejo(userId: string): Promise<void>;
+  /** Per-user Coder token. Status and check answer only the connection projection. */
+  coder?: {
+    status(
+      userId: string,
+      options: { check: boolean },
+    ): Promise<GatewayUiCoderConnection>;
+    set(userId: string, token: string): Promise<GatewayUiCoderConnection>;
+    clear(userId: string): Promise<void>;
+  };
   /**
    * The user's Context7, Brave Search (Task-1609) or Tempo (Task-1608) API
    * key, only called

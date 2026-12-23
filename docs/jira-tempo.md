@@ -7,14 +7,14 @@ integrations" epic; it is the source of truth the implementing slices reference.
 
 ## Two integrations at a glance
 
-|                          | Jira                                                                                                                                                                                                                                                                                                                                                      | Tempo                                                                                             |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Auth model               | Token / Basic (`atlassianEmail:atlassianToken`)                                                                                                                                                                                                                                                                                                           | OAuth 2.0 (connect / reauthorize / disconnect)                                                    |
-| Runtime settings file    | `DATA_DIR/settings/jira.json`                                                                                                                                                                                                                                                                                                                             | `DATA_DIR/settings/tempo.json`                                                                    |
-| Static deployment config | `jiraHost` (`config.ts`)                                                                                                                                                                                                                                                                                                                                  | OAuth client id/secret (`config.ts`)                                                              |
-| Tool gate                | `jira`                                                                                                                                                                                                                                                                                                                                                    | `tempo`                                                                                           |
-| Owning module            | `app/server/src/jiraSettings.ts`                                                                                                                                                                                                                                                                                                                          | `app/server/src/tempoSettings.ts`                                                                 |
-| Agent tools              | 5: `jira_get_issue`, `jira_search_issues`, `jira_lookup` (kind=fields\|projects\|users\|issueLinkTypes\|sprints\|attachments), `jira_download_attachment` (one attachment into the session's store, "Attachments" below), `jira_mutate_issue` (create/edit/comment, Markdown→ADF, transitions/fields + issue-link add/remove, backlog rank, sprint edits) | 4: `tempo_list_worklogs`, `tempo_export_worklogs`, `tempo_export_report`, `tempo_mutate_worklogs` |
+|                          | Jira                                                                                                                                                                                                                                                                                                                                                                                | Tempo                                                                                             |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Auth model               | Token / Basic (`atlassianEmail:atlassianToken`)                                                                                                                                                                                                                                                                                                                                     | OAuth 2.0 (connect / reauthorize / disconnect)                                                    |
+| Runtime settings file    | `DATA_DIR/settings/jira.json`                                                                                                                                                                                                                                                                                                                                                       | `DATA_DIR/settings/tempo.json`                                                                    |
+| Static deployment config | `jiraHost` (`config.ts`)                                                                                                                                                                                                                                                                                                                                                            | OAuth client id/secret (`config.ts`)                                                              |
+| Tool gate                | `jira`                                                                                                                                                                                                                                                                                                                                                                              | `tempo`                                                                                           |
+| Owning module            | `app/server/src/jiraSettings.ts`                                                                                                                                                                                                                                                                                                                                                    | `app/server/src/tempoSettings.ts`                                                                 |
+| Agent tools              | 5: `jira_get_issue`, `jira_search_issues`, `jira_lookup` (kind=fields\|projects\|users\|issueLinkTypes\|sprints\|attachments), `jira_download_attachment` (one attachment into the session's store, "Attachments" below), `jira_mutate_issue` (create/edit/comment, Markdown→ADF, transitions/fields + issue-link add/remove, backlog rank, sprint edits, local attachment uploads) | 4: `tempo_list_worklogs`, `tempo_export_worklogs`, `tempo_export_report`, `tempo_mutate_worklogs` |
 
 The two integrations enable, configure, test, and gate their tools
 independently.
@@ -282,9 +282,9 @@ ordinary issue edit of the sprint field.
 
 ### Attachments
 
-Task-1704 PR-A. Listing and downloading run in the shared core
-`jiraAttachments.ts`, so the local tools, client mode and the edge answer the
-same fields. Uploads are not offered yet.
+Listing and downloading run in the shared core `jiraAttachments.ts`, so the
+local tools, client mode and the edge answer the same fields. Upload works
+locally and in client mode (Task-1704).
 
 - **List:** `jira_lookup kind=attachments` with `issue` (a key or id) reads
   `GET /rest/api/3/issue/{key}?fields=attachment` and answers
@@ -308,8 +308,34 @@ same fields. Uploads are not offered yet.
   `sessionAttachment` holds `id`, `name`, `mimeType`, `size` and `path`. The
   bytes never enter the agent's context: it inspects them with
   `read_attachment`, `convert_pdf` or `convert_xlsx`, reads `path` in parts, or
-  copies the file into the KB with `kb_write` (`sourceAttachmentId`).
-- **Never through `jira.api`:** both refuse the gateway credential variant
+  copies the file into the KB with `kb_write` (`sourceAttachmentId`). It can
+  also change the file and attach it back with
+  `jira_mutate_issue operation=uploadAttachment`.
+- **Upload:** `jira_mutate_issue operation=uploadAttachment` takes an `issue`
+  and exactly one of `sourceAttachmentId` (a current-session attachment) or
+  `sourcePath` (an absolute path to a regular file on this host). The optional
+  `fileName` defaults to the source name. Prepare checks the issue and its
+  filenames (4 MiB), `CREATE_ATTACHMENTS` permission (64 KiB), and attachment
+  settings (64 KiB). It refuses if attachments are disabled. The site's
+  `uploadLimit`, when valid and smaller, lowers the local freeze bound before
+  any copy is written. In client mode Pandeck freezes on its own host and
+  declares the copies to the edge, which checks the site limit before a card can
+  be raised. A same-name attachment warns but does not block the proposal: Jira
+  keeps both files.
+
+  The card names the file, size, type and source. Approval (including an
+  automatic approval under the `jira:uploadAttachment` session grant) checks the
+  frozen file's SHA-256 before sending one multipart POST. The digest is not
+  shown. A missing or changed staged file fails without a write. If prepare
+  fails before the card is committed, it discards this proposal's host-path
+  copies. Committed cards keep their copies even after approval, rejection or
+  expiry. Existing session attachments are pinned, not copied or removed. In
+  client mode Pandeck sends the approved bytes through the gateway upload store
+  before apply, and the edge sends the multipart POST. The edge refuses uploads
+  on `/mcp` and in two-phase calls without an upload context before contacting
+  Jira. Deploy the edge first (see `docs/workers.md` "Gateway uploads").
+
+- **Never through `jira.api`:** all three refuse the gateway credential variant
   before any request, since its read drops the byte bound. Client mode uses the
   gateway's own file tool instead.
 - **Edge texts:** every edge failure is a fixed text chosen by reason or HTTP
@@ -326,12 +352,16 @@ same fields. Uploads are not offered yet.
 | Download, local                | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | 100 MiB held in memory                                  | Task-1705          |
 | Download, client mode          | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | the edge's file permit and the 102 MiB link frame       | Task-1705          |
 | Download, `/mcp`               | 11,534,336 B | the limit argument, clamped to 11,534,336                                                                         | `/mcp`'s file answer bound for external clients         | None               |
+| Upload, local                  | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file                                        | Task-1705          |
+| Upload, client mode            | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file and per proposal                       | Task-1705          |
+| Upload, `/mcp`                 | n/a          | None                                                                                                              | Refused                                                 | n/a                |
 | After download                 | n/a          | `read_attachment maxCharacters`; Read with offset/limit on `path`; `convert_pdf`/`convert_xlsx` by `attachmentId` | their own bounds                                        | n/a                |
 
 Retained ceilings and absences: Jira's issue read has no attachment paging, so
 an issue whose attachment list exceeds 4 MiB of JSON cannot be listed; a file
-over 100 MiB cannot be downloaded until Task-1705 streams it; `/mcp` stays at
-11,534,336 bytes whatever the call asks.
+over 100 MiB cannot be downloaded or uploaded until Task-1705. The `/mcp`
+download stays at 11,534,336 bytes whatever the call asks. Jira attachments
+cannot be deleted or renamed by these tools.
 
 ## Tempo (OAuth 2.0)
 

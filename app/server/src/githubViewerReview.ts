@@ -172,6 +172,57 @@ export function githubViewerReview(
   };
 }
 
+function githubLoginByRepository(
+  loginFor: (owner: string, repo: string) => string | null,
+): (repositoryKey: string) => string | null {
+  const logins = new Map<string, string | null>();
+  return (repositoryKey) => {
+    if (!logins.has(repositoryKey)) {
+      const [owner, repo] = repositoryKey.split("/");
+      logins.set(
+        repositoryKey,
+        owner && repo ? loginFor(owner, repo)?.toLowerCase() || null : null,
+      );
+    }
+    return logins.get(repositoryKey)!;
+  };
+}
+
+/**
+ * Serve list-derived selection flags only for the proven current GitHub
+ * login. The open list's `viewerReview.login` names the reader; terminal rows
+ * have no witness. Run after follow binding, which uses the raw flags for
+ * membership and derives stale rows from the current account's follow record.
+ */
+export function bindGithubViewerSelection(
+  items: PullRequestInventoryItem[],
+  loginFor: (owner: string, repo: string) => string | null,
+): PullRequestInventoryItem[] {
+  const current = githubLoginByRepository(loginFor);
+  let changed = false;
+  const bound = items.map((item) => {
+    if (item.provider !== "github" || item.stale) return item;
+    if (
+      !item.mine &&
+      !item.reviewRequested &&
+      !("assignedToMe" in item) &&
+      !("teamReviewRequests" in item)
+    )
+      return item;
+    const login =
+      item.state === "open" && item.viewerReview?.login?.toLowerCase();
+    if (login && login === current(item.repositoryKey)) return item;
+    changed = true;
+    const {
+      assignedToMe: _assignee,
+      teamReviewRequests: _teams,
+      ...rest
+    } = item;
+    return { ...rest, mine: false, reviewRequested: false };
+  });
+  return changed ? bound : items;
+}
+
 /**
  * Serve your review evidence only against the GitHub identity it was read
  * under. `loginFor(owner, repo)` is who "you" are for that repository NOW
@@ -186,17 +237,7 @@ export function bindGithubViewerReviews(
   items: PullRequestInventoryItem[],
   loginFor: (owner: string, repo: string) => string | null,
 ): PullRequestInventoryItem[] {
-  const logins = new Map<string, string | null>();
-  const current = (repositoryKey: string): string | null => {
-    if (!logins.has(repositoryKey)) {
-      const [owner, repo] = repositoryKey.split("/");
-      logins.set(
-        repositoryKey,
-        owner && repo ? loginFor(owner, repo)?.toLowerCase() || null : null,
-      );
-    }
-    return logins.get(repositoryKey)!;
-  };
+  const current = githubLoginByRepository(loginFor);
   let changed = false;
   const bound = items.map((item) => {
     if (item.provider !== "github" || !item.viewerReview) return item;

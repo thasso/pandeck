@@ -2,8 +2,9 @@
  * Creating a session on either engine (`docs/agent-harnesses.md` step 11): the
  * one place that knows each engine's creation sequence, so a caller names what
  * the session starts with and never repeats how. Callers keep what is theirs:
- * admission, the model they resolve and how a missing one is reported, and
- * whatever they do with the session once it exists.
+ * admission, the model selection and how a missing model is reported, and what
+ * they do with the session once it exists. Preparation lives in the harness
+ * ports for each creation flow.
  */
 import { randomUUID } from "node:crypto";
 import { isSessionPeerTurnCap, modelKey } from "@assistant/shared";
@@ -101,7 +102,7 @@ function boundTo(frozen: string | undefined): string {
   return "an agent definition that can no longer be read";
 }
 
-/** A pi model handle, as the caller resolved it on the session's account. */
+/** A pi model handle resolved on the session's account. */
 export type PiModel = Parameters<typeof piStore.acquireNew>[1];
 
 /**

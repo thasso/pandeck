@@ -39,9 +39,10 @@ import {
   type FakeJiraOptions,
 } from "../test/jiraMutateFetch.ts";
 import { encodeAtlassianCredential, jiraConfigOf } from "./atlassian.ts";
-import type {
-  AtlassianCredential,
-  AtlassianTokenCredential,
+import {
+  ToolError,
+  type AtlassianCredential,
+  type AtlassianTokenCredential,
 } from "./descriptor.ts";
 import { createToolHost, type ToolCaller } from "./host.ts";
 import { createEdgeTools } from "./index.ts";
@@ -50,11 +51,20 @@ import {
   RESULT_BUDGET,
   RESULT_WITHHELD,
   STOP_TEXT,
+  WRITE_DEADLINE_MS,
+  jiraMutateIssue,
+  jiraOutcomeOf,
   projectMutationResult,
   type ProjectedResult,
 } from "./jiraMutateIssue.ts";
 import { REDACTED } from "./upstreamText.ts";
 import { EDGE_TOOLS } from "./tools.ts";
+import { createWriteLedger } from "./twoPhase.ts";
+import {
+  UPLOAD_MISMATCH,
+  UPLOAD_SOURCE_MISSING,
+  type UploadEntry,
+} from "./uploads.ts";
 import type { ApplyHooks } from "../writeScope.ts";
 
 const FAKE: AtlassianTokenCredential = {
@@ -147,6 +157,243 @@ function project(
 function mutate(items: unknown[], options: Parameters<typeof caller>[0] = {}) {
   return host().call("jira_mutate_issue", { items }, caller(options));
 }
+
+const UPLOAD = {
+  operation: "uploadAttachment",
+  issue: "OPS-7",
+  sourceAttachmentId: "fixture",
+};
+const ENTRY: UploadEntry = {
+  stagedAttachmentId: "fixture",
+  name: "file.bin",
+  mimeType: "",
+  size: 1001,
+  sha256: "a".repeat(64),
+  source: "session attachment file.bin",
+};
+const CLIENT_UPLOAD_REFUSAL =
+  "Uploading attachments to Jira is not available through this gateway yet; nothing was written to Jira.";
+
+function uploadTestContext() {
+  return {
+    credential: vi.fn(async () => FAKE),
+    signal: new AbortController().signal,
+    deadlineAt: Date.now() + WRITE_DEADLINE_MS,
+  };
+}
+
+test("/mcp accepts the upload schema but refuses the whole call before credentials", async () => {
+  const seen = stubJiraFetch();
+  const who = caller();
+  const credential = vi.fn(who.credential);
+  const answer = await host().call(
+    "jira_mutate_issue",
+    {
+      items: [
+        { operation: "comment", issue: "OPS-7", commentBody: "Done" },
+        UPLOAD,
+      ],
+    },
+    { ...who, credential },
+  );
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message:
+      "Uploading attachments isn't available on this connection; nothing was written to Jira.",
+  });
+  assert.equal(credential.mock.calls.length, 0);
+  assert.deepEqual(seen, []);
+});
+
+test.each<[string, unknown[], UploadEntry[] | undefined, string]>([
+  ["no declaration", [UPLOAD], undefined, CLIENT_UPLOAD_REFUSAL],
+  ["an empty declaration", [UPLOAD], [], UPLOAD_SOURCE_MISSING],
+  [
+    "an undeclared source",
+    [{ ...UPLOAD, sourceAttachmentId: "other" }],
+    [ENTRY],
+    UPLOAD_SOURCE_MISSING,
+  ],
+  [
+    "a host path",
+    [{ ...UPLOAD, sourcePath: "/fixture/file.bin" }],
+    [ENTRY],
+    UPLOAD_SOURCE_MISSING,
+  ],
+  [
+    "an unused source",
+    [UPLOAD],
+    [ENTRY, { ...ENTRY, stagedAttachmentId: "other" }],
+    UPLOAD_SOURCE_MISSING,
+  ],
+  [
+    "work above 100 MiB",
+    [UPLOAD, UPLOAD, { ...UPLOAD, sourceAttachmentId: "other" }],
+    [
+      { ...ENTRY, size: 52_428_800 },
+      { ...ENTRY, stagedAttachmentId: "other", size: 1 },
+    ],
+    UPLOAD_SOURCE_MISSING,
+  ],
+])(
+  "client prepare with %s refuses before credentials",
+  async (_case, items, entries, message) => {
+    const seen = stubJiraFetch();
+    const ctx = uploadTestContext();
+    await assert.rejects(
+      async () =>
+        jiraMutateIssue.phases!.prepare(
+          { items },
+          {
+            ...ctx,
+            ...(entries
+              ? {
+                  uploads: new Map(
+                    entries.map((entry) => [entry.stagedAttachmentId, entry]),
+                  ),
+                }
+              : {}),
+          },
+        ),
+      (error: unknown) =>
+        error instanceof ToolError &&
+        error.code === "tool_error" &&
+        error.message === message,
+    );
+    assert.equal(ctx.credential.mock.calls.length, 0);
+    assert.deepEqual(seen, []);
+  },
+);
+
+const ATTACHMENT = {
+  fileName: ENTRY.name,
+  mediaType: null,
+  size: ENTRY.size,
+  source: ENTRY.source,
+  stagedAttachmentId: ENTRY.stagedAttachmentId,
+  sha256: ENTRY.sha256,
+};
+
+function prepareDeclaredUpload(ctx: ReturnType<typeof uploadTestContext>) {
+  return jiraMutateIssue.phases!.prepare(
+    { items: [UPLOAD] },
+    {
+      ...ctx,
+      uploads: new Map([[ENTRY.stagedAttachmentId, ENTRY]]),
+    },
+  );
+}
+
+test("client prepare uses the declared metadata and checks issue, permission and limits", async () => {
+  const seen = stubJiraFetch((request) => fakeJiraAnswer(request));
+  const ctx = uploadTestContext();
+  const prepared = await prepareDeclaredUpload(ctx);
+  assert.equal(ctx.credential.mock.calls.length, 1);
+  assert.deepEqual(prepared.items, [
+    {
+      clientId: "item-1",
+      issueKey: "OPS-7",
+      operation: "uploadAttachment",
+      issueUrl: `https://${FAKE.site}/browse/OPS-7`,
+      issueSummary: "Subject",
+      fieldChanges: [],
+      attachment: ATTACHMENT,
+    },
+  ]);
+  assert.deepEqual(
+    seen.map((request) => [request.method, request.path, request.query]),
+    [
+      ["GET", "/rest/api/3/issue/OPS-7", { fields: "summary,attachment" }],
+      [
+        "GET",
+        "/rest/api/3/mypermissions",
+        { issueKey: "OPS-7", permissions: "CREATE_ATTACHMENTS" },
+      ],
+      ["GET", "/rest/api/3/attachment/meta", {}],
+    ],
+  );
+  for (const request of seen) assert.equal(request.signal, ctx.signal);
+});
+
+test("client prepare refuses a declaration above Jira's site limit", async () => {
+  const seen = stubJiraFetch((request) =>
+    request.path === "/rest/api/3/attachment/meta"
+      ? json({ enabled: true, uploadLimit: 1000 })
+      : fakeJiraAnswer(request),
+  );
+  await assert.rejects(
+    async () => prepareDeclaredUpload(uploadTestContext()),
+    /larger than this Jira site's 1000-byte attachment limit; nothing was prepared\./,
+  );
+  assert.deepEqual(writesIn(seen), []);
+});
+
+const uploadApplyRequest = {
+  site: FAKE.site,
+  items: [
+    {
+      clientId: "i1",
+      issueKey: "OPS-7",
+      operation: "uploadAttachment",
+      fieldChanges: [],
+      attachment: ATTACHMENT,
+    },
+  ],
+};
+
+function uploadApplyContext() {
+  return {
+    ...uploadTestContext(),
+    cancel: new AbortController().signal,
+    ledger: createWriteLedger(),
+  };
+}
+
+test("client apply without sealed bytes refuses before credentials", async () => {
+  const seen = stubJiraFetch();
+  const ctx = uploadApplyContext();
+  await assert.rejects(
+    async () => jiraMutateIssue.phases!.apply(uploadApplyRequest, ctx),
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "tool_error" &&
+      error.message === CLIENT_UPLOAD_REFUSAL,
+  );
+  assert.equal(ctx.credential.mock.calls.length, 0);
+  assert.deepEqual(seen, []);
+});
+
+test("client apply whose staged-byte check rejects fails the item without a write", async () => {
+  const seen = stubJiraFetch();
+  const stagedBytes = vi.fn(async () => {
+    throw new Error("fixture read failed");
+  });
+  const answer = await jiraMutateIssue.phases!.apply(uploadApplyRequest, {
+    ...uploadApplyContext(),
+    upload: { work: ENTRY.size, stagedBytes, executionSettled: () => {} },
+  });
+  assert.deepEqual(stagedBytes.mock.calls, [[ATTACHMENT]]);
+  assert.deepEqual(answer, {
+    ok: true,
+    effects: "none",
+    results: [{ effects: "none", error: UPLOAD_MISMATCH, attachment: {} }],
+  });
+  assert.deepEqual(seen, []);
+});
+
+test("a degraded apply answer blanks a Jira attachment id but keeps its presence", () => {
+  for (const resultId of ["10077", null])
+    assert.deepEqual(
+      jiraOutcomeOf({ effects: "possible", attachment: { resultId } }),
+      { effects: "possible", attachment: { resultId: null } },
+    );
+  assert.deepEqual(jiraOutcomeOf({ effects: "none", attachment: {} }), {
+    effects: "none",
+    attachment: {},
+  });
+  assert.deepEqual(jiraOutcomeOf({ effects: "none" }), { effects: "none" });
+});
 
 /** Every string in `text`'s JSON, keys included, is free of `credential`'s secret. */
 function assertNoSecret(text: string, credential: AtlassianCredential): void {

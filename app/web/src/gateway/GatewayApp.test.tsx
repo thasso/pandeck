@@ -263,8 +263,9 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients, Tools and Reque
       "/api/integrations/slack",
       "/api/me",
       "/api/requests?after=0",
-      // Task-1607: asked once; its 404 (no instance) hides the section.
+      // A 404 hides a deployment-specific integration and its management UI.
       "/api/integrations/forgejo",
+      "/api/integrations/coder",
       // Task-1609: each asked once; a 404 (switch off) hides its section.
       "/api/integrations/context7",
       "/api/integrations/brave",

@@ -713,7 +713,7 @@ export function RemoveWorktreeDialog({
   busy = false,
   error,
 }: {
-  worktree: WorktreeRecord;
+  worktree: Pick<WorktreeRecord, "branch" | "baseBranch" | "path">;
   status?: WorktreeGitStatus | undefined;
   onRemove: (options: { deleteBranch: boolean; force: boolean }) => void;
   onClose: () => void;

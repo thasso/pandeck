@@ -2123,7 +2123,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.21`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.23`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2137,32 +2137,33 @@ path above.
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
   profile methods and `settings.events`, Task-1652, 1.20 `slack.watch`, the
-  internal Slack Watch thread read, and 1.21 opt-in tool card payloads,
-  Task-1687. A peer of any 1.x connects). The edge and Pandeck's link speak
-  1.21. The relay's git credential helper (`relay/gitCredential.ts`)
-  deliberately announces 1.12: it makes one `github.credential` request and
-  answers no gateway request, so announcing 1.13 would invite `tools.changed`
-  pushes it never serves. 1.12 has the PAT minor it needs. On the worker
-  protocol's framing, `client.hello {}` answers
-  `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
-  Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
-  trailing slash or API suffix), or `null` when the edge has no instance. Older
-  edges omit it. The other methods include `accounts.list` and the gateway's
-  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
-  requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below. From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`
-  and edits a login or compatible account owned by the certificate's user. It
-  requires a name or an enabled state and rejects extra keys, including
-  `userId`. The edge trims the name, collapses whitespace and keeps at most 80
-  characters, refusing an empty name. Omitted metadata and the endpoint revision
-  are unchanged. From 1.18 the update also takes `enterprise?` (a boolean) and
-  `priority?` (a safe integer), and it requires at least one of the four fields.
-  `accounts.list` and `accounts.changed` give a 1.18 peer every login and
-  compatible account's `enterprise` and `priority`; an older peer's list carries
-  neither. Pandeck rejects a list whose values have the wrong type and keeps its
-  previous mirror.
+  internal Slack Watch thread read, 1.21 opt-in tool card payloads, Task-1687,
+  1.22 the typed `coder.api`, Task-1695, and 1.23 the
+  [Schedule wake protocol](#schedule-wake-protocol), Task-1696. A peer of any
+  1.x connects). The edge and Pandeck's link speak 1.23. The relay's git
+  credential helper (`relay/gitCredential.ts`) deliberately announces 1.12: it
+  makes one `github.credential` request and answers no gateway request, so
+  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
+  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
+  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
+  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
+  fragment, trailing slash or API suffix), or `null` when the edge has no
+  instance. Older edges omit it. The other methods include `accounts.list` and
+  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
+  server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below. From 1.16, `accounts.update {accountId, name?, enabled?}`
+  answers `{}` and edits a login or compatible account owned by the
+  certificate's user. It requires a name or an enabled state and rejects extra
+  keys, including `userId`. The edge trims the name, collapses whitespace and
+  keeps at most 80 characters, refusing an empty name. Omitted metadata and the
+  endpoint revision are unchanged. From 1.18 the update also takes `enterprise?`
+  (a boolean) and `priority?` (a safe integer), and it requires at least one of
+  the four fields. `accounts.list` and `accounts.changed` give a 1.18 peer every
+  login and compatible account's `enterprise` and `priority`; an older peer's
+  list carries neither. Pandeck rejects a list whose values have the wrong type
+  and keeps its previous mirror.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -2860,8 +2861,9 @@ path above.
   accept up to 200 records; each product keeps its own closed check: Atlassian
   proposals allow 10 and Gmail archive allows 200. Its guards, outcome table,
   texts and rollback are in `docs/approvals.md` "Gateway-prepared cards".
-- **Gateway uploads** (Task-1441 P8a, `tools/gateway/remoteUploads.ts`, the
-  edge's side under "Client-mode uploads"). `confluence_mutate_page`'s
+- **Gateway uploads** (Task-1441 P8a, Task-1704 PR-C,
+  `tools/gateway/remoteUploads.ts`, the edge's side under "Client-mode
+  uploads"). In `confluence_mutate_page` and `jira_mutate_issue`,
   `uploadAttachment` items keep the local schema, `sourceAttachmentId` or
   `sourcePath`, and Pandeck resolves the source as the local tool does.
   - **Freeze.** Before `tools.prepare`, a stat pre-check of every upload item
@@ -2874,18 +2876,22 @@ path above.
     a repeated session attachment reuses its freeze, any other source must still
     fit on a fresh stat and is read at most one chunk past what is left, so a
     source that grows meanwhile is refused the same way. A host path is copied
-    under a staging id the call chose (`p8a-` and 16 hex digits); a failed or
-    refused proposal discards exactly those copies and never an attachment that
-    existed before.
+    under a staging id the call chose (`p8a-` and 16 hex digits). On a freeze
+    failure discard only this call's copies. Once prepare starts, discard only
+    if the approval store confirms no card references them. A failed
+    notification can follow a committed card; it does not make the copies
+    disposable. Existing session attachments stay.
   - **Prepare and binding.** The wire items name each frozen copy by
     `sourceAttachmentId`, and `tools.prepare` carries
     `uploads: [{stagedAttachmentId, name, mimeType, size, sha256, source}]`.
     Before any card is persisted, each prepared upload row must carry its frozen
     source exactly (staged id, digest, size, source, media type) and a target
-    name by the local rule; a row naming a source this call did not freeze, or
-    any other mismatch, is "The gateway answered something this server can't
-    show as a proposal; nothing was prepared." So an answer cannot select
-    another local file.
+    name by the local rule. Jira takes the trimmed `fileName` or the source
+    name, maps empty MIME to `null`, and cannot replace by attachment id.
+    Confluence keeps MIME as declared and the site's title for replacement. A
+    row naming a source this call did not freeze, or any other mismatch, is "The
+    gateway answered something this server can't show as a proposal; nothing was
+    prepared." So an answer cannot select another local file.
   - **Apply.** Approved, the executor reads one stream per staged id from the
     card (items sharing one must agree, W at most 100 MiB), then sends
     `uploads.open` with the streams and W (30 s), then each staged copy in 1 MiB
@@ -2899,10 +2905,19 @@ path above.
     whose `received`, `streamComplete` or `sealed` is not what that put should
     give, reads "The approved file is no longer the same on this server; nothing
     was written. Ask for the upload again."; an open or put the link can't ask
-    or that is not answered is unreachable. Every failure before `tools.apply`
-    is sent releases the upload and claims nothing was written. After it, the
-    outcome table applies with the upload text (`docs/approvals.md`) and Pandeck
-    releases nothing: the edge releases an upload an apply took itself.
+    or that is not answered is unreachable. A failure before `tools.apply` is
+    sent releases only an upload this attempt opened and claims nothing was
+    written. Busy open owns nothing to release. After the send, the outcome
+    table applies with the product's upload text (`docs/approvals.md`). Pandeck
+    releases nothing: the edge releases an upload an apply took itself. None of
+    these outcomes discards the card's staged copies.
+  - **Deploy Jira uploads edge first.** A PR-B Pandeck still refuses uploads
+    locally against the new edge. A new Pandeck against a PR-B edge gets the
+    missing-context refusal below; a pre-PR-B edge refuses the operation at
+    argument checking. In both cases Pandeck raises no card and discards its new
+    copies. If the edge rolls back to PR-B after preparing a card, its apply
+    refuses before credentials, retires the consumed upload and leaves the card
+    failed with nothing written.
 - **Gateway file tools** (Task-1441 P7a, `FILE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteFiles.ts`). `confluence_download_attachment`, listed with
   `effect: "read"`, `actionKey: "confluence:read"` and
@@ -3098,6 +3113,59 @@ path above.
   mode, Clear of an unfinished login is still unsupported, and `gateway:dev`'s
   own vault runs both drivers in its process; a vault process runs them as
   children ("Remote vault").
+
+#### Schedule wake protocol
+
+The 1.23 link uses these internal methods over the authenticated client
+connection. None accepts a workspace name or ID from the caller. See
+[Schedule wake](schedules.md#schedule-wake) for local delivery and
+[Coder binding and stop safeguards](coder-workspaces.md#schedule-wake-and-automatic-stop)
+for operator recovery and the identity limit.
+
+- Client → edge: `scheduleWake.set {dueAtMs, bootId}` publishes one instant or
+  `null` to clear. A bound client's value is saved before checking the vault and
+  Coder. `stored` confirms this particular value independently of support or any
+  last-wake result. The first eligible post-start connection pins a boot and can
+  receive `scheduledStart`; subsequent connections with the same boot can still
+  receive it. A different boot cannot.
+- Client → edge: `scheduleWake.attended {bootId}` marks any current scheduled or
+  in-flight start for that client. `{applied: true}` confirms the durable veto;
+  `{applied: false}` confirms there was no such start to mark. The protective
+  notification does not require the pinned boot.
+- Client → edge: `scheduleWake.release {buildId, bootId}` either reports
+  `{released: true}` for a queued stop or a fixed refusal. The edge claims the
+  single attempt durably before checking the exact latest running build and
+  rechecking the veto and binding at dispatch.
+- Edge → client: `scheduleWake.probe {}` checks apparently live connections
+  before starting. Probes run concurrently under a shared 10 s bound inside the
+  per-user writer lock and the 25 s pre-write deadline. Any answer counts as
+  online. After closing silent connections the edge checks the live map again,
+  including new admissions. A dispatched write has its own 30 s bound.
+
+Only scheduled starts and releases wait behind other scheduled writes of the
+same gateway user. They recheck eligibility after admission and start their
+Coder read and probe deadlines only then. Their durable attempt or claim still
+precedes admission and is never replayed. A release's existing 50 s link limit
+includes the wait. Caller cancellation or edge shutdown prevents dispatch from a
+waiting request. `set`, `attended` and confirmations do not wait for the writer.
+
+`stateDir/schedule-wakes.json` is private, versioned JSON. It stores one pinned
+binding per client, the current due, the last result and in-flight or scheduled
+build state. It contains IDs, deployment origins, instants, numeric revisions,
+flags and fixed statuses/codes, not credentials or Schedule content. A
+per-workspace high-water mark prevents replay of attempted instants, even after
+revocation and reenrollment. A write can prune unbound marks more than seven
+days behind both the edge clock and every bound due. Revocation removes the
+binding and due. The existing revocation sweep also removes them after a
+successful registry read; registry read failure is not revocation.
+
+The edge re-arms from durable state at startup. An unfinished start is uncertain
+and a claimed release stays spent. An unreadable or corrupt file blocks wake and
+release. A write failure fences all wake-store mutations and start/stop dispatch
+for the life of that edge process. A failure reported to a client does not prove
+that the old due was cleared. Repair storage and restart the edge; it uses the
+last durable state and the same attempt rules. Reconnect the client and check
+the new publication. Do not clear the state file as a retry mechanism.
 
 #### Standalone harnesses
 
@@ -3710,7 +3778,9 @@ snapshot (Task-1551 B1, below), five Google read tools (Task-1574, below), and
 fourteen write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
 `google_gmail_archive` (Task-1576), plus eleven `/mcp`-only GitHub writes. These
 are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
-(Task-1629 B2) and the eight pull-request writes (Task-1630, below).
+(Task-1629 B2) and the eight pull-request writes (Task-1630, below). Coder has
+no edge-hosted tools: neither `tools.*` nor either gateway `/mcp` path exposes
+Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -5089,22 +5159,28 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
     fixed text (busy, invalid, expired, in use), and a bad put or request
     discards the upload. An id another connection opened reads as unknown and
     discards nothing.
-  - **Gates.** The edge admits an upload item only through these methods: a
-    prepare that declared `uploads`, or an apply that names `uploadId`. On
-    `/mcp` an upload is refused with "Uploading attachments isn't available on
-    this connection yet; upload from a Pandeck session in client mode instead.
-    Nothing was written to Confluence." (`MCP_UPLOAD_UNAVAILABLE`, Task-1441
-    P7b), and through `tools.call` with "Uploading attachments is not available
-    through this gateway yet; nothing was written to Confluence." The apply
-    consumes the sealed upload synchronously, before its deadline starts: every
-    upload item must name a sealed stream with its exact size and digest, the
-    items' total must be the open's W, and every stream must be used; otherwise
-    the upload is discarded and the apply refused (`invalid_params`) with
-    nothing written. The shared apply reads its bytes from the upload
-    (`stagedBytes`), and an item whose bytes are missing or differ fails "The
-    gateway did not receive the file for this upload; nothing was written." or
-    "The file received for this item does not match the approved one; nothing
-    was written for it."
+  - **Gates.** `confluence_mutate_page` and `jira_mutate_issue` admit upload
+    items only in a prepare that declared `uploads` or an apply that names
+    `uploadId`. Prepare rejects undeclared or unused sources, upload items with
+    `sourcePath`, and calls over 100 MiB of upload work before reading
+    credentials. Jira refuses `/mcp` with "Uploading attachments isn't available
+    on this connection; nothing was written to Jira." A two-phase Jira call
+    lacking its upload context reads "Uploading attachments to Jira is not
+    available through this gateway yet; nothing was written to Jira." Both gates
+    precede credentials. On Confluence `/mcp` an upload is refused with
+    "Uploading attachments isn't available on this connection yet; upload from a
+    Pandeck session in client mode instead. Nothing was written to Confluence."
+    (`MCP_UPLOAD_UNAVAILABLE`, Task-1441 P7b), and through `tools.call` with
+    "Uploading attachments is not available through this gateway yet; nothing
+    was written to Confluence." The apply consumes the sealed upload
+    synchronously, before its deadline starts: every upload item must name a
+    sealed stream with its exact size and digest, the items' total must be the
+    open's W, and every stream must be used; otherwise the upload is discarded
+    and the apply refused (`invalid_params`) with nothing written. The shared
+    apply reads its bytes from the upload (`stagedBytes`), and an item whose
+    bytes are missing or differ fails "The gateway did not receive the file for
+    this upload; nothing was written." or "The file received for this item does
+    not match the approved one; nothing was written for it."
   - **Reservation and lifetime.** `uploads.open` reserves `2U + 2 MiB` (U the
     streams' bytes, so at most 202 MiB) from the process's one 210 MiB
     `FileBudget`, the one file downloads take, before any byte arrives; a held
@@ -6046,6 +6122,52 @@ Accepted residuals:
   download. Every edge code has a fixed text naming the gateway page; the edge's
   own text never shows.
 
+- **Coder workspace management** (`gateway-client/1.22`, Task-1695). `coder.api`
+  accepts a closed JSON request keyed by `op`: `status`, `list`, `get`,
+  `config`, `templates`, `versions`, `presets`, `form`, `start`, `extend`,
+  `prepare`, or `apply`. The edge takes the registry user from the admitted
+  client connection, not the payload. The same edge port serves the signed-in
+  gateway page. It reads the user's sealed Coder record for the configured
+  origin and checks ownership and immutable workspace/build identifiers. The
+  token goes only in `Coder-Session-Token` to that HTTPS origin, with normal TLS
+  verification and no redirects. Callers supply no URLs, upstream paths,
+  credentials or owner IDs. Answers are field-by-field projections or fixed
+  failures. `prepare` reads and `apply` re-derives and compares before at most
+  one write. Pandeck exposes ordinary requests to the tools, reserving `apply`
+  for the approval executor. The gateway does not verify the agent approval
+  click; see [the trust limit](coder-workspaces.md#trust-failures-and-recovery).
+
+  The edge's upstream allowlist is closed. Identifiers are checked before path
+  construction. Evaluate is read-only despite using POST, and always names the
+  bound owner.
+
+  | Method | Coder path                                                                       | Purpose                                            |
+  | ------ | -------------------------------------------------------------------------------- | -------------------------------------------------- |
+  | GET    | `/api/v2/users/me`                                                               | Token identity, including before create            |
+  | GET    | `/api/v2/workspaces?q=owner%3Ame&limit=100`                                      | Owned workspace list, checked again by owner ID    |
+  | GET    | `/api/v2/workspaces/{id}`                                                        | Workspace and latest build                         |
+  | GET    | `/api/v2/users/{owner}/workspace/{name}?include_deleted=false`                   | Check create name availability for the bound owner |
+  | GET    | `/api/v2/templates`, `/api/v2/templates/{id}`, `/api/v2/templates/{id}/versions` | Template discovery and active version              |
+  | GET    | `/api/v2/templateversions/{id}`, `/api/v2/templateversions/{id}/presets`         | Version's template and presets                     |
+  | GET    | `/api/v2/workspacebuilds/{id}/parameters`                                        | Previous inputs for the verified latest build      |
+  | POST   | `/api/v2/templateversions/{id}/dynamic-parameters/evaluate`                      | Owner-specific parameter form and revalidation     |
+  | POST   | `/api/v2/users/me/workspaces`                                                    | Approved create                                    |
+  | POST   | `/api/v2/workspaces/{id}/builds`                                                 | Direct start, approved stop, configure or delete   |
+  | PUT    | `/api/v2/workspaces/{id}/extend`                                                 | Direct deadline extension                          |
+
+  Pandeck sends nothing to a peer below minor 22. Its request JSON cap is
+  2,096,128 bytes, leaving 1 KiB for framing in the edge's 2 MiB message limit.
+  Answer JSON is capped at 4 MiB. The link allows eight outstanding Coder
+  requests per peer, without queuing. Each call uses the connection it captured.
+  On cancellation or the 60 s deadline it sends cancel and ignores the late
+  result; if the request has not retired in 5 s it ends that captured
+  connection, including other work on it, not any replacement. Neither side
+  retries or replays a write. Edge workspace calls allow up to 15 s for reads or
+  revalidation and another 30 s for the single write. A timeout is not proof
+  that a write did not happen. The edge admits one Coder mutation at a time per
+  user. Its Coder request log records only the operation, fixed result and
+  duration.
+
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the
   email and `JIRA_HOST` through `integrations.set`, a clear through
@@ -6212,7 +6334,13 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   Search API keys" below, `keyed.api` above); each is read once at edge start
   and needs a sealing vault. An optional top-level `"tempo": true` (Task-1608,
   likewise) offers Tempo by API token ("Tempo API token" below, `tempo.api`
-  above) and needs a sealing vault of `gateway-vault/1.11` or later. An optional
+  above) and needs a sealing vault of `gateway-vault/1.11` or later. Optional
+  top-level `"coderWorkspaces": {"url": "https://coder.example.org"}` enables
+  the Coder workspace page and `coder.api` at edge startup. The object takes
+  only `url`, an HTTPS origin with public TLS trust, no credentials, path, query
+  or fragment. This is independent of the enrollment `coder` section. Upgrade
+  the edge and sealing vault together (`gateway-vault/1.12` or later); see
+  [Coder setup](coder-workspaces.md#set-up-the-connection). An optional
   `"google": {"clientId": "<Google OAuth client id>", "clientSecret"?: "…", "scopes"?: […]}`
   (Task-1573) turns on "Connect Google" with `clientId` ("Google connection"
   below); without `clientId` nothing Google shows. It is a second, separate
@@ -6788,6 +6916,39 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     and a fixed text per problem and refusal. A Check's `rejected` stays on the
     row until the token changes.
 
+  - **Coder** (Task-1695). Without `coderWorkspaces.url`, the signed-in routes
+    under `/api/integrations/coder` and `/api/coder` return 404 before body
+    parsing or vault access. Both use the session user, and every POST needs the
+    page's `Origin` and `x-gateway-ui: 1`.
+
+    `GET /api/integrations/coder` projects the connection status without the
+    token. `POST /api/integrations/coder/set {token}` checks `/users/me` and
+    seals the `coder` record
+    `{kind: "coder-token", v: 1, deploymentUrl, coderUserId, username, token, addedAt}`.
+    `POST /api/integrations/coder/check` probes the stored token and compares
+    the user ID without rebinding. `POST /api/integrations/coder/clear` removes
+    the record and answers 204. Set, check and clear serialize per user. No
+    token is echoed or logged.
+
+    The workspace routes under `/api/coder` are:
+
+    | Method | Suffix                                                                                             | Body when used                  |
+    | ------ | -------------------------------------------------------------------------------------------------- | ------------------------------- |
+    | GET    | `/workspaces`, `/workspaces/:id`, `/templates`, `/templates/:id/versions`, `/versions/:id/presets` | None                            |
+    | POST   | `/workspaces/:id/config`                                                                           | `{versionId?, changes?}` (read) |
+    | POST   | `/versions/:id/form`                                                                               | `{presetId?, choices?}` (read)  |
+    | POST   | `/workspaces/:id/start`                                                                            | None                            |
+    | POST   | `/workspaces/:id/extend`                                                                           | `{hours}`                       |
+    | POST   | `/prepare`                                                                                         | `{operation, ...inputs}` (read) |
+    | POST   | `/apply`                                                                                           | `{proposal, expectedName?}`     |
+
+    The page applies the displayed proposal unchanged. Delete also requires
+    `expectedName` to match the proposal's name exactly before any upstream
+    call. The edge then checks the proposal against live state. `config`,
+    `form`, `prepare` and `apply` allow up to 2 MiB of request body; the other
+    workspace routes use 1 KiB. Closing the response cancels the caller's wait
+    and the edge request, never retries it.
+
   - **Context7 and Brave Search API keys** (Task-1609), each only with its UI
     config switch, top-level `context7: true` or `braveSearch: true` (booleans;
     absent is `false`; read once at edge start). Off, every route under
@@ -7115,13 +7276,12 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.11`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
+**`gateway-vault/1.12`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
 an edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub
 (1.3) or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for
 a vault without `github-pat` (1.4), `forgejo` (1.6), `slack-token` (1.10) or
-`tempo` (1.11, compared numerically, so a 1.9 vault is never asked for
-`slack-token`, a 1.10 one never for `tempo`) the edge sends nothing: a get
-answers `absent`, a put or clear `unavailable`; a vault without
+`tempo` (1.11) or `coder` (1.12), compared numerically, the edge sends nothing:
+a get answers `absent`, a put or clear `unavailable`; a vault without
 `openai-compatible` (1.7) is sent no compatible request: a put or clear answers
 `unavailable`, and before the handshake a compatible get answers `unavailable`,
 never `absent`, so a save cannot replace the user's other keys; a vault before
@@ -7152,16 +7312,19 @@ local gateway does.
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
   `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.7,
   `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), or, 1.9,
-  `context7` or `brave`, or, 1.10, `slack-token`, or, 1.11, `tempo`, at most 16
-  KiB, put, get and clear only (1.8 was reserved and is unused); an API token,
-  personal access token, pasted Slack token or compatible-keys record stays
-  opaque, an OAuth record answers its access view or `rejected`; a put for
-  `slack`, `github` or `google` is refused, since only a connect writes those
-  records, and a `github-pat`, `forgejo`, `context7`, `brave`, `slack-token` or
-  `tempo` put on a vault that does not seal is `vault_unsealed`), `github.token`
-  (1.3, `{userId, owner, repo}` and nothing else, answering a read installation
-  token, `denied`, `absent`, `rejected`, `locked` or `unavailable`), and
-  `integrations.connect` (1.1, `slack` 1.2, `github` 1.3, `google` 1.5:
+  `context7` or `brave`, or, 1.10, `slack-token`, or, 1.11, `tempo`, or, 1.12,
+  `coder`, at most 16 KiB for those records, put, get and clear only (1.8 was
+  reserved and is unused); an API token, personal access token, pasted Slack
+  token or compatible-keys record stays opaque, an OAuth record answers its
+  access view or `rejected`; a put for `slack`, `github` or `google` is refused,
+  since only a connect writes those records, and a `github-pat`, `forgejo`,
+  `context7`, `brave`, `slack-token`, `tempo` or `coder` put on a vault that
+  does not seal is `vault_unsealed`. `coder` is an opaque token record bound to
+  one deployment origin and Coder user ID; the vault neither connects nor
+  refreshes it), `github.token` (1.3, `{userId, owner, repo}` and nothing else,
+  answering a read installation token, `denied`, `absent`, `rejected`, `locked`
+  or `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3,
+  `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
   `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and

@@ -12,6 +12,7 @@ import {
   decodeGatewayUiAccounts,
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
+  decodeGatewayUiCoderConnection,
   decodeGatewayUiCompatSave,
   decodeGatewayUiCompatSaveRequest,
   decodeGatewayUiCompatTest,
@@ -56,6 +57,44 @@ import {
 
 /** A value no decoded GitHub answer may carry onward. */
 const LEAK_SENTINEL = "fake-t1445-leak-sentinel";
+
+test("Coder connection has only display fields and closed problems", () => {
+  expect(
+    decodeGatewayUiCoderConnection({ configured: false, token: LEAK_SENTINEL }),
+  ).toEqual({ configured: false });
+  expect(
+    decodeGatewayUiCoderConnection({
+      configured: true,
+      username: "fixture-owner",
+      problem: "rejected",
+      token: LEAK_SENTINEL,
+    }),
+  ).toEqual({
+    configured: true,
+    username: "fixture-owner",
+    problem: "rejected",
+  });
+  expect(
+    decodeGatewayUiCoderConnection({
+      configured: true,
+      problem: "reconnect",
+      username: LEAK_SENTINEL,
+    }),
+  ).toEqual({ configured: true, problem: "reconnect" });
+  expect(
+    decodeGatewayUiCoderConnection({
+      configured: true,
+      username: "fixture-owner",
+      problem: LEAK_SENTINEL,
+    }),
+  ).toBeUndefined();
+  expect(
+    decodeGatewayUiCoderConnection({
+      configured: true,
+      username: "fixture-owner\n",
+    }),
+  ).toBeUndefined();
+});
 
 describe("gateway UI wire model", () => {
   test("decodes a well-formed signed-in user and drops extra fields", () => {

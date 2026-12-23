@@ -6,6 +6,7 @@
  */
 import { vi } from "vitest";
 import { jiraReadAnswer } from "./jiraReadFixtures.ts";
+import { captureMultipart } from "./multipartCapture.ts";
 
 export interface SeenJiraRequest {
   url: URL;
@@ -14,6 +15,9 @@ export interface SeenJiraRequest {
   path: string;
   query: Record<string, string>;
   body: unknown;
+  upload?: NonNullable<Awaited<ReturnType<typeof captureMultipart>>> & {
+    atlassianTokenHeader: string | null;
+  };
   auth: string | null;
   signal: AbortSignal | undefined;
   /** Whether the signal had already aborted when the request started. */
@@ -53,17 +57,26 @@ export function stubJiraFetch(answer?: JiraResponder): SeenJiraRequest[] {
     vi.fn(async (input: URL | string, init?: RequestInit) => {
       const url = new URL(String(input));
       const signal = init?.signal ?? undefined;
+      const headers = new Headers(init?.headers);
       const request: SeenJiraRequest = {
         url,
         method: init?.method ?? "GET",
         path: url.pathname.replace(/^\/ex\/jira\/[^/]+/, ""),
         query: Object.fromEntries(url.searchParams),
         body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
-        auth: new Headers(init?.headers).get("authorization"),
+        auth: headers.get("authorization"),
         signal,
         abortedAtStart: signal?.aborted ?? false,
       };
       seen.push(request);
+      if (init?.body && typeof init.body !== "string") {
+        const upload = await captureMultipart(init);
+        if (upload)
+          request.upload = {
+            ...upload,
+            atlassianTokenHeader: headers.get("x-atlassian-token"),
+          };
+      }
       const answered = await answer?.(request);
       if (answered) return answered;
       const fixture = jiraReadAnswer(

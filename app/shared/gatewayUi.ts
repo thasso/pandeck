@@ -52,6 +52,8 @@ export interface GatewayUiError {
     | "compat_invalid_url"
     | "compat_invalid_key"
     | "compat_stale"
+    | "coder_not_configured"
+    | "coder_forbidden"
     // Model discovery's (Task-1617 PR2).
     | "compat_unreachable"
     | "compat_tls"
@@ -516,6 +518,285 @@ export interface GatewayUiForgejo {
  */
 export interface GatewayUiForgejoSetRequest {
   token: string;
+}
+
+/** Only the state of the authenticated user's Coder connection, never its token. */
+export type GatewayUiCoderConnection =
+  | { configured: false }
+  | { configured: true; username: string; problem?: "rejected" }
+  | { configured: true; problem: "reconnect" };
+
+export type CoderWorkspaceStatus =
+  | "pending"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "stopped"
+  | "failed"
+  | "canceling"
+  | "canceled"
+  | "deleting"
+  | "deleted";
+export type CoderVersionRef = { id: string; name: string };
+export type CoderParameterLabel = { name: string; displayName: string };
+export type CoderAddedParameter = CoderParameterLabel & {
+  value: string | null;
+  masked: boolean;
+};
+export type CoderParameterChange = CoderParameterLabel & {
+  from: string | null;
+  to: string;
+};
+export type CoderChoice = { name: string; value: string };
+
+type CoderBinding = {
+  v: 1;
+  deploymentUrl: string;
+  coderUserId: string;
+  coderUsername: string;
+};
+type CoderTarget = {
+  workspaceId: string;
+  workspaceName: string;
+  latestBuildId: string;
+  status: CoderWorkspaceStatus;
+};
+
+/** The exact prepared payload; apply sends it back without display fields or edits. */
+export type CoderProposal = CoderBinding &
+  (
+    | {
+        operation: "create";
+        impact: "create_start";
+        name: string;
+        templateId: string;
+        templateName: string;
+        versionId: string;
+        versionName: string;
+        presetId: string | null;
+        presetName: string | null;
+        choices: CoderChoice[];
+        effective: (CoderAddedParameter & {
+          source: "choice" | "preset" | "default";
+        })[];
+      }
+    | (CoderTarget & {
+        operation: "configure";
+        impact: "restart_active" | "start_version";
+        templateId: string;
+        status: "running" | "stopped";
+        fromVersion: CoderVersionRef;
+        toVersion: CoderVersionRef;
+        activeVersionId: string;
+        changes: CoderParameterChange[];
+        added: CoderAddedParameter[];
+        removed: CoderParameterLabel[];
+      })
+    | (CoderTarget & { operation: "stop"; impact: "stop" })
+    | (CoderTarget & {
+        operation: "delete";
+        impact: "delete";
+        templateName: string;
+      })
+  );
+
+export type CoderChoices = Record<string, string>;
+export type CoderPrepare =
+  | {
+      operation: "create";
+      name: string;
+      versionId: string;
+      presetId?: string;
+      choices: CoderChoices;
+    }
+  | {
+      operation: "configure";
+      workspaceId: string;
+      versionId?: string;
+      changes: CoderChoices;
+    }
+  | { operation: "stop" | "delete"; workspaceId: string };
+
+export type CoderBuild = {
+  id: string;
+  number: number;
+  status: CoderWorkspaceStatus;
+  transition: "start" | "stop" | "delete";
+};
+export type CoderWorkspace = {
+  id: string;
+  name: string;
+  templateId: string;
+  templateName: string;
+  templateDisplayName: string;
+  outdated: boolean;
+  dormant: boolean;
+  automaticUpdates: "always" | "never";
+  requireActiveVersion: boolean;
+  latestBuild: CoderBuild & {
+    versionId: string;
+    versionName: string;
+    createdAt: string;
+    deadline?: string;
+    maxDeadline?: string;
+  };
+};
+export type CoderTemplate = {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  activeVersionId: string;
+  requireActiveVersion: boolean;
+  deprecated: boolean;
+};
+export type CoderVersion = CoderVersionRef & {
+  createdAt: string;
+  active: boolean;
+};
+export type CoderPreset = {
+  id: string;
+  name: string;
+  description: string;
+  default: boolean;
+  values: ({ name: string } & ({ value: string } | { masked: true }))[];
+};
+export type CoderParameter = CoderParameterLabel & {
+  description: string;
+  type: "string" | "number" | "bool" | "list(string)";
+  formType:
+    | ""
+    | "radio"
+    | "slider"
+    | "input"
+    | "dropdown"
+    | "checkbox"
+    | "switch"
+    | "multi-select"
+    | "tag-select"
+    | "textarea";
+  mutable: boolean;
+  required: boolean;
+  ephemeral: boolean;
+  masked: boolean;
+  order: number;
+  options: { name: string; description: string; value: string }[];
+  validation: {
+    min?: number;
+    max?: number;
+    monotonic?: "increasing" | "decreasing";
+    regex?: string;
+  };
+  value?: string;
+  default?: string;
+};
+type CoderDiagnostic = {
+  severity: "warning" | "error";
+  code?: string;
+  parameter?: string;
+};
+export type CoderForm = {
+  parameters: CoderParameter[];
+  diagnostics: CoderDiagnostic[];
+};
+type CoderConfigProblem =
+  | "coder_previous_invalid"
+  | "coder_form_error"
+  | "coder_immutable"
+  | "coder_monotonic"
+  | "coder_unsupported_parameter";
+export type CoderConfig = CoderForm & {
+  status: "running" | "stopped";
+  fromVersion: CoderVersionRef;
+  toVersion: CoderVersionRef;
+  activeVersionId: string;
+  problems: { code: CoderConfigProblem; parameter?: string }[];
+  added: CoderAddedParameter[];
+  removed: CoderParameterLabel[];
+};
+
+export type CoderFailureCode =
+  | CoderConfigProblem
+  | "invalid_params"
+  | "coder_not_configured"
+  | "coder_not_connected"
+  | "coder_reconnect"
+  | "vault_locked"
+  | "vault_unavailable"
+  | "integration_rejected"
+  | "coder_forbidden"
+  | "coder_gone"
+  | "coder_conflict"
+  | "coder_refused"
+  | "coder_unavailable"
+  | "coder_unexpected"
+  | "coder_not_owner"
+  | "coder_busy"
+  | "coder_changed"
+  | "coder_name_taken"
+  | "coder_not_stopped"
+  | "coder_start_needs_stop"
+  | "coder_start_would_update"
+  | "coder_not_running"
+  | "coder_extend_limit"
+  | "coder_not_configurable"
+  | "coder_not_stoppable"
+  | "coder_not_deletable"
+  | "coder_stop_first"
+  | "coder_requires_active"
+  | "coder_no_change";
+export type CoderEffects = "none" | "possible";
+export type CoderQueued = {
+  outcome: "queued";
+  workspaceId: string;
+  workspaceName: string;
+  build: CoderBuild;
+};
+export type CoderExtended = {
+  outcome: "extended";
+  workspaceId: string;
+  workspaceName: string;
+  deadline: string;
+};
+export interface CoderAnswers {
+  list: { workspaces: CoderWorkspace[]; truncated: boolean };
+  get: { workspace: CoderWorkspace };
+  templates: { templates: CoderTemplate[] };
+  versions: { versions: CoderVersion[] };
+  presets: { presets: CoderPreset[] };
+  form: CoderForm;
+  config: CoderConfig;
+  start: CoderQueued;
+  extend: CoderExtended;
+  prepare: { proposal: CoderProposal };
+  apply: CoderQueued & {
+    operation: CoderProposal["operation"];
+    impact: CoderProposal["impact"];
+  };
+}
+export type CoderAnswer<Op extends keyof CoderAnswers = keyof CoderAnswers> =
+  | { [K in Op]: { ok: true; op: K } & CoderAnswers[K] }[Op]
+  | { ok: false; code: CoderFailureCode; effects?: CoderEffects }
+  | ({ ok: false; code: "coder_form_error" } & CoderForm);
+
+/** Rebuild the Coder status rather than forwarding fields from its port. */
+export function decodeGatewayUiCoderConnection(
+  value: unknown,
+): GatewayUiCoderConnection | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.configured === false) return { configured: false };
+  if (value.configured !== true) return undefined;
+  if (value.problem === "reconnect")
+    return { configured: true, problem: "reconnect" };
+  if (
+    typeof value.username !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,64}(?![\s\S])/.test(value.username) ||
+    (value.problem !== undefined && value.problem !== "rejected")
+  )
+    return undefined;
+  return value.problem === "rejected"
+    ? { configured: true, username: value.username, problem: value.problem }
+    : { configured: true, username: value.username };
 }
 
 /** Above the edge's longest accepted Forgejo token (255). */

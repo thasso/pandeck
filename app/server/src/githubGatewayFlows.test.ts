@@ -26,8 +26,13 @@ import {
 import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
+  githubIssueComments,
+  githubIssueState,
   githubPullRequestComments,
   githubPullRequestReviewComments,
+  githubReviewRequestRepository,
+  githubReviewRequests,
+  githubTeamMembership,
   githubUserAccountId,
   hostingProviderFor,
   repositoryCapabilitiesFor,
@@ -41,6 +46,15 @@ import {
   WATCH_USER,
 } from "./githubGraphqlDocuments.ts";
 import { PULL_REQUEST_COMMENTS } from "./githubPullRequestCommentEvidence.ts";
+import {
+  GITHUB_ISSUE_STATE,
+  GithubIssueRefusal,
+} from "./githubIssueEvidence.ts";
+import { GITHUB_ISSUE_COMMENTS } from "./githubIssueCommentEvidence.ts";
+import {
+  GITHUB_REVIEW_REQUESTS,
+  GITHUB_REVIEW_REQUEST_REPOSITORY,
+} from "./githubReviewRequestEvidence.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
   githubConfigForRepo,
@@ -231,8 +245,127 @@ function generalComments(variables: Record<string, unknown>) {
   };
 }
 
+/**
+ * An issue Watch's state read: number 8 is a pull request (only its type
+ * comes back), any other number a closed issue of the repository asked for.
+ */
+function issueState(variables: Record<string, unknown>) {
+  const repo = `${String(variables.owner)}/${String(variables.name)}`;
+  return {
+    data: {
+      repository: {
+        nameWithOwner: repo,
+        issueOrPullRequest:
+          variables.number === 8
+            ? { __typename: "PullRequest" }
+            : {
+                __typename: "Issue",
+                id: `I_${String(variables.number)}`,
+                number: variables.number,
+                state: "CLOSED",
+                repository: { nameWithOwner: repo },
+              },
+      },
+    },
+  };
+}
+
+/**
+ * An issue comment Watch's list page: number 8 is a pull request (only its
+ * type comes back), any other number a closed issue of the repository asked
+ * for with the general comment pages' 101 comments.
+ */
+function issueComments(variables: Record<string, unknown>) {
+  const answer = issueState(variables);
+  const node = answer.data.repository.issueOrPullRequest;
+  if (node.__typename !== "Issue") return answer;
+  const comments =
+    generalComments(variables).data.repository.pullRequest.comments;
+  return {
+    data: {
+      repository: {
+        ...answer.data.repository,
+        issueOrPullRequest: { ...node, comments },
+      },
+    },
+  };
+}
+
+/** The review request scan without Team fields, as a Me Watch sends it. */
+const DIRECT_REVIEW_REQUESTS = GITHUB_REVIEW_REQUESTS.replace(
+  " ... on Team{databaseId}",
+  "",
+);
+/** Every review request scan document upstream answered, in order. */
+const reviewRequestDocs: string[] = [];
+
+/**
+ * A review request Watch's repository preview and scan pages: 101 open
+ * pull requests over two pages; the first asks User 7, Team 7 and a Bot
+ * (Team 7 by its type alone without Team fields).
+ */
+function reviewRequests(query: string, variables: Record<string, unknown>) {
+  const repository = {
+    id: "R_kgDOFlows",
+    nameWithOwner: `${String(variables.owner)}/${String(variables.name)}`,
+  };
+  if (query === GITHUB_REVIEW_REQUEST_REPOSITORY)
+    return { data: { repository } };
+  reviewRequestDocs.push(query === DIRECT_REVIEW_REQUESTS ? "direct" : "full");
+  const from = variables.after === null ? 0 : 100;
+  const count = from === 0 ? 100 : 1;
+  return {
+    data: {
+      repository: {
+        ...repository,
+        pullRequests: {
+          totalCount: 101,
+          pageInfo: {
+            hasNextPage: from === 0,
+            endCursor: from === 0 ? "Y3Vyc29yOnYyOpK5" : null,
+          },
+          nodes: Array.from({ length: count }, (_, i) => {
+            const number = from + i + 1;
+            const nodes =
+              number === 1
+                ? [
+                    { __typename: "User", databaseId: 7 },
+                    query === DIRECT_REVIEW_REQUESTS
+                      ? { __typename: "Team" }
+                      : { __typename: "Team", databaseId: 7 },
+                    { __typename: "Bot" },
+                  ].map((requestedReviewer, k) => ({
+                    id: `RR_${k}`,
+                    requestedReviewer,
+                  }))
+                : [];
+            return {
+              id: `PR_${number}`,
+              number,
+              state: "OPEN",
+              reviewRequests: {
+                totalCount: nodes.length,
+                pageInfo: { hasNextPage: false },
+                nodes,
+              },
+            };
+          }),
+        },
+      },
+    },
+  };
+}
+
 function graphqlQuery(query: string, variables: Record<string, unknown>) {
+  if (
+    query === GITHUB_REVIEW_REQUEST_REPOSITORY ||
+    query === GITHUB_REVIEW_REQUESTS ||
+    query === DIRECT_REVIEW_REQUESTS
+  )
+    return reviewRequests(query, variables);
   if (query === PULL_REQUEST_COMMENTS) return generalComments(variables);
+  if (query === GITHUB_ISSUE_COMMENTS) return issueComments(variables);
+  if (query === GITHUB_ISSUE_STATE) return issueState(variables);
   if (query.includes("reviewThreads"))
     return {
       data: {
@@ -480,7 +613,7 @@ function github(match: GithubApiMatch, body: unknown): Answer {
         { html_url: "https://github.com/acme/web/pull/13#issuecomment-1" },
       ];
     case "user.teams":
-      return [200, [{ slug: "core", organization: { login: "acme" } }]];
+      return [200, [{ id: 11, slug: "core", organization: { login: "acme" } }]];
     case "user.installations":
       return page === 1
         ? [
@@ -1222,6 +1355,168 @@ test("comment Watch: the general comment pages and the username read pass the re
       { id: "graphql.query", path: "/graphql", pat },
       { id: "graphql.query", path: "/graphql", pat },
       { id: "graphql.watchUser", path: "/graphql", pat },
+    ]),
+  );
+});
+
+test("issue Watch: the issue state read passes the real edge on the App user route and the PAT-request route, exactly as sent; a pull request number is refused, never read", async () => {
+  sent.length = 0;
+  const reads = hits.get("graphql.query") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    expect(
+      await githubIssueState(config, { owner, repo, number: 26_242 }, options),
+    ).toEqual({ number: 26_242, nodeId: "I_26242", state: "closed" });
+    const pull = await githubIssueState(
+      config,
+      { owner, repo, number: 8 },
+      options,
+    ).catch((err: unknown) => err);
+    expect(pull).toBeInstanceOf(GithubIssueRefusal);
+    expect((pull as GithubIssueRefusal).kind).toBe("pullRequest");
+  }
+  // Two state reads on each route, nothing else.
+  expect(hits.get("graphql.query")).toBe(reads + 4);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
+    ]),
+  );
+});
+
+test("issue comment Watch: the issue comment pages pass the real edge on the App user route and the PAT-request route, exactly as sent, each proving the closed issue; a pull request number is refused on the first page, never read", async () => {
+  sent.length = 0;
+  const reads = hits.get("graphql.query") ?? 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    const observed: unknown[] = [];
+    const comments = await githubIssueComments(
+      config,
+      { owner, repo, number: 26_242, nodeId: "I_26242" },
+      options,
+      (issue) => observed.push(issue),
+    );
+    expect(comments).toHaveLength(101);
+    expect(comments.slice(0, 3).map((comment) => comment.author)).toEqual([
+      { kind: "user", accountId: 500 },
+      { kind: "bot" },
+      { kind: "other" },
+    ]);
+    expect(observed).toEqual([
+      { number: 26_242, nodeId: "I_26242", state: "closed" },
+    ]);
+    const pull = await githubIssueComments(
+      config,
+      { owner, repo, number: 8, nodeId: "I_8" },
+      options,
+    ).catch((err: unknown) => err);
+    expect(pull).toBeInstanceOf(GithubIssueRefusal);
+    expect((pull as GithubIssueRefusal).kind).toBe("pullRequest");
+  }
+  // Two list pages and one refused first page on each route, nothing else.
+  expect(hits.get("graphql.query")).toBe(reads + 6);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) =>
+      Array.from({ length: 3 }, () => ({
+        id: "graphql.query",
+        path: "/graphql",
+        pat,
+      })),
+    ),
+  );
+});
+
+test("review request Watch: the repository preview, the scan pages and the team page pass the real edge on the App user route and the PAT-request route, exactly as sent; nothing else is read", async () => {
+  sent.length = 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    expect(
+      await githubReviewRequestRepository(config, { owner, repo }, options),
+    ).toBe("R_kgDOFlows");
+    const scan = await githubReviewRequests(
+      config,
+      { owner, repo, repositoryNodeId: "R_kgDOFlows" },
+      options,
+    );
+    expect(scan.pulls).toHaveLength(101);
+    expect(scan.pulls[0]!.requests.map((request) => request.reviewer)).toEqual([
+      { kind: "user", id: 7 },
+      { kind: "team", id: 7 },
+      { kind: "other" },
+    ]);
+    const membership = await githubTeamMembership(config, options);
+    expect([membership.has(11), membership.has(7)]).toEqual([true, false]);
+  }
+  // One preview, two scan pages and one team page on each route.
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "user.teams", path: "/user/teams", pat },
+    ]),
+  );
+});
+
+test("U8 review request Watch: a Me scan's team-free pages pass the real edge on both routes as ordinary repository reads, a Team known only by its type", async () => {
+  sent.length = 0;
+  reviewRequestDocs.length = 0;
+  for (const [owner, repo] of [
+    ["acme", "web"],
+    ["gamma", "app"],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    const unavailable = () => {
+      throw new Error("No team detail was asked for.");
+    };
+    const scan = await (
+      githubReviewRequests as (
+        ...args: unknown[]
+      ) => ReturnType<typeof githubReviewRequests>
+    )(config, { owner, repo, repositoryNodeId: "R_kgDOFlows" }, options, {
+      teams: () => false,
+      unavailable,
+    });
+    expect(scan.pulls[0]!.requests.map((request) => request.reviewer)).toEqual([
+      { kind: "user", id: 7 },
+      { kind: "other" },
+      { kind: "other" },
+    ]);
+  }
+  expect(reviewRequestDocs).toEqual(["direct", "direct", "direct", "direct"]);
+  expect(sent).toEqual(
+    [false, true].flatMap((pat) => [
+      { id: "graphql.query", path: "/graphql", pat },
+      { id: "graphql.query", path: "/graphql", pat },
     ]),
   );
 });

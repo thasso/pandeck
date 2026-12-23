@@ -77,6 +77,12 @@ const defaultOperations: PullRequestInventorySyncOperations = {
 
 let operations = defaultOperations;
 let inFlight: Promise<PullRequestInventoryResponse> | undefined;
+let explicitRefresh: Promise<PullRequestInventoryResponse> | undefined;
+let lastRefreshFailed = false;
+/** Why the last refresh failed, for the client while it stays failed. */
+let lastFailureReasons: string[] = [];
+/** What the last completed build's lists could not read. */
+let lastLimitations: string[] = [];
 let timer: ReturnType<typeof setTimeout> | undefined;
 let started = false;
 let consecutiveFailures = 0;
@@ -89,6 +95,29 @@ let requestTimer: ReturnType<typeof setTimeout> | undefined;
  * it doubled the provider and git load it was already too slow for.
  */
 let runningBuild: Promise<void> | undefined;
+
+function inventoryAnswer(
+  snapshot: PullRequestInventorySnapshot | null,
+  refreshing: boolean,
+): PullRequestInventoryResponse {
+  const sync = {
+    automatic: BACKGROUND_PR_SYNC_ENABLED || started,
+    refreshing,
+    failed: lastRefreshFailed,
+    ...(lastRefreshFailed && lastFailureReasons.length
+      ? { failureReasons: lastFailureReasons }
+      : {}),
+    ...(lastLimitations.length ? { limitations: lastLimitations } : {}),
+  };
+  return snapshot
+    ? { ...pullRequestInventoryResponse(snapshot), sync }
+    : { status: "cold", items: [], fetchedAt: null, sync };
+}
+
+/** A local read, even when the cache is cold or a build failed. */
+export function readPullRequestInventory(): PullRequestInventoryResponse {
+  return inventoryAnswer(operations.read(), inFlight !== undefined);
+}
 
 /** Refresh now, sharing one provider-backed build with concurrent callers. */
 export function refreshPullRequestInventorySnapshot(): Promise<PullRequestInventoryResponse> {
@@ -105,6 +134,9 @@ export function refreshPullRequestInventorySnapshot(): Promise<PullRequestInvent
       },
       (err) => {
         consecutiveFailures += 1;
+        lastRefreshFailed = true;
+        lastFailureReasons =
+          err instanceof InventoryRefreshFailure ? err.reasons : [];
         throw err;
       },
     )
@@ -150,7 +182,25 @@ async function refreshUntilCurrent(): Promise<PullRequestInventoryResponse> {
       operations.now(),
     );
     operations.write(snapshot);
-    return pullRequestInventoryResponse(snapshot);
+    // Only a build whose snapshot landed speaks for what is served.
+    lastLimitations = build.limitations;
+    lastRefreshFailed = build.failedProjectIds.length > 0;
+    lastFailureReasons = build.failureReasons;
+    return inventoryAnswer(snapshot, false);
+  }
+}
+
+/**
+ * A whole refresh failed for causes the user can be told: `reasons` are
+ * fixed sentences (`gitHostingFailureReason.ts`), never provider text.
+ */
+class InventoryRefreshFailure extends Error {
+  constructor(
+    message: string,
+    readonly reasons: string[],
+  ) {
+    super(message);
+    this.name = "InventoryRefreshFailure";
   }
 }
 
@@ -179,8 +229,9 @@ async function withDeadline<T>(
     timer = setTimeout(
       () =>
         reject(
-          new Error(
+          new InventoryRefreshFailure(
             `Pull request inventory refresh timed out after ${timeoutMs} ms.`,
+            ["The providers took too long to answer."],
           ),
         ),
       timeoutMs,
@@ -195,9 +246,10 @@ async function withDeadline<T>(
 }
 
 /**
- * Keep old rows for a project whose provider read failed. A successful build is
- * authoritative for that project, including an empty list. Projects no longer
- * represented by registered worktrees are swept.
+ * Keep a failed project's old rows and timestamp, except for terminal evidence
+ * tied to worktrees whose provider reported an unrecognized lifecycle. A
+ * successful build is authoritative, including an empty list. Projects no
+ * longer represented by registered worktrees are swept.
  */
 export function mergePullRequestInventoryBuild(
   previous: PullRequestInventorySnapshot | null,
@@ -205,11 +257,24 @@ export function mergePullRequestInventoryBuild(
   builtAt: number,
 ): PullRequestInventorySnapshot {
   const failed = new Set(build.failedProjectIds);
+  const unknown = new Set(build.unknownStateWorktreeIds);
   const projects: PullRequestInventorySnapshot["projects"] = {};
   for (const projectId of build.projectIds) {
     if (failed.has(projectId)) {
       const retained = previous?.projects[projectId];
-      if (retained) projects[projectId] = retained;
+      if (retained)
+        projects[projectId] =
+          unknown.size === 0
+            ? retained
+            : {
+                fetchedAt: retained.fetchedAt,
+                items: retained.items.filter(
+                  (item) =>
+                    item.state === "open" ||
+                    item.worktreeId === undefined ||
+                    !unknown.has(item.worktreeId),
+                ),
+              };
       continue;
     }
     projects[projectId] = {
@@ -225,7 +290,10 @@ export function mergePullRequestInventoryBuild(
     Object.keys(projects).length === 0 &&
     failed.size === build.projectIds.length
   )
-    throw new Error("No pull request provider answered the inventory refresh.");
+    throw new InventoryRefreshFailure(
+      "No pull request provider answered the inventory refresh.",
+      build.failureReasons,
+    );
 
   return { version: 1, builtAt, projects };
 }
@@ -240,11 +308,15 @@ export function mergePullRequestInventoryBuild(
  * TIMER, and one explicit request cannot multiply provider traffic.
  */
 export function refreshPullRequestInventoryNow(): Promise<PullRequestInventoryResponse> {
+  if (explicitRefresh) return explicitRefresh;
   invalidateProjectPullRequests();
   forgetAllOpenPullAnnotations();
   invalidateAllPullRequestInventoryReads();
   obsoletePullRequestInventoryBuild();
-  return refreshPullRequestInventorySnapshot();
+  explicitRefresh = refreshPullRequestInventorySnapshot().finally(() => {
+    explicitRefresh = undefined;
+  });
+  return explicitRefresh;
 }
 
 /**
@@ -465,7 +537,7 @@ function loggedRefresh(): Promise<void> {
 }
 
 /**
- * Start the production-only refresh loop and seed a cold cache at boot.
+ * Start the configured refresh loop and seed a cold cache at boot.
  *
  * The delay starts after a build COMPLETES rather than at its start. The
  * per-pull-request read caches stand for the same period, so a fixed interval
@@ -518,6 +590,10 @@ export function setPullRequestInventorySyncOperationsForTests(
 export function resetPullRequestInventorySyncForTests(): void {
   stopPullRequestInventorySync();
   inFlight = undefined;
+  explicitRefresh = undefined;
+  lastRefreshFailed = false;
+  lastFailureReasons = [];
+  lastLimitations = [];
   runningBuild = undefined;
   epoch = 0;
   consecutiveFailures = 0;

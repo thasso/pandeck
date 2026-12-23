@@ -287,6 +287,8 @@ only binding rules; everything else lives here.
   instances.
 - `coder-activity.md` — opt-in workspace activity reporting over Coder's local
   agent socket, what counts as work, and how to read the About card.
+- `coder-workspaces.md` — managing owned Coder workspaces from the gateway page
+  and agent tools: token setup, template parameters, approvals and recovery.
 - `desktop-local-mode.md` — the macOS app running Pandeck itself: the bundled
   Darwin Bun package, how the shell starts, readies and stops its server child,
   the loopback-only Host rule, choosing local or remote, building it, and what
