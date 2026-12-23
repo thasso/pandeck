@@ -508,6 +508,99 @@ it("shows a one-user comment create's username as entered and the lookup it repe
   );
 });
 
+it("shows a review request create with its repository, recipient, immediate wake and team guidance, linking nothing, and a resume that keeps the set", () => {
+  const requests: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubReviewRequest",
+      repo: "acme/web",
+      recipient: "teams",
+      start: { kind: "includeCurrent" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: requests },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Repositoryacme/web");
+  expect(text).toContain("Requested fromMy teams");
+  expect(text).toContain("Including requests already pending when approved");
+  expect(text).toContain("visibly belong");
+  expect(text).toContain("at most 99");
+  expect(text).toContain("teams the connected account visibly belongs to");
+  expect(text).toContain("wake the session right away");
+  expect(text).toContain("drafts included");
+  expect(text).toContain("grants no authority to review, comment or merge");
+  expect(text).not.toContain("R_kgDO");
+  expect(host.querySelector('a[href^="https://github.com/"]')).toBeNull();
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...requests, state: "paused" },
+  });
+  expect(host.textContent).toContain("one already counted doesn't count again");
+  expect(host.textContent).not.toContain("Approving reads");
+});
+
+it("a both review request create states the same team ceiling, failure and Me alternative", () => {
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    {
+      ...rest,
+      operation: "create",
+      settings: {
+        ...settings,
+        pendingMatch: false,
+        source: {
+          kind: "githubReviewRequest",
+          repo: "acme/web",
+          recipient: "both",
+          start: { kind: "includeCurrent" },
+        },
+      },
+    },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Requested fromMe and my teams");
+  for (const rule of [
+    "visibly belong",
+    "at most 99",
+    "fail instead of counting fewer requests",
+    "choosing Me works instead",
+  ])
+    expect(text).toContain(rule);
+});
+
+it("a Me review request create reads no team", () => {
+  const { before: _before, watchId: _id, ...rest } = body;
+  render({
+    ...rest,
+    operation: "create",
+    settings: {
+      ...settings,
+      pendingMatch: false,
+      source: {
+        kind: "githubReviewRequest",
+        repo: "acme/web",
+        recipient: "me",
+        start: { kind: "includeCurrent" },
+      },
+    },
+  });
+  const text = host.textContent ?? "";
+  expect(text).toContain("Requested fromMe");
+  expect(text).toContain("Requests that name you.");
+  expect(text).not.toContain("visibly belongs to");
+});
+
 it("shows an issue comment create with its issue link, filter, baseline and rules, and a resume that never looks the username up", () => {
   const comments: WatchChangeApprovalBody["settings"] = {
     ...settings,

@@ -422,39 +422,42 @@ credential: the edge may answer it with the user's connection (`docs/github.md`,
 "The personal access token on the gateway"). It sends no tool tag.
 
 Before any pull-request read, a fresh `GET /user` proves the route's account
-(numeric ID and login). Through the gateway that read is never conditional, and
-the body's login must match the login the gateway answered under. Compatible
-checks in one batch share this proof. Nothing caches it across batches. The pull
-request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
-answer must come from the same route under the proven login. ETag revalidation
-under that principal may serve it. A 304 under another login is refused as an
-account change and not asked again, and so is a 304 with no cached answer to
-validate (a plain failure). Every answer's login is checked the moment the
-gateway transport records it, whatever its status or body: an answer under
-another login, even a 404, a 403 or an unparsable one, is refused as an account
-change and ends the proof for every check of the batch sharing it before any
-later request can leave, even if another answer restores the lane's latest login
-right after. The answer must name the number, the base repository (ignoring
-case) and a node ID. `state`, `merged` and `merged_at` must read
-`open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
-timestamp a real UTC calendar instant (no rolled-over date such as February 29
-of a common year). Anything else is refused, as is a 404; the read never falls
-back to a card, the merge commit or the general pull-request detail. An open
-answer also carries its `head.sha` when that is 40 hex, lowercased. A missing or
-malformed head is left out and does not refuse the lifecycle state. With a valid
-head, the same answer also carries merge-conflict evidence when `base.ref` is a
-plain branch name (1–255 characters, no surrounding space or control character)
-and `mergeable` is present as exactly `true`, `false` or `null`: the verdict,
-plus a SHA-256 key of the base branch name (case-sensitive) so a retarget is
-recognized without storing the name. `base.sha` plays no part. Missing or
-malformed evidence is left out, again without refusing the state. A closed or
-merged answer carries neither head nor evidence. Only for **Watch the resulting
-build** ([Watches](watches.md#watch-the-resulting-build)), a merged answer may
-carry merged-result evidence instead: `merge_commit_sha` (the commit the merge
-landed: merge commit, squashed commit or rebased tip) and `head.sha`, each 40
-hex and not all zeros, lowercased, the base repository's numeric ID and the base
-branch key. Any part missing or malformed leaves it all out without refusing the
-state; open-head and conflict evidence never use it.
+(numeric ID and login). It follows no redirect. Through the gateway that read is
+never conditional, and the body's login must match the login the gateway
+answered under. Compatible checks in one batch share this proof. It leaves, and
+is retried after a busy answer, only while a waiting check's own repository is
+still on that route and the check still wants it. Nothing caches it across
+batches. The pull request comes from exactly one
+`GET /repos/{owner}/{repo}/pulls/{number}`. Its answer must come from the same
+route under the proven login. ETag revalidation under that principal may serve
+it. A 304 under another login is refused as an account change and not asked
+again, and so is a 304 with no cached answer to validate (a plain failure).
+Every answer's login is checked the moment the gateway transport records it,
+whatever its status or body: an answer under another login, even a 404, a 403 or
+an unparsable one, is refused as an account change and ends the proof for every
+check of the batch sharing it before any later request can leave, even if
+another answer restores the lane's latest login right after. The answer must
+name the number, the base repository (ignoring case) and a node ID. `state`,
+`merged` and `merged_at` must read `open,false,null`, `closed,false,null` or
+`closed,true,<timestamp>`, the timestamp a real UTC calendar instant (no
+rolled-over date such as February 29 of a common year). Anything else is
+refused, as is a 404; the read never falls back to a card, the merge commit or
+the general pull-request detail. An open answer also carries its `head.sha` when
+that is 40 hex, lowercased. A missing or malformed head is left out and does not
+refuse the lifecycle state. With a valid head, the same answer also carries
+merge-conflict evidence when `base.ref` is a plain branch name (1–255
+characters, no surrounding space or control character) and `mergeable` is
+present as exactly `true`, `false` or `null`: the verdict, plus a SHA-256 key of
+the base branch name (case-sensitive) so a retarget is recognized without
+storing the name. `base.sha` plays no part. Missing or malformed evidence is
+left out, again without refusing the state. A closed or merged answer carries
+neither head nor evidence. Only for **Watch the resulting build**
+([Watches](watches.md#watch-the-resulting-build)), a merged answer may carry
+merged-result evidence instead: `merge_commit_sha` (the commit the merge landed:
+merge commit, squashed commit or rebased tip) and `head.sha`, each 40 hex and
+not all zeros, lowercased, the base repository's numeric ID and the base branch
+key. Any part missing or malformed leaves it all out without refusing the state;
+open-head and conflict evidence never use it.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
@@ -2054,7 +2057,9 @@ Selection has two halves, and they come from different reads:
   Forgejo `/user/teams`), cached 15 minutes and shared by every repository; it
   needs only `repo`. The GitHub list reads each requested team's
   `slug`/`combinedSlug` and matches those against the membership. Unknown
-  membership leaves `teamReviewRequests` ABSENT, never empty.
+  membership leaves `teamReviewRequests` ABSENT, never empty. A
+  [review request Watch](watches.md#github-review-requests) never uses this
+  cache. For My teams and Both it reads numeric team IDs on each check.
 - Team review requests are proven before they are "none": `[]` only when the
   request connection is complete (`totalCount` within the page, every reviewer
   typed) and no request in it is to a team of yours (no team at all, or only
@@ -2062,17 +2067,20 @@ Selection has two halves, and they come from different reads:
   even on a partial page; anything else leaves `teamReviewRequests` ABSENT.
 - Team review requests without `read:org`: GitHub serves NO field of a `Team`
   (`slug`, `combinedSlug`, even `id`) to a token without `read:org` (or
-  `read:discussion`), and refuses the WHOLE query that selects one. Every GitHub
-  query that selects Team fields — the open list, the follow rechecks, the
-  conversation — goes through `githubTeamScope.ts`: on that refusal it asks
-  again without the Team selection, and remembers the refusal for an hour under
-  the principal that ANSWERED it (through the gateway the login can change
-  between asking and answering), so a token without the scope costs one refused
-  query an hour and a token later granted it heals without a restart. It retries
-  only when every error of the answer is a `read:org` scope refusal and none was
-  lost (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by
-  the diagnostic bounds); a mixed or incomplete answer throws. The team-free
-  answer names users, but GitHub answers each TEAM request in it as a NULL
+  `read:discussion`), and refuses the WHOLE query that selects one. Every
+  inventory query that selects Team fields — the open list, the follow rechecks,
+  the conversation — goes through `githubTeamScope.ts`. The review request
+  Watch's scan does not: it reads only through its own guarded evidence path,
+  never this cache, and fails a team choice instead of omitting teams
+  (`github.md`, the review request reads). On that refusal the helper asks again
+  without the Team selection, and remembers the refusal for an hour under the
+  principal that ANSWERED it (through the gateway the login can change between
+  asking and answering), so a token without the scope costs one refused query an
+  hour and a token later granted it heals without a restart. It retries only
+  when every error of the answer is a `read:org` scope refusal and none was lost
+  (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by the
+  diagnostic bounds); a mixed or incomplete answer throws. The team-free answer
+  names users, but GitHub answers each TEAM request in it as a NULL
   `requestedReviewer` (verified live: no error, no `__typename`), so a pull
   request with a null or `Team` reviewer leaves `teamReviewRequests` ABSENT
   (unknown, never "no team of yours"), and the inbox then says "Your direct
@@ -2461,15 +2469,20 @@ fills it, as does an answer under a login other than the one asked, which proves
 no overlap. The client also records each token's CORE REST budget from
 `x-ratelimit-remaining`/`-reset` (`githubRateLimit`) — GraphQL and search
 answers carry budgets of their own and are skipped — keeping the lowest
-remainder per window, since parallel reads answer out of order. The GitHub
-provider exposes it as `rateLimit()`. The GraphQL budget is recorded apart
-(`githubGraphqlRateLimit`), under the same window rules and the answering
-principal, only from `/graphql` answers whose resource is `graphql` or unnamed
-and whose headers are whole numbers; never for a stateless config, in memory
-only, for at most 32 principals. Its reset must be epoch seconds that, in safe
-milliseconds, lie ahead by at most 2^31−1 ms (the longest timer delay); an
-answer with any other reset, such as milliseconds sent as seconds, records
-nothing, keeps the prior window, evicts no principal and names no deadline.
+remainder per window, since parallel reads answer out of order. Both headers
+must be whole, non-negative decimals, and the reset epoch seconds that lie ahead
+and no later than the last second of the year 9999, so a far but real reset such
+as `4102444800` counts. Any other answer, milliseconds sent as seconds included,
+records nothing, keeps the prior window, never keeps a later one out and names
+no deadline. The GitHub provider exposes it as `rateLimit()`. The GraphQL budget
+is recorded apart (`githubGraphqlRateLimit`), under the same window rules and
+the answering principal, only from `/graphql` answers whose resource is
+`graphql` or unnamed and whose headers are whole numbers; never for a stateless
+config, in memory only, for at most 32 principals. Its reset must be epoch
+seconds that, in safe milliseconds, lie ahead by at most 2^31−1 ms (the longest
+timer delay); an answer with any other reset, such as milliseconds sent as
+seconds, records nothing, keeps the prior window, evicts no principal and names
+no deadline.
 
 Observers of one exact commit's CI share the check-runs and commit-status pair
 (`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of

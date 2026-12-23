@@ -12,6 +12,7 @@ import {
   watchStore,
   type GithubCiWatchRecord,
   type GithubIssueCommentWatchRecord,
+  type GithubReviewRequestWatchRecord,
   type GithubIssueWatchRecord,
   type GithubPullRequestCommentWatchRecord,
   type GithubReviewWatchRecord,
@@ -244,8 +245,9 @@ function maintain(now: number): WatchRecord[] {
       row.state !== "expired" &&
       effectiveWatchState(row, now) === "expired"
     ) {
-      // A damaged discussion resolution, pull request comment, issue or
-      // issue comment Watch expires with its progress as stored: no status is settled from it (`usableProgress`).
+      // A damaged discussion resolution, pull request comment, issue, issue
+      // comment or review request Watch expires with its progress as
+      // stored: no status is settled from it (`usableProgress`).
       const usable = usableProgress(row);
       const progress =
         usable?.delivery?.state !== "pending"
@@ -410,6 +412,7 @@ export function makeWatchPoller(
       | GithubPullRequestCommentWatchRecord
       | GithubIssueWatchRecord
       | GithubIssueCommentWatchRecord
+      | GithubReviewRequestWatchRecord
     )[],
     signal: AbortSignal,
   ) => {

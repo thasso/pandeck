@@ -268,6 +268,25 @@ const issueCommentHref = (id: number) =>
   `https://github.com/acme/web/issues/26242#issuecomment-${id}`;
 const issueHref = "https://github.com/acme/web/issues/26242";
 
+const requestSource = {
+  kind: "githubReviewRequest",
+  repo: "acme/web",
+} as const;
+const requestRef = (numbers: number[], current = false) => ({
+  kind: "githubReviewRequest" as const,
+  repo: "acme/web",
+  recipient: "teams" as const,
+  numbers,
+  current,
+});
+const requestMatch = {
+  id: "review-request-batch",
+  count: 5,
+  matchedAtMs: 42,
+  reviewRequests: requestRef([2, 5, 6, 9, 11]),
+};
+const pullHref = (n: number) => `https://github.com/acme/web/pull/${n}`;
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -694,6 +713,45 @@ describe("the Watches page", () => {
         (link) => link.textContent,
       ),
     ).toEqual(["Closed", "Reopened", "Already closed when the Watch started"]);
+  });
+
+  it("identifies a review request Watch and links its first three pull requests with how many more", () => {
+    renderPage([
+      summary({ id: "w1", source: requestSource, lastMatch: requestMatch }),
+    ]);
+    expect(text()).toContain("Review requests in acme/web");
+    for (const n of [2, 5, 6])
+      expect(
+        container.querySelector(`a[href="${pullHref(n)}"]`)?.textContent,
+      ).toBe(`#${n}`);
+    for (const n of [9, 11])
+      expect(container.querySelector(`a[href="${pullHref(n)}"]`)).toBeNull();
+    expect(text()).toContain("and 2 more");
+  });
+
+  it("drops a malformed, miscounted or mixed review request match instead of linking it", () => {
+    for (const lastMatch of [
+      { ...requestMatch, count: 2 },
+      { ...requestMatch, reviewRequests: requestRef([5, 2]), count: 2 },
+      { ...requestMatch, reviewRequests: requestRef([0]), count: 1 },
+      {
+        ...requestMatch,
+        reviewRequests: { ...requestRef([2]), url: "https://untrusted.test" },
+        count: 1,
+      },
+      { ...requestMatch, issue: issueRef },
+      { ...requestMatch, issueComments: [issueCommentRef(201, 1_000)] },
+      { ...requestMatch, reviewRequests: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: requestSource,
+          lastMatch: lastMatch as unknown as typeof requestMatch,
+        }),
+      ]);
+      expect(container.querySelector('a[href*="/pull/"]')).toBeNull();
+    }
   });
 
   it("identifies an issue comment Watch and links each kept comment on the issue page, never the pull request page", () => {
@@ -1406,6 +1464,108 @@ describe("a Watch's detail", () => {
     expect(
       container.querySelector(`a[href="${issueCommentHref(202)}"]`),
     ).not.toBeNull();
+  });
+
+  it("U8: a My teams Watch GitHub hid team detail from shows the fixed reason and the visibility rule, its recipient unchanged; a Me Watch says it needs no extra access", () => {
+    const reason =
+      "GitHub didn't show which teams this repository's review requests are for. Choose Me to watch only requests for you.";
+    renderDetail({
+      watch: summary({ id: "w1", source: requestSource, checkError: reason }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...requestSource,
+            recipient: "teams",
+            start: { kind: "includeCurrent" },
+          },
+          history: [],
+        }),
+      ),
+    });
+    expect(text()).toContain(reason);
+    expect(text()).toContain("My teams");
+    expect(text()).not.toContain("Me and my teams");
+    expect(text()).toContain("GitHub must show which team each request is for");
+    expect(text()).not.toContain("read:org");
+
+    renderDetail({
+      watch: summary({ id: "w1", source: requestSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...requestSource,
+            recipient: "me",
+            start: { kind: "includeCurrent" },
+          },
+          history: [],
+        }),
+      ),
+    });
+    expect(text()).toContain("no extra GitHub access");
+    expect(text()).not.toContain("GitHub must show which team");
+  });
+
+  it("shows a both review request Watch's team ceiling, failure and Me alternative", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: requestSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...requestSource,
+            recipient: "both",
+            start: { kind: "includeCurrent" },
+          },
+          history: [],
+        }),
+      ),
+    });
+    expect(text()).toContain("Me and my teams");
+    for (const rule of [
+      "visibly belong",
+      "at most 99",
+      "fail instead of counting fewer requests",
+      "choosing Me works instead",
+    ])
+      expect(text()).toContain(rule);
+  });
+
+  it("shows a review request Watch's recipient, rules and every pull request in its history, linking none for the repository", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: requestSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...requestSource,
+            recipient: "teams",
+            start: { kind: "includeCurrent" },
+          },
+          history: [
+            {
+              ...requestMatch,
+              reviewRequests: requestRef([2, 5, 6, 9, 11], true),
+            },
+          ],
+        }),
+      ),
+    });
+    expect(text()).toContain("Repository");
+    expect(text()).toContain("Requested from");
+    expect(text()).toContain("My teams");
+    expect(text()).toContain("visibly belong");
+    expect(text()).toContain(
+      "Including requests already pending when the Watch was created",
+    );
+    expect(text()).toContain("drafts included");
+    expect(text()).toContain("The repository, recipient and starting point");
+    expect(text()).toContain("Pending when the Watch started");
+    for (const n of [2, 5, 6, 9, 11])
+      expect(
+        container.querySelector(`a[href="${pullHref(n)}"]`),
+      ).not.toBeNull();
+    expect(text()).not.toMatch(/and \d+ more/);
+    expect(
+      container.querySelector('a[href="https://github.com/acme/web"]'),
+    ).toBeNull();
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {

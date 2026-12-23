@@ -22,6 +22,10 @@ import { PULL_REQUEST_COMMENTS } from "../githubPullRequestCommentEvidence.ts";
 import { GITHUB_ISSUE_STATE } from "../githubIssueEvidence.ts";
 import { GITHUB_ISSUE_COMMENTS } from "../githubIssueCommentEvidence.ts";
 import {
+  GITHUB_REVIEW_REQUESTS,
+  GITHUB_REVIEW_REQUEST_REPOSITORY,
+} from "../githubReviewRequestEvidence.ts";
+import {
   githubJson,
   startGithubFake,
   type GithubFake,
@@ -622,6 +626,32 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
     "graphql.query",
     gql(GITHUB_ISSUE_COMMENTS, { owner: OWNER, name: REPO, number, after }),
   ]),
+  // Review request Watches: the repository preview and the open pull
+  // request scan pages are ordinary repository reads, as
+  // `githubReviewRequestRepository` and `githubReviewRequests` send them;
+  // team membership is the existing `user.teams` page. No new id.
+  [
+    "graphql.query",
+    gql(GITHUB_REVIEW_REQUEST_REPOSITORY, { owner: OWNER, name: REPO }),
+  ],
+  ...[null, "Y3Vyc29yOnYyOpK5", "c".repeat(512)].flatMap(
+    (after): [string, Request][] => [
+      [
+        "graphql.query",
+        gql(GITHUB_REVIEW_REQUESTS, { owner: OWNER, name: REPO, after }),
+      ],
+      // A Me scan, and a team scan's re-read once GitHub refused its Team
+      // fields, send the same document without them.
+      [
+        "graphql.query",
+        gql(GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", ""), {
+          owner: OWNER,
+          name: REPO,
+          after,
+        }),
+      ],
+    ],
+  ),
 ];
 
 test("every allowlist entry accepts what gitHosting sends, and every id is covered", () => {
@@ -715,6 +745,19 @@ test("the matched path is re-encoded from its decoded segments, the query rebuil
 
 /** Requests near an entry that the allowlist refuses. */
 const NEAR_MISSES: [string, Request][] = [
+  // A review request Watch's team read has one page: no second one.
+  [
+    "a second page of teams",
+    {
+      method: "GET",
+      path: "/user/teams",
+      query: { per_page: "100", page: "2" },
+    },
+  ],
+  [
+    "more teams per page than allowed",
+    { method: "GET", path: "/user/teams", query: { per_page: "101" } },
+  ],
   // Paths.
   ["dot-dot owner", { method: "GET", path: "/repos/../r" }],
   ["dot owner", { method: "GET", path: "/repos/./r" }],

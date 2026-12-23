@@ -16,6 +16,11 @@
  * so a token without the scope pays one refused query an hour rather than one
  * per read, and a token later granted the scope is asked again within the
  * hour without a restart.
+ *
+ * These are the Pull Requests inventory's reads. The review request Watch's
+ * scan (`githubReviewRequests` in `gitHosting.ts`) shares only
+ * {@link githubTeamFieldRefusal}: it never uses this cache or best-effort
+ * answer, and fails a team choice instead of omitting teams.
  */
 import {
   GithubGraphqlError,
@@ -65,8 +70,12 @@ export function githubMissingScopes(err: unknown): string[][] | undefined {
   return [...seen.values()];
 }
 
-/** Every refused field would be admitted by `read:org`: the Team fields. */
-function isTeamFieldRefusal(err: unknown): boolean {
+/**
+ * Every refused field would be admitted by `read:org`: the Team fields.
+ * Shared with the review request Watch scan, which reads it from its own
+ * guarded answer (`gitHosting.ts`) and never through this module's cache.
+ */
+export function githubTeamFieldRefusal(err: unknown): boolean {
   const missing = githubMissingScopes(err);
   return (
     missing !== undefined &&
@@ -117,7 +126,7 @@ export async function githubGraphqlWithTeams<T>(
         teams: true,
       };
     } catch (err) {
-      if (!isTeamFieldRefusal(err)) throw err;
+      if (!githubTeamFieldRefusal(err)) throw err;
       // Remembered for whoever ANSWERED the refusal: through the gateway the
       // login can change between asking and answering, and another
       // account's refusal must not hide this one's teams.

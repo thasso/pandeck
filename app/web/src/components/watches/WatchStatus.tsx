@@ -7,6 +7,7 @@ import {
   githubPullRequestHref,
   githubReviewCommentHref,
   githubReviewHref,
+  githubReviewRequestMatchRef,
   jiraCommentHref,
   slackThreadHref,
   type WatchEventRefs,
@@ -29,13 +30,18 @@ import {
   watchCheckedLabel,
 } from "../../lib/watches.ts";
 
-/** Up to three external locators. Imported chat origins may be malformed. */
+/**
+ * Up to three external locators, or with `allPulls` every pull request a
+ * review request match names. Imported chat origins may be malformed.
+ */
 export function WatchMatchLinks({
   refs,
   includeIssue = false,
+  allPulls = false,
 }: {
   refs: WatchEventRefs;
   includeIssue?: boolean;
+  allPulls?: boolean;
 }) {
   if (refs.issue !== undefined) {
     // Checked first, so an issue ref mixed into any other kind links
@@ -56,6 +62,35 @@ export function WatchMatchLinks({
           ? "Already closed when the Watch started"
           : githubIssueEventLabel(ref.event)}
       </a>
+    );
+  }
+  if (refs.reviewRequests !== undefined) {
+    // Only a match exactly as a check or create writes it links, mixed with
+    // no other kind: each pull request page built here from its checked
+    // repository and number.
+    const ref = githubReviewRequestMatchRef(refs);
+    if (!ref) return null;
+    const shown = allPulls ? ref.numbers : ref.numbers.slice(0, 3);
+    const more = ref.numbers.length - shown.length;
+    return (
+      <>
+        {ref.current ? <span>Pending when the Watch started</span> : null}
+        {shown.map((number) => {
+          const href = githubPullRequestHref(ref.repo, number);
+          return href ? (
+            <a
+              key={number}
+              className="text-primary underline"
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {includeIssue ? `${ref.repo}#${number}` : `#${number}`}
+            </a>
+          ) : null;
+        })}
+        {more > 0 ? <span>and {more} more</span> : null}
+      </>
     );
   }
   if (refs.threadResolution !== undefined) {

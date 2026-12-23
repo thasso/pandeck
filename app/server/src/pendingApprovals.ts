@@ -106,11 +106,18 @@ export interface ApprovalExecutor {
    * results for display. Returns a short human outcome (+ optional result URL).
    * For a write not yet made after an await, `assertAuthorized` rechecks any
    * standing grant the decision relied on. A clicked approval needs no grant.
+   * `authorized` is a private copy of the record as it was set executing,
+   * taken before that card's broadcast; an executor that must run only that
+   * record compares the store against it.
    */
   execute(
     card: ApprovalCard,
     context: Record<string, unknown>,
     assertAuthorized?: () => void,
+    authorized?: {
+      readonly card: ApprovalCard;
+      readonly context: Record<string, unknown>;
+    },
   ): Promise<{ resultSummary: string; resultUrl?: string }>;
   /**
    * Drop anything `prepare` held in memory for this resolution. Called once
@@ -627,6 +634,10 @@ async function resolveApprovalExclusive(
       ...(forSession ? { grantedForSession: true } : {}),
     });
     emitChange(sessionId); // no longer pending → clears the attention indicator
+    // The record exactly as it was authorized, kept before the awaited
+    // broadcast: an executor that binds its run to that record compares
+    // against this copy, never a record re-read afterwards.
+    const authorized = executing && structuredClone(executing);
     if (executing) await broadcast(sessionId, executing.card);
 
     const executor = executors.get(rec.card.kind);
@@ -640,9 +651,14 @@ async function resolveApprovalExclusive(
         throw new Error(
           `No executor registered for approval kind "${rec.card.kind}".`,
         );
-      const outcome = await executor.execute(live.card, live.context, () => {
-        if (options.underGrant) requireGrant(live.card);
-      });
+      const outcome = await executor.execute(
+        live.card,
+        live.context,
+        () => {
+          if (options.underGrant) requireGrant(live.card);
+        },
+        authorized,
+      );
       const done = patchCard(approvalId, {
         status: "executed",
         resolvedAt: Date.now(),

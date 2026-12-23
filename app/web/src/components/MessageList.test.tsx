@@ -1649,6 +1649,200 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("labels a GitHub review request Watch turn and links every pull request it names, nothing for a malformed or mixed origin", () => {
+    const reviewRequests = {
+      kind: "githubReviewRequest" as const,
+      repo: "acme/web",
+      recipient: "both" as const,
+      numbers: [2, 5, 6, 9, 11],
+      current: true,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Review queue",
+      count: 5,
+      reviewRequests,
+    };
+    const show = (fields: Record<string, unknown>) => {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Review." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      if (!container.textContent?.includes("Review requests"))
+        act(() => row()!.click());
+    };
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.match(/^(GitHub (issue|review request) )?Watch: Review queue:/),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    show({});
+    expect(container.textContent).toContain(
+      "Review requests on 5 pull requests",
+    );
+    expect(container.textContent).toContain("Pending when the Watch started");
+    expect(links()).toEqual(
+      [2, 5, 6, 9, 11].map((n) => `https://github.com/acme/web/pull/${n}`),
+    );
+    for (const fields of [
+      { count: 2 },
+      { reviewRequests: { ...reviewRequests, numbers: [5, 2] }, count: 2 },
+      { reviewRequests: { ...reviewRequests, url: "https://x.test" } },
+      { reviewRequests: { ...reviewRequests, recipient: "everyone" } },
+      { issueComments: [] },
+      { issue: {} },
+    ]) {
+      show(fields);
+      expect([fields, links()]).toEqual([fields, []]);
+    }
+  });
+
+  it("states a review request match only from a valid origin, else a neutral Watch row in every label and the expanded row", () => {
+    const reviewRequests = {
+      kind: "githubReviewRequest" as const,
+      repo: "acme/web",
+      recipient: "me" as const,
+      numbers: [2, 5, 6],
+      current: true,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Inbox",
+      count: 3,
+      reviewRequests,
+    };
+    const prompt = "Look now.";
+    // A fresh root per origin, so each row starts collapsed and is opened
+    // here: the facts below are read from the expanded row itself.
+    const open = (fields: Record<string, unknown>) => {
+      act(() => root.unmount());
+      ({ container, root } = mount());
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: prompt }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      const toggle = container.querySelector<HTMLElement>(
+        "[data-activity-toggle]",
+      )!;
+      const collapsed = {
+        label: toggle.getAttribute("aria-label"),
+        title: container.querySelector("span[title]")?.getAttribute("title"),
+      };
+      act(() => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      const panel = container.querySelector("div.border-l")!;
+      return {
+        ...collapsed,
+        heading: panel.querySelector("p")?.textContent,
+        text: panel.textContent,
+        links: [...panel.querySelectorAll("a[href]")].map((link) =>
+          link.getAttribute("href"),
+        ),
+      };
+    };
+    const badge = (fields: Record<string, unknown>) => {
+      act(() => root.unmount());
+      ({ container, root } = mount());
+      render({
+        id: "watch-reply",
+        role: "assistant",
+        blocks: [{ kind: "text", text: "Done." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      return [...container.querySelectorAll("[title]")]
+        .map((node) => node.getAttribute("title"))
+        .filter((title) => title?.includes("Inbox"));
+    };
+
+    const plural = open({});
+    expect(plural.label).toBe(`GitHub review request Watch: Inbox: ${prompt}`);
+    expect(plural.title).toBe("GitHub review request Watch: Inbox");
+    expect(plural.heading).toBe("GitHub review request Watch: Inbox");
+    expect(plural.text).toContain("Review requests on 3 pull requests");
+    expect(plural.text).toContain("Pending when the Watch started");
+    expect(plural.text).toContain(prompt);
+    expect(plural.links).toEqual(
+      [2, 5, 6].map((n) => `https://github.com/acme/web/pull/${n}`),
+    );
+    const singular = open({
+      count: 1,
+      reviewRequests: { ...reviewRequests, numbers: [7], current: false },
+    });
+    expect(singular.text).toContain("Review requests on 1 pull request");
+    expect(singular.text).not.toContain("pull requests");
+    expect(singular.text).not.toContain("Pending when the Watch started");
+    expect(singular.links).toEqual(["https://github.com/acme/web/pull/7"]);
+    expect(badge({})).toEqual(["GitHub review request Watch: Inbox"]);
+
+    const issue = {
+      kind: "githubIssueState",
+      repo: "acme/web",
+      number: 26_242,
+      event: "closed",
+      current: false,
+    };
+    const issueComment = {
+      kind: "githubIssueComment",
+      repo: "acme/web",
+      number: 26_242,
+      commentId: 203,
+      createdAtMs: 1_700_000_000_000,
+    };
+    const thousandAndOne = Array.from({ length: 1001 }, (_, i) => i + 1);
+    for (const fields of [
+      { count: 2 },
+      { count: -1 },
+      { count: 1001 },
+      {
+        count: 1001,
+        reviewRequests: { ...reviewRequests, numbers: thousandAndOne },
+      },
+      { count: "3" },
+      { count: Number.NaN },
+      { count: undefined },
+      { reviewRequests: null },
+      { reviewRequests: [] },
+      { reviewRequests: "acme/web#2" },
+      { reviewRequests: { ...reviewRequests, url: "https://x.test" } },
+      { reviewRequests: { ...reviewRequests, current: undefined } },
+      { reviewRequests: { ...reviewRequests, kind: "githubIssueState" } },
+      { reviewRequests: { ...reviewRequests, recipient: "everyone" } },
+      { reviewRequests: { ...reviewRequests, numbers: [5, 2, 6] } },
+      { reviewRequests: { ...reviewRequests, numbers: [2, 2, 6] } },
+      { reviewRequests: { ...reviewRequests, numbers: [0, 2, 6] } },
+      { reviewRequests: { ...reviewRequests, numbers: [2, 5, 6.5] } },
+      { reviewRequests: { ...reviewRequests, numbers: ["2", 5, 6] } },
+      { count: 1, issue },
+      { count: 1, issueComments: [issueComment] },
+      { comments: [] },
+      { replies: [] },
+    ]) {
+      const shown = open(fields);
+      expect([fields, shown.label, shown.title, shown.heading]).toEqual([
+        fields,
+        `Watch: Inbox: ${prompt}`,
+        "Watch: Inbox",
+        "Watch: Inbox",
+      ]);
+      expect([fields, shown.text]).toEqual([fields, `Watch: Inbox${prompt}`]);
+      expect([fields, shown.links]).toEqual([fields, []]);
+      expect([fields, badge(fields)]).toEqual([fields, ["Watch: Inbox"]]);
+    }
+  });
+
   it("labels a GitHub issue comment Watch turn with its count and links each comment on the issue page", () => {
     const ref = (commentId: number, createdAtMs: number) =>
       ({
