@@ -17,6 +17,7 @@ vi.mock("./harnesses/oneShot.ts", async (importOriginal) => ({
 }));
 
 const { runOneShot } = await import("./harnesses/oneShot.ts");
+const { NoEnabledAccountError } = await import("./settingsModelSlots.ts");
 const { cleanSuggestion, suggestPrompt, suggestionTranscript } =
   await import("./promptSuggestion.ts");
 
@@ -42,6 +43,16 @@ const message = (role: string, id: string, text: string) => ({
   role,
   content: [{ type: "text", text }],
 });
+
+/** A fresh id: a session's engine is fixed when its row is created. */
+function claudeSession(): void {
+  sessionId = `suggestion-session-${counter++}`;
+  sessionStore.upsert({
+    id: sessionId,
+    harness: "claude-sdk",
+    agentType: "developer",
+  });
+}
 
 beforeEach(() => {
   sessionId = `suggestion-session-${counter++}`;
@@ -134,10 +145,45 @@ test("a failed or cut-off call rejects and is not remembered", async () => {
   );
 });
 
+test("without an account for the configured model, the session's engine runs it", async () => {
+  claudeSession();
+  writeLog(message("assistant", "a1", "Push it?"));
+  vi.mocked(runOneShot).mockRejectedValueOnce(
+    new NoEnabledAccountError("openai-codex"),
+  );
+  assert.equal(
+    await suggestPrompt(sessionId, {
+      ...settings,
+      provider: "openai-codex",
+      modelId: "gpt-6-luna",
+      credentialProfileId: "gone",
+    }),
+    "yes, push it and open the PR",
+  );
+  const [, retry] = vi.mocked(runOneShot).mock.calls;
+  assert.equal(retry?.[0].model.provider, "claude-sdk");
+  assert.equal(retry?.[0].model.modelId, "haiku");
+  assert.equal(retry?.[0].credentialProfileId, undefined);
+  assert.deepEqual(retry?.[0].sourceSessionIds, [sessionId]);
+});
+
+test("a run that failed is not repeated on the session's engine", async () => {
+  claudeSession();
+  writeLog(message("assistant", "a1", "Push it?"));
+  vi.mocked(runOneShot).mockRejectedValueOnce(new Error("overloaded"));
+  await assert.rejects(
+    suggestPrompt(sessionId, { ...settings, provider: "openai-codex" }),
+    /overloaded/,
+  );
+  assert.equal(vi.mocked(runOneShot).mock.calls.length, 1);
+});
+
 test("only a short line to say counts as a suggestion", () => {
   assert.equal(cleanSuggestion(' "yes,\n push it" '), "yes, push it");
   assert.equal(cleanSuggestion("NONE"), null);
   assert.equal(cleanSuggestion("None."), null);
+  assert.equal(cleanSuggestion("NO"), null);
+  assert.equal(cleanSuggestion("no, keep it"), "no, keep it");
   assert.equal(cleanSuggestion("/commit"), null);
   assert.equal(cleanSuggestion("word ".repeat(60)), null);
   assert.equal(cleanSuggestion("  "), null);

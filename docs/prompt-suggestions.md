@@ -26,10 +26,14 @@ is ever sent by accepting it, and typed text is never replaced.
   remembers the answer for that reply, so more tabs or coming back cost nothing.
   `promptSuggestion.enabled` turns it off.
 - **When there is none.** The helper answers `NONE` when nothing is clearly
-  likely. An answer that is too long or starts with `/` is dropped. A failure is
-  silent: nobody asked for the suggestion. That includes having no account for
-  the configured model, so an install with only a Claude account has to pick a
-  Claude model for this slot first, as for the other helpers.
+  likely, or when only the user knows the answer (which option they prefer). An
+  answer that is too long or starts with `/` is dropped. A failure is silent:
+  nobody asked for the suggestion. The server logs it as `[prompt-suggestion]`.
+- **Without an account for the configured model** (a Claude-only install and the
+  default OpenAI helper model), the session's own engine answers instead: its
+  small model (`smallModel` in `harnesses.ts`), else the session's model. That
+  provider already has the conversation. A run that failed is not repeated this
+  way, and the enterprise rule applies to both.
 - **Staleness.** A suggestion belongs to one reply in one session. A new turn or
   a session switch drops it, answers still on their way included.
 - **Keyboard and screen readers.** Tab is taken only while a suggestion shows;

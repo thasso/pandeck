@@ -3128,8 +3128,7 @@ function PromptRefinementSection({
           }
         />
         <FieldDescription>
-          Needs an account that can run this model. Without one, no suggestions
-          appear.
+          When no account can run this model, the chat's own provider is used.
         </FieldDescription>
         {models.length === 0 && <NoModelsNote />}
       </SettingsCard>
