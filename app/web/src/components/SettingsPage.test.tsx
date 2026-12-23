@@ -1259,6 +1259,58 @@ describe("model compaction window defaults", () => {
     draw(section(opus("Opus-5.5", false), { opus: "claude-opus-5-5" }));
     expect(document.body.textContent).toContain("runs Opus-5.5 (fixed)");
   });
+
+  it("keeps a saved version no account offers selected, and Latest resets it", () => {
+    const onWrite = vi.fn();
+    const { render: draw } = mount();
+    const alias: ModelOption = {
+      provider: "claude-sdk",
+      id: "opus",
+      name: "Opus",
+      reasoning: true,
+      contextWindow: 1_000_000,
+      follows: { id: "claude-opus-5-8", name: "Opus-5.8", latest: true },
+    };
+    draw(
+      <ModelsSection
+        models={[
+          alias,
+          {
+            ...alias,
+            id: "claude-opus-5-8",
+            name: "Opus-5.8",
+            versionOf: "opus",
+          },
+        ]}
+        settings={
+          {
+            models: { order: [], hidden: [], compactionWindows: {} },
+            claudeSdk: {
+              enabled: true,
+              aliasVersions: { opus: "claude-opus-5-4" },
+            },
+          } as unknown as AppSettings
+        }
+        onWrite={onWrite}
+        onRefresh={() => {}}
+        refreshing={false}
+      />,
+    );
+    const select = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Version Opus runs"]',
+    )!;
+    expect(select.value).toBe("claude-opus-5-4");
+    expect(select.selectedOptions[0]?.textContent).toBe(
+      "Opus-5.4 (unavailable)",
+    );
+    act(() => {
+      select.value = "";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onWrite.mock.calls[0]![0]).toEqual([
+      { path: "claudeSdk.aliasVersions", key: "opus", value: null },
+    ]);
+  });
 });
 
 /**

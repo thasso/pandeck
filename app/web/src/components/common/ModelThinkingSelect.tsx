@@ -127,23 +127,36 @@ function sameModel(a: ModelRef, b: ModelRef): boolean {
 type SelectVariant = "pill" | "field";
 
 /**
+ * Whether `term` appears in `text` as whole components: never inside a
+ * longer number or word (`5.1` is not in `5.10`). A term still being typed,
+ * ending in a separator (`opus-5.`), may run on.
+ */
+function hasComponents(text: string, term: string): boolean {
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const end = /[a-z0-9]$/.test(term) ? "(?![a-z0-9])" : "";
+  return new RegExp(`(?<![a-z0-9])${escaped}${end}`).test(text);
+}
+
+/**
  * The picker's search: fuzzy over names and group labels, except that a term
- * holding a digit is a version and must appear as typed in the model's name
- * or id, so `opus-5.5` never matches Opus-5.6 and a highlighted row is the
- * version asked for. Keywords are `[name, group label, id]`.
+ * holding a digit must appear as whole components in the model's name, id or
+ * group label, so `opus-5.5` never matches Opus-5.6, `fable-5.1` never
+ * Fable-5.10, and `Team 2` still finds that account's models. Keywords are
+ * `[name, group label, id]`.
  */
 export function modelSearchFilter(
   value: string,
   search: string,
   keywords?: string[],
 ): number {
-  const name = keywords?.[0]?.toLowerCase() ?? "";
-  const id = keywords?.[2]?.toLowerCase() ?? "";
-  const versionTerms = search
+  const texts = (keywords ?? []).map((keyword) => keyword.toLowerCase());
+  const digitTerms = search
     .toLowerCase()
     .split(/\s+/)
     .filter((term) => /\d/.test(term));
-  if (versionTerms.some((term) => !name.includes(term) && !id.includes(term)))
+  if (
+    digitTerms.some((term) => !texts.some((text) => hasComponents(text, term)))
+  )
     return 0;
   return defaultFilter(value, search, keywords);
 }

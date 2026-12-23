@@ -192,6 +192,20 @@ export function ModelQuickRow<M extends ModelOption>({
     <QuickRow
       label={label}
       scrollKey={`${selected?.provider ?? ""}:${selected?.id ?? ""}:${models.length}`}
+      // Beside the scroller, so it stays reachable wherever the row scrolls.
+      after={
+        hasVersions ? (
+          <ModelSelect
+            models={[...models]}
+            value={selected}
+            onChange={onSelect}
+            disabled={disabled}
+            triggerLabel="Versions"
+            title="Pick an exact version or any other model"
+            className="h-8 shrink-0 text-sm"
+          />
+        ) : undefined
+      }
     >
       <ToggleGroup
         value={selected ? [`${selected.provider}:${selected.id}`] : []}
@@ -238,17 +252,6 @@ export function ModelQuickRow<M extends ModelOption>({
           );
         })}
       </ToggleGroup>
-      {hasVersions ? (
-        <ModelSelect
-          models={[...models]}
-          value={selected}
-          onChange={onSelect}
-          disabled={disabled}
-          triggerLabel="Versions"
-          title="Pick an exact version or any other model"
-          className="h-8 shrink-0 snap-start text-sm"
-        />
-      ) : null}
     </QuickRow>
   );
 }
@@ -389,6 +392,7 @@ export function QuickRow({
   label,
   scrollKey,
   busy,
+  after,
   children,
 }: {
   label: string;
@@ -404,6 +408,8 @@ export function QuickRow({
    * selection present before its async list loads still gets scrolled to.
    */
   scrollKey?: string;
+  /** A control kept in view beside the scroller, whatever it scrolls to. */
+  after?: ReactNode;
   children: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -430,17 +436,20 @@ export function QuickRow({
       {/* The gutter lives INSIDE the scroller (padding + matching scroll-padding
           for snapping), so cards keep the page inset at rest but scroll all the
           way to the viewport edge instead of being clipped by a dead margin. */}
-      <div
-        ref={scrollRef}
-        className="flex snap-x snap-mandatory overflow-x-auto px-4 pb-1.5 scroll-px-4"
-        role="listbox"
-        aria-label={label}
-        aria-busy={busy || undefined}
-      >
-        {/* Inner mx-auto wrapper centers a row that fits; an overflowing row
+      <div className={after ? "flex items-start pr-4" : undefined}>
+        <div
+          ref={scrollRef}
+          className={`flex snap-x snap-mandatory overflow-x-auto px-4 pb-1.5 scroll-px-4 ${after ? "min-w-0 flex-1" : ""}`}
+          role="listbox"
+          aria-label={label}
+          aria-busy={busy || undefined}
+        >
+          {/* Inner mx-auto wrapper centers a row that fits; an overflowing row
             fills the container and scrolls normally (cross-browser, unlike
             `justify-content: safe center`). */}
-        <div className="mx-auto flex gap-2">{children}</div>
+          <div className="mx-auto flex gap-2">{children}</div>
+        </div>
+        {after}
       </div>
     </div>
   );

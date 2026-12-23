@@ -65,6 +65,7 @@ import {
   type OpenAiCompatibleEndpointSummary,
   type OpenAiCompatibleThinkingFormat,
   ACCOUNT_KINDS,
+  claudeVersionName,
   CLEAR_UNFINISHED_LOGIN_LABEL,
   isSubscriptionAccountKind,
   loginStuckText,
@@ -5436,9 +5437,12 @@ function AliasVersionControl({
   chosen: string | undefined;
   onSave: (version: string | null) => void;
 }) {
+  // A saved version no account offers any more stays visible and selected,
+  // so the row never shows Latest for it and Latest can still reset it.
+  const missing =
+    chosen !== undefined && !versions.some((v) => v.id === chosen);
   return (
     <NativeSelect
-      size="sm"
       value={chosen ?? ""}
       aria-label={`Version ${alias.name} runs`}
       title={`Version ${alias.name} runs`}
@@ -5451,6 +5455,12 @@ function AliasVersionControl({
           {v.name}
         </option>
       ))}
+      {missing ? (
+        <option value={chosen}>
+          {claudeVersionName(chosen)}
+          {chosen !== alias.follows?.id ? " (unavailable)" : ""}
+        </option>
+      ) : null}
     </NativeSelect>
   );
 }

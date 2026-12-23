@@ -47,6 +47,29 @@ describe("model search", () => {
     expect(score(opus55, "claude-opus-5-5")).toBeGreaterThan(0);
   });
 
+  it("matches whole version components, never a longer number", () => {
+    const fable = (id: string, name: string) =>
+      model({ id, name, versionOf: "fable" });
+    expect(
+      score(fable("claude-fable-5-1", "Fable-5.1"), "Fable-5.1"),
+    ).toBeGreaterThan(0);
+    expect(score(fable("claude-fable-5-10", "Fable-5.10"), "Fable-5.1")).toBe(
+      0,
+    );
+    // Still typing: a trailing separator runs on.
+    expect(score(opus55, "opus-5.")).toBeGreaterThan(0);
+  });
+
+  it("finds an account's models by a label holding a digit", () => {
+    expect(
+      modelSearchFilter("account:t2/claude-sdk/opus", "Team 2", [
+        "Opus",
+        "Team 2",
+        "opus",
+      ]),
+    ).toBeGreaterThan(0);
+  });
+
   it("keeps a family search fuzzy", () => {
     for (const m of [opus, opus56, opus55])
       expect(score(m, "opus"), m.name).toBeGreaterThan(0);
