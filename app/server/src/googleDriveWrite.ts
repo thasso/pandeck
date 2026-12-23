@@ -539,6 +539,15 @@ const unconfirmed = (detail = "") =>
     `Google Drive did not confirm the upload${detail}; the file may already be there. Check Drive before asking again.`,
   );
 
+/**
+ * The refusal for an apply its caller's deadline stopped (F-M1-2), in the
+ * texts of the outcomes it stands for: nothing written until `beforeWrite`
+ * marked the item, uncertain from then on.
+ */
+export function driveDeadlineRefusal(written: boolean): DriveUploadRefusal {
+  return written ? unconfirmed() : notStarted();
+}
+
 /** The record for Drive's upload answer, or undefined when it is not this item's file. */
 function recordOf(
   text: string,

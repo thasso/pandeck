@@ -818,6 +818,9 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleReadSchemas.ts",
   "googleReadTime.ts",
   "googleWorkspaceLinking.ts",
+  // The upload apply deadline, shared with the local Drive upload
+  // (Task-1713 F-M1-2).
+  "uploadApplyDeadline.ts",
   "githubBranchDelete.ts",
   "githubClient.ts",
   "githubDownload.ts",

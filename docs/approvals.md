@@ -258,9 +258,15 @@ only after the digest matched. A refusal up to that send fails the card with
 nothing written. Once the bytes are sent, an unreadable or unexpected answer
 fails it with "Google Drive did not confirm the upload; the file may already be
 there. Check Drive before asking again." (an HTTP status, when there was one,
-follows "upload"). Executed, the item carries the file's id, name, type and
-Drive link. Both apply paths need the `https://www.googleapis.com/auth/drive`
-grant: the local one in Settings ("Google sign-in"), the gateway's on its page.
+follows "upload"). The local apply is bounded by the gateway's upload deadline
+for the file's size (`uploadApplyDeadlineMs` in `uploadApplyDeadline.ts`, the
+one formula both use), over the token, the rechecks, the initiation and the
+send; expiring before the send fails the card with "Google Drive did not start
+the upload; nothing was written.", after it with the uncertain text above. The
+local proposal's token and reads are bounded at 45 s. Executed, the item carries
+the file's id, name, type and Drive link. Both apply paths need the
+`https://www.googleapis.com/auth/drive` grant: the local one in Settings
+("Google sign-in"), the gateway's on its page.
 
 A gateway-prepared Drive card (Task-1713 M2) is an upload card as above: its one
 frozen copy is opened and put on the gateway, then applied naming the upload.

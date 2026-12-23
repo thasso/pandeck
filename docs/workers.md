@@ -5360,15 +5360,17 @@ use the typed `coder.api` client method below.
     `onSettled` seam is refused before consumption; its answer gets the file
     answers' 65 s to drain (`FILE_OUTPUT_MS`), or the edge ends that client's
     connection.
-  - **Deadlines.** The upload apply's deadline is `uploadApplyDeadlineMs(W)`:
-    the tool's 45 s write deadline plus 1 s per started MiB of W, at most 145 s.
-    It starts when the edge admits `tools.apply`, with the bytes already here,
-    so no transfer time falls inside it; uploads never queue. Pandeck bounds the
-    call at that plus 10 s, at most 155 s (`uploadApplyCallMs`), from a pinned
-    copy of the formula checked by a shared table (1 B and 1 MiB: 46/56 s; 1
-    MiB + 1 B: 47/57 s; 100 MiB: 145/155 s). `uploads.open` and each put are
-    bounded at 30 s in Pandeck (`OPEN_CALL_MS`, `PUT_CALL_MS`). The 7 s stop and
-    every other write rule are unchanged.
+  - **Deadlines.** The upload apply's deadline is `uploadApplyDeadlineMs(W)`
+    (the import-free leaf `uploadApplyDeadline.ts`, which the local Drive
+    upload's apply also uses): the tool's 45 s write deadline plus 1 s per
+    started MiB of W, at most 145 s. It starts when the edge admits
+    `tools.apply`, with the bytes already here, so no transfer time falls inside
+    it; uploads never queue. Pandeck bounds the call at that plus 10 s, at most
+    155 s (`uploadApplyCallMs`), from a pinned copy of the formula checked by a
+    shared table (1 B and 1 MiB: 46/56 s; 1 MiB + 1 B: 47/57 s; 100 MiB: 145/155
+    s). `uploads.open` and each put are bounded at 30 s in Pandeck
+    (`OPEN_CALL_MS`, `PUT_CALL_MS`). The 7 s stop and every other write rule are
+    unchanged.
   - **Codec name rule.** A request or response frame that declares a text or
     bytes stream name twice is a protocol error, and a message's text and bytes
     records have no prototype, so a stream named `__proto__` is an own entry

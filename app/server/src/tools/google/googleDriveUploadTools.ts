@@ -14,9 +14,11 @@ import {
   googleDriveUploadParamsSchema,
   summarizeDriveUpload,
   type DriveUploadItem,
+  type DriveUploadRecord,
 } from "../../googleDriveUpload.ts";
 import {
   applyDriveUpload,
+  driveDeadlineRefusal,
   driveDestinationOf,
   planDriveUpload,
 } from "../../googleDriveWrite.ts";
@@ -24,6 +26,7 @@ import {
   ensureGoogleAccessToken,
   getGoogleToolConfig,
 } from "../../googleSettings.ts";
+import { raceAbort } from "../../httpRetry.ts";
 import { defineAgentTool } from "../../mcp/tool.ts";
 import {
   approvalCardReference,
@@ -35,6 +38,10 @@ import {
   discardStagedAttachment,
   resolveSessionAttachment,
 } from "../../sessionAttachments.ts";
+import {
+  UPLOAD_WRITE_BASE_MS,
+  uploadApplyDeadlineMs,
+} from "../../uploadApplyDeadline.ts";
 import { userTimeZone } from "../../userProfile.ts";
 import {
   freezeUploadSource,
@@ -49,6 +56,23 @@ const NOT_GRANTED =
   "Google Drive upload permission is not granted. Reauthorize Google Workspace in Settings before preparing an upload approval.";
 const NO_LONGER_GRANTED =
   "Google Drive upload permission is no longer granted. Reauthorize Google Workspace in Settings, then prepare a new upload approval.";
+
+const PREPARE_TIMED_OUT =
+  "Google Drive did not answer in time; nothing was prepared. Ask for the upload again.";
+
+/**
+ * A deadline that `caller` (a stop) also ends; `expired` tells the two apart.
+ * A timer, not `AbortSignal.timeout`, so `clear` drops it once settled.
+ */
+function localDeadline(ms: number, caller?: AbortSignal) {
+  const timer = new AbortController();
+  const handle = setTimeout(() => timer.abort(), ms);
+  return {
+    signal: caller ? AbortSignal.any([caller, timer.signal]) : timer.signal,
+    expired: () => timer.signal.aborted,
+    clear: () => clearTimeout(handle),
+  };
+}
 
 const grantsDrive = (): boolean =>
   getGoogleToolConfig().grantedScopes.includes(GOOGLE_DRIVE_SCOPE);
@@ -108,12 +132,26 @@ export const googleDriveUploadTool = defineAgentTool<{ items?: unknown[] }>({
         source,
         stageId !== undefined ? { stageId } : {},
       );
-      const accessToken = await ensureGoogleAccessToken(getGoogleToolConfig());
-      item = await planDriveUpload(
-        localGoogleContext(accessToken, userTimeZone(), ctx.signal),
-        driveDestinationOf(request),
-        frozen,
-      );
+      // The token and Drive's reads get the edge prepare's bound.
+      const deadline = localDeadline(UPLOAD_WRITE_BASE_MS, ctx.signal);
+      try {
+        const { signal } = deadline;
+        const accessToken = await raceAbort(
+          ensureGoogleAccessToken(getGoogleToolConfig(), signal),
+          signal,
+        );
+        item = await planDriveUpload(
+          localGoogleContext(accessToken, userTimeZone(), signal),
+          driveDestinationOf(request),
+          frozen,
+        );
+      } catch (err) {
+        ctx.signal?.throwIfAborted();
+        if (deadline.expired()) throw new Error(PREPARE_TIMED_OUT);
+        throw err;
+      } finally {
+        deadline.clear();
+      }
       const items = [item];
       if (!checkDriveUploadItems(items))
         throw new Error(
@@ -183,17 +221,35 @@ registerApprovalExecutor("googleDriveUpload", {
       );
     const [item] = items;
     if (!grantsDrive()) throw new Error(NO_LONGER_GRANTED);
-    const accessToken = await ensureGoogleAccessToken(getGoogleToolConfig());
-    const record = await applyDriveUpload(
-      localGoogleContext(accessToken, userTimeZone()),
-      item,
-      {
-        stagedBytes: () => readStagedBytes(card.sessionId, item.attachment),
-        // A standing grant revoked while the reads ran stops it unsent.
-        fence: () => assertAuthorized?.(),
-        beforeWrite: () => {},
-      },
-    );
+    // The edge's bound for these bytes (F-M1-2), over the token, the
+    // re-reads, the initiation and the PUT alike.
+    const deadline = localDeadline(uploadApplyDeadlineMs(item.attachment.size));
+    let written = false;
+    let record: DriveUploadRecord;
+    try {
+      const { signal } = deadline;
+      const accessToken = await raceAbort(
+        ensureGoogleAccessToken(getGoogleToolConfig(), signal),
+        signal,
+      );
+      record = await applyDriveUpload(
+        localGoogleContext(accessToken, userTimeZone(), signal),
+        item,
+        {
+          stagedBytes: () => readStagedBytes(card.sessionId, item.attachment),
+          // A standing grant revoked while the reads ran stops it unsent.
+          fence: () => assertAuthorized?.(),
+          beforeWrite: () => {
+            written = true;
+          },
+        },
+      );
+    } catch (err) {
+      if (deadline.expired()) throw driveDeadlineRefusal(written);
+      throw err;
+    } finally {
+      deadline.clear();
+    }
     const result = driveUploadResultOf(record);
     card.body.items[0]!.result = result;
     return {

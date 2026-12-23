@@ -72,8 +72,6 @@ const UPLOAD_RESERVE_OVERHEAD = 2 * MIB;
 export const UPLOAD_IDLE_MS = 60_000;
 /** An unattached upload this long after its open is discarded. */
 export const UPLOAD_MAX_UNATTACHED_MS = 600_000;
-/** The upload apply's deadline ceiling (v02 AC9). */
-export const UPLOAD_APPLY_MAX_MS = 145_000;
 /** A `/mcp` transfer stream not taken this long after its open: discarded. */
 export const MCP_TRANSFER_START_MS = 120_000;
 /** A `/mcp` transfer with no progress for this long: discarded (sliding). */
@@ -109,15 +107,15 @@ export const TRANSFER_MISMATCH =
   "The files named do not match the upload: name every sourceUploadRef of the begin exactly once, with its fileName, size and sha256. The gateway discarded the upload and nothing was written.";
 
 /**
- * The edge's upload apply deadline (v08 N1, v09 P3): the tool's own write
- * deadline plus 1 s per started MiB of the items' bytes, at most 145 s. The
- * bytes are already here, so no transfer time falls inside it. Pandeck's link
- * keeps its own copy of this formula (`gatewayClientLink.ts`), pinned by a
- * shared table test.
+ * The edge's upload apply deadline: the tool's own write deadline plus 1 s
+ * per started MiB of the items' bytes, at most 145 s. The bytes are already
+ * here, so no transfer time falls inside it. One leaf owns the formula, so
+ * the local Drive upload's bound cannot drift from it.
  */
-export function uploadApplyDeadlineMs(work: number, baseMs = 45_000): number {
-  return Math.min(UPLOAD_APPLY_MAX_MS, baseMs + 1_000 * Math.ceil(work / MIB));
-}
+export {
+  UPLOAD_APPLY_MAX_MS,
+  uploadApplyDeadlineMs,
+} from "../uploadApplyDeadline.ts";
 
 /** One upload source as `tools.prepare` carries it (v02 AC2). */
 export interface UploadEntry {
