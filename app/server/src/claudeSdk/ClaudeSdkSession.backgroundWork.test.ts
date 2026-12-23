@@ -2447,7 +2447,7 @@ test("retained Claude controls, retry and follow-up callbacks report independent
     await oracle(
       "Claude.setModel retained control",
       async () => {
-        const changing = session.setModel("claude-opus-4-6");
+        const changing = session.setModel("opus");
         assert.equal(session.modelSelection().model?.id, "haiku");
         await until(() => typeof releaseModel === "function");
         releaseModel();

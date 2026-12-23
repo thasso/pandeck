@@ -145,8 +145,8 @@ describe("opening a Claude session on a switch's binding", () => {
     const opened = claudeSdkStore.openForBinding(id, binding());
     const meta = opened.toRecordMeta();
     assert.equal(meta.providerSessionId, undefined);
-    // The binding beats the record's "sonnet" (curated as the opus alias).
-    assert.equal(meta.modelId, "opus");
+    // The binding's exact version beats the record's "sonnet".
+    assert.equal(meta.modelId, "claude-opus-5-5");
     assert.equal(meta.thinkingLevel, "high");
     assert.equal(meta.credentialProfileId, "cp_switch_target");
     assert.equal(meta.mode, "plan");
@@ -221,7 +221,7 @@ describe("opening a Claude session on a switch's binding", () => {
     );
     const opened = claudeSdkStore.openForBinding(id, binding());
     assert.equal(opened.timelineEntries().length, 0);
-    assert.equal(opened.toRecordMeta().modelId, "opus");
+    assert.equal(opened.toRecordMeta().modelId, "claude-opus-5-5");
     assert.equal(sessionStore.get(id)?.messageCount, 12);
     assert.equal(sessionStore.get(id)?.harness, "pi");
   });

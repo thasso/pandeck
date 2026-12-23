@@ -33,6 +33,16 @@ import {
   type LoadState,
 } from "../lib/loadState.ts";
 
+// The model picker's command list measures itself and scrolls to its row.
+Element.prototype.scrollIntoView ??= function scrollIntoView() {};
+if (!("ResizeObserver" in globalThis)) {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
 const openers = {
   onOpenTask: () => {},
   onOpenProject: () => {},
@@ -244,7 +254,7 @@ describe("SessionInspector layout", () => {
     const opus: ModelOption = {
       provider: "anthropic",
       id: "claude-opus",
-      name: "Claude Opus",
+      name: "Opus",
       reasoning: true,
       supportedThinkingLevels: ["low", "medium", "high"],
       contextWindow: 200_000,
@@ -252,7 +262,7 @@ describe("SessionInspector layout", () => {
     const sonnet: ModelOption = {
       ...opus,
       id: "claude-sonnet",
-      name: "Claude Sonnet",
+      name: "Sonnet",
     };
     const gpt: ModelOption = {
       ...opus,
@@ -274,7 +284,7 @@ describe("SessionInspector layout", () => {
         model: {
           provider: "anthropic",
           id: "claude-opus",
-          name: "Claude Opus",
+          name: "Opus",
         },
         thinkingLevel: "high",
         accountName: "Personal",
@@ -312,9 +322,7 @@ describe("SessionInspector layout", () => {
       const { host, root } = mount();
       await show(root, control());
       expect(host.textContent).toContain("Runtime");
-      expect(trigger(host, "Next turn's model").textContent).toContain(
-        "Claude Opus",
-      );
+      expect(trigger(host, "Next turn's model").textContent).toContain("Opus");
       expect(trigger(host, "Next turn's effort").textContent).toContain("High");
       expect(trigger(host, "Next turn's account").textContent).toContain(
         "Automatic · Personal",
@@ -474,10 +482,10 @@ describe("SessionInspector layout", () => {
         }),
       );
       expect(host.textContent).toContain(
-        "Next turn: Claude Sonnet · Medium · Account B",
+        "Next turn: Sonnet · Medium · Account B",
       );
       expect(host.textContent).toContain(
-        "Now: Claude Opus · High · Personal · chosen by its coordinating session",
+        "Now: Opus · High · Personal · chosen by its coordinating session",
       );
       expect(trigger(host, "Next turn's account").textContent).toContain(
         "Account B",

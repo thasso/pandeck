@@ -398,7 +398,10 @@ function normalizeSlot(
 const DEFAULT_BROWSER_TOOL_SETTINGS: BrowserToolSettings =
   normalizeBrowserToolSettings(undefined);
 
-const DEFAULT_CLAUDE_SDK_SETTINGS: ClaudeSdkSettings = { enabled: false };
+const DEFAULT_CLAUDE_SDK_SETTINGS: ClaudeSdkSettings = {
+  enabled: false,
+  aliasVersions: {},
+};
 
 /** Safe memory defaults: loading on, adaptive learning, maintenance on, 8/1200, cheap processor, global 12/hr + $1/day. */
 const DEFAULT_MEMORY_SETTINGS: MemorySettings = {

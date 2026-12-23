@@ -144,20 +144,20 @@ OAuth writes and, unless `options.settingsUi`, `uiOnly` settings. With
 `options.settingsUi` an app value is refused only for a wrong kind or a bad
 `json` value; its bounds and vocabulary are left to the normalizers. The entry
 form `{ path, key, value }` is allowed only on the map settings in
-`SETTING_MAP_PATHS` (`models.compactionWindows`, `skills`) and the row settings
-in `SETTING_ROW_PATHS` (`peerSpawnRuntimes`). On a map it sets one entry of the
-map as `current` holds it and leaves the others; `value: null` removes it. On a
-roster it addresses one row by its `id` ([Task-1661](pa://task/1661)): `null`
-removes the row; a complete row, whose `id` must equal `key`, replaces it in
-place or is appended if no row has that id; an object without `id` merges its
-fields over that row and changes nothing if no row has that id, so a stale
-window never brings back a row another window deleted. Other rows and the order
-stay as found. The resulting map or roster passes the setting's deep check.
-`applySettingsWrite` in `settingsRegistry.ts` adds one write of any form to a
-patch; the server and the Settings page's optimistic copy both use it. The patch
-remembers its writes (each cloned whole, entry key included) and its options, so
-a save that waits in the gateway client mode queue is rebuilt from them (Gateway
-client mode, Writes).
+`SETTING_MAP_PATHS` (`models.compactionWindows`, `claudeSdk.aliasVersions`,
+`skills`) and the row settings in `SETTING_ROW_PATHS` (`peerSpawnRuntimes`). On
+a map it sets one entry of the map as `current` holds it and leaves the others;
+`value: null` removes it. On a roster it addresses one row by its `id`
+([Task-1661](pa://task/1661)): `null` removes the row; a complete row, whose
+`id` must equal `key`, replaces it in place or is appended if no row has that
+id; an object without `id` merges its fields over that row and changes nothing
+if no row has that id, so a stale window never brings back a row another window
+deleted. Other rows and the order stay as found. The resulting map or roster
+passes the setting's deep check. `applySettingsWrite` in `settingsRegistry.ts`
+adds one write of any form to a patch; the server and the Settings page's
+optimistic copy both use it. The patch remembers its writes (each cloned whole,
+entry key included) and its options, so a save that waits in the gateway client
+mode queue is rebuilt from them (Gateway client mode, Writes).
 
 Settings page saves send `writeSettings`: 1-64 path-addressed writes of app
 `value` settings, never an integration, secret, OAuth or read-only one, each
@@ -174,20 +174,21 @@ unit: a rule edit writes the whole `speechToText.vocabulary` list, since rules
 have no identity that holds across windows. Hide, show and reorder in Models
 write `models.hidden` and `models.order`, the model list's unit; a window's
 Apply or Provider default writes that model's entry of
-`models.compactionWindows`. The connection builds the patch with
-`{ settingsUi: true }` against the app sections and hands it to `saveSettings`
-in the same step, so a local save persists against the values it was built from.
-A skill's on/off toggle writes its own entry of `skills`
-(`{ path: "skills", key: name, value: "on" | "off" }`). The peer runtime roster
-writes one row per action: adding sends the complete row, a metadata edit (name,
-cost, description, enabled) sends that one field, removing sends `null`. A model
-change sends the row's authorization tuple together: `provider`, `modelId`,
-`credentialProfileId` (`""` for Automatic) and `thinkingLevel`, the picker's
-level if it set one and otherwise the level the acting window's copy holds, an
-unknown one verbatim. No metadata rides along, and no write pairs a new model
-with a level the user never saw; `peerRuntimeUnavailableReason` decides whether
-the stored pair can run. No Settings page save sends a whole section, map or
-roster.
+`models.compactionWindows`, and a Claude alias row's Version select writes that
+alias's entry of `claudeSdk.aliasVersions` (Latest removes it). The connection
+builds the patch with `{ settingsUi: true }` against the app sections and hands
+it to `saveSettings` in the same step, so a local save persists against the
+values it was built from. A skill's on/off toggle writes its own entry of
+`skills` (`{ path: "skills", key: name, value: "on" | "off" }`). The peer
+runtime roster writes one row per action: adding sends the complete row, a
+metadata edit (name, cost, description, enabled) sends that one field, removing
+sends `null`. A model change sends the row's authorization tuple together:
+`provider`, `modelId`, `credentialProfileId` (`""` for Automatic) and
+`thinkingLevel`, the picker's level if it set one and otherwise the level the
+acting window's copy holds, an unknown one verbatim. No metadata rides along,
+and no write pairs a new model with a level the user never saw;
+`peerRuntimeUnavailableReason` decides whether the stored pair can run. No
+Settings page save sends a whole section, map or roster.
 
 `saveSettingsUpdate(update)` is the save for a change that depends on the
 current settings. `update(current)` runs exactly once, against the app sections

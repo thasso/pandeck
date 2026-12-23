@@ -258,11 +258,10 @@ import {
 } from "./profileSessionStore.ts";
 import { prepareClaudeSkillRuntime } from "./skillInjection.ts";
 import {
-  claudeSdkModelAlias,
   claudeSdkModelOption,
+  claudeSessionModelId,
   reasoningToThinking,
   knownClaudeSdkModelAlias,
-  type ClaudeSdkModelAlias,
 } from "./modelSettings.ts";
 import type {
   ClaudeQuery,
@@ -969,7 +968,7 @@ export class ClaudeSdkSession implements LiveSession {
       (next, entry) => Math.max(next, entry.seq + 1),
       0,
     );
-    this.modelId = claudeSdkModelAlias(deps.modelId);
+    this.modelId = claudeSessionModelId(deps.modelId);
     this.thinkingLevel = normalizeThinkingLevel(deps.thinkingLevel);
     this.mode = sessionModeOrDefault(deps.mode);
     if (deps.usage) {
@@ -1427,11 +1426,13 @@ export class ClaudeSdkSession implements LiveSession {
    * to what the model supports.
    */
   async setModel(modelId: string): Promise<void> {
-    const alias = knownClaudeSdkModelAlias(modelId);
-    if (!alias) throw new Error(`${modelId} is not a Claude model.`);
+    if (!knownClaudeSdkModelAlias(modelId))
+      throw new Error(`${modelId} is not a Claude model.`);
+    // An alias, or an exact version the session then stays on.
+    const target = claudeSessionModelId(modelId);
     // Back on a pinned agent's alias, the account must run the pinned
     // version; a model change is no stored pin, so no legacy allowance applies.
-    const pin = claudeSessionPin(alias, sessionAgent(this.id));
+    const pin = claudeSessionPin(target, sessionAgent(this.id));
     await this.changeSelection("model", async () => {
       // The session's CURRENT account must run the new model before anything
       // changes (`resolveClaudeAccountModel`: its listing, the pin, and the
@@ -1440,13 +1441,13 @@ export class ClaudeSdkSession implements LiveSession {
       const account = this.credentialProfileId;
       const sdkModelId = await resolveClaudeAccountModel(
         account,
-        alias,
+        target,
         pin !== undefined ? { pinnedModelId: pin } : {},
       );
       if (this.credentialProfileId !== account)
         throw new AccountChangedDuringModelChangeError();
       const thinkingLevel = clampThinkingLevelForModel(
-        claudeSdkModelOption(alias),
+        claudeSdkModelOption(target),
         this.thinkingLevel,
       );
       const retained = this.retainedQuery();
@@ -1466,11 +1467,11 @@ export class ClaudeSdkSession implements LiveSession {
       // Model and clamped effort are stored TOGETHER, whatever the effort
       // control does next: a stored effort the model cannot run never exists.
       const effortChanged = thinkingLevel !== this.thinkingLevel;
-      this.selectModel(alias);
+      this.selectModel(target);
       this.thinkingLevel = thinkingLevel;
       try {
         if (retained && effortChanged)
-          await this.applyRetainedEffort(retained, thinkingLevel, alias);
+          await this.applyRetainedEffort(retained, thinkingLevel, target);
       } catch (error) {
         this.retainedEffortStale = this.retainedEpochKey;
         throw new Error(
@@ -1571,9 +1572,9 @@ export class ClaudeSdkSession implements LiveSession {
   }
 
   /** A model change drops what the previous model reported: its window and its process's threshold. */
-  private selectModel(alias: ClaudeSdkModelAlias): void {
-    if (alias === this.modelId) return;
-    this.modelId = alias;
+  private selectModel(modelId: string): void {
+    if (modelId === this.modelId) return;
+    this.modelId = modelId;
     this.contextWindowTokens = undefined;
     this.compactionWindow.modelChanged();
   }
@@ -5026,8 +5027,9 @@ export class ClaudeSdkSession implements LiveSession {
     // such as "<synthetic>". Only reconcile a concrete curated Claude model;
     // feeding an unknown value through the configuration fallback would silently
     // turn it into Sonnet and persist an unintended model switch.
+    // An exact version reports its own family: only another family moves it.
     const model = knownClaudeSdkModelAlias(assistantModel(message));
-    if (model && model !== this.modelId) {
+    if (model && model !== knownClaudeSdkModelAlias(this.modelId)) {
       this.modelId = model;
       this.onChange();
     }

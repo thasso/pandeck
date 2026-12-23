@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import {
   ACCOUNT_KINDS,
+  CLAUDE_SDK_PROVIDER,
   type AccountModelOption,
   type AccountPickPreviewResult,
   accountServesModel,
@@ -2238,7 +2239,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const optimisticModel = !stagedStart
     ? undefined
     : stagedStart.harness === "claude-sdk"
-      ? claudeSdkModelOption(stagedStart.modelId ?? "sonnet")
+      ? // The live catalog first: it knows the families a listing added.
+        (pickerModels.find(
+          (m) =>
+            m.provider === CLAUDE_SDK_PROVIDER &&
+            m.id === (stagedStart.modelId ?? "sonnet"),
+        ) ?? claudeSdkModelOption(stagedStart.modelId ?? "sonnet"))
       : stagedStart.provider && stagedStart.modelId
         ? (pickerModels.find(
             (m) =>

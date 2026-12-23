@@ -5,7 +5,18 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
 import { COMPANY, PRIVATE, Y, Z } from "../test/claudeListings.ts";
-import { ClaudeModelGrants, resolveClaudeSdkModel } from "./modelResolution.ts";
+import {
+  ClaudeModelGrants,
+  claudeAliasCandidates,
+  resolveClaudeSdkModel,
+} from "./modelResolution.ts";
+import {
+  claudeAliasModels,
+  claudeSdkModel,
+  claudeSdkModelId,
+  noteClaudeModelIds,
+  resetSeenClaudeVersionsForTests,
+} from "./modelSettings.ts";
 
 const set = (ids: readonly string[]): ReadonlySet<string> => new Set(ids);
 
@@ -311,4 +322,154 @@ test("a refused granted id never runs: the gated alias falls back to its next gr
     ),
     undefined,
   );
+});
+
+describe("versions", () => {
+  test("an alias follows the newest version of its family a listing names, from its oldest candidate up", () => {
+    const listed = set([
+      "claude-opus-4-1",
+      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-opus-5-7",
+      "claude-opus-5-7-20261201",
+    ]);
+    assert.equal(resolveClaudeSdkModel("opus", listed), "claude-opus-5-7");
+    assert.deepEqual(claudeAliasCandidates(claudeSdkModel("opus"), listed), [
+      "claude-opus-5-7",
+      "claude-opus-5-6",
+      "claude-opus-5-5",
+    ]);
+    // A refused newest falls back to the next listed version.
+    assert.equal(
+      resolveClaudeSdkModel(
+        "opus",
+        listed,
+        undefined,
+        undefined,
+        set(["claude-opus-5-7"]),
+      ),
+      "claude-opus-5-6",
+    );
+  });
+
+  test("the version fixed in Settings runs first, where the account runs it", () => {
+    const listed = set(["claude-opus-5-5", "claude-opus-5-6"]);
+    const run = (evidence: ReadonlySet<string> | undefined, refused?: string) =>
+      resolveClaudeSdkModel(
+        "opus",
+        evidence,
+        undefined,
+        undefined,
+        refused ? set([refused]) : undefined,
+        "claude-opus-5-5",
+      );
+    assert.equal(run(listed), "claude-opus-5-5");
+    assert.equal(run(undefined), "claude-opus-5-5");
+    // Not listed or refused: the newest instead, never nothing.
+    assert.equal(run(set(["claude-opus-5-6"])), "claude-opus-5-6");
+    assert.equal(run(listed, "claude-opus-5-5"), "claude-opus-5-6");
+  });
+
+  test("an exact version pins itself: it runs where it is listed, or as a curated candidate", () => {
+    const listed = set(["claude-opus-5-5", "claude-opus-5-6"]);
+    assert.equal(
+      resolveClaudeSdkModel("claude-opus-5-5", listed),
+      "claude-opus-5-5",
+    );
+    assert.equal(
+      resolveClaudeSdkModel("claude-opus-5-5", set(["claude-opus-5-6"])),
+      undefined,
+      "never moves to another version",
+    );
+    assert.equal(
+      resolveClaudeSdkModel("claude-opus-5-5", undefined),
+      "claude-opus-5-5",
+    );
+    assert.equal(
+      resolveClaudeSdkModel("claude-opus-4-1", undefined),
+      undefined,
+    );
+    assert.equal(
+      resolveClaudeSdkModel(
+        "claude-opus-5-5",
+        listed,
+        undefined,
+        undefined,
+        set(["claude-opus-5-5"]),
+      ),
+      undefined,
+      "a refused version is not offered",
+    );
+    // The Settings choice never moves an exact version either.
+    assert.equal(
+      resolveClaudeSdkModel(
+        "claude-opus-5-6",
+        listed,
+        undefined,
+        undefined,
+        undefined,
+        "claude-opus-5-5",
+      ),
+      "claude-opus-5-6",
+    );
+  });
+
+  test("a family only a listing names becomes an alias that runs where it is listed", () => {
+    resetSeenClaudeVersionsForTests();
+    try {
+      noteClaudeModelIds([
+        "claude-opus-5-6",
+        "claude-lyra-6",
+        "claude-lyra-6-1",
+      ]);
+      assert.deepEqual(
+        claudeAliasModels().map((model) => model.id),
+        ["opus", "sonnet", "haiku", "fable", "mythos", "lyra"],
+      );
+      assert.equal(claudeSdkModel("lyra").name, "Lyra");
+      assert.equal(
+        resolveClaudeSdkModel(
+          "lyra",
+          set(["claude-lyra-6", "claude-lyra-6-1"]),
+        ),
+        "claude-lyra-6-1",
+      );
+      assert.equal(resolveClaudeSdkModel("lyra", undefined), undefined);
+      assert.equal(resolveClaudeSdkModel("lyra", set(COMPANY)), undefined);
+    } finally {
+      resetSeenClaudeVersionsForTests();
+    }
+  });
+
+  test("a restored family no listing named since boot runs nowhere until one does, never as Sonnet", () => {
+    resetSeenClaudeVersionsForTests();
+    try {
+      assert.equal(claudeSdkModel("lyra").id, "lyra");
+      assert.equal(claudeSdkModel("claude-lyra-6").id, "lyra");
+      assert.equal(resolveClaudeSdkModel("lyra", undefined), undefined);
+      assert.equal(resolveClaudeSdkModel("lyra", set(COMPANY)), undefined);
+      assert.equal(
+        resolveClaudeSdkModel("claude-lyra-6", undefined),
+        undefined,
+      );
+      // The account's listing, once read, names it.
+      assert.equal(
+        resolveClaudeSdkModel("lyra", set([...COMPANY, "claude-lyra-6"])),
+        "claude-lyra-6",
+      );
+      // Arbitrary configuration input still means Sonnet.
+      assert.equal(claudeSdkModel(undefined).id, "sonnet");
+      assert.equal(claudeSdkModel("Not a model").id, "sonnet");
+    } finally {
+      resetSeenClaudeVersionsForTests();
+    }
+  });
+
+  test("an exact version's account-free id is the version itself", () => {
+    assert.equal(claudeSdkModelId("claude-opus-5-5"), "claude-opus-5-5");
+    assert.equal(
+      claudeSdkModelId("opus"),
+      claudeSdkModel("opus").sdkModelIds[0],
+    );
+  });
 });

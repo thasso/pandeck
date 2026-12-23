@@ -467,6 +467,17 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     BOOLEAN,
     "shared",
   ),
+  setting(
+    "claudeSdk.aliasVersions",
+    "models",
+    "Version each Claude alias runs",
+    {
+      kind: "json",
+      shape:
+        'object of alias ("opus") to one exact version of it ("claude-opus-5-5"); an unlisted alias runs its newest version',
+    },
+    "shared",
+  ),
 
   // Assistant behavior
   setting(
@@ -1262,6 +1273,7 @@ export function writeAppSettingAt(
  */
 export const SETTING_MAP_PATHS: readonly string[] = [
   "models.compactionWindows",
+  "claudeSdk.aliasVersions",
   "skills",
 ];
 

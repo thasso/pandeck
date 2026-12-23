@@ -180,7 +180,7 @@ test("a mythos turn on an unknown account is a local-policy backstop; once liste
 
   const local = { kind: "unknown", localPolicy: true };
   const text =
-    "usage limit 401 account can't run Claude Mythos. Refresh the model list or sign in again to retry.";
+    "usage limit 401 account can't run Mythos. Refresh the model list or sign in again to retry.";
   assert.deepEqual(await adapter.prompt("hello"), {
     stopReason: "error",
     errorMessage: text,
@@ -261,7 +261,7 @@ test("a model change resolves on the session's account before anything changes",
     (err: Error) =>
       err.name === "ModelUnavailableOnAccountError" &&
       err.message ===
-        "priv can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+        "priv can't run Mythos. Refresh the model list or sign in again to retry.",
   );
   assert.deepEqual(onPrivate.calls, []);
   assert.equal(onPrivate.session.toRecord().modelId, "opus");
@@ -331,7 +331,7 @@ test("a refused model change reaches the adapter's caller and announces no confi
   adapter.subscribe((event) => events.push(event));
   await assert.rejects(
     async () => adapter.setModel({ provider: "claude-sdk", id: "mythos" }),
-    /priv can't run Claude Mythos\./,
+    /priv can't run Mythos\./,
   );
   assert.equal(
     events.some((event) => event.type === "sessionConfigChanged"),

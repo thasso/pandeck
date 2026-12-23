@@ -282,18 +282,32 @@ Four layers, each depending only on the ones below it:
      seconds (lease and fetch) for an unknown account's first read, and after a
      failure or a stalled read it waits again only after 60 seconds. Every read
      carries a generation, so a read started before a login or deletion never
-     publishes over a later one. Each curated alias lists ordered concrete
-     candidates, newest first (`fable` = [`claude-fable-5-2`,
-     `claude-fable-5-1`]; `mythos` = [`claude-mythos-5-2`, `claude-mythos-5-1`];
-     the others one id), and a flag saying whether an unknown account offers it
-     (`mythos` does not). The pure rule `resolveClaudeSdkModel`
-     (`claudeSdk/modelResolution.ts`) picks the concrete id an account runs: a
-     known account runs the first candidate it lists, or a pin only if it lists
-     that pin; an unknown account runs the first candidate of an alias offered
-     without a listing, a pin that is one of the alias's candidates (D1), or the
-     session's own STORED pin of the same family (D1-legacy, an older id such as
-     `claude-opus-5`), and never mythos. Only existing-session checks pass the
-     stored pin: turn admission (`assertSessionModelEntitled` in
+     publishes over a later one. Each curated alias (displayed by family:
+     "Opus") seeds ordered concrete candidates, newest first (`opus` =
+     [`claude-opus-5-6`, `claude-opus-5-5`]; `fable` = [`claude-fable-5-2`,
+     `claude-fable-5-1`]), and a flag saying whether an unknown account offers
+     it (`mythos` does not). On a known listing an alias's candidates are the
+     listed versions of its family (`claude-<family>-<major>[-<minor>]`, dated
+     snapshots excluded) from its oldest seed up, newest first
+     (`claudeAliasCandidates`), so a new release joins without a code change;
+     the seeds serve unknown accounts. A family a gateway listing names that no
+     curated alias covers (`claude-lyra-6`) becomes an alias too ("Lyra"),
+     offered only where listed, with cautious limits (200k context, adaptive
+     thinking); a session restored on it before any listing named it since boot
+     runs nowhere, never as Sonnet. An exact version id (`claude-opus-5-5`,
+     displayed "Opus-5.5") is a model a session can run: it pins itself and the
+     session stays on it. Pickers, and every check of a saved runtime against an
+     account, list each version an account runs from the alias's oldest seed up.
+     `claudeSdk.aliasVersions` fixes the version an alias runs (`opus` →
+     `claude-opus-5-5`) wherever an account runs it, the newest otherwise. The
+     pure rule `resolveClaudeSdkModel` (`claudeSdk/modelResolution.ts`) picks
+     the concrete id an account runs: a known account runs the fixed version or
+     else the first candidate it lists, or a pin only if it lists that pin; an
+     unknown account runs the fixed version or else the first seed of an alias
+     offered without a listing, a pin that is one of the alias's seeds (D1), or
+     the session's own STORED pin of the same family (D1-legacy, an older id
+     such as `claude-opus-5`), and never mythos. Only existing-session checks
+     pass the stored pin: turn admission (`assertSessionModelEntitled` in
      `session/runtimePrompt.ts`), the `/compact` pre-check, the query open,
      switches and explicit moves. A new start, helper, one-shot or `setModel`
      passes none, so a legacy id is refused as a new pin. The bound resolver
@@ -301,8 +315,10 @@ Four layers, each depending only on the ones below it:
      bounded first read, then resolves on the session's CURRENT account at every
      query open (the turn and the standalone compact), on `setModel` before
      anything changes, and for every Claude one-shot; the record keeps the
-     alias, never the concrete id. A refusal names the account and model
-     ("Private can't run Claude Mythos."). With the Claude SDK disabled in
+     alias, or the exact version the session chose, never the resolved id. A
+     refusal names the account and model ("Private can't run Mythos.", "...
+     can't run Opus-5.5."), so an account switch is refused when the new account
+     does not list a session's exact version. With the Claude SDK disabled in
      settings the bound resolver runs nothing new: a resident session opening a
      new query (turn or standalone compact), a retained process's model change
      and every helper or one-shot are refused before any provider call ("Claude
@@ -322,17 +338,18 @@ Four layers, each depending only on the ones below it:
      (`docs/session-runtime-switching.md`). A change whose account still differs
      after the resolve or the control call is dropped with a typed error.
      `accountLacksModel` is true when the account's resolution finds nothing,
-     with a pin exactly that pin: Claude normalizes every id it accepts
-     (`claudeModelAlias`, `mythos` tested first), so another spelling or an
-     older concrete id is judged as its curated model and an unknown id as the
-     default. For a pinned request `accountOffersModel` and routing's candidate
-     check ask the pin itself (`pinnedModelOption`), not the alias's unpinned
-     option: a known listing with a session's exact legacy pin (`claude-opus-5`)
-     but not the alias's current candidate offers that session, still bounded by
-     the curated options, the enabled integration and the effort check. A
-     refusal before any provider call is local policy, never provider evidence:
-     a turn or `/compact` refused at admission opens no run, and one refused at
-     the open (a listing that changed in between) ends with `RunFailureFacts`
+     with a pin exactly that pin: Claude normalizes every other id it accepts
+     (`claudeSessionModel`, `mythos` tested first), so another spelling or a
+     dated snapshot is judged as its curated model and an unknown id as the
+     default, while an exact version is judged as itself. For a pinned request
+     `accountOffersModel` and routing's candidate check ask the pin itself
+     (`pinnedModelOption`), not the alias's unpinned option: a known listing
+     with a session's exact legacy pin (`claude-opus-5`) but not the alias's
+     current candidate offers that session, still bounded by the curated
+     options, the enabled integration and the effort check. A refusal before any
+     provider call is local policy, never provider evidence: a turn or
+     `/compact` refused at admission opens no run, and one refused at the open
+     (a listing that changed in between) ends with `RunFailureFacts`
      `{kind: "unknown", localPolicy: true}`, carried by `runFailing`,
      `messageCompleted` and host-command turns alike, which health, benches,
      switches and failure classification ignore. A provider's own refusal of a
@@ -351,14 +368,18 @@ Four layers, each depending only on the ones below it:
      refreshes never do. The account projection's models come from
      `modelsByAccount`. `pickerModels` offers the union over enabled Claude
      accounts (curated when none is enabled; `mythos` only where some account
-     lists it). The Claude-only curated options sit in
-     `harnesses/curatedModels.ts`, which loads no engine SDK, so row projections
-     and the Claude adapter stay cheap: an option by id, the alias a model id
-     runs as (`claudeModelAlias`) and the curated ids. The usage port
-     (`harnesses/usage.ts`) reads subscription usage per account kind and
-     redeems OpenAI reset credits. It also resolves run-usage attribution,
-     including the protected default used to reopen a legacy unbound session on
-     an install that still has one.
+     lists it): each alias carries `follows` (the version it runs, `latest` or
+     fixed by the setting; per account in the account lists), followed by its
+     three newest runnable exact versions, each with `versionOf` naming its
+     alias. Pickers list the versions in their own group; agent definitions keep
+     pinning through the alias's `pinnedIds`. The Claude-only curated options
+     sit in `harnesses/curatedModels.ts`, which loads no engine SDK, so row
+     projections and the Claude adapter stay cheap: an option by id, the model
+     id a session runs as (`claudeSessionModel`: an exact version, else its
+     alias) and the curated ids. The usage port (`harnesses/usage.ts`) reads
+     subscription usage per account kind and redeems OpenAI reset credits. It
+     also resolves run-usage attribution, including the protected default used
+     to reopen a legacy unbound session on an install that still has one.
    - `harnesses/boot.ts` is what the server's composition root (`index.ts`)
      starts in the engines: pi's tool binaries, its model provider sync, each
      account's model runtime, the OpenAI account login, and the one-time import

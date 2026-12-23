@@ -190,13 +190,13 @@ test("the switch note names the change, the session, how to read more and the om
   const context = renderSwitchContext({
     sessionId: "s-1",
     from: { model: "GPT-6", where: "OpenAI" },
-    to: { model: "Claude Opus", where: "Work" },
+    to: { model: "Opus", where: "Work" },
     resumed: false,
     selection,
   });
   assert.match(
     context,
-    /moved from GPT-6 · OpenAI to Claude Opus · Work\. Reasoning and tool state from before the switch did not carry over/,
+    /moved from GPT-6 · OpenAI to Opus · Work\. Reasoning and tool state from before the switch did not carry over/,
   );
   assert.match(
     context,
@@ -224,7 +224,7 @@ test("the switch note names the change, the session, how to read more and the om
 test("a resumed engine is told it keeps its own history; an empty selection says so", () => {
   const context = renderSwitchContext({
     sessionId: "s-2",
-    from: { model: "Claude Opus", where: "Claude" },
+    from: { model: "Opus", where: "Claude" },
     to: { model: "GPT-6", where: "Personal" },
     resumed: true,
     selection: { included: [], omittedIds: [], tokens: 0 },

@@ -19,11 +19,21 @@ export function visibleModels(
   const { hidden, order } = settings.models;
   const hiddenSet = new Set(hidden);
   const rank = new Map(order.map((key, i) => [key, i]));
-  return models
-    .filter((m) => !hiddenSet.has(modelKey(m)))
-    .sort((a, b) => {
-      const ra = rank.get(modelKey(a)) ?? Infinity;
-      const rb = rank.get(modelKey(b)) ?? Infinity;
-      return ra - rb; // stable for equal ranks → preserves the incoming order
-    });
+  return (
+    models
+      // An exact Claude version hides with its alias; it has no row of its own.
+      .filter(
+        (m) =>
+          !hiddenSet.has(
+            modelKey(
+              m.versionOf ? { provider: m.provider, id: m.versionOf } : m,
+            ),
+          ),
+      )
+      .sort((a, b) => {
+        const ra = rank.get(modelKey(a)) ?? Infinity;
+        const rb = rank.get(modelKey(b)) ?? Infinity;
+        return ra - rb; // stable for equal ranks → preserves the incoming order
+      })
+  );
 }
