@@ -1174,6 +1174,8 @@ export function WatchCreateDialog({
                     </NativeSelectOption>
                   </NativeSelect>
                 </Field>
+                {/* No maxLength on the run fields: the browser would cut a
+                    paste to a valid prefix before validation sees all of it. */}
                 {run.mode === "url" ? (
                   <Field>
                     <FieldLabel htmlFor={`${id}-run-url`}>Run link</FieldLabel>
@@ -1183,7 +1185,6 @@ export function WatchCreateDialog({
                       onChange={(event) => editRun({ url: event.target.value })}
                       placeholder="https://github.com/octo-org/web/actions/runs/123456789"
                       required
-                      maxLength={300}
                       autoComplete="off"
                       spellCheck={false}
                       {...runInvalid("url", `${id}-run-help`)}
@@ -1204,7 +1205,6 @@ export function WatchCreateDialog({
                         }
                         placeholder="octo-org/web"
                         required
-                        maxLength={140}
                         autoComplete="off"
                         spellCheck={false}
                         {...runInvalid("repo", `${id}-run-help`)}
@@ -1222,7 +1222,6 @@ export function WatchCreateDialog({
                         placeholder="123456789"
                         inputMode="numeric"
                         required
-                        maxLength={12}
                         autoComplete="off"
                         spellCheck={false}
                         {...runInvalid("runId", `${id}-run-help`)}
