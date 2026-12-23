@@ -48,30 +48,35 @@ lookup must answer again; an issue Watch: the issue node instead, never its
 state, which execution reads again as the baseline; an issue comment Watch: the
 issue node and, for one user, that account ID, whatever the issue's state; a
 review request Watch: the repository node only, never a pull request, request or
-team, which execution reads again). Existing Watches are bound by ID and
+team, which execution reads again; an Actions run Watch: the run's node ID and
+the repository's ID and node ID, never its status or conclusion, which execution
+reads again, and always Once). Existing Watches are bound by ID and
 definition/state fences. The executor rechecks the grant or approval, the
 reviewed target and the expiry after its asynchronous reads and again before
-writing. Every Slack and GitHub create, and an issue, issue comment or review
-request Watch's resume, also requires the card to be still executing. A review
-request Watch change of any operation runs only the record as it was set
-executing: the resolution hands its executor a private copy taken before the
-executing card is broadcast, and the card it executes and the stored record at
-every guard must keep that copy's ID, caller session, kind, executing status,
-body and private context. GitHub review, review discussion, discussion
-resolution, pull request comment, issue, issue comment and review request
-creates, and an issue, issue comment or review request Watch resume's account
-proof, check synchronously right before each request leaves, including after a
-gateway queue wait and before a retry, so a revoked grant stops them unsent
+writing. Every Slack and GitHub create, and an issue, issue comment, review
+request or Actions run Watch's resume, also requires the card to be still
+executing. A review request or Actions run Watch change of any operation runs
+only the record as it was set executing: the resolution hands its executor a
+private copy taken before the executing card is broadcast, and the card it
+executes and the stored record at every guard must keep that copy's ID, caller
+session, kind, executing status, body and private context. GitHub review, review
+discussion, discussion resolution, pull request comment, issue, issue comment,
+review request and Actions run creates, and an issue, issue comment, review
+request or Actions run Watch resume's account proof, check synchronously right
+before each request leaves, including after a gateway queue wait and before a
+retry, so a revoked grant stops them unsent
 ([Agent tools](watches.md#agent-tools)). A pull request comment, issue, issue
-comment or review request create's proposal checks its caller, target, expiry
-and cancellation the same way at each preview read and after the last, so it
-makes no card once its caller can't, and a damaged comment or issue Watch's
-resume is refused at proposal; so is a damaged issue comment or review request
-Watch's. A review request create's card says that requests already pending count
-at once and can prompt the session right away. An issue create's card says
-whether an issue already closed at execution prompts the session right away;
-only a Closed create can ask for that. `watch:delete` may be granted on a card,
-not from the inspector's picker.
+comment, review request or Actions run create's proposal checks its caller,
+target, expiry and cancellation the same way at each preview read and after the
+last, so it makes no card once its caller can't, and a damaged comment or issue
+Watch's resume is refused at proposal; so is a damaged issue comment, review
+request or Actions run Watch's. A review request create's card says that
+requests already pending count at once and can prompt the session right away. An
+Actions run create's card says that a run already finished at execution prompts
+the session right away, once, whatever the conclusion. An issue create's card
+says whether an issue already closed at execution prompts the session right
+away; only a Closed create can ask for that. `watch:delete` may be granted on a
+card, not from the inspector's picker.
 
 A `coderWorkspace` card records one exact create, configure, stop or delete
 proposal. Each requires a fresh click on its pending card, with no edits. A

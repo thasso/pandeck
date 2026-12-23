@@ -366,6 +366,54 @@ header:
 
 They never write to GitHub.
 
+The workflow run read (`githubActionsRunEvidence.ts`, sent by `githubActionsRun`
+in `gitHosting.ts`, guarded by `actionsRun` in `watches/watchGithub.ts`) proves
+one GitHub Actions run's identity and completion. It serves only the Actions run
+Watch ([GitHub Actions runs](watches.md#github-actions-runs)): its proposal, its
+creation or execution, and each check read the run once after the account proof,
+so a preview costs 2 requests and a check `1 + 1` per group of Watches on the
+same route, account, run and pins; a delivery or agent resume proves the account
+only and never reads the run. It uses the same lane and the route the edge
+already allows for `github_get_actions_run`, `actions.run`, and adds no route,
+scope, gateway policy or forwarded header:
+
+- One `GET /repos/{owner}/{repo}/actions/runs/{run_id}` with no query, after the
+  lane's `GET /user` proof. The owner and repository must pass the Watch
+  repository grammar and the run ID must be 1 to 999,999,999,999 before anything
+  is sent. It reads no jobs, logs, attempts, lists or check runs, never follows
+  a returned URL or redirect, and never falls back to another lane. Each call
+  costs one REST core request; nothing is shared or kept beyond the client's
+  ordinary same-account ETag revalidation, whose answer is proven again like a
+  fresh one.
+- It is bounded to 15 seconds including any gateway queue wait, guarded at each
+  send and busy retry by the check's currency, its demand and the core budget,
+  and counts only as an effective `200` with no next page, made as the proven
+  account.
+- The answer must name exactly that run: the same numeric `id`, a
+  `repository.full_name` that passes the same ASCII grammar and then matches
+  ignoring case, a positive `repository.id`, run and repository node IDs of 1 to
+  256 printable non-space ASCII characters, `html_url` exactly
+  `https://github.com/{full_name}/actions/runs/{id}`, and a positive
+  `run_attempt`. A fork's `head_repository` never counts. With pins, the run
+  node and the repository's ID and node must match exactly; a run ID that now
+  names another run is refused, never retargeted.
+- `status` decides completion, and `conclusion` must be present. `queued`,
+  `in_progress`, `requested`, `waiting` or `pending` with a null conclusion is
+  waiting. `completed` keeps `success`, `failure`, `cancelled`, `timed_out`,
+  `action_required`, `neutral`, `skipped`, `stale` and `startup_failure` as
+  themselves, any later lowercase token as `other`, and a null conclusion as
+  `unavailable`; neither of the last two means success. Any other status, a
+  waiting status with a conclusion, or a malformed conclusion proves nothing.
+- Only the run ID, attempt, status, label and the three private IDs are kept,
+  never a workflow name, branch, commit, actor, title or link. Failures carry
+  fixed texts: an invalid locator, a run GitHub does not show, an answer that
+  proves nothing, a replaced run, an edge without the route, another account, a
+  throttle (a `429`, or a `403` with a rate-limit sign, including a whole-zero
+  remainder without a reset), a denial, or any other failure, a timeout and a
+  redirect included.
+
+It never writes to GitHub.
+
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
 GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up

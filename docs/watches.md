@@ -1,15 +1,16 @@
 # Session Watches
 
 A Watch checks an exact Jira issue, Slack thread, GitHub pull request, GitHub
-commit or GitHub issue and prompts the existing session when it finds a match.
-To add a Watch, open a session's inspector and choose **Watches → Add Watch**,
-then pick Jira issue comments, Slack thread replies, GitHub pull request state,
-GitHub CI outcome, GitHub pull request reviews, GitHub review discussion
-replies, GitHub review discussion resolution, GitHub pull request comments, a
-GitHub issue being closed or reopened, GitHub issue comments or GitHub review
-requests in one repository. The inspector shows the last check, newest batch of
-matches, errors and delivery status. It also lets you pause, resume or remove a
-Watch. All Watches across sessions are on the Watches page; see
+commit, GitHub issue or GitHub Actions run and prompts the existing session when
+it finds a match. To add a Watch, open a session's inspector and choose
+**Watches → Add Watch**, then pick Jira issue comments, Slack thread replies,
+GitHub pull request state, GitHub CI outcome, GitHub pull request reviews,
+GitHub review discussion replies, GitHub review discussion resolution, GitHub
+pull request comments, a GitHub issue being closed or reopened, GitHub issue
+comments, GitHub review requests in one repository or one GitHub Actions run
+finishing. The inspector shows the last check, newest batch of matches, errors
+and delivery status. It also lets you pause, resume or remove a Watch. All
+Watches across sessions are on the Watches page; see
 [Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
@@ -1028,6 +1029,88 @@ numbers (Once: the lowest); anything else is damage. Retry times may move.
 Resume never rebaselines: it compares the next check with the set the Watch last
 saw.
 
+## GitHub Actions runs
+
+An Actions run Watch prompts the session once, the first time a check sees one
+GitHub.com workflow run completed, whatever its conclusion. To add one, choose
+**GitHub Actions run finished** in the create form and name the run **By its
+link**, exactly `https://github.com/owner/repo/actions/runs/ID` with no attempt,
+job, query or fragment, or **By repository and run ID**, `owner/repo` and the
+run ID's digits without leading zeros. The form keeps its own draft. The run
+setting is always Once: the form, the detail's edit, `watch_manage` and the
+server refuse Continuous, and no failure filter, rerun or recurring discovery
+exists.
+
+A run already completed counts at once: creation, and execution of an approved
+create, owes it in the same write as the Watch, marked as finished when the
+Watch was created, and wakes the session if it is open. Otherwise GitHub is
+checked about every five minutes, and the latest attempt counts. A rerun started
+before a check saw the run completed is waited for; a check answering a lower
+attempt than one already seen is stale, matches nothing and keeps the attempt. A
+run that completed and was rerun between two checks may be seen only on its new
+attempt. Every conclusion matches: `success`, `failure`, `cancelled`,
+`timed_out`, `action_required`, `neutral`, `skipped`, `stale` and
+`startup_failure` as themselves, a later GitHub conclusion as **Finished with
+another conclusion** and none as **Finished with no conclusion**. The Watch
+completes when that one delivery settles; it never prompts again, even after a
+rerun.
+
+A proposal proves the account and reads the run once
+([GitHub](github.md#the-personal-access-token-on-the-gateway)); its card pins
+the route, account, the run's node ID and the repository's ID and node ID on the
+server, never on the card, and claims no outcome. Execution accepts only them
+and reads the run again: a run ID that now names another run creates nothing,
+and a run that completed, or was rerun, since the proposal is taken as execution
+reads it. Each check proves the account with `GET /user` and reads the run once
+for every Actions run Watch on the same route, account, run and pins, whatever
+their sessions: `1 + 1` requests per group, a preview costs 2, and each delivery
+or agent resume one account proof. A Watch whose match is owed reads nothing.
+Demand, staleness, throttling, the shared cooldown, backoff, removed and
+archived sessions follow [review requests](#github-review-requests): a Watch
+whose session, state, generation, definition or saved progress changed since its
+check began, or whose saved expiry passed, sends nothing more and keeps its row
+as stored while healthy Watches commit.
+
+Delivery proves the account again and never reads the run, admitting the batch
+once (`watch:<batch ID>`). The match and its marked untrusted context name the
+repository, run ID, attempt, conclusion, check time, whether the run had already
+finished when the Watch was created, and the run's link built from the checked
+repository and ID; the transcript, detail and card build the same link locally.
+They never name a workflow, branch, commit, actor, title, job or node ID, and
+grant no authority to rerun, cancel or approve the run. A delivery prompts only
+under the session, definition and facts it was chosen for, as for review
+requests, and its outcome settles only that Watch: if the session, kind, run,
+account or prompt changed after admission, the receipt records nothing and
+retries nothing. Creation stamps the Watch's own session into its private saved
+progress, and every write keeps it. Recovery, after a restart or before a check,
+looks for the admission only in that session's log, and only while the stored
+row still names that session. A Watch whose row names another session is damage:
+no session is looked up, proven, prompted or written to for it, and the missing
+binding is never filled in from the row. A pause, rename or expiry change still
+settles. A throttled read or delivery proof keeps the shared cooldown, but holds
+the next check or retry only for the same session's Watch and, for a delivery,
+the same owed facts. Summaries and `watch_read` show the repository and run ID;
+the pins and the session binding stay on the server. Saved state is validated
+strictly. These are damage: missing or extra pins, a missing, malformed or other
+session's binding, a Continuous run setting, a malformed attempt, a missing
+check time, a failure count without its fixed reason or the reverse, an owed or
+settled match whose attempt, time, count or run differs from the cursor and
+check time, or a delivery reason its status is never written with. A damaged
+Watch is shown with the fixed read failure and claims no check time, match or
+outcome; only a match still owed keeps its status, with that same reason. It is
+never repaired into a delivery, while other Watches keep their checks. Resume
+proves the account only and compares the next check with the attempt the Watch
+last saw.
+
+Agent tools take any record with Actions run evidence, whatever its kind says,
+as a Watch of its row's session only while its binding names exactly that
+session. Otherwise `watch_read` neither lists nor shows it, and `watch_manage`
+neither proposes nor executes a change to it, a card issued earlier included: to
+every agent it is not found, and it is never offered to the session its binding
+names instead. The user's own detail, pause and removal stay available. Other
+damage to a Watch whose binding agrees leaves agent access as for any damaged
+Watch.
+
 ## Watch for replies
 
 When an approved Jira card has posted a comment, that comment's row offers
@@ -1282,8 +1365,10 @@ expiry or rewrite the delivery history; the sweep records expiry and drops
 unadmitted delivery. Hidden and deleted targets do not appear in these tools.
 The Personal Assistant itself cannot be a Watch target; it must name an eligible
 existing session when creating one. An ordinary session cannot read or manage
-enterprise-only Watches. Enterprise-derived creates, edits and resumes can
-target only sessions that require enterprise routing.
+enterprise-only Watches, and an Actions run Watch belongs to its row's session
+only while its private session binding agrees (see GitHub Actions runs).
+Enterprise-derived creates, edits and resumes can target only sessions that
+require enterprise routing.
 
 `watch_manage` proposes one create, edit, pause, resume or removal per call. A
 create without a target uses the calling session. An operation on an existing
@@ -1372,8 +1457,15 @@ and reads the comment list for the baseline
 account and reads the repository's node ID before proposing, pins the route,
 account and that node ID, and at execution accepts only them and scans the open
 pull requests, owing the requests pending then
-([GitHub review requests](#github-review-requests)). A review request Watch
-change executes only the approval record as it was authorized: its caller
+([GitHub review requests](#github-review-requests)). An Actions run create names
+`source: "githubActionsRun"` with exactly one of `url` (the run's link as GitHub
+shows it) or `repo` and `runId`, and `frequency: "once"`, no start: a run
+already completed always counts. It proves the account and reads the run before
+proposing, pins the route, account, run node ID and repository ID and node ID,
+and at execution accepts only them and reads the run again, owing it at once if
+it has completed ([GitHub Actions runs](#github-actions-runs)). An edit of an
+Actions run Watch can never make it Continuous. A review request or Actions run
+Watch change executes only the approval record as it was authorized: its caller
 session, kind, executing status, card and private context, compared before any
 read and at every guard ([Approvals](approvals.md)). An edit or resume also
 needs the Watch's definition to be the one the proposal reviewed, kept privately
