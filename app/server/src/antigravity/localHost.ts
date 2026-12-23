@@ -28,8 +28,7 @@ async function waitUntil(check: () => boolean, ms: number) {
 }
 
 /** Observes the leader without reading ACP pipes. Only the owner reads those. */
-function trackChild(child: ChildProcess, capture: boolean) {
-  const pgid = child.pid;
+function trackChild(child: ChildProcess, pgid: number, capture: boolean) {
   let leaderDone = false;
   let groupGone = false;
   let failed = false;
@@ -39,7 +38,7 @@ function trackChild(child: ChildProcess, capture: boolean) {
   const done = new Promise<boolean>((resolve) => (settle = resolve));
 
   function signalGroup(signal: NodeJS.Signals | 0) {
-    if (pgid === undefined || groupGone) return;
+    if (groupGone) return;
     try {
       process.kill(-pgid, signal);
     } catch (error) {
@@ -59,7 +58,7 @@ function trackChild(child: ChildProcess, capture: boolean) {
     if (!stopping) {
       stopping = true;
       void (async () => {
-        if (!leaderDone && pgid !== undefined) {
+        if (!leaderDone) {
           signalGroup("SIGTERM");
           await waitUntil(() => leaderDone || groupGone, TERM_GRACE_MS);
         }
@@ -67,7 +66,7 @@ function trackChild(child: ChildProcess, capture: boolean) {
         killRemaining();
         const quiet = await waitUntil(() => {
           if (leaderDone) signalGroup(0);
-          return leaderDone && (pgid === undefined || groupGone);
+          return leaderDone && groupGone;
         }, SETTLE_MS);
         const drained =
           !capture ||
@@ -91,10 +90,7 @@ function trackChild(child: ChildProcess, capture: boolean) {
     void stop();
   }
 
-  child.on("error", () => {
-    if (pgid === undefined) leaderDone = true; // Confirmed spawn failure.
-    fail();
-  });
+  child.on("error", fail);
   child.once("exit", () => {
     leaderDone = true;
     // Don't wait out the TERM grace once the leader has exited.
@@ -209,7 +205,14 @@ export function createLocalAntigravityHost({
       } catch {
         throw new Error("Antigravity local child could not be launched.");
       }
-      const run = trackChild(child, capture);
+      const pgid = child.pid;
+      if (!pgid) {
+        // Node assigns pid synchronously on success. A failed spawn queues an
+        // error but may return before creating any stdio. No child to track.
+        child.once("error", () => undefined);
+        throw new Error("Antigravity local child could not be launched.");
+      }
+      const run = trackChild(child, pgid, capture);
       active = run;
       void run.done.then((quiet) => {
         if (!quiet) fenced = true;

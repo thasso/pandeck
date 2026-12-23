@@ -1,3 +1,4 @@
+import { ChildProcess, spawn } from "node:child_process";
 import {
   chmodSync,
   closeSync,
@@ -22,7 +23,12 @@ import { expect, test, type TestContext, vi } from "vitest";
 import type { AccountSlot } from "./accountHost.ts";
 import { createAntigravityAccounts } from "./accounts.ts";
 import { createLocalAntigravityHost } from "./localHost.ts";
-import { antigravityCommand } from "./profile.ts";
+import { antigravityCommand, bindAntigravityProfile } from "./profile.ts";
+
+vi.mock("node:child_process", async (load) => {
+  const childProcess = await load<typeof import("node:child_process")>();
+  return { ...childProcess, spawn: vi.fn(childProcess.spawn) };
+});
 
 vi.mock("node:tty", async (load) => {
   const tty = await load<typeof import("node:tty")>();
@@ -405,6 +411,58 @@ test("reports signed-out, malformed, and missing-child failures without leaking 
   ).rejects.toThrow("was aborted");
   expect(c.trace()).toEqual([invocation(c.slot, statusArgv)]);
 });
+
+test.for(["capture", "ACP"])(
+  "%s spawn failure without PID or pipes is quiet and does not fence the slot",
+  async (mode, { onTestFinished }) => {
+    const { slot } = rig(onTestFinished).fixture("alpha");
+    const profile = bindAntigravityProfile({
+      profileKey: "synthetic-key",
+      home: slot.home,
+      cli: slot.cli,
+    });
+    const open = () =>
+      profile.open({ ...openOptions, cwd: slot.workspace }, slot.launch);
+    // Node returns before assigning pid/stdio on EMFILE. The only events
+    // are the asynchronous spawn error and then close, not exit.
+    const partial = new ChildProcess();
+    const closed = new Promise<void>((resolve) =>
+      partial.once("close", resolve),
+    );
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      process.nextTick(() => {
+        partial.emit(
+          "error",
+          Object.assign(new Error("synthetic-private-diagnostic"), {
+            code: "EMFILE",
+          }),
+        );
+        partial.emit("close", -24, null);
+      });
+      return partial;
+    });
+    if (mode === "capture") {
+      await expect(slot.exec(statusSpec(slot))).rejects.toThrow(
+        /^Antigravity local child could not be launched\.$/,
+      );
+    } else {
+      await expect(open()).rejects.toThrow(
+        /^Antigravity ACP child could not be launched\.$/,
+      );
+    }
+    await closed;
+    expect(await slot.confirmQuiet(quietLimits())).toBe(true);
+    if (mode === "capture") {
+      await expect(slot.exec(statusSpec(slot))).resolves.toMatchObject({
+        exitCode: 0,
+      });
+    } else {
+      const session = await open();
+      await session.dispose();
+    }
+    expect(await slot.confirmQuiet(quietLimits())).toBe(true);
+  },
+);
 
 test("captures both pipes at the cap and rejects a plausible quota prefix followed by overflow on either pipe", async ({
   onTestFinished,
