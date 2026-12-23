@@ -32,6 +32,16 @@ describe("promptHistoryOf", () => {
       ]),
     ).toEqual(["first", "again", "spoken"]);
   });
+
+  it("escapes a leading slash that was text, and keeps a skill's", () => {
+    expect(
+      promptHistoryOf([
+        say("user", "/commit"),
+        say("user", "/review the parser", { skillCommand: "review" }),
+        say("user", "//two"),
+      ]),
+    ).toEqual(["//commit", "/review the parser", "///two"]);
+  });
 });
 
 describe("suggestibleReplyId", () => {

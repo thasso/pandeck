@@ -90,6 +90,23 @@ test("the helper reads visible turns and keeps the end of a long reply", () => {
   assert.ok(transcript.text.length < 2_200);
 });
 
+test("a prompt the transcript hides is not sent as the user's words", () => {
+  writeLog(
+    message("user", "u1", "fix the redirect"),
+    message("assistant", "a1", "Fixed."),
+    { ...message("user", "u2", "Hand over to the next engine"), hidden: true },
+    message("assistant", "a2", "Should I push it?"),
+  );
+  assert.equal(
+    suggestionTranscript(sessionId)?.text,
+    [
+      "User:\nfix the redirect",
+      "Assistant:\nFixed.",
+      "Assistant:\nShould I push it?",
+    ].join("\n\n---\n\n"),
+  );
+});
+
 test("nothing is suggested unless an assistant reply is last", async () => {
   assert.equal(await suggestPrompt(sessionId, settings), null);
   writeLog(message("assistant", "a1", "Done."), message("user", "u1", "Hi"));

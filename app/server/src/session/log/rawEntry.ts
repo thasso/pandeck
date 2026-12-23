@@ -64,6 +64,8 @@ export type UserRawEntry = RawEntryBase & {
   delivery?: PromptDelivery;
   /** Sanitized card for a delivered peer prompt; rendered instead of the envelope content. */
   peerPrompt?: PeerPromptCard;
+  /** The skill this prompt invoked by its `/<name>` line, which `content` keeps. */
+  skillCommand?: string;
   content: AgentContentBlock[];
   /** The submitting client's idempotency token; used to dedupe re-submits. Server-only. */
   clientRequestId?: string;

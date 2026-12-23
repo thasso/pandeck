@@ -1028,7 +1028,21 @@ export const Composer = memo(function Composer({
   const inert = inertPlaceholder !== undefined;
   const disabled = disabledProp || inert;
   const hideRuntimeControls = hideRuntimeControlsProp || inert;
-  const [text, setText, textKey] = useBrowserDraft(draftStorageKey);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const [draftText, setDraftText, textKey] = useBrowserDraft(draftStorageKey);
+  // `text` is what the field shows: the draft, or a prompt recalled over it.
+  const {
+    text,
+    setText,
+    recalling,
+    onArrowKey: onHistoryKey,
+  } = usePromptHistory({
+    source: promptHistory,
+    draft: draftText,
+    draftKey: textKey,
+    setDraft: setDraftText,
+    field: ref,
+  });
   const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
   // Deliberately independent from `text`: leaving comment mode must restore the
   // prompt byte-for-byte, including whitespace the user has not sent yet.
@@ -1091,7 +1105,6 @@ export const Composer = memo(function Composer({
   const [isFocused, setIsFocused] = useState(false);
   const [composerPinnedOpen, setComposerPinnedOpen] = useState(false);
   const composerRef = useRef<HTMLDivElement>(null);
-  const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const attachmentsRef = useRef<AttachmentDraft[]>([]);
   /** Caret at the moment dictation started; the collapse clears the live selection. */
@@ -1202,8 +1215,9 @@ export const Composer = memo(function Composer({
   const onInsertedRef = useRef(onInserted);
   onInsertedRef.current = onInserted;
   const insertToken = insert?.token ?? null;
-  const textRef = useRef(text);
-  textRef.current = text;
+  // The draft, not a prompt recalled over it: the text joins what was typed.
+  const textRef = useRef(draftText);
+  textRef.current = draftText;
   const appliedInsertRef = useRef<number | null>(null);
   const insertedRef = useRef<{ token: number; text: string } | null>(null);
   useEffect(() => {
@@ -1225,13 +1239,6 @@ export const Composer = memo(function Composer({
     onInsertedRef.current?.(inserted.token);
   }, [text, textKey, draftStorageKey]);
 
-  const { recalling, onArrowKey: onHistoryKey } = usePromptHistory({
-    source: promptHistory,
-    text,
-    textKey,
-    setText,
-    field: ref,
-  });
   const { suggestion, dismiss: dismissSuggestion } = usePromptSuggestion(
     suggestionTarget,
     text === "" &&

@@ -16,9 +16,10 @@ is ever sent by accepting it, and typed text is never replaced.
   which Pandeck closes an ordinary turn's Claude process. Using it would keep
   processes open after every turn, and would serve Claude sessions only.
 - **What it reads.** At most 24 records and 6,000 characters from the end of the
-  session's log, without tool traffic, thinking or `<memory>` blocks. A long
-  message keeps its end, where the question is. An enterprise-only session is
-  read only by an enterprise account.
+  session's log, without tool traffic, thinking, `<memory>` blocks or the
+  prompts the transcript hides (a host's handoff is not the user's words). A
+  long message keeps its end, where the question is. An enterprise-only session
+  is read only by an enterprise account.
 - **What it costs.** One short call per reply, on the model set under Settings →
   Prompt help, recorded as `prompt_suggestion` usage. The browser asks
   (`POST /api/prompt/suggest`) only for the chat on screen, with an empty field,
@@ -54,6 +55,10 @@ Arrow Up and Down in the composer walk the user's own prompts in this session
   wrapped lines as drawn. With a modifier, a selection or an open IME
   composition the key stays the field's. The slash menu keeps its arrows, except
   over a recalled `/command`.
-- The unsent draft comes back past the newest prompt. Editing a recalled prompt
-  makes that the draft.
+- A recalled prompt only covers the unsent draft, which stays stored and comes
+  back past the newest prompt, after a reload or on returning to the session.
+  Editing or sending the recalled prompt ends the recall and replaces the draft.
+- Recalling and sending does the same thing again. A prompt starting with `/`
+  that invoked no skill (`skillCommand` on the message) comes back escaped, as
+  `//…`, so it is sent as text and never runs a command.
 - Reaching the oldest loaded prompt loads an older part of the transcript.

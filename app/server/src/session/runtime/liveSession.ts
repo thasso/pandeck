@@ -1444,6 +1444,9 @@ export class LiveRuntimeSession {
       ...(options.hidden ? { hidden: true } : {}),
       ...(delivery ? { delivery } : {}),
       ...(options.peerPrompt ? { peerPrompt: options.peerPrompt } : {}),
+      ...(options.skillInvocation
+        ? { skillCommand: options.skillInvocation.name }
+        : {}),
       ...(options.peerMessageIds && options.peerMessageIds.length > 0
         ? { peerMessageIds: options.peerMessageIds }
         : {}),

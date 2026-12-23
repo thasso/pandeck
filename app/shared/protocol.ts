@@ -5269,6 +5269,11 @@ export interface DisplayMessage {
   createdAt?: string;
   /** Provenance for user-role turns; absent/undefined means a human prompt. */
   promptOrigin?: PromptOrigin;
+  /**
+   * The skill a user prompt invoked by its `/<name>` line. Without it a leading
+   * slash is text the user escaped or that named no command.
+   */
+  skillCommand?: string;
   /** How a user prompt sent during a running turn reached the model. */
   promptDelivery?: PromptDelivery;
   /** Stable pi session entry to fork before (used for user-prompt retry/edit forks). */

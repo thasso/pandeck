@@ -68,12 +68,10 @@ export function suggestionTranscript(
   const lines: string[] = [];
   let replyId: string | undefined;
   let budget = TRANSCRIPT_MAX_CHARS;
-  const records = readSessionTailWithin(
-    logPath,
-    TAIL_MAX_BYTES,
-    RECORD_LIMIT,
-    includeOptions({}),
-  );
+  const records = readSessionTailWithin(logPath, TAIL_MAX_BYTES, RECORD_LIMIT, {
+    ...includeOptions({}),
+    excludeHidden: true,
+  });
   for (const record of records.reverse()) {
     if (record.role === "tool") continue;
     const text = visibleText(record.text);

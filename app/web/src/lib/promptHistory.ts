@@ -4,7 +4,8 @@ import { VOICE_REPLY_HINT } from "./conversationText.ts";
 /**
  * The prompts the user typed in this transcript, oldest first, as the composer's
  * arrow keys walk them: never a peer's, a schedule's or the system's, and a
- * prompt sent twice in a row once.
+ * prompt sent twice in a row once. Each is what sends the same thing again: a
+ * leading slash that invoked nothing is escaped, or it would now run a command.
  */
 export function promptHistoryOf(messages: readonly DisplayMessage[]): string[] {
   const prompts: string[] = [];
@@ -17,6 +18,7 @@ export function promptHistoryOf(messages: readonly DisplayMessage[]): string[] {
       .trim();
     if (text.endsWith(VOICE_REPLY_HINT))
       text = text.slice(0, -VOICE_REPLY_HINT.length).trim();
+    if (text.startsWith("/") && !message.skillCommand) text = `/${text}`;
     if (text && text !== prompts.at(-1)) prompts.push(text);
   }
   return prompts;

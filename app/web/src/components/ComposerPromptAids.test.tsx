@@ -2,7 +2,9 @@
 import { act, type ComponentProps } from "react";
 import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DisplayMessage } from "@assistant/shared";
 import { persistentStore } from "../lib/persistentStore.ts";
+import { promptHistoryOf } from "../lib/promptHistory.ts";
 import { stubMatchMedia } from "../test/matchMedia.ts";
 import { mount } from "../test/mount.tsx";
 import { Composer } from "./Composer.tsx";
@@ -163,6 +165,84 @@ describe("prompt history", () => {
     expect(field.value).toBe("two");
     press(field, "ArrowDown");
     expect(field.value).toBe("two, edited");
+  });
+
+  it("keeps the stored draft while browsing, across a remount", async () => {
+    const view = compose({ promptHistory: history("one", "two") });
+    await view.render();
+    type(view.field(), "draft");
+    press(view.field(), "ArrowUp");
+    press(view.field(), "ArrowUp");
+    expect(view.field().value).toBe("one");
+    expect(persistentStore().getItem(DRAFTS[0])).toBe("draft");
+    act(() => root?.unmount());
+
+    const again = compose({ promptHistory: history("one", "two") });
+    await again.render();
+    expect(again.field().value).toBe("draft");
+    // An edited recall is a draft like any other.
+    press(again.field(), "ArrowUp");
+    type(again.field(), "two, edited");
+    act(() => root?.unmount());
+
+    const last = compose({ promptHistory: history("one", "two") });
+    await last.render();
+    expect(last.field().value).toBe("two, edited");
+  });
+
+  it("ends a recall on an edit, a send and a session switch", async () => {
+    const view = compose({ promptHistory: history("one", "two") });
+    await view.render();
+    const field = view.field();
+    type(field, "draft");
+    press(field, "ArrowUp");
+    type(field, "two!");
+    // The recalled text typed by hand is the user's own: Down has no draft to
+    // return to.
+    type(field, "two");
+    expect(press(field, "ArrowDown")).toBe(false);
+    expect(field.value).toBe("two");
+
+    press(field, "ArrowUp");
+    press(field, "Enter");
+    expect(field.value).toBe("");
+    type(field, "two");
+    expect(press(field, "ArrowDown")).toBe(false);
+
+    press(field, "ArrowUp");
+    press(field, "ArrowUp");
+    expect(field.value).toBe("one");
+    await view.render({ draftStorageKey: DRAFTS[1] });
+    expect(view.field().value).toBe("");
+    await view.render();
+    expect(view.field().value).toBe("two");
+  });
+
+  it("sends an escaped slash prompt again as text, not as its command", async () => {
+    const runSlashCommand = vi.fn();
+    const actions = { runSlashCommand } as unknown as ComposerProps["actions"];
+    const first = compose({ actions });
+    await first.render();
+    type(first.field(), "//commit");
+    press(first.field(), "Enter");
+    expect(first.onSend).toHaveBeenCalledWith("/commit", []);
+    act(() => root?.unmount());
+
+    const sent: DisplayMessage = {
+      id: "u1",
+      role: "user",
+      blocks: [{ kind: "text", text: "/commit" }],
+    };
+    const view = compose({
+      actions,
+      promptHistory: history(...promptHistoryOf([sent])),
+    });
+    await view.render();
+    press(view.field(), "ArrowUp");
+    expect(view.field().value).toBe("//commit");
+    press(view.field(), "Enter");
+    expect(view.onSend).toHaveBeenCalledWith("/commit", []);
+    expect(runSlashCommand).not.toHaveBeenCalled();
   });
 
   it("walks past a recalled slash command, whose menu stays shut", async () => {

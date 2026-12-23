@@ -2474,6 +2474,8 @@ type Action =
       text: string;
       /** File attachments, by reference: their previews are remembered apart. */
       images?: { name: string; mimeType: string; size: number; ref: string }[];
+      /** The skill the prompt invokes, as its durable entry will say. */
+      skillCommand?: string;
       sessionId?: string;
       canMoveSession?: boolean;
     }
@@ -2587,6 +2589,7 @@ function optimisticUserEcho(
   sessionId?: string,
   canMoveSession = false,
   attachments: readonly PromptAttachment[] = [],
+  skillCommand?: string,
 ): void {
   const trimmed = text.trim();
   const images = attachments
@@ -2603,6 +2606,7 @@ function optimisticUserEcho(
     clientRequestId,
     text: trimmed,
     ...(images.length ? { images } : {}),
+    ...(skillCommand !== undefined ? { skillCommand } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     canMoveSession,
   });
@@ -6616,6 +6620,7 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           ref: image.ref,
         })),
       ],
+      ...(action.skillCommand ? { skillCommand: action.skillCommand } : {}),
       ...(action.sessionId ? { optimisticSessionId: action.sessionId } : {}),
       ...(action.canMoveSession ? { optimisticCanMoveSession: true } : {}),
     };
@@ -10571,7 +10576,15 @@ export function useAssistant({
         const target = stateRef.current.session?.sessionId;
         if (target)
           dispatch({ kind: "clearSessionFailure", sessionId: target });
-        optimisticUserEcho(dispatch, clientRequestId, text, target, false);
+        optimisticUserEcho(
+          dispatch,
+          clientRequestId,
+          text,
+          target,
+          false,
+          [],
+          skill,
+        );
         send({ type: "prompt", text, skill, clientRequestId });
       },
       promptQueue: (command) => send(command),
