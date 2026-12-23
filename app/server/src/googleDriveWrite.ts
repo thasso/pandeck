@@ -20,7 +20,9 @@
  * initiation `fetch`. A refused or malformed initiation answer, or an abort
  * while it was awaited, writes nothing. Then `deps.beforeWrite()` marks the
  * item possibly written and the `PUT` leaves; from there every failure is
- * `unconfirmed`. Only a 200/201 whose answer names the right file succeeds.
+ * `unconfirmed`, and an abort rethrows its reason. Only a 200/201 whose
+ * answer names the right file succeeds; the upload body retires only after
+ * that answer is read or dropped (F-M1-1).
  *
  * Every refusal is a `DriveUploadRefusal` whose `message` is the local text
  * (it may name the file) and whose `edgeText` is its code's fixed text.
@@ -610,38 +612,45 @@ export async function applyDriveUpload(
   const signal = ctx.signal
     ? AbortSignal.any([ctx.signal, body.signal])
     : body.signal;
-  let res: Response;
+  // The body retires only once Drive's answer is read or dropped, on every
+  // path: retiring aborts `signal`, and with it the answer's stream, which
+  // fetch hands over on the headers alone.
   try {
-    // No `Authorization`: the session URI is the upload's own credential.
-    // `redirect: "error"`: under any other mode fetch tees the body to
-    // replay it, and the unread branch would buffer every byte sent.
-    res = await fetch(location, {
-      method: "PUT",
-      headers: {
-        "Content-Type": attachment.mediaType,
-        "Content-Length": String(body.contentLength),
-      },
-      body: body.stream,
-      duplex: "half",
-      redirect: "error",
-      signal,
-    } as RequestInit & { duplex: "half" });
-  } catch (err) {
-    if (ctx.signal?.aborted) throw err;
-    throw unconfirmed();
+    let res: Response;
+    try {
+      // No `Authorization`: the session URI is the upload's own credential.
+      // `redirect: "error"`: under any other mode fetch tees the body to
+      // replay it, and the unread branch would buffer every byte sent.
+      res = await fetch(location, {
+        method: "PUT",
+        headers: {
+          "Content-Type": attachment.mediaType,
+          "Content-Length": String(body.contentLength),
+        },
+        body: body.stream,
+        duplex: "half",
+        redirect: "error",
+        signal,
+      } as RequestInit & { duplex: "half" });
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      throw unconfirmed();
+    }
+    // An answer that came before the whole body was sent is no success.
+    if (body.state !== "completed") {
+      res.body?.cancel().catch(() => {});
+      throw unconfirmed();
+    }
+    if (res.status !== 200 && res.status !== 201) {
+      res.body?.cancel().catch(() => {});
+      throw unconfirmed(` (HTTP ${res.status})`);
+    }
+    const text = await boundedText(res, DRIVE_ANSWER_MAX_BYTES);
+    if (text === undefined && ctx.signal?.aborted) throw ctx.signal.reason;
+    const record = text === undefined ? undefined : recordOf(text, item);
+    if (!record) throw unconfirmed();
+    return record;
   } finally {
     body.retire();
   }
-  if (body.state !== "completed") {
-    res.body?.cancel().catch(() => {});
-    throw unconfirmed();
-  }
-  if (res.status !== 200 && res.status !== 201) {
-    res.body?.cancel().catch(() => {});
-    throw unconfirmed(` (HTTP ${res.status})`);
-  }
-  const text = await boundedText(res, DRIVE_ANSWER_MAX_BYTES);
-  const record = text === undefined ? undefined : recordOf(text, item);
-  if (!record) throw unconfirmed();
-  return record;
 }
