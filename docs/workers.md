@@ -3184,10 +3184,13 @@ cannot nominate `Host`, `Content-Length` or `Transfer-Encoding` away. The next
 hop therefore ends each request where the relay did and never reads a body the
 relay forwarded as a further request. Request fields starting with `x-pandeck-`
 are reserved: every caller value is removed, regardless of case or repeats, and
-one `x-pandeck-relay-id` is added. Bodies still stream unchanged; no credential
-is added or removed. For the two Claude token hosts it intercepts, ADR-0006
-changes the target and `Host`; every other named host it decrypts goes directly
-to that host ("Interception" below).
+one `x-pandeck-relay-id` is added, plus, on a request for exactly `/mcp` only,
+one `x-pandeck-relay-port` with the relay's loopback port, from which the edge
+builds a `/mcp` upload address (Task-1470, "`/mcp` transfers"). The relay's own
+observations record a `/mcp-transfer/<id>` path as `/mcp-transfer`. Bodies still
+stream unchanged; no credential is added or removed. For the two Claude token
+hosts it intercepts, ADR-0006 changes the target and `Host`; every other named
+host it decrypts goes directly to that host ("Interception" below).
 
 - **Placeholder.** One literal, JWT-shaped because pi and Codex accept only
   that, pinned in `gatewayMachinePool.test.ts`:
@@ -3679,9 +3682,10 @@ writes no answer, no second record and contacts no upstream.
   (the route's upstream, `""` when none matched), `method`, `path` (pathname
   only, cut to 200 characters) and `pathKey` (on a token-route machine request
   the matched listed template, else the pathname), both without query or
-  fragment text; `status` (what the client was answered, `null` if none);
-  `outcome` and `reason`; `account` (the registry name, set only once the lease
-  is the client's own or the pool picked it); `session` (the first 12 hex of the
+  fragment text, and a `/mcp-transfer/<id>` path always `/mcp-transfer`;
+  `status` (what the client was answered, `null` if none); `outcome` and
+  `reason`; `account` (the registry name, set only once the lease is the
+  client's own or the pool picked it); `session` (the first 12 hex of the
   session key's SHA-256, provider routes only); `clientCredential` (`none`,
   `placeholder`, `lease`, `mcp-token` or `other`, from `authorization`,
   `x-api-key` and `proxy-authorization`, every repeat, the most sensitive
@@ -3940,9 +3944,11 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
   never reaches the call's `ctx.signal`, because the stateless handler cannot
   connect that separate `notifications/cancelled` POST to the call. So after a
   timeout or interrupt, reconcile only after that window: wait 60 s before
-  reading the issues or retrying. `confluence_mutate_page` shares this
-  limitation (below). Pandeck in client mode calls both in two phases instead,
-  behind its own approval card ("Gateway writes" under Client mode).
+  reading the issues or retrying, 150 s if the call uploaded files (its deadline
+  grows with the bytes, "`/mcp` transfers" below). `confluence_mutate_page`
+  shares this limitation (below). Pandeck in client mode calls both in two
+  phases instead, behind its own approval card ("Gateway writes" under Client
+  mode).
 - **Confluence reads** (Task-1439). `confluence_search`, `confluence_get_page`
   and `confluence_lookup` run the same read path as the local tools
   (`confluenceRead.ts` with `atlassian/confluenceClient.ts` beside
@@ -4586,6 +4592,77 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
   another answers the `isError` text "This tool is turned off for /mcp on the
   gateway page." before its arguments and any credential read (Task-1551, "Tool
   exposure policy" below).
+- **`/mcp` transfers** (Task-1470 PR1; `gatewayTools/gatewayUploadBegin.ts`,
+  `mcpTransfers.ts`, `declaredUploads.ts`, the store in `uploads.ts`). A harness
+  attaches files from its own machine to `jira_mutate_issue` and
+  `confluence_mutate_page` (user guide: [gateway-mcp.md](gateway-mcp.md) "Upload
+  files from your machine").
+  - **Begin.** `gateway_upload_begin` is `mcpOnly`, read-hinted (staging bytes
+    on the gateway writes no product; consent rests on the write's prompt) and
+    reads no credential. It sits outside the exposure policy: the host lists and
+    admits it only while a tool with `uploadRefs` passes the caller's policy
+    and, direct, its grant's scopes. `files` holds 1 to 10 entries of
+    `{fileName, size, sha256, mimeType?}`: a canonical name (1-255 characters,
+    its own trim, no control character, `/` or `\`), sizes totalling at most
+    104,857,600 bytes, lowercase hex SHA-256, an unverified MIME hint. A failure
+    is a `tool_error` naming the file and rule; nothing is reserved. Success
+    opens one upload in an unconnected store scope keyed by the user and the
+    binding (the relay's client, or the direct grant), takes the process's one
+    file permit (else the busy text) and answers per file
+    `{sourceUploadRef, put: {method: "PUT", url, command}}` with
+    `expiresInSeconds: 120`. The URL is `<origin>/mcp-transfer/<id>` with a
+    random non-secret id; the origin is the relay's `http://127.0.0.1:<port>`
+    (the relay's `x-pandeck-relay-port` on an exact `/mcp` request, validated as
+    1-65535) or the page's `publicOrigin`. Without the header a relay begin
+    answers "Uploading through this relay needs a newer relay; nothing was
+    uploaded." The secret (`pgt_` and 43 base64url characters) appears once,
+    only inside `command`:
+    `printf 'Authorization: Bearer %s\n' '<secret>' | curl -q -fsS --max-redirs 0 -H @- -T <local file> '<url>'`.
+    The edge keeps its hash. An answer the edge never flushed discards the
+    upload. The secret may sit in the agent's transcript and its own shell's
+    argv on its machine (at most 120 s, one use), never in `curl`'s argv, the
+    URL or a gateway log; a direct address is bearer-only.
+  - **PUT.** The model port (relay path) and the page (direct path) route
+    `/mcp-transfer/` before `/mcp` and before any `Expect: 100-continue` answer,
+    through `EdgeTools.handleTransfer`. In order: no query (400), PUT only
+    (405), no `Origin` (403), exactly one `Authorization: Bearer` (401), a known
+    address within 120 s of its begin, then the same path (a relay address only
+    from the same client and user, a direct one only on the page) and the secret
+    compared in constant time (404 each, the same text), the upload still
+    admitted by the owner's current exposure (403), and framing: no
+    `Transfer-Encoding` and `Content-Length` exactly the declared size (400: "…
+    The address still works: fix the file path and run the same command again,
+    on its own, within 120 seconds of gateway_upload_begin."). Up to here
+    nothing is taken, so a framing refusal can be retried within the window.
+    Then the atomic take (one winner; a loser 404), `100 Continue` when asked,
+    and the body is piped into the stream; at the body's end the stream
+    completes only with exactly `size` bytes and the declared digest. The answer
+    is `200` "Received. …"; every answer carries `connection: close` and a fixed
+    text, reads no refused body and destroys the socket 1 s after a refusal that
+    did not finish. A request arriving later on that socket is not dispatched;
+    closed with the transfer: no handler, forwarder or `100 Continue`, and on a
+    socket whose transfer already answered it is destroyed at once.
+  - **Lifetimes.** Each stream must be taken within 120 s of the begin, hard and
+    per stream; a miss discards the whole upload. An upload idle 120 s (sliding
+    from the begin, each chunk and each finish) or unattached 600 s is
+    discarded, freeing the permit. A dropped connection or a body cut short
+    discards it too.
+  - **Write.** On `/mcp` an `uploadAttachment` item takes `sourceUploadRef`,
+    `fileName` (the begin's name; a rename is declared at begin), `size` and
+    `sha256` instead of `sourcePath` or `sourceAttachmentId`; Pandeck's schema
+    is unchanged. Before `execute` the host claims the refs in the caller's own
+    scope: all of one begin, each exactly once, with its begin metadata. Unknown
+    or foreign refs answer `TRANSFER_UNKNOWN` touching nothing; any other
+    mismatch answers `invalid_params` `TRANSFER_MISMATCH` and discards the
+    upload. The write then runs the shared apply over the claimed bytes, its
+    deadline `uploadApplyDeadlineMs(W)` ("Client-mode uploads" below), so wait
+    150 s after a timeout or interrupt. Confluence with `attachmentId` needs
+    `fileName` equal to that attachment's title. The result projects each item's
+    `fileName`, `size` and `sha256`; action keys (`jira:write`,
+    `confluence:write`) and hints are unchanged.
+  - **Logs.** The request log records every transfer request under path
+    `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
+    observations mask the same way), never the id; nothing logs the secret.
 - **Tool exposure policy** (Task-1551, `gateway/toolExposure.ts`). Each user
   chooses per tool and channel, Pandeck (the client link's `tools.*` and
   `github.api`'s `tool`) and `/mcp`, whether a gateway tool is exposed, on the
@@ -5163,32 +5240,33 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
     items only in a prepare that declared `uploads` or an apply that names
     `uploadId`. Prepare rejects undeclared or unused sources, upload items with
     `sourcePath`, and calls over 100 MiB of upload work before reading
-    credentials. Jira refuses `/mcp` with "Uploading attachments isn't available
-    on this connection; nothing was written to Jira." A two-phase Jira call
-    lacking its upload context reads "Uploading attachments to Jira is not
-    available through this gateway yet; nothing was written to Jira." Both gates
-    precede credentials. On Confluence `/mcp` an upload is refused with
-    "Uploading attachments isn't available on this connection yet; upload from a
-    Pandeck session in client mode instead. Nothing was written to Confluence."
-    (`MCP_UPLOAD_UNAVAILABLE`, Task-1441 P7b), and through `tools.call` with
+    credentials. On `/mcp` upload items name `sourceUploadRef` ("`/mcp`
+    transfers" below); a one-phase call that reaches either tool without the
+    claimed transfer is refused "Uploading attachments isn't available on this
+    connection; nothing was written to Jira." (or "… to Confluence.",
+    `MCP_UPLOAD_UNAVAILABLE`). A two-phase Jira call lacking its upload context
+    reads "Uploading attachments to Jira is not available through this gateway
+    yet; nothing was written to Jira.", and Confluence through `tools.call`
     "Uploading attachments is not available through this gateway yet; nothing
-    was written to Confluence." The apply consumes the sealed upload
-    synchronously, before its deadline starts: every upload item must name a
-    sealed stream with its exact size and digest, the items' total must be the
-    open's W, and every stream must be used; otherwise the upload is discarded
-    and the apply refused (`invalid_params`) with nothing written. The shared
-    apply reads its bytes from the upload (`stagedBytes`), and an item whose
-    bytes are missing or differ fails "The gateway did not receive the file for
-    this upload; nothing was written." or "The file received for this item does
-    not match the approved one; nothing was written for it."
+    was written to Confluence." Every gate precedes credentials. The apply
+    consumes the sealed upload synchronously, before its deadline starts: every
+    upload item must name a sealed stream with its exact size and digest, the
+    items' total must be the open's W, and every stream must be used; otherwise
+    the upload is discarded and the apply refused (`invalid_params`) with
+    nothing written. The shared apply reads its bytes from the upload
+    (`stagedBytes`), and an item whose bytes are missing or differ fails "The
+    gateway did not receive the file for this upload; nothing was written." or
+    "The file received for this item does not match the approved one; nothing
+    was written for it."
   - **Reservation and lifetime.** `uploads.open` reserves `2U + 2 MiB` (U the
     streams' bytes, so at most 202 MiB) from the process's one 210 MiB
     `FileBudget`, the one file downloads take, before any byte arrives; a held
     budget answers "The gateway is already transferring a file; try again when
     it finishes. Nothing was uploaded." and stores nothing. Each connection has
     its own scope, never named on the wire. A stream's buffer is allocated once,
-    at its first put, and every chunk is copied into it synchronously and
-    hashed. That is the put's only copy: the listener hands `uploads.put` its
+    at its first put, and every chunk is copied into it synchronously and hashed
+    (a `/mcp` transfer's scope is unconnected instead, "`/mcp` transfers"
+    below). That is the put's only copy: the listener hands `uploads.put` its
     chunk as the received frame slices (`bytePartsMethods`,
     `Payload.byteParts`), never joined, and the store keeps no slice; every
     other message's streams are joined once into buffers of their own. An upload
@@ -6433,8 +6511,17 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   `/api/logins/input`, for Claude's pasted code), the limit chosen from the
   method and path before a byte is read. Every answer carries
   `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
-  `nosniff` and `no-referrer`. The listener has the enrollment port's bounds (64
-  connections, 10 s handshake, 5 s headers, 10 s request, 10 s socket idle).
+  `nosniff` and `no-referrer`. The listener allows 64 connections, a 10 s
+  handshake, 5 s for headers and 10 s of socket inactivity. Each request's body
+  must also end within 5 s of its headers: a timer armed per request (so per
+  keep-alive message) destroys the socket, and a body-less request is complete
+  at once, so a slow reader of a GET is never cut. A client gets about 10 s for
+  headers and body together, a client that sends its headers fast 5 s for the
+  body. Only an admitted `/mcp-transfer/` PUT lifts that timer, up to the 300 s
+  request bound, which no other request reaches. An answer sent before its
+  request's body ended carries `Connection: close`, and the socket is destroyed
+  when the answer finishes unless the body has ended; `/mcp` and
+  `/mcp-transfer/` keep their 1 s grace, so a 413 stays readable.
   `/api/integrations/atlassian/set` takes 4 KiB (a valid credential exceeds 1
   KiB once JSON-escaped). While an `/api/integrations/*` route's adapter runs (a
   set: Atlassian's 15 s check, then the vault's 10 s write) its socket idles up

@@ -1,3 +1,5 @@
+<!-- instruction-budget: bytes=2560 reason="the upload address security rule (Task-1470) joins rules that all stay live" task=1470 date=2026-12-23 -->
+
 # Gateway UI listener
 
 Contract: `docs/workers.md` "The gateway's sign-in and UI".
@@ -10,6 +12,10 @@ Contract: `docs/workers.md` "The gateway's sign-in and UI".
   token. Apply the allow rule before sharing identity with the registry.
 - Every non-GET/HEAD needs `Origin` equal to `publicOrigin` and
   `x-gateway-ui: 1`; `/mcp` and `/oauth/{register,token}` refuse any `Origin`.
+- `/mcp-transfer/` refuses any `Origin` and needs no session; its secret is a
+  header, and neither it nor the path id is logged; it alone may extend a
+  request's body timer, after admission. A later request on its socket: not
+  dispatched; closed with the transfer.
 - Injected ports only: accounts and logins (`accounts.ts`), integration
   credentials (`integrations.ts`), clients and MCP tokens (`clients.ts`),
   requests (`requests.ts`), tool switches (`tools.ts`), Coder workspaces

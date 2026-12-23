@@ -378,3 +378,62 @@ applied. Each write tool's description says so too.
 
 The switches are configuration, not a security boundary. Every process on an
 enrolled machine runs as you and can reach both channels.
+
+## Upload files from your machine
+
+`jira_mutate_issue` and `confluence_mutate_page` can attach files that are on
+the harness's machine, over either way of connecting. The gateway never reads
+your disk: the harness sends each file to a one-time upload address first, then
+names it in the write.
+
+1. The agent calls `gateway_upload_begin` with each file's destination
+   `fileName`, `size` in bytes and lowercase hex `sha256`: 1 to 10 files, at
+   most 100 MiB in all.
+2. The answer gives each file a `sourceUploadRef` and a `put.command`:
+
+   ```sh
+   printf 'Authorization: Bearer %s\n' '<secret>' | curl -q -fsS --max-redirs 0 -H @- -T <local file> '<url>'
+   ```
+
+   The agent replaces `<local file>` with the file's path and runs each command
+   on its own, within 120 seconds of the begin. Each address takes one file
+   once, with exactly the declared size, and answers "Received."
+
+3. The agent calls the write tool once, with an `uploadAttachment` item per file
+   that names its `sourceUploadRef` and repeats its `fileName`, `size` and
+   `sha256`. The gateway checks the received bytes against them and writes
+   nothing on a mismatch. Unused uploads expire.
+
+`gateway_upload_begin` appears only while one of these write tools is on for
+`/mcp` (and, for a direct connection, ticked under **Connected apps**). The
+address works only on the way the begin came in: through the same relay, or
+directly on the gateway page. Turning the write off before a file is sent
+refuses that file.
+
+**Your approval.** The write's permission prompt shows each file's target, name,
+size and SHA-256; approve it only when they match what you meant to send.
+Sending bytes to the gateway writes nothing anywhere, so `gateway_upload_begin`
+is marked read-only. Whether the harness still asks about it depends on its
+mode: Claude Code asks for it in manual mode, as for any read tool.
+
+**Approve each command on its own.** The tool asks the agent to run each upload
+command alone, not chained with other commands. If it chains them, Claude Code
+may offer to stop asking for a broad pattern such as `printf *`. Decline: such a
+rule lets later commands run without your review. Each secret works only once
+either way.
+
+**Where the secret appears.** It is in the agent's transcript and, while the
+command runs, in the argv of the agent's own shell on that machine, for at most
+120 seconds and one use. It never appears in `curl`'s argv, in the URL or in
+gateway logs. A direct connection's address is bearer-only: whoever holds the
+secret within that window can send the file. A proxy between the harness and the
+gateway must not log the `Authorization` header.
+
+| What you see                                                                     | Cause                                                                                   | Fix                                                                             |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| "The file's length does not match the size declared … The address still works …" | The path points to another file, or the file was sent chunked or with a different size. | Fix the path and run the same command again, on its own, within 120 seconds.    |
+| "This upload address is not valid, already used or expired …"                    | The 120 seconds passed, the address was used, or the secret is wrong.                   | Call `gateway_upload_begin` again.                                              |
+| "Uploading through this relay needs a newer relay; nothing was uploaded."        | The machine's relay is older than the gateway.                                          | Update the relay ([deployment.md](deployment.md#gateway-client-units)).         |
+| "The gateway is already transferring a file …"                                   | The gateway moves one file at a time, and another upload or download is under way.      | Retry when it finishes, or after the other upload expires (at most 10 minutes). |
+| "The files named do not match the upload …"                                      | The write left out a `sourceUploadRef` or changed a file's name, size or SHA-256.       | Start again with `gateway_upload_begin`; the upload was discarded.              |
+| A write that uploaded files timed out or was interrupted                         | Interrupting does not stop the write on the gateway.                                    | Wait 150 seconds before reading the target or retrying.                         |
