@@ -359,7 +359,8 @@ test("a return to Claude resumes the earlier native session its account still ho
       sessionStore.get(id)?.providerSessionId,
       kept ? native : undefined,
     );
-    assert.equal(sessionStore.get(id)?.model, "opus");
+    // An exact version is what the session runs and stores.
+    assert.equal(sessionStore.get(id)?.model, "claude-opus-5-5");
     assert.equal(
       claudeSdkStore.get(id)?.toRecordMeta().providerSessionId,
       kept ? native : undefined,

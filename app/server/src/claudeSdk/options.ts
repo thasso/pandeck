@@ -12,6 +12,7 @@ import {
   hasNativeTools,
   type SessionMode,
   type ThinkingLevel,
+  isClaudeExactVersion,
 } from "@assistant/shared";
 import { MCP_SERVER_NAME } from "../mcp/names.ts";
 import {
@@ -651,14 +652,16 @@ function claudeQueryModel(
 
 /**
  * The pin a session's agent puts on `modelId`: its stored `pinnedModel` while
- * the session is still on the agent's alias, else none. The same rule as the
- * app's `sessionClaudePin`.
+ * the session is still on the agent's alias, else none. A session on an exact
+ * version is pinned by that version itself. The same rule as the app's
+ * `sessionClaudePin`.
  */
 export function claudeSessionPin(
   modelId: string,
   agent: SessionAgent | undefined,
 ): string | undefined {
   return agent?.pinnedModel &&
+    !isClaudeExactVersion(modelId) &&
     claudeSdkModelAlias(modelId) === claudeSdkModelAlias(agent.model)
     ? agent.pinnedModel
     : undefined;

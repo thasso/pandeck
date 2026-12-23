@@ -34,7 +34,7 @@ vi.mock("./harnesses/models.ts", async (importOriginal) => {
         {
           provider: "claude-sdk",
           id: "sonnet",
-          name: "Claude Sonnet",
+          name: "Sonnet",
           contextWindow: 200_000,
         } as ModelOption,
         {

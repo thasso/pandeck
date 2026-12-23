@@ -64,7 +64,7 @@ const models: AccountModelOption[] = [
   {
     provider: "claude-sdk",
     id: "opus",
-    name: "Claude Opus",
+    name: "Opus",
     reasoning: true,
     supportedThinkingLevels: ["low", "medium", "high", "xhigh"],
     contextWindow: 200_000,
@@ -359,7 +359,7 @@ function selectOpus() {
     ...document.querySelectorAll<HTMLElement>('[role="option"]'),
   ].find(
     (node) =>
-      node.textContent?.includes("Claude Opus") &&
+      node.textContent?.includes("Opus") &&
       node.closest("[cmdk-group]")?.textContent?.includes("Personal Claude"),
   );
   expect(option).toBeDefined();

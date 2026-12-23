@@ -176,7 +176,7 @@ test("an explicit Claude pin whose listing lacks the model refuses without a ses
     assert.ok("refusal" in admission);
     assert.equal(
       admission.refusal.message,
-      "Private can't run Claude Haiku. Refresh the model list or sign in again to retry.",
+      "Private can't run Haiku. Refresh the model list or sign in again to retry.",
     );
     assert.equal(vi.mocked(pickAccount).mock.calls.length, 0);
     // The model the session would be created with is checked again on the
@@ -185,7 +185,7 @@ test("an explicit Claude pin whose listing lacks the model refuses without a ses
     assert.ok("refusal" in prepared && !("create" in prepared));
     assert.equal(
       prepared.refusal.message,
-      "Private can't run Claude Haiku. Refresh the model list or sign in again to retry.",
+      "Private can't run Haiku. Refresh the model list or sign in again to retry.",
     );
     assert.deepEqual(
       await engine.account({ ...entitledSend, credentialProfileId: teamId }),
@@ -211,7 +211,11 @@ test("another spelling or an older id of an unlisted model refuses the same way,
   const { privateId, teamId } = entitlementFixture();
   try {
     const engine = firstSendEngine("claude-sdk");
-    for (const modelId of ["HAIKU", "claude-haiku-4-5"]) {
+    for (const [modelId, name] of [
+      ["HAIKU", "Haiku"],
+      // An exact version is judged, and named, as itself.
+      ["claude-haiku-4-5", "Haiku-4.5"],
+    ] as const) {
       const send = { ...entitledSend, modelId };
       const admission = await engine.account({
         ...send,
@@ -220,16 +224,23 @@ test("another spelling or an older id of an unlisted model refuses the same way,
       assert.ok("refusal" in admission, `${modelId} pinned to Private`);
       assert.equal(
         admission.refusal.message,
-        "Private can't run Claude Haiku. Refresh the model list or sign in again to retry.",
+        `Private can't run ${name}. Refresh the model list or sign in again to retry.`,
       );
       const prepared = await engine.prepare(send, privateId);
       assert.ok(
         "refusal" in prepared && !("create" in prepared),
         `${modelId} creates no session on Private`,
       );
+      // Team lists Haiku's current version, not 4.5.
       assert.deepEqual(
         await engine.account({ ...send, credentialProfileId: teamId }),
-        { profileId: teamId },
+        modelId === "HAIKU"
+          ? { profileId: teamId }
+          : {
+              refusal: {
+                message: `Team can't run ${name}. Refresh the model list or sign in again to retry.`,
+              },
+            },
       );
     }
     assert.equal(vi.mocked(pickAccount).mock.calls.length, 0);
@@ -286,7 +297,7 @@ test("Automatic with every Claude account lacking the model names the model", as
   assert.ok("refusal" in admission);
   assert.equal(
     admission.refusal.message,
-    "No Claude account can run Claude Haiku. Refresh the model list or sign in again to retry.",
+    "No Claude account can run Haiku. Refresh the model list or sign in again to retry.",
   );
 });
 
@@ -309,13 +320,13 @@ test.each(MYTHOS_LESS_READS)(
       assert.ok("refusal" in admission);
       assert.equal(
         admission.refusal.message,
-        "Mythos-less can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+        "Mythos-less can't run Mythos. Refresh the model list or sign in again to retry.",
       );
       const prepared = await engine.prepare(mythos, only.id);
       assert.ok("refusal" in prepared && !("create" in prepared));
       assert.equal(
         prepared.refusal.message,
-        "Mythos-less can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+        "Mythos-less can't run Mythos. Refresh the model list or sign in again to retry.",
       );
       for (const modelId of ["opus", "sonnet", "haiku", "fable"])
         assert.deepEqual(
@@ -331,7 +342,7 @@ test.each(MYTHOS_LESS_READS)(
   },
 );
 
-test("an Automatic mythos first send no account can run names Claude Mythos", async () => {
+test("an Automatic mythos first send no account can run names Mythos", async () => {
   vi.mocked(pickAccount).mockResolvedValue({
     profileId: null,
     degraded: "model-unavailable",
@@ -343,7 +354,7 @@ test("an Automatic mythos first send no account can run names Claude Mythos", as
   assert.ok("refusal" in admission);
   assert.equal(
     admission.refusal.message,
-    "No Claude account can run Claude Mythos. Refresh the model list or sign in again to retry.",
+    "No Claude account can run Mythos. Refresh the model list or sign in again to retry.",
   );
 });
 

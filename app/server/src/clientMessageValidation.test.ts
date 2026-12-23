@@ -415,7 +415,7 @@ test("writeSettings takes 1-64 path-addressed app value writes (Task-1657)", () 
   };
   const WINDOWS = "models.compactionWindows";
   const PEERS = "peerSpawnRuntimes";
-  const ENTRIES = `${WINDOWS}, skills, ${PEERS}`;
+  const ENTRIES = `${WINDOWS}, claudeSdk.aliasVersions, skills, ${PEERS}`;
   for (const writes of [
     [{ path: "models.hidden", value: [] }],
     [

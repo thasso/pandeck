@@ -168,7 +168,7 @@ describe("the Claude SDK handover", () => {
     const opus: ModelOption = {
       provider: "claude-sdk",
       id: "opus",
-      name: "Claude Opus",
+      name: "Opus",
       reasoning: true,
       contextWindow: 200_000,
     };

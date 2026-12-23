@@ -80,7 +80,7 @@ afterEach(() => {
 const sonnet: ModelOption = {
   provider: "claude-sdk",
   id: "sonnet",
-  name: "Claude Sonnet",
+  name: "Sonnet",
   reasoning: true,
   supportedThinkingLevels: ["off", "low", "medium", "high"],
   contextWindow: 200_000,

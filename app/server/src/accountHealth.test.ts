@@ -655,7 +655,7 @@ it("a local-policy refusal is never health evidence, whatever its kind or text",
       runId,
       failure,
       errorMessage:
-        "usage limit 401 account can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+        "usage limit 401 account can't run Mythos. Refresh the model list or sign in again to retry.",
       origin: undefined,
       at: 1,
     });

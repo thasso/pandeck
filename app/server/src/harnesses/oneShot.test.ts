@@ -337,7 +337,7 @@ test("a pinned Claude one-shot on an account whose listing lacks the model never
       assert.equal(err.name, "ModelUnavailableOnAccountError");
       assert.equal(
         err.message,
-        "Private can't run Claude Haiku. Refresh the model list or sign in again to retry.",
+        "Private can't run Haiku. Refresh the model list or sign in again to retry.",
       );
       return true;
     });
@@ -415,7 +415,7 @@ test.each(MYTHOS_LESS_READS)(
           assert.equal(err.name, "ModelUnavailableOnAccountError");
           assert.equal(
             err.message,
-            "Private can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+            "Private can't run Mythos. Refresh the model list or sign in again to retry.",
           );
           return true;
         },
@@ -1663,11 +1663,11 @@ test("AC13: with the switch off the engines get exactly today's inputs", async (
   vi.mocked(runClaudeSdkOneShot).mockResolvedValue({ text: "ok", usage: {} });
   vi.mocked(runPiOneShot).mockResolvedValue({ text: "ok", usage: {} });
   await runOneShot(
-    request({ model: { provider: "claude-sdk", modelId: "s" } }),
+    request({ model: { provider: "claude-sdk", modelId: "sonnet" } }),
   );
   await runOneShot(request());
   assert.deepEqual(vi.mocked(runClaudeSdkOneShot).mock.calls[0]?.[0], {
-    modelId: "s",
+    modelId: "sonnet",
     sdkModelId: "claude-sonnet-5-6",
     thinkingLevel: "low",
     credentialProfileId: "profile-1",

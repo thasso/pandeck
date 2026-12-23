@@ -229,7 +229,7 @@ test("a pin whose account's known listing lacks the model refuses and never spen
       assert.ok(err instanceof ModelUnavailableOnAccountError);
       assert.equal(
         err.message,
-        "Private can't run Claude Haiku. Refresh the model list or sign in again to retry.",
+        "Private can't run Haiku. Refresh the model list or sign in again to retry.",
       );
       return true;
     });
@@ -305,7 +305,7 @@ test.each(MYTHOS_LESS_READS)(
         assert.ok(err instanceof ModelUnavailableOnAccountError);
         assert.equal(
           err.message,
-          "Mythos-less can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+          "Mythos-less can't run Mythos. Refresh the model list or sign in again to retry.",
         );
         return true;
       });
@@ -333,7 +333,7 @@ test("an unpinned mythos slot with no Claude account able to run it says so", as
       assert.ok(err instanceof ModelUnavailableOnAccountError);
       assert.equal(
         err.message,
-        "No Claude account can run Claude Mythos. Refresh the model list or sign in again to retry.",
+        "No Claude account can run Mythos. Refresh the model list or sign in again to retry.",
       );
       return true;
     },
@@ -351,7 +351,7 @@ test("an unpinned slot whose every account lacks the model says so", async () =>
       assert.ok(err instanceof ModelUnavailableOnAccountError);
       assert.equal(
         err.message,
-        "No Claude account can run Claude Haiku. Refresh the model list or sign in again to retry.",
+        "No Claude account can run Haiku. Refresh the model list or sign in again to retry.",
       );
       return true;
     },

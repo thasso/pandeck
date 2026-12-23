@@ -16,7 +16,7 @@ const option = (
 ): AccountModelOption => ({
   provider: "claude-sdk",
   id: "opus",
-  name: "Claude Opus",
+  name: "Opus",
   reasoning: true,
   supportedThinkingLevels: ["low", "medium", "high", "xhigh"],
   contextWindow: 200_000,
@@ -76,7 +76,7 @@ test.each([
   [
     "a withdrawn model",
     row({ modelId: "opus" }),
-    [option({ id: "sonnet", name: "Claude Sonnet" })],
+    [option({ id: "sonnet", name: "Sonnet" })],
     /no longer offers claude-sdk\/opus/i,
   ],
   [

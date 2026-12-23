@@ -268,7 +268,7 @@ test("Claude acquisition, configure, prompt, native fork and failed fork compens
   await oracle(
     "Claude.setModel before the first prompt",
     async () => {
-      await parent.setModel("claude-opus-4-6");
+      await parent.setModel("opus");
       await parent.setThinkingLevel("high");
     },
     {
@@ -354,13 +354,9 @@ test("Claude account transfer, model/reasoning selection and failed prompt use p
   const to = account();
   const live = await freshClaude(from);
   ensureRuntimeSessionWithRuntime(sessionRuntime, live);
-  await oracle(
-    "Claude.setModel unlocked",
-    () => live.setModel("claude-opus-4-6"),
-    {
-      equal: "selection changes on a deliberately unlisted empty conversation",
-    },
-  );
+  await oracle("Claude.setModel unlocked", () => live.setModel("opus"), {
+    equal: "selection changes on a deliberately unlisted empty conversation",
+  });
   assert.equal(live.modelSelection().model?.id, "opus");
   await oracle(
     "Claude.setThinkingLevel unlocked",
@@ -378,11 +374,9 @@ test("Claude account transfer, model/reasoning selection and failed prompt use p
   assert.equal(live.credentialProfileId, to);
   assert.equal(sessionStore.get(live.id)?.credentialProfileId, to);
   assert.equal(existsSync(sourceFile), false);
-  await oracle(
-    "Claude.setModel between turns",
-    () => live.setModel("claude-sonnet-4-6"),
-    { changed: [live.id] },
-  );
+  await oracle("Claude.setModel between turns", () => live.setModel("sonnet"), {
+    changed: [live.id],
+  });
   assert.equal(sessionStore.get(live.id)?.model, "sonnet");
   await oracle(
     "Claude.setThinkingLevel between turns",
