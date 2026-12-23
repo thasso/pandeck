@@ -581,6 +581,14 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ...modelSlot("sessionNaming", "naming", "Session naming", "shared"),
   ...modelSlot("sessionStatus", "session-status", "Session status", "shared"),
   ...modelSlot("promptRefinement", "refinement", "Prompt refinement", "shared"),
+  setting(
+    "promptSuggestion.enabled",
+    "refinement",
+    "Suggest the next prompt",
+    BOOLEAN,
+    "shared",
+  ),
+  ...modelSlot("promptSuggestion", "refinement", "Prompt suggestion", "shared"),
   setting("speechToText.enabled", "voice", "Dictation", BOOLEAN, "shared"),
   setting("speechToText.modelId", "voice", "Recognition model", STRING, "box", {
     hint: "Installed model directory; empty means the first installed model.",

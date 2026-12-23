@@ -805,7 +805,7 @@ export function modelKey(m: { provider: string; id: string }): string {
 
 /**
  * The provider/model every unconfigured helper slot falls back to: session
- * naming, commit and PR messages, prompt refinement, task intake, the memory
+ * naming, commit and PR messages, prompt refinement and suggestions, task intake, the memory
  * processor, worktree naming, the permanent assistant, and
  * `selectPiModelWithFallback`'s own last-resort preference.
  *
@@ -1043,6 +1043,14 @@ export interface ProfileSettings {
    * server host's zone, else "UTC". Ignored on save.
    */
   effectiveTimeZone: string;
+}
+
+/** Settings for the no-tool agent that suggests the next prompt in an empty composer. */
+export interface PromptSuggestionSettings extends CredentialProfilePin {
+  enabled: boolean;
+  provider: string;
+  modelId: string;
+  thinkingLevel: ThinkingLevel;
 }
 
 /** Settings for the dedicated no-tool agent that refines dictated draft prompts. */
@@ -1532,6 +1540,17 @@ export interface PromptRefineRequest {
 /** Response body for the prompt-refinement HTTP endpoint. */
 export interface PromptRefineResponse {
   refinedText: string;
+}
+
+/** Request body for the prompt-suggestion HTTP endpoint. */
+export interface PromptSuggestRequest {
+  sessionId: string;
+}
+
+/** Response body for the prompt-suggestion HTTP endpoint. */
+export interface PromptSuggestResponse {
+  /** Null when no next prompt is likely enough to offer. */
+  suggestion: string | null;
 }
 
 /** Public, non-secret Jira integration configuration shown in settings. */
@@ -2024,6 +2043,7 @@ export interface AppSettings {
   sessionStatus: SessionStatusSettings;
   pdfConversion: PdfConversionSettings;
   promptRefinement: PromptRefinementSettings;
+  promptSuggestion: PromptSuggestionSettings;
   speechToText: SpeechToTextSettings;
   speechConversation: SpeechConversationSettings;
   speechSynthesis: SpeechSynthesisSettings;

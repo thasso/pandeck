@@ -50,6 +50,8 @@ import { commentDocumentLabel } from "../lib/chatCommentPrompt.ts";
 import { createClientId } from "../lib/clientId.ts";
 import { dataOf } from "../lib/loadState.ts";
 import { failureOnViewedSession } from "../lib/messageAnnounce.ts";
+import { promptHistoryOf } from "../lib/promptHistory.ts";
+import { suggestibleReplyId } from "../lib/suggestPrompt.ts";
 import { visibleSessionDraft } from "../lib/newSessionRuntime.ts";
 import { applyPeerPromptCardOverridesToMessages } from "../lib/peerPromptCardOverrides.ts";
 import {
@@ -57,6 +59,8 @@ import {
   spawnedSessionsView,
 } from "../lib/sessionInbox.ts";
 import type { AssistantActions, UIState } from "./useAssistant.ts";
+import type { PromptHistorySource } from "./usePromptHistory.ts";
+import type { PromptSuggestionTarget } from "./usePromptSuggestion.ts";
 import {
   handoffEstimateText,
   runtimeTargetLabel,
@@ -492,6 +496,33 @@ export function useSessionChat({
       state.settings.speechSynthesis,
       getConversationMessages,
     ],
+  );
+
+  // Read when a key asks, so transcript traffic never redraws the composer.
+  const canLoadOlderRef = useRef(false);
+  canLoadOlderRef.current =
+    hasOlderMessages && state.timelineRangePending === null;
+  const promptHistory = useMemo<PromptHistorySource>(
+    () => ({
+      read: () => promptHistoryOf(conversationMessagesRef.current),
+      loadOlder: () => {
+        if (canLoadOlderRef.current) actions.loadOlderTimeline();
+      },
+    }),
+    [actions],
+  );
+  const suggestionReplyId =
+    state.settings.promptSuggestion.enabled &&
+    !streaming &&
+    !session?.pendingQuestions?.length
+      ? suggestibleReplyId(messages, Date.now())
+      : undefined;
+  const suggestionTarget = useMemo<PromptSuggestionTarget | null>(
+    () =>
+      sessionId && suggestionReplyId
+        ? { sessionId, replyId: suggestionReplyId }
+        : null,
+    [sessionId, suggestionReplyId],
   );
 
   // Answering a question is a submit too, so the transcript follows it.
@@ -1318,6 +1349,8 @@ export function useSessionChat({
       onDraftConsumed: retireStagedDraft,
       insert: composerInsert,
       onInserted: onComposerInserted,
+      promptHistory,
+      suggestionTarget,
       hideRuntimeControls: surface === "assistant",
       ledge: composerLedge,
       dictation,

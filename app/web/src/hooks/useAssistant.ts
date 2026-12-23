@@ -341,6 +341,11 @@ const defaultSettings: AppSettings = {
     ...DEFAULT_HELPER_MODEL,
     thinkingLevel: "off",
   },
+  promptSuggestion: {
+    enabled: true,
+    ...DEFAULT_HELPER_MODEL,
+    thinkingLevel: "off",
+  },
   taskIntakeAgent: {
     ...DEFAULT_HELPER_MODEL,
     thinkingLevel: "off",

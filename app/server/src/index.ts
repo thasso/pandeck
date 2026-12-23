@@ -16,6 +16,8 @@ import type {
   JiraLinkedIssuesResponse,
   PromptRefineRequest,
   PromptRefineResponse,
+  PromptSuggestRequest,
+  PromptSuggestResponse,
   SpeechTranscribeResponse,
   TimelineCacheDescriptor,
   AccountPickPreviewRequest,
@@ -263,6 +265,7 @@ import { closeDb } from "./db/index.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { refinePromptText } from "./promptRefinement.ts";
 import { refinementSource } from "./promptRefinementSource.ts";
+import { suggestPrompt } from "./promptSuggestion.ts";
 import {
   attachSpeechSocket,
   finalizeTranscript,
@@ -1364,6 +1367,34 @@ async function handleRequest(
         settings: getSettings().promptRefinement,
       });
       const payload: PromptRefineResponse = { refinedText };
+      res.writeHead(200, corsJsonHeaders(req));
+      res.end(JSON.stringify(payload));
+    } catch (err) {
+      res.writeHead(500, corsJsonHeaders(req));
+      res.end(JSON.stringify({ error: errorText(err) }));
+    }
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/prompt/suggest") {
+    if (req.method !== "POST") {
+      res.writeHead(405, corsJsonHeaders(req));
+      res.end(JSON.stringify({ error: "Method not allowed" }));
+      return;
+    }
+    try {
+      const body = await readJsonBody<PromptSuggestRequest>(req);
+      if (typeof body.sessionId !== "string" || !body.sessionId) {
+        res.writeHead(400, corsJsonHeaders(req));
+        res.end(JSON.stringify({ error: "A session id is required." }));
+        return;
+      }
+      const payload: PromptSuggestResponse = {
+        suggestion: await suggestPrompt(
+          body.sessionId,
+          getSettings().promptSuggestion,
+        ),
+      };
       res.writeHead(200, corsJsonHeaders(req));
       res.end(JSON.stringify(payload));
     } catch (err) {

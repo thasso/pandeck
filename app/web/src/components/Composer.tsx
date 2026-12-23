@@ -54,6 +54,14 @@ import { insertTranscript } from "../lib/insertTranscript.ts";
 import { refineText } from "../lib/refineText.ts";
 import { showToast, TOAST_DWELL_MS } from "../lib/toast.ts";
 import { useDictation } from "../hooks/useDictation.ts";
+import {
+  usePromptHistory,
+  type PromptHistorySource,
+} from "../hooks/usePromptHistory.ts";
+import {
+  usePromptSuggestion,
+  type PromptSuggestionTarget,
+} from "../hooks/usePromptSuggestion.ts";
 import { conversationShown, dictationShown } from "../lib/voiceAvailability.ts";
 import { useConversation } from "../hooks/useConversation.ts";
 import { VOICE_REPLY_HINT } from "../lib/conversationText.ts";
@@ -218,6 +226,10 @@ interface Props {
    * browser's draft: only now may its source let go of it.
    */
   onInserted?: (token: number) => void;
+  /** The user's earlier prompts, for Arrow Up/Down. Stable. */
+  promptHistory?: PromptHistorySource;
+  /** The reply an empty field may offer a next prompt for. Stable by content. */
+  suggestionTarget?: PromptSuggestionTarget | null;
   branchInfo?: BranchPanelInfo | null;
   /**
    * Keep the fixed hint slot above the card, where a send-blocking hint can
@@ -981,6 +993,8 @@ export const Composer = memo(function Composer({
   onDraftConsumed,
   insert,
   onInserted,
+  promptHistory,
+  suggestionTarget,
   draftAutoFocus = true,
   branchInfo,
   reserveHintSlot = false,
@@ -1211,12 +1225,36 @@ export const Composer = memo(function Composer({
     onInsertedRef.current?.(inserted.token);
   }, [text, textKey, draftStorageKey]);
 
+  const { recalling, onArrowKey: onHistoryKey } = usePromptHistory({
+    source: promptHistory,
+    text,
+    textKey,
+    setText,
+    field: ref,
+  });
+  const { suggestion, dismiss: dismissSuggestion } = usePromptSuggestion(
+    suggestionTarget,
+    text === "" &&
+      textKey === draftStorageKey &&
+      attachments.length === 0 &&
+      !streaming &&
+      !disabled &&
+      !commentMode,
+  );
+  const suggestionHintId = useId();
+  const acceptSuggestion = () => {
+    if (suggestion === null) return;
+    setText(suggestion);
+    requestAnimationFrame(() => ref.current?.focus({ preventScroll: true }));
+  };
+
   const activeComposerDraft = commentMode ? commentBody : text;
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     autosizeComposerField(el, COMPOSER_FIELD_MAX_HEIGHT);
-  }, [activeComposerDraft]);
+    // A suggestion is the placeholder, and a long one wraps.
+  }, [activeComposerDraft, suggestion]);
 
   const addFiles = async (files: FileList | File[]) => {
     if (disabled) return;
@@ -1297,7 +1335,11 @@ export const Composer = memo(function Composer({
   // The autocomplete menu shows while a slash token is being typed, unless the
   // user dismissed it with Escape (re-opens as soon as the text changes again).
   const slashMenuOpen =
-    slash.active && slash.items.length > 0 && !slashDismissed;
+    slash.active &&
+    slash.items.length > 0 &&
+    !slashDismissed &&
+    // A recalled `/command` leaves the arrows to the history.
+    !recalling;
 
   useEffect(() => {
     setSlashIndex(0);
@@ -1790,6 +1832,22 @@ export const Composer = memo(function Composer({
         e.preventDefault();
         e.stopPropagation();
         setSlashDismissed(true);
+        return;
+      }
+    }
+    if (onHistoryKey(e)) return;
+    if (suggestion !== null && !e.nativeEvent.isComposing) {
+      const plain = !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+      if (e.key === "Tab" && plain) {
+        e.preventDefault();
+        acceptSuggestion();
+        return;
+      }
+      // Also what gives Tab back its focus movement.
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissSuggestion();
         return;
       }
     }
@@ -2354,10 +2412,20 @@ export const Composer = memo(function Composer({
                           : providerCanSteer
                             ? "Send a message to steer…"
                             : "Wait for this provider to finish before sending…"
-                        : COMPOSER_PLACEHOLDER
+                        : (suggestion ?? COMPOSER_PLACEHOLDER)
+                }
+                aria-label={suggestion !== null ? "Message" : undefined}
+                aria-describedby={
+                  suggestion !== null ? suggestionHintId : undefined
                 }
                 className={COMPOSER_FIELD_CLASS}
               />
+              {suggestion !== null ? (
+                <span id={suggestionHintId} className="sr-only">
+                  Suggested prompt: {suggestion}. Press Tab to insert it, Escape
+                  to dismiss it.
+                </span>
+              ) : null}
               {/* Append recognition after the editable draft without persisting
                   partial guesses or replacing user edits. */}
               {voice.active && voice.partial && (
@@ -2417,6 +2485,16 @@ export const Composer = memo(function Composer({
                         <Paperclip />
                       </IconButton>
                     )}
+                    {suggestion !== null ? (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        title="Put the suggested prompt in the field (Tab)"
+                        onClick={acceptSuggestion}
+                      >
+                        {touchComposerMode ? "Use suggestion" : "Tab to use"}
+                      </Button>
+                    ) : null}
                   </div>
                   {!hideRuntimeControls && !commentMode ? (
                     <div className="flex shrink-0 items-center gap-1">

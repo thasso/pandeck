@@ -82,6 +82,7 @@ export const settingsFixture: AppSettings = {
   pullRequestReview: DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
   sessionStatus: { ...agent, thinkingLevel: "high" },
   promptRefinement: agent,
+  promptSuggestion: { ...agent, enabled: true },
   pdfConversion: { ...agent, fallbackEnabled: true, timeoutMs: 120_000 },
   speechConversation: { ...DEFAULT_SPEECH_CONVERSATION_SETTINGS },
   speechSynthesis: { ...DEFAULT_SPEECH_SYNTHESIS_SETTINGS },
