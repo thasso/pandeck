@@ -189,6 +189,19 @@ const jiraItem: Check<JiraIssueMutationItemDisplay> = (
     : !Object.hasOwn(value, "attachment")) &&
   (value.operation !== "create" || value.issueKey === "");
 
+/**
+ * Whether a `jira_mutate_issue` item, as requested or as prepared, uploads a
+ * file (Task-1713: each write names its own upload items for the client's
+ * freeze and binding and the edge's declared sources and upload store).
+ */
+export function isJiraUploadItem(item: unknown): boolean {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    (item as { operation?: unknown }).operation === "uploadAttachment"
+  );
+}
+
 /** Whether `value` is a `jira_mutate_issue` proposal (1 to 10 items). */
 export function checkJiraIssueItems(
   value: unknown,

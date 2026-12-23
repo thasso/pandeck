@@ -250,7 +250,11 @@ export interface UploadScope {
   invalid(uploadId?: string): UploadRefusal;
   /** The connection ended. */
   end(): void;
-  consume(uploadId: string, items: readonly unknown[]): unknown;
+  consume(
+    uploadId: string,
+    items: readonly unknown[],
+    uploadItem: (item: unknown) => boolean,
+  ): unknown;
 }
 
 export type IntegrationCheck =

@@ -782,12 +782,21 @@ describe("gateway UI Google wire model (Task-1573)", () => {
       ),
     ).toEqual(["gmail", "drive", "calendar", "meet"]);
     expect(gatewayUiGoogleAreas(auth("gmail.readonly"))).toEqual(["gmail"]);
+    // Drive's full scope, the edge's default since Task-1713, alone covers
+    // Drive; a grant with both counts once.
+    expect(gatewayUiGoogleAreas(auth("drive"))).toEqual(["drive"]);
+    expect(
+      gatewayUiGoogleAreas(`${auth("drive")} ${auth("drive.readonly")}`),
+    ).toEqual(["drive"]);
     for (const scope of [
       "",
       "openid email",
       // Short names, other scopes and near misses do not count.
       "gmail.modify drive.readonly",
-      auth("drive"),
+      "drive",
+      auth("drivex"),
+      `${auth("drive")}x`,
+      auth("drive").toUpperCase(),
       auth("drive.file"),
       auth("calendar"),
       `${auth("drive.readonly")}x`,

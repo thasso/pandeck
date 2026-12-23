@@ -741,13 +741,16 @@ test("forgejo: absent by default; baseUrl normalized; anything else refuses with
   }
 });
 
-/** D-S1 (Task-1573), in that order: the default "Connect Google" scopes. */
+/**
+ * D-S1 (Task-1573), in that order: the default "Connect Google" scopes, with
+ * Drive's full scope in place of `drive.readonly` (Task-1713 AC1).
+ */
 const D_S1_GOOGLE_SCOPES = [
   "openid",
   "email",
   "profile",
   "https://www.googleapis.com/auth/calendar.readonly",
-  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/drive",
   "https://www.googleapis.com/auth/gmail.modify",
   "https://www.googleapis.com/auth/meetings.space.readonly",
 ];

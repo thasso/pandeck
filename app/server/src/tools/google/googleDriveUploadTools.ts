@@ -17,8 +17,8 @@ import {
 } from "../../googleDriveUpload.ts";
 import {
   applyDriveUpload,
+  driveDestinationOf,
   planDriveUpload,
-  type DriveUploadDestination,
 } from "../../googleDriveWrite.ts";
 import {
   ensureGoogleAccessToken,
@@ -41,7 +41,7 @@ import {
   readStagedBytes,
   statUploadSource,
 } from "../confluence/confluenceAttachments.ts";
-import { NOT_CLIENT_MODE } from "../gateway/remoteApply.ts";
+import { applyOnGateway } from "../gateway/remoteApply.ts";
 import { GATEWAY_ROUTE } from "../gateway/remoteWriteRules.ts";
 import { localGoogleContext } from "./googleLocalContext.ts";
 
@@ -111,7 +111,7 @@ export const googleDriveUploadTool = defineAgentTool<{ items?: unknown[] }>({
       const accessToken = await ensureGoogleAccessToken(getGoogleToolConfig());
       item = await planDriveUpload(
         localGoogleContext(accessToken, userTimeZone(), ctx.signal),
-        destinationOf(request),
+        driveDestinationOf(request),
         frozen,
       );
       const items = [item];
@@ -167,27 +167,13 @@ export const googleDriveUploadTool = defineAgentTool<{ items?: unknown[] }>({
   },
 });
 
-function destinationOf(
-  request: ReturnType<typeof checkDriveUploadParams>,
-): DriveUploadDestination {
-  if (request.operation === "replace")
-    return { operation: "replace", fileId: request.fileId };
-  return {
-    operation: "create",
-    ...(request.parentId !== undefined ? { parentId: request.parentId } : {}),
-    ...(request.name !== undefined ? { name: request.name } : {}),
-    ...(request.convertTo !== undefined
-      ? { convertTo: request.convertTo }
-      : {}),
-  };
-}
-
-// A gateway-prepared card (`context.via`) never applies with the local Google
-// credential. Until the gateway offers Drive uploads, no card has that route.
+// A gateway-prepared card (`context.via`) applies only through the gateway
+// (Task-1713 M2), never with the local Google credential.
 registerApprovalExecutor("googleDriveUpload", {
   routes: [GATEWAY_ROUTE],
   async execute(card: ApprovalCard, context, assertAuthorized) {
-    if (context.via === GATEWAY_ROUTE) throw new Error(NOT_CLIENT_MODE);
+    if (context.via === GATEWAY_ROUTE)
+      return applyOnGateway(card, "googleDriveUpload", context);
     if (card.body.kind !== "googleDriveUpload")
       throw new Error("Mismatched approval body for googleDriveUpload.");
     const items = card.body.items;

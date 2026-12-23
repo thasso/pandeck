@@ -115,6 +115,7 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
       ["google_gmail_archive", "write", "google:write"],
+      ["google_drive_upload", "write", "google:write"],
     ],
   );
   const [listed] = host.list(() => true);

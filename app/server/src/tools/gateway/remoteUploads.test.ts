@@ -115,11 +115,18 @@ const {
 } = await import("../../sessionAttachments.ts");
 const { remoteToolsFor } = await import("./remoteToolGroup.ts");
 const {
+  CONFLUENCE_UPLOADS,
+  DRIVE_UPLOADS,
+  JIRA_UPLOADS,
   UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
   UPLOAD_TOO_LARGE_NOTHING_WRITTEN,
   bindsFrozenUploads,
   cardUploads,
 } = await import("./remoteUploads.ts");
+const { isConfluenceUploadItem } =
+  await import("../../confluenceMutationCheck.ts");
+const { isJiraUploadItem } = await import("../../jiraMutationCheck.ts");
+const { isDriveUploadItem } = await import("../../googleDriveUpload.ts");
 type ToolCallContext = import("../../mcp/tool.ts").ToolCallContext;
 
 setApprovalBroadcastForTests(() => {});
@@ -783,18 +790,21 @@ test("Jira binding uses the requested or source name, normalizes empty MIME and 
     fieldChanges: [],
     attachment,
   };
-  assert.equal(bindsFrozenUploads([request], frozen, [row], "jira"), true);
   assert.equal(
-    bindsFrozenUploads([request], frozen, [row], "confluence"),
+    bindsFrozenUploads([request], frozen, [row], JIRA_UPLOADS),
+    true,
+  );
+  assert.equal(
+    bindsFrozenUploads([request], frozen, [row], CONFLUENCE_UPLOADS),
     false,
   );
   const emptyMimeRow = { ...row, attachment: { ...attachment, mediaType: "" } };
   assert.equal(
-    bindsFrozenUploads([request], frozen, [emptyMimeRow], "jira"),
+    bindsFrozenUploads([request], frozen, [emptyMimeRow], JIRA_UPLOADS),
     false,
   );
   assert.equal(
-    bindsFrozenUploads([request], frozen, [emptyMimeRow], "confluence"),
+    bindsFrozenUploads([request], frozen, [emptyMimeRow], CONFLUENCE_UPLOADS),
     true,
   );
   assert.equal(
@@ -802,7 +812,7 @@ test("Jira binding uses the requested or source name, normalizes empty MIME and 
       [{ ...request, attachmentId: "10077" }],
       frozen,
       [row],
-      "jira",
+      JIRA_UPLOADS,
     ),
     false,
   );
@@ -811,7 +821,7 @@ test("Jira binding uses the requested or source name, normalizes empty MIME and 
       [{ ...request, fileName: " renamed.bin " }],
       frozen,
       [{ ...row, attachment: { ...attachment, fileName: "renamed.bin" } }],
-      "jira",
+      JIRA_UPLOADS,
     ),
     true,
   );
@@ -828,7 +838,7 @@ test("Jira binding uses the requested or source name, normalizes empty MIME and 
         [request],
         frozen,
         [{ ...row, attachment: { ...attachment, ...change } }],
-        "jira",
+        JIRA_UPLOADS,
       ),
       false,
     );
@@ -838,13 +848,16 @@ test("Jira binding uses the requested or source name, normalizes empty MIME and 
       [request],
       frozen,
       [{ ...row, operation: "comment" }],
-      "jira",
+      JIRA_UPLOADS,
     ),
     false,
   );
-  assert.equal(bindsFrozenUploads([request], frozen, [], "jira"), false);
-  assert.equal(bindsFrozenUploads([request], undefined, [row], "jira"), false);
-  assert.deepEqual(cardUploads([row]), {
+  assert.equal(bindsFrozenUploads([request], frozen, [], JIRA_UPLOADS), false);
+  assert.equal(
+    bindsFrozenUploads([request], undefined, [row], JIRA_UPLOADS),
+    false,
+  );
+  assert.deepEqual(cardUploads([row], isJiraUploadItem), {
     streams: [
       {
         stagedAttachmentId: source.stagedAttachmentId,
@@ -854,6 +867,115 @@ test("Jira binding uses the requested or source name, normalizes empty MIME and 
     ],
     work: source.size,
   });
+});
+
+test("Drive binding (Task-1713): the requested operation, the core's shown name and media type, and only Drive's predicate", () => {
+  const DOCX =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const source = {
+    stagedAttachmentId: "gup-1",
+    sha256: "a".repeat(64),
+    size: 3,
+    source: "/home/ada/Plan.docx",
+    name: "Plan.docx",
+    mimeType: DOCX,
+  };
+  const request = {
+    operation: "create",
+    sourceAttachmentId: "gup-1",
+    name: "Renamed",
+  };
+  const frozen = {
+    items: [request],
+    byIndex: [source],
+    uploads: [source],
+    stageIds: [],
+  };
+  const attachment = {
+    stagedAttachmentId: source.stagedAttachmentId,
+    sha256: source.sha256,
+    size: source.size,
+    source: source.source,
+    fileName: source.name,
+    mediaType: DOCX,
+  };
+  // The Drive name is the row's own; the attachment keeps the source's.
+  const row = {
+    operation: "create",
+    attachment,
+    name: "Renamed",
+    folder: { id: "folderXYZ", name: "Team", myDrive: false },
+  };
+  assert.equal(
+    bindsFrozenUploads([request], frozen, [row], DRIVE_UPLOADS),
+    true,
+  );
+  // Another write's rule never counts a Drive row as its upload.
+  for (const rule of [JIRA_UPLOADS, CONFLUENCE_UPLOADS])
+    assert.equal(bindsFrozenUploads([request], frozen, [row], rule), false);
+  const replace = { operation: "replace", sourceAttachmentId: "gup-1" };
+  const replaceRow = {
+    operation: "replace",
+    attachment,
+    target: {
+      id: "fileQRS",
+      name: "Target.docx",
+      mimeType: DOCX,
+      headRevisionId: "0Brev",
+    },
+  };
+  assert.equal(
+    bindsFrozenUploads(
+      [replace],
+      { ...frozen, items: [replace] },
+      [replaceRow],
+      DRIVE_UPLOADS,
+    ),
+    true,
+  );
+  // A row whose operation is not the requested one.
+  assert.equal(
+    bindsFrozenUploads([request], frozen, [replaceRow], DRIVE_UPLOADS),
+    false,
+  );
+  for (const change of [
+    { stagedAttachmentId: "other" },
+    { sha256: "b".repeat(64) },
+    { size: 7 },
+    { source: "other source" },
+    { mediaType: "text/plain" },
+    { fileName: "Renamed" },
+    { fileName: "other.docx" },
+  ])
+    assert.equal(
+      bindsFrozenUploads(
+        [request],
+        frozen,
+        [{ ...row, attachment: { ...attachment, ...change } }],
+        DRIVE_UPLOADS,
+      ),
+      false,
+      JSON.stringify(change),
+    );
+  assert.equal(bindsFrozenUploads([request], frozen, [], DRIVE_UPLOADS), false);
+  assert.equal(
+    bindsFrozenUploads([request], undefined, [row], DRIVE_UPLOADS),
+    false,
+  );
+  // Only Drive's predicate streams the card's source.
+  assert.deepEqual(cardUploads([row], isDriveUploadItem), {
+    streams: [
+      {
+        stagedAttachmentId: source.stagedAttachmentId,
+        sha256: source.sha256,
+        size: source.size,
+      },
+    ],
+    work: source.size,
+  });
+  assert.equal(isJiraUploadItem(row), false);
+  assert.equal(isConfluenceUploadItem(row), false);
+  assert.equal(isDriveUploadItem({ operation: "uploadAttachment" }), false);
 });
 
 // --- the card's sources at apply ---------------------------------------------
@@ -883,9 +1005,12 @@ test("cardUploads: one stream per staged id, W over every item, and a card that 
     pageId: "1",
     title: "P",
   } as ConfluencePageMutationItemDisplay;
-  assert.equal(cardUploads([comment]), undefined);
+  assert.equal(cardUploads([comment], isConfluenceUploadItem), undefined);
   assert.deepEqual(
-    cardUploads([row("a", 3), comment, row("b", 5), row("a", 3)]),
+    cardUploads(
+      [row("a", 3), comment, row("b", 5), row("a", 3)],
+      isConfluenceUploadItem,
+    ),
     {
       streams: [
         { stagedAttachmentId: "a", size: 3, sha256: sha("a") },
@@ -894,18 +1019,38 @@ test("cardUploads: one stream per staged id, W over every item, and a card that 
       work: 11,
     },
   );
-  assert.throws(() => cardUploads([row("a", 3), row("a", 4)]), {
-    message: UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
-  });
-  assert.throws(() => cardUploads([row("a", 3), row("a", 3, "0".repeat(64))]), {
-    message: UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
-  });
+  assert.throws(
+    () => cardUploads([row("a", 3), row("a", 4)], isConfluenceUploadItem),
+    {
+      message: UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
+    },
+  );
+  assert.throws(
+    () =>
+      cardUploads(
+        [row("a", 3), row("a", 3, "0".repeat(64))],
+        isConfluenceUploadItem,
+      ),
+    {
+      message: UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
+    },
+  );
   for (const bad of [row("", 3), row("a", 0), row("a", 1.5), row("a", 3, "x")])
-    assert.throws(() => cardUploads([bad]), {
+    assert.throws(() => cardUploads([bad], isConfluenceUploadItem), {
       message: UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
     });
-  assert.throws(() => cardUploads([row("a", 60 * MIB), row("a", 60 * MIB)]), {
-    message: UPLOAD_TOO_LARGE_NOTHING_WRITTEN,
-  });
-  assert.deepEqual(cardUploads([row("a", 100 * MIB)])?.work, 100 * MIB);
+  assert.throws(
+    () =>
+      cardUploads(
+        [row("a", 60 * MIB), row("a", 60 * MIB)],
+        isConfluenceUploadItem,
+      ),
+    {
+      message: UPLOAD_TOO_LARGE_NOTHING_WRITTEN,
+    },
+  );
+  assert.deepEqual(
+    cardUploads([row("a", 100 * MIB)], isConfluenceUploadItem)?.work,
+    100 * MIB,
+  );
 });

@@ -352,6 +352,13 @@ interface ToolDescriptorBase {
   mcpOnly?: true;
   /** Takes `/mcp` uploads by `sourceUploadRef` (Task-1470 D7). */
   uploadRefs?: UploadRefsSpec;
+  /**
+   * A two-phase write's own upload predicate (Task-1713): whether one of its
+   * items, as `tools.prepare` takes it or `tools.apply` sends it back,
+   * uploads a file whose source a client declared. The host's upload
+   * consumption reads items only through it; absent, no item uploads.
+   */
+  uploadItem?(item: unknown): boolean;
 }
 
 /** A tool run with the user's Atlassian credential. */

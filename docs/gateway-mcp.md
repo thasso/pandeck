@@ -371,6 +371,13 @@ All eleven GitHub writes, including the pull-request ones such as
 are off on `/mcp` until you switch them on. Switching one on for `/mcp` does not
 change its Pandeck switch.
 
+`google_drive_upload` is off on `/mcp` by default too. Even switched on, it
+cannot upload there yet: every call answers "Uploading to Google Drive isn't
+available on this connection; nothing was written." Upload to Drive from a
+Pandeck session instead, where you approve each upload. A direct connection
+needs no new scope for it later: the Google write scope (`google:write`, the one
+the Gmail archive uses) covers it.
+
 **Writes on `/mcp` apply immediately.** No approval card appears in Pandeck or
 on the gateway page. The harness's own permission prompt is the only check, so
 keep it on for these tools. A call that the harness cancels may still have

@@ -181,14 +181,19 @@ async function referenceJiraItems(
 }
 
 describe("the listing and a client's tools.call", () => {
-  test("exactly the three write tools are listed twoPhase", () => {
+  test("exactly the four write tools are listed twoPhase", () => {
     const listed = host().host.list(() => true);
     expect(
       listed
         .filter((tool) => tool.twoPhase)
         .map((tool) => tool.name)
         .sort(),
-    ).toEqual([CONFLUENCE, "google_gmail_archive", JIRA]);
+    ).toEqual([
+      CONFLUENCE,
+      "google_drive_upload",
+      "google_gmail_archive",
+      JIRA,
+    ]);
     for (const tool of listed)
       expect(tool.twoPhase === true).toBe(tool.effect === "write");
   });

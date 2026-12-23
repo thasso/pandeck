@@ -4961,6 +4961,7 @@ const TWO_PHASE_CREDENTIAL = encodeAtlassianCredential({
 });
 const TWO_PHASE_TOOLS = [
   "confluence_mutate_page",
+  "google_drive_upload",
   "google_gmail_archive",
   "jira_mutate_issue",
 ];
@@ -5641,6 +5642,10 @@ function fixtureWriteTool() {
       effect: "write",
       actionKey: "fixture:write",
       integration: "atlassian",
+      // Its own upload predicate (Task-1713): the host consumes an upload
+      // only for the items the write says upload.
+      uploadItem: (item: unknown) =>
+        (item as { operation?: unknown }).operation === "uploadAttachment",
       execute: () => Promise.reject(new Error("not on /mcp")),
       phases: {
         prepare: () =>

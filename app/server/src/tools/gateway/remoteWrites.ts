@@ -17,11 +17,15 @@
  * have been cut (P6a L-a). The tool's `sideEffects` is the catalog's
  * classification of its name (`classifiedByCatalog`).
  *
- * Confluence and Jira uploads freeze their sources here first, under
- * one work budget (`remoteUploads.ts`), checking the call's signal and the
- * route before each item and once more before `tools.prepare`. The prepared
- * upload rows must be bound to what was frozen before the card persists;
- * on failure, copies this call made are discarded only if no card kept them.
+ * Confluence and Jira uploads and Google Drive's (Task-1713) freeze their
+ * sources here first, under one work budget (`remoteUploads.ts`), checking
+ * the call's signal and the route before each item and once more before
+ * `tools.prepare`. Which items upload, and the name and media-type rule a
+ * prepared upload row follows, is the row's own {@link UploadRule}. The
+ * prepared upload rows must be bound to what was frozen before the card
+ * persists; on failure, copies this call made are discarded only if no card
+ * of the call's kind kept them. A Drive card binds the Google account like
+ * Gmail's (`googleSubject`).
  *
  * Imports no catalog, tool group or local tool module
  * (`architecture.test.ts`).
@@ -42,6 +46,15 @@ import {
   gmailArchiveSummary,
   gmailArchiveTitle,
 } from "../../gmailArchive.ts";
+import {
+  GOOGLE_DRIVE_UPLOAD_DESCRIPTION,
+  GOOGLE_DRIVE_UPLOAD_LABEL,
+  checkDriveUploadItems,
+  driveUploadProposalText,
+  driveUploadSummary,
+  driveUploadTitle,
+  googleDriveUploadParamsSchema,
+} from "../../googleDriveUpload.ts";
 import {
   JIRA_MUTATE_ISSUE_DESCRIPTION,
   mutateIssueParamsSchema,
@@ -85,10 +98,14 @@ import {
   withNothingWritten,
 } from "./remoteWriteRules.ts";
 import {
+  CONFLUENCE_UPLOADS,
+  DRIVE_UPLOADS,
+  JIRA_UPLOADS,
   bindsFrozenUploads,
   discardUnlessCommitted,
   freezeRemoteUploads,
   type FrozenSources,
+  type UploadRule,
 } from "./remoteUploads.ts";
 
 const UNEXPECTED_ANSWER =
@@ -158,20 +175,25 @@ const WRITES: Record<
       uploads: Uploads,
       params: Record<string, unknown>,
     ): Proposal | undefined;
-    /** Whether the call may upload. */
-    uploads?: true;
+    /** The call's uploads: which items upload and how their rows bind. */
+    uploads?: UploadRule;
   }
 > = {
   jira_mutate_issue: {
     label: JIRA_MUTATE_ISSUE_LABEL,
     description: JIRA_MUTATE_ISSUE_DESCRIPTION,
     parameters: mutateIssueParamsSchema,
-    uploads: true,
+    uploads: JIRA_UPLOADS,
     siteOk: isAtlassianSite,
     proposal(site, items, warnings, uploads) {
       if (
         !checkJiraIssueItems(items) ||
-        !bindsFrozenUploads(uploads.requested, uploads.frozen, items, "jira")
+        !bindsFrozenUploads(
+          uploads.requested,
+          uploads.frozen,
+          items,
+          JIRA_UPLOADS,
+        )
       )
         return undefined;
       return {
@@ -187,7 +209,7 @@ const WRITES: Record<
     description: CONFLUENCE_MUTATE_PAGE_DESCRIPTION,
     searchHint: CONFLUENCE_MUTATE_PAGE_SEARCH_HINT,
     parameters: confluenceMutateParamsSchema,
-    uploads: true,
+    uploads: CONFLUENCE_UPLOADS,
     siteOk: isAtlassianSite,
     proposal(site, items, warnings, uploads) {
       if (
@@ -196,7 +218,7 @@ const WRITES: Record<
           uploads.requested,
           uploads.frozen,
           items,
-          "confluence",
+          CONFLUENCE_UPLOADS,
         )
       )
         return undefined;
@@ -233,6 +255,37 @@ const WRITES: Record<
         context: { googleSubject: site },
         text: (card) =>
           gmailArchiveProposalText(items.length, approvalCardReference(card)),
+      };
+    },
+  },
+  google_drive_upload: {
+    label: GOOGLE_DRIVE_UPLOAD_LABEL,
+    description: GOOGLE_DRIVE_UPLOAD_DESCRIPTION,
+    parameters: googleDriveUploadParamsSchema,
+    uploads: DRIVE_UPLOADS,
+    siteOk: (site) => GOOGLE_SUBJECT_RE.test(site),
+    // The local card and text; the edge sends no warnings, and the one item
+    // carries exactly the source this call froze.
+    proposal(site, items, warnings, uploads) {
+      if (
+        warnings.length > 0 ||
+        !checkDriveUploadItems(items) ||
+        !bindsFrozenUploads(
+          uploads.requested,
+          uploads.frozen,
+          items,
+          DRIVE_UPLOADS,
+        )
+      )
+        return undefined;
+      const [item] = items;
+      return {
+        title: driveUploadTitle(item),
+        summary: driveUploadSummary(item),
+        body: { kind: "googleDriveUpload", items },
+        context: { googleSubject: site },
+        text: (card) =>
+          driveUploadProposalText(item, approvalCardReference(card)),
       };
     },
   },
@@ -278,7 +331,12 @@ export function remoteWriteTool(
       };
       fence();
       const frozen = write.uploads
-        ? await freezeRemoteUploads(ctx.session.sessionId, requested, fence)
+        ? await freezeRemoteUploads(
+            ctx.session.sessionId,
+            requested,
+            fence,
+            write.uploads.uploadItem,
+          )
         : undefined;
       try {
         return await propose(
@@ -290,7 +348,7 @@ export function remoteWriteTool(
         );
       } catch (err) {
         if (frozen)
-          discardUnlessCommitted(ctx.session.sessionId, frozen.stageIds);
+          discardUnlessCommitted(ctx.session.sessionId, frozen.stageIds, kind);
         throw err;
       }
     },

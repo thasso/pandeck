@@ -1137,6 +1137,7 @@ const GOOGLE_EDGE_NAMES = [
   "google_gmail_thread_preview",
   "google_drive_download",
   "google_gmail_archive",
+  "google_drive_upload",
 ];
 
 function edgeGoogleListing() {
@@ -1196,7 +1197,7 @@ test("Google accepts the edge's five real reads as listed, and only those (Task-
 
 test("Google accepts the edge's real archive as its two-phase write, after the reads, and only so (Task-1576 AC10)", () => {
   const listing = edgeGoogleListing();
-  const archive = listing.at(-1)!;
+  const archive = listing.find((t) => t.name === "google_gmail_archive")!;
   assert.deepEqual(
     acceptRemoteTools(listing).map((t) => t.name),
     GOOGLE_EDGE_NAMES,
@@ -1218,6 +1219,38 @@ test("Google accepts the edge's real archive as its two-phase write, after the r
     { ...archive, actionKey: "google:read" },
     { ...archive, effect: "read" },
     { ...archive, actionKey: "jira:write" },
+    oneCall,
+  ])
+    assert.deepEqual(acceptRemoteTools([variant]), [], JSON.stringify(variant));
+  assert.deepEqual(
+    log.mock.calls,
+    Array.from({ length: 4 }, () => [
+      "[remote-tools] dropped 1 gateway tool(s)",
+    ]),
+  );
+});
+
+test("Google accepts the edge's real Drive upload as its two-phase write behind the googleDriveUpload card, and only so (Task-1713)", () => {
+  const upload = edgeGoogleListing().find(
+    (t) => t.name === "google_drive_upload",
+  )!;
+  assert.deepEqual(acceptRemoteTools([upload]), [
+    {
+      name: "google_drive_upload",
+      effect: "write",
+      actionKey: "google:write",
+      product: "google",
+      kind: "googleDriveUpload",
+      twoPhase: true,
+    },
+  ]);
+  const { twoPhase: _twoPhase, ...oneCall } = upload;
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  log.mockClear();
+  for (const variant of [
+    { ...upload, actionKey: "google:read" },
+    { ...upload, effect: "read" },
+    { ...upload, actionKey: "jira:write" },
     oneCall,
   ])
     assert.deepEqual(acceptRemoteTools([variant]), [], JSON.stringify(variant));

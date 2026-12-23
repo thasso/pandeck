@@ -2747,9 +2747,10 @@ path above.
   (`google_calendar_list_events`, `google_drive_search_files`,
   `google_drive_get_file`, `google_gmail_read`, `google_meet_list_records`), so
   any later tool of theirs, notifications included, stays out until a change
-  admits it. `google_gmail_archive` is admitted only as a two-phase write
-  ("Gateway writes"), and `google_drive_download` only as a file tool ("Gateway
-  file tools"). The two reserved server-only reads, `google_drive_preview` and
+  admits it. `google_gmail_archive` and `google_drive_upload` (Task-1713) are
+  admitted only as two-phase writes ("Gateway writes"), and
+  `google_drive_download` only as a file tool ("Gateway file tools"). The two
+  reserved server-only reads, `google_drive_preview` and
   `google_gmail_thread_preview` (`SERVER_READS`), require their exact
   `google:drive_preview` / `google:gmail_thread_preview` action key, read
   effect, no `file` key and bounded description/object schema. They can be
@@ -2850,28 +2851,37 @@ path above.
   `tools.list: <code>; keeping the current tools`.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
-  `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive`
-  (Task-1576), listed by the edge as two-phase writes, join their product's
-  gateway group under the local tool's name, description, schema and
-  `sideEffects` class, so Plan leaves them out. A call rechecks the connection,
-  the toggle and the listing, then runs `tools.prepare`, which writes nothing;
-  it checks the proposal and raises the local `jiraIssue`, `confluencePage` or
-  `gmailArchive` card with context `{via: "gateway"}`. The Gmail card also
-  carries the gateway's Google account id as `googleSubject` (server-only
-  context, printable ASCII up to 253 characters), its apply's `site`; the card's
+  `jira_mutate_issue`, `confluence_mutate_page`, `google_gmail_archive`
+  (Task-1576) and `google_drive_upload` (Task-1713), listed by the edge as
+  two-phase writes, join their product's gateway group under the local tool's
+  name, description, schema and `sideEffects` class, so Plan leaves them out. A
+  call rechecks the connection, the toggle and the listing, then runs
+  `tools.prepare`, which writes nothing; it checks the proposal and raises the
+  local `jiraIssue`, `confluencePage`, `gmailArchive` or `googleDriveUpload`
+  card with context `{via: "gateway"}`. The Gmail and Drive cards also carry the
+  gateway's Google account id as `googleSubject` (server-only context, printable
+  ASCII up to 253 characters, never in the body), its apply's `site`; the card's
   title, summary, items and the tool's text are the local tool's
-  (`gmailArchive.ts`, shared by both modes). Only that kind's executor applies
-  it, through `tools.apply` bounded at 55 s (an upload's at
-  `uploadApplyCallMs(W)`, below), never with local credentials and never locally
-  as a fallback. The shallow prepare, apply and failure-`itemEffects` decoders
-  accept up to 200 records; each product keeps its own closed check: Atlassian
-  proposals allow 10 and Gmail archive allows 200. Its guards, outcome table,
+  (`gmailArchive.ts`, `googleDriveUpload.ts`, shared by both modes). A Drive
+  proposal must carry no warnings and exactly one item, closed-checked by the
+  leaf; its result link must be a Drive or Docs link (`isDriveResultLink`),
+  never the `https://<site>/` rule. Only that kind's executor applies it,
+  through `tools.apply` bounded at 55 s (an upload's at `uploadApplyCallMs(W)`,
+  below), never with local credentials and never locally as a fallback. The
+  shallow prepare, apply and failure-`itemEffects` decoders accept up to 200
+  records; each product keeps its own closed check: Atlassian proposals allow
+  10, Gmail archive allows 200 and Drive upload 1. Its guards, outcome table,
   texts and rollback are in `docs/approvals.md` "Gateway-prepared cards".
 - **Gateway uploads** (Task-1441 P8a, Task-1704 PR-C,
   `tools/gateway/remoteUploads.ts`, the edge's side under "Client-mode
   uploads"). In `confluence_mutate_page` and `jira_mutate_issue`,
-  `uploadAttachment` items keep the local schema, `sourceAttachmentId` or
-  `sourcePath`, and Pandeck resolves the source as the local tool does.
+  `uploadAttachment` items, and in `google_drive_upload` (Task-1713) its one
+  `create` or `replace` item, keep the local schema, `sourceAttachmentId` or
+  `sourcePath`, and Pandeck resolves the source as the local tool does. Which
+  items upload is each write's own predicate (`UploadRule.uploadItem` on its
+  `WRITES` row: `isJiraUploadItem`, `isConfluenceUploadItem`,
+  `isDriveUploadItem`), used for the freeze, the binding and the apply's
+  streams; no rule is shared across products.
   - **Freeze.** Before `tools.prepare`, a stat pre-check of every upload item
     reads and copies nothing: the local tool's texts for a missing, empty or
     oversized source, then "These uploads total more than 100 MiB, which is the
@@ -2894,7 +2904,10 @@ path above.
     source exactly (staged id, digest, size, source, media type) and a target
     name by the local rule. Jira takes the trimmed `fileName` or the source
     name, maps empty MIME to `null`, and cannot replace by attachment id.
-    Confluence keeps MIME as declared and the site's title for replacement. A
+    Confluence keeps MIME as declared and the site's title for replacement.
+    Drive keeps the requested `operation`, and the attachment's `fileName` and
+    `mediaType` must be the core's for that source (`driveAttachmentOf`: the
+    shown source name and its media type); the Drive name is the row's own. A
     row naming a source this call did not freeze, or any other mismatch, is "The
     gateway answered something this server can't show as a proposal; nothing was
     prepared." So an answer cannot select another local file.
@@ -2916,7 +2929,9 @@ path above.
     written. Busy open owns nothing to release. After the send, the outcome
     table applies with the product's upload text (`docs/approvals.md`). Pandeck
     releases nothing: the edge releases an upload an apply took itself. None of
-    these outcomes discards the card's staged copies.
+    these outcomes discards the card's staged copies. Whether a copy is
+    committed is read from cards of the call's own kind (`jiraIssue`,
+    `confluencePage` or `googleDriveUpload`) that name it.
   - **Deploy Jira uploads edge first.** A PR-B Pandeck still refuses uploads
     locally against the new edge. A new Pandeck against a PR-B edge gets the
     missing-context refusal below; a pre-PR-B edge refuses the operation at
@@ -3084,17 +3099,18 @@ path above.
   on the gateway answers the edge's fixed text, which says to connect it on the
   gateway's page. Settings → Google Workspace shows no gateway Google connection
   status either, and a Google read without a Google connection on the gateway
-  answers the edge's fixed text. The Gmail archive runs on the gateway behind
-  the local card ("Gateway writes"), and the Drive download as a gateway file
-  tool ("Gateway file tools"), one file at a time. Drive and Gmail previews run
-  through server-only gateway reads. The client-mode attachment/extraction
-  exception is detailed under "Google reads": preserve bounded opening text with
-  truncation, or a skip note when no usable bounded extraction is possible;
-  declared over-bound attachments are skipped before fetching. Pandeck's local
-  Jira, Confluence and Google tools are not offered in client mode; their
-  gateway groups replace them. The edge lists its file tools, and sends file
-  answers, to every `gateway-client/1.x` peer whatever version it announced: a
-  peer before 1.2 sees `confluence_download_attachment`, `github_download_file`,
+  answers the edge's fixed text. The Gmail archive and the Drive upload run on
+  the gateway behind the local card ("Gateway writes", "Gateway uploads"), and
+  the Drive download as a gateway file tool ("Gateway file tools"), one file at
+  a time. Drive and Gmail previews run through server-only gateway reads. The
+  client-mode attachment/extraction exception is detailed under "Google reads":
+  preserve bounded opening text with truncation, or a skip note when no usable
+  bounded extraction is possible; declared over-bound attachments are skipped
+  before fetching. Pandeck's local Jira, Confluence and Google tools are not
+  offered in client mode; their gateway groups replace them. The edge lists its
+  file tools, and sends file answers, to every `gateway-client/1.x` peer
+  whatever version it announced: a peer before 1.2 sees
+  `confluence_download_attachment`, `github_download_file`,
   `jira_download_attachment` and `google_drive_download` but cannot take their
   answers. A Pandeck from before P7a drops the entry at admission (it is not a
   mapped read), so only other pre-1.2 clients see a tool they cannot use.
@@ -3785,12 +3801,13 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 eleven GitHub read tools (Task-1449, below), `github_list_notifications` on the
 user's personal access token and the `/mcp`-only `github_get_ref_checks`
 snapshot (Task-1551 B1, below), five Google read tools (Task-1574, below), and
-fourteen write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
-`google_gmail_archive` (Task-1576), plus eleven `/mcp`-only GitHub writes. These
-are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
-(Task-1629 B2) and the eight pull-request writes (Task-1630, below). Coder has
-no edge-hosted tools: neither `tools.*` nor either gateway `/mcp` path exposes
-Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
+fifteen write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
+`google_gmail_archive` (Task-1576), `google_drive_upload` (Task-1713, below),
+plus eleven `/mcp`-only GitHub writes. These are `github_mutate_issue`,
+`github_rerun_actions_run`, `github_delete_branch` (Task-1629 B2) and the eight
+pull-request writes (Task-1630, below). Coder has no edge-hosted tools: neither
+`tools.*` nor either gateway `/mcp` path exposes Coder. The Pandeck-hosted tools
+use the typed `coder.api` client method below.
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -4405,17 +4422,17 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
   **Order.** Input checks (`timeZone`, then the core's own refusals) run before
   the vault read; then the area gate; then the zone; then the read. The gate
   needs every area the call reads in `gatewayUiGoogleAreas(view.scope)`
-  (`@assistant/shared/gatewayUi`, exact scope membership): Calendar (plus Meet
-  with `includeMeetRecords` or `includeMeetArtifacts`), Drive, Gmail, Meet (plus
-  Calendar with `includeCalendarMatches`). The first missing area, in Gmail,
-  Drive, Calendar, Meet order, answers "Google did not grant `<Area>`; connect
-  Google again on the gateway's page and allow it." with no Google request. The
-  zone is the input, else the user's Calendar setting
-  (`users/me/settings/timezone`, only with Calendar granted, cached per the
-  view's `subject` for 10 minutes, at most 256 users), else UTC. `timeZone` is
-  captured at call start; a settings change during an in-flight call takes
-  effect on the next call. Gmail's label cache is also keyed by `subject`
-  (local: one key, as before).
+  (`@assistant/shared/gatewayUi`, exact scope membership; Drive is `drive` or
+  `drive.readonly`, Task-1713): Calendar (plus Meet with `includeMeetRecords` or
+  `includeMeetArtifacts`), Drive, Gmail, Meet (plus Calendar with
+  `includeCalendarMatches`). The first missing area, in Gmail, Drive, Calendar,
+  Meet order, answers "Google did not grant `<Area>`; connect Google again on
+  the gateway's page and allow it." with no Google request. The zone is the
+  input, else the user's Calendar setting (`users/me/settings/timezone`, only
+  with Calendar granted, cached per the view's `subject` for 10 minutes, at most
+  256 users), else UTC. `timeZone` is captured at call start; a settings change
+  during an in-flight call takes effect on the next call. Gmail's label cache is
+  also keyed by `subject` (local: one key, as before).
 
   **Edge policy** (`edgeReadPolicy`, fresh per call; the local tools keep
   `LOCAL_POLICY`, today's behavior). Requests go only to
@@ -4577,6 +4594,50 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
   shortcut without a target have their own fixed texts; every other failure is
   the reads' text. The log is the `google view` line, then the call's line.
 
+- **Drive upload** (Task-1713, `gatewayTools/googleDriveUpload.ts`, core
+  `googleDriveWrite.ts` and leaf `googleDriveUpload.ts`, shared with the local
+  tool; effect `write`, action key `google:write`, deadline 45 s, an upload's
+  grown by W). `google_drive_upload` takes the local schema (exactly one
+  `create` or `replace` item). A client runs it in two phases
+  (`twoPhase: true`), the approved bytes arriving through `uploads.open/put`
+  before the apply ("Client-mode uploads" below); `/mcp` refuses every call
+  before the vault read with "Uploading to Google Drive isn't available on this
+  connection; nothing was written." until its file transfer exists (Task-1470),
+  and its `/mcp` switch is off by default.
+
+  **Prepare**, writing nothing: the arguments (`checkDriveUploadParams`,
+  `invalid_params` with the leaf's text); the declared source, before the vault
+  read: a `sourcePath`, an undeclared or unnamed source, or more than 100 MiB is
+  "The gateway did not receive the file for this upload; nothing was written.";
+  then the view; its `subject` printable ASCII of at most 253 characters (the
+  client's `site` bound), else a fixed refusal; then the exact
+  `https://www.googleapis.com/auth/drive` scope (the area gate's
+  `drive.readonly` is not enough), else "Google did not grant Google Drive
+  upload permission; connect Google again on the gateway's page and allow full
+  Drive access."; then the shared plan under the edge read policy (the folder,
+  My Drive's root or the target, and the import table when converting); then the
+  closed item check. The answer's `site` is the subject and `warnings` is empty;
+  a proposal that would carry the token is withheld.
+
+  **Apply**: the view; `site` still its subject, else the account-changed text;
+  the scope again (with " Nothing was written."); the closed item check and the
+  attached upload (`invalid_params`). Then the shared apply: the folder or file
+  rechecked (a replace refuses a moved head revision), the staged bytes proven,
+  then one synchronous fence with nothing awaited before the initiation `fetch`:
+  the caller's cancel answers the stopped text, the deadline an abort, past
+  `deadlineAt` less 7 s the stop-cutoff text, all with nothing sent. The item is
+  marked `possible` only right before the `PUT`, which carries no token and goes
+  to the session URI the initiation answered; that URI is never logged, answered
+  or put in a text. A refused initiation is "Google Drive did not start the
+  upload; nothing was written."; every failure after the `PUT` left is "Google
+  Drive did not confirm the upload; the file may already be there. Check Drive
+  before asking again." Each refusal code answers its fixed edge text
+  (`DRIVE_UPLOAD_EDGE_TEXT`), never the local one, which may name the file.
+  Success answers the one record
+  `{effects: "possible", fileId, name, mimeType, webViewLink?}`. The log is the
+  `google view` line, then
+  `tool google_drive_upload prepare|apply client <id> …`.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp` (per-harness setup:
   [gateway-mcp.md](gateway-mcp.md)): stateless Streamable HTTP with JSON
@@ -4688,28 +4749,29 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
   nothing. Every other cell follows the default rule: on for Pandeck; on `/mcp`
   for every read, and for a write only when `/mcp` ran it before the policy
   (`jira_mutate_issue`, `confluence_mutate_page`, `google_gmail_archive`), so
-  with nothing stored every channel behaves as before. The catalog is the edge's
-  client-link tools at start (Pandeck for each, `/mcp` where `/mcp` admits it),
-  the edge's `/mcp`-only tools (`/mcp` only, `mcpOnly` below), and the
-  Pandeck-hosted tools (Pandeck). A Pandeck-hosted name the edge also offers on
-  `/mcp` is one row with both channels: `github_get_ref_checks` is Pandeck's
-  tool for Pandeck and the edge's snapshot for `/mcp`, each switched on its own.
-  The same applies to all eleven GitHub writes, each with a separate `/mcp` cell
-  off by default. A channel that cannot run a tool is not available and cannot
-  be set. A client-only edge tool (`clientOnly`: Pandeck's Drive and Gmail card
-  previews) is card plumbing, not an agent tool, so it is outside the policy: it
-  has no row, cannot be set, and the host always lists and runs it on the client
-  link, even with every row off. `jira.api` (Task-1399), Pandeck's non-agent
-  Jira reads (Settings, ticket search, Tempo enrichment), is no tool either: it
-  has no row, its caller carries no `exposed` predicate, and the edge always
-  admits it, whatever the Jira tools' switches say. `keyed.api` (Task-1609,
-  Context7 and Brave Search) and `tempo.api` (Task-1608) are host paths too, not
-  tools: Pandeck's `context7_*`, `web_search` and Tempo tools that use them are
-  hosted by Pandeck and have no rows, their callers carry only the service's
-  key, never `exposed`, and only the edge's service switches decide whether they
-  run. Pandeck's Forgejo tools (`forgejo.api`, Task-1607) are not yet covered:
-  they have no rows and their requests name no tool (follow-up Task-1624). The
-  host (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
+  with nothing stored every channel behaves as before; `google_drive_upload`
+  (Task-1713) is off on `/mcp` by default. The catalog is the edge's client-link
+  tools at start (Pandeck for each, `/mcp` where `/mcp` admits it), the edge's
+  `/mcp`-only tools (`/mcp` only, `mcpOnly` below), and the Pandeck-hosted tools
+  (Pandeck). A Pandeck-hosted name the edge also offers on `/mcp` is one row
+  with both channels: `github_get_ref_checks` is Pandeck's tool for Pandeck and
+  the edge's snapshot for `/mcp`, each switched on its own. The same applies to
+  all eleven GitHub writes, each with a separate `/mcp` cell off by default. A
+  channel that cannot run a tool is not available and cannot be set. A
+  client-only edge tool (`clientOnly`: Pandeck's Drive and Gmail card previews)
+  is card plumbing, not an agent tool, so it is outside the policy: it has no
+  row, cannot be set, and the host always lists and runs it on the client link,
+  even with every row off. `jira.api` (Task-1399), Pandeck's non-agent Jira
+  reads (Settings, ticket search, Tempo enrichment), is no tool either: it has
+  no row, its caller carries no `exposed` predicate, and the edge always admits
+  it, whatever the Jira tools' switches say. `keyed.api` (Task-1609, Context7
+  and Brave Search) and `tempo.api` (Task-1608) are host paths too, not tools:
+  Pandeck's `context7_*`, `web_search` and Tempo tools that use them are hosted
+  by Pandeck and have no rows, their callers carry only the service's key, never
+  `exposed`, and only the edge's service switches decide whether they run.
+  Pandeck's Forgejo tools (`forgejo.api`, Task-1607) are not yet covered: they
+  have no rows and their requests name no tool (follow-up Task-1624). The host
+  (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
   predicate for its channel. Its listings drop what the user turned off. `call`,
   `callForClient`, `prepare`, `apply` and `mcpCall` refuse such a tool right
   after the name lookup, before arguments, file permits, uploads and any
@@ -5078,29 +5140,29 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
   edge sends `tools.changed {}` to that user's 1.13 connections only, answered
   `{}`; a failed push logs `client <id> tools.changed: failed`.
 - **Two-phase writes** (`gateway-client/1.1`, Task-1463 P6a). `tools.list` marks
-  `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive` (its
-  own order under "Gmail archive" above) `twoPhase: true`.
-  `tools.prepare {name, args}` checks `args` against the tool's schema, runs the
-  Confluence gates, reads the credential and runs the shared prepare under 30 s,
-  writing nothing. It answers `{ok: true, site, items, warnings}`: `site` the
-  credential's, `items` exactly what the shared prepare built (the card data, at
-  most 1,048,576 bytes of JSON, passing the closed proposal check in
-  `jiraMutationCheck.ts` / `confluenceMutationCheck.ts`), and up to 10 vetted
-  warnings of 300 characters, the tenth counting the rest. A refusal is the
-  one-call prepare's D-W2 text, ending "Nothing was written to Jira." (or
-  Confluence); an answer any string or key of which, or whose JSON, would carry
-  any secret form or 16-character piece of one is refused whole. The answer
-  stays within 1,081,344 bytes. `tools.apply {name, site, items}` takes the
-  items the user approved and, before any request, refuses with
-  `effects: "none"`: a Confluence gate, a `site` other than the credential's
-  ("The gateway's Atlassian site changed since this proposal was prepared;
-  nothing was written. Ask for a new proposal.") and items failing the closed
-  check or its size (`invalid_params`, "The approved items are not a valid
-  proposal for this tool; nothing was written."). It then runs the shared apply
-  on a copy under the 45 s deadline. The client's `cancel` aborts no running
-  request; no further item starts, each answering "Not applied: the request
-  ended before this change started." Items past the 7 s stop answer the one-call
-  runner's out-of-time text. The answer is
+  `jira_mutate_issue`, `confluence_mutate_page`, `google_gmail_archive` and
+  `google_drive_upload` (their own order under "Gmail archive" and "Drive
+  upload" above) `twoPhase: true`. `tools.prepare {name, args}` checks `args`
+  against the tool's schema, runs the Confluence gates, reads the credential and
+  runs the shared prepare under 30 s, writing nothing. It answers
+  `{ok: true, site, items, warnings}`: `site` the credential's, `items` exactly
+  what the shared prepare built (the card data, at most 1,048,576 bytes of JSON,
+  passing the closed proposal check in `jiraMutationCheck.ts` /
+  `confluenceMutationCheck.ts`), and up to 10 vetted warnings of 300 characters,
+  the tenth counting the rest. A refusal is the one-call prepare's D-W2 text,
+  ending "Nothing was written to Jira." (or Confluence); an answer any string or
+  key of which, or whose JSON, would carry any secret form or 16-character piece
+  of one is refused whole. The answer stays within 1,081,344 bytes.
+  `tools.apply {name, site, items}` takes the items the user approved and,
+  before any request, refuses with `effects: "none"`: a Confluence gate, a
+  `site` other than the credential's ("The gateway's Atlassian site changed
+  since this proposal was prepared; nothing was written. Ask for a new
+  proposal.") and items failing the closed check or its size (`invalid_params`,
+  "The approved items are not a valid proposal for this tool; nothing was
+  written."). It then runs the shared apply on a copy under the 45 s deadline.
+  The client's `cancel` aborts no running request; no further item starts, each
+  answering "Not applied: the request ended before this change started." Items
+  past the 7 s stop answer the one-call runner's out-of-time text. The answer is
   `{ok: true, results, effects, trimmed?}`, one result record per item (the
   result contract in `jiraMutationResult.ts` / `confluenceMutationResult.ts`:
   vetted identifiers, links and texts, no input field), or
@@ -5230,9 +5292,12 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
 
 - **Client-mode uploads** (`gateway-client/1.3`, Task-1441 P8a;
   `gatewayTools/uploads.ts`, decoded in `gateway/clientMethods.ts`). Pandeck
-  sends the approved bytes of `uploadAttachment` items before the apply that
-  writes them, on the same connection (Pandeck's side: "Gateway uploads" under
-  Client mode).
+  sends the approved bytes of upload items before the apply that writes them, on
+  the same connection (Pandeck's side: "Gateway uploads" under Client mode).
+  Which items upload is the tool's own predicate, its descriptor's `uploadItem`
+  (Jira's and Confluence's `uploadAttachment`, every Drive upload item,
+  Task-1713); the declared-source check and the store's `consume` use it, and a
+  tool without one uploads nothing, so an upload named to it is refused.
   - **Methods.** `tools.prepare` may carry
     `uploads: [{stagedAttachmentId, name, mimeType, size, sha256, source}]` (at
     most ten, ids unique), the sources its upload items name by
@@ -5251,9 +5316,10 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
     fixed text (busy, invalid, expired, in use), and a bad put or request
     discards the upload. An id another connection opened reads as unknown and
     discards nothing.
-  - **Gates.** `confluence_mutate_page` and `jira_mutate_issue` admit upload
-    items only in a prepare that declared `uploads` or an apply that names
-    `uploadId`. Prepare rejects undeclared or unused sources, upload items with
+  - **Gates.** `confluence_mutate_page`, `jira_mutate_issue` and
+    `google_drive_upload` admit upload items only in a prepare that declared
+    `uploads` or an apply that names `uploadId` (Drive's under "Drive upload"
+    above). Prepare rejects undeclared or unused sources, upload items with
     `sourcePath`, and calls over 100 MiB of upload work before reading
     credentials. On `/mcp` upload items name `sourceUploadRef` ("`/mcp`
     transfers" below); a one-phase call that reaches either tool without the
@@ -6445,7 +6511,8 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   asks for those two only), refused with a fixed text naming only the field.
   Without it the gateway asks for `openid`, `email`, `profile`,
   `https://www.googleapis.com/auth/calendar.readonly`,
-  `https://www.googleapis.com/auth/drive.readonly`,
+  `https://www.googleapis.com/auth/drive` (full Drive, for the Drive upload,
+  Task-1713; it covers the Drive reads),
   `https://www.googleapis.com/auth/gmail.modify` and
   `https://www.googleapis.com/auth/meetings.space.readonly`, in that order. The
   Google client needs the redirect URI `<publicOrigin>/auth/google/callback` and
@@ -6924,8 +6991,8 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     address as the vault holds it, answered only when it passes
     `isGatewayUiDisplayText`. `granted` lists the areas the record's GRANTED
     scope covers (`gatewayUiGoogleAreas`, never the requested list), in the
-    order `gmail` (`gmail.modify` or `gmail.readonly`), `drive`
-    (`drive.readonly`), `calendar` (`calendar.readonly`) and `meet`
+    order `gmail` (`gmail.modify` or `gmail.readonly`), `drive` (`drive` or
+    `drive.readonly`), `calendar` (`calendar.readonly`) and `meet`
     (`meetings.space.readonly`), each the full
     `https://www.googleapis.com/auth/…` name; any other scope counts for none.
     The scope string itself and every token stay on the edge. Reading the status

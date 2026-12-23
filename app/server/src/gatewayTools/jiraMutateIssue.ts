@@ -34,7 +34,7 @@ import {
   type JiraMutationParams,
 } from "../jiraMutate.ts";
 import { applyJiraMutationItems } from "../jiraMutateApply.ts";
-import { checkJiraIssueItems } from "../jiraMutationCheck.ts";
+import { checkJiraIssueItems, isJiraUploadItem } from "../jiraMutationCheck.ts";
 import { JiraMutationError } from "../jiraMutationErrors.ts";
 import {
   buildJiraResultRecord,
@@ -609,15 +609,7 @@ function gateUploads(
   via: { path: "mcp" | "client"; uploads: boolean },
 ): void {
   if (via.uploads || !Array.isArray(items)) return;
-  if (
-    (items as unknown[]).some(
-      (item) =>
-        typeof item === "object" &&
-        item !== null &&
-        "operation" in item &&
-        item.operation === "uploadAttachment",
-    )
-  )
+  if ((items as unknown[]).some(isJiraUploadItem))
     throw new ToolError(
       via.path === "mcp"
         ? MCP_UPLOAD_UNAVAILABLE
@@ -639,6 +631,7 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
     classify: (item) => classifyUploadItem(item, "uploadAttachment"),
     mcpInputSchema: mcpMutateIssueParamsSchema,
   },
+  uploadItem: isJiraUploadItem,
   async execute(params, ctx) {
     const requested = (params as JiraMutationParams).items;
     // Before the credential: an upload needs the upload the host claimed.
@@ -675,7 +668,8 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
         path: "client",
         uploads: ctx.uploads !== undefined,
       });
-      if (ctx.uploads) checkDeclaredSources(items, ctx.uploads);
+      if (ctx.uploads)
+        checkDeclaredSources(items, ctx.uploads, isJiraUploadItem);
       return runPrepare(ctx, JIRA_PREPARE(items, ctx.uploads));
     },
     apply(request, ctx) {

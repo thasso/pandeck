@@ -915,7 +915,8 @@ const GOOGLE_SCOPE_PREFIX = "https://www.googleapis.com/auth/";
 /** The granted scopes, any one of which covers an area. */
 const GOOGLE_AREA_SCOPES: Record<GatewayUiGoogleArea, readonly string[]> = {
   gmail: ["gmail.modify", "gmail.readonly"],
-  drive: ["drive.readonly"],
+  // The full scope (Task-1713, the edge's default) reads Drive too.
+  drive: ["drive", "drive.readonly"],
   calendar: ["calendar.readonly"],
   meet: ["meetings.space.readonly"],
 };

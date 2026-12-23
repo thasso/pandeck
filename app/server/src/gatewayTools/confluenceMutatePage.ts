@@ -50,7 +50,10 @@ import {
   type ConfluenceMutateParams,
 } from "../confluenceMutate.ts";
 import { applyConfluenceMutationItems } from "../confluenceMutateApply.ts";
-import { checkConfluencePageItems } from "../confluenceMutationCheck.ts";
+import {
+  checkConfluencePageItems,
+  isConfluenceUploadItem,
+} from "../confluenceMutationCheck.ts";
 import { ConfluenceMutationError } from "../confluenceMutationErrors.ts";
 import {
   buildConfluenceResultRecord,
@@ -666,6 +669,7 @@ export function confluenceMutatePageTool(
       classify: (item) => classifyUploadItem(item, "uploadAttachment"),
       mcpInputSchema: mcpConfluenceMutateParamsSchema,
     },
+    uploadItem: isConfluenceUploadItem,
     async execute(params, ctx) {
       const requested = params as ConfluenceMutateParams;
       // Before the credential, so a refused call reads and sends nothing.
@@ -703,7 +707,8 @@ export function confluenceMutatePageTool(
           path: "client",
           uploads: ctx.uploads !== undefined,
         });
-        if (ctx.uploads) checkDeclaredSources(items, ctx.uploads);
+        if (ctx.uploads)
+          checkDeclaredSources(items, ctx.uploads, isConfluenceUploadItem);
         return runPrepare(ctx, CONFLUENCE_PREPARE(items, ctx.uploads));
       },
       apply(request, ctx) {

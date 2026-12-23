@@ -56,6 +56,7 @@ import {
   type DriveUploadItem,
   type DriveUploadRecord,
   type DriveUploadRefusalCode,
+  type DriveUploadRequest,
   type DriveUploadTarget,
 } from "./googleDriveUpload.ts";
 import { inferMimeFromName } from "./mimeByName.ts";
@@ -122,6 +123,22 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /* -------------------------------- arguments -------------------------------- */
+
+/** Where the checked arguments upload to. */
+export function driveDestinationOf(
+  request: DriveUploadRequest,
+): DriveUploadDestination {
+  if (request.operation === "replace")
+    return { operation: "replace", fileId: request.fileId };
+  return {
+    operation: "create",
+    ...(request.parentId !== undefined ? { parentId: request.parentId } : {}),
+    ...(request.name !== undefined ? { name: request.name } : {}),
+    ...(request.convertTo !== undefined
+      ? { convertTo: request.convertTo }
+      : {}),
+  };
+}
 
 /** A Drive id from an id or a Drive/Docs URL, or an `input` refusal. */
 function driveIdOf(value: string): string {
@@ -323,6 +340,26 @@ async function checkImport(
 /* ---------------------------------- plan ---------------------------------- */
 
 /**
+ * The card's record of a frozen source: its name cleaned and bounded, the
+ * type it declares to Drive (the recorded one, else the name's). The one
+ * rule for every path, so a client can bind a gateway's prepared item to
+ * what it froze.
+ */
+export function driveAttachmentOf(
+  source: DriveUploadSource,
+): DriveUploadAttachment {
+  const fileName = shownDriveName(source.name, "file");
+  return {
+    fileName,
+    mediaType: mediaTypeOf(source.mimeType, fileName),
+    size: source.size,
+    source: source.source,
+    stagedAttachmentId: source.stagedAttachmentId,
+    sha256: source.sha256,
+  };
+}
+
+/**
  * The card item for uploading `source` to `destination`, read from Drive and
  * checked; writes nothing.
  */
@@ -331,15 +368,8 @@ export async function planDriveUpload(
   destination: DriveUploadDestination,
   source: DriveUploadSource,
 ): Promise<DriveUploadItem> {
-  const fileName = shownDriveName(source.name, "file");
-  const attachment: DriveUploadAttachment = {
-    fileName,
-    mediaType: mediaTypeOf(source.mimeType, fileName),
-    size: source.size,
-    source: source.source,
-    stagedAttachmentId: source.stagedAttachmentId,
-    sha256: source.sha256,
-  };
+  const attachment = driveAttachmentOf(source);
+  const { fileName } = attachment;
   if (destination.operation === "replace") {
     const target = await readTarget(ctx, driveIdOf(destination.fileId));
     return { operation: "replace", attachment, target };

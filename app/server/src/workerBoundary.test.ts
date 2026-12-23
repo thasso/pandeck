@@ -762,7 +762,8 @@ test("the gateway's edge reaches the vault only through its port", () => {
  * GitHub read core (its stateless config, the review-thread leaf, the search
  * type rule and the check-status leaf), the Google read core (its request
  * layer, the import-free answer shapes, zone-explicit time, schemas, the four
- * reads, Meet artifacts and Calendar-Meet linking), the shared Jira mutation core
+ * reads, Meet artifacts and Calendar-Meet linking), the Google Drive upload's
+ * leaf, core and verified raw body (Task-1713), the shared Jira mutation core
  * (prepare, apply, rank, sprint, permissions and their typed errors), the
  * shared Confluence mutation core (prepare, apply, attachment change and their
  * typed errors) and their helpers, the applies' import-free write hooks
@@ -807,6 +808,10 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleCalendarMeetChains.ts",
   "googleDriveDownload.ts",
   "googleDriveRead.ts",
+  // The Drive upload's contract leaf and its shared plan/apply core
+  // (Task-1713).
+  "googleDriveUpload.ts",
+  "googleDriveWrite.ts",
   "googleGmailRead.ts",
   "googleMeetArtifacts.ts",
   "googleMeetRead.ts",
@@ -864,6 +869,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "slackWatchRead.ts",
   "slackWebApi.ts",
   "slackUrls.ts",
+  // The Drive upload's raw body: fresh pieces, digest before the last.
+  "verifiedUploadBody.ts",
   "writeScope.ts",
   "@assistant/shared/confluenceMutation",
   "@assistant/shared/gatewayUi",
@@ -949,7 +956,7 @@ test("only the edge's entry loads its tools, and they reach no server state", ()
 
 /**
  * The two-phase proposal checks and result contracts (Task-1463 P6a; the
- * Gmail archive leaf, Task-1576): both
+ * Gmail archive leaf, Task-1576; the Drive upload leaf, Task-1713): both
  * sides of `tools.prepare`/`tools.apply` load them, so they reach nothing but
  * each other and the import-free shared mutation leaves, never a transport,
  * a credential or the shared cores they describe.
@@ -958,6 +965,7 @@ const CONTRACT_MODULES = new Set([
   "confluenceMutationCheck.ts",
   "confluenceMutationResult.ts",
   "gmailArchive.ts",
+  "googleDriveUpload.ts",
   "jiraMutationCheck.ts",
   "jiraMutationResult.ts",
   "mutationCheckRules.ts",

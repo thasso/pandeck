@@ -130,6 +130,7 @@ test("the edge's tools offer the host's listing", () => {
       "jira_mutate_issue",
       "confluence_mutate_page",
       "google_gmail_archive",
+      "google_drive_upload",
     ],
   );
   // Every tool but the /mcp-only ones (Task-1551 B1).

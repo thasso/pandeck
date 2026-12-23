@@ -5,6 +5,8 @@
  */
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { isConfluenceUploadItem } from "../confluenceMutationCheck.ts";
+import { isDriveUploadItem } from "../googleDriveUpload.ts";
 import { createFileBudget } from "./host.ts";
 import { ITEMS_INVALID } from "./twoPhase.ts";
 import {
@@ -172,7 +174,11 @@ describe("put", () => {
     );
     chunk.fill(0);
     const consumed = attached(
-      scope.consume(opened.uploadId, [item("s", source)]),
+      scope.consume(
+        opened.uploadId,
+        [item("s", source)],
+        isConfluenceUploadItem,
+      ),
     );
     const bytes = await consumed.upload.stagedBytes(
       item("s", source).attachment,
@@ -253,7 +259,13 @@ describe("put", () => {
     other.invalid(opened.uploadId);
     other.release(opened.uploadId);
     other.end();
-    expect(other.consume(opened.uploadId, [item("s", source)])).toMatchObject({
+    expect(
+      other.consume(
+        opened.uploadId,
+        [item("s", source)],
+        isConfluenceUploadItem,
+      ),
+    ).toMatchObject({
       ok: false,
       message: ITEMS_INVALID,
     });
@@ -292,7 +304,9 @@ describe("the unattached lifetime", () => {
     expect(fileBudget.reserved).toBeGreaterThan(0);
     vi.advanceTimersByTime(1);
     expect(fileBudget.reserved).toBe(0);
-    expect(scope.consume(uploadId, [item("s", source)])).toMatchObject({
+    expect(
+      scope.consume(uploadId, [item("s", source)], isConfluenceUploadItem),
+    ).toMatchObject({
       ok: false,
       message: UPLOAD_EXPIRED,
     });
@@ -337,7 +351,11 @@ describe("the unattached lifetime", () => {
     const source = bytesOf(4);
     const first = sealed(scope, { s: source });
     const consumed = attached(
-      scope.consume(first.uploadId, [item("s", source)]),
+      scope.consume(
+        first.uploadId,
+        [item("s", source)],
+        isConfluenceUploadItem,
+      ),
     );
     scope.end();
     expect(fileBudget.reserved).toBeGreaterThan(0);
@@ -359,8 +377,14 @@ describe("consumption (K5)", () => {
     const { fileBudget, scope } = setup();
     const source = bytesOf(4);
     const { uploadId } = sealed(scope, { s: source });
-    const first = attached(scope.consume(uploadId, [item("s", source)]));
-    const second = scope.consume(uploadId, [item("s", source)]);
+    const first = attached(
+      scope.consume(uploadId, [item("s", source)], isConfluenceUploadItem),
+    );
+    const second = scope.consume(
+      uploadId,
+      [item("s", source)],
+      isConfluenceUploadItem,
+    );
     expect(second).toMatchObject({ ok: false, message: ITEMS_INVALID });
     second.outputSettled();
     expect(
@@ -400,7 +424,9 @@ describe("consumption (K5)", () => {
     const scope = store.scope("user-1");
     const source = bytesOf(4);
     const { uploadId } = sealed(scope, { s: source });
-    const consumed = attached(scope.consume(uploadId, [item("s", source)]));
+    const consumed = attached(
+      scope.consume(uploadId, [item("s", source)], isConfluenceUploadItem),
+    );
     const hold = {
       execution: () => consumed.upload.executionSettled(),
       output: () => consumed.outputSettled(),
@@ -417,10 +443,11 @@ describe("consumption (K5)", () => {
     const { fileBudget, scope } = setup();
     const source = bytesOf(4);
     const { uploadId } = sealed(scope, { s: source });
-    const refused = scope.consume(uploadId, [
-      item("s", source, {}),
-      item("s", bytesOf(5)),
-    ]);
+    const refused = scope.consume(
+      uploadId,
+      [item("s", source, {}), item("s", bytesOf(5))],
+      isConfluenceUploadItem,
+    );
     expect(refused).toMatchObject({ ok: false, message: ITEMS_INVALID });
     expect(fileBudget.reserved).toBeGreaterThan(0);
     refused.outputSettled();
@@ -438,7 +465,11 @@ describe("consumption (K5)", () => {
       work: 4,
     });
     if (!opened.ok) throw new Error();
-    const refused = scope.consume(opened.uploadId, [item("s", bytesOf(4))]);
+    const refused = scope.consume(
+      opened.uploadId,
+      [item("s", bytesOf(4))],
+      isConfluenceUploadItem,
+    );
     expect(refused.ok).toBe(false);
     refused.outputSettled();
     expect(fileBudget.reserved).toBe(0);
@@ -483,7 +514,9 @@ describe("consumption (K5)", () => {
   ])("refuses %s, whole-call", (_what, sources, items) => {
     const { scope } = setup();
     const { uploadId } = sealed(scope, sources);
-    expect(scope.consume(uploadId, items)).toMatchObject({
+    expect(
+      scope.consume(uploadId, items, isConfluenceUploadItem),
+    ).toMatchObject({
       ok: false,
       message: ITEMS_INVALID,
     });
@@ -501,13 +534,45 @@ describe("consumption (K5)", () => {
       one,
     );
     const consumed = attached(
-      scope.consume(opened.uploadId, [
-        item("s", one),
-        { operation: "edit", pageId: "9" },
-        item("s", one, { pageId: "124" }),
-      ]),
+      scope.consume(
+        opened.uploadId,
+        [
+          item("s", one),
+          { operation: "edit", pageId: "9" },
+          item("s", one, { pageId: "124" }),
+        ],
+        isConfluenceUploadItem,
+      ),
     );
     expect(consumed.upload.work).toBe(12);
+  });
+
+  test("the write's own predicate picks its upload items: a Drive item attaches only through Drive's (Task-1713)", () => {
+    const bytes = bytesOf(6, 3);
+    const drive = (operation: string) => ({
+      operation,
+      attachment: {
+        fileName: "Plan.docx",
+        stagedAttachmentId: "s",
+        size: bytes.byteLength,
+        sha256: sha(bytes),
+      },
+    });
+    for (const operation of ["create", "replace"]) {
+      const { scope } = setup();
+      const { uploadId } = sealed(scope, { s: bytes });
+      expect(
+        attached(scope.consume(uploadId, [drive(operation)], isDriveUploadItem))
+          .upload.work,
+      ).toBe(bytes.byteLength);
+    }
+    // Under another write's predicate the same item uploads nothing, so the
+    // sealed stream is unclaimed and the upload is refused.
+    const { scope } = setup();
+    const { uploadId } = sealed(scope, { s: bytes });
+    expect(
+      scope.consume(uploadId, [drive("create")], isConfluenceUploadItem),
+    ).toMatchObject({ ok: false, message: ITEMS_INVALID });
   });
 
   test("prototype-named stream ids are ordinary keys", async () => {
@@ -523,10 +588,11 @@ describe("consumption (K5)", () => {
       ]),
     );
     const consumed = attached(
-      scope.consume(uploadId, [
-        item("__proto__", proto),
-        item("constructor", ctor),
-      ]),
+      scope.consume(
+        uploadId,
+        [item("__proto__", proto), item("constructor", ctor)],
+        isConfluenceUploadItem,
+      ),
     );
     expect(
       await consumed.upload.stagedBytes(item("__proto__", proto).attachment),
@@ -536,7 +602,9 @@ describe("consumption (K5)", () => {
   test("stagedBytes rechecks each item and refuses a mismatch as a typed defect", async () => {
     const { scope } = setup();
     const { uploadId } = sealed(scope, { s: one });
-    const consumed = attached(scope.consume(uploadId, [item("s", one)]));
+    const consumed = attached(
+      scope.consume(uploadId, [item("s", one)], isConfluenceUploadItem),
+    );
     await expect(
       consumed.upload.stagedBytes({
         ...item("s", one).attachment,

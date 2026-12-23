@@ -182,6 +182,18 @@ export const GOOGLE_DRIVE_UPLOAD_DESCRIPTION =
 
 /* ------------------------------ the arguments ------------------------------ */
 
+/**
+ * Whether a `google_drive_upload` item, as requested or as prepared, uploads
+ * a file: every one does (Task-1713). The write's own predicate for the
+ * client's freeze and binding and the edge's declared sources and upload
+ * store, never `operation === "uploadAttachment"`.
+ */
+export function isDriveUploadItem(item: unknown): boolean {
+  if (typeof item !== "object" || item === null) return false;
+  const { operation } = item as { operation?: unknown };
+  return operation === "create" || operation === "replace";
+}
+
 /** One upload's arguments, checked: exactly what the operation admits. */
 export type DriveUploadRequest =
   | {
