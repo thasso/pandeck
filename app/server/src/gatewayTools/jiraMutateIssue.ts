@@ -3,8 +3,11 @@
  * structure and shared prepare/apply core (`jiraMutate.ts`,
  * `jiraMutateApply.ts`), run with the calling user's Atlassian credential. On
  * `/mcp` the harness's own permission prompt approves the call (D-W), so one
- * call prepares and applies at once, but never uploads. Two-phase calls can
- * prepare uploads from declared metadata and apply them with sealed bytes.
+ * call prepares and applies at once. Its uploads come from bytes the agent sent
+ * to `gateway_upload_begin`'s addresses (Task-1470 D8): the host claims them
+ * before this runs, and `transferSources` hands them to the shared prepare and
+ * apply as declared sources. Two-phase calls can prepare uploads from declared
+ * metadata and apply them with sealed bytes.
  *
  * One call, under the tool's own 45 s deadline (derived from Claude Code's
  * measured 60 s MCP tool-call limit), run by the shared write runner
@@ -45,7 +48,13 @@ import {
   type NestedResults,
 } from "../mutationResultCodec.ts";
 import { jiraConfigOf } from "./atlassian.ts";
-import { checkDeclaredSources, declaredSource } from "./declaredUploads.ts";
+import {
+  checkDeclaredSources,
+  classifyUploadItem,
+  declaredSource,
+  mcpUploadItemProperties,
+  transferSources,
+} from "./declaredUploads.ts";
 import {
   ToolError,
   type AtlassianCredential,
@@ -102,11 +111,18 @@ const SHRUNK_TEXT_MAX = 200;
 const WARNING_WITHHELD = "A warning was withheld.";
 const ITEM_ERROR_FALLBACK = "The change failed.";
 
-const OPERATIONS = ["edit", "create", "comment", "rank", "sprint"] as const;
+const OPERATIONS = [
+  "edit",
+  "create",
+  "comment",
+  "rank",
+  "sprint",
+  "uploadAttachment",
+] as const;
 type Operation = (typeof OPERATIONS)[number];
 
 const JIRA_MUTATE_ISSUE_EDGE_DESCRIPTION =
-  "Change Jira issues: create tickets and sub-tasks, edit fields and Markdown content, add Markdown comments, add or remove issue links, rank backlogs and edit sprints. CommonMark/GFM is converted to Atlassian Document Format. This tool writes in one call: the client asks the user to approve it, and Jira changes as soon as it runs. Set item.operation to edit (default), create, comment, rank, or sprint; rank reorders a backlog through Jira's Agile ranking API, not the opaque rank field; sprint edits a sprint's name, dates or goal. Use it only when the user explicitly asks for the change, and ask first when the target issue or value is ambiguous. On create, confirm project and issue type with the user; never set the Cost Center, which Jira automation derives from the ticket. Keep batches small. Interrupting the call does not stop it; it may still be writing. After a timeout or interrupt, wait 60 s before reading the issues and before any retry: an early unchanged read does not prove nothing will change.";
+  "Change Jira issues: create tickets and sub-tasks, edit fields and Markdown content, add Markdown comments, add or remove issue links, rank backlogs and edit sprints. This tool writes in one call: the client asks the user to approve it, and Jira changes as soon as it runs. Set item.operation to edit (default), create, comment, rank, sprint, or uploadAttachment; rank reorders a backlog (Agile API); sprint edits a sprint's name, dates or goal; uploadAttachment attaches files sent via gateway_upload_begin. Use it only when the user explicitly asks for the change, and ask first when the target issue or value is ambiguous. On create, confirm project and issue type with the user; never set the Cost Center, which Jira automation derives from the ticket. Keep batches small. Interrupting the call does not stop it; it may still be writing. After a timeout or interrupt, wait 60 s (150 s if it uploaded files) before reading the issues and before any retry: an early unchanged read does not prove nothing will change.";
 
 const localItems = mutateIssueParamsSchema.properties.items;
 const localItem = localItems.items;
@@ -142,11 +158,47 @@ const edgeMutateIssueParamsSchema = {
   },
 } satisfies ObjectSchema;
 
+const edgeItems = edgeMutateIssueParamsSchema.properties.items;
+
+/**
+ * `/mcp`'s form (Task-1470 D7): the edge schema with `uploadAttachment`
+ * naming a `gateway_upload_begin` ref, its `size` and `sha256` in place of a
+ * session attachment or a host path.
+ */
+const mcpMutateIssueParamsSchema = {
+  ...edgeMutateIssueParamsSchema,
+  properties: {
+    ...edgeMutateIssueParamsSchema.properties,
+    items: {
+      ...edgeItems,
+      items: {
+        ...edgeItems.items,
+        properties: mcpUploadItemProperties(
+          edgeItems.items.properties,
+          "uploadAttachment",
+        ),
+      },
+    },
+  },
+} satisfies ObjectSchema;
+
+/** `/mcp`'s refusal of an upload item without its claimed upload. */
+const MCP_UPLOAD_UNAVAILABLE =
+  "Uploading attachments isn't available on this connection; nothing was written to Jira.";
+
+const FILE_NAME_MAX = 255;
+const NAME_WITHHELD = "[withheld]";
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
 /** One row of the projected result. */
 interface ProjectedItem {
   operation: Operation;
   issueKey: string | null;
   ok: boolean;
+  /** uploadAttachment: the vetted destination and the claimed bytes. */
+  fileName?: string;
+  size?: number;
+  sha256?: string;
   url?: string;
   createdKey?: string;
   /** A posted comment's ID, only for a comment that succeeded. */
@@ -218,10 +270,27 @@ export function projectMutationResult(
             IDENTIFIER_FORMATS.jiraCommentId,
           )
         : undefined;
+    const upload =
+      item.operation === "uploadAttachment" ? item.attachment : undefined;
     return {
       operation: operationOf(item),
       issueKey: issueKey ?? null,
       ok: typeof item.error !== "string",
+      ...(upload
+        ? {
+            fileName: projectText(
+              typeof upload.fileName === "string" ? upload.fileName : "",
+              credential,
+              FILE_NAME_MAX,
+              NAME_WITHHELD,
+            ),
+            ...(typeof upload.size === "number" ? { size: upload.size } : {}),
+            ...(typeof upload.sha256 === "string" &&
+            SHA256_HEX.test(upload.sha256)
+              ? { sha256: upload.sha256 }
+              : {}),
+          }
+        : {}),
       ...(url !== undefined ? { url } : {}),
       ...(createdKey !== undefined ? { createdKey } : {}),
       ...(commentId !== undefined ? { commentId } : {}),
@@ -427,6 +496,7 @@ function declaredPrepareDeps(
 function jiraPhases(
   items: JiraMutationParams["items"],
   uploads?: ReadonlyMap<string, UploadEntry>,
+  staged?: AttachedUpload["stagedBytes"],
 ): (
   config: JiraConfig,
   credential: AtlassianCredential,
@@ -454,11 +524,20 @@ function jiraPhases(
           describeError: (err) =>
             describeWriteFailure(err, credential, [signal]),
           stopBefore,
+          ...(staged ? { stagedBytes: mismatchAsJira(staged) } : {}),
         });
       },
     };
   };
 }
+
+/** Staged bytes whose recheck failure is Jira's fixed mismatch, per item. */
+const mismatchAsJira =
+  (staged: AttachedUpload["stagedBytes"]) =>
+  (attachment: Parameters<AttachedUpload["stagedBytes"]>[0]) =>
+    staged(attachment).catch(() => {
+      throw new JiraMutationError(UPLOAD_MISMATCH);
+    });
 
 /** Jira's prepare for `tools.prepare`: the one-call prepare, on its own. */
 const JIRA_PREPARE = (
@@ -516,14 +595,7 @@ const JIRA_APPLY = (
       fieldMap: callFieldMap(config).apply(deps.signal),
       describeError: (err) =>
         describeWriteFailure(err, credential, [deps.signal]),
-      ...(upload
-        ? {
-            stagedBytes: (attachment) =>
-              upload.stagedBytes(attachment).catch(() => {
-                throw new JiraMutationError(UPLOAD_MISMATCH);
-              }),
-          }
-        : {}),
+      ...(upload ? { stagedBytes: mismatchAsJira(upload.stagedBytes) } : {}),
     }),
   vetting: vettingFor,
   record: buildJiraResultRecord,
@@ -548,7 +620,7 @@ function gateUploads(
   )
     throw new ToolError(
       via.path === "mcp"
-        ? "Uploading attachments isn't available on this connection; nothing was written to Jira."
+        ? MCP_UPLOAD_UNAVAILABLE
         : "Uploading attachments to Jira is not available through this gateway yet; nothing was written to Jira.",
     );
 }
@@ -562,13 +634,28 @@ export const jiraMutateIssue: AtlassianToolDescriptor = {
   integration: "atlassian",
   maxResultChars: 60_000,
   deadlineMs: WRITE_DEADLINE_MS,
+  uploadRefs: {
+    items: (params) => (params as JiraMutationParams).items ?? [],
+    classify: (item) => classifyUploadItem(item, "uploadAttachment"),
+    mcpInputSchema: mcpMutateIssueParamsSchema,
+  },
   async execute(params, ctx) {
-    const { items } = params as JiraMutationParams;
-    gateUploads(items, { path: "mcp", uploads: false });
+    const requested = (params as JiraMutationParams).items;
+    // Before the credential: an upload needs the upload the host claimed.
+    gateUploads(requested, {
+      path: "mcp",
+      uploads: ctx.transfer !== undefined,
+    });
+    const { items, uploads } = transferSources(
+      requested,
+      ctx.transfer,
+      "uploadAttachment",
+      MCP_UPLOAD_UNAVAILABLE,
+    );
     const { credential, prepared, applied } = await runWrite(
       ctx,
       JIRA_WRITE,
-      jiraPhases(items),
+      jiraPhases(items, uploads, ctx.transfer?.stagedBytes),
     );
     return projectMutationResult(
       {

@@ -277,7 +277,9 @@ test("jira_mutate_issue differs from the local tool in exactly four prose string
   for (const clause of [
     "This tool writes in one call: the client asks the user to approve it, and Jira changes as soon as it runs.",
     "Interrupting the call does not stop it; it may still be writing.",
-    "After a timeout or interrupt, wait 60 s before reading the issues and before any retry: an early unchanged read does not prove nothing will change.",
+    "After a timeout or interrupt, wait 60 s (150 s if it uploaded files) before reading the issues and before any retry: an early unchanged read does not prove nothing will change.",
+    // Task-1470 AC13: uploads on /mcp, and the longer retry wait after one.
+    "uploadAttachment attaches files sent via gateway_upload_begin.",
     "never set the Cost Center",
     "Use it only when the user explicitly asks for the change",
   ])
@@ -297,7 +299,8 @@ test("docs/workers.md states A3's interrupt clauses for the edge write (AC16, fi
 });
 
 test("the local Jira schema and both tool descriptions match the approved copy", () => {
-  // The local pins include the upload copy. The edge description is unchanged.
+  // The local pins include the upload copy. The edge description gained the
+  // /mcp upload operation and its retry wait (Task-1470 AC13).
   const sha = (text: string) => createHash("sha256").update(text).digest("hex");
   assert.equal(
     sha(JSON.stringify(mutateIssueParamsSchema)),
@@ -309,7 +312,7 @@ test("the local Jira schema and both tool descriptions match the approved copy",
   );
   assert.equal(
     sha(jiraMutateIssue.description),
-    "e66e32ca2482ca87103616eb87398e2cad9e656e3be1e7b5ba890480b561c8cc",
+    "da51e5bbc7b443782ded9e95a4136971aed4eceaf54a4de3a803d868fab3768f",
   );
 });
 
@@ -390,14 +393,14 @@ test("confluence_mutate_page differs from the local tool in exactly two schema s
     confluenceMutatePage.description,
     CONFLUENCE_MUTATE_PAGE_DESCRIPTION,
   );
-  // Measured: 1001 characters (P7b AC9's upload clause).
-  assert.equal(confluenceMutatePage.description.length, 1_001);
+  // Measured: 977 characters (Task-1470 AC13's upload clause).
+  assert.equal(confluenceMutatePage.description.length, 977);
   for (const clause of [
     "This tool writes in one call: the client asks the user to approve it, and Confluence changes as soon as it runs.",
     "Use it only when the user explicitly asks to write to Confluence",
     "Interrupting the call does not stop it; it may still be writing.",
-    "After a timeout or interrupt, wait 60 s before reading the pages and before any retry: an early unchanged read does not prove nothing will change.",
-    "uploadAttachment isn't available on this connection yet (upload from a Pandeck session in client mode instead)",
+    "After a timeout or interrupt, wait 60 s (150 s if it uploaded files) before reading the pages and before any retry: an early unchanged read does not prove nothing will change.",
+    "uploadAttachment attaches files sent via gateway_upload_begin",
     "deletes work only where this gateway enables them",
     "Prefer append over replace",
   ])
