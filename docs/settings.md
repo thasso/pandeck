@@ -957,6 +957,21 @@ visibility return from the external browser. Connection cards use the same
 sign-in helper and resolve through the server's connection announcement. No
 native rebuild is required for shells with the foreign-navigation guard.
 
+Local sign-in asks for full Drive access,
+`https://www.googleapis.com/auth/drive`, in place of `drive.readonly`
+(Task-1713): the Drive reads keep working with it, and `google_drive_upload`
+needs it to create files and upload new versions. `GoogleSettings` reports
+`driveUploadAuthorized`, true only when the stored grant lists exactly that
+scope, beside `gmailArchiveAuthorized`. An account signed in before the change
+keeps its read-only grant and must reauthorize once; until then the upload tool
+refuses before any copy or request, and a card approved without the grant fails
+with nothing written. Settings → Google Workspace shows the success badge only
+when both write permissions are granted; otherwise its note names what is
+missing: "Email archiving needs updated Google permission. Reauthorize once to
+enable it.", "Drive uploads need updated Google permission. Reauthorize once to
+enable them." or, for both, "Email archiving and Drive uploads need updated
+Google permission. Reauthorize once to enable them." The note names no scope.
+
 In gateway client mode (Task-1575, `docs/workers.md` "Client mode") the agents'
 Google tools are the gateway's `gateway-google` group, run with the Google
 account the user connected with "Connect Google" on the gateway's page.

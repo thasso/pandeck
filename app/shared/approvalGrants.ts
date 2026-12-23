@@ -239,6 +239,16 @@ export const GRANTABLE_OPERATIONS: readonly GrantableOperation[] = [
     "Archive the messages a card lists.",
   ),
   op(
+    "googleDrive:create",
+    "Google Drive: upload new files",
+    "Upload new files into Drive, including converting them into Google Docs, Sheets or Slides.",
+  ),
+  op(
+    "googleDrive:replace",
+    "Google Drive: replace file contents",
+    "Upload new versions of existing Drive files; Drive keeps the earlier version.",
+  ),
+  op(
     "managedPullRequestMerge",
     "Merge into the default branch",
     "Merge a managed worktree's pull request into the repository's default branch. Merging into any other branch never asks.",
@@ -315,6 +325,9 @@ export function approvalGrantKeys(body: ApprovalBody): string[] {
     case "tempoWorklog":
       for (const item of body.items) keys.add(`tempo:${item.action}`);
       break;
+    case "googleDriveUpload":
+      for (const item of body.items) keys.add(`googleDrive:${item.operation}`);
+      break;
     case "settingsInput":
       // Never granted: only the user can type the secret or connect the
       // account, so no earlier decision may answer a later card.
@@ -360,6 +373,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   jira: "Jira",
   confluence: "Confluence",
   tempo: "Tempo",
+  googleDrive: "Google Drive",
 };
 
 const KIND_LABELS: Record<string, string> = {

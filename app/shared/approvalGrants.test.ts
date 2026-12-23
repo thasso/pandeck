@@ -132,6 +132,56 @@ test("a Jira upload has its own requestable grant and a mixed card needs both gr
   ).toEqual(["jira:comment", key]);
 });
 
+test("a Drive upload card needs the grant of its one operation (Task-1713)", () => {
+  const attachment = {
+    fileName: "a.pdf",
+    mediaType: "application/pdf",
+    size: 1,
+    source: "/tmp/a.pdf",
+    stagedAttachmentId: "gup-1",
+    sha256: "0".repeat(64),
+  };
+  expect(
+    approvalGrantKeys({
+      kind: "googleDriveUpload",
+      items: [
+        {
+          operation: "create",
+          attachment,
+          name: "a.pdf",
+          folder: { id: "root", name: "My Drive", myDrive: true },
+        },
+      ],
+    }),
+  ).toEqual(["googleDrive:create"]);
+  expect(
+    approvalGrantKeys({
+      kind: "googleDriveUpload",
+      items: [
+        {
+          operation: "replace",
+          attachment,
+          target: {
+            id: "f1",
+            name: "a.pdf",
+            mimeType: "application/pdf",
+            headRevisionId: "r1",
+          },
+        },
+      ],
+    }),
+  ).toEqual(["googleDrive:replace"]);
+  expect(requestableUpFront("googleDrive:create")).toMatchObject({
+    label: "Google Drive: upload new files",
+    cardOnly: false,
+  });
+  expect(approvalGrantLabel("googleDrive:replace")).toBe(
+    "Google Drive: replace file contents",
+  );
+  for (const key of ["googleDrive:create", "googleDrive:replace"])
+    expect(grantableAheadOfTime(key)).toBe(true);
+});
+
 test("tag grants bind the exact checkout, destination, tag and commit", () => {
   const body = {
     kind: "gitTag" as const,

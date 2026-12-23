@@ -81,6 +81,7 @@ import {
 } from "./forgejo/forgejoTools.ts";
 import { assistantGoogleCalendarTools } from "./google/googleCalendarTools.ts";
 import { assistantGoogleDriveTools } from "./google/googleDriveTools.ts";
+import { assistantGoogleDriveUploadTools } from "./google/googleDriveUploadTools.ts";
 import { assistantGoogleGmailArchiveTools } from "./google/googleGmailArchiveTools.ts";
 import { assistantGoogleGmailTools } from "./google/googleGmailTools.ts";
 import { assistantGoogleMeetTools } from "./google/googleMeetTools.ts";
@@ -268,6 +269,7 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   google_drive_search_files: "none",
   google_drive_get_file: "none",
   google_drive_download: "local",
+  google_drive_upload: "external",
   google_gmail_read: "none",
   google_gmail_archive: "external",
   google_meet_list_records: "none",
@@ -830,11 +832,14 @@ function googleToolGroups(): UnclassifiedToolGroup[] {
           id: "google-drive",
           label: "Google Drive",
           description:
-            "Google Drive: search, read/export document text, and download files or zipped folders.",
+            "Google Drive: search, read/export document text, download files or zipped folders, and prepare approval-gated uploads.",
           loading: "deferred",
           family: "integration",
           gate: "google",
-          tools: assistantGoogleDriveTools,
+          tools: [
+            ...assistantGoogleDriveTools,
+            ...assistantGoogleDriveUploadTools,
+          ],
         },
         {
           id: "google-gmail",

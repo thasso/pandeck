@@ -14,6 +14,7 @@ import {
 } from "./config.ts";
 import { errorText } from "./errors.ts";
 import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
+import { GOOGLE_DRIVE_SCOPE } from "./googleDriveUpload.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
   remoteGatewayStatusPort,
@@ -32,7 +33,9 @@ const GOOGLE_SCOPES = [
   // INBOX while retaining the existing read/search access. It cannot delete
   // messages permanently.
   GMAIL_MODIFY_SCOPE,
-  "https://www.googleapis.com/auth/drive.readonly",
+  // Full Drive (Task-1713): uploads need it; reads keep working on an older
+  // `drive.readonly` grant until the user reconnects.
+  GOOGLE_DRIVE_SCOPE,
   "https://www.googleapis.com/auth/meetings.space.readonly",
   // Profile: lets `people/me` resolve the connected user's display name/id so we
   // can reliably identify OUR OWN participation among Meet attendees (Task 171).
@@ -177,6 +180,7 @@ function publicSettings(
     oauthClientConfigured: oauthClient.configured,
     refreshTokenConfigured: Boolean(settings.refreshToken),
     gmailArchiveAuthorized: settings.grantedScopes.includes(GMAIL_MODIFY_SCOPE),
+    driveUploadAuthorized: settings.grantedScopes.includes(GOOGLE_DRIVE_SCOPE),
     // Client mode (Task-1575): the agents' Google tools run on the gateway.
     credentialStore: remoteIntegrationPort() ? "gateway" : "local",
   };

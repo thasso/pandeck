@@ -19,6 +19,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `confluencePage`          | `confluence_mutate_page`                                                                                                                   | `confluence:create`, `…:edit`, `…:comment`, `…:delete`                                                                            |
 | `tempoWorklog`            | `tempo_mutate_worklogs`                                                                                                                    | `tempo:create`, `tempo:update`                                                                                                    |
 | `gmailArchive`            | `google_gmail_archive`                                                                                                                     | `gmailArchive`                                                                                                                    |
+| `googleDriveUpload`       | `google_drive_upload`                                                                                                                      | `googleDrive:create`, `googleDrive:replace`                                                                                       |
 | `sessionSpawn`            | `session_spawn` with `operation: "propose"`                                                                                                | `sessionSpawn`                                                                                                                    |
 | `managedPullRequestMerge` | `worktree_finish_pull_request` into the default branch                                                                                     | `managedPullRequestMerge`                                                                                                         |
 | `managedCommitOverride`   | `worktree_commit` with `force: true`                                                                                                       | none: never granted                                                                                                               |
@@ -236,6 +237,30 @@ have been written, and an upload already sent can still finish within about
 three minutes. Wait three minutes, then check the issue; ask again only for what
 is missing. Don't approve the same upload again unchecked." Three minutes
 exceeds the gateway's 145 s plus margin.
+
+**Drive upload cards** (Task-1713). `google_drive_upload` raises one
+`googleDriveUpload` card for exactly one file: a new file in a folder (My
+Drive's root by default), optionally converted into a Google Doc, Sheet or
+Slides file when Drive's `importFormats` lists the source type, or a new version
+of one stored, non-Google file, which keeps its name and folder and whose
+earlier version Drive keeps. The source is a session attachment or an absolute
+host path, 1 byte to 100 MiB, frozen and hashed into the session's attachments
+before the card, as for Jira and Confluence uploads; editing the host file
+afterwards changes nothing. The proposal reads the folder or the file and
+refuses a shortcut, a trashed or read-only target, a Google Docs-type file and a
+conversion Drive does not offer; a failed proposal discards its own copies, and
+the committed-card rule below applies. Approved, the executor rechecks the
+folder or the file (a replace refuses a file whose head revision or type
+changed), proves the staged bytes against the approved size and SHA-256, then
+starts one Drive resumable upload and sends exactly those bytes, the last piece
+only after the digest matched. A refusal up to that send fails the card with
+nothing written. Once the bytes are sent, an unreadable or unexpected answer
+fails it with "Google Drive did not confirm the upload; the file may already be
+there. Check Drive before asking again." (an HTTP status, when there was one,
+follows "upload"). Executed, the item carries the file's id, name, type and
+Drive link. Both apply paths need the `https://www.googleapis.com/auth/drive`
+grant (Settings, "Google sign-in"); in this milestone only the local path
+applies, and a gateway-prepared card fails with the not-client-mode text.
 
 Items apply in order. An item that started finishes; once the connection drops
 or the bound expires the edge starts no further item, and the card says it may

@@ -466,6 +466,33 @@ describe("JSON parsing", () => {
       assert.ok(!hasEndpointShape("gmailAttachment", value), String(value));
   });
 
+  test("Drive's importFormats answer has a closed minimum shape (Task-1713)", () => {
+    for (const value of [
+      { importFormats: {} },
+      {
+        importFormats: {
+          "text/csv": ["application/vnd.google-apps.spreadsheet"],
+        },
+      },
+      { importFormats: { "text/plain": [] }, kind: "drive#about" },
+    ])
+      assert.ok(hasEndpointShape("driveAbout", value), JSON.stringify(value));
+    for (const value of [
+      {},
+      { importFormats: [] },
+      { importFormats: null },
+      {
+        importFormats: {
+          "text/csv": "application/vnd.google-apps.spreadsheet",
+        },
+      },
+      { importFormats: { "text/csv": [5] } },
+      [],
+      null,
+    ])
+      assert.ok(!hasEndpointShape("driveAbout", value), JSON.stringify(value));
+  });
+
   test("Meet resource names", () => {
     for (const name of [
       "conferenceRecords/r-1",

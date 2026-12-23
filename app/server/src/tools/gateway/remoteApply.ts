@@ -108,7 +108,7 @@ import {
 /** How long an approval waits for the link's first listing after a boot. */
 const READY_WAIT_MS = 15_000;
 
-const NOT_CLIENT_MODE =
+export const NOT_CLIENT_MODE =
   "This change was prepared on the credential gateway, which this server no longer uses. Nothing was written; ask for it again.";
 const UNREACHABLE =
   "The credential gateway is unreachable. Nothing was written; ask for the change again.";
