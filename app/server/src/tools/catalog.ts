@@ -113,6 +113,7 @@ import { initiativeTools } from "./initiatives/initiativeTools.ts";
 import { scheduleTools } from "./schedules/scheduleTools.ts";
 import { watchTools } from "./watchTools.ts";
 import { assistantTempoTools } from "./tempo/tempoTools.ts";
+import { coderTools } from "./coder/coderTools.ts";
 import { assistantTempoExportTools } from "./tempo/tempoExportTools.ts";
 import { context7Tools } from "./web/context7Tools.ts";
 import { webTools } from "./web/webTools.ts";
@@ -247,6 +248,7 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   jira_get_issue: "none",
   jira_search_issues: "none",
   jira_lookup: "none",
+  jira_download_attachment: "local",
   jira_mutate_issue: "external",
   confluence_search: "none",
   confluence_get_page: "none",
@@ -257,6 +259,11 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   tempo_mutate_worklogs: "external",
   tempo_export_worklogs: "local",
   tempo_export_report: "local",
+  coder_workspaces_read: "none",
+  coder_templates_read: "none",
+  coder_workspace_start: "external",
+  coder_workspace_extend: "external",
+  coder_workspace_manage: "external",
   google_calendar_list_events: "none",
   google_drive_search_files: "none",
   google_drive_get_file: "none",
@@ -689,6 +696,17 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
       family: "integration",
       gate: "tempo",
       tools: [...assistantTempoTools, ...assistantTempoExportTools],
+    },
+    {
+      id: "coder",
+      label: "Coder",
+      description:
+        "Coder workspaces and templates: inspect, start, extend, or propose a change to an owned workspace through the gateway.",
+      searchHint: "coder devbox workspace",
+      loading: "deferred",
+      family: "integration",
+      gate: "gatewayCoder",
+      tools: coderTools,
     },
     ...googleToolGroups(),
     // Client mode: Slack runs on the gateway, which lists its tools.

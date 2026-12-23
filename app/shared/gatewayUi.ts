@@ -46,13 +46,29 @@ export interface GatewayUiError {
     | "unknown_tool"
     | "unavailable_channel"
     | "unknown_grant"
-    | "session_changed";
+    | "session_changed"
+    | "compat_invalid_url"
+    | "compat_invalid_key"
+    | "compat_stale"
+    | "coder_not_configured"
+    | "coder_forbidden"
+    // Model discovery's (Task-1617 PR2).
+    | "compat_unreachable"
+    | "compat_tls"
+    | "compat_rejected"
+    | "compat_not_found"
+    | "compat_failed"
+    | "compat_timeout"
+    | "compat_invalid_models"
+    | "compat_credential_echo"
+    | "compat_key_missing";
 }
 
+/** A login account's provider, and the kind of login a start begins. */
 export type GatewayUiProvider = "claude" | "openai-codex";
 
-/** One of the signed-in user's accounts, as `GET /api/accounts` lists it. */
-export interface GatewayUiAccount {
+/** A Claude or Codex account, as `GET /api/accounts` lists it. */
+export interface GatewayUiLoginAccount {
   id: string;
   provider: GatewayUiProvider;
   name: string;
@@ -60,8 +76,76 @@ export interface GatewayUiAccount {
   needsLogin: boolean;
 }
 
+/** One discovered model of a compatible account, as the page shows it. */
+export interface GatewayUiCompatModel {
+  id: string;
+  name: string;
+  contextWindow: number;
+}
+
+/**
+ * A compatible account's endpoint as the page sees it (Task-1617): whether a
+ * key is stored, never the key. `thinkingFormat` is the edge's to check; the
+ * page shows what it gets.
+ */
+export interface GatewayUiCompatEndpoint {
+  /** Empty until one is saved. */
+  baseUrl: string;
+  apiKeyConfigured: boolean;
+  thinkingFormat: string;
+  models: GatewayUiCompatModel[];
+  /** Bumped by every accepted save. */
+  revision: number;
+}
+
+/** An edge-owned OpenAI-compatible account (Task-1610, Task-1617). */
+export interface GatewayUiCompatAccount {
+  id: string;
+  provider: "openai-compatible";
+  name: string;
+  endpoint: GatewayUiCompatEndpoint;
+}
+
+/** One of the signed-in user's accounts, told apart by `provider`. */
+export type GatewayUiAccount = GatewayUiLoginAccount | GatewayUiCompatAccount;
+
 export interface GatewayUiAccounts {
   accounts: GatewayUiAccount[];
+}
+
+/**
+ * `POST /api/accounts/compat/save` (Task-1617): without `accountId` a create
+ * named `name`, with it an edit of that account's base URL, key and thinking
+ * format; `clearApiKey` drops a stored key. The edge applies Pandeck's edit
+ * rules and answers `GatewayUiCompatSave`. The key is never answered.
+ */
+export interface GatewayUiCompatSaveRequest {
+  accountId?: string;
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  thinkingFormat?: string;
+}
+
+/** What a compatible save answers: the account it created or edited. */
+export interface GatewayUiCompatSave {
+  accountId: string;
+}
+
+/**
+ * `POST /api/accounts/compat/test` (Task-1617 PR2), "Discover models": the
+ * edge calls the account's `GET <baseUrl>/models` with its stored key and
+ * saves a valid, credential-checked list for the revision it read. Success
+ * shows the endpoint answered, not that a chat works.
+ */
+export interface GatewayUiCompatTestRequest {
+  accountId: string;
+}
+
+/** What a discovery answers: how many models it saved. */
+export interface GatewayUiCompatTest {
+  models: number;
 }
 
 /**
@@ -399,6 +483,285 @@ export interface GatewayUiForgejo {
  */
 export interface GatewayUiForgejoSetRequest {
   token: string;
+}
+
+/** Only the state of the authenticated user's Coder connection, never its token. */
+export type GatewayUiCoderConnection =
+  | { configured: false }
+  | { configured: true; username: string; problem?: "rejected" }
+  | { configured: true; problem: "reconnect" };
+
+export type CoderWorkspaceStatus =
+  | "pending"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "stopped"
+  | "failed"
+  | "canceling"
+  | "canceled"
+  | "deleting"
+  | "deleted";
+export type CoderVersionRef = { id: string; name: string };
+export type CoderParameterLabel = { name: string; displayName: string };
+export type CoderAddedParameter = CoderParameterLabel & {
+  value: string | null;
+  masked: boolean;
+};
+export type CoderParameterChange = CoderParameterLabel & {
+  from: string | null;
+  to: string;
+};
+export type CoderChoice = { name: string; value: string };
+
+type CoderBinding = {
+  v: 1;
+  deploymentUrl: string;
+  coderUserId: string;
+  coderUsername: string;
+};
+type CoderTarget = {
+  workspaceId: string;
+  workspaceName: string;
+  latestBuildId: string;
+  status: CoderWorkspaceStatus;
+};
+
+/** The exact prepared payload; apply sends it back without display fields or edits. */
+export type CoderProposal = CoderBinding &
+  (
+    | {
+        operation: "create";
+        impact: "create_start";
+        name: string;
+        templateId: string;
+        templateName: string;
+        versionId: string;
+        versionName: string;
+        presetId: string | null;
+        presetName: string | null;
+        choices: CoderChoice[];
+        effective: (CoderAddedParameter & {
+          source: "choice" | "preset" | "default";
+        })[];
+      }
+    | (CoderTarget & {
+        operation: "configure";
+        impact: "restart_active" | "start_version";
+        templateId: string;
+        status: "running" | "stopped";
+        fromVersion: CoderVersionRef;
+        toVersion: CoderVersionRef;
+        activeVersionId: string;
+        changes: CoderParameterChange[];
+        added: CoderAddedParameter[];
+        removed: CoderParameterLabel[];
+      })
+    | (CoderTarget & { operation: "stop"; impact: "stop" })
+    | (CoderTarget & {
+        operation: "delete";
+        impact: "delete";
+        templateName: string;
+      })
+  );
+
+export type CoderChoices = Record<string, string>;
+export type CoderPrepare =
+  | {
+      operation: "create";
+      name: string;
+      versionId: string;
+      presetId?: string;
+      choices: CoderChoices;
+    }
+  | {
+      operation: "configure";
+      workspaceId: string;
+      versionId?: string;
+      changes: CoderChoices;
+    }
+  | { operation: "stop" | "delete"; workspaceId: string };
+
+export type CoderBuild = {
+  id: string;
+  number: number;
+  status: CoderWorkspaceStatus;
+  transition: "start" | "stop" | "delete";
+};
+export type CoderWorkspace = {
+  id: string;
+  name: string;
+  templateId: string;
+  templateName: string;
+  templateDisplayName: string;
+  outdated: boolean;
+  dormant: boolean;
+  automaticUpdates: "always" | "never";
+  requireActiveVersion: boolean;
+  latestBuild: CoderBuild & {
+    versionId: string;
+    versionName: string;
+    createdAt: string;
+    deadline?: string;
+    maxDeadline?: string;
+  };
+};
+export type CoderTemplate = {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  activeVersionId: string;
+  requireActiveVersion: boolean;
+  deprecated: boolean;
+};
+export type CoderVersion = CoderVersionRef & {
+  createdAt: string;
+  active: boolean;
+};
+export type CoderPreset = {
+  id: string;
+  name: string;
+  description: string;
+  default: boolean;
+  values: ({ name: string } & ({ value: string } | { masked: true }))[];
+};
+export type CoderParameter = CoderParameterLabel & {
+  description: string;
+  type: "string" | "number" | "bool" | "list(string)";
+  formType:
+    | ""
+    | "radio"
+    | "slider"
+    | "input"
+    | "dropdown"
+    | "checkbox"
+    | "switch"
+    | "multi-select"
+    | "tag-select"
+    | "textarea";
+  mutable: boolean;
+  required: boolean;
+  ephemeral: boolean;
+  masked: boolean;
+  order: number;
+  options: { name: string; description: string; value: string }[];
+  validation: {
+    min?: number;
+    max?: number;
+    monotonic?: "increasing" | "decreasing";
+    regex?: string;
+  };
+  value?: string;
+  default?: string;
+};
+type CoderDiagnostic = {
+  severity: "warning" | "error";
+  code?: string;
+  parameter?: string;
+};
+export type CoderForm = {
+  parameters: CoderParameter[];
+  diagnostics: CoderDiagnostic[];
+};
+type CoderConfigProblem =
+  | "coder_previous_invalid"
+  | "coder_form_error"
+  | "coder_immutable"
+  | "coder_monotonic"
+  | "coder_unsupported_parameter";
+export type CoderConfig = CoderForm & {
+  status: "running" | "stopped";
+  fromVersion: CoderVersionRef;
+  toVersion: CoderVersionRef;
+  activeVersionId: string;
+  problems: { code: CoderConfigProblem; parameter?: string }[];
+  added: CoderAddedParameter[];
+  removed: CoderParameterLabel[];
+};
+
+export type CoderFailureCode =
+  | CoderConfigProblem
+  | "invalid_params"
+  | "coder_not_configured"
+  | "coder_not_connected"
+  | "coder_reconnect"
+  | "vault_locked"
+  | "vault_unavailable"
+  | "integration_rejected"
+  | "coder_forbidden"
+  | "coder_gone"
+  | "coder_conflict"
+  | "coder_refused"
+  | "coder_unavailable"
+  | "coder_unexpected"
+  | "coder_not_owner"
+  | "coder_busy"
+  | "coder_changed"
+  | "coder_name_taken"
+  | "coder_not_stopped"
+  | "coder_start_needs_stop"
+  | "coder_start_would_update"
+  | "coder_not_running"
+  | "coder_extend_limit"
+  | "coder_not_configurable"
+  | "coder_not_stoppable"
+  | "coder_not_deletable"
+  | "coder_stop_first"
+  | "coder_requires_active"
+  | "coder_no_change";
+export type CoderEffects = "none" | "possible";
+export type CoderQueued = {
+  outcome: "queued";
+  workspaceId: string;
+  workspaceName: string;
+  build: CoderBuild;
+};
+export type CoderExtended = {
+  outcome: "extended";
+  workspaceId: string;
+  workspaceName: string;
+  deadline: string;
+};
+export interface CoderAnswers {
+  list: { workspaces: CoderWorkspace[]; truncated: boolean };
+  get: { workspace: CoderWorkspace };
+  templates: { templates: CoderTemplate[] };
+  versions: { versions: CoderVersion[] };
+  presets: { presets: CoderPreset[] };
+  form: CoderForm;
+  config: CoderConfig;
+  start: CoderQueued;
+  extend: CoderExtended;
+  prepare: { proposal: CoderProposal };
+  apply: CoderQueued & {
+    operation: CoderProposal["operation"];
+    impact: CoderProposal["impact"];
+  };
+}
+export type CoderAnswer<Op extends keyof CoderAnswers = keyof CoderAnswers> =
+  | { [K in Op]: { ok: true; op: K } & CoderAnswers[K] }[Op]
+  | { ok: false; code: CoderFailureCode; effects?: CoderEffects }
+  | ({ ok: false; code: "coder_form_error" } & CoderForm);
+
+/** Rebuild the Coder status rather than forwarding fields from its port. */
+export function decodeGatewayUiCoderConnection(
+  value: unknown,
+): GatewayUiCoderConnection | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.configured === false) return { configured: false };
+  if (value.configured !== true) return undefined;
+  if (value.problem === "reconnect")
+    return { configured: true, problem: "reconnect" };
+  if (
+    typeof value.username !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,64}(?![\s\S])/.test(value.username) ||
+    (value.problem !== undefined && value.problem !== "rejected")
+  )
+    return undefined;
+  return value.problem === "rejected"
+    ? { configured: true, username: value.username, problem: value.problem }
+    : { configured: true, username: value.username };
 }
 
 /** Above the edge's longest accepted Forgejo token (255). */
@@ -787,7 +1150,106 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isProvider = (value: unknown): value is GatewayUiProvider =>
   value === "claude" || value === "openai-codex";
 
-/** A well-formed `GatewayUiAccounts`, or undefined. */
+/** Exactly these members, no other. */
+const hasExactKeys = (
+  value: Record<string, unknown>,
+  keys: readonly string[],
+): boolean =>
+  Object.keys(value).length === keys.length &&
+  keys.every((key) => Object.hasOwn(value, key));
+
+/** A compatible request's text field: at most the edge's field bound. */
+export const GATEWAY_UI_COMPAT_FIELD_MAX_CHARS = 8192;
+const MAX_COMPAT_ID_CHARS = 128;
+const MAX_THINKING_FORMAT_CHARS = 64;
+
+const isCompatId = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value !== "" &&
+  value.length <= MAX_COMPAT_ID_CHARS;
+
+const isCompatText = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length <= GATEWAY_UI_COMPAT_FIELD_MAX_CHARS;
+
+const isThinkingFormatText = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value !== "" &&
+  value.length <= MAX_THINKING_FORMAT_CHARS;
+
+const isPositiveCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+function decodeCompatModel(value: unknown): GatewayUiCompatModel | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["id", "name", "contextWindow"]))
+    return undefined;
+  const { id, name, contextWindow } = value;
+  return typeof id === "string" &&
+    id !== "" &&
+    typeof name === "string" &&
+    isPositiveCount(contextWindow)
+    ? { id, name, contextWindow }
+    : undefined;
+}
+
+/**
+ * A compatible account with exactly its members and its endpoint's, so an
+ * entry carrying anything else (an `apiKey`) is refused whole.
+ */
+function decodeCompatAccount(
+  entry: Record<string, unknown>,
+): GatewayUiCompatAccount | undefined {
+  if (!hasExactKeys(entry, ["id", "provider", "name", "endpoint"]))
+    return undefined;
+  const { id, name, endpoint } = entry;
+  if (typeof id !== "string" || id === "" || typeof name !== "string")
+    return undefined;
+  if (
+    !isRecord(endpoint) ||
+    !hasExactKeys(endpoint, [
+      "baseUrl",
+      "apiKeyConfigured",
+      "thinkingFormat",
+      "models",
+      "revision",
+    ])
+  )
+    return undefined;
+  const { baseUrl, apiKeyConfigured, thinkingFormat, models, revision } =
+    endpoint;
+  if (
+    !isCompatText(baseUrl) ||
+    typeof apiKeyConfigured !== "boolean" ||
+    !isThinkingFormatText(thinkingFormat) ||
+    !Array.isArray(models) ||
+    !isCount(revision)
+  )
+    return undefined;
+  const decoded: GatewayUiCompatModel[] = [];
+  for (const model of models as unknown[]) {
+    const one = decodeCompatModel(model);
+    if (!one) return undefined;
+    decoded.push(one);
+  }
+  return {
+    id,
+    provider: "openai-compatible",
+    name,
+    endpoint: {
+      baseUrl,
+      apiKeyConfigured,
+      thinkingFormat,
+      models: decoded,
+      revision,
+    },
+  };
+}
+
+/**
+ * A well-formed `GatewayUiAccounts`, or undefined: every entry a login
+ * account (rebuilt from its fields) or a compatible one (exact members);
+ * one entry of another provider or shape refuses the whole list.
+ */
 export function decodeGatewayUiAccounts(
   value: unknown,
 ): GatewayUiAccounts | undefined {
@@ -795,6 +1257,12 @@ export function decodeGatewayUiAccounts(
   const accounts: GatewayUiAccount[] = [];
   for (const entry of value.accounts as unknown[]) {
     if (!isRecord(entry)) return undefined;
+    if (entry.provider === "openai-compatible") {
+      const compat = decodeCompatAccount(entry);
+      if (!compat) return undefined;
+      accounts.push(compat);
+      continue;
+    }
     const { id, provider, name, needsLogin } = entry;
     if (
       typeof id !== "string" ||
@@ -807,6 +1275,91 @@ export function decodeGatewayUiAccounts(
     accounts.push({ id, provider, name, needsLogin });
   }
   return { accounts };
+}
+
+const COMPAT_SAVE_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  "accountId",
+  "name",
+  "baseUrl",
+  "apiKey",
+  "clearApiKey",
+  "thinkingFormat",
+]);
+
+/**
+ * A compatible save request (Task-1617): only its own members, each of its
+ * type and within `GATEWAY_UI_COMPAT_FIELD_MAX_CHARS`, or undefined, so a
+ * request carrying any other member (a `userId` or `models`) is refused
+ * whole. Structure only: the create and edit rules, the URL, the key and
+ * the thinking format are the edge's to judge.
+ */
+export function decodeGatewayUiCompatSaveRequest(
+  value: unknown,
+): GatewayUiCompatSaveRequest | undefined {
+  if (!isRecord(value) || Array.isArray(value)) return undefined;
+  if (Object.keys(value).some((key) => !COMPAT_SAVE_REQUEST_KEYS.has(key)))
+    return undefined;
+  const { accountId, name, baseUrl, apiKey, clearApiKey, thinkingFormat } =
+    value;
+  if (
+    !optional(accountId, isCompatId) ||
+    !optional(name, isCompatText) ||
+    !optional(baseUrl, isCompatText) ||
+    !optional(apiKey, isCompatText) ||
+    !optional(clearApiKey, isBoolean) ||
+    !optional(thinkingFormat, isCompatText)
+  )
+    return undefined;
+  return {
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(name !== undefined ? { name } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(clearApiKey !== undefined ? { clearApiKey } : {}),
+    ...(thinkingFormat !== undefined ? { thinkingFormat } : {}),
+  };
+}
+
+/** A compatible save's answer: exactly the account's id, or undefined. */
+export function decodeGatewayUiCompatSave(
+  value: unknown,
+): GatewayUiCompatSave | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["accountId"])) return undefined;
+  return isCompatId(value.accountId)
+    ? { accountId: value.accountId }
+    : undefined;
+}
+
+/** A discovery request: exactly `{accountId}`, or undefined. */
+export function decodeGatewayUiCompatTestRequest(
+  value: unknown,
+): GatewayUiCompatTestRequest | undefined {
+  if (
+    !isRecord(value) ||
+    Array.isArray(value) ||
+    !hasExactKeys(value, ["accountId"])
+  )
+    return undefined;
+  return isCompatId(value.accountId)
+    ? { accountId: value.accountId }
+    : undefined;
+}
+
+/** The edge's model bound: a count above it is no answer of its. */
+const MAX_COMPAT_MODELS = 1000;
+
+/** A discovery's answer: exactly `{models}`, a count 0..1000, or undefined. */
+export function decodeGatewayUiCompatTest(
+  value: unknown,
+): GatewayUiCompatTest | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, ["models"])) return undefined;
+  const { models } = value;
+  return typeof models === "number" &&
+    Number.isSafeInteger(models) &&
+    models >= 0 &&
+    models <= MAX_COMPAT_MODELS
+    ? { models }
+    : undefined;
 }
 
 /** A well-formed `GatewayUiLoginStart`, or undefined. */

@@ -39,11 +39,22 @@ import type {
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
 import type { GatewayUser } from "./gateway/clientRegistry.ts";
 import type { RunningClientListener } from "./gateway/clientListener.ts";
-import { PAGE_OFFERS, type PageOffer } from "./gateway/clientMethods.ts";
+import {
+  compatSaveRefusal,
+  decodeCompatSave,
+  PAGE_OFFERS,
+  type PageOffer,
+} from "./gateway/clientMethods.ts";
+import {
+  CompatDiscoveryCancelled,
+  CompatDiscoveryRefusal,
+} from "./gateway/compatDiscovery.ts";
+import { INVALID_PARAMS } from "./gateway/controlMethods.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
 import type { CodexRenewPort } from "./gateway/renewal.ts";
 import { readEdgeVaultLink } from "./gateway/vaultMethods.ts";
+import type { AtlassianEndpoint } from "./gateway/vaultAtlassian.ts";
 import {
   createGithubCheck,
   GOOGLE_ISSUER,
@@ -66,7 +77,9 @@ import type { IntegrationClients } from "./gateway/integrationClients.ts";
 import type { LoginDrivers } from "./gateway/vaultPort.ts";
 import { createEdgeTools } from "./gatewayTools/index.ts";
 import {
+  AccountsCancelled,
   AccountsRefusal,
+  type AccountsRefusalCode,
   type GatewayWebAccounts,
   type GatewayWebActor,
 } from "./gatewayWeb/accounts.ts";
@@ -194,8 +207,52 @@ function refused<T>(call: () => T): T {
   }
 }
 
-/** The page's accounts over the edge's user-scoped operations. */
-function webAccounts(operations: UserOperations): GatewayWebAccounts {
+/**
+ * A compatible save's refusal as the page's fixed code: a request
+ * `decodeCompatSave` refused is `bad_request` (the page sends no models, so
+ * a models refusal is one too); anything else rethrown.
+ */
+function compatRefused(err: unknown): never {
+  const code = compatSaveRefusal(err);
+  if (code === undefined) throw err;
+  throw new AccountsRefusal(
+    code === INVALID_PARAMS || code === "compat_invalid_models"
+      ? "bad_request"
+      : code,
+  );
+}
+
+/** The save's codes a discovery answers as the page's same code. */
+const DISCOVERY_SAVE_CODES: ReadonlySet<string> = new Set([
+  "compat_stale",
+  "unknown_account",
+  "integration_busy",
+  "vault_locked",
+  "vault_unavailable",
+  "compat_invalid_url",
+]);
+
+/**
+ * A discovery's refusal as the page's same fixed code, its cancellation as
+ * the page's; anything else rethrown.
+ */
+function discoveryRefused(err: unknown): never {
+  if (err instanceof CompatDiscoveryRefusal)
+    throw new AccountsRefusal(err.code);
+  if (err instanceof CompatDiscoveryCancelled) throw new AccountsCancelled();
+  const code = compatSaveRefusal(err);
+  if (code !== undefined && DISCOVERY_SAVE_CODES.has(code))
+    throw new AccountsRefusal(code as AccountsRefusalCode);
+  throw err;
+}
+
+/**
+ * The page's accounts over the edge's user-scoped operations. A compatible
+ * account is listed with its endpoint's page fields only, and a save runs
+ * the request through `decodeCompatSave` first, exactly as a client's
+ * `compat.save` does, before the same operation.
+ */
+export function webAccounts(operations: UserOperations): GatewayWebAccounts {
   const actor = ({ actorId, userId, active }: GatewayWebActor): LoginActor => ({
     kind: "session",
     id: actorId,
@@ -203,15 +260,51 @@ function webAccounts(operations: UserOperations): GatewayWebAccounts {
     active,
   });
   return {
-    list: (userId) =>
-      operations.accounts(userId).map(({ id, provider, name, needsLogin }) => ({
+    list: (userId) => [
+      ...operations
+        .accounts(userId)
+        .map(({ id, provider, name, needsLogin }) => ({
+          id,
+          provider,
+          name,
+          needsLogin,
+        })),
+      ...operations.compatAccounts(userId).map(({ id, name, endpoint }) => ({
         id,
-        provider,
+        provider: "openai-compatible" as const,
         name,
-        needsLogin,
+        endpoint: {
+          baseUrl: endpoint.baseUrl,
+          apiKeyConfigured: endpoint.apiKeyConfigured,
+          thinkingFormat: endpoint.thinkingFormat,
+          models: endpoint.models.map(({ id, name, contextWindow }) => ({
+            id,
+            name,
+            contextWindow,
+          })),
+          revision: endpoint.revision,
+        },
       })),
+    ],
     remove: (userId, accountId) =>
       refused(() => operations.removeAccount(userId, accountId)),
+    saveCompat: async (userId, request) => {
+      try {
+        const input = decodeCompatSave({ json: request });
+        return { accountId: await operations.saveCompat(userId, input) };
+      } catch (err) {
+        return compatRefused(err);
+      }
+    },
+    testCompat: async (userId, accountId, signal) => {
+      try {
+        return {
+          models: await operations.discoverCompat(userId, accountId, signal),
+        };
+      } catch (err) {
+        return discoveryRefused(err);
+      }
+    },
     start: (session, start) =>
       refused(() => operations.startLogin(actor(session), start)),
     input: (session, loginId, text) =>
@@ -227,12 +320,13 @@ function webAccounts(operations: UserOperations): GatewayWebAccounts {
 
 /** A seam refusal as the page's fixed code; anything else rethrown. */
 function settingsRefusal(err: unknown): never {
-  if (err instanceof UserOperationRefusal)
+  if (err instanceof UserOperationRefusal) {
     throw err.code === "unknown_client" ||
       err.code === "limit_reached" ||
       err.code === "unknown_request"
       ? new ClientsRefusal(err.code)
       : new IntegrationsRefusal(err.code);
+  }
   throw err;
 }
 
@@ -448,6 +542,14 @@ function webIntegrations(
         .then(browserForgejo, settingsRefusal),
     clearForgejo: (userId) =>
       operations.clearForgejoToken(userId).catch(settingsRefusal),
+    coder: {
+      status: (userId, options) =>
+        operations.coderStatus(userId, options).catch(settingsRefusal),
+      set: (userId, token) =>
+        operations.setCoderToken(userId, token).catch(settingsRefusal),
+      clear: (userId) =>
+        operations.clearCoderToken(userId).catch(settingsRefusal),
+    },
     apiKeyStatus: (service, userId, options) =>
       operations
         .apiKeyStatus(service, userId, options)
@@ -690,6 +792,8 @@ export interface EdgeExtras {
   oidcTestOptions?: OidcTestOptions;
   /** Tests only, as `oidcTestOptions`: the UI's clock, for session expiry. */
   uiNow?: () => number;
+  /** Tests only: where the in-process vault connects to Atlassian. */
+  atlassianEndpoint?: AtlassianEndpoint;
   /** Tests only, as `oidcTestOptions`: tools in place of the real ones. */
   tools?: EdgeTools;
   /**
@@ -785,6 +889,9 @@ export async function startEdge(
       // Task-1607: the one Forgejo instance `forgejo.api` sends a token to,
       // read here once; a change needs an edge restart.
       ...(ui?.forgejo ? { forgejoBaseUrl: ui.forgejo.baseUrl } : {}),
+      ...(ui?.coderWorkspaces
+        ? { coderDeploymentUrl: ui.coderWorkspaces.url }
+        : {}),
       // Task-1609: Context7 and Brave Search by key only with the page's
       // switches, read here once; a change needs an edge restart. Task-1608:
       // Tempo likewise, whose key `tempo.api` forwards.
@@ -816,6 +923,9 @@ export async function startEdge(
     ...(oauthClients.integrationClients
       ? { integrationClients: oauthClients.integrationClients }
       : {}),
+    ...(extras.atlassianEndpoint
+      ? { atlassianEndpoint: extras.atlassianEndpoint }
+      : {}),
     ...(extras.githubGitEndpoint
       ? { githubGitEndpoint: extras.githubGitEndpoint }
       : {}),
@@ -844,6 +954,14 @@ export async function startEdge(
               vault: { githubToken: gateway.githubToken },
             }),
           ),
+          coder: {
+            async call(userId, input, signal) {
+              const answer = await edge.coderApi.call(userId, input, signal);
+              if (answer.ok && answer.op === "status")
+                throw new Error("Coder connection uses the integration port");
+              return answer;
+            },
+          },
           clients: webClients(edge.userOperations),
           requests: webRequests(gateway.requests),
           tools: webTools(edge),

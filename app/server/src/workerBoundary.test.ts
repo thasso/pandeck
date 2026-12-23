@@ -104,11 +104,13 @@ const MIGRATED_CHECKOUT_READERS = [
   "workflow/operationTriage.ts",
   "workflow/rebaseRepair.ts",
   "worktrees/checkoutPresence.ts",
-  "worktrees/idleWorktrees.ts",
+  "worktrees/localRemoteStorage.ts",
   "worktrees/sessionCwd.ts",
+  "worktrees/worktreeCleanup.ts",
   "worktrees/worktreeComments.ts",
   "worktrees/worktreeDiff.ts",
   "worktrees/worktreeFetch.ts",
+  "worktrees/worktreeIgnoredFiles.ts",
   "worktrees/worktreeMerge.ts",
   "worktrees/worktreeResolve.ts",
   "worktrees/worktreeStatus.ts",
@@ -374,8 +376,10 @@ const scans = new Map(
   [
     ...sourceModules(),
     resolve(SRC_ROOT, "../../shared/openAiCompatibleValidation.ts"),
+    resolve(SRC_ROOT, "../../shared/openAiCompatibleModels.ts"),
     resolve(SRC_ROOT, "../../shared/accountRanking.ts"),
     resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
+    resolve(SRC_ROOT, "../../shared/gatewayUi.ts"),
   ].map((file) => [relative(SRC_ROOT, file), scanModule(file)]),
 );
 
@@ -464,6 +468,13 @@ const GATEWAY_ALLOWED = new Set([
   // The Forgejo instance rule the page, the edge and Pandeck share (Task-1607).
   "../../shared/forgejoInstance.ts",
   "../../shared/openAiCompatibleValidation.ts",
+  // The `/models` entry mapper Pandeck's Test and the page's discovery share
+  // (Task-1617).
+  "../../shared/openAiCompatibleModels.ts",
+  // The Coder proposal/reply contract is an import-free shared leaf.
+  "../../shared/gatewayUi.ts",
+  // Coder's closed client wire, importing only the shared display types.
+  "coderWire.ts",
   // Exact byte matching for credential echoes in collected answers.
   "credentialEcho.ts",
   "errors.ts",
@@ -514,12 +525,22 @@ test("the gateway reaches no server state", () => {
     pending.push(...(scans.get(target)?.imports ?? []));
   }
   assert.deepEqual([...reached].sort(), [...GATEWAY_ALLOWED].sort());
+  for (const [module, scan] of modules)
+    assert.ok(
+      !scan.valueImports.has("../../shared/gatewayUi.ts"),
+      `${module} must import only Coder types from gatewayUi`,
+    );
   // The ranking Pandeck and the gateway share imports nothing, not even a
   // type, so it can never pull server code into the gateway's closure.
   assert.deepEqual(
     [...scans.get("../../shared/accountRanking.ts")!.imports],
     [],
     "the shared account ranking imports nothing",
+  );
+  assert.deepEqual(
+    [...scans.get("../../shared/openAiCompatibleModels.ts")!.imports],
+    [],
+    "the shared /models mapper imports nothing",
   );
 });
 
@@ -571,12 +592,27 @@ const GATEWAY_VAULT = [
   "vaultSlack",
 ];
 const GATEWAY_EDGE = [
+  // Caller waits only; the Atlassian grant and writer live in the vault.
+  "atlassianWait",
   // The client listener's enrollment, CA and protocol.
   "clientListener",
   "clientMethods",
   "clientRegistry",
+  // Task-1695: only the edge probes Coder identity, projects reads and sends workspace actions.
+  "coderActions",
+  "coderApi",
+  "coderConfig",
+  "coderHttp",
+  "coderProjection",
+  "coderProposal",
+  "coderReads",
+  "coderRequest",
+  "coderToken",
   // Edge-owned compatible accounts: lane, fences, vault key record (Task-1610).
   "compatAccounts",
+  // The page's bounded `/models` discovery, refused on a credential echo
+  // (Task-1617).
+  "compatDiscovery",
   "compatUpstream",
   "control",
   "controlMethods",
@@ -628,6 +664,8 @@ const GATEWAY_EDGE = [
   // The client model port's request log and its credential classes (Task-1430).
   "requestCredential",
   "requestLog",
+  // The edge's authenticated Schedule wake bindings and attempts (Task-1696).
+  "scheduleWakes",
   // Each user's non-secret settings profile (Task-1652): opaque values.
   "settingsProfiles",
   // The user's pasted Slack user token: shape, record and `auth.test`
@@ -763,6 +801,10 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleApi.ts",
   "googleAttachmentRead.ts",
   "googleCalendarRead.ts",
+  "googleCalendarBudget.ts",
+  "googleCalendarCardLog.ts",
+  "googleCalendarDigest.ts",
+  "googleCalendarMeetChains.ts",
   "googleDriveDownload.ts",
   "googleDriveRead.ts",
   "googleGmailRead.ts",
@@ -794,6 +836,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   // Request timeouts and list checks shared with `gitHosting.ts`.
   "hostingRequests.ts",
   "httpRetry.ts",
+  // Issue attachments' listing and download core (Task-1704).
+  "jiraAttachments.ts",
   "jiraClient.ts",
   "jiraFields.ts",
   "jiraLookup.ts",
@@ -825,6 +869,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "@assistant/shared/gatewayUi",
   "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
+  "@assistant/shared/toolCards",
   "@assistant/shared/zonedTime",
   "mdast-util-from-markdown",
   "mdast-util-gfm",
@@ -837,6 +882,7 @@ const GATEWAY_TOOLS_SHARED = new Set([
   "@assistant/shared/gatewayUi",
   "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
+  "@assistant/shared/toolCards",
   "@assistant/shared/zonedTime",
 ]);
 /**
@@ -888,9 +934,15 @@ test("only the edge's entry loads its tools, and they reach no server state", ()
     const leaf = specifier.slice("@assistant/shared/".length);
     const scan = scanModule(resolve(SRC_ROOT, `../../shared/${leaf}.ts`));
     assert.deepEqual(
-      [...scan.imports],
+      [...scan.valueImports],
       [],
-      `the shared leaf ${leaf} imports nothing`,
+      `the shared leaf ${leaf} loads nothing at runtime`,
+    );
+    // Calendar shares the notes predicate with this module. Its protocol
+    // types are erased; don't admit any other dependency, even type-only.
+    assert.deepEqual(
+      [...scan.imports],
+      leaf === "toolCards" ? ["../../shared/protocol.ts"] : [],
     );
   }
 });
@@ -1009,6 +1061,20 @@ test("only the server links and the error classifier import the gateway", () => 
       "gatewayLink.ts",
       "providerErrors.ts",
     ],
+  );
+});
+
+test("only the client link composes Coder approval and request ports", () => {
+  assert.deepEqual(
+    importersOf((target) => target === "remoteCoder.ts", "valueImports"),
+    ["gatewayClientLink.ts"],
+  );
+  assert.deepEqual(
+    importersOf((target) => target === "coderApproval.ts", "valueImports"),
+    ["index.ts"],
+  );
+  assert.ok(
+    !scans.get("coderWire.ts")!.valueImports.has("../../shared/gatewayUi.ts"),
   );
 });
 
@@ -1423,6 +1489,7 @@ test("literal CommonJS loads count as imports, into and out of the Worker side",
  */
 const SIDE_BOUND_MODULES = [
   "documentGrantTargets.ts",
+  "worktrees/localRemoteStorage.ts",
   "worktrees/worktreeDiff.ts",
   "worktrees/worktreeFetch.ts",
   "worktrees/worktreeRemote.ts",

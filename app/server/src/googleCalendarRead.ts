@@ -12,6 +12,39 @@ import {
   googleGetJson,
 } from "./googleApi.ts";
 import { isIanaTimeZone } from "./googleAnswerShapes.ts";
+import { htmlToText } from "./googleAttachmentRead.ts";
+import {
+  CALENDAR_CARD_MAX_BYTES,
+  CALENDAR_CORE_TARGET_BYTES,
+  CALENDAR_MAX_OFFSET,
+  CALENDAR_MAX_SCAN_ROWS,
+  calendarAnswerBytes,
+  calendarPageFields,
+  capCalendarEnvelope,
+  fitCalendarAnswer,
+} from "./googleCalendarBudget.ts";
+import {
+  calendarDigestRow,
+  fitCalendarDigest,
+} from "./googleCalendarDigest.ts";
+import {
+  type CalendarCardEnd,
+  type CalendarCardReport,
+  type CalendarMeetEnd,
+  calendarMeetEnd,
+} from "./googleCalendarCardLog.ts";
+import {
+  CALENDAR_MEET_CHAIN_REQUESTS,
+  CALENDAR_MEET_CONCURRENCY,
+  CALENDAR_MEET_CUTOFF_MS,
+  CALENDAR_MEET_HEADROOM_REQUESTS,
+  CALENDAR_MEET_LOOKAHEAD,
+  CALENDAR_MEET_START_BUDGET_MS,
+  CALENDAR_PAGE_FINISH_MS,
+  CALENDAR_PAGE_REQUEST_RESERVE,
+  type CalendarMeetTimers,
+  createMeetChains,
+} from "./googleCalendarMeetChains.ts";
 import {
   formatLocalDateTime,
   localDayRange,
@@ -152,9 +185,11 @@ export type ListCalendarEventsParams = {
   detailLevel?: DetailLevel;
   render?: boolean;
   maxResults?: number;
+  offset?: number;
 };
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const CALENDAR_CARD_DEFAULT_MAX_RESULTS = 100;
 
 export type CalendarEventsRead = ReturnType<typeof prepareCalendarEventsRead>;
 
@@ -162,7 +197,14 @@ export type CalendarEventsRead = ReturnType<typeof prepareCalendarEventsRead>;
 export function prepareCalendarEventsRead(
   params: ListCalendarEventsParams,
   timeZone: string,
+  { cardMode = false }: { cardMode?: boolean } = {},
 ) {
+  const offset = params.offset === undefined ? 0 : params.offset;
+  if (!Number.isInteger(offset) || offset < 0 || offset > CALENDAR_MAX_OFFSET)
+    throw new GoogleReadRefusal(
+      "input",
+      "offset must be a whole number from 0 to 2000; pass nextOffset from a truncated answer.",
+    );
   const range = normalizeRange(params, timeZone);
   if (!range.from || !range.to)
     throw new GoogleReadRefusal(
@@ -171,21 +213,22 @@ export function prepareCalendarEventsRead(
     );
 
   const calendarId = params.calendarId?.trim() || "primary";
+  const render = cardMode || params.render === true;
   const detailLevel = normalizeDetailLevel(
     params.detailLevel,
-    params.render === true ? "full" : "compact",
+    render ? "full" : "compact",
   );
   const includeDeclined = params.includeDeclined !== false;
   const includeCancelled = params.includeCancelled === true;
   const includeDescriptions =
-    params.render === true ||
-    params.includeDescriptions === true ||
-    detailLevel === "full";
-  const includeMeetRecords =
-    params.render === true || params.includeMeetRecords === true;
-  const includeMeetArtifacts =
-    params.render === true || params.includeMeetArtifacts === true;
-  const maxResults = clampMax(params.maxResults);
+    render || params.includeDescriptions === true || detailLevel === "full";
+  const includeMeetRecords = render || params.includeMeetRecords === true;
+  const includeMeetArtifacts = render || params.includeMeetArtifacts === true;
+  const maxResults = clampMax(
+    params.maxResults === undefined && cardMode
+      ? CALENDAR_CARD_DEFAULT_MAX_RESULTS
+      : params.maxResults,
+  );
   return {
     params,
     range: { from: range.from, to: range.to },
@@ -197,13 +240,22 @@ export function prepareCalendarEventsRead(
     includeMeetRecords,
     includeMeetArtifacts,
     maxResults,
+    offset,
   };
 }
 
-/** Reads the events and returns the tool's payload. */
-export async function runCalendarEventsRead(
+function isEligible(read: CalendarEventsRead, event: CalendarEvent) {
+  return (
+    (read.includeCancelled || event.status !== "cancelled") &&
+    (read.includeDeclined || selfAttendee(event)?.responseStatus !== "declined")
+  );
+}
+
+function calendarEnvelope(
   read: CalendarEventsRead,
   ctx: GoogleReadContext,
+  page: CalendarEventsPage,
+  renderRequested: boolean,
 ) {
   const {
     params,
@@ -212,50 +264,10 @@ export async function runCalendarEventsRead(
     detailLevel,
     includeDeclined,
     includeCancelled,
-    includeDescriptions,
     includeMeetRecords,
     includeMeetArtifacts,
-    maxResults,
   } = read;
-  const page = await listEvents({
-    ctx,
-    calendarId,
-    from: range.from,
-    to: range.to,
-    ...(params.query !== undefined ? { query: params.query } : {}),
-    includeCancelled,
-    maxResults,
-  });
-
-  const filtered = page.items.filter((event) => {
-    if (!includeCancelled && event.status === "cancelled") return false;
-    if (!includeDeclined && selfAttendee(event)?.responseStatus === "declined")
-      return false;
-    return true;
-  });
-
-  const events = [];
-  for (const event of filtered) {
-    const meetRecords = includeMeetRecords
-      ? await findMeetRecordsForCalendarEvent({
-          ctx,
-          event,
-          includeParticipants: true,
-          includeParticipantSessions: true,
-          includeArtifacts: includeMeetArtifacts,
-        })
-      : [];
-    events.push(
-      calendarEventForDetail(
-        {
-          ...normalizeEvent(event, { includeDescriptions }, ctx.timeZone),
-          meetRecords,
-        },
-        detailLevel,
-      ),
-    );
-  }
-  const payload = {
+  return capCalendarEnvelope({
     calendarId,
     calendarSummary: page.summary ?? null,
     calendarTimeZone: page.timeZone ?? null,
@@ -270,76 +282,475 @@ export async function runCalendarEventsRead(
     includeMeetRecords,
     includeMeetArtifacts,
     detailLevel,
-    renderRequested: params.render === true,
-    eventCount: events.length,
-    presentationGuidance:
-      params.render === true
-        ? "The UI will render these events as a rich Calendar card. Do not duplicate the full event list in text; only add concise context not already visible in the card, such as conflicts, caveats, missing attendance evidence, or available Meet artifacts. Never use placeholder links like [title](...)."
-        : "Compact Calendar rows are returned by default. Use localStart/localEnd for user-local times and markdownLink/htmlLink for real links. Calendar presence does not prove attendance; request includeMeetRecords=true or call google_meet_list_records with participantFilter for attendance evidence. Request includeDescriptions/includeMeetArtifacts only when needed.",
+    renderRequested,
+    eventCount: 0,
+    presentationGuidance: renderRequested
+      ? "The UI will render these events as a rich Calendar card. Do not duplicate the full event list in text; only add concise context not already visible in the card, such as conflicts, caveats, missing attendance evidence, or available Meet artifacts. Never use placeholder links like [title](...)."
+      : "Compact Calendar rows are returned by default. Use localStart/localEnd for user-local times and markdownLink/htmlLink for real links. Calendar presence does not prove attendance; request includeMeetRecords=true or call google_meet_list_records with participantFilter for attendance evidence. Request includeDescriptions/includeMeetArtifacts only when needed.",
+  });
+}
+
+/** Reads the events and returns the tool's payload. */
+export async function runCalendarEventsRead(
+  read: CalendarEventsRead,
+  ctx: GoogleReadContext,
+  targetBytes = CALENDAR_CORE_TARGET_BYTES,
+) {
+  const {
+    params,
+    detailLevel,
+    includeDescriptions,
+    includeMeetRecords,
+    includeMeetArtifacts,
+    maxResults,
+    offset,
+  } = read;
+  const scanEnd = offset + CALENDAR_MAX_SCAN_ROWS;
+  const pages = ctx.policy.pages();
+  const fetchPage = (pageToken: string | undefined, rowLimit: number) =>
+    readEventsPage(read, ctx, pageToken, Math.min(250, rowLimit));
+  const eligible = (event: CalendarEvent) => isEligible(read, event);
+
+  let page = await fetchPage(undefined, scanEnd);
+  const envelope = calendarEnvelope(read, ctx, page, params.render === true);
+  const worst = { paging: "worst", targetBytes } as const;
+  let firstEventNumber = 1;
+  let rawIndex = 0;
+  let candidates: Record<string, any>[] = [];
+  let admitted = fitCalendarAnswer(envelope, candidates, worst);
+
+  function completeFields(retried: boolean) {
+    return {
+      ...(offset > 0 ? { offset, firstEventNumber } : {}),
+      ...(retried ? { truncated: false as const } : {}),
+    };
+  }
+
+  function finishPage(omittedEventCount: number, moreBeyondFetched: boolean) {
+    const payload = requireCalendarFit(admitted?.payload, targetBytes);
+    return requireCalendarFit(
+      {
+        ...payload,
+        ...calendarPageFields({
+          offset,
+          firstEventNumber,
+          eventCount: payload.eventCount,
+          nextRawRow: rawIndex,
+          omittedEventCount,
+          moreBeyondFetched,
+        }),
+      },
+      targetBytes,
+    );
+  }
+
+  while (true) {
+    const items = page.items ?? [];
+    let prefetchedPage: CalendarEventsPage | undefined;
+    for (const [index, event] of items.entries()) {
+      ctx.signal?.throwIfAborted();
+      if (rawIndex >= scanEnd)
+        return finishPage(
+          items.slice(index).filter(eligible).length,
+          Boolean(page.nextPageToken),
+        );
+      if (rawIndex < offset) {
+        if (eligible(event)) firstEventNumber++;
+      } else if (eligible(event)) {
+        if (candidates.length >= maxResults || admitted?.level === 4)
+          return finishPage(
+            items.slice(index).filter(eligible).length,
+            Boolean(page.nextPageToken),
+          );
+
+        const meetRecords = includeMeetRecords
+          ? await findMeetRecordsForCalendarEvent({
+              ctx,
+              event,
+              includeParticipants: true,
+              includeParticipantSessions: true,
+              includeArtifacts: includeMeetArtifacts,
+            })
+          : [];
+        const candidate = calendarEventForDetail(
+          {
+            ...normalizeEvent(event, { includeDescriptions }, ctx.timeZone),
+            meetRecords,
+          },
+          detailLevel,
+        );
+        const extended = [...candidates, candidate];
+        const fit = fitCalendarAnswer(envelope, extended, worst);
+        if (fit) {
+          // Commit every event together, or keep the entire previous projection.
+          candidates = extended;
+          admitted = fit;
+        } else {
+          let omitted = items.slice(index).filter(eligible).length;
+          let more = Boolean(page.nextPageToken);
+          if (omitted === 1 && more) {
+            // One raw page can prove this is the last eligible event. Do not
+            // enrich any lookahead row or continue the lookahead past that page.
+            const token = pages.next(page.nextPageToken);
+            prefetchedPage = await fetchPage(
+              token,
+              Math.max(1, scanEnd - rawIndex - (items.length - index)),
+            );
+            omitted += (prefetchedPage.items ?? []).filter(eligible).length;
+            more = Boolean(prefetchedPage.nextPageToken);
+          }
+          if (omitted === 1 && !more) {
+            const fields = completeFields(true);
+            const retry = fitCalendarAnswer(envelope, extended, {
+              paging: "none",
+              completeFields: fields,
+              targetBytes,
+              floor: !candidates.length,
+            });
+            if (retry)
+              return requireCalendarFit(
+                { ...retry.payload, ...fields },
+                targetBytes,
+              );
+          }
+          if (candidates.length) return finishPage(omitted, more);
+          // A first event can fall back to a floor row. Resume the raw scan
+          // without further enrichment to find the next cursor (if any).
+          admitted = fitCalendarAnswer(envelope, extended, {
+            ...worst,
+            floor: true,
+          });
+          requireCalendarFit(admitted?.payload, targetBytes);
+          candidates = extended;
+        }
+      }
+      rawIndex++;
+    }
+    if (!page.nextPageToken) break;
+    if (rawIndex >= scanEnd)
+      return finishPage(
+        prefetchedPage?.items?.filter(eligible).length ?? 0,
+        prefetchedPage ? Boolean(prefetchedPage.nextPageToken) : true,
+      );
+    page =
+      prefetchedPage ??
+      (await fetchPage(pages.next(page.nextPageToken), scanEnd - rawIndex));
+  }
+
+  const fields = completeFields(false);
+  const complete = fitCalendarAnswer(envelope, candidates, {
+    paging: "none",
+    completeFields: fields,
+    targetBytes,
+    floor: true,
+  });
+  return requireCalendarFit(
+    { ...requireCalendarFit(complete?.payload, targetBytes), ...fields },
+    targetBytes,
+  );
+}
+
+/**
+ * Reads a card page and a bounded model digest of exactly the same events.
+ * `report` is for the caller's log line only, never part of an answer.
+ */
+export async function runCalendarCardRead(
+  read: CalendarEventsRead,
+  ctx: GoogleReadContext,
+  {
+    deadlineAt,
+    now = Date.now,
+    timers = { setTimeout, clearTimeout },
+    targetBytes = CALENDAR_CARD_MAX_BYTES,
+  }: {
+    deadlineAt: number;
+    now?: () => number;
+    timers?: CalendarMeetTimers;
+    targetBytes?: number;
+  },
+) {
+  const start = now();
+  ctx.signal?.throwIfAborted();
+  const chains = createMeetChains(ctx, {
+    includeArtifacts: read.includeMeetArtifacts,
+    concurrency: CALENDAR_MEET_CONCURRENCY,
+    lookahead: CALENDAR_MEET_LOOKAHEAD,
+    ceiling: CALENDAR_MEET_CHAIN_REQUESTS,
+    reserve: CALENDAR_PAGE_REQUEST_RESERVE,
+    headroom: CALENDAR_MEET_HEADROOM_REQUESTS,
+    startBudgetMs: CALENDAR_MEET_START_BUDGET_MS,
+    cutoffAt: Math.min(
+      start + CALENDAR_MEET_CUTOFF_MS,
+      deadlineAt - CALENDAR_PAGE_FINISH_MS,
+    ),
+    start,
+    now,
+    timers,
+  });
+
+  let result;
+  let fatal;
+  try {
+    result = await scan();
+  } finally {
+    // On a scan error, keep the original error unless the caller aborted.
+    fatal = await chains.close();
+    ctx.signal?.throwIfAborted();
+  }
+  if (fatal) throw fatal.error;
+  const { digest, card, end, firstMeet } = result;
+  const events = card.eventCount;
+  const report: CalendarCardReport = {
+    end,
+    firstMeet,
     events,
+    offset: read.offset,
+    nextOffset: "nextOffset" in card ? card.nextOffset : undefined,
+    chains: chains.stats(events),
+    elapsedMs: now() - start,
   };
+  return { digest, card, report };
+
+  async function scan() {
+    const { offset, maxResults, detailLevel, includeDescriptions } = read;
+    const scanEnd = offset + CALENDAR_MAX_SCAN_ROWS;
+    const pages = ctx.policy.pages();
+    const fetchPage = (token: string | undefined, rowLimit: number) =>
+      readEventsPage(read, ctx, token, Math.min(250, rowLimit));
+    const eligible = (event: CalendarEvent) => isEligible(read, event);
+    let page = await fetchPage(undefined, scanEnd);
+    const envelope = calendarEnvelope(read, ctx, page, true);
+
+    const worst = { paging: "worst", targetBytes } as const;
+    let candidates: Record<string, any>[] = [];
+    let rows: ReturnType<typeof calendarDigestRow>[] = [];
+    let admittedCard = fitCalendarAnswer(envelope, candidates, worst);
+    let admittedDigest = fitCalendarDigest(envelope, rows, worst);
+    let firstEventNumber = 1;
+    let rawIndex = 0;
+    let next = 0;
+    let offered = 0;
+    let firstMeet: CalendarMeetEnd | "none" = "none";
+
+    function completeFields(retried: boolean) {
+      return {
+        ...(offset > 0 ? { offset, firstEventNumber } : {}),
+        ...(retried ? { truncated: false as const } : {}),
+      };
+    }
+
+    function finishPage(
+      end: CalendarCardEnd,
+      omittedEventCount: number,
+      moreBeyondFetched: boolean,
+    ) {
+      const fields = calendarPageFields({
+        offset,
+        firstEventNumber,
+        eventCount: candidates.length,
+        nextRawRow: rawIndex,
+        omittedEventCount,
+        moreBeyondFetched,
+      });
+      if (fields.nextOffset !== undefined && fields.nextOffset <= offset)
+        throw calendarFitRefusal();
+      return pack(end, admittedCard, admittedDigest, fields);
+    }
+
+    function pack(
+      end: CalendarCardEnd,
+      card: typeof admittedCard,
+      digest: typeof admittedDigest,
+      fields:
+        | ReturnType<typeof completeFields>
+        | ReturnType<typeof calendarPageFields>,
+    ) {
+      if (!card || !digest) throw calendarFitRefusal();
+      return {
+        digest: requireCalendarFit(
+          { ...digest, ...fields },
+          CALENDAR_CORE_TARGET_BYTES,
+        ),
+        card: requireCalendarFit({ ...card.payload, ...fields }, targetBytes),
+        end,
+        firstMeet,
+      };
+    }
+
+    while (true) {
+      const items = page.items ?? [];
+      let prefetchedPage: CalendarEventsPage | undefined;
+      let offerIndex = 0;
+      for (const [index, event] of items.entries()) {
+        ctx.signal?.throwIfAborted();
+        if (rawIndex >= scanEnd)
+          return finishPage(
+            "scan_limit",
+            items.slice(index).filter(eligible).length,
+            Boolean(page.nextPageToken),
+          );
+        if (rawIndex < offset) {
+          if (eligible(event)) firstEventNumber++;
+        } else if (eligible(event)) {
+          if (candidates.length >= maxResults || admittedCard?.level === 4)
+            return finishPage(
+              candidates.length >= maxResults ? "max_results" : "card_floor",
+              items.slice(index).filter(eligible).length,
+              Boolean(page.nextPageToken),
+            );
+
+          // Fill the eligible window from this fetched page before awaiting its
+          // first unsettled row. It never advances the raw cursor or fetches a page.
+          offerIndex = Math.max(index, offerIndex);
+          while (
+            offerIndex < items.length &&
+            rawIndex + offerIndex - index < scanEnd &&
+            offered < Math.min(next + CALENDAR_MEET_LOOKAHEAD, maxResults)
+          ) {
+            const ahead = items[offerIndex++]!;
+            if (eligible(ahead)) chains.offer(offered++, ahead);
+          }
+          const outcome = await chains.outcome(next);
+          next++;
+          if (outcome.kind === "notLoaded" && candidates.length)
+            return finishPage(
+              calendarMeetEnd(outcome.cause),
+              items.slice(index).filter(eligible).length,
+              Boolean(page.nextPageToken),
+            );
+          // D16: the first event stays on the page; scanning continues.
+          if (outcome.kind === "notLoaded")
+            firstMeet = calendarMeetEnd(outcome.cause);
+
+          const normalized = {
+            ...normalizeEvent(event, { includeDescriptions }, ctx.timeZone),
+            meetRecords: outcome.kind === "enriched" ? outcome.meetRecords : [],
+          };
+          const candidate = {
+            ...calendarEventForDetail(normalized, detailLevel),
+            ...(outcome.kind === "notLoaded"
+              ? { meetRecords: [], meetDetailsNotLoaded: true }
+              : {}),
+          };
+          const extended = [...candidates, candidate];
+          const extendedRows = [...rows, calendarDigestRow(normalized)];
+          const cardFit = fitCalendarAnswer(envelope, extended, worst);
+          const digestFit = fitCalendarDigest(envelope, extendedRows, worst);
+          if (cardFit && digestFit) {
+            admittedCard = cardFit;
+            admittedDigest = digestFit;
+          } else {
+            let omitted = items.slice(index).filter(eligible).length;
+            let more = Boolean(page.nextPageToken);
+            if (omitted === 1 && more) {
+              prefetchedPage = await fetchPage(
+                pages.next(page.nextPageToken),
+                Math.max(1, scanEnd - rawIndex - (items.length - index)),
+              );
+              omitted += (prefetchedPage.items ?? []).filter(eligible).length;
+              more = Boolean(prefetchedPage.nextPageToken);
+            }
+            if (omitted === 1 && !more) {
+              const fields = completeFields(true);
+              const retry = {
+                paging: "none",
+                targetBytes,
+                completeFields: fields,
+                floor: !candidates.length,
+              } as const;
+              const card = fitCalendarAnswer(envelope, extended, retry);
+              const digest = fitCalendarDigest(envelope, extendedRows, retry);
+              if (card && digest)
+                return pack("end_of_range", card, digest, fields);
+            }
+            if (candidates.length)
+              return finishPage(
+                cardFit
+                  ? "digest_fit"
+                  : digestFit
+                    ? "card_fit"
+                    : "card_and_digest_fit",
+                omitted,
+                more,
+              );
+            admittedCard =
+              cardFit ??
+              fitCalendarAnswer(envelope, extended, { ...worst, floor: true });
+            admittedDigest = digestFit;
+            if (!admittedCard || !admittedDigest) throw calendarFitRefusal();
+          }
+          candidates = extended;
+          rows = extendedRows;
+        }
+        rawIndex++;
+      }
+      if (!page.nextPageToken) break;
+      if (rawIndex >= scanEnd)
+        return finishPage(
+          "scan_limit",
+          prefetchedPage?.items?.filter(eligible).length ?? 0,
+          prefetchedPage ? Boolean(prefetchedPage.nextPageToken) : true,
+        );
+      page =
+        prefetchedPage ??
+        (await fetchPage(pages.next(page.nextPageToken), scanEnd - rawIndex));
+    }
+
+    const fields = completeFields(false);
+    const complete = {
+      paging: "none",
+      targetBytes,
+      completeFields: fields,
+      floor: true,
+    } as const;
+    return pack(
+      "end_of_range",
+      fitCalendarAnswer(envelope, candidates, complete),
+      fitCalendarDigest(envelope, rows, complete),
+      fields,
+    );
+  }
+}
+
+function requireCalendarFit<T>(
+  payload: T,
+  targetBytes: number,
+): NonNullable<T> {
+  if (payload == null || calendarAnswerBytes(payload) > targetBytes)
+    throw calendarFitRefusal();
   return payload;
 }
 
-async function listEvents({
-  ctx,
-  calendarId,
-  from,
-  to,
-  query,
-  includeCancelled,
-  maxResults,
-}: {
-  ctx: GoogleReadContext;
-  calendarId: string;
-  from: string;
-  to: string;
-  query?: string;
-  includeCancelled: boolean;
-  maxResults: number;
-}): Promise<{ summary?: string; timeZone?: string; items: CalendarEvent[] }> {
-  const out: CalendarEvent[] = [];
-  let summary: string | undefined;
-  let timeZone: string | undefined;
-  let pageToken: string | undefined;
-  const pages = ctx.policy.pages();
-  do {
-    const params = new URLSearchParams({
-      timeMin: from,
-      timeMax: to,
-      singleEvents: "true",
-      orderBy: "startTime",
-      maxResults: String(Math.min(250, maxResults - out.length)),
-      showDeleted: includeCancelled ? "true" : "false",
-      conferenceDataVersion: "1",
-      supportsAttachments: "true",
-    });
-    if (query?.trim()) params.set("q", query.trim());
-    if (pageToken) params.set("pageToken", pageToken);
+function calendarFitRefusal() {
+  return new GoogleReadRefusal(
+    "input",
+    "The Calendar answer could not be reduced below the tool output limit. Narrow the date range or add a query.",
+  );
+}
 
-    const page = await googleGetJson<CalendarEventsPage>(
-      ctx,
-      "calendarEvents",
-      `calendars/${encodeURIComponent(calendarId)}/events?${params}`,
-    );
-    summary = page.summary ?? summary;
-    timeZone = page.timeZone ?? timeZone;
-    for (const event of page.items ?? []) {
-      out.push(event);
-      if (out.length >= maxResults)
-        return {
-          ...(summary !== undefined ? { summary } : {}),
-          ...(timeZone !== undefined ? { timeZone } : {}),
-          items: out,
-        };
-    }
-    pageToken = pages.next(page.nextPageToken);
-  } while (pageToken);
-  return {
-    ...(summary !== undefined ? { summary } : {}),
-    ...(timeZone !== undefined ? { timeZone } : {}),
-    items: out,
-  };
+function readEventsPage(
+  read: CalendarEventsRead,
+  ctx: GoogleReadContext,
+  pageToken: string | undefined,
+  maxResults: number,
+) {
+  const query = new URLSearchParams({
+    timeMin: read.range.from,
+    timeMax: read.range.to,
+    singleEvents: "true",
+    orderBy: "startTime",
+    maxResults: String(maxResults),
+    showDeleted: read.includeCancelled ? "true" : "false",
+    conferenceDataVersion: "1",
+    supportsAttachments: "true",
+  });
+  if (read.params.query?.trim()) query.set("q", read.params.query.trim());
+  if (pageToken) query.set("pageToken", pageToken);
+  return googleGetJson<CalendarEventsPage>(
+    ctx,
+    "calendarEvents",
+    `calendars/${encodeURIComponent(read.calendarId)}/events?${query}`,
+  );
 }
 
 function normalizeDetailLevel(
@@ -521,7 +932,7 @@ function normalizeEvent(
       : null,
     location: event.location ?? null,
     ...(includeDescriptions
-      ? { description: truncateText(stripHtml(event.description ?? ""), 4000) }
+      ? { description: htmlToText(event.description ?? "", 4000) }
       : {}),
     start: start.dateTime ?? start.date ?? null,
     end: end.dateTime ?? end.date ?? null,
@@ -761,15 +1172,6 @@ function normalizeMeetCode(value: string | null | undefined): string | null {
   return match ? match[0].toLowerCase() : value;
 }
 
-function stripHtml(value: string): string {
-  return decodeHtml(
-    value
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/p>/gi, "\n")
-      .replace(/<[^>]+>/g, ""),
-  ).trim();
-}
-
 function decodeHtml(value: string): string {
   return value
     .replace(/&nbsp;/g, " ")
@@ -780,13 +1182,8 @@ function decodeHtml(value: string): string {
     .replace(/&#39;/g, "'");
 }
 
-function truncateText(value: string, maxLength: number): string {
-  if (value.length <= maxLength) return value;
-  return `${value.slice(0, maxLength)}…`;
-}
-
 function clampMax(value: number | undefined): number {
   if (value === undefined) return 25;
   if (!Number.isFinite(value) || value <= 0) return 25;
-  return Math.min(500, Math.floor(value));
+  return Math.min(500, Math.max(1, Math.floor(value)));
 }

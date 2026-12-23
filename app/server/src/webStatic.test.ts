@@ -1,21 +1,48 @@
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
-import { createServer, request, type Server } from "node:http";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import {
+  createServer,
+  request,
+  type IncomingHttpHeaders,
+  type Server,
+} from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  gzipSync,
+  gunzipSync,
+} from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { serveWebStatic } from "./webStatic.ts";
 
 const SHELL = '<script>window.__TOKEN__ = "%ASSISTANT_TOKEN%";</script>';
 const SERVED_SHELL = '<script>window.__TOKEN__ = "tok-123";</script>';
 const SERVICE_WORKER = 'self.addEventListener("fetch", () => {});';
+const SCRIPT_URL = "/assets/index-A0bC_d-E.js";
+const STYLE_URL = "/assets/style-abcdefgh.css";
+const TINY_URL = "/assets/tiny-12345678.js";
+const SCRIPT = Buffer.from('console.log("Built SPA module");\n'.repeat(32));
+const STYLE = Buffer.from(".test { color: red; }\n".repeat(32));
+const BR_SCRIPT = brotliCompressSync(SCRIPT);
+const GZ_SCRIPT = gzipSync(SCRIPT);
+const GZ_STYLE = gzipSync(STYLE);
 /** Placed BESIDE the dist root: no request may ever answer with it. */
 const SENTINEL = "outside-the-dist-root";
 
 let server: Server;
 let rawServer: Server;
 let base: string;
+let serverPort: number;
 let rawPort: number;
+let root: string;
 
 async function listen(
   toPathname: (url: string) => string,
@@ -25,6 +52,7 @@ async function listen(
     void serveWebStatic(toPathname(req.url ?? "/"), res, {
       webDist,
       authToken: "tok-123",
+      acceptEncoding: req.headers["accept-encoding"],
     });
   });
   await new Promise<void>((resolve) =>
@@ -34,20 +62,30 @@ async function listen(
 }
 
 beforeAll(async () => {
-  const root = mkdtempSync(join(tmpdir(), "pa-web-static-"));
+  root = mkdtempSync(join(tmpdir(), "pa-web-static-"));
   const webDist = join(root, "dist");
   mkdirSync(join(webDist, "assets"), { recursive: true });
   writeFileSync(join(root, "secret.txt"), SENTINEL);
   writeFileSync(join(webDist, "index.html"), SHELL);
   writeFileSync(join(webDist, "sw.js"), SERVICE_WORKER);
   writeFileSync(join(webDist, "manifest.webmanifest"), "{}");
-  writeFileSync(join(webDist, "assets", "index-abc.js"), "export {};");
+  writeFileSync(join(webDist, SCRIPT_URL), SCRIPT);
+  writeFileSync(join(webDist, `${SCRIPT_URL}.br`), BR_SCRIPT);
+  writeFileSync(join(webDist, `${SCRIPT_URL}.gz`), GZ_SCRIPT);
+  writeFileSync(join(webDist, STYLE_URL), STYLE);
+  writeFileSync(join(webDist, `${STYLE_URL}.gz`), GZ_STYLE);
+  writeFileSync(join(webDist, TINY_URL), ";");
+  writeFileSync(join(webDist, "assets", "orphan-abcdefgh.js.br"), BR_SCRIPT);
+  writeFileSync(join(webDist, "assets", "plain.css"), STYLE);
+  writeFileSync(join(webDist, "assets", "plain.css.gz"), GZ_STYLE);
+  writeFileSync(join(webDist, "sw.js.br"), brotliCompressSync(SERVICE_WORKER));
   // The production front end: `index.ts` hands over the parsed URL pathname.
   server = await listen(
     (url) => new URL(url, "http://localhost").pathname,
     webDist,
   );
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  serverPort = (server.address() as AddressInfo).port;
+  base = `http://127.0.0.1:${serverPort}`;
   // The module alone, given the unparsed request path, must confine too.
   rawServer = await listen((url) => url.split("?")[0] ?? "/", webDist);
   rawPort = (rawServer.address() as AddressInfo).port;
@@ -59,20 +97,39 @@ afterAll(async () => {
       (listening) => new Promise((resolve) => listening.close(resolve)),
     ),
   );
+  rmSync(root, { force: true, recursive: true });
 });
 
-/** Send `path` byte for byte; `fetch` would normalize it first. */
+/** Send `path` byte for byte and do not automatically decode the response. */
 function rawGet(
   port: number,
   path: string,
-): Promise<{ status: number; body: string }> {
+  acceptEncoding?: string,
+): Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }> {
   return new Promise((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port, path }, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk: string) => (body += chunk));
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
-    });
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        headers:
+          acceptEncoding === undefined
+            ? {}
+            : { "Accept-Encoding": acceptEncoding },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("error", reject);
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
     req.on("error", reject);
     req.end();
   });
@@ -125,7 +182,7 @@ describe("serveWebStatic", () => {
   });
 
   it("serves real files from the build", async () => {
-    const asset = await fetch(`${base}/assets/index-abc.js`);
+    const asset = await fetch(`${base}${SCRIPT_URL}`);
     expect(asset.status).toBe(200);
     expect(asset.headers.get("cache-control")).toBe(
       "public, max-age=31536000, immutable",
@@ -135,6 +192,127 @@ describe("serveWebStatic", () => {
     expect(manifest.headers.get("content-type")).toBe(
       "application/manifest+json; charset=utf-8",
     );
+  });
+
+  it.each([
+    [undefined, undefined],
+    ["", undefined],
+    ["zstd", undefined],
+    ["gzip", "gzip"],
+    ["gzip, br", "br"],
+    ["GZIP; Q=0.8, BR;q=0.2", "gzip"],
+    ["br;q=0.001", "br"],
+    ["br;q=0, *;q=0.9", "gzip"],
+    ["gzip;q=0, *", "br"],
+    ["br;q=0, br;q=1, *", "gzip"],
+    ["br;q=garbage, gzip;q=1.1", undefined],
+    ["identity, br;q=0.8", undefined],
+    ["identity;q=0.1, br;q=0.8", "br"],
+    ["identity;q=0, gzip", "gzip"],
+    ["*;q=0, br;q=0.1", "br"],
+    ["*;q=0, identity", undefined],
+  ])(
+    "answers Accept-Encoding %j with %s or identity if unset",
+    async (header, expectedEncoding) => {
+      const res = await rawGet(serverPort, SCRIPT_URL, header);
+      const bytes =
+        expectedEncoding === "br"
+          ? BR_SCRIPT
+          : expectedEncoding === "gzip"
+            ? GZ_SCRIPT
+            : SCRIPT;
+      expect(res.status).toBe(200);
+      expect(res.headers["content-encoding"]).toBe(expectedEncoding);
+      expect(res.headers["content-length"]).toBe(String(bytes.length));
+      expect(res.headers.vary).toBe("Accept-Encoding");
+      expect(res.headers["content-type"]).toBe(
+        "text/javascript; charset=utf-8",
+      );
+      expect(res.headers["cache-control"]).toBe(
+        "public, max-age=31536000, immutable",
+      );
+      expect(res.body).toEqual(bytes);
+      const decoded =
+        expectedEncoding === "br"
+          ? brotliDecompressSync(res.body)
+          : expectedEncoding === "gzip"
+            ? gunzipSync(res.body)
+            : res.body;
+      expect(decoded).toEqual(SCRIPT);
+    },
+  );
+
+  it("tries the next acceptable coding when a sidecar is missing", async () => {
+    const res = await rawGet(serverPort, STYLE_URL, "br, gzip;q=0.4");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toBe("text/css; charset=utf-8");
+    expect(res.headers["content-encoding"]).toBe("gzip");
+    expect(res.headers.vary).toBe("Accept-Encoding");
+    expect(res.body).toEqual(GZ_STYLE);
+    expect(gunzipSync(res.body)).toEqual(STYLE);
+  });
+
+  it("falls back to the original when no acceptable sidecar exists", async () => {
+    for (const [path, original] of [
+      [STYLE_URL, STYLE],
+      [TINY_URL, Buffer.from(";")],
+    ] as const) {
+      const res = await rawGet(serverPort, path, "br");
+      expect(res.status).toBe(200);
+      expect(res.headers["content-encoding"]).toBeUndefined();
+      expect(res.headers.vary).toBe("Accept-Encoding");
+      expect(res.body).toEqual(original);
+    }
+  });
+
+  it.each([
+    [SCRIPT_URL, "*;q=0"],
+    [SCRIPT_URL, "br;q=0, gzip;q=0, identity;q=0"],
+    [STYLE_URL, "br, identity;q=0"],
+  ])(
+    "returns 406 for %s when %s rules out all available representations",
+    async (path, header) => {
+      const res = await rawGet(serverPort, path, header);
+      expect(res.status).toBe(406);
+      expect(res.headers["cache-control"]).toBe("no-store");
+      expect(res.headers.vary).toBe("Accept-Encoding");
+      expect(res.headers["content-encoding"]).toBeUndefined();
+    },
+  );
+
+  it("does not negotiate the shell, worker or non-fingerprinted assets", async () => {
+    for (const [path, original] of [
+      ["/", SERVED_SHELL],
+      ["/files/tmp/style.css", SERVED_SHELL],
+      ["/sw.js", SERVICE_WORKER],
+      ["/manifest.webmanifest", "{}"],
+      ["/assets/plain.css", STYLE.toString("utf8")],
+    ] as const) {
+      const res = await rawGet(serverPort, path, "br, gzip, identity;q=0");
+      expect(res.status, path).toBe(200);
+      expect(res.headers["content-encoding"], path).toBeUndefined();
+      expect(res.headers.vary, path).toBeUndefined();
+      expect(res.body.toString("utf8"), path).toBe(original);
+    }
+  });
+
+  it("keeps sidecars off public URLs and doesn't serve them without an original", async () => {
+    for (const path of [
+      `${SCRIPT_URL}.br`,
+      `${SCRIPT_URL}.gz`,
+      "/assets/orphan-abcdefgh.js",
+    ]) {
+      const res = await rawGet(serverPort, path, "br, gzip, identity;q=0");
+      expect(res.status, path).toBe(404);
+      expect(res.body.toString("utf8")).toBe("Not found");
+    }
+    const missing = await rawGet(
+      serverPort,
+      "/assets/missing-abcdefgh.js",
+      "*;q=0",
+    );
+    expect(missing.status).toBe(404);
+    expect(missing.body.toString("utf8")).toBe("Not found");
   });
 
   it("404s a missing static file instead of returning HTML", async () => {
@@ -177,15 +355,15 @@ describe("serveWebStatic", () => {
   it.each(traversals)(
     "never reads outside the dist root for %s",
     async (path, parsedStatus, rawStatus) => {
-      const serverPort = (server.address() as AddressInfo).port;
       for (const [port, status] of [
         [serverPort, parsedStatus],
         [rawPort, rawStatus],
       ] as const) {
-        const res = await rawGet(port, path);
+        const res = await rawGet(port, path, "br, gzip");
         expect(res.status, `${path} on ${port}`).toBe(status);
-        expect(res.body).not.toContain(SENTINEL);
-        expect(res.body).toBe(status === 200 ? SERVED_SHELL : "Not found");
+        const body = res.body.toString("utf8");
+        expect(body).not.toContain(SENTINEL);
+        expect(body).toBe(status === 200 ? SERVED_SHELL : "Not found");
       }
     },
   );

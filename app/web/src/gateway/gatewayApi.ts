@@ -4,7 +4,7 @@
  * `serverOrigin`. Answers are checked with the shared decoders; any other
  * answer is a `GatewayApiError` carrying the status and the fixed code.
  * Secrets (the Atlassian token, a GitHub personal access token, a Forgejo
- * token, enrollment
+ * token, an OpenAI-compatible account's API key, enrollment
  * codes, MCP tokens) and a machine's
  * user code travel only in POST bodies and their answers, never in a URL.
  */
@@ -13,6 +13,9 @@ import {
   decodeGatewayUiAtlassian,
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
+  decodeGatewayUiCompatSave,
+  decodeGatewayUiCompatTest,
+  decodeGatewayUiCoderConnection,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
   decodeGatewayUiApiKey,
@@ -38,6 +41,10 @@ import {
   type GatewayUiAtlassian,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiClient,
+  type GatewayUiCompatSave,
+  type GatewayUiCompatSaveRequest,
+  type GatewayUiCompatTest,
+  type GatewayUiCoderConnection,
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
@@ -155,6 +162,29 @@ export async function cancelLogin(loginId: string): Promise<void> {
 
 export async function removeAccount(accountId: string): Promise<void> {
   await post("/api/accounts/remove", { accountId });
+}
+
+/**
+ * Creates or edits one of the user's OpenAI-compatible accounts (Task-1617).
+ * The key goes only in this body; the answer is the account's id.
+ */
+export async function saveCompatAccount(
+  request: GatewayUiCompatSaveRequest,
+): Promise<GatewayUiCompatSave> {
+  const response = await post("/api/accounts/compat/save", request);
+  return decoded(decodeGatewayUiCompatSave(await response.json()));
+}
+
+/**
+ * Has the gateway discover one compatible account's models (Task-1617 PR2):
+ * the edge reads the account's key and asks the endpoint once. The answer is
+ * the number of models it stored; a refusal is a fixed code.
+ */
+export async function discoverCompatModels(
+  accountId: string,
+): Promise<GatewayUiCompatTest> {
+  const response = await post("/api/accounts/compat/test", { accountId });
+  return decoded(decodeGatewayUiCompatTest(await response.json()));
 }
 
 export async function fetchAtlassian(
@@ -294,6 +324,36 @@ export async function checkGithubPat(): Promise<GatewayUiGithubPat> {
 
 export async function clearGithubPat(): Promise<void> {
   await post("/api/integrations/github-pat/clear", {});
+}
+
+/** The user's Coder connection status, or `null` if the integration is off. */
+export async function fetchCoderConnection(
+  _key: string,
+  signal?: AbortSignal,
+): Promise<GatewayUiCoderConnection | null> {
+  try {
+    return decoded(
+      decodeGatewayUiCoderConnection(
+        await get("/api/integrations/coder", signal),
+      ),
+    );
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function coderConnectionAction(
+  action: "set" | "check" | "clear",
+  token?: string,
+): Promise<GatewayUiCoderConnection> {
+  const response = await post(
+    `/api/integrations/coder/${action}`,
+    action === "set" ? { token } : {},
+  );
+  return action === "clear"
+    ? { configured: false }
+    : decoded(decodeGatewayUiCoderConnection(await response.json()));
 }
 
 /**

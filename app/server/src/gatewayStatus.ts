@@ -1,8 +1,8 @@
 /**
  * The credential gateway's connection state as app status (`gatewayStatus`,
- * Task-1383 D3): the installed link's `unreachable` and `incompatible` reach
- * every browser, replayed on connect and broadcast on change. Connected,
- * connecting and no link at all are `ok`.
+ * Task-1383 D3): the installed link's `unreachable`, `incompatible` and
+ * `revoked` reach every browser, replayed on connect and broadcast on change.
+ * Connected, connecting and no link at all are `ok`.
  *
  * In gateway client mode the message also carries `client`: whether the link
  * is connected and the gateway page's origin, so first run can say it is
@@ -32,7 +32,11 @@ const followed = new WeakSet<GatewayLink>();
 function statusOf(
   state: GatewayConnectionState | undefined,
 ): GatewayStatusState {
-  return state === "unreachable" || state === "incompatible" ? state : "ok";
+  return state === "unreachable" ||
+    state === "incompatible" ||
+    state === "revoked"
+    ? state
+    : "ok";
 }
 
 /**

@@ -349,22 +349,47 @@ describe("the keyed Initiative read", () => {
     expect(kept && "data" in kept ? kept.data?.item.id : null).toBe("1");
   });
 
-  it("keeps at most a few reads, never the open one", () => {
+  it("keeps the open page plus exactly six idle reads, and prunes them together", () => {
     let state = reduceAssistantState(createInitialState(), {
       kind: "setOpenInitiative",
       id: "open",
     });
-    for (const id of ["open", "a", "b", "c", "d", "e", "f", "g", "h"])
+    const answerRead = (id: string, revision: number) => {
       state = reduceAssistantState(state, {
         kind: "initiativeDetailResult",
         id,
-        read: null,
-        revision: 1,
+        read: { item: { ...HOSTED_LABS_DETAIL, id } },
+        revision,
       });
-    expect(Object.keys(state.initiativeDetails)).toContain("open");
-    expect(Object.keys(state.initiativeDetails).length).toBeLessThanOrEqual(7);
-    expect(Object.keys(state.initiativeDetailRevisions).sort()).toEqual(
-      Object.keys(state.initiativeDetails).sort(),
-    );
+    };
+    function expectCache(expectedLru: string[]) {
+      expect(state.initiativeDetailsLru).toEqual(expectedLru);
+      expect(Object.keys(state.initiativeDetails).sort()).toEqual(
+        [...expectedLru].sort(),
+      );
+      expect(Object.keys(state.initiativeDetailRevisions).sort()).toEqual(
+        [...expectedLru].sort(),
+      );
+    }
+
+    for (const id of ["open", "a", "b", "c", "d", "e", "f", "g", "h"])
+      answerRead(id, 1);
+    expectCache(["open", "c", "d", "e", "f", "g", "h"]);
+    expect(state.initiativeDetails.open?.status).toBe("ready");
+
+    // Re-reading an idle entry puts it at the recent end without changing size.
+    answerRead("c", 2);
+    expectCache(["open", "d", "e", "f", "g", "h", "c"]);
+    expect(state.initiativeDetailRevisions.c).toBe(2);
+
+    // Closing preserves the cache for the next page. The next answer prunes
+    // to six reads when no page is open.
+    state = reduceAssistantState(state, {
+      kind: "setOpenInitiative",
+      id: null,
+    });
+    expectCache(["open", "d", "e", "f", "g", "h", "c"]);
+    answerRead("i", 1);
+    expectCache(["e", "f", "g", "h", "c", "i"]);
   });
 });

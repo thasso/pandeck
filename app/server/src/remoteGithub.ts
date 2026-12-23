@@ -133,6 +133,15 @@ class GithubGatewayError extends Error {
   }
 }
 
+/**
+ * The gateway refused a request as outside its allowlist
+ * (`github_not_allowed`). For a route Pandeck sends in the shape the current
+ * allowlist admits, that means an edge older than the route.
+ */
+export function isGithubGatewayNotAllowed(err: unknown): boolean {
+  return err instanceof GithubGatewayError && err.code === "github_not_allowed";
+}
+
 function failureOf(code: string): GithubGatewayFailure {
   return Object.hasOwn(FAILURES, code) && code !== "refused"
     ? (code as GithubGatewayFailure)

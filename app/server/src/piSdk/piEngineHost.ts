@@ -93,7 +93,10 @@ type PiEngineTranscript =
   /**
    * A branch of `file` at pi's `nativeEntryId`. `originEntryId` is the app log
    * entry the user picked, recorded as the fork's origin; `cwd` is the
-   * parent's checked worktree edge.
+   * parent's checked worktree edge. `unlinkedCwd` is where a fork that starts
+   * unlinked runs (its parent's worktree was removed): the branch header
+   * records it too, so a reopen without an edge resolves it, not the parent
+   * header's dead checkout.
    */
   | {
       type: "fork";
@@ -103,6 +106,7 @@ type PiEngineTranscript =
       position: "before" | "at";
       originEntryId: string;
       cwd?: string;
+      unlinkedCwd?: string;
     };
 
 /**
@@ -358,9 +362,14 @@ async function openTranscript(
     });
     return { sm, cwd: transcript.cwd ?? sessionManagerCwd(sm) ?? CWD };
   }
-  const { file, nativeEntryId, position } = transcript;
-  // No cwd override: the branch header keeps the parent header's cwd.
-  const sm = await openExistingSession(kind, file);
+  const { file, nativeEntryId, position, unlinkedCwd } = transcript;
+  // No cwd override: the branch header keeps the parent header's cwd, unless
+  // the fork starts unlinked, where it records `unlinkedCwd` instead.
+  const sm = await openExistingSession(
+    kind,
+    file,
+    unlinkedCwd !== undefined ? { cwd: unlinkedCwd } : undefined,
+  );
   if (sm.getSessionId() !== transcript.parentSessionId)
     throw new Error("Cannot fork: the source session changed.");
   const entry = sm.getEntry(nativeEntryId);

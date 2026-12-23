@@ -2,8 +2,9 @@
  * Creating a session on either engine (`docs/agent-harnesses.md` step 11): the
  * one place that knows each engine's creation sequence, so a caller names what
  * the session starts with and never repeats how. Callers keep what is theirs:
- * admission, the model they resolve and how a missing one is reported, and
- * whatever they do with the session once it exists.
+ * admission, the model selection and how a missing model is reported, and what
+ * they do with the session once it exists. Preparation lives in the harness
+ * ports for each creation flow.
  */
 import { randomUUID } from "node:crypto";
 import { isSessionPeerTurnCap, modelKey } from "@assistant/shared";
@@ -24,6 +25,7 @@ import {
 } from "../db/sessionStore.ts";
 import { credentialProfileById } from "../credentialProfiles.ts";
 import { linkSessionToWorktree } from "../db/worktreeStore.ts";
+import { admitWorktreeHolder } from "../db/worktreeAdmission.ts";
 import type { LiveSession } from "../harness.ts";
 import { piStore } from "../piSdk/piStore.ts";
 import {
@@ -100,7 +102,7 @@ function boundTo(frozen: string | undefined): string {
   return "an agent definition that can no longer be read";
 }
 
-/** A pi model handle, as the caller resolved it on the session's account. */
+/** A pi model handle resolved on the session's account. */
 export type PiModel = Parameters<typeof piStore.acquireNew>[1];
 
 /**
@@ -283,6 +285,10 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
     return session;
   }
 
+  // pi links only after it created the session, so a worktree being removed
+  // or already removed refuses here first, before anything exists. The link
+  // is the real gate (`admitWorktreeHolder`) and refuses again.
+  if (spec.worktree) admitWorktreeHolder(spec.worktree.id, "execution");
   // pi's `acquireNew` never reads the edge, so a pathless worktree's cwd is
   // its own check, with nothing to compare.
   const cwd = spec.worktree

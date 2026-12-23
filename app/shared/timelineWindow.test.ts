@@ -103,7 +103,11 @@ function sliceBytes(
 ): number {
   return entries
     .slice(start, end)
-    .reduce((sum, entry) => sum + JSON.stringify(entry).length, 0);
+    .reduce(
+      (sum, entry) =>
+        sum + new TextEncoder().encode(JSON.stringify(entry)).byteLength,
+      0,
+    );
 }
 
 describe("timelineRangeIsRenderable", () => {
@@ -172,6 +176,57 @@ describe("timelineWindowStart", () => {
     const kept = fat.length - start;
     expect(kept).toBeLessThan(SNAPSHOT_TIMELINE_WINDOW_ENTRIES);
     expect(kept).toBeGreaterThanOrEqual(SNAPSHOT_TIMELINE_MIN_ENTRIES);
+  });
+
+  test("inline card payloads cost UTF-8 bytes; lazy card payloads cost only their refs", () => {
+    const [user, assistant, result] = toolLoopTurn(1);
+    if (result?.type !== "message" || result.role !== "toolResult")
+      throw new Error("expected a tool result");
+    const payload = JSON.stringify({ text: "é".repeat(5_000) });
+    const tail = timeline(33).map((entry, i) => ({
+      ...entry,
+      id: `tail-${i}`,
+      seq: i + 3,
+    }));
+    const inline = [
+      user!,
+      assistant!,
+      { ...result, cardPayload: payload },
+      ...tail,
+    ];
+    const lazy: ClientTimelineEntry[] = [
+      user!,
+      assistant!,
+      {
+        ...result,
+        cardPayloadLazy: {
+          entryId: result.id,
+          blockIndex: 0,
+          kind: "toolCardPayload",
+          fullLength: payload.length,
+          previewLength: 0,
+        },
+      },
+      ...tail,
+    ];
+    // All entries would fit if the budget counted UTF-16 code units.
+    const budget = inline.reduce(
+      (sum, entry) => sum + JSON.stringify(entry).length,
+      0,
+    );
+    expect(sliceBytes(inline, 0)).toBeGreaterThan(budget);
+    expect(timelineWindowStart(inline, 200, budget)).toBe(3);
+    expect(timelineWindowStart(lazy, 200, budget)).toBe(0);
+  });
+
+  test("the entry and orphan floors can keep inline card payloads beyond the byte budget", () => {
+    const entries = toolLoopTurn(SNAPSHOT_TIMELINE_MIN_ENTRIES).map((entry) =>
+      entry.type === "message" && entry.role === "toolResult"
+        ? { ...entry, cardPayload: JSON.stringify({ text: "x".repeat(8_000) }) }
+        : entry,
+    );
+    // The last 130 results beat the byte budget; their declarer beats it too.
+    expect(timelineWindowStart(entries, 400, 1)).toBe(1);
   });
 
   test("the byte budget holds even when turns are longer than it", () => {

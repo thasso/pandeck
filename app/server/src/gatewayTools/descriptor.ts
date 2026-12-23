@@ -183,6 +183,8 @@ export interface ToolContext<C> {
    * armed, before the credential read.
    */
   deadlineAt: number;
+  /** Present only on a client call that asked for a card payload. */
+  cardPayload?: true;
   /**
    * A file-capable tool's effective limit in bytes for this call, from the
    * spec in effect (`file` on a client connection, `file.mcp` on `/mcp`) and
@@ -246,6 +248,19 @@ export class FileResult {
   constructor(
     readonly json: unknown,
     readonly file: ResultFile,
+  ) {}
+}
+
+/** JSON for the model and a separate, serialized payload for the client's card. */
+export class CardResult {
+  constructor(
+    readonly json: unknown,
+    readonly cardPayload: string,
+    /**
+     * A privacy-safe line the host logs right after the call's outcome line,
+     * only when it answers with this card (Task-1693).
+     */
+    readonly journal?: string,
   ) {}
 }
 

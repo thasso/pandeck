@@ -136,6 +136,7 @@ import {
   withPullRequestCardBlocks,
 } from "../pullRequestCards.ts";
 import { sessionProjectContextInfo } from "../sessionProjectContext.ts";
+import { PendingCardPayloads } from "../mcp/tool.ts";
 import { closeToolGroupSession } from "../mcp/toolGroups/registry.ts";
 import { errorText } from "../errors.ts";
 import { SessionBusyError } from "../session/runtime/errors.ts";
@@ -236,6 +237,12 @@ export class PiLiveSession implements LiveSession {
   private unsubscribeApprovals: () => void = () => {};
   private unsubscribeTaskChoices: () => void = () => {};
   private readonly adapterEvents = new NativeAdapterEventSource();
+  /**
+   * Card payloads the server captured for this session's app-tool calls,
+   * waiting for `tool_execution_end` to join each to its call; cleared when
+   * the run settles (a Stop included) and on dispose.
+   */
+  private readonly cardPayloads = new PendingCardPayloads();
   /** id of the assistant turn currently streaming (one per agent run). */
   private currentAssistantId: string | undefined;
   /** The in-flight assistant turn, rebuilt from deltas so attach can replay it. */
@@ -497,6 +504,15 @@ export class PiLiveSession implements LiveSession {
 
   broadcast(message: ServerMessage): void {
     this.residency.broadcast(message);
+  }
+
+  /** Hold an app-tool call's card payload until pi reports its result. */
+  captureCardPayload(
+    toolCallId: string,
+  ): ((payload: string) => void) | undefined {
+    if (!this.currentAssistantId || this.syntheticToolId || this.disposed)
+      return undefined;
+    return this.cardPayloads.capture(toolCallId);
   }
 
   subscribeAdapterEvents(listener: AdapterEventListener): () => void {
@@ -814,6 +830,7 @@ export class PiLiveSession implements LiveSession {
         if (!id || !this.liveTurn) break;
         const output = formatToolResult(event.result);
         const resultDiff = toolResultDisplayDiff(event.result);
+        const cardPayload = this.cardPayloads.take(event.toolCallId);
         updateTool(this.liveTurn.blocks, event.toolCallId, {
           output,
           isError: event.isError,
@@ -830,7 +847,10 @@ export class PiLiveSession implements LiveSession {
           ...(resultDiff !== undefined ? { resultDiff } : {}),
         };
         this.broadcast(envelope);
-        this.adapterEvents.toolCompleted(envelope);
+        // Only the runtime gets the payload: it projects it to viewers.
+        this.adapterEvents.toolCompleted(
+          cardPayload !== undefined ? { ...envelope, cardPayload } : envelope,
+        );
         this.broadcastContextInfo(true);
         if (event.toolName === "task_manage") {
           this.broadcastState();
@@ -843,6 +863,7 @@ export class PiLiveSession implements LiveSession {
         if (!event.willRetry) break;
         const id = this.currentAssistantId;
         this.awaitingRetryContinuation = true;
+        this.cardPayloads.clear();
         this.retryAttemptError = this.currentAssistantError;
         this.currentAssistantId = undefined;
         this.currentAssistantError = undefined;
@@ -890,6 +911,7 @@ export class PiLiveSession implements LiveSession {
         this.retryAttemptError = undefined;
         this.explicitAbortRequested = false;
         this.liveTurn = undefined;
+        this.cardPayloads.clear();
         this.updatedAt = Date.now();
         this.syncRegistry();
         // A failed run is recorded before anyone hears of it — not one whose
@@ -1509,6 +1531,7 @@ export class PiLiveSession implements LiveSession {
     this.retryAttemptError = undefined;
     this.explicitAbortRequested = false;
     this.liveTurn = undefined;
+    this.cardPayloads.clear();
     this.updatedAt = Date.now();
     this.broadcastState();
     this.broadcastContextInfo(true);
@@ -2057,6 +2080,7 @@ export class PiLiveSession implements LiveSession {
 
   dispose(): void {
     this.disposed = true;
+    this.cardPayloads.clear();
     this.residency.close();
     this.unsubscribe();
     this.unsubscribeQuestions();

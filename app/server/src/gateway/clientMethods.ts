@@ -310,6 +310,18 @@
  * per user, in edge memory, one more per frame.
  */
 import { createHash } from "node:crypto";
+import type { CoderFailureCode } from "../../../shared/gatewayUi.ts";
+import {
+  CODER_ANSWER_BYTES,
+  CODER_REQUEST_BYTES,
+  coderAnswerMatches,
+  isCoderFailureCode,
+  isCoderId,
+  workspaceStatuses,
+  type CoderClientAnswer,
+  type CoderClientRequest,
+  type CoderOp,
+} from "../coderWire.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 import {
   isSlackWatchAnswer,
@@ -381,9 +393,14 @@ import type {
  * `loginRunning`; 1.18 (Task-1645) adds the accounts' `enterprise` and
  * `priority`, listed and changed through `accounts.update`; 1.19
  * (Task-1652) the settings profile methods and `settings.events`; 1.20 adds
- * `slack.watch`, the server-only Slack thread read. Every 1.x peer connects.
+ * `slack.watch`, the server-only Slack thread read; 1.21 (Task-1687) adds
+ * opt-in tool card payloads; 1.22 (Task-1695) adds the owner-bound `coder.api`.
+ * 1.23 (Task-1696) adds `scheduleWake.*`. Every 1.x peer connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.20";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.23";
+export const SCHEDULE_WAKE_MINOR = 23;
+export const CODER_API_MINOR = 22;
+export const TOOL_CARD_PAYLOAD_MINOR = 21;
 export const SLACK_WATCH_MINOR = 20;
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
@@ -490,6 +507,12 @@ export const CLIENT_METHODS = {
   slackWatch: "slack.watch",
   keyedApi: "keyed.api",
   tempoApi: "tempo.api",
+  coderApi: "coder.api",
+  scheduleWakeSet: "scheduleWake.set",
+  scheduleWakeAttended: "scheduleWake.attended",
+  scheduleWakeRelease: "scheduleWake.release",
+  /** Gateway → client, 1.23 (Task-1696). */
+  scheduleWakeProbe: "scheduleWake.probe",
   /** 1.19 (Task-1652). */
   settingsSubscribe: "settings.subscribe",
   settingsItems: "settings.items",
@@ -650,6 +673,19 @@ export function isCompatFailure(code: string): code is CompatFailure {
   return Object.hasOwn(COMPAT_FAILURES, code);
 }
 
+/**
+ * A `compat.save` refusal's code: one of `COMPAT_FAILURES`, or
+ * `INVALID_PARAMS` for a request `decodeCompatSave` refused; undefined for
+ * any other error, which is no refusal.
+ */
+export function compatSaveRefusal(
+  err: unknown,
+): CompatFailure | typeof INVALID_PARAMS | undefined {
+  if (!(err instanceof WorkerMethodError)) return undefined;
+  if (err.code === INVALID_PARAMS) return INVALID_PARAMS;
+  return isCompatFailure(err.code) ? err.code : undefined;
+}
+
 export function compatError(code: CompatFailure): WorkerMethodError {
   return new WorkerMethodError(code, COMPAT_FAILURES[code]);
 }
@@ -803,6 +839,265 @@ function webOrigin(value: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function coderJsonOnly(payload: Payload): Record<string, unknown> | undefined {
+  // The frame assembler materializes empty stream maps even for JSON-only messages.
+  if (
+    [payload.text, payload.bytes, payload.byteParts].some(
+      (streams) => streams && Object.keys(streams).length,
+    )
+  )
+    return undefined;
+  return record(payload.json);
+}
+
+/** `coder.api` is JSON-only; the edge Coder port decodes the closed op and its fields. */
+export function decodeCoderClientInput(
+  payload: Payload,
+): Record<string, unknown> {
+  return coderJsonOnly(payload) ?? invalid("Coder request");
+}
+
+export function encodeCoderClientRequest(
+  request: CoderClientRequest,
+): Payload | undefined {
+  if (Buffer.byteLength(JSON.stringify(request)) > CODER_REQUEST_BYTES)
+    return undefined;
+  return encodeClientMessage(request);
+}
+
+export function encodeCoderClientAnswer(answer: CoderClientAnswer): Payload {
+  if (Buffer.byteLength(JSON.stringify(answer)) <= CODER_ANSWER_BYTES)
+    return encodeClientMessage(answer);
+  return encodeClientMessage({
+    ok: false,
+    code: "coder_unexpected",
+    // Never certify that a refused projection reversed a write.
+    ...(answer.ok && "outcome" in answer ? { effects: "possible" } : {}),
+  });
+}
+
+export function decodeCoderClientAnswer<K extends CoderOp>(
+  request: CoderClientRequest<K>,
+  payload: Payload,
+): CoderClientAnswer<K> | undefined {
+  const row = coderJsonOnly(payload);
+  if (!row || Buffer.byteLength(JSON.stringify(row)) > CODER_ANSWER_BYTES)
+    return undefined;
+  return coderAnswerMatches(request, row) ? row : undefined;
+}
+
+const wakeReasons = [
+  "not_configured",
+  "not_connected",
+  "reconnect",
+  "vault_unavailable",
+  "not_bound",
+  "conflict",
+  "rebind_needed",
+  "state_write",
+] as const;
+const wakeOutcomes = [
+  "started",
+  "running",
+  "failed",
+  "uncertain",
+  "missing",
+] as const;
+const releaseRefusals = [
+  "not_owner",
+  "not_releasable",
+  "attended",
+  "used",
+  "replaced",
+  "not_running",
+  "failed",
+  "uncertain",
+] as const;
+
+export type ScheduleWakeReason = (typeof wakeReasons)[number];
+export type WakeWorkspaceStatus =
+  (typeof workspaceStatuses)[number] | "dormant";
+export type LastScheduleWake = {
+  dueAtMs: number;
+  outcome: (typeof wakeOutcomes)[number];
+  code?: CoderFailureCode | "client_online" | "state_write";
+  workspaceStatus?: WakeWorkspaceStatus;
+};
+
+type WakeReceipt = { buildId: string; dueAtMs: number; attended: boolean };
+export type ScheduleWakeSetAnswer = (
+  | { support: "available" }
+  | { support: "unavailable"; reason: ScheduleWakeReason }
+) & {
+  stored: boolean;
+  scheduledStart?: WakeReceipt;
+  lastWake?: LastScheduleWake;
+};
+export type ScheduleWakeReleaseAnswer =
+  { released: true } | { refused: (typeof releaseRefusals)[number] };
+
+type WakeBoot = { bootId: string };
+export type ScheduleWakeSet = WakeBoot & { dueAtMs: number | null };
+export type ScheduleWakeRelease = WakeBoot & { buildId: string };
+
+export function isWakeBootId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+}
+
+export function isWakeInstant(value: unknown): value is number {
+  return Number.isSafeInteger(value);
+}
+
+const isOneOf = <T>(value: unknown, choices: readonly T[]): value is T =>
+  choices.includes(value as T);
+
+function wakeKeys(
+  row: Record<string, unknown>,
+  required: string[],
+  optional: string[],
+): boolean {
+  return (
+    required.every((key) => Object.hasOwn(row, key)) &&
+    Object.keys(row).every(
+      (key) => required.includes(key) || optional.includes(key),
+    )
+  );
+}
+
+export function isLastScheduleWake(value: unknown): value is LastScheduleWake {
+  const row = record(value);
+  return (
+    !!row &&
+    wakeKeys(row, ["dueAtMs", "outcome"], ["code", "workspaceStatus"]) &&
+    isWakeInstant(row.dueAtMs) &&
+    isOneOf(row.outcome, wakeOutcomes) &&
+    (!Object.hasOwn(row, "code") ||
+      row.code === "client_online" ||
+      row.code === "state_write" ||
+      isCoderFailureCode(row.code)) &&
+    (!Object.hasOwn(row, "workspaceStatus") ||
+      row.workspaceStatus === "dormant" ||
+      isOneOf(row.workspaceStatus, workspaceStatuses))
+  );
+}
+
+function isWakeReceipt(value: unknown): value is WakeReceipt {
+  const row = record(value);
+  return (
+    !!row &&
+    exactKeys(row, ["buildId", "dueAtMs", "attended"]) &&
+    isCoderId(row.buildId) &&
+    isWakeInstant(row.dueAtMs) &&
+    typeof row.attended === "boolean"
+  );
+}
+
+export function decodeScheduleWakeSet(payload: Payload): ScheduleWakeSet {
+  const row = coderJsonOnly(payload);
+  if (
+    !row ||
+    !exactKeys(row, ["dueAtMs", "bootId"]) ||
+    !isWakeBootId(row.bootId) ||
+    (row.dueAtMs !== null && !isWakeInstant(row.dueAtMs))
+  )
+    invalid("Schedule wake set");
+  return { dueAtMs: row.dueAtMs, bootId: row.bootId };
+}
+
+export function decodeScheduleWakeAttended(payload: Payload): WakeBoot {
+  const row = coderJsonOnly(payload);
+  if (!row || !exactKeys(row, ["bootId"]) || !isWakeBootId(row.bootId))
+    invalid("Schedule wake attendance");
+  return { bootId: row.bootId };
+}
+
+export function decodeScheduleWakeRelease(
+  payload: Payload,
+): ScheduleWakeRelease {
+  const row = coderJsonOnly(payload);
+  if (
+    !row ||
+    !exactKeys(row, ["bootId", "buildId"]) ||
+    !isWakeBootId(row.bootId) ||
+    !isCoderId(row.buildId)
+  )
+    invalid("Schedule wake release");
+  return { bootId: row.bootId, buildId: row.buildId };
+}
+
+export function decodeScheduleWakeProbe(payload: Payload): void {
+  const row = coderJsonOnly(payload);
+  if (!row || !exactKeys(row, [])) invalid("Schedule wake probe");
+}
+
+export function decodeScheduleWakeSetAnswer(
+  payload: Payload,
+): ScheduleWakeSetAnswer {
+  const row = coderJsonOnly(payload);
+  if (
+    !row ||
+    typeof row.stored !== "boolean" ||
+    !wakeKeys(
+      row,
+      row.support === "unavailable"
+        ? ["stored", "support", "reason"]
+        : ["stored", "support"],
+      ["scheduledStart", "lastWake"],
+    ) ||
+    (Object.hasOwn(row, "scheduledStart") &&
+      !isWakeReceipt(row.scheduledStart)) ||
+    (Object.hasOwn(row, "lastWake") && !isLastScheduleWake(row.lastWake))
+  )
+    malformed("Schedule wake set answer");
+  const receipt = {
+    stored: row.stored,
+    ...(isWakeReceipt(row.scheduledStart)
+      ? { scheduledStart: row.scheduledStart }
+      : {}),
+    ...(isLastScheduleWake(row.lastWake) ? { lastWake: row.lastWake } : {}),
+  };
+  if (row.support === "available") return { ...receipt, support: "available" };
+  if (row.support === "unavailable" && isOneOf(row.reason, wakeReasons)) {
+    const { lastWake } = receipt;
+    if (
+      row.reason === "state_write" &&
+      (receipt.stored ||
+        receipt.scheduledStart ||
+        (lastWake &&
+          (lastWake.outcome !== "failed" ||
+            lastWake.code !== "state_write" ||
+            lastWake.workspaceStatus !== undefined)))
+    )
+      malformed("Schedule wake set answer");
+    return { ...receipt, support: "unavailable", reason: row.reason };
+  }
+  malformed("Schedule wake set answer");
+}
+
+export function decodeScheduleWakeAttendedAnswer(payload: Payload): {
+  applied: boolean;
+} {
+  const row = coderJsonOnly(payload);
+  if (!row || !exactKeys(row, ["applied"]) || typeof row.applied !== "boolean")
+    malformed("Schedule wake attendance answer");
+  return { applied: row.applied };
+}
+
+export function decodeScheduleWakeReleaseAnswer(
+  payload: Payload,
+): ScheduleWakeReleaseAnswer {
+  const row = coderJsonOnly(payload);
+  if (row && exactKeys(row, ["released"]) && row.released === true)
+    return { released: true };
+  if (
+    row &&
+    exactKeys(row, ["refused"]) &&
+    isOneOf(row.refused, releaseRefusals)
+  )
+    return { refused: row.refused };
+  malformed("Schedule wake release answer");
 }
 
 export function decodeClientIdentity(payload: Payload): ClientIdentity {
@@ -1395,18 +1690,22 @@ export function decodeLoginEvent(
 
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 
-/** `tools.call`: the tool's name and its arguments, a plain object. */
+/** `tools.call`: the tool's name, arguments and optional card opt-in. */
 export function decodeToolCall(payload: Payload): {
   name: string;
   args: Record<string, unknown>;
+  cardPayload?: true;
 } {
-  const { name, args } = record(payload.json) ?? {};
+  const { name, args, cardPayload } = record(payload.json) ?? {};
   if (typeof name !== "string" || !TOOL_NAME_RE.test(name))
     invalid("tool name");
-  if (args === undefined) return { name, args: {} };
-  const object = record(args);
+  const object = args === undefined ? {} : record(args);
   if (!object) invalid("tool arguments");
-  return { name, args: object };
+  return {
+    name,
+    args: object,
+    ...(cardPayload === true ? { cardPayload: true } : {}),
+  };
 }
 
 /** A `tools.list` answer's entries, unchecked: the client accepts them. */
@@ -1480,11 +1779,20 @@ function hasStreams(payload: Payload): boolean {
  * JSON says: a file answer is read only by `decodeFileAnswer`, for a call
  * made as a file call (Task-1441 P7a, G1).
  */
-export function decodeToolAnswer(payload: Payload): ToolAnswer {
+export function decodeToolAnswer(
+  payload: Payload,
+  options?: { cardPayload?: boolean },
+): ToolAnswer {
   if (hasStreams(payload)) throw new FileAnswerRefusal("unexpected");
   const answer = record(payload.json);
-  if (answer?.ok === true && typeof answer.text === "string")
+  if (answer?.ok === true && typeof answer.text === "string") {
+    if (options?.cardPayload && answer.cardPayload !== undefined) {
+      if (typeof answer.cardPayload !== "string")
+        malformed("tool card payload");
+      return { ok: true, text: answer.text, cardPayload: answer.cardPayload };
+    }
     return { ok: true, text: answer.text };
+  }
   if (answer?.ok !== false) malformed("tool answer");
   return toolFailure(answer);
 }
@@ -1691,7 +1999,8 @@ export function decodeToolPrepare(payload: Payload): {
   args: Record<string, unknown>;
   uploads?: UploadMeta[];
 } {
-  const call = decodeToolCall(payload);
+  const { name, args } = decodeToolCall(payload);
+  const call = { name, args };
   const raw = record(payload.json)?.uploads;
   if (raw === undefined) return call;
   const uploads = uploadMetas(raw);

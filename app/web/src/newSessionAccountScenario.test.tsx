@@ -11,7 +11,6 @@ import type {
   CredentialProfileSummary,
   ModelOption,
   PullRequestInventoryItem,
-  PullRequestCheckoutOutcome,
   ServerMessage,
 } from "@assistant/shared";
 import type { UsageIndicator } from "@assistant/shared/usage";
@@ -87,13 +86,12 @@ class NoopObserver {
  * owns it for the panel and the page alike; the inspector stand-in calls it.
  */
 const reviewSeam = vi.hoisted(() => ({
-  onReview: undefined as
-    | ((
-        item: PullRequestInventoryItem,
-        id: string,
-        outcome: PullRequestCheckoutOutcome,
-      ) => void)
-    | undefined,
+  onReview: undefined as ((item: PullRequestInventoryItem) => void) | undefined,
+  /** Holds the review checkout's answer while a test looks at the draft. */
+  checkoutGate: undefined as Promise<void> | undefined,
+  /** The server's refusal for the next checkouts, while set. */
+  checkoutRefusal: undefined as string | undefined,
+  checkouts: 0,
 }));
 
 vi.mock(
@@ -141,20 +139,7 @@ vi.mock("./components/objectInspectors.tsx", async (importOriginal) => {
     PullRequestInspector: () => (
       <button
         data-testid="fresh-pr-review"
-        onClick={() =>
-          reviewSeam.onReview?.(reviewFixture, "wt-reset", {
-            status: "already-current",
-            worktreeId: "wt-reset",
-            branch: "feature",
-            head: "test-head",
-            base: {
-              branch: "main",
-              pullRequestBase: "main",
-              matchesPullRequestBase: true,
-            },
-            taskIds: [],
-          })
-        }
+        onClick={() => reviewSeam.onReview?.(reviewFixture)}
       >
         Review pull request
       </button>
@@ -354,7 +339,42 @@ async function openNewSession(
         );
       }
       if (String(url).endsWith("/api/pull-requests"))
-        return json({ status: "ready", items: [], fetchedAt: 0 });
+        return json({
+          status: "ready",
+          items: [],
+          fetchedAt: 0,
+          sync: { automatic: true, refreshing: false, failed: false },
+        });
+      if (String(url).endsWith("/api/pull-requests/checkout")) {
+        reviewSeam.checkouts += 1;
+        await reviewSeam.checkoutGate;
+        if (reviewSeam.checkoutRefusal !== undefined)
+          return json({
+            number: 1,
+            headBranch: "feature",
+            outcome: {
+              status: "refused",
+              kind: "dirty-worktree",
+              reason: reviewSeam.checkoutRefusal,
+            },
+          });
+        return json({
+          number: 1,
+          headBranch: "feature",
+          outcome: {
+            status: "already-current",
+            worktreeId: "wt-reset",
+            branch: "feature",
+            head: "0123456789abcdef",
+            base: {
+              branch: "main",
+              pullRequestBase: "main",
+              matchesPullRequestBase: true,
+            },
+            taskIds: [],
+          },
+        });
+      }
       return json(projection(profiles, initial.modelsByProfile));
     }),
   );
@@ -1477,6 +1497,194 @@ describe("new-session account choice", () => {
     expect(refines).toHaveLength(1);
     expect(refines[0]).toMatchObject({ text: "tidy this up" });
     expect("requiresEnterprise" in refines[0]!).toBe(false);
+  });
+});
+
+describe("a pull request's review draft", () => {
+  it("opens at once, holds Send until the checkout is verified, then starts in it", async () => {
+    let release!: () => void;
+    reviewSeam.checkoutGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    reviewSeam.checkouts = 0;
+    try {
+      const socket = await openNewSession([PERSONAL]);
+      await act(async () => {
+        window.history.pushState(null, "", pullRequestPath(reviewFixture));
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await settle();
+      await click(
+        container!.querySelector<HTMLElement>(
+          '[data-testid="fresh-pr-review"]',
+        ),
+      );
+
+      // The editable draft is on screen while the checkout is still running.
+      expect(window.location.pathname).toBe("/sessions/create");
+      expect(reviewSeam.checkouts).toBe(1);
+      expect(container!.querySelector("textarea")?.value).toContain("#1");
+      expect(container!.textContent).toContain(
+        "Preparing the checkout of feature for #1",
+      );
+      const sendButton = () =>
+        container!.querySelector<HTMLButtonElement>(
+          'button[aria-label="Send message"]',
+        );
+      expect(sendButton()?.disabled).toBe(true);
+      await sendPrompt("Review it");
+      expect(firstSend(socket)).toBeUndefined();
+
+      await act(async () => release());
+      await settle();
+      expect(container!.textContent).toContain("Checkout ready:");
+      expect(sendButton()?.disabled).toBe(false);
+      await sendPrompt("Review it");
+      expect(firstSend(socket)).toMatchObject({ worktreeId: "wt-reset" });
+      expect(reviewSeam.checkouts).toBe(1);
+    } finally {
+      reviewSeam.checkoutGate = undefined;
+    }
+  });
+
+  // B1 final review, C1 and C2: the worktree picker could claim the draft
+  // while its checkout was still preparing.
+  describe("while the checkout prepares", () => {
+    let release: () => void = () => {};
+    const mainOfProject: WorktreeRecord = {
+      ...mainWorktree,
+      id: "main:reset-project",
+      projectId: reviewFixture.projectId,
+    };
+    const sendButton = () =>
+      container!.querySelector<HTMLButtonElement>(
+        'button[aria-label="Send message"]',
+      );
+    /** The project's main-checkout card, however its title reads now. */
+    const mainCard = () =>
+      [
+        ...container!.querySelectorAll<HTMLButtonElement>(
+          '[aria-label="Worktree"] [role=option]',
+        ),
+      ].find((node) => node.textContent?.startsWith("main checkout"));
+    async function pressReview(): Promise<ScenarioSocket> {
+      const socket = await openNewSession([PERSONAL], undefined, {
+        agents: projectAgents,
+      });
+      await receiveWorktrees(socket, [mainOfProject]);
+      await act(async () => reviewSeam.onReview?.(reviewFixture));
+      await settle();
+      expect(container!.textContent).toContain("Preparing the checkout");
+      return socket;
+    }
+    beforeEach(() => {
+      reviewSeam.checkoutGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      reviewSeam.checkouts = 0;
+    });
+    afterEach(async () => {
+      await act(async () => release());
+      reviewSeam.checkoutGate = undefined;
+      reviewSeam.checkoutRefusal = undefined;
+    });
+
+    it("keeps the worktree locked to the checkout, so Send can never start the review in main", async () => {
+      const socket = await pressReview();
+      // The reviewer's path: pick main while the checkout runs, then Send.
+      await act(async () => mainCard()?.click());
+      await settle(2);
+      expect(container!.textContent).toContain("Preparing the checkout");
+      expect(sendButton()?.disabled).toBe(true);
+      await sendPrompt("Review pull request #1");
+      expect(firstSend(socket)).toBeUndefined();
+      // Because the picker shows the lock instead of the choice.
+      expect(mainCard()?.disabled).toBe(true);
+      expect(container!.textContent).toContain("PR #1 · Preparing…");
+      expect(container!.textContent).toContain(
+        "Waiting for the pull request checkout",
+      );
+
+      await act(async () => release());
+      await settle();
+      await sendPrompt("Review pull request #1");
+      expect(firstSend(socket)).toMatchObject({ worktreeId: "wt-reset" });
+      expect(reviewSeam.checkouts).toBe(1);
+    });
+
+    it("never leaves a settled request preparing, whatever the picker did", async () => {
+      await pressReview();
+      await act(async () => mainCard()?.click());
+      await settle(2);
+      await act(async () => release());
+      await settle();
+      expect(reviewSeam.checkouts).toBe(1);
+      expect(container!.textContent).toContain("Checkout ready:");
+      expect(sendButton()?.disabled).toBe(false);
+
+      // Ready unlocks the picker: main is the user's to pick, and to drop.
+      await click(mainCard());
+      expect(selectedMain()).toBeTruthy();
+      await click(selectedMain());
+      expect(container!.textContent).not.toContain("Preparing the checkout");
+      expect(sendButton()?.disabled).toBe(false);
+
+      // Review again stages a fresh draft whose request answers it.
+      await act(async () => reviewSeam.onReview?.(reviewFixture));
+      await settle();
+      expect(reviewSeam.checkouts).toBe(2);
+      expect(container!.textContent).toContain("Checkout ready:");
+      expect(container!.textContent).not.toContain("Preparing the checkout");
+    });
+
+    it("keeps a failed checkout's lock, with Retry, until it is ready", async () => {
+      reviewSeam.checkoutRefusal = "The checkout on feature is dirty.";
+      const socket = await pressReview();
+      await act(async () => release());
+      await settle();
+      expect(container!.textContent).toContain("The checkout for #1 failed");
+      expect(container!.textContent).toContain("Failed · Retry");
+      expect(mainCard()?.disabled).toBe(true);
+      expect(sendButton()?.disabled).toBe(true);
+
+      reviewSeam.checkoutRefusal = undefined;
+      await click(
+        [...container!.querySelectorAll<HTMLElement>("button")].find(
+          (node) => node.textContent === "Retry checkout",
+        ),
+      );
+      expect(reviewSeam.checkouts).toBe(2);
+      expect(container!.textContent).toContain("Checkout ready:");
+      expect(mainCard()?.disabled).toBe(false);
+      await sendPrompt("Review pull request #1");
+      expect(firstSend(socket)).toMatchObject({ worktreeId: "wt-reset" });
+    });
+
+    it("cancel review checkout leaves an ordinary draft, and the late answer claims nothing", async () => {
+      const socket = await pressReview();
+      await click(
+        [...container!.querySelectorAll<HTMLElement>("button")].find(
+          (node) => node.textContent === "Cancel review checkout",
+        ),
+      );
+      expect(container!.textContent).not.toContain("Preparing the checkout");
+      expect(container!.textContent).not.toContain("PR #1 ·");
+      expect(container!.querySelector("textarea")?.value).toContain("#1");
+      expect(mainCard()?.disabled).toBe(false);
+
+      await click(mainCard());
+      await act(async () => release());
+      await settle();
+      expect(container!.textContent).not.toContain("Checkout ready:");
+      expect(selectedMain()).toBeTruthy();
+      await sendPrompt("Look at this");
+      expect(firstSend(socket)).toMatchObject({
+        worktreeId: "main:reset-project",
+      });
+      expect(firstSend(socket)?.text).not.toContain(
+        "Report what you find to me here",
+      );
+    });
   });
 });
 

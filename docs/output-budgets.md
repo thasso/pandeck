@@ -38,6 +38,17 @@ text variant
 test uses that exact payload, matching the review-time hook execution probe.
 Pi's inline extension is loaded even when discovered extensions are disabled.
 
+The [Calendar answer budget](google-read-tools.md#calendar-answer-budget) fits
+each Calendar page before serialization without changing the global MCP cap.
+
+An optional `ToolResult.cardPayload` is rendering-only. The app-tool host strips
+it from encoded answers and progress, and neither harness forwards it in model
+content or metadata. It does not consume any model output budget. Its own
+capture limit is 256 KiB (UTF-8), with
+[live and lazy delivery](session-loading.md#tool-card-bodies) for larger cards.
+[Calendar card mode](google-read-tools.md#calendar-card-mode) is the first
+producer; it fits a separate digest to the model's text budget.
+
 ## Diagnostics and retained raw output
 
 - Pi shell failures replace the provider-facing result with the command, exit

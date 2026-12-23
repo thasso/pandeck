@@ -118,6 +118,12 @@ These named rules are the default for every per-surface migration:
   load on navigation; a chunk mounted by the surface's main action is fetched
   while that surface is idle. New session preloads the transcript renderer, so
   first send cannot pass through a whole-pane lazy fallback.
+- **Optional renderers load within their own region.** Fenced code and tool
+  output share `CodeBlock`: plaintext, line numbers and the reveal and copy
+  controls render without Shiki. Highlighting loads on demand and leaves the
+  plaintext usable if it fails. The Task date controls request their shared
+  month grid on focus, hover or open. Only the grid can show a placeholder; the
+  popover and its date shortcuts stay interactive while it loads.
 
 ## R6 in practice (Task-390)
 
@@ -382,24 +388,38 @@ snapshot is.
   only read that can beat the first paint — and it is a projection of what the
   stage draws, not of the wire. Each session is its own entry, and an unchanged
   transcript is not rewritten (§ Browser storage).
-- `lib/sessionTimelineCache.ts` (IndexedDB, 8 sessions × the full append-only
-  `ClientTimelineEntry` prefix) exists to make the ANSWER small: its descriptor
-  travels on the connection URL and on every `loadSession`, and the server
-  replies with the tail after the matched prefix. A missing or corrupt prefix
-  reattaches at offset zero — never a partial transcript. A range that
-  reconstructs into ZERO display rows counts as corrupt (Task-450): it is
-  discarded and re-requested rather than painted, because a blank stage on a
-  session that has entries is indistinguishable from an empty session. The stage
-  keeps one way back regardless — a live windowed transcript with older entries
-  mounts `MessageList` even with no rows, so "Load earlier messages" is
-  reachable instead of the reader landing on the new-session surface.
+- `lib/sessionTimelineCache.ts` keeps the reconstructed snapshot range for up to
+  eight sessions in IndexedDB. A long session's range is a gapless suffix, not a
+  prefix from entry zero. A descriptor on the connection URL, `loadSession`, or
+  `openPermanentAssistant` lets the server send just the entries after the
+  matched range. Without a match, the server sends a fresh window. If the client
+  cannot reconstruct a valid splice, including one that projects to zero display
+  rows (Task-450), it discards the local range and reattaches with an explicit
+  empty descriptor to request a fresh window. A live window with older entries
+  mounts `MessageList` even if it has no display rows, so "Load earlier
+  messages" stays reachable.
+- Each `useAssistant` hook also keeps eight reusable ranges in memory, evicting
+  the least recently used except for its viewed or retained session. Memory
+  eviction leaves IndexedDB alone. The connection holds the exact range for each
+  descriptor it sent, up to eight outstanding offers, including the URL. Those
+  offers can retain up to eight extra ranges after eviction, replacement or
+  invalidation. At capacity, new requests still go out without optional
+  descriptors. An accepted or declined base echoed in a snapshot consumes one
+  exact matching offer. `ready` ends the URL offer, and a lost socket retires
+  the rest. A window without a declined-base echo, or an uncorrelated error,
+  does not release any command offer. Queued commands offer a base only when
+  sent. See the
+  [snapshot wire contract](../../../docs/session-loading.md#timeline-cache-replies).
 
-Because the descriptor has to be ON those two requests, neither can be sent
-before its read answers. What is overlapped is when the read STARTS: the boot
-read starts during the first render (so it runs alongside hydration instead of
-after it) and a tap on a session row warms the read for the session it opens, so
-the `loadSession` that follows the navigation finds it in memory. Both go
-through one in-flight map, so a warm and a load read once.
+A direct session link starts the optional timeline read during the first render.
+A session row tap can start it before navigation. Boot, warm and load share an
+in-flight read for the same session, with one 300 ms deadline from its start. On
+a miss, failure or timeout, the connection or load proceeds without a
+descriptor. A late read cannot update the cache or trigger another request. A
+snapshot can replace the disk read without answering the pending navigation: a
+reply for the same id may predate a switch away or a panel release. In that case
+the current navigation still sends one load, using the accepted range if
+present.
 
 ## Browser storage
 

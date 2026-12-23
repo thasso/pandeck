@@ -15,7 +15,19 @@
  * and are explicitly deleted when their spawned worktree is removed.
  */
 import type { DatabaseSync } from "node:sqlite";
-import { getDb, withDbTransaction } from "./index.ts";
+import {
+  isGitHostingProviderKind,
+  type CleanupEvidenceSample,
+  type CleanupReportReviewNote,
+  type WorktreePurpose,
+  type WorktreePurposeKind,
+  type WorktreePurposeSource,
+} from "@assistant/shared";
+import { getDb, inDbTransaction, withDbTransaction } from "./index.ts";
+import {
+  admitWorktreeHolder,
+  assertWorktreeNotBeingRemoved,
+} from "./worktreeAdmission.ts";
 import { sessionStore } from "./sessionStore.ts";
 import { touchSessionRows } from "./sessionListChanges.ts";
 import {
@@ -42,6 +54,11 @@ export interface WorktreeRow {
   mergeStateJson: string | null;
   /** Exact local branch oid still eligible for post-removal cleanup. */
   branchCleanupOid?: string | null;
+  /**
+   * Why it was created; absent or null means unknown. Written at creation;
+   * only a review checkout's `reviewedHead` changes afterwards.
+   */
+  purpose?: WorktreePurpose | null;
   createdAt: number;
   updatedAt: number;
   removedAt: number | null;
@@ -97,14 +114,28 @@ export function listWorktrees(
   return rows.map(fromRow);
 }
 
+/** Earlier owners of the base branch, including tombstones holding delivery cards. */
+export function cleanupReceiptOwners(row: WorktreeRow): string[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT id FROM worktrees
+    WHERE project_id = ? AND main_repo_root = ? AND branch = ? AND id != ?
+    ORDER BY created_at_ms DESC, id LIMIT 7`,
+    )
+    .all(row.projectId, row.mainRepoRoot, row.baseBranch, row.id) as {
+    id: string;
+  }[];
+  return rows.map(({ id }) => id);
+}
+
 /* -------------------------------- writes --------------------------------- */
 
 export function insertWorktree(row: WorktreeRow): void {
   getDb()
     .prepare(
       `
-      INSERT INTO worktrees (id, project_id, main_repo_root, path, branch, base_branch, base_commit, status, merge_state_json, branch_cleanup_oid, created_at_ms, updated_at_ms, removed_at_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO worktrees (id, project_id, main_repo_root, path, branch, base_branch, base_commit, status, merge_state_json, branch_cleanup_oid, purpose_json, created_at_ms, updated_at_ms, removed_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     )
     .run(
@@ -118,6 +149,7 @@ export function insertWorktree(row: WorktreeRow): void {
       row.status,
       row.mergeStateJson,
       row.branchCleanupOid ?? null,
+      row.purpose ? JSON.stringify(row.purpose) : null,
       row.createdAt,
       row.updatedAt,
       row.removedAt,
@@ -173,14 +205,21 @@ export function markWorktreeRemovedForTests(id: string): void {
 
 /* --------------------------------- edges ---------------------------------- */
 
-/** A session executes in at most ONE worktree: relinking replaces the edge. */
+/**
+ * A session executes in at most ONE worktree: relinking replaces the edge.
+ * Refused for a worktree that is being removed or already removed
+ * ({@link admitWorktreeHolder}, checked in the same transaction).
+ */
 export function linkSessionToWorktree(
   sessionId: string,
   worktreeId: string,
 ): void {
-  setOutgoing(sessionNode(sessionId), "in_worktree", [
-    { to: worktreeNode(worktreeId) },
-  ]);
+  inDbTransaction(() => {
+    admitWorktreeHolder(worktreeId, "execution");
+    setOutgoing(sessionNode(sessionId), "in_worktree", [
+      { to: worktreeNode(worktreeId) },
+    ]);
+  });
 }
 
 /**
@@ -194,13 +233,18 @@ export function recordWorktreeCreator(
   /** Provenance, e.g. `{ source: "backfill" }`; absent for a live creation. */
   metadata?: Record<string, unknown>,
 ): void {
-  if (creatorSessionIdForWorktree(worktreeId) !== undefined) return;
-  addLink(
-    sessionNode(sessionId),
-    "created_worktree",
-    worktreeNode(worktreeId),
-    metadata ? { metadata } : {},
-  );
+  inDbTransaction(() => {
+    if (creatorSessionIdForWorktree(worktreeId) !== undefined) return;
+    // Refused while the worktree is being removed: a live creator appearing
+    // after the removal's idle check would lose its checkout.
+    admitWorktreeHolder(worktreeId, "provenance");
+    addLink(
+      sessionNode(sessionId),
+      "created_worktree",
+      worktreeNode(worktreeId),
+      metadata ? { metadata } : {},
+    );
+  });
 }
 
 /**
@@ -387,6 +431,10 @@ export interface WorktreeCommentRow {
 
 export function insertComment(row: WorktreeCommentRow): void {
   withDbTransaction(() => {
+    // A removal purges both: comments on the worktree, and main-checkout roots
+    // naming it as their branch subject.
+    assertWorktreeNotBeingRemoved(row.worktreeId);
+    assertWorktreeNotBeingRemoved(row.ownerWorktreeId);
     const database = getDb();
     if (!row.worktreeId.startsWith("main:")) {
       const worktree = database
@@ -540,6 +588,7 @@ export function listComments(worktreeId: string): WorktreeCommentRow[] {
 
 export function insertReviewSet(row: WorktreeReviewSetRow): void {
   withDbTransaction(() => {
+    assertWorktreeNotBeingRemoved(row.worktreeId);
     const database = getDb();
     if (!row.worktreeId.startsWith("main:")) {
       const worktree = database
@@ -657,9 +706,76 @@ export function deleteComment(id: string): void {
   getDb().prepare("DELETE FROM worktree_comments WHERE id = ?").run(id);
 }
 
+/** Bounded decision evidence only: never load or send review bodies. */
+export function cleanupReviewNotes(
+  worktreeId: string,
+  mainWorktreeId: string,
+): NonNullable<import("@assistant/shared").CleanupReportDetails["notes"]> {
+  const db = getDb();
+  const threads = (
+    id: string,
+    owner?: string,
+  ): CleanupEvidenceSample<CleanupReportReviewNote> => {
+    const where = `WHERE worktree_id = ? AND parent_id IS NULL${owner === undefined ? "" : " AND owner_worktree_id = ?"}`;
+    const params = owner === undefined ? [id] : [id, owner];
+    const count = (
+      db
+        .prepare(`SELECT COUNT(*) AS count FROM worktree_comments ${where}`)
+        .get(...params) as { count: number }
+    ).count;
+    const rows = db
+      .prepare(
+        `SELECT id, substr(coalesce(current_path, anchor_path), 1, 512) AS path, coalesce(current_line, anchor_line) AS line
+      FROM worktree_comments ${where} ORDER BY created_at_ms DESC, id LIMIT 5`,
+      )
+      .all(...params) as unknown as CleanupReportReviewNote[];
+    return { count, sample: rows };
+  };
+  return {
+    threads: threads(worktreeId),
+    mainThreads: threads(mainWorktreeId, worktreeId),
+    reviewSets: {
+      count: (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM worktree_review_sets WHERE worktree_id = ?",
+          )
+          .get(worktreeId) as { count: number }
+      ).count,
+      sample: db
+        .prepare(
+          "SELECT id FROM worktree_review_sets WHERE worktree_id = ? ORDER BY created_at_ms DESC, id LIMIT 5",
+        )
+        .all(worktreeId) as unknown as CleanupReportReviewNote[],
+    },
+  };
+}
+
 export interface MainCommentRetentionDeletion {
   rootIds: string[];
   deletedComments: number;
+}
+
+/**
+ * Synthetic-main root threads owned by one spawned branch subject: exactly
+ * the roots {@link deleteMainCommentsForBranchSubject} would delete.
+ */
+export function countMainCommentsForBranchSubject(
+  mainWorktreeId: string,
+  ownerWorktreeId: string,
+): number {
+  const row = getDb()
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM worktree_comments
+      WHERE worktree_id = ?
+        AND parent_id IS NULL
+        AND owner_worktree_id = ?
+    `,
+    )
+    .get(mainWorktreeId, ownerWorktreeId) as { count: number };
+  return row.count;
 }
 
 /** Delete synthetic-main roots owned by one spawned branch subject. */
@@ -1129,6 +1245,7 @@ interface DbWorktreeRow {
   status: WorktreeRowStatus;
   merge_state_json: string | null;
   branch_cleanup_oid: string | null;
+  purpose_json?: string | null;
   created_at_ms: number;
   updated_at_ms: number;
   removed_at_ms: number | null;
@@ -1146,8 +1263,97 @@ function fromRow(row: DbWorktreeRow): WorktreeRow {
     status: row.status,
     mergeStateJson: row.merge_state_json,
     branchCleanupOid: row.branch_cleanup_oid,
+    purpose: parseWorktreePurpose(row.purpose_json ?? null),
     createdAt: row.created_at_ms,
     updatedAt: row.updated_at_ms,
     removedAt: row.removed_at_ms,
   };
+}
+
+const PURPOSE_KINDS: ReadonlySet<string> = new Set<WorktreePurposeKind>([
+  "review",
+  "feature",
+  "user",
+]);
+const PURPOSE_SOURCES: ReadonlySet<string> = new Set<WorktreePurposeSource>([
+  "pull-request-checkout",
+  "agent",
+  "first-send",
+  "workflow-run",
+  "dialog",
+]);
+
+/**
+ * The stored purpose, or null for anything that is not one: a value this build
+ * cannot read is an UNKNOWN purpose, never a guessed one.
+ */
+function parseWorktreePurpose(json: string | null): WorktreePurpose | null {
+  if (!json) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object") return null;
+  const { kind, source, pullRequest, reviewedHead } = value as Record<
+    string,
+    unknown
+  >;
+  if (typeof kind !== "string" || !PURPOSE_KINDS.has(kind)) return null;
+  if (typeof source !== "string" || !PURPOSE_SOURCES.has(source)) return null;
+  const purpose: WorktreePurpose = {
+    kind: kind as WorktreePurposeKind,
+    source: source as WorktreePurposeSource,
+  };
+  if (pullRequest && typeof pullRequest === "object") {
+    const pr = pullRequest as Record<string, unknown>;
+    if (
+      typeof pr.provider === "string" &&
+      isGitHostingProviderKind(pr.provider) &&
+      typeof pr.repositoryKey === "string" &&
+      typeof pr.number === "number" &&
+      Number.isInteger(pr.number)
+    )
+      purpose.pullRequest = {
+        provider: pr.provider,
+        repositoryKey: pr.repositoryKey,
+        number: pr.number,
+      };
+  }
+  if (
+    kind === "review" &&
+    typeof reviewedHead === "string" &&
+    /^[0-9a-f]{40,64}$/.test(reviewedHead)
+  )
+    purpose.reviewedHead = reviewedHead;
+  return purpose;
+}
+
+/**
+ * Advance a REVIEW checkout's recorded head from `from`, the head it held when
+ * the app moved it, to `to`, the pull request's head as the PROVIDER reported
+ * it. A compare-and-set: unless the checkout stood exactly on the head the app
+ * last recorded, something in it may be its own (a commit made there, even one
+ * since pushed to the pull request's branch), and nothing is recorded. Any
+ * other purpose, an unknown one, or a removed row is left exactly as it is:
+ * this is the only write to a purpose after creation, and it never changes
+ * what the checkout was created for.
+ */
+export function recordWorktreeReviewedHead(
+  worktreeId: string,
+  move: { from: string; to: string },
+): void {
+  withDbTransaction(() => {
+    const row = getWorktree(worktreeId);
+    if (!row || row.status !== "active" || row.purpose?.kind !== "review")
+      return;
+    if (row.purpose.reviewedHead !== move.from) return;
+    getDb()
+      .prepare("UPDATE worktrees SET purpose_json = ? WHERE id = ?")
+      .run(
+        JSON.stringify({ ...row.purpose, reviewedHead: move.to }),
+        worktreeId,
+      );
+  });
 }

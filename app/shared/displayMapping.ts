@@ -273,6 +273,10 @@ export function entriesToDisplayMessages(
         ...(ts.outputLive ? { outputLive: ts.outputLive } : {}),
         isError: ts.isError ?? false,
         done: ts.done ?? false,
+        ...(ts.cardPayload !== undefined
+          ? { cardPayload: ts.cardPayload }
+          : {}),
+        ...(ts.cardPayloadLive ? { cardPayloadLive: ts.cardPayloadLive } : {}),
       });
     }
     if (messageStream || blocks.length > 0)
@@ -340,6 +344,9 @@ function projectAssistantEntry(
     if (lazy) block.outputLazy = lazy;
     block.isError = result.isError ?? false;
     if (result.resultDiff !== undefined) block.resultDiff = result.resultDiff;
+    if (result.cardPayload !== undefined)
+      block.cardPayload = result.cardPayload;
+    if (result.cardPayloadLazy) block.cardPayloadLazy = result.cardPayloadLazy;
     block.done = true;
     message.streaming = false;
   }
@@ -366,6 +373,8 @@ function projectAssistantEntry(
  * hydrated the input through a subscription holds it on the stream too. Either
  * way the block's summary and live ref are stale, so the whole input replaces
  * them — the same handoff the live `toolEnded` event makes, now on reconnect.
+ * A stream that carries a card payload (inline, live ref or both) is the
+ * current truth for it too; one without leaves the durable block's alone.
  */
 function applyToolStream(
   block: Extract<DisplayBlock, { kind: "tool" }>,
@@ -381,6 +390,12 @@ function applyToolStream(
   }
   block.isError = stream.isError ?? false;
   block.done = stream.done ?? false;
+  if (stream.cardPayload === undefined && !stream.cardPayloadLive) return;
+  delete block.cardPayloadLazy;
+  if (stream.cardPayload !== undefined) block.cardPayload = stream.cardPayload;
+  else delete block.cardPayload;
+  if (stream.cardPayloadLive) block.cardPayloadLive = stream.cardPayloadLive;
+  else delete block.cardPayloadLive;
 }
 
 /**

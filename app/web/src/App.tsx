@@ -13,10 +13,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
 import {
-  ArrowLeft,
   Check,
   ClipboardList,
   FolderKanban,
@@ -25,6 +25,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   MessageSquareQuote,
+  PanelLeft,
   SendHorizontal,
 } from "lucide-react";
 import {
@@ -43,7 +44,6 @@ import {
   modelKey,
   type ModelOption,
   type PromptAttachment,
-  type PullRequestCheckoutOutcome,
   type PullRequestInventoryItem,
   type SessionListItem,
   type SettableSpawnOwnership,
@@ -87,6 +87,15 @@ import {
   onNativeOpenUrl,
   ownsScreenEdgeGestures,
 } from "./lib/nativeShell.ts";
+import {
+  backEntryHref,
+  canGoBack,
+  canGoForward,
+  goBack,
+  goForward,
+  historyNavVersion,
+  subscribeHistoryNav,
+} from "./lib/historyNav.ts";
 import { pathFromOpenTarget } from "./lib/openTarget.ts";
 import { onPushOpenTarget } from "./lib/webPush.ts";
 import { PerfHud } from "./components/PerfHud.tsx";
@@ -153,6 +162,7 @@ import {
   PERMANENT_ASSISTANT_PATH,
   projectPath,
   pullRequestPath,
+  worktreeCleanupPath,
   routeInspectsSession,
   settingsPath,
   taskPath,
@@ -193,6 +203,7 @@ import {
   appendReviewReportConvention,
   buildPullRequestReviewPrompt,
   buildSessionReviewPrompt,
+  pullRequestLinkedTask,
   pullRequestReviewContext,
   reviewAgentType,
   reviewContextForSession,
@@ -235,7 +246,8 @@ import { hostingSurfaces } from "./lib/worktreeHosting.ts";
 import { rowWorktreeStatus } from "./lib/worktreeRowStatuses.ts";
 import { taskRowsHaveMeta } from "./lib/taskRowMeta.ts";
 import { useWorktreeHosting } from "./hooks/useWorktreeHosting.ts";
-import { useIdleWorktrees } from "./hooks/useIdleWorktrees.ts";
+import { useWorktreeCleanup } from "./hooks/useWorktreeCleanup.ts";
+import { cleanupStateLabel } from "./lib/worktreeCleanup.ts";
 import { usePullRequestInventory } from "./hooks/usePullRequestInventory.ts";
 import {
   pullRequestDetailState,
@@ -276,6 +288,14 @@ import {
   type SessionActionInputs,
 } from "./components/objectInspectors.tsx";
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
+import { PullRequestInventoryStatus } from "./components/pullRequest/PullRequestInventoryStatus.tsx";
+import { PullRequestReviewPreparationNote } from "./components/pullRequest/PullRequestReviewPreparationNote.tsx";
+import { usePullRequestReviewPreparation } from "./components/pullRequest/usePullRequestReviewPreparation.ts";
+import {
+  reviewDefaultsFromDraft,
+  usePullRequestReviewJobs,
+} from "./components/pullRequest/usePullRequestReviewJobs.ts";
+import type { ReadyCheckout } from "./lib/pullRequestReviewPreparation.ts";
 import type { SendCommentsTarget } from "./components/review/SessionTargetSheet.tsx";
 import {
   DocumentCommentHostProvider,
@@ -308,6 +328,7 @@ import {
 } from "./lib/initiativeView.ts";
 import { InitiativeInspectorSummary } from "./components/initiative/InitiativeInspectorSummary.tsx";
 import { AppShell } from "./components/shell/AppShell.tsx";
+import { historyEdgeSwipe } from "./lib/historyEdgeSwipe.ts";
 import {
   DocumentNavigationMarker,
   useDocumentNavigationRegistration,
@@ -611,6 +632,11 @@ const SessionArtifactViewer = lazy(() =>
 const PullRequestDetailPage = lazy(() =>
   import("./components/pullRequest/PullRequestDetailPage.tsx").then(
     (module) => ({ default: module.PullRequestDetailRoute }),
+  ),
+);
+const WorktreeCleanupReportScreen = lazy(() =>
+  import("./components/worktree/WorktreeCleanupReportPage.tsx").then(
+    (module) => ({ default: module.WorktreeCleanupReportScreen }),
   ),
 );
 const WorktreeDetailPage = lazy(
@@ -1290,6 +1316,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     text: string;
     token: number;
   } | null>(null);
+  /** The last review draft token handed out; tokens only ever increase. */
+  const reviewDraftTokenRef = useRef(0);
+  /**
+   * The project a pull request's review draft is locked to while its checkout
+   * prepares or has failed (`usePullRequestReviewPreparation`'s `lock`). The
+   * staging callbacks below are declared before that hook, so they read it
+   * here, at the moment of the pick.
+   */
+  const reviewLockRef = useRef<{ projectId: string } | null>(null);
   const pendingPreviewSaveRef = useRef<SessionPreview | null>(null);
   const previewSaveTimerRef = useRef<number | null>(null);
   const requestedObjectLinkUris = useRef(new Set<string>());
@@ -1712,10 +1747,27 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         : null,
     [route],
   );
+  const cleanupReportId =
+    route.name === "pullRequests" ? route.cleanupId : undefined;
+  const cleanupRegistryEntry = cleanupReportId
+    ? state.worktrees?.find(
+        (row) => row.id === cleanupReportId && row.status === "active",
+      )
+    : undefined;
   const pullRequestsActive =
     route.name === "pullRequests" ||
     (sidebarPanelOpen && sidebarSection === "pull-requests");
   const pullRequestInventory = usePullRequestInventory(pullRequestsActive);
+  const cleanupInventoryLinks = useMemo(
+    () =>
+      cleanupReportId
+        ? dataOf(pullRequestInventory.state)?.filter(
+            (item) =>
+              item.worktreeId === cleanupReportId && item.state !== "open",
+          )
+        : undefined,
+    [cleanupReportId, pullRequestInventory.state],
+  );
   // A worktree created or removed changes what the inventory joins (a merged
   // pull request leaves Needs cleanup with its checkout), and the server
   // already pruned its snapshot — so ask again now, not at the next poll.
@@ -1728,15 +1780,24 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         .join(","),
     [state.worktrees],
   );
+  // The cleanup queue, polled exactly while the inventory is.
+  const worktreeCleanupQueue = useWorktreeCleanup(pullRequestsActive);
   const reloadInventoryOnWorktreeChange = pullRequestInventory.reload;
+  const reloadCleanupOnWorktreeChange = worktreeCleanupQueue.reload;
   const seenWorktreeKey = useRef(activeWorktreeKey);
   useEffect(() => {
     if (seenWorktreeKey.current === activeWorktreeKey) return;
     seenWorktreeKey.current = activeWorktreeKey;
-    if (pullRequestsActive) reloadInventoryOnWorktreeChange();
-  }, [activeWorktreeKey, pullRequestsActive, reloadInventoryOnWorktreeChange]);
-  // The cleanup queue's worktree half, polled exactly while the inventory is.
-  const idleWorktreeQueue = useIdleWorktrees(pullRequestsActive);
+    if (!pullRequestsActive) return;
+    // A removal from a cleanup report lands here too: its row leaves now.
+    reloadInventoryOnWorktreeChange();
+    reloadCleanupOnWorktreeChange();
+  }, [
+    activeWorktreeKey,
+    pullRequestsActive,
+    reloadInventoryOnWorktreeChange,
+    reloadCleanupOnWorktreeChange,
+  ]);
   const pullRequestDetail = useMemo(
     () => pullRequestDetailState(pullRequestInventory.state, pullRequestTarget),
     [pullRequestInventory.state, pullRequestTarget],
@@ -1954,33 +2015,58 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // followed content link returns to the browser the user left. ONE definition,
   // rendered either in the dock's action row or — on the screens that have no
   // dock — in the surface's own header (`screenBack`).
+  const backSection = cleanupReportId ? "pull-requests" : sidebarSection;
   const backToSection = useMemo(
     () => ({
-      label: PRIMARY_NAV_SLOTS[sidebarSection].label,
-      onClick: () => navigate(sectionIndexPath(sidebarSection)),
+      label: PRIMARY_NAV_SLOTS[backSection].label,
+      onClick: () => navigate(sectionIndexPath(backSection)),
     }),
-    [sidebarSection, navigate],
+    [backSection, navigate],
   );
   const screenBack: PageHeaderBack | undefined =
     mobileLayout && !dockCarriesBack ? backToSection : undefined;
-  // The third place that same one back action is offered: a pull from the
-  // leading screen edge, which the shell turns into the screen sliding aside.
-  // Only in the native shell — a browser's edges are the platform's, and only
-  // where there is something to go back FROM, which the browser screen is not.
-  const edgeBack = useMemo(
-    () => ({
-      enabled:
-        !browserScreen &&
-        ownsScreenEdgeGestures() &&
-        (!documentRoute || documentNavigation !== null),
-      onBack:
-        documentRoute && documentNavigation
-          ? documentNavigation.canBack
-            ? documentNavigation.back
-            : documentNavigation.close
-          : backToSection.onClick,
-    }),
-    [browserScreen, documentNavigation, documentRoute, backToSection],
+  // History Back and Forward as pulls from the screen edges, native shell only
+  // (a browser's edges are the platform's, and it already does this with them).
+  // Unlike the Back above these retrace steps; `historyEdgeSwipe` owns the rules.
+  useSyncExternalStore(
+    subscribeHistoryNav,
+    historyNavVersion,
+    historyNavVersion,
+  );
+  const historyBack = canGoBack();
+  const historyForward = canGoForward();
+  const backHref = backEntryHref();
+  const backIsObjectScreen =
+    backHref !== undefined && !isSectionIndexRoute(parseRoute(backHref));
+  const sectionPath = sectionIndexPath(backSection);
+  const documentClose = documentNavigation?.close;
+  const edgeSwipe = useMemo(
+    () =>
+      historyEdgeSwipe({
+        ownsEdges: ownsScreenEdgeGestures(),
+        canBack: historyBack,
+        canForward: historyForward,
+        backHref,
+        backIsObjectScreen,
+        sectionPath,
+        browserScreen,
+        documentRoute,
+        documentClose,
+        back: goBack,
+        forward: goForward,
+        toSection: () => navigate(sectionPath),
+      }),
+    [
+      historyBack,
+      historyForward,
+      backHref,
+      backIsObjectScreen,
+      sectionPath,
+      browserScreen,
+      documentRoute,
+      documentClose,
+      navigate,
+    ],
   );
 
   // Worktree and Project routes receive the authoritative worktree list from
@@ -2938,6 +3024,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             listError={state.scheduleListError}
             onRetry={actions.retrySchedules}
             paused={state.settings.schedules.paused}
+            scheduleWake={state.scheduleWake}
             mutations={state.scheduleMutations}
             attempts={state.scheduleAttempts}
             onSetPaused={actions.setSchedulesPaused}
@@ -2955,6 +3042,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       schedulesAnswered,
       state.scheduleListError,
       state.settings.schedules.paused,
+      state.scheduleWake,
       state.scheduleMutations,
       state.scheduleAttempts,
       actions,
@@ -3039,7 +3127,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // sessions exist, stream, are archived, where they run, and what they are
   // called. The list itself is rebroadcast up to ~4x/second and almost never
   // changes any of them.
-  const backlogSessionKey = backlogSessionsKey(state.sessions);
+  const backlogSessionKey = useMemo(
+    () => backlogSessionsKey(state.sessions),
+    [state.sessions],
+  );
   // oxlint-disable-next-line react/exhaustive-deps -- `backlogSessionKey` IS the Backlog-visible content of `state.sessions` (`lib/sessionRows.ts` enumerates it); depending on the array would re-render the memoized Sidebar (~220 rows) on every rebroadcast, which is the whole point of the gate
   const backlogSessions = useMemo(() => state.sessions, [backlogSessionKey]);
   // Archiving from the inspector answers to the same rules (and produces the
@@ -3054,10 +3145,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     }),
     [backlogTasks, backlogSessions],
   );
-  const backlogWorktreeNamesKey = JSON.stringify(
-    (state.worktrees ?? [])
-      .map((worktree) => [worktree.id, worktree.branch] as const)
-      .sort(([a], [b]) => a.localeCompare(b)),
+  const backlogWorktreeNamesKey = useMemo(
+    () =>
+      JSON.stringify(
+        (state.worktrees ?? [])
+          .map((worktree) => [worktree.id, worktree.branch] as const)
+          .sort(([a], [b]) => a.localeCompare(b)),
+      ),
+    [state.worktrees],
   );
   const backlogWorktreeNames = useMemo<Readonly<Record<string, string>>>(
     () => Object.fromEntries(JSON.parse(backlogWorktreeNamesKey)),
@@ -3606,8 +3701,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // clears any staged Knowledge entry/review.
   const stageProjectContext = useCallback(
     (projectId: string | null) => {
-      setPendingFileContext(null);
       const norm = projectId?.trim() || null;
+      // A review draft waiting on its checkout runs in that checkout's project.
+      if (reviewLockRef.current && norm !== reviewLockRef.current.projectId)
+        return;
+      setPendingFileContext(null);
       setPendingProjectContext(norm);
       // Re-picking the project can drop the staged worktree; a staged Developer
       // must fall back to Assistant with it (same rule as removing the chip).
@@ -3663,6 +3761,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       /** Passed straight to `switchStagedAgentType` — see its `fresh`. */
       opts?: { fresh?: boolean },
     ) => {
+      // A review draft waiting on its checkout runs in that checkout and in
+      // no other worktree. A fresh start replaces that draft, so it may.
+      if (reviewLockRef.current && !opts?.fresh) return;
       projectDefaultRef.current = null;
       setPendingFileContext(null);
       if (
@@ -3706,6 +3807,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    */
   const stageNewWorktree = useCallback(
     (staged: boolean) => {
+      if (reviewLockRef.current) return;
       projectDefaultRef.current = null;
       setPendingFileContext(null);
       setPendingWorktreeReview(null);
@@ -3735,10 +3837,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
   const stageTaskContext = useCallback(
     (task: { taskId: string; title: string } | null) => {
+      const pid = task ? projectIdForTask(task.taskId) : null;
+      // A review draft waiting on its checkout keeps its project and worktree:
+      // a Task of that project may still ride along, and none of another.
+      const lock = reviewLockRef.current;
+      if (lock && pid && pid !== lock.projectId) return;
       setPendingFileContext(null);
       if (task) setPendingWorktreeReview(null);
       setPendingTaskAttach(task);
-      const pid = task ? projectIdForTask(task.taskId) : null;
+      if (lock) return;
       if (pid) setPendingProjectContext(pid);
       // One-tap resume: a Task already being worked somewhere stages that
       // worktree too, and with it the coding persona. It never CLEARS one —
@@ -3861,36 +3968,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     },
     [navigate],
   );
-  // One stable object for the memoized sidebar: a retirement refetches BOTH
-  // halves of the queue, since a retired checkout also leaves Needs cleanup.
-  const reloadIdleWorktrees = idleWorktreeQueue.reload;
-  const reloadPullRequestInventory = pullRequestInventory.reload;
-  const idleWorktreesProps = useMemo(
-    () => ({
-      state: idleWorktreeQueue.state,
-      fetchedAt: idleWorktreeQueue.fetchedAt,
-      onReload: reloadIdleWorktrees,
-      onOpenWorktree: openWorktree,
-      onRetired: () => {
-        reloadIdleWorktrees();
-        reloadPullRequestInventory();
-      },
-    }),
-    [
-      idleWorktreeQueue.state,
-      idleWorktreeQueue.fetchedAt,
-      reloadIdleWorktrees,
-      reloadPullRequestInventory,
-      openWorktree,
-    ],
-  );
+  const reloadWorktreeCleanup = worktreeCleanupQueue.reload;
   // The user's Refresh, from the list's bar or the detail page's menu: the
-  // providers are read again, and the idle half of the cleanup queue with them.
+  // providers are read again, and the cleanup queue with them.
   const refreshPullRequestInventory = pullRequestInventory.refresh;
   const refreshPullRequests = useCallback(() => {
     refreshPullRequestInventory();
-    reloadIdleWorktrees();
-  }, [refreshPullRequestInventory, reloadIdleWorktrees]);
+    reloadWorktreeCleanup();
+  }, [refreshPullRequestInventory, reloadWorktreeCleanup]);
   const openPullRequest = useCallback(
     (target: PullRequestTarget) => navigate(pullRequestPath(target)),
     [navigate],
@@ -3984,63 +4069,60 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
 
   /**
-   * The Pull Requests view's Review, once its checkout exists on the server.
+   * The Pull Requests view's Review: the editable draft, staged at once, while
+   * its checkout is still being prepared (`usePullRequestReviewPreparation`).
    *
    * The SAME staging path as the worktree review below and the `/review`
-   * handoff — staged project/worktree/Task plus a prefilled, editable draft —
-   * because a second one would drift from it. Nothing is sent: the composer
-   * lands with the prompt in it and runtime, persona and the text itself are
-   * the user's. The navigation IS the confirmation, so nothing announces it.
+   * handoff — staged project/Task plus a prefilled, editable draft — because a
+   * second one would drift from it. Nothing is sent: the composer lands with
+   * the prompt in it and runtime, persona and the text itself are the user's.
+   * The worktree is NOT staged here: only the server's verified checkout may
+   * be, by `bindPullRequestReviewCheckout`, and Send waits for it. The
+   * navigation IS the confirmation, so nothing announces it.
    */
   const startPullRequestReviewDraft = useCallback(
-    (
-      item: PullRequestInventoryItem,
-      worktreeId: string,
-      outcome: PullRequestCheckoutOutcome,
-    ) => {
+    (item: PullRequestInventoryItem) => {
       beginFreshDraft();
       resetStagedAccount();
-      // WHICH Task is decided by server ids only — the checkout's own edges
-      // from this very answer, then the pull request's links — so a cold or
-      // stale browser list can never be read as "there is no Task". The lists
-      // travel WITH their currency for what they alone can answer
-      // (`lib/sessionHandoff.ts`).
-      const context = pullRequestReviewContext(
-        {
-          worktreeId,
-          projectId: item.projectId,
-          checkoutTaskIds: outcome.status === "refused" ? [] : outcome.taskIds,
-          pullRequestTaskIds: item.taskIds,
+      // Until the checkout answers, only the pull request's OWN links can name
+      // a Task. The checkout's edges outrank them, so this one is provisional:
+      // `bindPullRequestReviewCheckout` re-decides it from the answer.
+      const task = pullRequestLinkedTask(item.taskIds, {
+        sessions: {
+          rows: sessionListRef.current.sessions,
+          fresh: state.sessionListFresh,
         },
-        {
-          sessions: {
-            rows: sessionListRef.current.sessions,
-            fresh: state.sessionListFresh,
-          },
-          tasks: { rows: backlogTasks, fresh: state.taskListFresh },
-        },
-      );
-      setPendingTaskAttach(context.task ?? null);
+        tasks: { rows: backlogTasks, fresh: state.taskListFresh },
+      });
+      setPendingTaskAttach(task ?? null);
       setPendingFileContext(null);
       setPendingWorktreeReview(null);
-      setPendingProjectContext(context.projectId ?? item.projectId);
-      setPendingWorktreeContext(worktreeId);
+      setPendingNewWorktree(false);
+      setPendingProjectContext(item.projectId);
+      setPendingWorktreeContext(null);
+      // Strictly increasing: the token names THIS draft to the preparation, so
+      // two presses in one millisecond must not share one.
+      const draftToken = Math.max(Date.now(), reviewDraftTokenRef.current + 1);
+      reviewDraftTokenRef.current = draftToken;
       setSessionReviewDraft({
         sessionId: "pending-pull-request-review",
         text: buildPullRequestReviewPrompt(item),
-        token: Date.now(),
+        token: draftToken,
       });
       navigate(SESSIONS_CREATE_PATH);
       // Mobile only: the sheet is a full-screen overlay over the surface we are
       // landing on. A wide layout leaves the panel exactly as the user set it.
       if (mobileLayout) setInspectorOpen(false);
+      // The coding persona from the start: the draft is ABOUT a checkout, and
+      // Send stays disabled until that checkout is staged.
       startStagedSession({
         ...newSessionRuntimeDefaults(
           defaultNewSessionModel,
           defaultNewSessionThinking,
         ),
-        agentType: reviewAgentType(context, defaultCodingAgentType),
+        agentType: defaultCodingAgentType,
       });
+      return { draftToken, provisionalTaskId: task?.taskId ?? null };
     },
     [
       beginFreshDraft,
@@ -4057,6 +4139,88 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       defaultCodingAgentType,
     ],
   );
+
+  /**
+   * The review checkout exists on the server: stage it into the draft that
+   * `startPullRequestReviewDraft` opened, exactly as the old wait-then-stage
+   * path staged it, so the first send runs in that checkout.
+   *
+   * WHICH Task is decided by server ids only — the checkout's own edges from
+   * this very answer, then the pull request's links — so a cold or stale
+   * browser list can never be read as "there is no Task". The lists travel
+   * WITH their currency for what they alone can answer
+   * (`lib/sessionHandoff.ts`). A Task the user picked while the checkout was
+   * being prepared is theirs and stays.
+   */
+  const bindPullRequestReviewCheckout = useCallback(
+    (
+      item: PullRequestInventoryItem,
+      outcome: ReadyCheckout,
+      provisionalTaskId: string | null,
+    ) => {
+      const worktreeId = outcome.worktreeId;
+      const context = pullRequestReviewContext(
+        {
+          worktreeId,
+          projectId: item.projectId,
+          checkoutTaskIds: outcome.taskIds,
+          pullRequestTaskIds: item.taskIds,
+        },
+        {
+          sessions: {
+            rows: sessionListRef.current.sessions,
+            fresh: state.sessionListFresh,
+          },
+          tasks: { rows: backlogTasks, fresh: state.taskListFresh },
+        },
+      );
+      setPendingTaskAttach((current) =>
+        (current?.taskId ?? null) === provisionalTaskId
+          ? (context.task ?? null)
+          : current,
+      );
+      setPendingWorktreeContext(worktreeId);
+    },
+    [backlogTasks, state.sessionListFresh, state.taskListFresh],
+  );
+  /**
+   * "Cancel review checkout": the draft stops being the pull request's review.
+   * Its text stays in the composer, editable; the review convention is no
+   * longer appended and the worktree is the user's to pick. The provisional
+   * Task stays: it is the pull request's own link, and removable like any.
+   */
+  const releasePullRequestReviewDraft = useCallback(() => {
+    setSessionReviewDraft(null);
+  }, []);
+  const openStagedDraft = useCallback(() => {
+    navigate(SESSIONS_CREATE_PATH);
+    if (mobileLayout) setInspectorOpen(false);
+  }, [navigate, mobileLayout, setInspectorOpen]);
+  const pullRequestReview = usePullRequestReviewPreparation({
+    view: {
+      draftToken: sessionReviewDraft?.token ?? null,
+      worktreeId: pendingWorktreeContext,
+      newWorktree: pendingNewWorktree,
+      projectId: pendingProjectContext,
+    },
+    onDraftRoute: route.name === "new" || route.name === "sessions",
+    stage: startPullRequestReviewDraft,
+    bind: bindPullRequestReviewCheckout,
+    openDraft: openStagedDraft,
+    inventoryChanged: pullRequestInventory.reload,
+    release: releasePullRequestReviewDraft,
+  });
+  reviewLockRef.current = pullRequestReview.lock
+    ? { projectId: pullRequestReview.lock.item.projectId }
+    : null;
+  // Start review: the one-click job beside the draft above, which is its
+  // Customize… and its fallback while no review defaults are saved.
+  const pullRequestReviewJobs = usePullRequestReviewJobs({
+    jobs: state.pullRequestReviewJobs,
+    defaultsSaved: state.settings.pullRequestReview.defaultsSaved,
+    onCustomize: pullRequestReview.review,
+    onOpenSession: openSession,
+  });
 
   // A review handoff is a normal, editable new-session draft rather than an
   // immediate server-side spawn. The structured thread ids stay staged beside
@@ -4384,6 +4548,32 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     });
   }, []);
 
+  const openCleanupReport = useCallback(
+    (id: string) => navigate(worktreeCleanupPath(id)),
+    [navigate],
+  );
+  const queueReportRow = cleanupReportId
+    ? dataOf(worktreeCleanupQueue.state)?.find(
+        (item) => item.worktree.id === cleanupReportId,
+      )
+    : undefined;
+  const worktreeCleanupProps = useMemo(
+    () => ({
+      state: worktreeCleanupQueue.state,
+      fetchedAt: worktreeCleanupQueue.fetchedAt,
+      onReload: reloadWorktreeCleanup,
+      onOpenReport: openCleanupReport,
+      selectedId: cleanupReportId,
+    }),
+    [
+      worktreeCleanupQueue.state,
+      worktreeCleanupQueue.fetchedAt,
+      reloadWorktreeCleanup,
+      openCleanupReport,
+      cleanupReportId,
+    ],
+  );
+
   const createWorktreeForProject = useCallback((projectId: string) => {
     setWorktreeOverlay({
       createForProjectId: projectId,
@@ -4670,6 +4860,26 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     displayAgentType === "developer" &&
     !pendingWorktreeContext &&
     !pendingNewWorktree;
+  // A pull request's review draft opens before its checkout exists: Send waits
+  // for the server's verified checkout, so the session can only start in it.
+  // The draft's preparation line says why, so no hint repeats it.
+  const reviewCheckoutPending =
+    isNewChatRoute &&
+    !displayHasUserPrompt &&
+    !sendInFlight &&
+    pullRequestReview.blocksSend;
+  const showReviewPreparation =
+    isNewChatRoute && !displayHasUserPrompt && !sendInFlight;
+  // The quick start's worktree row shows the checkout the draft is locked to.
+  const reviewLock = pullRequestReview.lock;
+  const reviewCheckout = reviewLock
+    ? {
+        number: reviewLock.item.number,
+        branch: reviewLock.item.headBranch,
+        failed: reviewLock.phase.status === "error",
+        onRetry: pullRequestReview.retry,
+      }
+    : null;
   // The worktree an EXISTING session ran in is gone (Task 321). The server
   // refuses every run until the user acknowledges running in the app directory,
   // so the composer stays disabled behind the banner that offers exactly that.
@@ -5204,6 +5414,30 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   };
   const draftRuntimeRef = useRef(draftRuntime);
   draftRuntimeRef.current = draftRuntime;
+  // "Remember these choices" on the review draft: the runtime, persona and
+  // agent the draft shows become Start review's saved defaults. The prompt is
+  // not taken — the draft's text is this pull request's, not a template.
+  const reviewChoices = reviewDefaultsFromDraft(draftRuntime);
+  const savedReview = state.settings.pullRequestReview;
+  const reviewChoicesRemembered =
+    reviewChoices !== null &&
+    savedReview.defaultsSaved &&
+    savedReview.provider === reviewChoices.provider &&
+    savedReview.modelId === reviewChoices.modelId &&
+    savedReview.thinkingLevel === reviewChoices.thinkingLevel &&
+    (savedReview.credentialProfileId ?? "") ===
+      reviewChoices.credentialProfileId &&
+    savedReview.agentType === reviewChoices.agentType &&
+    savedReview.agent === reviewChoices.agent;
+  const rememberReviewChoices = useCallback(() => {
+    const choices = reviewDefaultsFromDraft(draftRuntimeRef.current);
+    if (!choices) return;
+    actions.writeSettings(
+      Object.entries({ ...choices, defaultsSaved: true }).map(
+        ([key, value]) => ({ path: `pullRequestReview.${key}`, value }),
+      ),
+    );
+  }, [actions]);
   // The account the shown session runs on: fixed at its first prompt, the
   // staged pick before that. The inspector's Profile and the composer's
   // runtime line both state it.
@@ -5499,6 +5733,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         project: selectedProjectId ? [selectedProjectId] : [],
         task: failureHomeTaskId ? [failureHomeTaskId] : [],
         schedule: selectedScheduleId ? [selectedScheduleId] : [],
+        pullRequest: pullRequestTarget
+          ? [
+              `${pullRequestTarget.projectId}#${pullRequestTarget.provider}#${pullRequestTarget.repositoryKey}#${pullRequestTarget.number}`,
+            ]
+          : [],
       },
       controls: [
         ...(scheduleControlsKey ? scheduleControlsKey.split("\n") : []),
@@ -5513,6 +5752,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     selectedProjectId,
     failureHomeTaskId,
     selectedScheduleId,
+    pullRequestTarget,
     scheduleControlsKey,
     settingsControlsKey,
   ]);
@@ -5565,6 +5805,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // required worktree — or one whose worktree disappeared — must never reach
     // the server (which would reject it).
     if (
+      reviewCheckoutPending ||
       newSessionNeedsWorktree ||
       credentialProfileSendBlockedReason ||
       worktreeMissing
@@ -6418,7 +6659,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     if (!dockCarriesBack) return undefined;
     const back = (
       <DockAction
-        icon={<ArrowLeft size={18} />}
+        icon={<PanelLeft size={18} />}
         label={`Back to ${backToSection.label}`}
         onRun={backToSection.onClick}
       />
@@ -6901,11 +7142,28 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       }
       // The bootstrap's one line, under the prompt it belongs to: the session the
       // surface is already rendering does not exist yet.
+      //
+      // Before that send, a pull request's review draft uses the same line for
+      // the checkout it waits on.
       dockLead={
         sessionShell.narration ? (
           <SessionBootstrapNarration
             narration={sessionShell.narration}
             onRetry={onRetryFirstSend}
+          />
+        ) : showReviewPreparation && pullRequestReview.preparation ? (
+          <PullRequestReviewPreparationNote
+            preparation={pullRequestReview.preparation}
+            onRetry={pullRequestReview.retry}
+            onCancel={pullRequestReview.cancel}
+            remember={
+              reviewChoices
+                ? {
+                    remembered: reviewChoicesRemembered,
+                    onRemember: rememberReviewChoices,
+                  }
+                : undefined
+            }
           />
         ) : null
       }
@@ -6920,10 +7178,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         draftAutoFocus: !mobileLayout,
         branchInfo,
         reserveHintSlot: showContextPicker,
-        sendBlockedReason: newSessionNeedsWorktree
-          ? "Developer sessions run in a worktree — pick one to continue."
-          : credentialProfileSendBlockedReason,
-        sendBlocked: credentialProfileSendBlocked,
+        sendBlockedReason: reviewCheckoutPending
+          ? undefined
+          : newSessionNeedsWorktree
+            ? "Developer sessions run in a worktree — pick one to continue."
+            : credentialProfileSendBlockedReason,
+        sendBlocked: credentialProfileSendBlocked || reviewCheckoutPending,
         inertPlaceholder: welcomeScreen
           ? "Connect an account to start chatting"
           : undefined,
@@ -7049,6 +7309,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 onSelectWorktree={stageWorktreeContext}
                 newWorktreeStaged={pendingNewWorktree}
                 onSelectNewWorktree={stageNewWorktree}
+                reviewCheckout={reviewCheckout}
                 models={pickerModels}
                 selectedModel={displaySession?.model}
                 onSelectModel={(m) => runtimeActions.setModel(m.provider, m.id)}
@@ -7153,13 +7414,20 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onSettleWorkflowRun={settleWorkflowRun}
           onSetInboxPositions={setInboxPositions}
           pullRequestInventory={pullRequestInventory.state}
+          pullRequestReviewJobs={state.pullRequestReviewJobs}
+          onRetryPullRequestReviewJob={pullRequestReviewJobs.retry}
           onReloadPullRequests={pullRequestInventory.reload}
           pullRequestsFetchedAt={pullRequestInventory.fetchedAt}
           pullRequestsRefreshing={pullRequestInventory.refreshing}
+          pullRequestInventoryNotice={pullRequestInventory.notice}
+          pullRequestInventoryNoticeDetail={pullRequestInventory.noticeDetail}
+          pullRequestInventoryLimitation={pullRequestInventory.limitation}
           onRefreshPullRequests={refreshPullRequests}
-          idleWorktrees={idleWorktreesProps}
+          worktreeCleanup={worktreeCleanupProps}
           selectedPullRequest={pullRequestTarget}
           onOpenPullRequest={openPullRequest}
+          onReviewPullRequest={pullRequestReview.review}
+          reviewingPullRequest={pullRequestReview.preparation?.key ?? null}
           selectedWorktreeId={selectedWorktreeId}
           selectedWorktreeFile={selectedWorktreeFile}
           knowledgeView={
@@ -7421,6 +7689,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       )}
     </TaskInspector>
   );
+  // The expanded mobile dock covers the PR page. Only the visible surface
+  // announces inventory failures and offers the inline retry.
+  const pullRequestStatusInDock =
+    mobileLayout &&
+    inspectorOpen &&
+    !dockSuppressed &&
+    !composerOwnsBottomEdge &&
+    !focusedShell;
   const rightPanelContent =
     route.name === "tasks" && route.id ? (
       taskInspectorFor(inspectedTask, {
@@ -7566,6 +7842,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onReload={pullRequestInventory.reload}
           onRefresh={refreshPullRequests}
           refreshing={pullRequestInventory.refreshing}
+          inventoryNotice={pullRequestInventory.notice}
+          inventoryNoticeDetail={pullRequestInventory.noticeDetail}
+          inventoryLimitation={pullRequestInventory.limitation}
+          showInventoryStatus={pullRequestStatusInDock}
         />
       ) : (
         <Inspector relations={[]} actions={[]} />
@@ -7913,7 +8193,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 }
                 onReload={pullRequestInventory.reload}
                 onStartSession={startSessionInWorktree}
-                onReview={startPullRequestReviewDraft}
+                onReview={pullRequestReview.review}
+                onStartReview={pullRequestReviewJobs.start}
+                onRetryReviewJob={pullRequestReviewJobs.retry}
+                reviewJobs={state.pullRequestReviewJobs}
               >
                 <AppShell
                   mobile={mobileLayout}
@@ -8004,7 +8287,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           ),
                         }
                   }
-                  edgeBack={focusedShell ? undefined : edgeBack}
+                  edgeSwipe={focusedShell ? undefined : edgeSwipe}
                 >
                   {routeDocumentTarget ? (
                     <DocumentNavigationMarker
@@ -8097,6 +8380,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           listError={state.scheduleListError}
                           onRetry={actions.retrySchedules}
                           paused={state.settings.schedules.paused}
+                          scheduleWake={state.scheduleWake}
                           mutations={state.scheduleMutations}
                           attempts={state.scheduleAttempts}
                           onSetPaused={actions.setSchedulesPaused}
@@ -8241,7 +8525,56 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         <LazySurfaceFallback label="Opening Pull Requests…" />
                       }
                     >
-                      {pullRequestTarget ? (
+                      {cleanupReportId ? (
+                        <WorktreeCleanupReportScreen
+                          key={cleanupReportId}
+                          back={screenBack}
+                          worktreeId={cleanupReportId}
+                          inventoryLinks={cleanupInventoryLinks}
+                          observedHead={queueReportRow?.facts.head}
+                          observedHeadAt={worktreeCleanupQueue.fetchedAt}
+                          inventoryStatus={
+                            !focusedShell &&
+                            sidebarPanelOpen &&
+                            sidebarSection === "pull-requests" ? null : (
+                              <PullRequestInventoryStatus
+                                refresh={{
+                                  notice: pullRequestInventory.notice,
+                                  detail: pullRequestInventory.noticeDetail,
+                                  limitation: pullRequestInventory.limitation,
+                                  refreshing: pullRequestInventory.refreshing,
+                                  onRefresh: refreshPullRequests,
+                                }}
+                                hasSnapshot={
+                                  dataOf(pullRequestInventory.state) !==
+                                  undefined
+                                }
+                                readError={errorOf(pullRequestInventory.state)}
+                                onReload={pullRequestInventory.reload}
+                              />
+                            )
+                          }
+                          advisory={
+                            queueReportRow
+                              ? cleanupStateLabel(queueReportRow.state)
+                              : undefined
+                          }
+                          registryMarker={
+                            cleanupRegistryEntry
+                              ? JSON.stringify([
+                                  cleanupRegistryEntry.path,
+                                  cleanupRegistryEntry.branch,
+                                  cleanupRegistryEntry.baseBranch,
+                                ])
+                              : state.worktrees === null
+                                ? "loading"
+                                : "absent"
+                          }
+                          sessions={state.sessions}
+                          sessionsFresh={state.sessionListFresh}
+                          navigate={navigate}
+                        />
+                      ) : pullRequestTarget ? (
                         // The page lists sessions with the inspector's rows,
                         // which read their worktree and account from here.
                         <SessionRowDetailsContext.Provider
@@ -8256,6 +8589,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                             target={pullRequestTarget}
                             state={pullRequestDetail}
                             onReload={pullRequestInventory.reload}
+                            showInventoryStatus={!pullRequestStatusInDock}
+                            providerRefresh={{
+                              notice: pullRequestInventory.notice,
+                              detail: pullRequestInventory.noticeDetail,
+                              limitation: pullRequestInventory.limitation,
+                              refreshing: pullRequestInventory.refreshing,
+                              onRefresh: refreshPullRequests,
+                            }}
                             refreshCount={pullRequestInventory.refreshCount}
                             projects={projects}
                             // ONE mapping, in a tested pure function: the lists AND what is
@@ -8424,6 +8765,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         prefs={prefs}
                         speechToText={state.speechToText}
                         serverBuild={state.serverBuild}
+                        coderActivity={state.coderActivity}
                         onWrite={actions.writeSettings}
                         settingSources={state.settingSources}
                         settingOverrideActions={state.settingOverrideActions}

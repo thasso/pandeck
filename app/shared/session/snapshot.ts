@@ -43,6 +43,14 @@ export interface StreamingToolEntry {
    */
   outputLive?: LiveBodyRef;
   /**
+   * The completed result's rendering-only card payload, held from its live
+   * `toolEnd` until the durable entry lands. On the wire it is either inline
+   * (small) or replaced by `cardPayloadLive` (kind `toolCardPayload`); a viewer
+   * that hydrated the ref holds both.
+   */
+  cardPayload?: string;
+  cardPayloadLive?: LiveBodyRef;
+  /**
    * Set when a live `toolEnd` arrives before the durable tool-result entry, so
    * snapshots/reconnects and the live projection can stop the tool's spinner
    * immediately (the runtime defers the durable `toolResult` until after the

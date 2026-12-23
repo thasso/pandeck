@@ -57,6 +57,17 @@ test("field specs require optional wire fields and reject extra keys", () => {
   assert.equal("text" in empty, true);
 });
 
+test("userInteraction accepts only the type and cannot carry a release target or request id", () => {
+  const msg = { type: "userInteraction" };
+  assert.deepEqual(validateClientMessage(msg), { ok: true, msg });
+  for (const extra of [
+    { buildId: "fixture" },
+    { requestId: "r1" },
+    { isTrusted: true },
+  ])
+    assert.equal(validateClientMessage({ ...msg, ...extra }).ok, false);
+});
+
 test("prompt skill is optional but must be a string when supplied", () => {
   for (const extra of [{}, { skill: undefined }, { skill: "review" }]) {
     assert.equal(

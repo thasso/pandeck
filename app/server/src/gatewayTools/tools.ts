@@ -24,6 +24,7 @@ import {
   googleDrivePreview,
   googleGmailThreadPreview,
 } from "./googlePreviews.ts";
+import { jiraDownloadAttachment } from "./jiraDownload.ts";
 import { jiraGetIssue } from "./jiraGetIssue.ts";
 import { jiraLookup } from "./jiraLookup.ts";
 import { jiraMutateIssue } from "./jiraMutateIssue.ts";
@@ -45,6 +46,7 @@ export function edgeTools(
     jiraGetIssue,
     jiraSearchIssues,
     jiraLookup,
+    jiraDownloadAttachment,
     confluenceSearch,
     confluenceGetPage,
     confluenceLookup,

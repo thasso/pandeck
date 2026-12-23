@@ -9,6 +9,7 @@ import { setStateChangeSink } from "./db/changeSet.ts";
 import { dbIsOpen, getDb } from "./db/index.ts";
 import { initiativeStateTopic } from "./initiatives.ts";
 import { projectStateTopic } from "./projectRegistry.ts";
+import { pullRequestReviewJobStateTopic } from "./pullRequestReviewJobTopic.ts";
 import { scheduleStateTopic } from "./schedules/scheduleTopic.ts";
 import { sessionsStateTopic } from "./sessionsTopic.ts";
 import { createStateTopic, type StateTopic } from "./stateTopicKernel.ts";
@@ -24,6 +25,7 @@ const tasks = createStateTopic(taskStateTopic);
 const initiatives = createStateTopic(initiativeStateTopic);
 const schedules = createStateTopic(scheduleStateTopic);
 const watches = createStateTopic(watchStateTopic);
+const reviewJobs = createStateTopic(pullRequestReviewJobStateTopic);
 
 const topics = new Map<
   BroadcastTopic,
@@ -36,6 +38,7 @@ const topics = new Map<
   ["initiatives", initiatives],
   ["schedules", schedules],
   ["watches", watches],
+  ["pullRequestReviewJobs", reviewJobs],
 ]);
 
 /** The kernel answering `topic`, when that topic runs on one. */
@@ -43,6 +46,21 @@ export function stateTopicFor(
   topic: BroadcastTopic,
 ): StateTopic<BroadcastTopic, unknown, ServerMessage> | undefined {
   return topics.get(topic);
+}
+
+const committedObservers = new Set<{
+  topics: ReadonlySet<BroadcastTopic>;
+  sample: () => void;
+}>();
+
+/** Read-only observers see each commit, before any debounce can hide an edge. */
+export function onStateTopicCommitted(
+  topics: readonly BroadcastTopic[],
+  sample: () => void,
+): () => void {
+  const observer = { topics: new Set(topics), sample };
+  committedObservers.add(observer);
+  return () => committedObservers.delete(observer);
 }
 
 /**
@@ -60,7 +78,20 @@ export function attachStateTopics(
   initiatives.attach(broadcast);
   schedules.attach(broadcast);
   watches.attach(broadcast);
-  setStateChangeSink((topic, ids) => topics.get(topic)?.report(ids));
+  reviewJobs.attach(broadcast);
+  setStateChangeSink((topic, ids) => {
+    topics.get(topic)?.report(ids);
+    for (const observer of [...committedObservers]) {
+      if (!observer.topics.has(topic)) continue;
+      try {
+        // touchStateTopic can report inside a non-change-set transaction.
+        // That report schedules a flush, but it is not an observed commit.
+        if (!getDb().isTransaction) observer.sample();
+      } catch {
+        console.warn(`[${topic}] committed observer failed`);
+      }
+    }
+  });
 }
 
 /** Test seam: run every kernel's SCHEDULED flush now, and nothing more. */

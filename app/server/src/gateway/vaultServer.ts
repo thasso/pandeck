@@ -1,7 +1,7 @@
 /**
  * The vault as its own process (plan Task-1394, ADR-0005): today's
  * `createVault` (renewal, token files, the writer lane, login runs) served to
- * one edge over `gateway-vault/1.11` (`vaultMethods.ts`) on mutual TLS. Each
+ * one edge over `gateway-vault/1.12` (`vaultMethods.ts`) on mutual TLS. Each
  * side trusts exactly the other's self-signed certificate, also checked by
  * fingerprint. A newer edge connection replaces the older one.
  *
@@ -471,7 +471,8 @@ export async function startVaultServer(
       // Forgejo access token (1.6), a user's OpenAI-compatible keys
       // (Task-1610, 1.7), the last under its own bound, a Context7 or
       // Brave Search API key (Task-1609, 1.9), a pasted Slack user token
-      // (Task-1620, 1.10), or a Tempo API token (Task-1608, 1.11).
+      // (Task-1620, 1.10), a Tempo API token (Task-1608, 1.11), or a bound
+      // Coder token (Task-1695, 1.12).
       if (
         integration !== "atlassian" &&
         integration !== "github-pat" &&
@@ -480,7 +481,8 @@ export async function startVaultServer(
         integration !== "context7" &&
         integration !== "brave" &&
         integration !== "slack-token" &&
-        integration !== "tempo"
+        integration !== "tempo" &&
+        integration !== "coder"
       )
         throw invalid("integration");
       const bound =
@@ -496,6 +498,8 @@ export async function startVaultServer(
       refuseLocked();
       return wrote(await vault.integrationPut(userId, integration, credential));
     },
+    // No link signal reaches the vault lane. Even a cancelled/disconnected
+    // peer may have started a rotating grant, which must finish and seal.
     [VAULT_METHODS.integrationGet]: async (body) => {
       const { userId, integration } = integrationOf(body);
       return {
@@ -512,15 +516,13 @@ export async function startVaultServer(
     [VAULT_METHODS.integrationConnect]: async (body) => {
       const { userId, integration } = integrationOf(body);
       const { code, redirectUri, site, team, subject } = body;
-      // A token-only record or compatible keys are put, never connected.
+      // Only OAuth integrations connect. New record kinds must not fall
+      // through to the Atlassian exchange.
       if (
-        integration === "github-pat" ||
-        integration === "forgejo" ||
-        integration === "context7" ||
-        integration === "brave" ||
-        integration === "openai-compatible" ||
-        integration === "slack-token" ||
-        integration === "tempo"
+        integration !== "atlassian" &&
+        integration !== "slack" &&
+        integration !== "github" &&
+        integration !== "google"
       )
         throw invalid("integration connect");
       if (

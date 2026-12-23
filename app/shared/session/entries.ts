@@ -12,6 +12,7 @@ import type {
   AgentContentBlock,
   AgentStopReason,
   AgentUsage,
+  LazyBlockRef,
 } from "./content.ts";
 import type { PromptOrigin } from "./origin.ts";
 import type { PeerPromptCard } from "../protocol.ts";
@@ -119,6 +120,14 @@ type ToolResultSessionEntry = SessionEntryEnvelope & {
    * context; consumers must treat it as optional.
    */
   resultDiff?: string;
+  /**
+   * Rendering-only card payload (serialized JSON) the tool returned beside its
+   * text, for its rich card; never model context. Written once with the entry.
+   * A lazy projection carries it inline only when small, else `cardPayloadLazy`
+   * (kind `toolCardPayload`) in its place; never both.
+   */
+  cardPayload?: string;
+  cardPayloadLazy?: LazyBlockRef;
 };
 
 /** The public timeline unit. Bookkeeping entries are never projected to this. */

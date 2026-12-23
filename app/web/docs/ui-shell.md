@@ -163,14 +163,14 @@ fixed width in the same bar language: the load of the machine Pandeck runs on.
 Their card names that machine, because the desktop app may be attached to a
 remote box. They have their own Appearance toggle and disk-meter choice.
 
-The history arrows are the one navigation control in the app that retraces steps
+The history arrows are the one navigation CONTROL in the app that retraces steps
 rather than addressing a place, which is why they are here and not among the nav
-bar's slots — and why they are the only thing that may call `history.back()`,
-unlike the surfaces' own Back, which targets the selected section's index route.
-They disable at the ends of the app's own history: the app counts the entries it
-created (`lib/historyNav.ts`), because the platform answers no question about
-history's shape, and back must stop at the app's first entry rather than walking
-out of it.
+bar's slots, unlike the surfaces' own Back, which targets the selected section's
+index route. A phone has no header, so there the same two moves are the native
+shell's screen-edge pulls (Small Screens). They disable at the ends of the app's
+own history: the app counts the entries it created (`lib/historyNav.ts`),
+because the platform answers no question about history's shape, and back must
+stop at the app's first entry rather than walking out of it.
 
 In the native shell this bar IS the window's title bar rather than a row under
 one, which is why the shell costs no extra chrome height. That makes it drag the
@@ -253,58 +253,18 @@ section that reads a domain list subscribes only while the main pane RENDERS it
 — the browser listing its entry reads nothing — because for the skills library a
 subscribe is what makes the server rescan the user's working tree.
 
-The Projects browser has two top-level `ListGroupSection` separator rows:
-Initiatives, then Projects. Each independently folds its own list and remembers
-its open state for the tab. Initiatives (`docs/initiatives.md`) have their
-canonical location in the first group, above the Project tree. That group is
-bounded: it lists the active and paused Initiatives. Its heading only folds the
-list; there is no link to the Initiatives index. Individual rows still open
-their Initiative. It holds the `initiatives` topic while the Projects or
-Sessions browser is on screen (the Sessions cards mark their Initiative, below);
-an Initiative's page holds it too, with Tasks and Projects for the live map.
-There is no Initiatives section of its own and no view of an Initiative inside a
-Project page.
+The Projects browser shows the Project tree with grouping and filters. It does
+not list Initiatives or subscribe to `initiatives`. The Initiative index and
+page (`docs/initiatives.md`) still select Projects as their sidebar section.
+They hold `initiatives` independently of sidebar visibility, with Tasks and
+Projects for the live map. The visible Sessions browser also holds `initiatives`
+for the session cards' markers. There is no Initiatives section of its own or
+Initiative view inside a Project page.
 
-`InitiativeBrowserRow` is the quieter, structure-oriented counterpart to its
-Attention card: title and compact Task progress, then a leading Contents
-control, with a Paused badge in an optional context line. Initiative and Project
-progress share quiet ready/in-progress/blocked/done/total counters with aligned
-bars. Done includes completed and archived Tasks for display, without changing
-stored Task status. In progress is blue; blocked is mild yellow state rather
-than warning chrome. Buckets are disjoint and sum to total, with meanings in the
-tooltip and accessible name. Visible headers reuse the keyed membership read for
-the exact split, retaining only derived counts across graph-cache eviction. The
-shared cache keeps six idle graph reads plus the open map page's. An open
-Contents draws the graph, so its row pins that read (`retainInitiativeDetail`,
-counted per Initiative) while it stays open and mounted; closing or unmounting
-releases the pin, and the read rejoins the idle bound without being read again.
-Seven open rows thus read once each instead of evicting each other. Contents
-remembers its expansion per Initiative. Its first level lists only Projects of
-member Tasks, with progress scoped to those Tasks, not the Project as a whole.
-Unassigned members have a No Project row, and unresolved registry ids remain
-visible. These rows navigate to their Projects. Their own Contents disclosure
-remembers a separate per-Initiative Project expansion and shows only non-removed
-Worktrees explicitly linked to those member Tasks or holding positively
-Task-scoped sessions, never all Worktrees in the Project. This layer reuses
-`WorktreeList`/`WorktreeRow`, with their PR/Integrated badges, Git signals and
-route highlight, but no creation actions. Only visible Worktrees join the
-browser's shared status-watch demand. Each host reports its own visible ids: an
-Initiative row and the Project tree each withdraw only their own report when
-folded away or unmounted, as when the top-level Projects group folds, leaving
-the other hosts' demand in place. A remembered Known coordinators fold precedes
-Projects, using recorded spawn/Workflow relationships and the server's Worktree
-ancestry projection; only verified roots appear, with missing session details
-stated rather than guessed. A session recorded as the Initiative's coordinator
-appears as itself. In-progress member Tasks appear within Worktrees, one as an
-inline link or several behind a disclosure. This context is not a required Task
-tier above sessions. Worktree Sessions expand separately from Tasks in the
-shared Tree, with five known rows initially and inline paging. Sessions without
-a Worktree appear directly under their member Project; ambiguous or unavailable
-placement stays in Other related sessions. Session scope comes from recorded
-Task context, bounded Task-start ids, Workflow roles and eligible owned
-descendants, never merely sharing a checkout or Project. Missing relationship
-coverage stays explicit. Session folds are remembered per Initiative/Worktree,
-preserve sibling Project folds, and add no lifecycle actions.
+When an Initiative detail read answers, the cache keeps the open page's graph
+read plus the six most recent idle reads. Closing or switching pages changes
+which read is protected without evicting any entry. Eviction on the next answer
+drops the cached data, revision and recency entry together.
 
 Tasks use one server-authoritative Backlog projection across the sidebar and
 full-page browser. A `tasks` topic subscription replaces browser-local cached
@@ -719,20 +679,19 @@ The button states what the click will do, and closing it returns to the
 cluster's single row. Listed that way, folded peers are ordinary rows of the
 browser: focusable, swipeable, and openable. When the coordinator's tree also
 holds settled peers, the open fold ends in a plain `ListExpansionRow` named
-"Settled", with its count and leading chevron. It shares the session rows'
-height and typography with Initiative Show more, rather than using a category
-band. Expanding it reveals only settled peers beneath that header, leaving the
-live peer rows unchanged. Peer and Task sub-task disclosures also put their
-chevrons before their labels. Settled peers stay on the Settled shelf (listed
-here under a prefixed row id, so the two rows never share one), offer no Settle,
-and count for nothing on the card. No other settled session listed in the tree
-offers a Settle either — a bridge kept by live work below it, a settled peer
-running again, or a settled role of a Workflow Run: it is already down, and the
-coordinator's (or the run's) own Settle is the one that reaches it. Those live
-rows still count on the card, though: in its total, and under running or jobs
-while they are busy. A session whose peers are ALL settled has no fold at all:
-the card is about live work, and that history is on the Settled shelf and in the
-session's own composer ledge.
+"Settled", with its count and leading chevron. It uses the session rows' height
+and typography rather than a category band. Expanding it reveals only settled
+peers beneath that header, leaving the live peer rows unchanged. Peer and Task
+sub-task disclosures also put their chevrons before their labels. Settled peers
+stay on the Settled shelf (listed here under a prefixed row id, so the two rows
+never share one), offer no Settle, and count for nothing on the card. No other
+settled session listed in the tree offers a Settle either — a bridge kept by
+live work below it, a settled peer running again, or a settled role of a
+Workflow Run: it is already down, and the coordinator's (or the run's) own
+Settle is the one that reaches it. Those live rows still count on the card,
+though: in its total, and under running or jobs while they are busy. A session
+whose peers are ALL settled has no fold at all: the card is about live work, and
+that history is on the Settled shelf and in the session's own composer ledge.
 
 A formal **Workflow Run** is one Sessions inbox item too
 ([Task-676](pa://task/676)). Every live run — active or paused — is a card of
@@ -749,8 +708,8 @@ right edge. The pause reason and next action are the card's spoken label. The
 item is named by the TASK the run works on, since a run has no title of its own;
 the Task's title is a best-effort join on the Backlog rows this tab already
 holds, so a browser that has none shows the id and the run is still complete. A
-visible Sessions browser therefore holds the `workflow` topic, and the
-`initiatives` topic for the Initiative items below — and no Tasks.
+visible Sessions browser therefore holds `workflow` for the run cards and
+`initiatives` for the session cards' markers. The browser does not hold `tasks`.
 
 Membership is STRUCTURAL: the ids on the run's recipe card projection, and
 nothing else. No rule here parses a session's title or looks for a role-like
@@ -841,12 +800,12 @@ resolves once against a page that does not have the element yet. The jump
 scrolls the card into view and focuses it, once per address, honouring reduced
 motion.
 
-Initiatives are not Sessions inbox items (`docs/initiatives.md`): the Projects
-section lists them, and their pages hold the map. A session card instead MARKS
-the Initiative it belongs to, leading its first row: the Initiative glyph, and
-for a session recorded as coordinating it (`coordinatorSessionIds`) a small bar
-of the Initiative's done/total progress beside it. A session started from one of
-its Tasks (`sessionIds`) gets the glyph alone. The role, name, progress and any
+Initiatives have their own index and detail pages (`docs/initiatives.md`) rather
+than items in the Sessions inbox. A session card instead MARKS the Initiative it
+belongs to, leading its first row: the Initiative glyph, and for a session
+recorded as coordinating it (`coordinatorSessionIds`) a small bar of the
+Initiative's done/total progress beside it. A session started from one of its
+Tasks (`sessionIds`) gets the glyph alone. The role, name, progress and any
 further Initiatives are the marker's tooltip and part of the card's spoken
 label; clicking the marker opens the Initiative's page. A session in several
 Initiatives is marked once, by the first recording it as coordinator, else the
@@ -866,33 +825,89 @@ keeps the position rather than finding the replacement at its default one.
 
 The browser lists what wants something from you, never a repository's whole open
 list (that is the Project page). A toolbar above it groups and filters, like the
-Tasks list: group by reason (the default), by project or by date of the last
-update; filter by project, by reason and by hiding drafts. The choices are
-browser-local preferences. The bar's `⋯` holds **Refresh**, with the shown
-answer's age as its hint (`docs/pull-requests.md`, The Pull Requests view); the
-detail page offers the same Refresh among its object actions. By reason, the
-groups are, in this order:
+Tasks list: group by turn (the default), by project or by date of the last
+update; filter by project, by the reasons a pull request is listed for (review
+requested, following, yours, assigned, team, cleanup) and by hiding drafts. The
+choices are browser-local preferences. The bar's `⋯` holds **Refresh**, with the
+shown answer's age as its hint (`docs/pull-requests.md`, The Pull Requests
+view); the detail page offers the same Refresh among its object actions. When
+automatic refresh is off, a refresh has failed, or there is no snapshot and
+nothing is running, the list and the detail page offer Refresh in place. The
+detail page owns the notice when both panes are visible. On a phone, the
+expanded dock owns it while it covers the page. An incomplete refresh keeps the
+rows already on screen and does not claim that a missing PR is gone. The
+separate cleanup list stays visible. On a cleanup report the Pull Requests
+browser owns the notice when visible; otherwise the report shows it, separate
+from the report's own evidence and Recheck.
 
-1. **Needs your review** — your review was requested. It leads because somebody
-   else is blocked on it, and a review request outranks your own authorship on
-   the same pull request.
-2. **Yours** — the ones you opened, with drafts marked rather than hidden.
-3. **Assigned to you** — you are an assignee.
-4. **Team review requests** — a team you are in was asked to review. It starts
-   folded: a CODEOWNERS rule can request a team on every pull request of a
-   repository.
-5. **Needs cleanup** — merged or closed, with a local worktree still holding the
-   head branch. The checkout is what is left to deal with, and it is what keeps
-   a finished pull request visible until it is gone.
+By turn, the groups answer "whose move is it", in this order:
+
+1. **Your turn** — a review to give or give again, an unseen reply to your
+   review or comment after it, or your own pull request needing feedback
+   addressed (a change request or unresolved threads), CI fixed or conflicts
+   resolved.
+2. **Their turn** — you requested changes on this head, or yours waits for
+   review.
+3. **Waiting on CI** — yours, and the running CI is all that blocks it.
+4. **Done for now** — you approved this exact head.
+5. **Other** — team-only requests, drafts, stale follows and anything the
+   evidence cannot decide. It starts folded and is never counted as yours.
+6. **Needs cleanup** — merged or closed, with a local worktree still holding the
+   head branch and not covered by an available cleanup row. A failed cleanup
+   read leaves the PR row available, even if the cached cleanup rows still show.
+
+The exact rules are the classifier's (`docs/pull-requests.md`).
 
 Every group is a `ListGroupSection` band: sticky, collapsible, its open state
 remembered for the tab. The same band divides Tasks Focus and the Backlog
 grouped by project, so a sidebar list is sectioned one way everywhere.
 
-Under them, **Idle worktrees** lists the checkouts nobody is working in that no
-pull-request row covers, each saying what retiring it would lose
-(`docs/worktree-ownership.md`). A row opens the worktree; the group's one bulk
-act retires only the ones with nothing unmerged, behind a confirmation.
+Under them, **Worktree cleanup** lists every spawned worktree as Ready, Blocked
+or Needs inspection, each with the cached fact that decided it
+(`docs/worktree-ownership.md`, The cleanup queue). The section stays below the
+PR groups in turn, project and date views; the toolbar's project and Cleanup
+reason filters apply to it. A covered terminal PR is folded by checkout id
+before PR counts are computed. An active PR is never folded. The report links to
+full PR identities in its evidence and to any additional terminal PRs from the
+shared inbox snapshot.
+
+Clicking, using Enter on the focusable row, or choosing **Inspect** opens
+`/pull-requests/cleanup/:id`, a report for the spawned checkout. ArrowUp and
+ArrowDown move across visible PR and cleanup rows from the row or its action.
+The row is selected while the report is open. The report is an object screen on
+a phone, with Back to the Pull Requests index; browser history and reload
+preserve the checkout id.
+
+The report leads with **What would be lost?** and **Where is the work
+preserved?**, followed by use and blockers before the detailed evidence. A clean
+file scan does not downplay branch deletion when commits have no verified copy.
+The lead names the ref or merge that was verified, distinguishes local from
+network copies, and keeps files and notes at risk visible even when the branch
+is preserved. The queue's advisory state is separate. The page labels the check
+time and offers **Recheck**; a same-checkout refresh retains earlier evidence
+with a warning and a different id gets a placeholder. **Open worktree** is
+secondary. **Remove worktree…** is on the report, by the list of consequences,
+and uses the existing verified worktree removal dialog. Stale or failed evidence
+cannot offer removal from the report until rechecked. The queue row has no
+destructive action. There is no bulk action.
+
+**Ask AI to assess** sits below the factual lead. **Edit question** focuses the
+editor without submitting; only **Run assessment** or **Retry assessment** sends
+it. The answer shows the question, what the stored records support about work
+completion, and the checkout check's separate limits. It never enters the
+factual verdict or removal dialog. The browser counts 60 seconds from the start
+of the report request, including transit and sleep. It uses local elapsed and
+wall-clock intervals, not the server's displayed timestamp. A forward clock jump
+can expire the report early; a backward jump never gives time back. The page
+rechecks on resume, visibility, focus and `pageshow`, before opening or
+submitting removal (including a retry), and before AI actions and accepting
+answers. Expiry requires an explicit **Recheck**. The removal dialog still
+verifies the checkout on the server.
+
+When only the clock expires, an answer already received stays readable with an
+outdated warning and no rerun. The page drops late answers. Recheck, navigation,
+removal or a known change in the checkout or tip clears the advice. A provider
+or model failure does not replace the report.
 
 Within a group the most recently updated is first, an unknown `updatedAt` sorts
 LAST rather than first, and the tie-break is the row's identity — project,
@@ -904,31 +919,44 @@ worktree publishing to a `pushurl` fork). Addressing on project and number would
 give two rows one URL, highlight both, and open whichever came first.
 
 A row is a `common/ListRow`, shared with the attention inbox, using three rows:
-the project, the author when it is not you, and the head branch, with the age
-closing the line; `#number` and the title under the state glyph; then the
-signals. The signals lead with WHY it is yours — **review**, **mine**,
-**assigned**, **team**, each with its group's icon — then merged or closed,
-draft, conflicts and an open review, with the local-checkout mark and CI closing
-the line on the right. When the line is too narrow every signal drops its words
-and keeps its icon before any signal is dropped. The whole vocabulary
-distinguishes UNKNOWN from a negative answer, because absence on the wire means
-the provider was not reached: an unread CI reads as unknown, never as passing,
-and an unread review as unknown, never as agreement. Threads are only counted
-when the provider actually counted them.
+the project and the author ("you" for your own), with the age closing the line;
+`#number` and the title under the state glyph; then ONE line saying whose turn
+it is and why, an actionable blocker (failing CI, conflicts) as one compact
+chip, and exactly one action: **View reply** / **View comment** (a link opening
+the first unseen reply in a new tab, which marks every listed unseen reply of
+that kind read) where somebody answered you — **Open on GitHub** (the pull
+request's page, marking nothing) when only replies over the cap are unread —
+**Review** (or **Open review** once its draft is staged) where a review is yours
+to give, otherwise **Open**. A Start review job for the row's current head takes
+over the line and that one action through the same pure source
+(`pullRequestRow`), ahead of a reply: its stage with a busy icon and **Open**
+while in flight, "Review session started" with **Open review** (that session),
+or "Review failed · reason" with **Retry**, or the turn's own action where a
+retry cannot help. It never adds a chip or moves the row to another group, and a
+job for an older head, or any job on a Needs cleanup row, says nothing
+(`docs/pull-requests.md`). Since the row holds a control it is a focusable group
+rather than a button: it is a tab stop of its own and Enter on it opens the
+detail page, and ArrowUp/ArrowDown move between rows from the row or from its
+action. The branch, the local checkout, the other reasons and routine CI live on
+the detail page, so the row reads the same at a 320 px rail and a 390 px phone
+instead of compacting into unlabeled icons. The line distinguishes UNKNOWN from
+a negative answer, because absence on the wire means the provider was not
+reached: an unread review reads as unknown and files under Other, never as done.
 
 One pull request opens at
 `/pull-requests/:projectId/:provider/:repositoryKey/:number` — the detail page.
 The repository key (`owner/repo`) is ONE percent-encoded segment, because it is
 a single opaque identifier rather than two path components, and a provider this
-build does not have is rejected rather than parsed. It states the provider's
-answer (checks, review, mergeability, the exact head) and the local objects the
-pull request is joined to: the worktree with its dirt and drift and a link into
-its changes, the sessions — each in its whole spawn tree, so the coordinator and
-the peers beside a linked session show too — and the linked Tasks. Below those
-it renders the conversation read (`docs/pull-requests.md`): the description, the
-individual checks, the timeline of comments and reviews, and the review threads,
-each block with its own load state. A `mergeable: null` is the provider still
-computing and says so; it is never rendered as a conflict.
+build does not have is rejected rather than parsed. Its first line is the row's
+whose-turn line. It states the provider's answer (checks, review, mergeability,
+the exact head) and the local objects the pull request is joined to: the
+worktree with its dirt and drift and a link into its changes, the sessions —
+each in its whole spawn tree, so the coordinator and the peers beside a linked
+session show too — and the linked Tasks. Below those it renders the conversation
+read (`docs/pull-requests.md`): the description, the individual checks, the
+timeline of comments and reviews, and the review threads, each block with its
+own load state. A `mergeable: null` is the provider still computing and says so;
+it is never rendered as a conflict.
 
 The joins keep four answers apart, because the ids are authoritative and the
 lists that resolve them are not. No ids is the only "none" the page may claim —
@@ -946,15 +974,16 @@ The pull request's ACTS are the object panel's, in the one Actions list every
 object type has (Object panel below; `docs/pull-requests.md` owns each contract,
 including the endpoints and the shared seams): on a wide layout the page
 header's `…` menu, on a phone the object dock. In order: **Start session in
-worktree**, **Review in a session**, **Create worktree** (**Update worktree**
-once one exists), **Merge & clean up…** (**Clean up…** for a terminal pull
-request), and **Open on GitHub/Forgejo**. The page draws no action bar, but it
-offers the same acts where their subject is: Create worktree beside the
-worktree, Start session and Review in a session beside the sessions, Merge &
-clean up under the description, Clean up in a note on a terminal pull request
-whose checkout remains, and a plain link to the provider in the title's line.
-One `PullRequestActionsProvider` owns those flows for the routed pull request,
-so the page and the panel share one busy state and one merge dialog.
+worktree**, **Start review**, **Customize review…**, **Create worktree**
+(**Update worktree** once one exists), **Merge & clean up…** (**Clean up…** for
+a terminal pull request), and **Open on GitHub/Forgejo**. The page draws no
+action bar, but it offers the same acts where their subject is: Create worktree
+beside the worktree, Start session, Start review and Customize… beside the
+sessions (with the Start review job's line under them), Merge & clean up under
+the description, Clean up in a note on a terminal pull request whose checkout
+remains, and a plain link to the provider in the title's line. One
+`PullRequestActionsProvider` owns those flows for the routed pull request, so
+the page and the panel share one busy state and one merge dialog.
 
 Start session in worktree is the primary action — the one the wide header and
 the dock's action row draw in the primary slot — but only once a local worktree
@@ -1043,20 +1072,19 @@ icon alone; at every width its accessible label and tooltip name the instant
 with its zone and the Schedule. Both read the shell's Schedules state; neither
 adds to the session list items.
 
-Watches (`docs/watches.md` owns the contract) belong to this section the way
-Initiatives belong to Projects. The browser's first row, **All Watches**, opens
-`/watches` and carries the current count and a warning marker when one needs
-attention; the Schedules page header has a **Watches** link, which is how a
-phone reaches it. `/watches` is the Watches page and `/watches/:id` one Watch's
-detail. Neither is a section index route: on a phone each is an object screen
-whose Back returns to `/schedules`, and the index, which inspects nothing,
-suppresses the dock and carries Back in its header. The session inspector's
-**Watches** section keeps compact rows and creation, its names linking to the
-detail. The session header's Watch chip links to the session's one active Watch,
-or to the page when there are several; it shows the count from `md` up and the
-icon alone on a phone. All three read the shell's `watches` topic state. Writes
-are tracked per control key, and each surface claims only keys it sent while on
-screen, as above.
+Watches (`docs/watches.md` owns the contract) belong to Schedules. The browser's
+first row, **All Watches**, opens `/watches` and carries the current count and a
+warning marker when one needs attention; the Schedules page header has a
+**Watches** link, which is how a phone reaches it. `/watches` is the Watches
+page and `/watches/:id` one Watch's detail. Neither is a section index route: on
+a phone each is an object screen whose Back returns to `/schedules`, and the
+index, which inspects nothing, suppresses the dock and carries Back in its
+header. The session inspector's **Watches** section keeps compact rows and
+creation, its names linking to the detail. The session header's Watch chip links
+to the session's one active Watch, or to the page when there are several; it
+shows the count from `md` up and the icon alone on a phone. All three read the
+shell's `watches` topic state. Writes are tracked per control key, and each
+surface claims only keys it sent while on screen, as above.
 
 ## Navigation Rules
 
@@ -1256,8 +1284,7 @@ the panel (on a phone, the dock's row and sheet), in an action scope of their
 own, so the Initiative's page header never offers to start, archive or delete a
 Task. Selecting is the user asking to see it, so it opens the panel; navigation
 still never closes it. With nothing selected, the panel summarizes the
-Initiative and offers no Initiative action: agents manage Initiatives, and the
-user's one write, Settle, belongs to its inbox card.
+Initiative and offers no Initiative action. Agents manage Initiatives.
 
 On wide layouts, object-aware secondary actions (archive, delete, rename, and
 similar) live in the `…` menu on every main-page header; the primary action
@@ -1364,27 +1391,29 @@ still be moved.
   its folded slots one drag up. Nothing competes with it there, since the
   composer only exists on session routes.
 - An **object screen** is any other route: the main pane fills the viewport and
-  carries a **back** control. Its own header is not automatic: on a phone a
-  surface earns one only if it says something the content does not. Identity
-  that the screen already makes obvious, and metadata about an object that does
-  not exist yet, cost a row that a phone would rather spend on content — the
-  new-session screen therefore has no header at all, since it is visibly a new
-  session and back sits in the dock's row. It earns one the moment the first
-  prompt is sent: the screen is then a session being created, and the row states
-  the identity that prompt is going to (see `loading-states.md`, the optimistic
-  session shell) rather than metadata about nothing. Where a header earns its
-  place it is ONE compact row of identity: a session keeps its title, because a
-  transcript never states it, and drops the subtitle (those counts are in the
-  dock sheet's own sections, with the lists). A control that belongs to the
-  identity itself rather than beside it can ride ON the glyph — copying the
-  IDENTIFIER, which is what names the object to a human: the session id, a
-  Task's `Task-123`, a Project's key. That row states the identifier rather than
-  restating the body, and which one that is decides where editing lives: a
-  Task's long title moved out of the row into the page (with the rename pencil
-  beside it), while a Project's short name stays in the row behind its key
-  (`PD - Pandeck`), appears nowhere else, and is renamed from the row itself.
-  Wide layouts keep their taller headers; there is room, and that row also
-  carries the controls the dock takes over on a phone.
+  carries a **back** control: up to the selected section's list, drawn as a
+  panel glyph (`PanelLeft`) rather than an arrow, because on a phone that list
+  IS the left panel and an arrow would promise the history step the edge pull
+  takes. Its own header is not automatic: on a phone a surface earns one only if
+  it says something the content does not. Identity that the screen already makes
+  obvious, and metadata about an object that does not exist yet, cost a row that
+  a phone would rather spend on content — the new-session screen therefore has
+  no header at all, since it is visibly a new session and back sits in the
+  dock's row. It earns one the moment the first prompt is sent: the screen is
+  then a session being created, and the row states the identity that prompt is
+  going to (see `loading-states.md`, the optimistic session shell) rather than
+  metadata about nothing. Where a header earns its place it is ONE compact row
+  of identity: a session keeps its title, because a transcript never states it,
+  and drops the subtitle (those counts are in the dock sheet's own sections,
+  with the lists). A control that belongs to the identity itself rather than
+  beside it can ride ON the glyph — copying the IDENTIFIER, which is what names
+  the object to a human: the session id, a Task's `Task-123`, a Project's key.
+  That row states the identifier rather than restating the body, and which one
+  that is decides where editing lives: a Task's long title moved out of the row
+  into the page (with the rename pencil beside it), while a Project's short name
+  stays in the row behind its key (`PD - Pandeck`), appears nowhere else, and is
+  renamed from the row itself. Wide layouts keep their taller headers; there is
+  room, and that row also carries the controls the dock takes over on a phone.
 - The session page header uses that same compact identity row on every viewport:
   its glyph copies the session id, its title names the transcript, and
   Tasks/Tools metadata stays in the right panel where it has room. Wide layouts
@@ -1467,21 +1496,32 @@ still be moved.
   The session row's Send/Stop is the single exception, and it earns the filled
   treatment by not being an object action at all: it is the composer's primary
   action, wearing the composer's own tone in the composer's own place.
-- Screen edges belong to whoever owns the back gesture there, and in a browser
-  that is never us: iOS drives back/forward from both edges even in a Home
-  Screen app. In the native shell it is us — WKWebView's own back/forward
-  gestures are off, and unsupported on iOS anyway — so exactly one app gesture
-  lives on the leading edge there, and it is BACK (below). The trailing edge
-  stays untouched, and away from the edges the main pane keeps no global pan of
-  its own (horizontally scrolling regions, diff gutters and the touch
-  text-selection flow already own touch there).
-- **Edge-swipe back** is another rendering of the screen's Back action, not a
-  separate navigation rule. Object screens go to the selected section index.
-  Document screens traverse one app-owned history entry and keep the leaving
-  screen off-canvas until `popstate` lands; a deep-linked document invokes its
-  Close fallback. It arms only where the app owns the edge
-  (`lib/nativeShell.ts`), only in mobile layout, and only where Back or a
-  document Close fallback is available.
+- Screen edges belong to whoever owns the history gestures there, and in a
+  browser that is never us: iOS drives back/forward from both edges even in a
+  Home Screen app. In the native shell it is us — WKWebView's own back/forward
+  gestures are off, and unsupported on iOS anyway — so the shell gives the edges
+  the same meaning the browser would: the leading edge is history BACK, the
+  trailing edge history FORWARD (below). Away from the edges the main pane keeps
+  no global pan of its own (horizontally scrolling regions, diff gutters and the
+  touch text-selection flow already own touch there).
+- **Edge-swipe history** retraces steps; the back control addresses a place. The
+  two agree when you came from the list and differ once you follow links between
+  objects, which is when you want both. Each edge arms only when it has
+  somewhere to go, only where the app owns the edges (`lib/nativeShell.ts`), and
+  only in mobile layout. Back with no app history behind it (a deep link, a
+  notification tap, a cold launch) still leaves an object screen: a document by
+  its own Close, anything else for the selected section's list, PUSHED so the
+  list can hand the screen back. A list screen with nothing behind it arms no
+  Back, and Forward with nothing ahead leaves its edge alone — with one
+  exception. The list is the leftmost screen, and its Back button (like that
+  fallback) pushes the list over the object rather than stepping back to it, so
+  the object you left lies BEHIND the list, not ahead of it. With nothing ahead
+  and an object screen behind, the list's trailing edge returns to that object
+  (one step back, the transcript or page where you left it), and its leading
+  edge, which would only reach the same entry, stays unarmed. The browser screen
+  is a screen like any other here, not a panel stacked over one, so the gesture
+  drags it. The rules are `lib/historyEdgeSwipe.ts`, and the leaving screen
+  stays off-canvas until a traversal's `popstate` lands.
 - Nothing stacked over the screen may be dragged out from under: a modal sheet,
   dialog or popover owns the finger that touches it, and its own dismissal is
   what a gesture there would have to mean. That is settled STRUCTURALLY, not by
@@ -1492,37 +1532,41 @@ still be moved.
   event tree — portals travel up THAT one), or it is `position: fixed`, which is
   what makes it a layer rather than page content; a touch under either never
   starts the gesture.
-- The gesture drags the whole shell aside and reveals the destination beneath
-  it, parallaxed in from the left: the browser is the left panel's own content,
+- The gesture drags the whole shell aside. When Back provably lands on the
+  selected section's list — the href `lib/historyNav.ts` recorded for the entry
+  behind matches its path, or the no-history fallback goes there — that list is
+  revealed beneath, parallaxed in from the left: the left panel's own content,
   mounted for the gesture and drawn under the leaving screen, so the pull is a
-  stack being popped rather than a screen sliding over a blank background. It
-  follows the finger 1:1, resists near the far edge, and a release either
-  commits (a third of the width crossed, or a flick that says the direction) or
-  springs home — TOUCH only, and the navigation fires when the screen has
-  FINISHED leaving, in the same batch that drops the transform, so the
-  destination is never seen sliding out. The pull is aimed ONCE: a touch in the
-  strip that leans rightward is taken from the scroller under it — the page
-  stops scrolling for that finger — and from then on the gesture is judged on
-  the horizontal alone, however far the thumb arcs. Asking a thumb to hold a
-  direction for the length of a screen is what makes an edge gesture feel
-  unhittable, and the yield cone is there for the touch that has not been taken
-  yet, not for the one already following. The math is
-  `components/shell/edgeSwipe.ts`, on the same rule as the row swipe below:
-  thresholds belong in a tested module, not in a component tuned by feel.
+  stack being popped. Every other destination, and every Forward, slides over a
+  plain backdrop carrying the direction's chevron: the shell never draws a page
+  it is not going to, and it cannot draw an arbitrary history entry. It follows
+  the finger 1:1, resists near the far edge, and a release either commits (a
+  third of the width crossed, or a flick that says the direction) or springs
+  home — TOUCH only, and the navigation fires when the screen has FINISHED
+  leaving, in the same batch that drops the transform, so the destination is
+  never seen sliding out. The pull is aimed ONCE: a touch in the strip that
+  leans inward is taken from the scroller under it — the page stops scrolling
+  for that finger — and from then on the gesture is judged on the horizontal
+  alone, however far the thumb arcs. Asking a thumb to hold a direction for the
+  length of a screen is what makes an edge gesture feel unhittable, and the
+  yield cone is there for the touch that has not been taken yet, not for the one
+  already following. The math is `components/shell/edgeSwipe.ts`, on the same
+  rule as the row swipe below: thresholds belong in a tested module, not in a
+  component tuned by feel.
 - A LIST ROW may carry one swipe action PER SIDE (`components/common/SwipeRow`),
   and it obeys the edge rule above rather than being an exception to it: a touch
   starting within `SWIPE_EDGE_GUARD_PX` of either edge belongs to the edge's
-  owner — the browser's gesture, or the shell's back — and never becomes a row
-  swipe. That guard is load-bearing now rather than courteous: a row's rightward
-  swipe is the edge gesture's own direction, so it is the only thing keeping one
-  finger from arming both, and it is therefore WIDER than `EDGE_SWIPE_ZONE_PX`
-  (asserted in `swipeGesture.test.ts`, since the two are separate modules and
-  neither would notice the other moving). The rest of the shape is fixed so rows
-  cannot each invent one — TOUCH only (a mouse keeps the row's click and its
-  drag-to-reorder), only a MOSTLY vertical drag that the row has not claimed
-  goes back to the scroller, and the row springs back below the commit
-  threshold. The math is `lib/swipeGesture.ts` — thresholds belong in a tested
-  module, not in a component tuned by feel.
+  owner — the browser's gestures, or the shell's — and never becomes a row
+  swipe. That guard is load-bearing rather than courteous: a row swipe in either
+  direction is one of the edge gestures' own directions, so it is the only thing
+  keeping one finger from arming both, and it is therefore WIDER than
+  `EDGE_SWIPE_ZONE_PX` (asserted in `swipeGesture.test.ts`, since the two are
+  separate modules and neither would notice the other moving). The rest of the
+  shape is fixed so rows cannot each invent one — TOUCH only (a mouse keeps the
+  row's click and its drag-to-reorder), only a MOSTLY vertical drag that the row
+  has not claimed goes back to the scroller, and the row springs back below the
+  commit threshold. The math is `lib/swipeGesture.ts` — thresholds belong in a
+  tested module, not in a component tuned by feel.
 - A row with two actions settles its DIRECTION once, at the engage, and the
   travel is clamped to it: dragging back through the start point springs the row
   home rather than opening the other side. One gesture means one thing, and the

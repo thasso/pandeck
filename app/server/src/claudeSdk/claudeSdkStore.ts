@@ -31,10 +31,12 @@ import type { UsageCounters } from "../db/sessionEngineBinding.ts";
 import { sourceRequiresEnterprise } from "../sessionEnterprise.ts";
 import {
   type CheckedCheckout,
+  CheckoutEdgeChangedError,
   withCheckedCheckout,
   worktreeCwdForSession,
 } from "../worktrees/sessionCwd.ts";
 import {
+  claudeForkSourceStore,
   claudeProfileSessionStore,
   removeClaudeSessionFromAllProfiles,
 } from "./profileSessionStore.ts";
@@ -425,6 +427,7 @@ class ClaudeSdkSessionStore {
       // The in_worktree edge is the durable cwd source of truth; the persisted
       // record cwd and the caller's cwd are fallbacks (e.g. pre-link creation).
       ...(cwdValue !== undefined ? { cwd: cwdValue } : {}),
+      ...(record?.cwd === CWD ? { persistCwd: true } : {}),
       ...(credentialProfileId !== undefined ? { credentialProfileId } : {}),
       ...(record?.usage !== undefined ? { usage: record?.usage } : {}),
     });
@@ -487,6 +490,10 @@ class ClaudeSdkSessionStore {
       anchor: string;
       keepThroughEntryId: string;
       forkOrigin: SessionForkOrigin;
+      /** The owner's captured edge. Present `undefined` expects no edge. */
+      expectedWorktreeId?: string | undefined;
+      /** The parent checkout was removed, so the child starts in the app CWD. */
+      unlinked?: boolean;
       /**
        * The Claude engine binding to cut, for a session that switched
        * engines: its native session, account, model and effort, in place of
@@ -548,26 +555,28 @@ class ClaudeSdkSessionStore {
     const inheritedAgent = sessionAgent(sourceId);
     ensureEnterpriseAccount();
 
+    // The child's cwd also sets its native destination project key. The
+    // parent's transcript can live under a different key in this profile.
+    const cwd = await withCheckedCheckout(sourceId, undefined, (checked) => {
+      if (
+        "expectedWorktreeId" in opts &&
+        checked.worktreeId !== opts.expectedWorktreeId
+      )
+        throw new CheckoutEdgeChangedError();
+      return (
+        worktreeCwdForSession(sourceId, checked) ??
+        (opts.unlinked ? CWD : (source?.cwd ?? record.cwd ?? CWD))
+      );
+    });
     const seam = await this.seam();
     if (!seam.forkSession)
       throw new Error(
         "Cannot fork: the Claude SDK build cannot branch sessions.",
       );
-    // The project dir keys the native transcript's location, so resolve the
-    // session's EFFECTIVE cwd exactly as `acquire` does — the worktree EDGE
-    // first, because a session linked or handed off after creation carries a
-    // stale cwd both in its record and on its live instance. From the fork's
-    // own check of that edge, read in the continuation that compared it.
-    const cwd = await withCheckedCheckout(
-      sourceId,
-      undefined,
-      (checked) =>
-        worktreeCwdForSession(sourceId, checked) ??
-        source?.cwd ??
-        record.cwd ??
-        CWD,
+    const store = claudeForkSourceStore(
+      credentialProfileId,
+      record.providerSessionId,
     );
-    const store = claudeProfileSessionStore(credentialProfileId);
     // Validate OUR side of the cut before the provider's, because the provider's
     // is not undoable: a native fork that no session ends up referencing is an
     // orphan transcript, and PA pinned retention to a decade, so nothing would
@@ -581,10 +590,8 @@ class ClaudeSdkSessionStore {
     const forked = await seam.forkSession(record.providerSessionId, {
       upToMessageId: opts.anchor,
       dir: cwd,
-      // Bind the cut to the session's OWN credential profile: a named profile
-      // keeps its transcripts under its private CLAUDE_CONFIG_DIR, which this
-      // in-process call would otherwise never look in (`dir` only selects the
-      // project key inside a root).
+      // Resolve the source only within the cut's bound credential profile.
+      // The SDK's destination key still controls append and compensation.
       sessionStore: store,
     });
 
@@ -636,6 +643,8 @@ class ClaudeSdkSessionStore {
           ? { additionalSystemPrompt: record.additionalSystemPrompt }
           : {}),
         cwd,
+        // Unlike a default cwd, this is the native destination of the cut.
+        ...(opts.unlinked ? { persistCwd: true } : {}),
         ...(credentialProfileId !== undefined ? { credentialProfileId } : {}),
       });
       session.onChange = () => {

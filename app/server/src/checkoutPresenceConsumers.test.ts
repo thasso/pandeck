@@ -230,6 +230,11 @@ function spawnedRow(present: boolean): { id: string; path: string } {
 type Persona = "developer" | "workflow-coordinator";
 
 /** A session row linked to `worktreeId`; answers its id. */
+/**
+ * A session linked to `worktreeId`. A removed row admits no new link
+ * (`admitWorktreeHolder`), so a test of a removed row links first, then
+ * removes it, as a real removal leaves the edge.
+ */
 function session(
   worktreeId?: string,
   agentType: Persona = "developer",
@@ -524,8 +529,8 @@ describe("run start decides from its own check (AC5)", () => {
 
   test("door: a removed row refuses before the lease, with no Worker request", async () => {
     const row = spawnedRow(true);
-    markWorktreeRemovedForTests(row.id);
     const id = session(row.id);
+    markWorktreeRemovedForTests(row.id);
     const served = recordServedForTests([FILE_METHODS.exists]);
     const run = door(id);
     const error = errorOf(await settle(run.run()));
@@ -566,15 +571,16 @@ describe("run start decides from its own check (AC5)", () => {
 
   test("provider turn: a removed row refuses before the lease", async () => {
     const row = spawnedRow(true);
+    const id = session(row.id);
     markWorktreeRemovedForTests(row.id);
-    const error = errorOf(await settle(providerTurn(session(row.id))));
+    const error = errorOf(await settle(providerTurn(id)));
     assert.equal((error as Error).message, WORKTREE_MISSING_BLOCKED_REASON);
   });
 
   test("recovery: admission refuses a removed row synchronously; the continuation decides presence", async () => {
     const removed = spawnedRow(true);
-    markWorktreeRemovedForTests(removed.id);
     const removedSession = session(removed.id);
+    markWorktreeRemovedForTests(removed.id);
     const removedRecovery = await recoveryOf(removedSession);
     assert.throws(() => removedRecovery.admit(), {
       message: WORKTREE_MISSING_BLOCKED_REASON,
@@ -593,8 +599,8 @@ describe("run start decides from its own check (AC5)", () => {
 
   test("coordinators: a removed row passes door, provider turn and recovery", async () => {
     const row = spawnedRow(true);
-    markWorktreeRemovedForTests(row.id);
     const id = session(row.id, "workflow-coordinator");
+    markWorktreeRemovedForTests(row.id);
     const run = door(id, "workflow-coordinator");
     await run.run();
     assert.deepEqual(run.calls, [{ kind: "prompt", id }]);
@@ -1764,8 +1770,8 @@ describe("run start: admission ownership and recovery continuations (AC5)", () =
 
   test("coordinators: a removed row and a Worker outage run the recovery continuation, with no files.exists served", async () => {
     const removed = spawnedRow(true);
-    markWorktreeRemovedForTests(removed.id);
     const removedId = session(removed.id, "workflow-coordinator");
+    markWorktreeRemovedForTests(removed.id);
     const removedRecovery = await recoveryRun(
       removedId,
       "workflow-coordinator",

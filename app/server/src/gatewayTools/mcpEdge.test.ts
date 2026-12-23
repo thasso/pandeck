@@ -30,7 +30,6 @@ import {
   statSync,
 } from "node:fs";
 import http from "node:http";
-import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -103,11 +102,12 @@ import {
   FAKE_GOOGLE_SUB,
   startGoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
 
 const realFetch = globalThis.fetch;
-const relayRoot = mkdtempSync(join(tmpdir(), "mcp-edge-"));
+const relayRoot = makeShortSocketDir();
 const open: { close(): unknown }[] = [];
 
 const A_TOKEN = "FAKE-ATL-TOKEN-A-SENTINEL";
@@ -423,10 +423,11 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
   // The downloads are listed with their `/mcp` form (Task-1441 P7b,
-  // Task-1566 github_download_file, Task-1576 google_drive_download);
-  // Google's five reads (Task-1574) and the Gmail archive (Task-1576);
-  // GitHub's notifications and /mcp-only ref checks (Task-1551 B1).
-  assert.equal(tools.length, 34);
+  // Task-1566 github_download_file, Task-1576 google_drive_download,
+  // Task-1704 jira_download_attachment); Google's five reads (Task-1574) and
+  // the Gmail archive (Task-1576); GitHub's notifications and /mcp-only ref
+  // checks (Task-1551 B1).
+  assert.equal(tools.length, 35);
   // Every tool but the write tools (Task-1463, Task-1576) is read-only.
   const writes = new Set([
     "jira_mutate_issue",
@@ -443,7 +444,7 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   assert.deepEqual(
     (lookup.inputSchema.properties as Record<string, { enum?: string[] }>).kind!
       .enum,
-    ["fields", "projects", "users", "issueLinkTypes", "sprints"],
+    ["fields", "projects", "users", "issueLinkTypes", "sprints", "attachments"],
   );
   onIssue = (url) =>
     Promise.resolve(
@@ -493,6 +494,7 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "jira_get_issue",
       "jira_search_issues",
       "jira_lookup",
+      "jira_download_attachment",
       "confluence_search",
       "confluence_get_page",
       "confluence_lookup",
@@ -612,6 +614,22 @@ test("Task-1551: a tool A turned off for /mcp is gone from A's tools/list and re
   });
   assert.equal(viaLink.ok, true);
   assert.equal(outbound.at(-1)!.url.host, A_SITE);
+});
+
+test("Coder workspace management is not listed or callable over edge /mcp", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const client = await mcpClient(a1.url, tokens.a1);
+  const tools = (await client.listTools()).tools;
+  assert.ok(tools.some(({ name }) => name === "jira_get_issue"));
+  assert.ok(tools.every(({ name }) => !name.startsWith("coder_")));
+  const readCount = e.seams.signals.length;
+  const refused = await client.callTool({
+    name: "coder_workspace_manage",
+    arguments: { operation: "delete" },
+  });
+  assert.equal(refused.isError, true);
+  assert.equal(e.seams.signals.length, readCount);
+  assert.equal(outbound.length, 0);
 });
 
 test("a userId in an integration payload is ignored: only the client's user is touched", async () => {
@@ -1017,7 +1035,7 @@ test("an OAuth record connected in a vault process reaches Jira with Bearer thro
   assert.equal(rejected.isError, true);
   assert.equal(
     textOf(rejected),
-    "Atlassian rejected the credential; reconnect Jira on the gateway's page.",
+    "Atlassian rejected the refresh; use Sign in with Atlassian on the gateway's page.",
   );
   assert.equal(outbound.length, 0);
   assert.deepEqual(await linkA.status(), {

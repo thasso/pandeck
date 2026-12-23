@@ -36,6 +36,7 @@ const { hub } = await import("./hub.ts");
 const { piStore } = await import("./piSdk/piStore.ts");
 const { ClaudeSdkSession } = await import("./test/claudeSdkSession.ts");
 const { sessionStore } = await import("./db/sessionStore.ts");
+const { sessionRuntime } = await import("./session/runtimeInstance.ts");
 
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 afterEach(() => vi.restoreAllMocks());
@@ -251,6 +252,44 @@ describe("session view requests", () => {
       message: "That timeline block is no longer available.",
     });
   });
+
+  test.each(["unavailable", "error"] as const)(
+    "a card payload read sends only its correlated %s failure",
+    async (reason) => {
+      const sent: ServerMessage[] = [];
+      const connection = new Connection(fakeSocket(sent));
+      controlledAcquisitions();
+      void connection.handle({ type: "loadSession", id: A });
+      await settle();
+      expect(snapshots(sent)).toEqual([A]);
+      if (reason === "error") {
+        vi.spyOn(sessionRuntime, "loadTimelineBlock").mockImplementation(() => {
+          throw new Error("Synthetic read failure");
+        });
+      }
+      sent.length = 0;
+      await connection.handle({
+        type: "loadTimelineBlock",
+        entryId: "no-such-entry",
+        blockIndex: 0,
+        kind: "toolCardPayload",
+      });
+      expect(sent).toEqual([
+        {
+          type: "timelineBlockFailed",
+          sessionId: A,
+          entryId: "no-such-entry",
+          blockIndex: 0,
+          kind: "toolCardPayload",
+          reason,
+          message:
+            reason === "unavailable"
+              ? "That timeline block is no longer available."
+              : "Synthetic read failure",
+        },
+      ]);
+    },
+  );
 
   test("a load that arrives after the socket closed attaches nothing", async () => {
     const sent: ServerMessage[] = [];

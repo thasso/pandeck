@@ -10,7 +10,7 @@
  * @useWhen Rendered by `ApprovalCard` for `body.kind === "jiraIssue"`.
  */
 import { useState } from "react";
-import { ExternalLink, Eye } from "lucide-react";
+import { ExternalLink, Eye, Paperclip } from "lucide-react";
 import type {
   ApprovalCard,
   JiraIssueApprovalBody as JiraIssueApprovalBodyData,
@@ -27,6 +27,7 @@ import {
 } from "./ProposalText.tsx";
 import { Badge } from "@/components/ui/badge";
 import { formatPropertyDate, parsePropertyDate } from "../lib/propertyDates.ts";
+import { formatFileSize } from "../lib/servedFiles.ts";
 import {
   watchReplySeed,
   type WatchRepliesOffer,
@@ -50,10 +51,10 @@ export function JiraIssueApprovalBody({
   watchReplies?: WatchRepliesOffer | undefined;
 }) {
   return (
-    <ul className="flex flex-col gap-2">
+    <ul className="flex flex-col divide-y divide-border">
       {/* Proposals and their results keep row order; clientId is just a label. */}
       {body.items.map((item, i) => (
-        <li key={i}>
+        <li key={i} className="py-2.5 first:pt-0 last:pb-0">
           {item.operation === "create" ? (
             <CreateItem item={item} onDecide={onDecide} />
           ) : item.operation === "comment" ? (
@@ -71,6 +72,8 @@ export function JiraIssueApprovalBody({
             <RankItem item={item} />
           ) : item.operation === "sprint" ? (
             <SprintItem item={item} />
+          ) : item.operation === "uploadAttachment" ? (
+            <UploadItem item={item} />
           ) : (
             <EditItem item={item} />
           )}
@@ -87,6 +90,7 @@ function outcomeLabel(item: JiraItem): string {
   if (item.operation === "comment") return "commented";
   if (item.operation === "rank") return "reordered";
   if (item.operation === "sprint") return "sprint updated";
+  if (item.operation === "uploadAttachment") return "attached";
   return "updated";
 }
 
@@ -151,6 +155,131 @@ function IssueKind({ item }: { item: JiraItem }) {
 /** How an absent value reads: the write still happens, so the row still shows. */
 const EMPTY_VALUE = "—";
 
+/** A full-month or full-quarter span reads as `Oct 2026` or `Q1 2027`. */
+const MONTH_YEAR = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  year: "numeric",
+});
+const DAY_MONTH_YEAR = new Intl.DateTimeFormat(undefined, {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function isoDay(value: unknown): Date | null {
+  const match = typeof value === "string" ? ISO_DAY.exec(value) : null;
+  if (!match) return null;
+  const [year, month, day] = [match[1], match[2], match[3]].map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  const date = new Date(year, month - 1, day);
+  // `2027-02-31` would roll into March; only a real day is a range end.
+  return date.getMonth() === month - 1 && date.getDate() === day ? date : null;
+}
+
+/**
+ * A date-range field value (Product Discovery stores intervals as the JSON
+ * text `{"start":"2026-10-01","end":"2026-10-31"}`) as a person states it:
+ * `Q1 2027`, `Oct 2026`, `Oct 2026 – Dec 2026` or `3 Oct 2026 – 9 Oct 2026`.
+ * Null when the text is anything else, an object with more keys included:
+ * every shape it returns names exactly one range, so nothing is hidden.
+ */
+function dateRangeText(text: string): string | null {
+  if (!text.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const keys = Object.keys(parsed).sort().join(",");
+  if (keys !== "end,start") return null;
+  const { start: rawStart, end: rawEnd } = parsed as Record<string, unknown>;
+  const start = isoDay(rawStart);
+  const end = isoDay(rawEnd);
+  if (!start || !end || end < start) return null;
+  const afterEnd = new Date(end);
+  afterEnd.setDate(end.getDate() + 1);
+  if (start.getDate() === 1 && afterEnd.getDate() === 1) {
+    const months =
+      (end.getFullYear() - start.getFullYear()) * 12 +
+      end.getMonth() -
+      start.getMonth() +
+      1;
+    if (months === 1) return MONTH_YEAR.format(start);
+    if (months === 3 && start.getMonth() % 3 === 0)
+      return `Q${start.getMonth() / 3 + 1} ${start.getFullYear()}`;
+    return `${MONTH_YEAR.format(start)} – ${MONTH_YEAR.format(end)}`;
+  }
+  if (start.getTime() === end.getTime()) return DAY_MONTH_YEAR.format(start);
+  return `${DAY_MONTH_YEAR.format(start)} – ${DAY_MONTH_YEAR.format(end)}`;
+}
+
+/**
+ * A field value as the card shows it; an absent one is still a write. Only a
+ * custom field holds a date range: Summary, Description and the other system
+ * fields always show their text as written.
+ */
+function fieldValueText(
+  fieldId: string,
+  value: string | null | undefined,
+): string {
+  if (!value) return EMPTY_VALUE;
+  if (!fieldId.startsWith("customfield_")) return value;
+  return dateRangeText(value) ?? value;
+}
+
+/**
+ * Both sides of an edit. When the readable forms coincide although the raw
+ * values differ (`{"start": …}` respaced, say), both show raw, so a card never
+ * reads as a no-op while it writes something.
+ */
+function changeTexts(change: {
+  fieldId: string;
+  from?: string | null | undefined;
+  to?: string | null | undefined;
+}): { from: string; to: string } {
+  const from = fieldValueText(change.fieldId, change.from);
+  const to = fieldValueText(change.fieldId, change.to);
+  if (from === to && (change.from ?? "") !== (change.to ?? ""))
+    return { from: change.from || EMPTY_VALUE, to: change.to || EMPTY_VALUE };
+  return { from, to };
+}
+
+/**
+ * One changed field per row: its name above, the old value struck through,
+ * then the new one. The label gets its own line so a long value never wraps
+ * under it and the arrow never starts a line on its own.
+ */
+function ChangeRows({
+  rows,
+}: {
+  rows: Array<{ key: string; label: string; from: string; to: string }>;
+}) {
+  if (rows.length === 0) return null;
+  return (
+    <dl className="space-y-1.5">
+      {rows.map((row) => (
+        <div key={row.key} className="min-w-0">
+          <dt className="text-xs text-muted-foreground">{row.label}</dt>
+          <dd className="break-words">
+            <span className="text-muted-foreground line-through">
+              {row.from}
+            </span>
+            <span className="text-muted-foreground"> → </span>
+            <span className="text-foreground">{row.to}</span>
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 /**
  * Everything a create sets besides summary and description: the parent and
  * every known or advanced field the agent asked for. Shown as `Label: value`,
@@ -163,7 +292,10 @@ function createFields(item: JiraItem): Array<{ label: string; value: string }> {
     rows.push({ label: "Parent", value: item.createParentIssue });
   for (const change of item.fieldChanges) {
     if (change.fieldId === "parent" && item.createParentIssue) continue;
-    rows.push({ label: change.label, value: change.to || EMPTY_VALUE });
+    rows.push({
+      label: change.label,
+      value: fieldValueText(change.fieldId, change.to),
+    });
   }
   return rows;
 }
@@ -330,13 +462,51 @@ function IssueKeyLink({ item }: { item: JiraItem }) {
   );
 }
 
-function EditItem({ item }: { item: JiraItem }) {
+function UploadItem({ item }: { item: JiraItem }) {
+  const { attachment } = item;
+  const facts = attachment
+    ? [
+        typeof attachment.size === "number"
+          ? formatFileSize(attachment.size)
+          : null,
+        attachment.mediaType,
+      ].filter(Boolean)
+    : [];
   return (
     <div className="space-y-1">
       <div>
+        Attach to <IssueKeyLink item={item} />
+      </div>
+      {attachment ? (
+        <div className="flex flex-col gap-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Paperclip className="size-3 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-all font-mono text-foreground">
+              {attachment.fileName}
+            </span>
+            {facts.length ? (
+              <span className="text-muted-foreground">{facts.join(" · ")}</span>
+            ) : null}
+          </div>
+          {attachment.source ? (
+            <div className="break-all text-muted-foreground">
+              from {attachment.source}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <Outcome item={item} />
+    </div>
+  );
+}
+
+function EditItem({ item }: { item: JiraItem }) {
+  return (
+    <div className="space-y-2">
+      <div>
         <IssueKeyLink item={item} />
         {item.issueSummary ? (
-          <span className="text-muted-foreground"> · {item.issueSummary}</span>
+          <span className="text-foreground"> · {item.issueSummary}</span>
         ) : null}
         {item.targetTransitionName ? (
           <span className="text-muted-foreground">
@@ -346,24 +516,13 @@ function EditItem({ item }: { item: JiraItem }) {
           </span>
         ) : null}
       </div>
-      {item.fieldChanges.length ? (
-        <dl className="space-y-0.5">
-          {item.fieldChanges.map((change) => (
-            <div key={change.fieldId} className="flex flex-wrap gap-1.5">
-              <dt className="text-muted-foreground">{change.label}</dt>
-              <dd className="min-w-0 break-words">
-                <span className="text-muted-foreground line-through">
-                  {change.from || EMPTY_VALUE}
-                </span>{" "}
-                →{" "}
-                <span className="text-foreground">
-                  {change.to || EMPTY_VALUE}
-                </span>
-              </dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
+      <ChangeRows
+        rows={item.fieldChanges.map((change) => ({
+          key: change.fieldId,
+          label: change.label,
+          ...changeTexts(change),
+        }))}
+      />
       <LinkRows item={item} />
       <Outcome item={item} />
     </div>
@@ -470,30 +629,20 @@ function SprintItem({ item }: { item: JiraItem }) {
   if (!sprint) return null;
   const result = sprint.result;
   return (
-    <div className="space-y-1">
+    <div className="space-y-2">
       <div>
         <span className="text-muted-foreground">sprint </span>
         <span className="text-foreground">{sprint.name}</span>
         <span className="text-muted-foreground"> · {sprint.state}</span>
       </div>
-      <dl className="space-y-0.5">
-        {sprint.changes.map((change) => (
-          <div key={change.field} className="flex flex-wrap gap-1.5">
-            <dt className="text-muted-foreground">
-              {SPRINT_FIELD_LABELS[change.field]}
-            </dt>
-            <dd className="min-w-0 break-words">
-              <span className="text-muted-foreground line-through">
-                {sprintValueText(change.field, change.from)}
-              </span>{" "}
-              →{" "}
-              <span className="text-foreground">
-                {sprintValueText(change.field, change.to)}
-              </span>
-            </dd>
-          </div>
-        ))}
-      </dl>
+      <ChangeRows
+        rows={sprint.changes.map((change) => ({
+          key: change.field,
+          label: SPRINT_FIELD_LABELS[change.field],
+          from: sprintValueText(change.field, change.from),
+          to: sprintValueText(change.field, change.to),
+        }))}
+      />
       {result ? (
         <div className="text-sm text-muted-foreground">
           Now:{" "}

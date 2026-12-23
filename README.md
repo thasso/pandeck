@@ -97,7 +97,9 @@ pnpm run dev
   (`host:port`), e.g.
   `ASSISTANT_PORT=8790 VITE_SERVER_ORIGIN=localhost:8790 pnpm run dev`.
 - The server runs under a supervisor, so server-side edits reload between
-  requests while the web UI stays live.
+  requests while the web UI stays live. It enables automatic pull request
+  refresh for the dev server by default. Set `ASSISTANT_BACKGROUND_PR_SYNC=0` to
+  turn it off. This does not enable automatic `git fetch`.
 
 The browser token is created on first start at `assistant-data/.assistant-token`
 and injected into the page, so there is nothing to log in to. Then open
@@ -126,8 +128,9 @@ from the `config/prompts` beside the running app, or from
 with none of your data: for working on first-run and onboarding, or trying a
 change without touching your own instance.
 
-- Server and UI start from an empty environment: only `PATH` is inherited, so no
-  token or integration secret from your shell reaches them.
+- Server and UI use an allowlisted environment, so no token or integration
+  secret from your shell reaches them. The sandbox uses the same dev refresh
+  default and honors `ASSISTANT_BACKGROUND_PR_SYNC=0` or `=1`.
 - `DATA_DIR`, `HOME`, the XDG directories and the agent's working directory all
   live in one folder, `~/.local/state/pandeck-sandbox` by default (`--dir`).
   Nothing reads your `~/.claude`, `~/.pi` or `assistant-data/`. On macOS, a

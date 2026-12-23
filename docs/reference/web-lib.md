@@ -112,24 +112,22 @@ capability logic.
   objects: `App.tsx` keeps only the `pa://` references the rendered text
   mentions (`objectLinkUrisToResolve`, matched on `paObjectKey` so normalization
   cannot drop one) and `MessageList.tsx` only the sessions the transcript names
-  (`mentionedSessionIdsIn`). Without that, naming ONE session was a content
-  change — and the server names every session from its first prompt, so starting
-  a session anywhere re-rendered every message of every open transcript. Both
+  (`mentionedSessionIds`). Without that, naming ONE session was a content change
+  — and the server names every session from its first prompt, so starting a
+  session anywhere re-rendered every message of every open transcript. Both
   scans use the same extractor the renderer resolves with, so a link that will
   be looked up is a link that survives the filter; the second half of
   `transcriptRedrawScenario.test.tsx`'s "link references" pair is what keeps a
   too-eager filter from passing as a win.
-- `transcriptMentions.ts` owns that scan for both of them: `markdownTextsOf`
-  (every string a transcript row hands to `Markdown` WITH reference props — a
-  text block and a compaction card's summary today; a peer-prompt card gets no
-  references and so needs no mention), and the two projections over it,
-  `mentionedSessionIds` and `mentionedPaUris`. It is one module because the two
-  callers must agree, and because the scan became load-bearing when the
-  references were narrowed against it: while it only chose which links to ASK
-  the server about, a field it forgot cost nothing (the local inventory still
-  had the title); now a forgotten field is a link that renders without one.
-  `transcriptMentions.test.ts` asserts each Markdown-bearing field by name, so
-  adding a rendered field without adding it here fails.
+- `transcriptMentions.ts` extracts both `mentionedSessionIds` and
+  `mentionedPaUris` from each string a transcript row hands to `Markdown` with
+  reference props. Today that's text blocks and compaction summaries, not peer
+  prompts. A `WeakMap` keyed by `DisplayMessage` shares extraction between the
+  callers. The display projection reuses unchanged rows and replaces changed
+  rows, including the live tail. Both helpers merge cached mentions in current
+  transcript order, with fresh results for the caller.
+  `transcriptMentions.test.ts` covers the rendered fields and counts text reads
+  across retained history and replaced tails.
 - `initiativeView.ts` is the Initiative page's view model: the keyed read with
   the live Tasks topic laid over it (status, title, blocked, running), the
   member tree with per-epic progress, and the `#task-<id>` selection fragment.
@@ -793,21 +791,21 @@ capability logic.
   object dock), both review handoff directions (`/review`'s
   `startReviewSessionForSession` and the worktree comment draft's
   `startWorktreeReviewDraft`) and the Pull Requests view's Review
-  (`startPullRequestReviewDraft`, whose `pullRequestReviewContext` decides WHICH
-  Task from SERVER ids only, in three tiers: the checkout's own `taskIds` out of
-  the checkout answer, a Task claiming a session that runs in the checkout, then
-  the pull request's links. SEVERAL live candidates in a tier is ambiguity and
-  stops; NONE is a spent tier and hands over to the next, as the worktree rule
-  already did for an edge whose Tasks are all archived. The browser's lists
-  travel WITH their currency and answer only what they can: the middle tier is
-  the client-side rule, skipped unless both lists are fresh and with UNKNOWN
-  stopping the derivation rather than falling through; a FRESH Tasks list is the
-  live projection, so an id it does not hold is SPENT (an archived Task leaves
-  that list rather than carrying `archivedAt`, and staging it would link an
-  archived Task); a list that has not answered rules nothing out, and the chosen
-  id is then staged under the canonical `Task-<id>` label; and whose
-  `buildPullRequestReviewPrompt` names the pull request, its number, its
-  `base...head` range and its URL, because the agent lands in a checkout and
+  (`bindPullRequestReviewCheckout`, whose `pullRequestReviewContext` decides
+  WHICH Task from SERVER ids only, in three tiers: the checkout's own `taskIds`
+  out of the checkout answer, a Task claiming a session that runs in the
+  checkout, then the pull request's links. SEVERAL live candidates in a tier is
+  ambiguity and stops; NONE is a spent tier and hands over to the next, as the
+  worktree rule already did for an edge whose Tasks are all archived. The
+  browser's lists travel WITH their currency and answer only what they can: the
+  middle tier is the client-side rule, skipped unless both lists are fresh and
+  with UNKNOWN stopping the derivation rather than falling through; a FRESH
+  Tasks list is the live projection, so an id it does not hold is SPENT (an
+  archived Task leaves that list rather than carrying `archivedAt`, and staging
+  it would link an archived Task); a list that has not answered rules nothing
+  out, and the chosen id is then staged under the canonical `Task-<id>` label;
+  and whose `buildPullRequestReviewPrompt` names the pull request, its number,
+  its `base...head` range and its URL, because the agent lands in a checkout and
   that prose is all it has to tell which change it is looking at). It answers
   what Task / project / persona that session inherits, plus the `/review` draft
   text (`buildSessionReviewPrompt` — one editable paragraph naming the source
@@ -834,18 +832,13 @@ capability logic.
   session holds its windowed tail — a descriptor read as a prefix from zero
   would splice the next snapshot into the wrong place. It is acceleration only:
   cache or quota failures degrade to a fresh windowed snapshot, and a v1
-  (prefix) record no longer validates and is simply replaced. Its descriptor
-  rides on the socket URL and on `loadSession`, so the read is on the critical
-  path of both; `useAssistant` owns the in-flight map that lets a row tap warm
-  it (one read per session, not one per caller). What it stores is the range the
-  SNAPSHOT produced: entries pulled in afterwards by `loadTimelineRange` are
-  deliberately NOT folded back into the record, so a reconnect or a revisit
-  collapses the transcript to the cached range again (and the reading position
-  with it). Persisting them would mean re-fingerprinting a multi-megabyte range
-  on the main thread for rows the reader may never come back to; if that trade
-  is ever revisited, the descriptor must be rebuilt for the whole grown range —
-  a record whose descriptor does not describe its own entries is exactly what
-  the range validation rejects. Both halves also refuse an UNRENDERABLE range
+  (prefix) record no longer validates and is simply replaced. `useAssistant`
+  owns the [optional wait](./web-hooks.md#contract-notes-and-rationale) before
+  opening the socket or sending `loadSession`. IndexedDB stores the range the
+  snapshot produced. `loadTimelineRange` extends the rendered transcript, not
+  the disk record. A retained panel can build a descriptor in memory for the
+  range it still holds; otherwise a reconnect or revisit offers the cached
+  snapshot range. Both halves also refuse an UNRENDERABLE range
   (`timelineRangeIsRenderable`, Task 450): a reconstructed range that projects
   to zero display messages is treated as corruption — `expandTimelineSnapshot`
   returns null so `useAssistant` deletes the record and re-requests with an
@@ -941,20 +934,21 @@ capability logic.
   `POST /api/pull-requests/checkout`. None is a worktree endpoint, so they are
   not in `worktrees.ts`; `hooks/usePullRequestInventory.ts` is the read's only
   caller, `components/pullRequest/usePullRequestMergeCleanup.tsx` the merge's
-  and `components/pullRequest/usePullRequestReview.tsx` the checkout's. The
-  checkout answers 200 with what it DID — created, updated, already-current, or
-  refused with its kind and reason — so a dirty or diverged checkout arrives as
-  data to render on the pull request rather than as a transport error. The merge
-  answers 200 with a PER-PHASE outcome — a cleanup that refused beside a merge
-  that landed — so only a refusal of the whole action throws. That refusal
-  throws `PullRequestApiError`, and the CLASS is the point: the endpoint reports
-  a landed merge as landed even when its own follow-up work fails, so an
-  answered refusal means nothing landed, while any other throw (no response, a
-  failed connection) leaves the outcome unknown — a distinction the surface has
-  to make and cannot make from message text. `checkPullRequestFromView` is the
-  read that ENDS that uncertainty (`POST /api/pull-requests/check`): it attempts
-  nothing, so unlike a re-issued merge it stays answerable once a guard has
-  turned against merging.
+  and `components/pullRequest/usePullRequestCheckout.tsx` (Create worktree) and
+  `usePullRequestReviewPreparation.ts` (Review) the checkout's. The checkout
+  answers 200 with what it DID — created, updated, already-current, or refused
+  with its kind and reason — so a dirty or diverged checkout arrives as data to
+  render on the pull request rather than as a transport error. The merge answers
+  200 with a PER-PHASE outcome — a cleanup that refused beside a merge that
+  landed — so only a refusal of the whole action throws. That refusal throws
+  `PullRequestApiError`, and the CLASS is the point: the endpoint reports a
+  landed merge as landed even when its own follow-up work fails, so an answered
+  refusal means nothing landed, while any other throw (no response, a failed
+  connection) leaves the outcome unknown — a distinction the surface has to make
+  and cannot make from message text. `checkPullRequestFromView` is the read that
+  ENDS that uncertainty (`POST /api/pull-requests/check`): it attempts nothing,
+  so unlike a re-issued merge it stays answerable once a guard has turned
+  against merging.
 - `worktreeRetire.ts` is the two rules a retirement's surface must not get
   wrong, shared by the worktree's Remove and the Pull Requests view's cleanup:
   which `refusalKind` `force` may answer (never `sessions`), and the outcome
@@ -971,14 +965,10 @@ capability logic.
   [Task-615](pa://task/615)). The LIST is not here — it arrives on the library's
   topic through `useAssistant`. Fetches take an `AbortSignal` so `useFetchState`
   aborts the previous entry or file when its key changes.
-- `knowledgeMarkdownDiff.ts` owns the pure Markdown diff helpers backing the KB
-  tool cards' rendered diff: frontmatter strip, `diffMarkdownLines` (line-level
-  runs), `diffMarkdownWords` (word-level segments), and
-  `buildRenderedDiffMarkdown` (a single Markdown string with inline
-  `<ins>`/`<del>` marks, line-aware so no mark spans a block boundary and block
-  markers stay outside the mark) — all over one LCS core (prefix/suffix
-  trimming, coarse fallback for huge changes) with an optional
-  `ignoreWhitespace` comparison.
+- `knowledgeMarkdownDiff.ts` supplies line-level runs (`diffMarkdownLines`) and
+  word-level segments (`diffMarkdownWords`) for native edit cards. Both use a
+  shared LCS core that trims common prefixes and suffixes, falls back to a
+  coarse diff for large changes, and supports `ignoreWhitespace`.
 - `timezone.ts` owns pure IANA-timezone wall-clock conversion
   (`zonedWallTimeToUtcMs` over `@assistant/shared/zonedTime`'s verified
   `localWallTimeMs`, and `utcMsToZonedWallTimeValue`) plus validation
@@ -1126,7 +1116,16 @@ capability logic.
   `sessionStorage`, because a reload is one keystroke away in the shell) records
   how far forward the user has been, and the header's arrows read the two. A
   bare history call elsewhere is an entry with no index: the counter freezes and
-  the arrows point at the wrong places, with nothing failing.
+  the arrows point at the wrong places, with nothing failing. It also records
+  the href each counted entry last showed (`backEntryHref`, same storage), so
+  the phone's edge pull can tell whether Back lands on the section list it may
+  draw underneath; `goBack`/`goForward` resolve once the traversal's `popstate`
+  lands, which is what keeps the pulled screen off-canvas until then.
+- `historyEdgeSwipe.ts` owns the rules for the phone's screen-edge history pulls
+  (`ui-shell.md`, Small Screens): which edge is armed, where a no-history Back
+  goes instead, when the list's trailing edge hands back the object it was
+  opened over, and when the section list may be revealed. Pure and unit-tested;
+  `App.tsx` feeds it and hands the result to `AppShell`.
 - `toolOutput.ts` owns the pure parsers behind the native tool bodies:
   `parseNumberedFileOutput` (lift a `cat -n` gutter out of `read` output,
   returning the real first line — it declines unless every row matches AND the

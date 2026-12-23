@@ -10,8 +10,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { KNOWLEDGE_WORKTREE_ID } from "@assistant/shared";
 import type {
-  IdleWorktreesResponse,
   WorktreeAutoCommitRequest,
+  WorktreeCleanupPreflightRequest,
+  WorktreeCleanupPreflightResponse,
+  WorktreeCleanupResponse,
   WorktreeChangeStatus,
   WorktreeCommitRequest,
   WorktreeCreatePrRequest,
@@ -22,9 +24,24 @@ import type {
   WorktreeRetireRequest,
 } from "@assistant/shared";
 import { errorText } from "../errors.ts";
+import { readJsonBody as readBoundedJson } from "../httpJson.ts";
+import { deadlineSignal, raceAbort } from "../httpRetry.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { listWorktreeRows } from "./worktrees.ts";
-import { idleWorktrees } from "./idleWorktrees.ts";
+import {
+  preflightWorktreeCleanup,
+  worktreeCleanupQueue,
+} from "./worktreeCleanup.ts";
+import {
+  CleanupReportBusyError,
+  inspectWorktreeCleanup,
+} from "./worktreeCleanupReport.ts";
+import {
+  CleanupAssessmentError,
+  assessCleanup,
+  beginCleanupAssessmentEvidence,
+  parseCleanupAssessmentRequest,
+} from "./worktreeCleanupAssessment.ts";
 import { resolveReadableWorktreeRow } from "./knowledgeCheckout.ts";
 import { resolveWorktreeRow } from "./worktreeResolve.ts";
 import { computeWorktreeStatus } from "./worktreeStatus.ts";
@@ -55,6 +72,7 @@ type Headers = Record<string, string>;
 const POST_VERBS = new Set([
   "commit",
   "auto-commit",
+  "cleanup-assessment",
   "clean",
   "push",
   "pull-rebase",
@@ -139,21 +157,13 @@ export async function handleWorktreeApi(
     return;
   }
 
-  // The worktree half of the cleanup queue: checkouts nobody is working in,
-  // with what retiring each would lose. Read-only; retiring stays per id.
-  if (url.pathname === "/api/worktrees/idle") {
-    if (req.method !== "GET") {
-      respond(405, { error: "Method not allowed" });
-      return;
-    }
-    try {
-      respond(200, {
-        worktrees: await idleWorktrees(),
-        fetchedAt: Date.now(),
-      } satisfies IdleWorktreesResponse);
-    } catch (err) {
-      respond(500, { error: errorText(err) });
-    }
+  // The cleanup queue (`worktreeCleanup.ts`): collection-level, so dispatched
+  // before the `/:id/<verb>` pattern below, which would read "cleanup" as an id.
+  if (
+    url.pathname === "/api/worktrees/cleanup" ||
+    url.pathname === "/api/worktrees/cleanup/preflight"
+  ) {
+    await handleCleanup(req, url.pathname, respond);
     return;
   }
 
@@ -179,6 +189,76 @@ export async function handleWorktreeApi(
     worktreeId = decodeURIComponent(encodedId!); // malformed %-encoding → 400, not a crash
   } catch {
     respond(400, { error: "Invalid worktree id" });
+    return;
+  }
+
+  if (verb === "cleanup-report" || verb === "cleanup-assessment") {
+    // Registry-only evidence. Never resolve a checkout from caller-supplied
+    // paths or refs; neither the report nor an assessment can authorize removal.
+    headers["Cache-Control"] = "no-store";
+    if (!isWorktreeId(worktreeId)) {
+      respond(400, { error: "Invalid worktree id" });
+      return;
+    }
+    const closed = new AbortController();
+    const onClose = () => closed.abort();
+    res.once?.("close", onClose);
+    try {
+      if (verb === "cleanup-assessment") {
+        const bodyDeadline = deadlineSignal(5_000, closed.signal);
+        let request;
+        try {
+          if (
+            url.search ||
+            !/^application\/json(?:\s*;|$)/i.test(
+              req.headers["content-type"] ?? "",
+            )
+          )
+            throw new Error("Expected a JSON body without query parameters");
+          request = parseCleanupAssessmentRequest(
+            await raceAbort(readBoundedJson(req, 4096), bodyDeadline),
+          );
+        } catch {
+          if (!closed.signal.aborted && !res.destroyed)
+            respond(400, {
+              error:
+                "Send only a report evidence id and a question of 1 to 800 characters.",
+            });
+          return;
+        }
+        const answer = await assessCleanup(
+          worktreeId,
+          request,
+          deadlineSignal(38_000, closed.signal),
+        );
+        if (!closed.signal.aborted) respond(200, answer);
+        return;
+      }
+      const capture = beginCleanupAssessmentEvidence(worktreeId);
+      const report = await inspectWorktreeCleanup(
+        worktreeId,
+        closed.signal,
+        undefined,
+        capture,
+      );
+      if (!closed.signal.aborted) respond(200, report);
+    } catch (error) {
+      if (closed.signal.aborted) return;
+      if (error instanceof CleanupAssessmentError)
+        respond(error.status, { error: error.message });
+      else if (verb === "cleanup-assessment")
+        respond(500, {
+          error:
+            "Could not assess this checkout. The report is still available.",
+        });
+      else if (error instanceof CleanupReportBusyError)
+        respond(429, {
+          error: "Other cleanup reports are checking. Try again shortly.",
+        });
+      else respond(500, { error: "Could not inspect this worktree." });
+    } finally {
+      res.off?.("close", onClose);
+    }
     return;
   }
 
@@ -250,9 +330,7 @@ export async function handleWorktreeApi(
       if (
         (body.deleteBranch !== undefined &&
           typeof body.deleteBranch !== "boolean") ||
-        (body.force !== undefined && typeof body.force !== "boolean") ||
-        (body.requireIdle !== undefined &&
-          typeof body.requireIdle !== "boolean")
+        (body.force !== undefined && typeof body.force !== "boolean")
       ) {
         respond(400, {
           error: "Invalid retire options: expected boolean values.",
@@ -264,7 +342,6 @@ export async function handleWorktreeApi(
         await retireWorktree(row.id, {
           deleteBranch: body.deleteBranch !== false,
           force: body.force === true,
-          requireIdle: body.requireIdle === true,
         }),
       );
       return;
@@ -416,5 +493,60 @@ async function dispatch(
       );
     default:
       return undefined;
+  }
+}
+
+/** Preflight ids one request may name: the whole queue of a large project. */
+const CLEANUP_PREFLIGHT_MAX = 500;
+
+function isWorktreeId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128;
+}
+
+async function handleCleanup(
+  req: IncomingMessage,
+  pathname: string,
+  respond: (status: number, payload: unknown) => void,
+): Promise<void> {
+  const verb = pathname.slice("/api/worktrees/cleanup".length);
+  const method = verb === "" ? "GET" : "POST";
+  if (verb !== "" && verb !== "/preflight") {
+    respond(404, { error: "Not found" });
+    return;
+  }
+  if (req.method !== method) {
+    respond(405, { error: "Method not allowed" });
+    return;
+  }
+  try {
+    if (verb === "") {
+      respond(200, {
+        items: await worktreeCleanupQueue(),
+        fetchedAt: Date.now(),
+      } satisfies WorktreeCleanupResponse);
+      return;
+    }
+    const body = await readJsonBody<WorktreeCleanupPreflightRequest>(req);
+    const ids: unknown = body?.worktreeIds;
+    if (
+      !Array.isArray(ids) ||
+      ids.length > CLEANUP_PREFLIGHT_MAX ||
+      !ids.every(isWorktreeId)
+    ) {
+      respond(400, {
+        error: `Invalid preflight: expected worktreeIds, at most ${CLEANUP_PREFLIGHT_MAX}.`,
+      });
+      return;
+    }
+    respond(
+      200,
+      (await preflightWorktreeCleanup(
+        ids,
+      )) satisfies WorktreeCleanupPreflightResponse,
+    );
+  } catch (err) {
+    respond(errorText(err).startsWith("Invalid request body") ? 400 : 500, {
+      error: errorText(err),
+    });
   }
 }

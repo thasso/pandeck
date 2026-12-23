@@ -24,11 +24,10 @@
   equal to the provider-reported default branch merges only through a
   revalidating approval, and a close needs a reason and keeps branch, worktree
   and Task.
-- Checkout removal: refuse before any git mutation when the tree holds a
-  directory another uid owns (never force past it; reclaim it first), never
-  finalize a record on a prune whose success is unproven (re-probe: a locked
-  worktree survives it), and when git unregisters a checkout whose directory
-  survives, finalize the record anyway and report the residue.
+- Checkout removal uses `reserveWorktreeForRemoval` to exclude in-flight forks.
+  Refuse foreign-owned directories before git mutation, even with force; reclaim
+  first. Prove prune worked before finalizing (locks can survive it). If Git
+  unregisters but leaves the directory, finalize and report the residue.
 - After spawned checkout removal, atomically tombstone the row and purge its
   review comments under the repo lock, then broadcast empty before optional
   branch cleanup. A retry requires its persisted expected ref oid, re-read under

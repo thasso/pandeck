@@ -7,7 +7,7 @@
  */
 
 export const GOOGLE_CALENDAR_LIST_EVENTS_DESCRIPTION =
-  "List read-only Google Calendar events for a date/range from a calendar, including attendees, response status, links, and Meet conference details. An event does not prove attendance on its own — ask for includeMeetRecords, or use google_meet_list_records, and weigh selfAttendee.responseStatus (a declined meeting is normally not attended). Cite an event with its markdownLink, or htmlLink as the href; never write a placeholder link like [title](...), and leave the title unlinked if you have neither.";
+  "List read-only Google Calendar events for a date/range from a calendar, including attendees, response status, links, and Meet conference details. An event does not prove attendance on its own — ask for includeMeetRecords, or use google_meet_list_records, and weigh selfAttendee.responseStatus (a declined meeting is normally not attended). Cite an event with its markdownLink, or htmlLink as the href; never write a placeholder link like [title](...), and leave the title unlinked if you have neither. Answers are size-bounded: reducedFields and omittedDetails name trimmed detail; when nextOffset is present, repeat the call with offset=nextOffset; when scanLimitReached is true, narrow the range or add a query instead.";
 
 export const googleCalendarListEventsParamsSchema = {
   type: "object",
@@ -69,11 +69,17 @@ export const googleCalendarListEventsParamsSchema = {
     render: {
       type: "boolean",
       description:
-        "Set true only when the user explicitly asks for a visual/card/table/agenda-style display. The UI will render a rich Calendar card in addition to the assistant's text; do not repeat the rendered events in prose, add only what the card does not show (conflicts, missing attendance evidence, caveats).",
+        "Set true only when the user explicitly asks for a visual/card/table/agenda-style display. The UI will render a rich Calendar card in addition to the assistant's text; do not repeat the rendered events in prose, add only what the card does not show (conflicts, missing attendance evidence, caveats). With render=true the text answer lists the card's events as compact rows; the card shows the details.",
     },
     maxResults: {
       type: "number",
-      description: "Maximum events to return. Defaults to 25, maximum 500.",
+      description:
+        "Maximum events to return from offset on. Defaults to 25 (100 with render=true), maximum 500.",
+    },
+    offset: {
+      type: "number",
+      description:
+        "Continuation cursor, a whole number from 0 to 2000. Pass nextOffset from a truncated answer, with every other argument unchanged.",
     },
   },
 } as const;
@@ -180,7 +186,7 @@ export const googleDriveGetFileParamsSchema = {
     maxChars: {
       type: "number",
       description:
-        "Maximum extracted text characters to return. Defaults to 12000, maximum 100000.",
+        "Maximum extracted text characters to return. Defaults to 12000, maximum 100000. For longer text, download the file and read the saved copy in parts.",
     },
     render: {
       type: "boolean",

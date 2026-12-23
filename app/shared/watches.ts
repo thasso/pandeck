@@ -20,7 +20,14 @@ export type WatchSource =
   | JiraWatchSource
   | SlackThreadWatchSource
   | GithubPullRequestWatchSource
-  | GithubCiWatchSource;
+  | GithubCiWatchSource
+  | GithubReviewWatchSource
+  | GithubReviewThreadReplyWatchSource
+  | GithubReviewThreadResolvedWatchSource
+  | GithubPullRequestCommentWatchSource
+  | GithubIssueWatchSource
+  | GithubIssueCommentWatchSource
+  | GithubReviewRequestWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -238,6 +245,529 @@ export interface GithubCiEventRef {
   current: boolean;
 }
 
+/**
+ * The review a GitHub review Watch waits for (`docs/watches.md`), by another
+ * account than the connected one: `submitted` is an approval, a change
+ * request or a review with a written summary (an inline-only comment is not
+ * one); `approved` and `changesRequested` are that verdict, with or without
+ * text.
+ */
+export type GithubReviewWatchEvent =
+  "submitted" | "approved" | "changesRequested";
+
+export const GITHUB_REVIEW_WATCH_EVENTS: readonly GithubReviewWatchEvent[] = [
+  "submitted",
+  "approved",
+  "changesRequested",
+];
+
+/**
+ * New reviews on one open GitHub.com pull request, by its exact base
+ * repository and number. Reviews already there when the Watch starts never
+ * count, so the only start is `now`.
+ */
+export interface GithubReviewWatchSource {
+  kind: "githubPullRequestReview";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  number: number;
+  event: GithubReviewWatchEvent;
+  start: { kind: "now" };
+}
+
+/** What a matched review showed when a check first saw it. */
+export type GithubReviewVerdict = "approved" | "changesRequested" | "commented";
+
+/** Whether a review with `verdict` is one a Watch for `event` matches. */
+export function githubReviewEventHolds(
+  event: GithubReviewWatchEvent,
+  verdict: GithubReviewVerdict,
+): boolean {
+  return event === "submitted" || event === verdict;
+}
+
+/**
+ * One review a GitHub review Watch matched, as a check first saw it: its
+ * numeric ID, verdict and submission time. No reviewer, text or link; the
+ * link is built locally ({@link githubReviewHref}).
+ */
+export interface GithubReviewEventRef {
+  kind: "githubPullRequestReview";
+  repo: string;
+  number: number;
+  reviewId: number;
+  verdict: GithubReviewVerdict;
+  submittedAtMs: number;
+}
+
+/** The review's anchor on the pull request page, only for valid IDs. */
+export function githubReviewHref(
+  repo: unknown,
+  number: unknown,
+  reviewId: unknown,
+): string | undefined {
+  const pull = githubPullRequestHref(repo, number);
+  if (!pull || !isGithubWatchNumber(reviewId)) return;
+  return `${pull}#pullrequestreview-${reviewId}`;
+}
+
+/**
+ * The largest pull request number a review discussion Watch takes: the
+ * gateway's review comment route accepts at most 12 digits.
+ */
+export const GITHUB_THREAD_PULL_NUMBER_MAX = 999_999_999_999;
+
+/** A pull request number a review discussion Watch can read through any route. */
+export function isGithubThreadPullNumber(value: unknown): value is number {
+  return isGithubWatchNumber(value) && value <= GITHUB_THREAD_PULL_NUMBER_MAX;
+}
+
+/**
+ * Replies to one inline review discussion on one open GitHub.com pull
+ * request: the discussion's original (top-level) comment, by its numeric
+ * ID. Only direct replies by another account than the connected one, first
+ * seen after the Watch starts, count, so the only start is `now`.
+ */
+export interface GithubReviewThreadReplyWatchSource {
+  kind: "githubReviewThreadReply";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  number: number;
+  /** The original inline comment's ID, never a reply's. */
+  rootCommentId: number;
+  start: { kind: "now" };
+}
+
+/**
+ * One reply a review discussion Watch matched, as a check first saw it: its
+ * numeric ID and creation time under the original comment. No author, text
+ * or link; the link is built locally ({@link githubReviewCommentHref}).
+ */
+export interface GithubReviewThreadReplyEventRef {
+  kind: "githubReviewThreadReply";
+  repo: string;
+  number: number;
+  rootCommentId: number;
+  replyId: number;
+  createdAtMs: number;
+}
+
+/** An inline review comment's anchor on the pull request page, only for valid IDs. */
+export function githubReviewCommentHref(
+  repo: unknown,
+  number: unknown,
+  commentId: unknown,
+): string | undefined {
+  const pull = githubPullRequestHref(repo, number);
+  if (!pull || !isGithubWatchNumber(commentId)) return;
+  return `${pull}#discussion_r${commentId}`;
+}
+
+/** A canonical positive decimal: no sign, no leading zero, safe. */
+function canonicalId(text: string): number | undefined {
+  if (!/^[1-9][0-9]{0,15}$/.test(text)) return;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+/**
+ * The discussion an original inline comment link names, or undefined. Only
+ * the exact literal shape GitHub shows,
+ * `https://github.com/owner/repo/pull/7#discussion_r51`, with outside
+ * whitespace trimmed: no other host, scheme, port, userinfo, query, escape,
+ * dot segment, path or fragment. Parsed as text, never fetched.
+ */
+export function parseGithubReviewCommentLink(
+  value: unknown,
+):
+  | Pick<
+      GithubReviewThreadReplyWatchSource,
+      "repo" | "number" | "rootCommentId"
+    >
+  | undefined {
+  if (typeof value !== "string") return;
+  const match =
+    /^https:\/\/github\.com\/([^/#?%\s]+)\/([^/#?%\s]+)\/pull\/([0-9]+)#discussion_r([0-9]+)$/.exec(
+      value.trim(),
+    );
+  if (!match) return;
+  const [, owner, name, digits, rootDigits] = match as unknown as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  const repo = `${owner}/${name}`;
+  const number = canonicalId(digits);
+  const rootCommentId = canonicalId(rootDigits);
+  if (
+    !githubWatchRepo(repo) ||
+    !isGithubThreadPullNumber(number) ||
+    rootCommentId === undefined
+  )
+    return;
+  return { repo, number, rootCommentId };
+}
+
+/**
+ * The largest pull request number a review discussion resolution Watch
+ * takes: GitHub's GraphQL reads it as an `Int`.
+ */
+export const GITHUB_GRAPHQL_INT_MAX = 2_147_483_647;
+
+/** A pull request number a resolution Watch can read: also a GraphQL `Int`. */
+export function isGithubThreadResolutionPullNumber(
+  value: unknown,
+): value is number {
+  return isGithubThreadPullNumber(value) && value <= GITHUB_GRAPHQL_INT_MAX;
+}
+
+/**
+ * The resolution of one inline review discussion on one open GitHub.com
+ * pull request, named by its original (top-level) comment's numeric ID. Only
+ * a check seeing it resolved after a check saw it unresolved counts, by
+ * anyone; a discussion already resolved at creation stays quiet, so the only
+ * start is `now`.
+ */
+export interface GithubReviewThreadResolvedWatchSource {
+  kind: "githubReviewThreadResolved";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  /** The original inline comment's ID, never a reply's. */
+  rootCommentId: number;
+  start: { kind: "now" };
+}
+
+/**
+ * The one resolution a review discussion resolution Watch observed: the
+ * discussion by its original comment. The batch's `matchedAtMs` is when a
+ * check saw it resolved; nothing says who resolved it or when. The link is
+ * built locally ({@link githubReviewCommentHref}).
+ */
+export interface GithubReviewThreadResolutionEventRef {
+  kind: "githubReviewThreadResolved";
+  repo: string;
+  number: number;
+  rootCommentId: number;
+}
+
+/**
+ * Whose new general comments a pull request comment Watch counts: `all`
+ * (every author, the checking account and unknown authors included),
+ * `bots` (only actors GitHub classifies as a Bot) or `user` (one GitHub
+ * user, named at creation and followed by account ID).
+ */
+export type GithubPullRequestCommentAuthors = "all" | "bots" | "user";
+
+export const GITHUB_COMMENT_AUTHORS: readonly GithubPullRequestCommentAuthors[] =
+  ["all", "bots", "user"];
+
+/**
+ * A GitHub username as a Watch takes it: 1 to 39 ASCII letters, digits,
+ * hyphens or underscores, starting and ending with a letter or digit. The
+ * same grammar the gateway admits for the username read
+ * (`githubGraphqlDocuments.ts`, `WATCH_USER_LOGIN`).
+ */
+export const GITHUB_WATCH_LOGIN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/;
+
+export function isGithubWatchLogin(value: unknown): value is string {
+  return typeof value === "string" && GITHUB_WATCH_LOGIN.test(value);
+}
+
+/**
+ * New general comments (the conversation's comments, not inline review
+ * comments) on one open GitHub.com pull request. Only comments a check
+ * sees after the Watch starts count, so the only start is `now`.
+ * `authorLogin` is the username as entered, only for `user`: shown on the
+ * Watch's detail and approval, never in a summary, and never looked up
+ * again after creation; the Watch follows the account it named then.
+ */
+export type GithubPullRequestCommentWatchSource = {
+  kind: "githubPullRequestComment";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: { kind: "now" };
+} & (
+  | { authors: "all" | "bots"; authorLogin?: never }
+  | { authors: "user"; authorLogin: string }
+);
+
+/**
+ * One new general comment a pull request comment Watch matched: its numeric
+ * ID and creation time. No author, text or link; the link is built locally
+ * ({@link githubIssueCommentHref}).
+ */
+export interface GithubPullRequestCommentEventRef {
+  kind: "githubPullRequestComment";
+  repo: string;
+  number: number;
+  commentId: number;
+  createdAtMs: number;
+}
+
+/** A general comment's anchor on the pull request page, only for valid IDs. */
+export function githubIssueCommentHref(
+  repo: unknown,
+  number: unknown,
+  commentId: unknown,
+): string | undefined {
+  const pull = githubPullRequestHref(repo, number);
+  if (!pull || !isGithubWatchNumber(commentId)) return;
+  return `${pull}#issuecomment-${commentId}`;
+}
+
+/**
+ * The change a GitHub issue Watch waits for: `closed` is a check seeing the
+ * issue closed after the Watch saw it open, `reopened` the reverse.
+ */
+export type GithubIssueWatchEvent = "closed" | "reopened";
+
+export const GITHUB_ISSUE_WATCH_EVENTS: readonly GithubIssueWatchEvent[] = [
+  "closed",
+  "reopened",
+];
+
+/** An issue number an issue Watch can read: a positive GraphQL `Int`. */
+export function isGithubIssueWatchNumber(value: unknown): value is number {
+  return isGithubWatchNumber(value) && value <= GITHUB_GRAPHQL_INT_MAX;
+}
+
+/**
+ * Whether an issue Watch for `event` may start at `start`: `now` always,
+ * `includeCurrent` only for `closed`, so an issue already closed when the
+ * Watch is created can match at once. An open issue never matches
+ * `reopened` at creation: a reopen counts only after a check saw it closed.
+ */
+export function githubIssueWatchStartAllowed(
+  event: unknown,
+  start: unknown,
+): boolean {
+  return (
+    (event === "closed" || event === "reopened") &&
+    (start === "now" || (start === "includeCurrent" && event === "closed"))
+  );
+}
+
+/**
+ * One issue on GitHub.com, by its exact repository and number, never a pull
+ * request: a check sees only whether it is open or closed, about every five
+ * minutes, so a close and reopen between two checks is never seen.
+ */
+export interface GithubIssueWatchSource {
+  kind: "githubIssueState";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  event: GithubIssueWatchEvent;
+  start: { kind: "now" } | { kind: "includeCurrent" };
+}
+
+/**
+ * The one change an issue Watch observed. `current` means the issue was
+ * already closed when the Watch was created with `includeCurrent`; otherwise
+ * a check saw the opposite state before this one. Nothing says who changed
+ * it or when; the link is built locally ({@link githubIssueHref}).
+ */
+export interface GithubIssueEventRef {
+  kind: "githubIssueState";
+  repo: string;
+  number: number;
+  event: GithubIssueWatchEvent;
+  current: boolean;
+}
+
+/** The issue's page on GitHub.com, only for a valid locator. */
+export function githubIssueHref(
+  repo: unknown,
+  number: unknown,
+): string | undefined {
+  const locator = githubWatchRepo(repo);
+  if (!locator || !isGithubIssueWatchNumber(number)) return;
+  return `https://github.com/${locator.owner}/${locator.repo}/issues/${number}`;
+}
+
+/**
+ * New comments on one GitHub.com issue, open or closed, by an explicit author
+ * filter as for a pull request comment Watch
+ * ({@link GithubPullRequestCommentWatchSource}). Only comments a check sees
+ * after the Watch starts count, so the only start is `now`; closing or
+ * reopening the issue neither matches nor ends it. `authorLogin` is the
+ * username as entered, only for `user`: shown on the Watch's detail and
+ * approval, never in a summary, and never looked up again after creation.
+ */
+export type GithubIssueCommentWatchSource = {
+  kind: "githubIssueComment";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: { kind: "now" };
+} & (
+  | { authors: "all" | "bots"; authorLogin?: never }
+  | { authors: "user"; authorLogin: string }
+);
+
+/**
+ * One new comment an issue comment Watch matched: its numeric ID and
+ * creation time. No author, text or link; the link is built locally
+ * ({@link githubIssuePageCommentHref}).
+ */
+export interface GithubIssueCommentEventRef {
+  kind: "githubIssueComment";
+  repo: string;
+  number: number;
+  commentId: number;
+  createdAtMs: number;
+}
+
+/**
+ * A comment's anchor on the issue page, only for a valid locator and ID.
+ * {@link githubIssueCommentHref} is a pull request page's anchor instead.
+ */
+export function githubIssuePageCommentHref(
+  repo: unknown,
+  number: unknown,
+  commentId: unknown,
+): string | undefined {
+  const issue = githubIssueHref(repo, number);
+  if (!issue || !isGithubWatchNumber(commentId)) return;
+  return `${issue}#issuecomment-${commentId}`;
+}
+
+/**
+ * Whose review requests a review request Watch counts: `me` (requests
+ * naming the connected account), `teams` (requests naming a team GitHub
+ * shows that account as a member of) or `both`.
+ */
+export type GithubReviewRequestRecipient = "me" | "teams" | "both";
+
+export const GITHUB_REVIEW_REQUEST_RECIPIENTS: readonly GithubReviewRequestRecipient[] =
+  ["me", "teams", "both"];
+
+/** The most pull requests one review request match can name. */
+export const GITHUB_REVIEW_REQUEST_NUMBERS_MAX = 1_000;
+
+/**
+ * Outstanding review requests on the open pull requests, drafts included,
+ * of one GitHub.com repository, for the connected account (`docs/watches.md`).
+ * The only start is `includeCurrent`: requests already pending when the
+ * Watch is created count at once. A request counts again only after a
+ * check saw it gone. Never a pull request number, a reviewer or a team:
+ * the recipient choice alone says whose requests count.
+ */
+export interface GithubReviewRequestWatchSource {
+  kind: "githubReviewRequest";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+  start: { kind: "includeCurrent" };
+}
+
+/**
+ * The pull requests one observation of a review request Watch matched:
+ * each with at least one request that counts and no check saw before,
+ * ascending and unique, at most {@link GITHUB_REVIEW_REQUEST_NUMBERS_MAX}.
+ * A Once match names one, the lowest. `current` means the creation saw it.
+ * Nothing says who asked, when, or whether the request still stands; links
+ * are built locally ({@link githubPullRequestHref}).
+ */
+export interface GithubReviewRequestEventRef {
+  kind: "githubReviewRequest";
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+  numbers: number[];
+  current: boolean;
+}
+
+/** Every exclusive ref key a match may carry ({@link WatchEventRefs}). */
+const WATCH_REF_KEYS = [
+  "comments",
+  "replies",
+  "pullRequest",
+  "ci",
+  "reviews",
+  "threadReplies",
+  "threadResolution",
+  "prComments",
+  "issue",
+  "issueComments",
+  "reviewRequests",
+] as const;
+
+const REVIEW_REQUEST_REF_KEYS = [
+  "kind",
+  "repo",
+  "recipient",
+  "numbers",
+  "current",
+] as const;
+
+/**
+ * A review request match's ref exactly as a check or create writes it, or
+ * undefined: only `reviewRequests` among the ref kinds, a ref with exactly
+ * its own keys, a valid repository and recipient, one to 1,000 pull
+ * request numbers GraphQL reads as an `Int`, strictly ascending, and a
+ * `count` equal to how many there are. A fresh copy, never the input.
+ * Imported chat origins and restored rows may hold anything, so nothing
+ * else names or links a pull request.
+ */
+export function githubReviewRequestMatchRef(
+  match: unknown,
+): GithubReviewRequestEventRef | undefined {
+  if (!match || typeof match !== "object" || Array.isArray(match)) return;
+  const fields = match as Record<string, unknown>;
+  if (
+    WATCH_REF_KEYS.some(
+      (key) => key !== "reviewRequests" && fields[key] !== undefined,
+    )
+  )
+    return;
+  const ref = fields.reviewRequests;
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const saved = ref as Record<string, unknown>;
+  const keys = Object.keys(saved);
+  const { repo, recipient, numbers, current } = saved;
+  if (
+    keys.length !== REVIEW_REQUEST_REF_KEYS.length ||
+    !REVIEW_REQUEST_REF_KEYS.every((key) => keys.includes(key)) ||
+    saved.kind !== "githubReviewRequest" ||
+    typeof repo !== "string" ||
+    !githubWatchRepo(repo) ||
+    !GITHUB_REVIEW_REQUEST_RECIPIENTS.includes(
+      recipient as GithubReviewRequestRecipient,
+    ) ||
+    typeof current !== "boolean" ||
+    !Array.isArray(numbers) ||
+    numbers.length < 1 ||
+    numbers.length > GITHUB_REVIEW_REQUEST_NUMBERS_MAX ||
+    fields.count !== numbers.length
+  )
+    return;
+  const checked: number[] = [];
+  for (const number of numbers as unknown[]) {
+    if (
+      !isGithubIssueWatchNumber(number) ||
+      (checked.length > 0 && checked.at(-1)! >= number)
+    )
+      return;
+    checked.push(number);
+  }
+  return {
+    kind: "githubReviewRequest",
+    repo,
+    recipient: recipient as GithubReviewRequestRecipient,
+    numbers: checked,
+    current,
+  };
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -355,24 +885,162 @@ export type WatchEventRefs =
       replies?: never;
       pullRequest?: never;
       ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       replies: SlackReplyRef[];
       comments?: never;
       pullRequest?: never;
       ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
       comments?: never;
       replies?: never;
       ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
     }
   | {
       ci: GithubCiEventRef;
       comments?: never;
       replies?: never;
       pullRequest?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+    }
+  | {
+      /**
+       * Oldest first by submission time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      reviews: GithubReviewEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+    }
+  | {
+      /**
+       * Oldest first by creation time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      threadReplies: GithubReviewThreadReplyEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+    }
+  | {
+      /** One observed resolution; its batch's `count` is always 1. */
+      threadResolution: GithubReviewThreadResolutionEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+    }
+  | {
+      /**
+       * Oldest first by creation time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      prComments: GithubPullRequestCommentEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+    }
+  | {
+      /** One observed close or reopen; its batch's `count` is always 1. */
+      issue: GithubIssueEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+    }
+  | {
+      /**
+       * Oldest first by creation time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      issueComments: GithubIssueCommentEventRef[];
+      reviewRequests?: never;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+    }
+  | {
+      /** Every pull request one observation matched; `count` is how many. */
+      reviewRequests: GithubReviewRequestEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -408,7 +1076,20 @@ export interface WatchSummary {
     | Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">
     | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">
     | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">
-    | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget);
+    | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget)
+    | Pick<GithubReviewWatchSource, "kind" | "repo" | "number">
+    | Pick<
+        GithubReviewThreadReplyWatchSource,
+        "kind" | "repo" | "number" | "rootCommentId"
+      >
+    | Pick<
+        GithubReviewThreadResolvedWatchSource,
+        "kind" | "repo" | "number" | "rootCommentId"
+      >
+    | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">
+    | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">
+    | Pick<GithubIssueCommentWatchSource, "kind" | "repo" | "number">
+    | Pick<GithubReviewRequestWatchSource, "kind" | "repo">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -421,7 +1102,8 @@ export interface WatchSummary {
    * completed without prompting, since nothing can change after a merge.
    * A CI Watch following a pull request, and a head change or conflict
    * Watch, also ends without its event at the check that saw it merged or
-   * closed.
+   * closed. A review, review discussion or discussion resolution Watch ends
+   * this way when its final check after the merge or close found no match.
    */
   endedBy?: "pullRequestMerged" | "pullRequestClosed";
 }
@@ -532,11 +1214,141 @@ export type GithubCiWatchCreate = WatchCreateSettings & {
   start: GithubCiWatchSource["start"]["kind"];
 } & GithubCiWatchTarget;
 
+/**
+ * A GitHub.com pull request review Watch on the GitHub integration's own
+ * route for the repository. The pull request must be open; reviews already
+ * on it never match. The server proves the account and the pull request.
+ */
+export interface GithubReviewWatchCreate extends WatchCreateSettings {
+  source: "githubPullRequestReview";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  number: number;
+  event: GithubReviewWatchEvent;
+  start: GithubReviewWatchSource["start"]["kind"];
+}
+
+/**
+ * Replies to one GitHub.com inline review discussion, named by its original
+ * comment, on the GitHub integration's own route for the repository. The
+ * pull request must be open and the comment must be a top-level one on it;
+ * replies already there never match. The server proves the account, the
+ * pull request and the comment.
+ */
+export interface GithubReviewThreadReplyWatchCreate extends WatchCreateSettings {
+  source: "githubReviewThreadReply";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most 12 digits ({@link GITHUB_THREAD_PULL_NUMBER_MAX}). */
+  number: number;
+  rootCommentId: number;
+  start: GithubReviewThreadReplyWatchSource["start"]["kind"];
+}
+
+/**
+ * The resolution of one GitHub.com inline review discussion, named by its
+ * original comment, on the GitHub integration's own route for the
+ * repository. The pull request must be open and the comment must open a
+ * discussion on it. The server proves the account, the pull request and the
+ * discussion, and reads its state as the baseline.
+ */
+export interface GithubReviewThreadResolvedWatchCreate extends WatchCreateSettings {
+  source: "githubReviewThreadResolved";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  rootCommentId: number;
+  start: GithubReviewThreadResolvedWatchSource["start"]["kind"];
+}
+
+/**
+ * New general comments on one GitHub.com pull request, on the GitHub
+ * integration's own route for the repository, by an explicit author filter.
+ * The pull request must be open; comments already on it never match. For
+ * `user`, `authorLogin` is a bare username (no `@`, link or space): the
+ * server resolves it once, before approval and again at execution, to an
+ * account ID that must not be the checking account's.
+ */
+export type GithubPullRequestCommentWatchCreate = WatchCreateSettings & {
+  source: "githubPullRequestComment";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: GithubPullRequestCommentWatchSource["start"]["kind"];
+} & (
+    | { authors: "all" | "bots"; authorLogin?: never }
+    | { authors: "user"; authorLogin: string }
+  );
+
+/**
+ * A GitHub.com issue close or reopen Watch on the GitHub integration's own
+ * route for the repository. The server proves the account and that the
+ * number names an issue, never a pull request, and reads its state as the
+ * baseline when the Watch is created, never at a proposal.
+ */
+export interface GithubIssueWatchCreate extends WatchCreateSettings {
+  source: "githubIssueState";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  event: GithubIssueWatchEvent;
+  /**
+   * `includeCurrent` lets an issue already closed match at once; only
+   * `closed` takes it ({@link githubIssueWatchStartAllowed}).
+   */
+  start: GithubIssueWatchSource["start"]["kind"];
+}
+
+/**
+ * New comments on one GitHub.com issue, open or closed, on the GitHub
+ * integration's own route for the repository, by an explicit author filter
+ * as for {@link GithubPullRequestCommentWatchCreate}: comments already on it
+ * never match. The server proves the account and that the number names an
+ * issue, never a pull request, and for `user` resolves the bare username
+ * once before approval and again at execution, to an account ID that must
+ * not be the checking account's. The comment baseline is read only when
+ * the Watch is created, never at a proposal.
+ */
+export type GithubIssueCommentWatchCreate = WatchCreateSettings & {
+  source: "githubIssueComment";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most {@link GITHUB_GRAPHQL_INT_MAX}. */
+  number: number;
+  start: GithubIssueCommentWatchSource["start"]["kind"];
+} & (
+    | { authors: "all" | "bots"; authorLogin?: never }
+    | { authors: "user"; authorLogin: string }
+  );
+
+/**
+ * A review request Watch: one repository on GitHub.com and whose requests
+ * count. Its one start, `includeCurrent`, lets requests already pending at
+ * creation match at once; there is no other.
+ */
+export type GithubReviewRequestWatchCreate = WatchCreateSettings & {
+  source: "githubReviewRequest";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  recipient: GithubReviewRequestRecipient;
+  start: GithubReviewRequestWatchSource["start"]["kind"];
+};
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
   | GithubPullRequestWatchCreate
-  | GithubCiWatchCreate;
+  | GithubCiWatchCreate
+  | GithubReviewWatchCreate
+  | GithubReviewThreadReplyWatchCreate
+  | GithubReviewThreadResolvedWatchCreate
+  | GithubPullRequestCommentWatchCreate
+  | GithubIssueWatchCreate
+  | GithubIssueCommentWatchCreate
+  | GithubReviewRequestWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

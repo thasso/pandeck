@@ -102,6 +102,7 @@ type AppStatusKind =
   | "reconnecting"
   | "gateway-unreachable"
   | "gateway-incompatible"
+  | "gateway-revoked"
   | "needs-login";
 
 export interface AppStatusState {
@@ -153,6 +154,12 @@ export function appStatus(input: AppStatusInput): AppStatusState | null {
       return {
         kind: "gateway-incompatible",
         label: "Credential gateway incompatible",
+        busy: false,
+      };
+    if (input.gatewayStatus === "revoked")
+      return {
+        kind: "gateway-revoked",
+        label: "Revoked on gateway. Re-enroll.",
         busy: false,
       };
     const accounts = input.accountLoginAlerts ?? [];

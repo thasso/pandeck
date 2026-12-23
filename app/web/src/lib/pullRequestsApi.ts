@@ -3,7 +3,11 @@
  * `GET /api/pull-requests/conversation`, one pull request's description,
  * conversation and checks for its detail page — its writes:
  * `POST /api/pull-requests/merge` and `POST /api/pull-requests/checkout` — and
- * `POST /api/pull-requests/refresh`, the user's "read the providers now".
+ * `POST /api/pull-requests/refresh`, the user's "read the providers now",
+ * `POST /api/pull-requests/unfollow`, which stops following one pull request,
+ * the one-click review job's start and retry
+ * (`POST /api/pull-requests/review-jobs`, `…/review-jobs/retry`), and
+ * `POST /api/pull-requests/replies-seen`, which marks replies to you read.
  *
  * Not worktree endpoints, so they do not live in `worktrees.ts`. The server
  * builds the whole inventory — selection, CI, review, mergeability and the
@@ -16,6 +20,10 @@
 import type {
   PullRequestConversationResponse,
   PullRequestInventoryResponse,
+  PullRequestRepliesSeenRequest,
+  PullRequestRepliesSeenResponse,
+  PullRequestUnfollowRequest,
+  PullRequestUnfollowResponse,
   PullRequestViewCheckRequest,
   PullRequestViewCheckResponse,
   PullRequestViewCheckoutRequest,
@@ -23,6 +31,11 @@ import type {
   PullRequestViewMergeRequest,
   PullRequestViewMergeResponse,
 } from "@assistant/shared";
+import type {
+  PullRequestReviewJobResponse,
+  PullRequestReviewJobRetryRequest,
+  PullRequestReviewJobStartRequest,
+} from "@assistant/shared/pullRequestReviewJobs";
 import { authHeaders, serverHttpOrigin } from "./serverOrigin.ts";
 
 export async function fetchPullRequestInventory(
@@ -147,6 +160,64 @@ export async function checkoutPullRequestFromView(
 ): Promise<PullRequestViewCheckoutResponse> {
   return json(
     await fetch(`${serverHttpOrigin()}/api/pull-requests/checkout`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authHeaders() },
+      body: JSON.stringify(request),
+    }),
+  );
+}
+
+/**
+ * Stop following one pull request (`docs/pull-requests.md#follows`). Local to
+ * the server: no provider is asked. On success it answers whether there was a
+ * follow to drop, and the snapshot already reflects it. If the server cannot
+ * record the unfollow, this throws and the follow stays in place.
+ */
+export async function unfollowPullRequestFromView(
+  request: PullRequestUnfollowRequest,
+): Promise<PullRequestUnfollowResponse> {
+  return json(
+    await fetch(`${serverHttpOrigin()}/api/pull-requests/unfollow`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authHeaders() },
+      body: JSON.stringify(request),
+    }),
+  );
+}
+
+/**
+ * Start review: the durable job for this pull request and head, new or the
+ * one a press already created. The reply names the job; its progress arrives
+ * on the `pullRequestReviewJobs` topic, never here.
+ */
+export async function startPullRequestReviewJob(
+  request: PullRequestReviewJobStartRequest,
+): Promise<PullRequestReviewJobResponse> {
+  return postJson("/api/pull-requests/review-jobs", request);
+}
+
+/** Run a refused or failed review job again. */
+export async function retryPullRequestReviewJob(
+  request: PullRequestReviewJobRetryRequest,
+): Promise<PullRequestReviewJobResponse> {
+  return postJson("/api/pull-requests/review-jobs/retry", request);
+}
+
+/**
+ * Mark exactly these reply ids read on this head
+ * (`docs/pull-requests.md#replies-to-you`). `recorded: false` means the server
+ * could not store it (no proven login, an unwritable store), so the reply stays
+ * unread.
+ */
+export async function markPullRequestRepliesSeen(
+  request: PullRequestRepliesSeenRequest,
+): Promise<PullRequestRepliesSeenResponse> {
+  return postJson("/api/pull-requests/replies-seen", request);
+}
+
+async function postJson<T>(path: string, request: unknown): Promise<T> {
+  return json(
+    await fetch(`${serverHttpOrigin()}${path}`, {
       method: "POST",
       headers: { "content-type": "application/json", ...authHeaders() },
       body: JSON.stringify(request),

@@ -43,6 +43,7 @@ import type {
 import type { LazyBlockKind, LiveBodyKey } from "@assistant/shared/session";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
 import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
+import { githubReviewRequestMatchRef } from "@assistant/shared/watches";
 import { WatchMatchLinks } from "./watches/WatchStatus.tsx";
 import {
   AssistantMessage,
@@ -603,6 +604,13 @@ const UserMessage = memo(function UserMessage({
   const scheduleId =
     origin?.kind === "schedule" ? origin.scheduleId : undefined;
   const watch = origin?.kind === "watch" ? origin : undefined;
+  // Review request facts come only from a match exactly as a check or create
+  // writes it. Any other review request field (an imported or restored
+  // origin) leaves a neutral Watch row: no source, count or links (null).
+  const reviewRequests =
+    watch?.reviewRequests !== undefined
+      ? (githubReviewRequestMatchRef(watch) ?? null)
+      : undefined;
   const peerPromptBlock = message.blocks.find((b) => b.kind === "peerPrompt");
   const backgroundWorkPresentation =
     origin?.kind === "system" && origin.presentation?.kind === "background-work"
@@ -726,7 +734,56 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
-          {watch && watch.ci ? (
+          {reviewRequests === null ? null : watch && reviewRequests ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {`Review requests on ${reviewRequests.numbers.length} ${reviewRequests.numbers.length === 1 ? "pull request" : "pull requests"}`}
+              </span>
+              <WatchMatchLinks refs={watch} includeIssue allPulls />
+            </div>
+          ) : watch && watch.issue !== undefined ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>Issue change observed</span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && watch.threadResolution !== undefined ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>Resolution observed</span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch &&
+            (watch.prComments !== undefined ||
+              watch.issueComments !== undefined) ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {typeof watch.count === "number" &&
+                Number.isSafeInteger(watch.count)
+                  ? `${watch.count} ${watch.count === 1 ? "comment" : "comments"} matched`
+                  : "Comments matched"}
+              </span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && watch.threadReplies !== undefined ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {typeof watch.count === "number" &&
+                Number.isSafeInteger(watch.count)
+                  ? `${watch.count} ${watch.count === 1 ? "reply" : "replies"} matched`
+                  : "Replies matched"}
+              </span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && watch.reviews !== undefined ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {typeof watch.count === "number" &&
+                Number.isSafeInteger(watch.count)
+                  ? `${watch.count} ${watch.count === 1 ? "review" : "reviews"} matched`
+                  : "Reviews matched"}
+              </span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && watch.ci ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>CI observed</span>
               <WatchMatchLinks refs={watch} includeIssue />
@@ -870,8 +927,15 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
       : "Agent prompt";
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
-  if (origin.kind === "watch")
-    return `${origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+  if (origin.kind === "watch") {
+    // A review request field that fails the shared check names no source.
+    if (
+      origin.reviewRequests !== undefined &&
+      !githubReviewRequestMatchRef(origin)
+    )
+      return `Watch: ${origin.name}`;
+    return `${origin.issue !== undefined ? "GitHub issue" : origin.reviewRequests !== undefined ? "GitHub review request" : origin.issueComments !== undefined ? "GitHub issue comment" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+  }
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;
@@ -1585,18 +1649,8 @@ export function MessageList({
     previousCommentProjection.current = next;
     return next;
   }, [timeline]);
-  const messageMeta = useMemo(
-    () =>
-      new Map(
-        messages.map((message) => [
-          message.id,
-          { createdAt: message.createdAt },
-        ]),
-      ),
-    [messages],
-  );
-  const messageMetaRef = useRef(messageMeta);
-  messageMetaRef.current = messageMeta;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   const openCommentComposer = useCallback(
     (target: HTMLElement, captured?: CapturedSelection) => {
@@ -1637,8 +1691,11 @@ export function MessageList({
       const renderedBlockIndex = Number(
         renderedBlock?.dataset.chatRenderBlockIndex,
       );
+      // Only a comment action needs this lookup. If ids repeat, the last
+      // match wins, even if it has no timestamp.
       const rowCreatedAt = rowId
-        ? messageMetaRef.current.get(rowId)?.createdAt
+        ? messagesRef.current.findLast((message) => message.id === rowId)
+            ?.createdAt
         : undefined;
       // Real comment targets are durable rendered rows. Without the row's
       // persistence time there is no stable coordinate that survives preview

@@ -59,7 +59,9 @@ in {
         User = cfg.user; Group = group;
         ExecStart = "${cfg.package}/bin/pandeck-relay run --state-dir ${gc.stateDir} --port ${toString gc.port} --socket ${socket}";
         RuntimeDirectory = "pandeck-relay"; RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "yes";
         UMask = "0077"; Restart = "on-failure"; RestartSec = 2;
+        RestartPreventExitStatus = 3;
         KillMode = "mixed"; TimeoutStopSec = "30s";
         ProtectHome = true; NoNewPrivileges = true; PrivateTmp = true;
       };

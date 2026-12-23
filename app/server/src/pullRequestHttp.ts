@@ -3,8 +3,11 @@
  * inventory in one request, POST `/api/pull-requests/merge` and
  * `/api/pull-requests/checkout`, its two actions, and
  * POST `/api/pull-requests/check`, the state read that answers a client whose
- * action went unanswered, and POST `/api/pull-requests/refresh`, the user's
- * explicit "read the providers now".
+ * action went unanswered, POST `/api/pull-requests/refresh`, the user's
+ * explicit "read the providers now", POST `/api/pull-requests/unfollow`,
+ * which stops following one pull request, POST
+ * `/api/pull-requests/review-jobs` (and `/retry`), the one-click Start review,
+ * and POST `/api/pull-requests/replies-seen`, which marks replies to you as read.
  *
  * The GET is a local persisted-snapshot read. Provider calls belong to
  * `pullRequestInventorySync.ts`, which refreshes that cache independently of
@@ -18,12 +21,15 @@ import {
   GIT_HOSTING_PROVIDER_KINDS,
   PULL_REQUEST_MERGE_METHODS,
   type GitHostingProviderKind,
-  type PullRequestInventoryResponse,
   type PullRequestMergeMethod,
+  type PullRequestRepliesSeenRequest,
+  type PullRequestRepliesSeenResponse,
+  type PullRequestUnfollowRequest,
   type PullRequestViewCheckRequest,
   type PullRequestViewCheckoutRequest,
   type PullRequestViewMergeRequest,
 } from "@assistant/shared";
+import type { PullRequestReviewJobStartRequest } from "@assistant/shared/pullRequestReviewJobs";
 import { BACKGROUND_PR_SYNC_ENABLED } from "./config.ts";
 import { errorText } from "./errors.ts";
 import {
@@ -31,16 +37,26 @@ import {
   sendJson as json,
   type HeaderFactory,
 } from "./httpJson.ts";
+import { readPullRequestInventorySnapshot } from "./pullRequestInventorySnapshot.ts";
 import {
-  pullRequestInventoryResponse,
-  readPullRequestInventorySnapshot,
-} from "./pullRequestInventorySnapshot.ts";
-import {
+  readPullRequestInventory,
   refreshPullRequestInventoryNow,
   refreshPullRequestInventorySnapshot,
+  unfollowPullRequestInInventory,
 } from "./pullRequestInventorySync.ts";
 import { readPullRequestConversation } from "./pullRequestConversation.ts";
+import { followKey } from "./pullRequestFollows.ts";
+import { followViewer } from "./pullRequestInventory.ts";
+import {
+  markRepliesSeen,
+  MAX_REPLY_ID_LENGTH,
+  unlistedReplyIds,
+} from "./pullRequestRepliesSeen.ts";
 import { checkoutPullRequestFromView } from "./pullRequestViewCheckout.ts";
+import {
+  retryPullRequestReviewJob,
+  startPullRequestReviewJob,
+} from "./pullRequestReviewJobRunner.ts";
 import {
   checkPullRequestFromView,
   mergePullRequestFromView,
@@ -67,8 +83,24 @@ export async function handlePullRequestApi(
     await handleCheckout(req, res, headers);
     return;
   }
+  if (url.pathname === "/api/pull-requests/review-jobs") {
+    await handleStartReviewJob(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/review-jobs/retry") {
+    await handleRetryReviewJob(req, res, headers);
+    return;
+  }
   if (url.pathname === "/api/pull-requests/refresh") {
     await handleRefresh(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/unfollow") {
+    await handleUnfollow(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/replies-seen") {
+    await handleRepliesSeen(req, res, headers);
     return;
   }
   if (url.pathname === "/api/pull-requests/conversation") {
@@ -84,24 +116,7 @@ export async function handlePullRequestApi(
     return;
   }
   try {
-    const snapshot = readPullRequestInventorySnapshot();
-    if (!snapshot) {
-      json(req, res, headers, 200, {
-        status: "cold",
-        items: [],
-        fetchedAt: null,
-      } satisfies PullRequestInventoryResponse);
-      return;
-    }
-    json(
-      req,
-      res,
-      headers,
-      200,
-      pullRequestInventoryResponse(
-        snapshot,
-      ) satisfies PullRequestInventoryResponse,
-    );
+    json(req, res, headers, 200, readPullRequestInventory());
   } catch (err) {
     json(req, res, headers, 500, { error: errorText(err) });
   }
@@ -175,9 +190,187 @@ async function handleCheckout(
     json(req, res, headers, 400, { error: errorText(err) });
     return;
   }
+  // The answer does NOT wait for the inventory rebuild: Review opens its draft
+  // at once and waits on exactly this response, so every second here is a
+  // second the user stares at "Preparing checkout". The checkout joins itself
+  // in the persisted snapshot before answering (`inventoryChanged`), which is
+  // what a following local GET needs; the rebuild only catches up the rest.
   await answer(req, res, headers, () =>
-    runThenRefreshInventory(() => checkoutPullRequestFromView(request)),
+    runThenStartInventoryRefresh(() => checkoutPullRequestFromView(request)),
   );
+}
+
+/**
+ * `POST /api/pull-requests/unfollow` — stop following one pull request. Local
+ * only: the follow record and the snapshot change, no provider is asked.
+ */
+async function handleUnfollow(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let request: PullRequestUnfollowRequest;
+  try {
+    request = parseIdentity(await readJsonBody(req, MAX_BODY_BYTES));
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(req, res, headers, async () =>
+    unfollowPullRequestInInventory(request),
+  );
+}
+
+/**
+ * `POST /api/pull-requests/review-jobs` — Start review: answer at once with
+ * the durable job for this pull request and head, new or already there. Its
+ * progress travels on the `pullRequestReviewJobs` topic, never on this reply.
+ */
+async function handleStartReviewJob(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let request: PullRequestReviewJobStartRequest;
+  try {
+    const body = await readJsonBody(req, MAX_BODY_BYTES);
+    const headSha = ((body ?? {}) as Record<string, unknown>)["headSha"];
+    if (typeof headSha !== "string" || !/^[0-9a-f]{7,64}$/i.test(headSha))
+      throw new Error("Invalid headSha: expected a commit id.");
+    request = { ...parseIdentity(body), headSha: headSha.toLowerCase() };
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(req, res, headers, async () =>
+    startPullRequestReviewJob(request),
+  );
+}
+
+/** `POST /api/pull-requests/review-jobs/retry` — run a refused or failed job again. */
+async function handleRetryReviewJob(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let id: string;
+  try {
+    const raw = (
+      ((await readJsonBody(req, MAX_BODY_BYTES)) ?? {}) as Record<
+        string,
+        unknown
+      >
+    )["id"];
+    if (typeof raw !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(raw))
+      throw new Error("Invalid review job id.");
+    id = raw;
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(req, res, headers, async () => retryPullRequestReviewJob(id));
+}
+
+/**
+ * `POST /api/pull-requests/replies-seen` — mark replies to you as read, for
+ * the account proven NOW, against the head the client saw them beside. Local
+ * only: the read-state store changes, the snapshot does not (every answer binds
+ * read state as it is served), and no provider is asked. With `unlisted`, the
+ * replies found over the cap are marked too: the client never holds their ids,
+ * so they are read from the snapshot's item, on that head only.
+ */
+async function handleRepliesSeen(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let request: PullRequestRepliesSeenRequest;
+  try {
+    request = parseRepliesSeenRequest(await readJsonBody(req, MAX_BODY_BYTES));
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(
+    req,
+    res,
+    headers,
+    async (): Promise<PullRequestRepliesSeenResponse> => {
+      const viewer = followViewer(request.provider, request.repositoryKey);
+      const ids = request.unlisted
+        ? [...request.ids, ...unlistedIdsOf(request, viewer)]
+        : request.ids;
+      return {
+        recorded:
+          ids.length > 0 &&
+          markRepliesSeen(request, viewer, request.headSha, ids),
+      };
+    },
+  );
+}
+
+/** The snapshot item's unlisted reply ids on the request's head, if any. */
+function unlistedIdsOf(
+  request: PullRequestRepliesSeenRequest,
+  viewer: ReturnType<typeof followViewer>,
+): string[] {
+  const key = followKey(request);
+  const item = Object.values(readPullRequestInventorySnapshot()?.projects ?? {})
+    .flatMap((project) => project.items)
+    .find((candidate) => followKey(candidate) === key);
+  return unlistedReplyIds(item, viewer, request.headSha);
+}
+
+/** Most reply ids one mark-read names: a pull request's two capped parts. */
+const MAX_SEEN_IDS = 100;
+
+/** The identity, the head the replies were shown beside, and their ids. */
+function parseRepliesSeenRequest(body: unknown): PullRequestRepliesSeenRequest {
+  const identity = parseIdentity(body);
+  const value = (body ?? {}) as Record<string, unknown>;
+  const headSha = value["headSha"];
+  if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha))
+    throw new Error("Invalid headSha: expected a 40-hex commit.");
+  const unlisted = value["unlisted"];
+  if (unlisted !== undefined && unlisted !== true)
+    throw new Error("Invalid unlisted: expected true when present.");
+  const ids = value["ids"];
+  if (
+    !Array.isArray(ids) ||
+    (ids.length === 0 && !unlisted) ||
+    ids.length > MAX_SEEN_IDS ||
+    !ids.every(
+      (id) =>
+        typeof id === "string" &&
+        id.length > 0 &&
+        id.length <= MAX_REPLY_ID_LENGTH,
+    )
+  )
+    throw new Error(
+      `Invalid ids: expected up to ${MAX_SEEN_IDS} reply ids, at least one without unlisted.`,
+    );
+  return {
+    ...identity,
+    headSha: headSha.toLowerCase(),
+    ids: ids as string[],
+    ...(unlisted ? { unlisted: true as const } : {}),
+  };
 }
 
 /**
@@ -199,7 +392,15 @@ async function handleRefresh(
     json(req, res, headers, 405, { error: "Method not allowed" });
     return;
   }
-  await answer(req, res, headers, refreshPullRequestInventoryNow);
+  try {
+    json(req, res, headers, 200, await refreshPullRequestInventoryNow());
+  } catch (err) {
+    console.warn(
+      "[pull-requests] requested inventory refresh failed:",
+      errorText(err),
+    );
+    json(req, res, headers, 500, { error: "Could not refresh pull requests." });
+  }
 }
 
 async function handleConversation(
@@ -234,20 +435,16 @@ async function handleConversation(
 
 /**
  * Give a mutation's background refresh a short chance to land before the
- * client performs its following local GET. Never hold an already-completed
- * provider mutation open for a whole inventory fan-out, and never let cache
- * bookkeeping report that mutation as failed.
+ * client performs its following local GET. Merge keeps this wait: its answer
+ * changes PROVIDER state (an open pull request leaves the list), which only the
+ * rebuild can show, and the client refetches the moment the merge answers.
+ * Never hold an already-completed provider mutation open for a whole inventory
+ * fan-out, and never let cache bookkeeping report that mutation as failed.
  */
 async function runThenRefreshInventory<T>(run: () => Promise<T>): Promise<T> {
   const result = await run();
-  if (!BACKGROUND_PR_SYNC_ENABLED) return result;
-
-  const refresh = refreshPullRequestInventorySnapshot().catch((err) =>
-    console.warn(
-      "[pull-requests] post-action inventory refresh failed:",
-      errorText(err),
-    ),
-  );
+  const refresh = startInventoryRefresh();
+  if (!refresh) return result;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, 2_000);
@@ -256,6 +453,32 @@ async function runThenRefreshInventory<T>(run: () => Promise<T>): Promise<T> {
   await Promise.race([refresh, deadline]);
   if (timer) clearTimeout(timer);
   return result;
+}
+
+/**
+ * The same background refresh, without holding the answer for it. For an
+ * action whose own answer already carries what the client needs next, and which
+ * writes its local effect into the snapshot itself (the review checkout).
+ */
+async function runThenStartInventoryRefresh<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  const result = await run();
+  void startInventoryRefresh();
+  return result;
+}
+
+/** Start the coalesced provider rebuild; its failure is only logged. */
+function startInventoryRefresh(): Promise<void> | undefined {
+  if (!BACKGROUND_PR_SYNC_ENABLED) return undefined;
+  return refreshPullRequestInventorySnapshot().then(
+    () => undefined,
+    (err: unknown) =>
+      console.warn(
+        "[pull-requests] post-action inventory refresh failed:",
+        errorText(err),
+      ),
+  );
 }
 
 /** One status classification for both, so they cannot disagree about a refusal. */

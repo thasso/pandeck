@@ -5,8 +5,11 @@
  * zone Europe/Berlin. Each `X` is the exact result text (`content[0].text`,
  * or the preview object as `JSON.stringify(value, null, 2)`) or the exact
  * thrown message; each `X_REQUESTS` is the requested URLs, one per line.
- * NEVER edit these to make a later change pass: a difference is a change
- * in the local tools' behavior.
+ * A difference is a change in the local tools' behavior. Calendar's raw-row
+ * scan deliberately changes the request traces (Task-1618); its original
+ * payloads below document what the compact serializer and size fitter receive.
+ * Drive's late stream failures deliberately became truncated successes when
+ * local reads stopped at the prefix (Task-1650).
  */
 
 // google_calendar_list_events
@@ -151,8 +154,9 @@ export const CALENDAR_PLAIN = `{
   ]
 }`;
 
-export const CALENDAR_PLAIN_REQUESTS = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=25&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true
-https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=23&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true&pageToken=cal-page-2`;
+const CALENDAR_PAGE_ONE = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=250&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true`;
+const CALENDAR_PAGE_TWO = `${CALENDAR_PAGE_ONE}&pageToken=cal-page-2`;
+export const CALENDAR_PLAIN_REQUESTS = `${CALENDAR_PAGE_ONE}\n${CALENDAR_PAGE_TWO}`;
 
 export const CALENDAR_RENDER = `{
   "calendarId": "primary",
@@ -233,7 +237,7 @@ export const CALENDAR_RENDER = `{
       "htmlLink": "https://www.google.com/calendar/event?eid=ev-planning",
       "markdownLink": "[Team planning](https://www.google.com/calendar/event?eid=ev-planning)",
       "location": "Room 4",
-      "description": "Agenda: roadmap\\nSecond line",
+      "description": "Agenda: roadmap \\nSecond line",
       "start": "2026-07-06T10:00:00+02:00",
       "end": "2026-07-06T11:00:00+02:00",
       "allDay": false,
@@ -550,8 +554,7 @@ export const CALENDAR_RENDER = `{
   ]
 }`;
 
-export const CALENDAR_RENDER_REQUESTS = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=25&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true
-https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=23&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true&pageToken=cal-page-2
+export const CALENDAR_RENDER_REQUESTS = `${CALENDAR_PAGE_ONE}
 https://meet.googleapis.com/v2/conferenceRecords?filter=space.meeting_code+%3D+%22abc-defg-hij%22+AND+start_time+%3E%3D+%222026-07-05T22%3A00%3A00.000Z%22+AND+start_time+%3C+%222026-07-06T22%3A00%3A00.000Z%22&pageSize=100
 https://meet.googleapis.com/v2/spaces/space-1
 https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants?pageSize=100
@@ -560,6 +563,7 @@ https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants/p-1/particip
 https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants/p-2/participantSessions?pageSize=100
 https://meet.googleapis.com/v2/conferenceRecords/rec-1/transcripts?pageSize=100
 https://meet.googleapis.com/v2/conferenceRecords/rec-1/recordings?pageSize=100
+${CALENDAR_PAGE_TWO}
 https://meet.googleapis.com/v2/conferenceRecords?filter=space.meeting_code+%3D+%22xyz-abcd-efg%22+AND+start_time+%3E%3D+%222026-07-05T22%3A00%3A00.000Z%22+AND+start_time+%3C+%222026-07-06T22%3A00%3A00.000Z%22&pageSize=100`;
 
 export const CALENDAR_ENRICHMENT_FAILURE = `{
@@ -732,22 +736,11 @@ export const CALENDAR_ENRICHMENT_FAILURE = `{
   ]
 }`;
 
-export const CALENDAR_ENRICHMENT_FAILURE_REQUESTS = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=25&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true
-https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=23&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true&pageToken=cal-page-2
-https://meet.googleapis.com/v2/conferenceRecords?filter=space.meeting_code+%3D+%22abc-defg-hij%22+AND+start_time+%3E%3D+%222026-07-05T22%3A00%3A00.000Z%22+AND+start_time+%3C+%222026-07-06T22%3A00%3A00.000Z%22&pageSize=100
-https://meet.googleapis.com/v2/spaces/space-1
-https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants?pageSize=100
-https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants?pageSize=100&pageToken=participants-2
-https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants/p-1/participantSessions?pageSize=100
-https://meet.googleapis.com/v2/conferenceRecords/rec-1/participants/p-2/participantSessions?pageSize=100
-https://meet.googleapis.com/v2/conferenceRecords/rec-1/transcripts?pageSize=100
-https://meet.googleapis.com/v2/conferenceRecords/rec-1/recordings?pageSize=100
-https://meet.googleapis.com/v2/conferenceRecords?filter=space.meeting_code+%3D+%22xyz-abcd-efg%22+AND+start_time+%3E%3D+%222026-07-05T22%3A00%3A00.000Z%22+AND+start_time+%3C+%222026-07-06T22%3A00%3A00.000Z%22&pageSize=100`;
+export const CALENDAR_ENRICHMENT_FAILURE_REQUESTS = CALENDAR_RENDER_REQUESTS;
 
 export const CALENDAR_MEET_RECORDS_FAILURE = `Google Meet API returned HTTP 500: {"error":{"code":500,"message":"Internal error.","status":"INTERNAL"}}`;
 
-export const CALENDAR_MEET_RECORDS_FAILURE_REQUESTS = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=25&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true
-https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=2026-07-05T22%3A00%3A00.000Z&timeMax=2026-07-06T22%3A00%3A00.000Z&singleEvents=true&orderBy=startTime&maxResults=23&showDeleted=false&conferenceDataVersion=1&supportsAttachments=true&pageToken=cal-page-2
+export const CALENDAR_MEET_RECORDS_FAILURE_REQUESTS = `${CALENDAR_PAGE_ONE}
 https://meet.googleapis.com/v2/conferenceRecords?filter=space.meeting_code+%3D+%22abc-defg-hij%22+AND+start_time+%3E%3D+%222026-07-05T22%3A00%3A00.000Z%22+AND+start_time+%3C+%222026-07-06T22%3A00%3A00.000Z%22&pageSize=100`;
 
 // google_drive_search_files
@@ -1156,22 +1149,61 @@ export const DRIVE_GET_STREAM_EXPORT = `{
     "shortcutTargetId": null,
     "shortcutTargetMimeType": null
   },
-  "exportMimeType": "text/plain",
-  "truncated": false,
-  "textCharCount": 21,
+  "exportMimeType": "text/markdown",
+  "truncated": true,
+  "textCharCount": 12001,
   "renderRequested": false,
   "presentationGuidance": "The text field is available as context. Summarize or answer from it, and cite markdownLink/webViewLink when useful.",
-  "text": "Recovered plain text\\n"
+  "text": "${"p".repeat(12_000)}…"
 }`;
 
 export const DRIVE_GET_STREAM_EXPORT_REQUESTS = `https://www.googleapis.com/drive/v3/files/stream-doc?fields=id%2Cname%2CmimeType%2Cdescription%2CwebViewLink%2CwebContentLink%2CiconLink%2CcreatedTime%2CmodifiedTime%2Csize%2Cparents%2Cowners(displayName%2CemailAddress)%2ClastModifyingUser(displayName%2CemailAddress)%2CexportLinks%2CshortcutDetails&supportsAllDrives=true
-https://www.googleapis.com/drive/v3/files/stream-doc/export?mimeType=text%2Fmarkdown
-https://www.googleapis.com/drive/v3/files/stream-doc/export?mimeType=text%2Fplain`;
+https://www.googleapis.com/drive/v3/files/stream-doc/export?mimeType=text%2Fmarkdown`;
 
-export const DRIVE_GET_STREAM_MEDIA = `stream reset after the prefix`;
+export const DRIVE_GET_STREAM_MEDIA = `{
+  "file": {
+    "id": "stream-txt",
+    "name": "streamed.txt",
+    "mimeType": "text/plain",
+    "description": null,
+    "webViewLink": "https://drive.google.com/file/d/stream-txt/view",
+    "webContentLink": null,
+    "markdownLink": "[streamed.txt](https://drive.google.com/file/d/stream-txt/view)",
+    "iconLink": "https://example.com/icons/stream-txt.png",
+    "createdTime": "2026-07-01T09:00:00.000Z",
+    "modifiedTime": "2026-07-06T07:15:00.000Z",
+    "localCreated": "01.07.2026, 11:00",
+    "localModified": "06.07.2026, 09:15",
+    "size": null,
+    "parents": [
+      "folder-1"
+    ],
+    "owners": [
+      {
+        "displayName": "Ada Example",
+        "emailAddress": "ada@example.com"
+      }
+    ],
+    "lastModifyingUser": {
+      "displayName": "Bob Example",
+      "emailAddress": "bob@example.com"
+    },
+    "exportMimeTypes": [],
+    "shortcutTargetId": null,
+    "shortcutTargetMimeType": null
+  },
+  "exportMimeType": "text/plain",
+  "truncated": true,
+  "textCharCount": 12001,
+  "renderRequested": false,
+  "presentationGuidance": "The text field is available as context. Summarize or answer from it, and cite markdownLink/webViewLink when useful.",
+  "text": "${"p".repeat(12_000)}…"
+}`;
 
 export const DRIVE_GET_STREAM_MEDIA_REQUESTS = `https://www.googleapis.com/drive/v3/files/stream-txt?fields=id%2Cname%2CmimeType%2Cdescription%2CwebViewLink%2CwebContentLink%2CiconLink%2CcreatedTime%2CmodifiedTime%2Csize%2Cparents%2Cowners(displayName%2CemailAddress)%2ClastModifyingUser(displayName%2CemailAddress)%2CexportLinks%2CshortcutDetails&supportsAllDrives=true
 https://www.googleapis.com/drive/v3/files/stream-txt?alt=media&supportsAllDrives=true`;
+
+export const DRIVE_GET_EARLY_STREAM_MEDIA = `stream reset after the prefix`;
 
 export const DRIVE_GET_FOLDER = `Team folder is a Drive folder. List its contents with google_drive_search_files folderId="folder-1", or fetch the whole folder with google_drive_download.`;
 
@@ -2132,7 +2164,7 @@ export const MEET_CALENDAR_MATCHES = `{
           "title": "Team planning",
           "htmlLink": "https://www.google.com/calendar/event?eid=ev-planning",
           "markdownLink": "[Team planning](https://www.google.com/calendar/event?eid=ev-planning)",
-          "description": "Agenda: roadmap\\nSecond line",
+          "description": "Agenda: roadmap \\nSecond line",
           "start": "2026-07-06T10:00:00+02:00",
           "end": "2026-07-06T11:00:00+02:00",
           "localStart": "06.07.2026, 10:00",

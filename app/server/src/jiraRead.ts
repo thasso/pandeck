@@ -23,7 +23,8 @@ export type JiraReadRefusalCode =
   | "sprint_board_invalid"
   | "sprint_scope_missing"
   | "sprint_state_unknown"
-  | "project_without_board";
+  | "project_without_board"
+  | "attachments_issue_missing";
 
 /**
  * An input refusal. `message` is the local tool's text and may name the

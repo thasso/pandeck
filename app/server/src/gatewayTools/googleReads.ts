@@ -6,8 +6,9 @@
  * user with the vault's Google access view. Read-only, no approval.
  *
  * Where the edge differs from the local tools (plan v03):
- * - no `render` (the edge has no cards); every schema gains `timeZone`, and
- *   the answer names the zone it used (`googleRead.ts`);
+ * - no `render` argument; client connections opt in to a Calendar card out
+ *   of band. Every schema gains `timeZone`, and the answer names the zone
+ *   it used (`googleRead.ts`);
  * - `google_drive_get_file`'s description drops `google_drive_download`,
  *   which the edge does not offer;
  * - the edge's policy: fixed failure texts, the area gate, Google's API
@@ -18,7 +19,13 @@
  * unchanged.
  */
 import {
+  CALENDAR_CARD_MAX_BYTES,
+  calendarAnswerBytes,
+} from "../googleCalendarBudget.ts";
+import { calendarCardLogLine } from "../googleCalendarCardLog.ts";
+import {
   prepareCalendarEventsRead,
+  runCalendarCardRead,
   runCalendarEventsRead,
   type ListCalendarEventsParams,
 } from "../googleCalendarRead.ts";
@@ -53,7 +60,11 @@ import {
   googleGmailReadParamsSchema,
   googleMeetListRecordsParamsSchema,
 } from "../googleReadSchemas.ts";
-import type { GoogleToolDescriptor, ObjectSchema } from "./descriptor.ts";
+import {
+  CardResult,
+  type GoogleToolDescriptor,
+  type ObjectSchema,
+} from "./descriptor.ts";
 import { runEdgeGoogleRead } from "./googleRead.ts";
 
 /** Answers with document or mail text up to 100,000 characters. */
@@ -62,6 +73,7 @@ const TEXT_RESULT_CHARS = 250_000;
 const LIST_RESULT_CHARS = 150_000;
 /** The two optionally enriched reads need more time than the host default. */
 const ENRICHED_READ_DEADLINE_MS = 120_000;
+const EDGE_CALENDAR_CARD_MAX_CALL_REQUESTS = 600;
 
 const READ = { effect: "read", integration: "google" } as const;
 
@@ -109,6 +121,10 @@ const GOOGLE_EDGE_CALENDAR_SCHEMA = edgeSchema(
     detailLevel: without(
       calendarProperties.detailLevel.description,
       " render=true uses full.",
+    ),
+    maxResults: without(
+      calendarProperties.maxResults.description,
+      " (100 with render=true)",
     ),
   },
 );
@@ -163,6 +179,46 @@ const googleCalendarListEventsEdge: GoogleToolDescriptor = {
   deadlineMs: ENRICHED_READ_DEADLINE_MS,
   execute: (params, ctx) => {
     const input = params as ListCalendarEventsParams;
+    if (ctx.cardPayload) {
+      const cardMode = { cardMode: true };
+      return runEdgeGoogleRead(ctx, params, {
+        areas: ["calendar", "meet"],
+        maxRequests: EDGE_CALENDAR_CARD_MAX_CALL_REQUESTS,
+        check: () => {
+          prepareCalendarEventsRead(input, "UTC", cardMode);
+        },
+        run: async (google) => {
+          const { timeZone } = google;
+          const { digest, card, report } = await runCalendarCardRead(
+            prepareCalendarEventsRead(input, timeZone, cardMode),
+            google,
+            {
+              deadlineAt: ctx.deadlineAt,
+              // Reserve the field plus its comma for the final serialized card.
+              targetBytes:
+                CALENDAR_CARD_MAX_BYTES -
+                (calendarAnswerBytes({ timeZone }) - 1),
+            },
+          );
+          const json = { ...digest, timeZone };
+          const cardPayload = JSON.stringify({ ...card, timeZone });
+          // One policy served the zone read too, so this is the whole call.
+          const requests =
+            EDGE_CALENDAR_CARD_MAX_CALL_REQUESTS -
+            google.policy.requestsRemaining();
+          return new CardResult(
+            json,
+            cardPayload,
+            calendarCardLogLine(report, {
+              requests,
+              cap: EDGE_CALENDAR_CARD_MAX_CALL_REQUESTS,
+              digest: JSON.stringify(json),
+              card: cardPayload,
+            }),
+          );
+        },
+      });
+    }
     return runEdgeGoogleRead(ctx, params, {
       areas:
         input.includeMeetRecords === true || input.includeMeetArtifacts === true

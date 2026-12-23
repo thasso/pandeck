@@ -1,56 +1,158 @@
 /**
- * The engine half of a new session whose caller resolved its runtime as a
- * harness, a provider and a model id (`docs/agent-harnesses.md`): Claude
- * names its model by id and runs under an id minted here, so `createSession`
- * checks it against every other holder; pi runs on a model handle resolved on
- * the session's account. The caller hands over the runtime as it froze it and
- * never reads its engine: the session does not exist yet, so there is no
- * `activeEngine` to ask, and this seam converts the frozen choice into the
- * engine's spec without deriving, defaulting or replacing any part of it. The
- * caller keeps everything else the session starts with, and how a model the
- * account cannot run is reported.
+ * Prepare the engine's creation spec for a new session. Callers own account
+ * selection, admission, placement, and reporting a missing model. Exact
+ * selections never fall back; only the Personal Assistant's configured slot
+ * can fall back to a helper model on the chosen account.
  */
 import { randomUUID } from "node:crypto";
-import type { Harness } from "@assistant/shared";
-import type { NewSession, SessionStart } from "./create.ts";
-import { piModelForAccount } from "./models.ts";
+import { harnessForModelProvider, type Harness } from "@assistant/shared";
+import { getSettings } from "../settings.ts";
+import type { NewSession, PiModel, SessionStart } from "./create.ts";
+import { claudeModelAlias } from "./curatedModels.ts";
+import {
+  piModelForAccount,
+  piModelForSlot,
+  storedSessionModelOption,
+} from "./models.ts";
 
-/** The resolved runtime: the engine, and the model it runs on the account. */
-interface ResolvedRuntime {
-  readonly harness: Harness;
+interface ModelSelection {
   readonly provider: string;
   readonly modelId: string;
 }
 
+/** Injectable lookup and ID generation; neither decides whether to admit. */
+interface NamedRuntimeDeps {
+  findPiModel(
+    profileId: string,
+    provider: string,
+    modelId: string,
+  ): Promise<PiModel | undefined>;
+  newSessionId(): string;
+}
+
+type CreationPolicy =
+  | { kind: "named"; deps: NamedRuntimeDeps }
+  | { kind: "assistant"; profileInstructions: string }
+  | { kind: "merge" };
+
+interface PreparedRuntime {
+  spec: NewSession;
+  windowModel: { provider: string; contextWindow?: number };
+}
+
+/** Only a pi lookup suspends; callers with a late guard must not await Claude. */
+type Preparation = PreparedRuntime | Promise<PreparedRuntime | undefined>;
+
 type RuntimeSessionEngine = (
   start: SessionStart,
-  model: ResolvedRuntime,
-) => Promise<NewSession | undefined>;
+  selection: ModelSelection,
+  policy: CreationPolicy,
+) => Preparation;
+
+async function preparePi(
+  start: SessionStart,
+  selection: ModelSelection,
+  policy: CreationPolicy,
+): Promise<PreparedRuntime | undefined> {
+  const profileId = start.credentialProfileId;
+  const { provider, modelId } = selection;
+  let model: PiModel | undefined;
+  switch (policy.kind) {
+    case "named":
+      model = await policy.deps.findPiModel(profileId, provider, modelId);
+      break;
+    case "assistant":
+      model = await piModelForSlot(selection, profileId);
+      break;
+    case "merge": {
+      const { piModelForAccount: findModel } = await import("./models.ts");
+      model = await findModel(profileId, provider, modelId);
+      break;
+    }
+  }
+  return model
+    ? { spec: { ...start, harness: "pi", model }, windowModel: model }
+    : undefined;
+}
 
 const engines: Record<Harness, RuntimeSessionEngine> = {
-  "claude-sdk": async (start, model) => ({
-    ...start,
-    harness: "claude-sdk",
-    id: randomUUID(),
-    modelId: model.modelId,
-  }),
-  pi: async (start, model) => {
-    const handle = await piModelForAccount(
-      start.credentialProfileId,
-      model.provider,
-      model.modelId,
-    );
-    return handle ? { ...start, harness: "pi", model: handle } : undefined;
+  pi: preparePi,
+  "claude-sdk": (start, selection, policy) => {
+    if (policy.kind !== "named" && !getSettings().claudeSdk.enabled) {
+      if (policy.kind === "assistant")
+        return preparePi(start, selection, policy);
+      throw new Error(
+        "Claude SDK is disabled; configure a pi model for the merge agent.",
+      );
+    }
+    const { provider, modelId } = selection;
+    const windowModel = storedSessionModelOption(
+      "claude-sdk",
+      provider,
+      modelId,
+    ) ?? { provider };
+    return {
+      windowModel,
+      spec: {
+        ...start,
+        harness: "claude-sdk",
+        modelId: policy.kind === "merge" ? claudeModelAlias(modelId) : modelId,
+        ...(policy.kind === "named" ? { id: policy.deps.newSessionId() } : {}),
+        ...(policy.kind === "assistant"
+          ? { additionalSystemPrompt: policy.profileInstructions }
+          : {}),
+      },
+    };
   },
 };
 
-/**
- * The session to create from `start` on the engine and model `runtime` names:
- * undefined when the session's account cannot run that model.
- */
-export function runtimeSessionSpec(
+/** Exact peer/workflow selection with a caller-named ID where the engine takes one. */
+export function prepareNamedRuntime(
   start: SessionStart,
-  runtime: ResolvedRuntime,
+  selection: ModelSelection,
+  deps: NamedRuntimeDeps,
+): Preparation {
+  return engines[harnessForModelProvider(selection.provider)](
+    start,
+    selection,
+    { kind: "named", deps },
+  );
+}
+
+/** The PA's configured slot, on the account already chosen by accountForSlot. */
+export function prepareAssistantRuntime(
+  start: SessionStart,
+  slot: ModelSelection,
+  profileInstructions: string,
+): Preparation {
+  return engines[harnessForModelProvider(slot.provider)](start, slot, {
+    kind: "assistant",
+    profileInstructions,
+  });
+}
+
+/** The merge agent's exact model, refusing when its selected integration is disabled. */
+export function prepareMergeRuntime(
+  start: SessionStart,
+  selection: ModelSelection,
+): Preparation {
+  return engines[harnessForModelProvider(selection.provider)](
+    start,
+    selection,
+    { kind: "merge" },
+  );
+}
+
+/** A schedule's frozen harness and model, with the same exact named preparation. */
+export async function runtimeSessionSpec(
+  start: SessionStart,
+  runtime: ModelSelection & { readonly harness: Harness },
 ): Promise<NewSession | undefined> {
-  return engines[runtime.harness](start, runtime);
+  const preparation = engines[runtime.harness](start, runtime, {
+    kind: "named",
+    deps: { findPiModel: piModelForAccount, newSessionId: randomUUID },
+  });
+  const prepared =
+    preparation instanceof Promise ? await preparation : preparation;
+  return prepared?.spec;
 }

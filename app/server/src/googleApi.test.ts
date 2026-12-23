@@ -104,76 +104,76 @@ function split(text: string, ...at: number[]): Uint8Array[] {
   return cuts.slice(1).map((end, i) => all.slice(cuts[i]!, end));
 }
 
-async function edgeText(response: Response, maxChars: number) {
+const TEXT_POLICIES = [
+  ["EDGE", edge],
+  ["LOCAL", () => LOCAL_POLICY],
+] as const;
+
+async function readText(
+  policy: () => GoogleReadPolicy,
+  response: Response,
+  maxChars: number,
+) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => response),
   );
-  return googleGetText(ctxOf(edge()), "drive", "files/x?alt=media", maxChars);
+  return googleGetText(ctxOf(policy()), "drive", "files/x?alt=media", maxChars);
 }
 
-describe("the edge's text reader", () => {
-  test("a body of exactly maxChars is read whole; maxChars + 1 stops at the prefix", async () => {
-    assert.equal(
-      await edgeText(new Response("a".repeat(10)), 10),
-      "a".repeat(10),
-    );
-    assert.equal(
-      await edgeText(new Response("a".repeat(11)), 10),
-      "a".repeat(11),
-    );
-    assert.equal(
-      await edgeText(new Response("a".repeat(50)), 10),
-      "a".repeat(11),
-    );
-  });
+for (const [name, policy] of TEXT_POLICIES)
+  describe(`the ${name} text reader`, () => {
+    const policyText = (response: Response, maxChars: number) =>
+      readText(policy, response, maxChars);
 
-  test("a 300,000-char body pulls at most one chunk past the prefix and is cancelled", async () => {
-    const chunk = bytes("z".repeat(16_384));
-    const { response, state } = streamed(Array(19).fill(chunk));
-    const text = await edgeText(response, 12_000);
-    assert.equal(text, "z".repeat(12_001));
-    assert.ok(state.pulled <= 2, `pulled ${state.pulled}`);
-    assert.ok(state.cancelled);
-  });
-
-  for (const [label, char] of [
-    ["é (2 bytes)", "é"],
-    ["an emoji (4 bytes)", "😀"],
-  ] as const)
-    test(`${label} split across chunks decodes as res.text() does`, async () => {
-      const text = `${"a".repeat(5)}${char}${"b".repeat(10)}`;
-      for (let cut = 1; cut < bytes(char).byteLength; cut += 1) {
-        const expected = (await new Response(text).text()).slice(0, 9);
-        const { response } = streamed(split(text, 5 + cut));
-        assert.equal(await edgeText(response, 8), expected, `cut ${cut}`);
-      }
+    test("a body of exactly maxChars is read whole; maxChars + 1 stops at the prefix", async () => {
+      assert.equal(
+        await policyText(new Response("a".repeat(10)), 10),
+        "a".repeat(10),
+      );
+      assert.equal(
+        await policyText(new Response("a".repeat(11)), 10),
+        "a".repeat(11),
+      );
+      assert.equal(
+        await policyText(new Response("a".repeat(50)), 10),
+        "a".repeat(11),
+      );
     });
 
-  test("prefix then error: EDGE returns the prefix, body cancelled; LOCAL throws", async () => {
-    const edgeStream = streamed([bytes("p".repeat(12_002))], true);
-    assert.equal(
-      await edgeText(edgeStream.response, 12_000),
-      "p".repeat(12_001),
-    );
-    assert.ok(edgeStream.state.cancelled);
+    test("a 300,000-char body pulls at most one chunk past the prefix and is cancelled", async () => {
+      const chunk = bytes("z".repeat(16_384));
+      const { response, state } = streamed(Array(19).fill(chunk));
+      const text = await policyText(response, 12_000);
+      assert.equal(text, "z".repeat(12_001));
+      assert.ok(state.pulled <= 2, `pulled ${state.pulled}`);
+      assert.ok(state.cancelled);
+    });
 
-    const local = streamed([bytes("p".repeat(12_002))], true);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => local.response),
-    );
-    await assert.rejects(
-      googleGetText(ctxOf(LOCAL_POLICY), "drive", "files/x?alt=media", 12_000),
-      /stream reset/,
-    );
-  });
+    for (const [label, char] of [
+      ["é (2 bytes)", "é"],
+      ["an emoji (4 bytes)", "😀"],
+    ] as const)
+      test(`${label} split across chunks decodes as res.text() does`, async () => {
+        const text = `${"a".repeat(5)}${char}${"b".repeat(10)}`;
+        for (let cut = 1; cut < bytes(char).byteLength; cut += 1) {
+          const expected = (await new Response(text).text()).slice(0, 9);
+          const { response } = streamed(split(text, 5 + cut));
+          assert.equal(await policyText(response, 8), expected, `cut ${cut}`);
+        }
+      });
 
-  test("an error before the prefix is complete is thrown", async () => {
-    const { response } = streamed([bytes("p".repeat(100))], true);
-    await assert.rejects(edgeText(response, 12_000), /stream reset/);
+    test("prefix then error returns the prefix, body cancelled", async () => {
+      const { response, state } = streamed([bytes("p".repeat(12_002))], true);
+      assert.equal(await policyText(response, 12_000), "p".repeat(12_001));
+      assert.ok(state.cancelled);
+    });
+
+    test("an error before the prefix is complete is thrown", async () => {
+      const { response } = streamed([bytes("p".repeat(100))], true);
+      await assert.rejects(policyText(response, 12_000), /stream reset/);
+    });
   });
-});
 
 /** An error answer whose body fails before any byte. */
 function failedBody(status: number, err: unknown = new Error("body reset")) {
@@ -346,6 +346,23 @@ describe("the edge's terminal latch", () => {
     const policy = edge();
     for (let i = 0; i < 200; i += 1) policy.beforeRequest(undefined);
     assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
+    assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
+  });
+
+  test("an opted-in 600-request cap counts down and refuses request 601", () => {
+    const policy = edgeReadPolicy({
+      signal: new AbortController().signal,
+      describeFailure: () => "fixed",
+      maxRequests: 600,
+    });
+    assert.equal(LOCAL_POLICY.requestsRemaining(), Infinity);
+    assert.equal(policy.requestsRemaining(), 600);
+    for (let i = 0; i < 599; i++) policy.beforeRequest(undefined);
+    assert.equal(policy.requestsRemaining(), 1);
+    assert.equal(policy.attachmentFits(null), true);
+    policy.beforeRequest(undefined);
+    assert.equal(policy.requestsRemaining(), 0);
+    assert.equal(policy.attachmentFits(null), false);
     assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
   });
 

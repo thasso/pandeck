@@ -223,6 +223,7 @@ test("Claude: a denied app tool is neither listed nor callable", async () => {
   const server = createClaudeSessionToolServer({
     id: "claude-tools",
     assertToolAdmission() {},
+    captureCardPayload: () => undefined,
     agentType: "developer",
     sessionMode: "build",
     cwd: tmp,

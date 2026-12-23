@@ -184,6 +184,7 @@ export interface PushTunnelDeps {
    * `pandeck-push/1`, half-open capable, with no agent.
    */
   connectEdge(): tls.TLSSocket;
+  onEdgeForbidden?(): void;
   limits?: Partial<PushTunnelLimits> | undefined;
 }
 
@@ -383,6 +384,7 @@ export function createPushTunnel(deps: PushTunnelDeps): PushTunnel {
         if (parsed.state !== "done") return;
         if (parsed.status >= 200) {
           edgeStatus = parsed.status;
+          if (parsed.status === 403) deps.onEdgeForbidden?.();
           return;
         }
         buf = buf.subarray(parsed.end);

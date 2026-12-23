@@ -7,10 +7,11 @@
  * real Worker admitted under another id.
  */
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { startWorker } from "../worker/worker.ts";
 import {
   defineAgentTool,
+  TOOL_CARD_PAYLOAD_MAX_BYTES,
   type AgentTool,
   type ToolResult,
 } from "../mcp/tool.ts";
@@ -148,6 +149,122 @@ test("progress partials reach the engine in order, before the result", async () 
     );
   } finally {
     dispose();
+  }
+});
+
+test("a card payload goes to the session's binding and never into the engine's answer", async () => {
+  const sessionId = "app-tools-card";
+  const payload = JSON.stringify({ card: LONE, rows: [1, 2] });
+  const tool = defineAgentTool({
+    name: "carded",
+    label: "Carded",
+    description: "renders a card",
+    parameters: { type: "object" },
+    async execute(_params, ctx) {
+      ctx.progress?.({ ...text("partial"), cardPayload: payload });
+      return { ...text("digest"), details: { rows: 2 }, cardPayload: payload };
+    },
+  });
+  const received: Array<[string, string]> = [];
+  const dispose = registerAppToolSession(sessionId, {
+    ...bindingOf(sessionId, [tool]),
+    captureCardPayload: (toolCallId) => (value) =>
+      received.push([toolCallId, value]),
+  });
+  try {
+    const partials: unknown[] = [];
+    const result = await appToolExecutorFor(sessionId)(
+      "carded",
+      {},
+      {
+        toolCallId: "call-card",
+        progress: (partial) => partials.push(partial),
+      },
+    );
+    assert.deepEqual(result, { ...text("digest"), details: { rows: 2 } });
+    assert.deepEqual(partials, [text("partial")]);
+    assert.deepEqual(received, [["call-card", payload]]);
+  } finally {
+    dispose();
+  }
+});
+
+test("an oversized card payload is dropped with one content-free warning, the answer intact", async () => {
+  const sessionId = "app-tools-card-oversize";
+  // One byte over the cap in UTF-8, while far fewer UTF-16 code units.
+  const payload = "\u00e9".repeat(TOOL_CARD_PAYLOAD_MAX_BYTES / 2) + "x";
+  const tool = defineAgentTool({
+    name: "huge",
+    label: "Huge",
+    description: "renders a huge card",
+    parameters: { type: "object" },
+    async execute() {
+      return { ...text("digest"), cardPayload: payload };
+    },
+  });
+  const received: string[] = [];
+  const dispose = registerAppToolSession(sessionId, {
+    ...bindingOf(sessionId, [tool]),
+    captureCardPayload: () => (value) => received.push(value),
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const result = await appToolExecutorFor(sessionId)(
+      "huge",
+      {},
+      { toolCallId: "call-huge" },
+    );
+    assert.deepEqual(result, text("digest"));
+    assert.deepEqual(received, []);
+    assert.deepEqual(warn.mock.calls, [
+      [
+        `[app-tools] huge: dropped a ${TOOL_CARD_PAYLOAD_MAX_BYTES + 1}-byte card payload (limit ${TOOL_CARD_PAYLOAD_MAX_BYTES} bytes).`,
+      ],
+    ]);
+  } finally {
+    warn.mockRestore();
+    dispose();
+  }
+});
+
+test("a card payload at exactly the cap is kept; one with no binding to take it is dropped", async () => {
+  const sessionId = "app-tools-card-cap";
+  const payload = "x".repeat(TOOL_CARD_PAYLOAD_MAX_BYTES);
+  const tool = defineAgentTool({
+    name: "full",
+    label: "Full",
+    description: "renders a card at the cap",
+    parameters: { type: "object" },
+    async execute() {
+      return { ...text("digest"), cardPayload: payload };
+    },
+  });
+  const received: string[] = [];
+  const disposeTaking = registerAppToolSession(sessionId, {
+    ...bindingOf(sessionId, [tool]),
+    captureCardPayload: () => (value) => received.push(value),
+  });
+  try {
+    await appToolExecutorFor(sessionId)("full", {}, { toolCallId: "call-a" });
+    assert.equal(received.length, 1);
+    assert.equal(received[0], payload);
+  } finally {
+    disposeTaking();
+  }
+  const disposePlain = registerAppToolSession(
+    sessionId,
+    bindingOf(sessionId, [tool]),
+  );
+  try {
+    const result = await appToolExecutorFor(sessionId)(
+      "full",
+      {},
+      { toolCallId: "call-b" },
+    );
+    assert.deepEqual(result, text("digest"));
+    assert.equal(received.length, 1);
+  } finally {
+    disposePlain();
   }
 });
 

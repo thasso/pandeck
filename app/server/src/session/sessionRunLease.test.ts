@@ -9,11 +9,13 @@ import { afterEach, test } from "vitest";
 import {
   assertSessionRunnable,
   beginPromptRun,
+  beginWorktreeFork,
   reserveWorktreeForMutation,
   reserveWorktreeForRemoval,
   resetSessionRunLeasesForTests,
   setSessionWorktreeResolverForTests,
 } from "./sessionRunLease.ts";
+import { assertWorktreeNotBeingRemoved } from "../db/worktreeAdmission.ts";
 import {
   promptRuntimeSessionWithRuntime,
   type RuntimePromptDriver,
@@ -60,6 +62,25 @@ test("a session linked after the hold is refused by it too", () => {
   beginPromptRun("s-new")();
 });
 
+test("a removal hold also closes the worktree to new links; a mutation hold does not", () => {
+  const release = reserveWorktreeForRemoval("wt-1", "being removed.");
+  assert.ok(release);
+  // The guarded writers (session links, review comments and sets) refuse.
+  assert.throws(
+    () => assertWorktreeNotBeingRemoved("wt-1"),
+    /being removed right now/,
+  );
+  assertWorktreeNotBeingRemoved("wt-2");
+  release();
+  assertWorktreeNotBeingRemoved("wt-1");
+
+  const mutation = reserveWorktreeForMutation("wt-1", "s1", "delivering.");
+  assert.ok(mutation);
+  // Delivery changes the checkout but never deletes it.
+  assertWorktreeNotBeingRemoved("wt-1");
+  mutation();
+});
+
 test("a run in flight refuses a removal of its worktree, which must then stop", () => {
   sessionsIn({ s1: "wt-1" });
   const releaseRun = beginPromptRun("s1");
@@ -73,6 +94,30 @@ test("a run in flight refuses a removal of its worktree, which must then stop", 
   const release = reserveWorktreeForRemoval("wt-1", "cleanup");
   assert.ok(release, "released again once the run finished");
   release!();
+});
+
+test("forks count against removal only, until every fork releases", () => {
+  const wt = "wt-1";
+  sessionsIn({ caller: wt });
+  const first = beginWorktreeFork(wt);
+  const second = beginWorktreeFork(wt);
+  assert.doesNotThrow(() => assertSessionRunnable("caller"));
+  assert.equal(reserveWorktreeForRemoval(wt, "cleanup"), undefined);
+  const removeOther = reserveWorktreeForRemoval("wt-other", "cleanup");
+  assert.ok(removeOther);
+  removeOther();
+  const prompt = beginPromptRun("caller");
+  const mutation = reserveWorktreeForMutation(wt, "caller", "checked delivery");
+  assert.ok(mutation, "a fork must not count as another prompt");
+  mutation();
+  prompt();
+  first();
+  first();
+  assert.equal(reserveWorktreeForRemoval(wt, "cleanup"), undefined);
+  second();
+  const release = reserveWorktreeForRemoval(wt, "cleanup");
+  assert.ok(release);
+  release();
 });
 
 test("a caller may reserve its own running worktree but no peer may write or start", () => {

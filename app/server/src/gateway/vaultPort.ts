@@ -121,8 +121,9 @@ export type OAuthIntegration = "atlassian" | "slack" | "github" | "google";
  * (1.4, Task-1566) the user's GitHub personal access token and (1.6,
  * Task-1607) the user's Forgejo access token, (1.9, Task-1609) the user's
  * Context7 and Brave Search API keys, (1.10, Task-1620) the user's
- * pasted, non-rotating Slack user token, and (1.11, Task-1608) the user's
- * Tempo API token. Also (1.7, Task-1610) the user's
+ * pasted, non-rotating Slack user token, (1.11, Task-1608) the user's
+ * Tempo API token, and (1.12, Task-1695) the user's bound Coder token.
+ * Also (1.7, Task-1610) the user's
  * OpenAI-compatible keys, which the edge puts: sealed with recipients, else
  * kept as a 0600 file.
  */
@@ -134,7 +135,8 @@ export type Integration =
   | "context7"
   | "brave"
   | "slack-token"
-  | "tempo";
+  | "tempo"
+  | "coder";
 
 /**
  * A get's answer. For an OAuth record `credential` is the access view, never

@@ -7,7 +7,9 @@ vi.mock("../../googleSettings.ts", () => ({
 vi.mock("../../userProfile.ts", () => ({
   userTimeZone: () => "Europe/Berlin",
 }));
-vi.mock("../../googleWorkspaceLinking.ts", () => ({
+// Partial: the scheduler's real `meetLookupCode` decides which events start a chain.
+vi.mock("../../googleWorkspaceLinking.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../googleWorkspaceLinking.ts")>()),
   findMeetRecordsForCalendarEvent: vi.fn(async () => []),
 }));
 
@@ -103,10 +105,11 @@ describe("retained Google Calendar agent tool", () => {
     expect(findMeetRecordsForCalendarEvent).not.toHaveBeenCalled();
   });
 
-  test("keeps rich tool-card output and optional Meet attendance lookup", async () => {
+  test("returns rich Calendar card data separately from the compact digest", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json({ items: [event("rich")] }),
     );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const result = await tool.execute(
       { date: "2026-07-06", render: true },
       context,
@@ -115,11 +118,21 @@ describe("retained Google Calendar agent tool", () => {
       result.content[0]!.type === "text" ? result.content[0]!.text : "{}",
     );
     expect(payload).toMatchObject({
+      cardShown: true,
+      eventCount: 1,
+      days: {
+        "2026-07-06": [["10:00", "11:00", "Planning", "accepted", "M", 1]],
+      },
+    });
+    expect(result.details).toEqual(payload);
+    expect(payload).not.toHaveProperty("events");
+    const card = JSON.parse(result.cardPayload!);
+    expect(card).toMatchObject({
       renderRequested: true,
       detailLevel: "full",
       eventCount: 1,
     });
-    expect(payload.events[0]).toMatchObject({
+    expect(card.events[0]).toMatchObject({
       description: "Agenda",
       attendees: [{ self: true, responseStatus: "accepted" }],
     });
@@ -129,6 +142,45 @@ describe("retained Google Calendar agent tool", () => {
         includeParticipants: true,
       }),
     );
+    // Counting requests keeps the local policy unbounded for the chains.
+    const { ctx } = vi.mocked(findMeetRecordsForCalendarEvent).mock
+      .calls[0]![0];
+    expect(ctx.policy.requestsRemaining()).toBe(Infinity);
+    const text =
+      result.content[0]!.type === "text" ? result.content[0]!.text : "";
+    expect(log.mock.calls).toEqual([
+      [
+        expect.stringMatching(
+          new RegExp(
+            `^\\[tools\\] calendar card end=end_of_range first_meet=none events=1 offset=0 next_offset=none requests=1 cap=unlimited meet_requests=0 max_chain_requests=0 chains_started=1 chains_completed=1 chains_stopped=0 chains_failed=0 chains_discarded=0 peak_chains=1 elapsed_ms=\\d+ digest_bytes=${Buffer.byteLength(text)} card_bytes=${Buffer.byteLength(result.cardPayload!)}$`,
+          ),
+        ),
+      ],
+    ]);
+    for (const secret of ["Planning", "rich", "me@example.com", "abc-defg"])
+      expect(String(log.mock.calls[0]![0])).not.toContain(secret);
+  });
+
+  test("counts each local Google request and logs no line for a failed card", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json({ items: [event("one")], nextPageToken: "page-2" }),
+      )
+      .mockResolvedValueOnce(Response.json({ items: [event("two")] }));
+    await tool.execute({ date: "2026-07-06", render: true }, context);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledOnce();
+    expect(log.mock.calls[0]![0]).toMatch(
+      / events=2 .* requests=2 cap=unlimited /,
+    );
+    log.mockClear();
+    fetch.mockResolvedValue(new Response("{}", { status: 500 }));
+    await expect(
+      tool.execute({ date: "2026-07-06", render: true }, context),
+    ).rejects.toThrow();
+    expect(log).not.toHaveBeenCalled();
   });
 
   test("refuses an unbounded query before requesting credentials or events", async () => {

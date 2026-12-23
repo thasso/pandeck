@@ -10,14 +10,38 @@
  * fake.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
 import type http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { DATA_DIR } from "./config.ts";
-import { edgeVaultLinkFile } from "./gateway/vaultMethods.ts";
+import { recipientOf, writeRecipients } from "./gateway/sealedStore.ts";
+import { askVaultControl } from "./gateway/vaultControl.ts";
+import {
+  edgeVaultLinkFile,
+  INTEGRATION_FILE,
+  integrationDirId,
+} from "./gateway/vaultMethods.ts";
 import { startVaultServer } from "./gateway/vaultServer.ts";
 import { edgeTlsFor, selfSignedIdentity } from "./gateway/x509.ts";
 import { startEdge } from "./gatewayEdge.ts";
@@ -35,6 +59,7 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "./test/gatewayUiIssuer.ts";
+import { manualSocketWatchdogs } from "./test/manualSocketWatchdogs.ts";
 
 const EDGE_ISSUER = "https://issuer.test";
 const CALLBACK = `${PUBLIC_ORIGIN}/auth/atlassian/callback`;
@@ -69,9 +94,7 @@ afterAll(() => {
   rmSync(distDir, { recursive: true, force: true });
 });
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-test("AC11: sign in, connect through the callback, and the vault stores the OAuth record; nothing secret reaches an edge answer or line", async () => {
+async function startBrowser(topology: "local" | "remote" | "sealed") {
   // Atlassian and the vault holding the client.
   const atl = await startAtlassianFake();
   open.push({ close: () => atl.close() });
@@ -82,22 +105,49 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
   const edgeId = selfSignedIdentity("pandeck-gateway-edge", "client");
   mkdirSync(DATA_DIR, { recursive: true });
   const vaultDir = mkdtempSync(join(DATA_DIR, "gateway-signin-vault-"));
-  const vault = await startVaultServer({
-    stateDir: vaultDir,
-    port: 0,
-    tls: {
-      keyPem: vaultId.keyPem,
-      certPem: vaultId.certPem,
-      peerCertPem: edgeId.certPem,
-    },
-    controlSocket: join(vaultDir, "control.sock"),
-    log: () => {},
-    integrationClients: { atlassian: FAKE_CLIENT },
-    atlassianEndpoint: atl.endpoint,
-  });
-  open.push(vault);
+  const controlSocket = join(vaultDir, "control.sock");
+  const sealed = topology === "sealed";
+  if (sealed) {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
+    });
+    const privateKeyFile = join(vaultDir, "recipient.pem");
+    writeFileSync(
+      privateKeyFile,
+      privateKey.export({ type: "pkcs8", format: "pem" }),
+      { mode: 0o600 },
+    );
+    writeRecipients(vaultDir, [
+      recipientOf(publicKey.export({ type: "spki", format: "pem" }) as string, {
+        privateKeyFile,
+      }),
+    ]);
+  }
+  const vault =
+    topology === "local"
+      ? undefined
+      : await startVaultServer({
+          stateDir: vaultDir,
+          port: 0,
+          tls: {
+            keyPem: vaultId.keyPem,
+            certPem: vaultId.certPem,
+            peerCertPem: edgeId.certPem,
+          },
+          controlSocket,
+          log: () => {},
+          integrationClients: { atlassian: FAKE_CLIENT },
+          atlassianEndpoint: atl.endpoint,
+        });
+  if (vault) open.push(vault);
+  if (sealed) {
+    assert.deepEqual(
+      await askVaultControl(controlSocket, { method: "unlock", pin: "unused" }),
+      { ok: true, opened: 0, unopened: 0 },
+    );
+  }
 
-  // The edge: a UI config naming only the client id, linked to the vault.
+  // Without a link the edge hosts the vault and opens its own OAuth client.
   const issuer: FakeIssuer = await startFakeIssuer({
     advertised: EDGE_ISSUER,
     now: () => Date.now(),
@@ -121,18 +171,19 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
         clientSecret: CLIENT_PW,
       },
       allow: { emailDomains: ["example.org"] },
-      atlassian: { clientId: FAKE_CLIENT.clientId },
+      atlassian: vault ? { clientId: FAKE_CLIENT.clientId } : FAKE_CLIENT,
     }),
     { mode: 0o600 },
   );
   const stateDir = join(dir, "state");
   mkdirSync(stateDir, { mode: 0o700 });
-  edgeVaultLinkFile(stateDir).write({
-    v: 1,
-    keyPem: edgeId.keyPem,
-    certPem: edgeId.certPem,
-    vaultCertPem: vaultId.certPem,
-  });
+  if (vault)
+    edgeVaultLinkFile(stateDir).write({
+      v: 1,
+      keyPem: edgeId.keyPem,
+      certPem: edgeId.certPem,
+      vaultCertPem: vaultId.certPem,
+    });
   // Every line the edge writes, its own and the console's.
   const lines: string[] = [];
   vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
@@ -146,9 +197,10 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
       clientPort: 0,
       enrollPort: 0,
       uiConfig,
-      vault: { host: "127.0.0.1", port: vault.port },
+      ...(vault ? { vault: { host: "127.0.0.1", port: vault.port } } : {}),
     },
     {
+      atlassianEndpoint: atl.endpoint,
       log: (line) => lines.push(line),
       oidcTestOptions: {
         fetch: (url, init) =>
@@ -223,14 +275,13 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
     },
   );
   const session = `__Host-pgw_session=${cookieValue(signedIn, "__Host-pgw_session")!}`;
-  const status = async () =>
-    JSON.parse(
-      (
-        await request("/api/integrations/atlassian", {
-          headers: { cookie: session },
-        })
-      ).body,
-    ) as Record<string, unknown>;
+  const status = async () => {
+    const answer = await request("/api/integrations/atlassian", {
+      headers: { cookie: session },
+    });
+    assert.equal(answer.status, 200);
+    return JSON.parse(answer.body) as Record<string, unknown>;
+  };
   // The vault link comes up after the edge starts.
   let before: Record<string, unknown> = {};
   for (let i = 0; i < 200; i++) {
@@ -240,31 +291,64 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
   }
   assert.deepEqual(before, { connected: false, connectWith: "oauth" });
 
-  // Start, then come back from Atlassian with the code.
-  const started = await request("/api/integrations/atlassian/connect", {
-    method: "POST",
-    headers: {
-      ...MUTATION,
-      cookie: session,
-      "content-type": "application/json",
-    },
-    body: "{}",
-  });
-  assert.equal(started.status, 200);
-  const authorize = new URL(
-    (JSON.parse(started.body) as { authorizeUrl: string }).authorizeUrl,
+  const startConnect = async () => {
+    const started = await request("/api/integrations/atlassian/connect", {
+      method: "POST",
+      headers: {
+        ...MUTATION,
+        cookie: session,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+    assert.equal(started.status, 200);
+    const authorize = new URL(
+      (JSON.parse(started.body) as { authorizeUrl: string }).authorizeUrl,
+    );
+    const state = authorize.searchParams.get("state")!;
+    const pending = `__Host-pgw_atlassian=${cookieValue(started, "__Host-pgw_atlassian")!}`;
+    const callback = () =>
+      request(
+        `/auth/atlassian/callback?${new URLSearchParams({ code: FAKE_CODE, state })}`,
+        { headers: { cookie: `${session}; ${pending}` } },
+      );
+    return { started, authorize, state, callback };
+  };
+  const user = edge.gateway.clients!.registry.users()[0]!;
+  const recordId = integrationDirId(user.id, "atlassian");
+  const record = join(
+    vault ? vaultDir : stateDir,
+    "accounts",
+    recordId,
+    INTEGRATION_FILE,
   );
+  const seal = sealed
+    ? join(vaultDir, "sealed", recordId, `${INTEGRATION_FILE}.sealed`)
+    : undefined;
+  return {
+    atl,
+    answers,
+    lines,
+    port,
+    request,
+    session,
+    status,
+    startConnect,
+    record,
+    seal,
+  };
+}
+
+test("AC11: sign in, connect through the callback, and the vault stores the OAuth record; nothing secret reaches an edge answer or line", async () => {
+  const { atl, answers, lines, request, session, status, startConnect } =
+    await startBrowser("remote");
+  const { started, authorize, state, callback } = await startConnect();
   assert.equal(authorize.searchParams.get("client_id"), FAKE_CLIENT.clientId);
   assert.equal(authorize.searchParams.get("redirect_uri"), CALLBACK);
   assert.match(authorize.searchParams.get("scope")!, /\boffline_access\b/);
-  const state = authorize.searchParams.get("state")!;
-  const pending = `__Host-pgw_atlassian=${cookieValue(started, "__Host-pgw_atlassian")!}`;
   // Every get refreshes from here (the token expires within the margin).
   atl.expiresInS = 60;
-  const back = await request(
-    `/auth/atlassian/callback?${new URLSearchParams({ code: FAKE_CODE, state })}`,
-    { headers: { cookie: `${session}; ${pending}` } },
-  );
+  const back = await callback();
   assert.equal(back.status, 303);
   assert.equal(back.headers.location, "/");
 
@@ -336,3 +420,204 @@ test("AC11: sign in, connect through the callback, and the vault stores the OAut
   ])
     assert.ok(!seen.includes(secret), "an edge answer or line leaked");
 });
+
+test.each(["local", "sealed"] as const)(
+  "Task-1668: a %s vault clears the Atlassian record after Remove stops waiting",
+  async (topology) => {
+    const { atl, port, request, session, status, startConnect, record, seal } =
+      await startBrowser(topology);
+    atl.expiresInS = 60;
+    assert.equal(
+      (await (await startConnect()).callback()).headers.location,
+      "/",
+    );
+    const clear = () =>
+      request("/api/integrations/atlassian/clear", {
+        method: "POST",
+        headers: { ...MUTATION, cookie: session },
+      });
+    const refresh = atl.hold("token");
+    const watchdog = manualSocketWatchdogs(port, 30_000);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const reading = status();
+      void reading.catch(() => {});
+      await refresh.arrived;
+      const clearing = clear();
+      void clearing.catch(() => {});
+      await watchdog.armed(30_000);
+      // Give the page every tick before the watchdog. Then deliver the socket
+      // timeout if it is still armed, without expiring the held 30 s grant.
+      await vi.advanceTimersByTimeAsync(29_999);
+      watchdog.advance(30_000);
+      const answer = await clearing;
+      assert.equal(answer.status, 503);
+      assert.deepEqual(JSON.parse(answer.body), { error: "vault_unavailable" });
+      assert.deepEqual(watchdog.fired, [], "the page beat the socket watchdog");
+      assert.ok(existsSync(record), "the refresh still holds the record lane");
+      if (seal) assert.ok(existsSync(seal));
+      if (topology === "local") {
+        const competing = await clear();
+        assert.equal(competing.status, 409);
+        assert.deepEqual(JSON.parse(competing.body), {
+          error: "integration_busy",
+        });
+      }
+
+      // Watch the directories that survive clear. Arm before releasing the
+      // grant so a fast clear cannot race the observer.
+      const paths = seal ? [record, seal] : [record];
+      const removed = new Promise<void>((resolve, reject) => {
+        const check = () => {
+          if (paths.every((path) => !existsSync(path))) resolve();
+        };
+        for (const path of paths) {
+          const watcher = watch(
+            dirname(dirname(path)),
+            { persistent: false },
+            check,
+          );
+          watcher.on("error", reject);
+          onTestFinished(() => watcher.close());
+        }
+        check();
+      });
+      refresh.release();
+      await Promise.all([reading, removed]);
+      assert.ok(!existsSync(record), "the queued clear removed the record");
+      if (seal)
+        assert.ok(!existsSync(seal), "the queued clear removed the seal");
+      assert.deepEqual(await status(), {
+        connected: false,
+        connectWith: "oauth",
+      });
+      assert.equal((await clear()).status, 204);
+    } finally {
+      refresh.release();
+      vi.useRealTimers();
+    }
+  },
+);
+
+test.each(["local", "sealed"] as const)(
+  "F001: a %s vault outlives the page's status and callback waits",
+  async (topology) => {
+    const { atl, status, startConnect, record, seal } =
+      await startBrowser(topology);
+    atl.expiresInS = 60;
+    assert.equal(
+      (await (await startConnect()).callback()).headers.location,
+      "/",
+    );
+    const reconnect = await startConnect();
+    const readRecords = () => [
+      readFileSync(record),
+      ...(seal ? [readFileSync(seal)] : []),
+    ];
+    const before = readRecords();
+    atl.expiresInS = 3600;
+
+    const first = atl.hold("token");
+    let releaseRetry = () => {};
+    let releaseExchange = () => {};
+    let onCallbackWaiting!: () => void;
+    const callbackWaiting = new Promise<void>((resolve) => {
+      onCallbackWaiting = resolve;
+    });
+    // Drive JS deadlines with a virtual clock. Shorten only the routes' real
+    // socket watchdogs so the old in-process path fails with an actual reset.
+    const setTimeout = net.Socket.prototype.setTimeout;
+    vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
+      this: net.Socket,
+      ms: number,
+      listener?: () => void,
+    ) {
+      if (ms === 50_000) onCallbackWaiting();
+      const realMs = ms === 40_000 ? 1500 : ms === 50_000 ? 2000 : ms;
+      return setTimeout.call(this, realMs, listener) as net.Socket;
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const reading = status();
+      void reading.catch(() => {});
+      await first.arrived;
+      const returning = reconnect.callback();
+      const responses = Promise.allSettled([reading, returning] as const);
+      await callbackWaiting;
+
+      const retry = atl.hold("token");
+      releaseRetry = retry.release;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await retry.arrived;
+      first.release();
+      // Status answers at 35 s; the callback gets until 45 s. The retry stays held.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await reading.catch(() => {});
+      await vi.advanceTimersByTimeAsync(10_000);
+      const [statusResult, callbackResult] = await responses;
+      if (
+        statusResult.status === "rejected" ||
+        callbackResult.status === "rejected"
+      ) {
+        const reason = (result: typeof statusResult | typeof callbackResult) =>
+          result.status === "fulfilled"
+            ? "answered"
+            : (result.reason as NodeJS.ErrnoException).code;
+        assert.fail(
+          `page status: ${reason(statusResult)}; callback: ${reason(callbackResult)}`,
+        );
+      }
+      assert.deepEqual(statusResult.value, {
+        connected: false,
+        connectWith: "oauth",
+        problem: "vault_unavailable",
+      });
+      assert.equal(callbackResult.value.status, 303);
+      assert.equal(
+        callbackResult.value.headers.location,
+        "/?atlassian=vault_unavailable",
+      );
+      assert.ok(
+        readRecords().every((value, i) => value.equals(before[i]!)),
+        "the held grant has not written yet",
+      );
+      if (topology === "local") {
+        const competing = await (await startConnect()).callback();
+        assert.equal(competing.headers.location, "/?atlassian=busy");
+      }
+
+      // The late refresh still rotates before the queued connect runs.
+      const exchange = atl.hold("token");
+      releaseExchange = exchange.release;
+      retry.release();
+      await exchange.arrived;
+      const afterRefresh = readRecords();
+      assert.ok(
+        afterRefresh.every((value, i) => !value.equals(before[i]!)),
+        "the late refresh was persisted",
+      );
+      exchange.release();
+      for (
+        let i = 0;
+        i < 100 && readRecords()[0]!.equals(afterRefresh[0]!);
+        i++
+      )
+        await delay(10);
+      assert.ok(
+        readRecords().every((value, i) => !value.equals(afterRefresh[i]!)),
+        "the late connect was persisted",
+      );
+      assert.deepEqual(await status(), {
+        connected: true,
+        kind: "oauth",
+        site: FAKE_SITE,
+        connectWith: "oauth",
+      });
+    } finally {
+      first.release();
+      releaseRetry();
+      releaseExchange();
+      vi.useRealTimers();
+    }
+  },
+);

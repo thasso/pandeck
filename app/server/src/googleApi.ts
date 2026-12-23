@@ -6,11 +6,12 @@
  * The core holds no state of its own beyond what a module names: the caller
  * supplies the access token, the zone, the cache key and the policy.
  *
- * `LOCAL_POLICY` is today's local behavior exactly: a `pathOrUrl` that
- * starts with `http` is fetched as given, redirects follow, bodies are read
- * whole and parsed as cast, listings are unbounded, a nested failure is
- * recorded with its message, and the Drive export tries the next format
- * after any failure.
+ * `LOCAL_POLICY` is the local tools' behavior: a `pathOrUrl` that starts
+ * with `http` is fetched as given, redirects follow, bodies are read whole
+ * and parsed as cast, except Drive text, which is read only up to the prefix
+ * it needs, as on the edge (Task-1650); listings are unbounded, a nested
+ * failure is recorded with its message, and the Drive export tries the next
+ * format after any failure.
  *
  * `edgeReadPolicy` is the edge's, fresh per call (plan v03 AC1b, AC4b, AC6,
  * AC6b): requests go only to the four API bases, redirects are never
@@ -72,6 +73,8 @@ export interface GoogleReadPolicy {
   readonly requestInit: Readonly<RequestInit>;
   /** Runs before each request; throws to send none. */
   beforeRequest(signal: AbortSignal | undefined): void;
+  /** Requests left in this call's budget, or Infinity when unbounded. */
+  requestsRemaining(): number;
   /** Sees every failed request's error, once, before it is thrown on. */
   afterFailure(err: unknown): void;
   /** Reads a 2xx JSON answer's body as text. */
@@ -82,7 +85,7 @@ export interface GoogleReadPolicy {
    * failure; an abort, and a too-large body of a status other than 401, are
    * thrown on.
    */
-  readErrorBody(res: Response): Promise<string>;
+  readErrorBody(res: Response, requestSignal?: AbortSignal): Promise<string>;
   /** Reads a 2xx text answer (Drive content and export); `maxChars` is the caller's limit. */
   readText(res: Response, maxChars: number): Promise<string>;
   /** Parses a 2xx JSON answer of `endpoint`. */
@@ -130,10 +133,12 @@ export const LOCAL_POLICY: GoogleReadPolicy = Object.freeze({
       : `${GOOGLE_API_BASE[api]}${pathOrUrl.replace(/^\//, "")}`,
   requestInit: Object.freeze({}),
   beforeRequest: () => {},
+  requestsRemaining: () => Infinity,
   afterFailure: () => {},
   readBody: (res: Response) => res.text(),
   readErrorBody: (res: Response) => res.text(),
-  readText: (res: Response) => res.text(),
+  readText: (res: Response, maxChars: number) =>
+    readPrefix(res, maxChars + 1, () => {}),
   parseJson: (text: string) => (text ? JSON.parse(text) : {}),
   pages: () => LOCAL_PAGES,
   isTerminal: () => false,
@@ -286,7 +291,7 @@ export async function googleGetJson<T>(
       throw new GoogleHttpError(
         api,
         res.status,
-        await ctx.policy.readErrorBody(res),
+        await ctx.policy.readErrorBody(res, ctx.signal),
       );
     return ctx.policy.parseJson(await ctx.policy.readBody(res), endpoint) as T;
   } catch (err) {
@@ -398,7 +403,7 @@ const EDGE_MAX_ANSWER_BYTES = 16 * 1024 * 1024;
 const EDGE_MAX_CALL_REQUESTS = 200;
 const EDGE_MAX_CALL_BYTES = 48 * 1024 * 1024;
 /** One listing's page limit on the edge. */
-const EDGE_MAX_LIST_PAGES = 50;
+export const EDGE_MAX_LIST_PAGES = 50;
 
 function isAbort(err: unknown): boolean {
   return (
@@ -531,8 +536,9 @@ function edgePages(): GooglePageGuard {
 export function edgeReadPolicy(options: {
   signal: AbortSignal;
   describeFailure(err: unknown): string;
+  maxRequests?: number;
 }): GoogleReadPolicy {
-  const { signal } = options;
+  const { signal, maxRequests = EDGE_MAX_CALL_REQUESTS } = options;
   let requests = 0;
   let bytes = 0;
   let stopped: { err: unknown } | undefined;
@@ -556,23 +562,31 @@ export function edgeReadPolicy(options: {
       if (requestSignal?.aborted) throw requestSignal.reason;
       if (signal.aborted) throw signal.reason;
       if (stopped) throw stopped.err;
-      if (requests >= EDGE_MAX_CALL_REQUESTS) {
+      if (requests >= maxRequests) {
         const err = new GoogleTooLargeError();
         stopped = { err };
         throw err;
       }
       requests += 1;
     },
+    requestsRemaining: () => maxRequests - requests,
     afterFailure(err) {
       if (!stopped && isTerminal(err)) stopped = { err };
     },
     readBody: (res) => readBounded(res, EDGE_MAX_ANSWER_BYTES, take),
-    async readErrorBody(res) {
+    async readErrorBody(res, requestSignal) {
       try {
         return await readBounded(res, EDGE_MAX_ANSWER_BYTES, take);
       } catch (err) {
         if (signal.aborted || isAbort(err)) throw err;
-        if (err instanceof GoogleTooLargeError && res.status !== 401) throw err;
+        // A chain can cancel with its own reason, not an AbortError. Keep a
+        // known 401, but don't turn a canceled error-body read into a row error.
+        if (
+          res.status !== 401 &&
+          (err instanceof GoogleTooLargeError ||
+            (requestSignal?.aborted && err === requestSignal.reason))
+        )
+          throw err;
         return "";
       }
     },
@@ -589,7 +603,7 @@ export function edgeReadPolicy(options: {
       return value;
     },
     attachmentFits(declaredBytes) {
-      if (requests >= EDGE_MAX_CALL_REQUESTS) return false;
+      if (requests >= maxRequests) return false;
       if (declaredBytes === null) return true;
       const estimate = Math.ceil(declaredBytes / 3) * 4 + 4 * 1024;
       return (

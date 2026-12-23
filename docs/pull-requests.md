@@ -422,39 +422,42 @@ credential: the edge may answer it with the user's connection (`docs/github.md`,
 "The personal access token on the gateway"). It sends no tool tag.
 
 Before any pull-request read, a fresh `GET /user` proves the route's account
-(numeric ID and login). Through the gateway that read is never conditional, and
-the body's login must match the login the gateway answered under. Compatible
-checks in one batch share this proof. Nothing caches it across batches. The pull
-request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
-answer must come from the same route under the proven login. ETag revalidation
-under that principal may serve it. A 304 under another login is refused as an
-account change and not asked again, and so is a 304 with no cached answer to
-validate (a plain failure). Every answer's login is checked the moment the
-gateway transport records it, whatever its status or body: an answer under
-another login, even a 404, a 403 or an unparsable one, is refused as an account
-change and ends the proof for every check of the batch sharing it before any
-later request can leave, even if another answer restores the lane's latest login
-right after. The answer must name the number, the base repository (ignoring
-case) and a node ID. `state`, `merged` and `merged_at` must read
-`open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
-timestamp a real UTC calendar instant (no rolled-over date such as February 29
-of a common year). Anything else is refused, as is a 404; the read never falls
-back to a card, the merge commit or the general pull-request detail. An open
-answer also carries its `head.sha` when that is 40 hex, lowercased. A missing or
-malformed head is left out and does not refuse the lifecycle state. With a valid
-head, the same answer also carries merge-conflict evidence when `base.ref` is a
-plain branch name (1–255 characters, no surrounding space or control character)
-and `mergeable` is present as exactly `true`, `false` or `null`: the verdict,
-plus a SHA-256 key of the base branch name (case-sensitive) so a retarget is
-recognized without storing the name. `base.sha` plays no part. Missing or
-malformed evidence is left out, again without refusing the state. A closed or
-merged answer carries neither head nor evidence. Only for **Watch the resulting
-build** ([Watches](watches.md#watch-the-resulting-build)), a merged answer may
-carry merged-result evidence instead: `merge_commit_sha` (the commit the merge
-landed: merge commit, squashed commit or rebased tip) and `head.sha`, each 40
-hex and not all zeros, lowercased, the base repository's numeric ID and the base
-branch key. Any part missing or malformed leaves it all out without refusing the
-state; open-head and conflict evidence never use it.
+(numeric ID and login). It follows no redirect. Through the gateway that read is
+never conditional, and the body's login must match the login the gateway
+answered under. Compatible checks in one batch share this proof. It leaves, and
+is retried after a busy answer, only while a waiting check's own repository is
+still on that route and the check still wants it. Nothing caches it across
+batches. The pull request comes from exactly one
+`GET /repos/{owner}/{repo}/pulls/{number}`. Its answer must come from the same
+route under the proven login. ETag revalidation under that principal may serve
+it. A 304 under another login is refused as an account change and not asked
+again, and so is a 304 with no cached answer to validate (a plain failure).
+Every answer's login is checked the moment the gateway transport records it,
+whatever its status or body: an answer under another login, even a 404, a 403 or
+an unparsable one, is refused as an account change and ends the proof for every
+check of the batch sharing it before any later request can leave, even if
+another answer restores the lane's latest login right after. The answer must
+name the number, the base repository (ignoring case) and a node ID. `state`,
+`merged` and `merged_at` must read `open,false,null`, `closed,false,null` or
+`closed,true,<timestamp>`, the timestamp a real UTC calendar instant (no
+rolled-over date such as February 29 of a common year). Anything else is
+refused, as is a 404; the read never falls back to a card, the merge commit or
+the general pull-request detail. An open answer also carries its `head.sha` when
+that is 40 hex, lowercased. A missing or malformed head is left out and does not
+refuse the lifecycle state. With a valid head, the same answer also carries
+merge-conflict evidence when `base.ref` is a plain branch name (1–255
+characters, no surrounding space or control character) and `mergeable` is
+present as exactly `true`, `false` or `null`: the verdict, plus a SHA-256 key of
+the base branch name (case-sensitive) so a retarget is recognized without
+storing the name. `base.sha` plays no part. Missing or malformed evidence is
+left out, again without refusing the state. A closed or merged answer carries
+neither head nor evidence. Only for **Watch the resulting build**
+([Watches](watches.md#watch-the-resulting-build)), a merged answer may carry
+merged-result evidence instead: `merge_commit_sha` (the commit the merge landed:
+merge commit, squashed commit or rebased tip) and `head.sha`, each 40 hex and
+not all zeros, lowercased, the base repository's numeric ID and the base branch
+key. Any part missing or malformed leaves it all out without refusing the state;
+open-head and conflict evidence never use it.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
@@ -538,6 +541,226 @@ check finished; counts, the repository ID and the pull request's node ID stay on
 the server, and nothing reaches the pull request cards, the inventory or the
 ordinary observation reads.
 
+### Review evidence reads
+
+A pull request's complete review list (`githubReviewEvidence.ts`, the read
+`githubPullRequestReviews` in `gitHosting.ts`, `reviews` in
+`watches/watchGithub.ts`) uses the same route, account proof, currency, dispatch
+guard, cancellation and throttle rules as the lifecycle read. Review Watches
+read it after the group's pull request read, once per group, and at creation
+with `confirm`
+([GitHub pull request reviews](watches.md#github-pull-request-reviews)). It is
+not the readiness verdict (`pullRequestReview`), the PR timeline or the review
+threads, none of which can prove a complete set of review IDs.
+
+It takes only a lifecycle the same batch proved on the same route and account
+for the same repository (ignoring case), and reads that proven number; anything
+else is refused before any request. It sends
+`GET /repos/{owner}/{repo}/pulls/{number}/reviews` with `per_page=100` and
+`page` counted from 1, one page at a time, each bounded to 15 seconds including
+any gateway queue wait. It never follows a `Link` URL; the gateway already
+allows this route through page 10. Each page is guarded at its actual send by
+the currency check, the caller's `demand` (a throw when no Watch still needs the
+list) and the dispatch guard, so a refusal, failure or other account leaves
+every later page unsent.
+
+Every page must be a `200` (a same-principal 304 revalidation counts as one)
+holding an array of at most 100 reviews. A short page that names no next page
+ends the list. A short page naming one, or an empty page a full page named, is
+inconsistent. A full page always needs the next page, `Link` or not, because an
+unchanged first page can gain a tail. A full tenth page refuses the list with a
+fixed size text and no eleventh read, so a list holds at most 999 reviews,
+drafts included. An ID repeated within or across pages refuses it. With
+`confirm` (an execution baseline or a closed or merged pull request's final
+scan), each full page is read once more after the last and must hold the same
+reviews in the same order with the same facts. A full page that now names a next
+page, through a 200 or a 304's new `Link`, refuses the list when the page read
+after it was empty. Only that page's own successor counts; `Link`s are not
+otherwise compared. `p` pages then cost at most `2p − 1` reads. That shows the
+pages did not move while read. It is no atomic snapshot.
+
+Each review needs a positive safe integer `id`, a `pull_request_url` that is
+exactly `https://api.github.com/repos/{owner}/{repo}/pulls/{number}` for this
+pull request (owner and repository may differ in case; no other host, port,
+userinfo, alias, encoding, query, fragment or trailing slash) and a known state.
+`PENDING` has no `submitted_at`. `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`
+and `DISMISSED` need a real UTC calendar instant, checked as for `merged_at`. A
+missing or null `user` is an unknown author. A present one needs a positive safe
+integer `id`, compared with the proven account's numeric ID, never by login. A
+`body` that is missing, null, empty or whitespace is no summary; any other
+non-string refuses the review. Anything missing, malformed or contradictory
+refuses the whole list; nothing is truncated or defaults to empty. A 404 is a
+fixed `notFound`, never an empty list. Only the ID, state, submission time,
+whether another account made it and whether it has a summary are kept: no body,
+reviewer identity, link or GitHub text. Nothing is shared within a batch or kept
+after a call.
+
+### Review comment evidence reads
+
+A pull request's complete inline review comment list
+(`githubReviewCommentEvidence.ts`, the read `githubPullRequestReviewComments` in
+`gitHosting.ts`, `reviewComments` in `watches/watchGithub.ts`) is the evidence a
+reply to one original inline discussion needs. The conversation read and the
+review threads keep only the last threads and first comments, with logins and
+bodies, so neither can prove a complete set of reply IDs.
+
+It is read exactly as the review list above: only for a lifecycle the same batch
+proved on the same route and account for the same repository, by that proven
+number; the same route, account proof, currency, `demand` and dispatch guard at
+each page's actual send, cancellation and throttle rules; the same page rules
+(`collectGithubPages` in `githubReviewEvidence.ts`, shared), with `confirm`
+re-reading each full page once after the last. It sends
+`GET /repos/{owner}/{repo}/pulls/{number}/comments` with exactly `per_page=100`
+and `page` counted from 1, each page bounded to 15 seconds including any gateway
+queue wait, never a `Link` URL. A full tenth page refuses the list with its own
+fixed size text (`commentLimit`), so a list holds at most 999 comments. 99, 100,
+101 and 999 comments take 1, 2, 2 and 10 reads, 19 for 999 confirmed. Through
+the gateway this route needs the edge's `pulls.reviewComments` entry
+(`docs/workers.md`); an older edge refuses it, and the read fails with the fixed
+`unsupported` text, never an empty list, a local token or another route.
+
+GitHub shows a pending review's comments only to their author, and a reply
+always names a top-level comment. Each comment needs a positive safe integer
+`id`, the review list's exact `pull_request_url` rule, and a real UTC calendar
+instant in `created_at` (creation, not publication). A missing `in_reply_to_id`
+makes a top-level comment; a present one, null included, must be a positive safe
+integer other than the comment's own ID. A comment replying to one the list
+shows as a reply itself refuses the list. A parent the list does not show, such
+as a deleted original, is no contradiction. A missing or null `user` is an
+unknown author. A present one needs a positive safe integer `id`, compared with
+the proven account's numeric ID, never by login. Anything missing, malformed,
+duplicated or contradictory refuses the whole list (`evidence`); a 404 is
+`notFound`. Only the ID, the parent ID, the creation time and whether another
+account wrote it are kept: no body, diff, path, author identity, link or GitHub
+text. Nothing is shared within a batch or kept after a call.
+
+This list, not the conversation read below, is a review discussion Watch's
+evidence
+([GitHub review discussion replies](watches.md#github-review-discussion-replies)).
+The conversation and the Pull Requests view show bounded threads with logins and
+bodies for people to read; the Watch keeps only reply IDs and creation times and
+never reads, shows or sends a comment's text or author. Neither one ever falls
+back to the other.
+
+### Review discussion resolution reads
+
+Which review thread an original inline comment opens, and whether that thread is
+resolved (`githubThreadResolutionEvidence.ts`, the reads
+`githubReviewThreadOfOriginal` and `githubReviewThreadResolved` in
+`gitHosting.ts`, `reviewThreadOf` and `reviewThreadResolved` in
+`watches/watchGithub.ts`), are GraphQL reads for a lifecycle the same batch
+proved on the same route and account for the same repository. They use that
+lifecycle's proven number and node ID, never the caller's object fields, and
+refuse a copied or foreign lifecycle, a number above GraphQL's `Int`, a comment
+ID that is not a positive safe integer or a thread ID outside the gateway's node
+ID grammar before any send. Each is `POST /graphql`, bounded to 15 seconds
+including any gateway queue wait, guarded at each actual send (currency,
+`demand`, then the dispatch guard with the route's GraphQL budget), never
+following a redirect, never cached and never tagged as a tool. An answer counts
+only as a whole `200` under the proven login.
+
+The lookup, for a Watch's creation only, sends the fixed repository read
+`REVIEW_THREAD_ORIGINALS` with exactly `owner`, `name`, `number` and `after`
+(null first), which the edge forwards as `graphql.query`. It selects 100 threads
+per page with each thread's node ID and its first comment's `fullDatabaseId` and
+`replyTo`, plus the repository's `nameWithOwner` and the pull request's `id` and
+`number`: no text, author, path, diff or URL. Pages are read one after another,
+at most ten. Every page must name the same repository (ignoring case), pull
+request number and node ID and the same `totalCount`, hold exactly the threads
+that count predicts (100, or the remainder), and continue exactly while threads
+remain, with a fresh non-empty cursor of at most 512 characters. Each thread's
+first comment must be its only listed comment, a canonical decimal string within
+the safe integer range, with an explicit null `replyTo`. Thread IDs and
+originals must be unique across the list. The whole list is read before the
+mapping counts, even when the original was on the first page. 0, 1, 100, 101 and
+1,000 threads take 1, 1, 1, 2 and 10 reads. A `totalCount` above 1,000 refuses
+on the first page (`threadLimit`). A comment no thread starts with, such as a
+reply or a comment GitHub doesn't list, is `threadOriginal`; a reply's parent is
+never adopted. Anything else missing, malformed or contradictory refuses the
+list (`threadListEvidence`) without a retry. The pages are not one atomic
+snapshot.
+
+The state read sends the exact `REVIEW_THREAD_OF` document with exactly `{id}`
+(`graphql.reviewThread` at the edge). Only a `PullRequestReviewThread` with that
+exact, case-sensitive ID, of that pull request number in that repository, with a
+literal boolean `isResolved` counts. A null node (deleted, or not visible to the
+account) is `threadUnavailable`; any other answer is `threadStateEvidence`,
+never `false`, `true` or an ended discussion.
+
+An answer with `errors` counts for nothing, even with partial data. It is
+`throttled` when an error has GitHub's `RATE_LIMITED` type or names a rate
+limit, or when the answer reported an exhausted budget; an HTTP 429, or a 403
+with a rate-limit text, a `Retry-After`, an exhausted budget or an exhausted
+GraphQL window, is throttled too, as is a 403 whose JSON `errors` list has an
+error of the `RATE_LIMITED` type or naming a rate limit, by the same rule as
+a 200. Only an error's own `type` and `message` count, never words elsewhere in
+GitHub's text, and they are judged on the whole answer while it is in hand, so a
+long one counts too, whichever error comes first; only that decision is kept,
+never more than the usual bounded diagnostic text. Any other 403 is `denied`. An
+exhausted budget means an `x-ratelimit-remaining` of whole-number `0`; a blank,
+signed, decimal or other value is no evidence. The deadline is the later of the
+exhausted GraphQL window's reset and a valid local `Retry-After` (which the
+gateway does not forward), never the REST reset; without either the caller's
+fallback applies. Another status, a malformed body, a 304 or a redirect fails
+with a fixed text. An edge refusing the request is `unsupported`. Only the
+thread ID or the boolean is returned; no cursor, GitHub text, error or principal
+is kept, logged or shown.
+
+A discussion resolution Watch
+([GitHub review discussion resolution](watches.md#github-review-discussion-resolution))
+uses the lookup only when it is created and the state read on each check and on
+its final check; it never resolves, reopens or replies.
+
+### General comment evidence reads
+
+A pull request's general comments (the conversation comments, not inline review
+comments), and the account ID of a GitHub username, are two GraphQL reads for
+comment Watches (`githubPullRequestCommentEvidence.ts`, the reads
+`githubPullRequestComments` and `githubUserAccountId` in `gitHosting.ts`,
+`pullRequestComments` and `userAccountId` in `watches/watchGithub.ts`). Both
+take only a lifecycle the same batch proved on the same route and account for
+the same repository, by its proven number and node ID, and share the resolution
+reads' transport, guards, 15-second deadline, separate GraphQL budget, whole-200
+rule, throttle and failure classification above. A malformed username is
+`invalidUser` before any send.
+
+The list sends the fixed repository read `PULL_REQUEST_COMMENTS` with exactly
+`owner`, `name`, `number` and `after` (null first), forwarded as
+`graphql.query`. It selects 100 comments per page with only `fullDatabaseId`,
+`createdAt` and the author's `__typename` and, for a `User`, `databaseId`, plus
+the repository's `nameWithOwner` and the pull request's `id` and `number`: no
+text, login, URL or other field. Pages are read one after another, at most ten,
+under the lookup's page rules: the same repository (ignoring case), number, node
+ID and `totalCount` on every page, exactly the predicted count, `hasNextPage`
+exactly while comments remain, and a fresh non-blank cursor of at most 512
+characters. 0, 100, 101 and 1,000 comments take 1, 1, 2 and 10 reads; above
+1,000 refuses on the first page (`prCommentLimit`), never reading an eleventh.
+Each comment needs a canonical decimal `fullDatabaseId` within the safe integer
+range (beyond 32 bits included), unique across the list, and a real UTC instant
+in `createdAt` at or after 1970. The author is the `User`'s positive safe
+integer `databaseId`, a bot only for the literal `Bot` typename, and otherwise
+unknown: a null author, a `User` with a null ID, or another typename. A missing
+author key, an invalid typename, a non-`User` with an ID or any other malformed
+field refuses the whole list (`prCommentEvidence`). Only the ID, the creation
+time and that author kind are returned, in GitHub's order; the pages are not one
+atomic snapshot.
+
+The username read sends the exact `WATCH_USER` document with exactly `{login}`
+(`graphql.watchUser` at the edge, `docs/workers.md`). It counts only when the
+answer's `login` equals the requested one ignoring ASCII case and `databaseId`
+is a positive safe integer. A null `user`, alone or with only `NOT_FOUND` errors
+on the path `user`, is `userNotFound`; the proven account's own ID is
+`userSelf`; any other answer, errors with data included, is `userEvidence`. It
+is read anew on every call, never cached. An older edge refuses it as
+`unsupported`, with no local fallback; its comment list still works. Neither
+read keeps, logs or shows comment text, a login, a principal or GitHub's text.
+
+A pull request comment Watch
+([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
+the username only when it is proposed and created, and the list at creation, on
+each check, shared by every comment Watch of the pull request group, and on its
+final check; it never comments, replies or looks the username up again.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the
@@ -581,7 +804,8 @@ with its fixed text. Server mode is unchanged.
   the current login. The gateway page keeps the stored label until replacement;
   Check validates the token without rewriting the record. Team caches are keyed
   by instance and login; an answer under another principal is neither kept nor
-  used. Local-token login caching is unchanged.
+  used. A local token's login is cached per principal for 60 s, so a same-token
+  account rename is seen by the next inventory build.
 - **Settings.** Settings → Forgejo keeps the default owner and toggle. In client
   mode it shows the effective instance read-only and checks the gateway's token
   status. Token patches and attempts to retarget the instance are refused
@@ -1799,6 +2023,19 @@ whatever its base looks like. The provider therefore maps a draft's `false` onto
 `null` (a draft says nothing about mergeability), and a non-draft `false` is
 still only a candidate conflict until the watcher's second read confirms it.
 
+Lifecycle is separate from mergeability. A read projects only explicit open,
+closed or merged evidence. An unrecognized or missing lifecycle without merge
+evidence throws `PullRequestStateUnknownError`; it is never read as closed.
+Forgejo's detail `merged` flag comes from the validated state, so a non-boolean
+provider flag cannot mark the pull request merged. Branch lookups and native
+stack members follow the same rule. The newest-terminal lookup validates all its
+own-branch candidates before picking one. A GitHub branch-status batch still
+answers all or nothing; its error identifies only the branches proven to have an
+unrecognized lifecycle, even if another branch failed for another reason. An
+ordinary card merge refuses on this error even though it can normally tolerate
+an unavailable detail read. A successful creation reports open if its response
+did not state a recognized lifecycle.
+
 ## The Pull Requests inventory
 
 `GET /api/pull-requests` (`pullRequestHttp.ts` → `pullRequestInventory.ts`)
@@ -1817,16 +2054,50 @@ Selection has two halves, and they come from different reads:
   `teamReviewRequests`), because the view states every reason, not only the
   strongest.
 - Team membership is one REST read per provider token (GitHub `/user/teams`,
-  Forgejo `/user/teams`), cached 15 minutes and shared by every repository. It
-  is REST because GitHub's GraphQL `Team.organization` needs the `read:org`
-  scope, and one unreadable field fails the whole list query; the list reads
-  only each team's `slug`/`combinedSlug` and matches those against the
-  membership. Unknown membership leaves `teamReviewRequests` ABSENT, never
-  empty.
+  Forgejo `/user/teams`), cached 15 minutes and shared by every repository; it
+  needs only `repo`. The GitHub list reads each requested team's
+  `slug`/`combinedSlug` and matches those against the membership. Unknown
+  membership leaves `teamReviewRequests` ABSENT, never empty. A
+  [review request Watch](watches.md#github-review-requests) never uses this
+  cache. For My teams and Both it reads numeric team IDs on each check.
+- Team review requests are proven before they are "none": `[]` only when the
+  request connection is complete (`totalCount` within the page, every reviewer
+  typed) and no request in it is to a team of yours (no team at all, or only
+  named other teams), or when you are in no team; a named team of yours counts
+  even on a partial page; anything else leaves `teamReviewRequests` ABSENT.
+- Team review requests without `read:org`: GitHub serves NO field of a `Team`
+  (`slug`, `combinedSlug`, even `id`) to a token without `read:org` (or
+  `read:discussion`), and refuses the WHOLE query that selects one. Every
+  inventory query that selects Team fields — the open list, the follow rechecks,
+  the conversation — goes through `githubTeamScope.ts`. The review request
+  Watch's scan does not: it reads only through its own guarded evidence path,
+  never this cache, and fails a team choice instead of omitting teams
+  (`github.md`, the review request reads). On that refusal the helper asks again
+  without the Team selection, and remembers the refusal for an hour under the
+  principal that ANSWERED it (through the gateway the login can change between
+  asking and answering), so a token without the scope costs one refused query an
+  hour and a token later granted it heals without a restart. It retries only
+  when every error of the answer is a `read:org` scope refusal and none was lost
+  (`GithubGraphqlError.reasonsComplete`: no error without text, none cut by the
+  diagnostic bounds); a mixed or incomplete answer throws. The team-free answer
+  names users, but GitHub answers each TEAM request in it as a NULL
+  `requestedReviewer` (verified live: no error, no `__typename`), so a pull
+  request with a null or `Team` reviewer leaves `teamReviewRequests` ABSENT
+  (unknown, never "no team of yours"), and the inbox then says "Your direct
+  review is no longer requested · team requests unknown" rather than claiming no
+  request at all. When the list's OWN answer hid a team that way, the provider
+  says so through `openListLimitation()`, which reaches the client as
+  `sync.limitations` (below); the conversation counts the requests it could not
+  name as `requestedReviewers.unnamedReviewers`.
+- An open pull request you FOLLOW is inventoried too, whether or not the list
+  still names it for you (see [Follows](#follows)).
 - A MERGED or CLOSED pull request is inventoried while a local active worktree
-  still holds its head branch. That is the cleanup queue: the checkout is the
-  thing left to deal with, and this is what keeps a merged pull request visible
-  until it is gone. It is derived from the per-worktree hosting projection
+  still holds its head branch. The browser shows **Needs cleanup** only when the
+  checkout id is not covered by the Worktree cleanup shortlist. Otherwise the
+  checkout's report provides access to the full PR identity. Removal stays on
+  the report and requires its own verification (`docs/worktree-ownership.md`); a
+  review checkout records its PR identity so the queue can join it to this
+  inventory. It is derived from the per-worktree hosting projection
   (`worktreeHostingStatuses`, 15 s cache), which already reads a branch's latest
   pull request in whatever state — never from a second list call.
 
@@ -1835,21 +2106,341 @@ the worktree surfaces, so an open worktree page and the background refresh
 coalesce rather than doubling them. Mergeability, the exact head and that head's
 CI live in neither, so they are read per LISTED pull request —
 `pullRequestDetail`, `ciStatus` for the head it reported, and
-`pullRequestReview` unless the worktree projection already answered it — with
-bounded concurrency. On GitHub the open list is ONE GraphQL query that also
-reads each pull request's mergeability, head, head CI and review, and those
-annotations answer the inventory directly (`openPullRequestAnnotation`) for two
-minutes or until any write through the provider drops them; the per-pull-request
-reads remain for Forgejo and for a GitHub pull request whose listed commit was
-not its head. Each of those reads has its OWN TTL cache (the sync period) with
-in-flight coalescing, so overlapping refresh requests are one provider
+`pullRequestReview` unless the list entry or worktree projection already
+answered it — with bounded concurrency. On GitHub the open list is ONE GraphQL
+query that also reads each pull request's mergeability, head, head CI and
+review. The list entry carries the aggregate review from the same GraphQL node
+as `viewerReview`. The inventory prefers that aggregate over the worktree
+projection and the shared annotation for both review attribution and CI review
+gates. The shared annotations (`openPullRequestAnnotation`) can come from a
+different read and last two minutes or until a provider write drops them.
+Without a paired aggregate, review still falls back to the projection, shared
+annotation or per-pull-request read in that order. Per-pull-request detail and
+CI reads remain for Forgejo and for a GitHub pull request whose listed commit
+was not its head. Each of those reads has its OWN TTL cache (the sync period)
+with in-flight coalescing, so overlapping refresh requests are one provider
 conversation, and only an ANSWER is ever cached: a CI outage neither pins an
 absent CI onto a pull request whose detail answered nor is retried before the
 detail is. A provider `null` where the seam documents it as "could not be
 determined" (detail, review) counts as a failed read; `ciStatus`'s `null` is the
-real answer "this head has no checks" and is cached as one. Skipping the review
-read because the worktree projection has one writes nothing, so a later build
-without that projection still performs it.
+real answer "this head has no checks" and is cached as one. Skipping a review
+read does not write to its cache.
+
+### Follows
+
+Providers list a pull request for you only while your review is requested (or it
+is yours, assigned to you, or asked of your team), and the open list holds only
+the 50 most recently updated. Submitting a review clears the request, so the
+pull request you just reviewed — the one to look at again once the author
+answers — used to leave the inventory at exactly that moment. A FOLLOW keeps it
+(`pullRequestFollows.ts`).
+
+- **Start.** A pull request in a project's open list is followed when your
+  review is directly requested, or when `viewerReview.latest` shows a review of
+  yours, and it is not your own. Because the list carries every open pull
+  request of the repository, a pull request you reviewed earlier is followed
+  even when nothing else selects it. Forgejo review evidence counts only while
+  its login is the one proven NOW (`currentForgejoViewerLogin`): the build drops
+  any other before selecting or recording (see
+  [Your own review](#your-own-review)).
+- **Recheck.** On every build, a followed pull request the project's list does
+  not name is re-read directly (`GitHostingProvider.readPullRequests`,
+  `pullRequestFollowRecheck.ts`): GitHub batches up to 10 numbers into one
+  GraphQL query with one alias each, reading the same fields as the open list,
+  and an open answer seeds `openPullRequestAnnotation` so the inventory reads no
+  more; Forgejo reads `GET /pulls/{n}` one at a time. At most 2 calls run at
+  once, at most 50 uncached pull requests are re-read per build, nothing starts
+  or is awaited past 30 seconds — the budget ABORTS calls in flight, and a
+  provider looping over numbers (Forgejo, GitHub's per-number fallback) starts
+  no further request — and no call starts while the provider reports fewer than
+  250 requests left. The limit rotates: never-tried pull requests first, then
+  the longest since their last ATTEMPT, answered or not, so follows that keep
+  failing cannot starve the rest. Answers are cached per pull request for the
+  sync period, with the time the provider was asked, and dropped by the
+  inventory's usual invalidations — and by the follow itself: a cached answer
+  read before the follow's newest observation is superseded, so it is dropped
+  and the pull request read again (a cached "closed" never outlives the reopen a
+  newer list showed). A GitHub batch that fails because one alias cannot be
+  resolved is retried number by number.
+- **Missing is not closed.** A re-read open pull request joins the inventory as
+  an ordinary open item (head, CI, review, capabilities, `viewerReview`) with
+  `followed.unlisted: true`. A re-read that failed, was skipped or had no
+  provider for its repository shows the item from its follow record with
+  `stale: { observedAt, reason }` — `failed`, `skipped` or `unavailable` — and
+  no CI, mergeability or capabilities, so nothing offers to merge on it. A
+  project whose LIST read failed is not rechecked at all: the snapshot keeps its
+  previous items. Leaving the list never retires a follow.
+- **Retire.** Only a CONFIRMED merged or closed state ends a follow — every
+  account's, with every unfollow of it: a direct re-read's answer with an
+  explicit state, or the worktree projection's explicit terminal state for the
+  same identity. An unrecognized state fails the worktree projection and retires
+  nothing. A direct re-read with an unrecognized state is left unanswered
+  (`failed`). The confirmation carries its READ time — the re-read's, or the
+  time the worktree projection asked the provider (kept by its 15 s cache) — and
+  ends only records that have seen nothing newer: a record whose `since` or
+  `observedAt` is later (a reopened pull request observed open since) is kept,
+  and so is an unfollow seen since. Each record is judged against the store as
+  it is when the build records. A terminal re-read older than the record shows
+  the item last-known (`skipped`). Checkout cleanup is separate and unchanged.
+- **Time decides what is new.** Every observation carries the time the provider
+  was READ — the open list's request time (kept by its 60 s cache) or the
+  re-read's — not the time it is recorded. A read older than a record's
+  `observedAt` changes nothing, so a late build never puts older facts under a
+  newer age. A build that is no longer current — made obsolete by a mutation
+  (the epoch bump) or abandoned at its 90 s deadline — writes nothing to the
+  follow store at all.
+- **Unfollow.** `POST /api/pull-requests/unfollow` (the four-component identity)
+  drops YOUR record — the current account's; another account's is not yours to
+  end, and with no login proven nothing is — and remembers what it knew: the
+  request flag and the newest read and review times. The follow comes back only
+  on a read made after the unfollow that shows something NEW: a direct request
+  made again after it was seen cleared, or a review of yours submitted after
+  both the unfollow and the newest review the follow knew. A read from before
+  the unfollow, and an older or the same review, prove nothing. The snapshot is
+  rewritten at once with no provider read: an item only the follow kept
+  (unlisted, or listed for nobody but your old review) leaves, any other loses
+  `followed`; then the epoch is bumped and a rebuild requested. If the server
+  cannot write the unfollow, it answers an error and leaves the follow, snapshot
+  and epoch unchanged.
+- **Account scope.** "You" on GitHub are the login `currentGithubViewerLogin`
+  proves now — the source that binds your review evidence on every answer (see
+  [Your own review](#your-own-review)). Records and unfollows are keyed by
+  account, so each account has its own follow and its own unfollow of the same
+  pull request. Only an answer read as the current login (its
+  `viewerReview.login`) may start, update or select a follow, its review request
+  included, and only that login's record. Another account's record, or any while
+  no login is proven, is dormant: not shown, rechecked, rewritten or unfollowed.
+  A re-read answered as another login shows the item last-known (`skipped`).
+  Every snapshot answer binds follows to the store's record for the current
+  login (`bindFollowsToViewer`), beside the review binding, and takes every
+  follow-derived field from that record only: an item marked followed with no
+  record of the current account loses `followed`, and an item only a follow kept
+  is not served; with a record, `followed.since` and `reasons` are the current
+  account's (`unlisted` is the build's list fact), a last-known item is rebuilt
+  from that record whole — title, request flag, review, head and
+  `stale.observedAt`, keeping only the stale reason and local joins — and an
+  open item the build left unmarked is marked. This step uses the snapshot's raw
+  selection flags to decide whether a row would be listed without the follow.
+  Only after that decision does the inventory bind GitHub selection flags to the
+  current login. So a snapshot kept through failed refreshes never shows another
+  account's follows, nor why another account follows. Forgejo states no viewer,
+  so its follows carry no account and apply to any; its review EVIDENCE is bound
+  instead, so a follow starts on it only for the account proven now.
+- **Your stored review.** A record keeps `viewerReview` WHOLE — `latest`,
+  `standing` and `incomplete` from one read. A read proving `latest` replaces
+  it; one proving only a standing review replaces it unless the kept `latest` is
+  at least as new (a proven none, `latest: null`, is not a review); one proving
+  no standing review replaces it only while `latest` is unknown; a read proving
+  nothing keeps it. `reviewedAt`, the newest review time seen, is only ever
+  raised, and only by the review the kept evidence names, so no partial read
+  loses what an unfollow is measured by.
+
+Every open item that is followed carries
+`followed: { since, reasons, unlisted? }` (`reasons`: `review-requested`,
+`reviewed`). The view files a followed pull request by whose turn it is like any
+other (below), lists it under the **Following** filter, and files a STALE one
+under Other with a "Last known 2h · …" line, since its state is not current; the
+detail page states "Following" with an Unfollow action and the stale sentence.
+The reason filter is stored as `pullRequestShownReasons`; a filter saved before
+Following existed (the retired `pullRequestReasonFilter` key) that showed every
+reason is read once as every reason and never written back, so hiding Following
+later stays hidden.
+
+#### Storage
+
+`DATA_DIR/pull-requests/follows.json` — user state, not a cache, private (0600
+in a 0700 directory) and written by tmp+rename:
+
+```json
+{
+  "version": 2,
+  "follows": [
+    {
+      "projectId": "pa",
+      "provider": "github",
+      "repositoryKey": "acme/app",
+      "number": 42,
+      "repoWebUrl": "https://github.com/acme/app",
+      "account": "me",
+      "since": 1797600000000,
+      "reasons": ["review-requested", "reviewed"],
+      "observedAt": 1797690000000,
+      "title": "…",
+      "url": "https://github.com/acme/app/pull/42",
+      "headBranch": "feature",
+      "baseBranch": "main",
+      "author": "alex",
+      "requested": false,
+      "headSha": "…40 hex…",
+      "viewerReview": {
+        "login": "me",
+        "latest": {
+          "id": "PRR_…",
+          "verdict": "changes-requested",
+          "submittedAt": 1797680000000,
+          "commitSha": "…"
+        }
+      },
+      "reviewedAt": 1797680000000
+    }
+  ],
+  "unfollowed": [
+    {
+      "projectId": "pa",
+      "provider": "github",
+      "repositoryKey": "acme/app",
+      "number": 7,
+      "account": "me",
+      "at": 1797600000000,
+      "seenAt": 1797690000000,
+      "requested": false,
+      "reviewedAt": 1797590000000
+    }
+  ]
+}
+```
+
+The key is project, provider, lowercased repository, number and `account` — a
+GitHub record or unfollow must name its account, a Forgejo one names none; one
+that breaks this is a damaged entry. `observedAt` and an unfollow's `seenAt` are
+provider READ times; `at` is when you unfollowed; `reviewedAt` is the newest
+`submittedAt` of a review of yours seen. A newer observation that does not prove
+a fact keeps the known one (an absent `viewerReview` never erases a stored one).
+Unfollow entries are dropped 90 days after the pull request was last seen.
+Format 1 (account-independent keys, a review id instead of review times) never
+shipped in a release: a file in it is treated like any unknown format below.
+Reading never crashes the build and never wipes data:
+
+- missing file: empty store, nothing written until there is something to keep;
+- unreadable (permissions, I/O): empty in memory and READ-ONLY, retried on the
+  next read;
+- not JSON, an unknown shape or damaged entries: the file is copied to
+  `follows.json.corrupt-<ms>` first, the readable entries kept and rewritten; if
+  the copy fails the store stays read-only;
+- a NEWER `version`: left untouched, read-only for this process.
+
+On a writable store, updates to follows and unfollow entries reach memory only
+once the file holds them. If a write fails, a later write does not carry the
+failed change. The next build derives observations and retirements again. On a
+read-only store, builds can still apply automatic changes in memory for this
+process, but nothing is written and user unfollows are refused.
+
+### Your own review
+
+Each open item may carry `viewerReview`: what the AUTHENTICATED user has said on
+it, kept apart from the aggregate `review` (whose `changesRequested` counts your
+own change request too). It comes from the open-PR list alone, so it reaches the
+inventory with the list and its 60 s cache, never through a per-pull-request
+read. Each part is three-valued — an entry, `null` (proven none) or absent
+(unknown):
+
+- `latest` is your latest SUBMITTED review: id, verdict (`approved`,
+  `changes-requested`, `commented`, `dismissed`), `submittedAt` and `commitSha`.
+- `standing` is your latest OPINIONATED review (approve or request changes,
+  `dismissed` once withdrawn), so a comment-only review after a change request
+  leaves the change request standing.
+- `commitSha` is the provider's own record of the reviewed commit, absent when
+  it proves none. It is never filled from a local checkout's head.
+- `incomplete` names why a part is unknown: `truncated` (a reviewer page held
+  more than it returned and you were not on it), `pending-draft` (a draft of
+  yours hides what you last submitted) or `unreadable` (no viewer login, no node
+  list, a state this build does not know).
+
+GitHub fills it from the same GraphQL list query (`githubViewerReview.ts`):
+`viewerLatestReview` and `latestReviews(first: 100)` for `latest`, whichever
+names the newer non-draft review, and the viewer's node in
+`latestOpinionatedReviews(first: 100)` for `standing`. A PENDING review never
+counts. "None" needs `viewerLatestReview: null` AND a complete `latestReviews`
+page without you; a draft makes it unknown. The added connection costs about
+half a GraphQL point per 50-PR list and about 5,000 nodes against the 500,000
+limit. Review writes return links, not reviewed commits, so after a review
+submitted through Pandeck the next list read is the source of truth; the write
+already drops the repository's list, annotations and snapshot
+(`invalidateGithubPullRequestWrite`). The persisted snapshot needs no version
+bump: an older snapshot simply lacks the field, which reads as unknown until the
+next build.
+
+Forgejo's list carries no review, so its provider pages each listed pull
+request's `GET /repos/{owner}/{repo}/pulls/{n}/reviews`
+(`forgejoViewerReview.ts`) as the account that listed it
+(`resolveForgejoLogin`); every page must be answered as that principal. Your own
+pull requests are skipped (nothing reads your review of those), and no read
+happens while the login is unknown. The state mapping:
+
+| Forgejo review                               | Verdict               |
+| -------------------------------------------- | --------------------- |
+| `APPROVED`                                   | `approved`            |
+| `REQUEST_CHANGES`                            | `changes-requested`   |
+| `APPROVED` / `REQUEST_CHANGES` + `dismissed` | `dismissed`           |
+| `COMMENT`                                    | `commented`           |
+| `PENDING` (your draft), `REQUEST_REVIEW`     | not a review, skipped |
+| any other state, or no id or time            | unknown               |
+
+`stale` changes no verdict: the reviewed commit (`commit_id`, lowercased, 40 or
+64 hex) tells a moved head apart. `latest` is your newest review by
+`submitted_at`, then id; `standing` your newest opinionated one. A review of
+yours in an unknown state leaves unknown (`unreadable`) every part it could be
+newer than. Logins compare ignoring case.
+
+Only a list read to its END proves anything, "none" included. The end is proven
+by `X-Total-Count` alone: once pages × the largest page returned covers it,
+every row was served — sound when the instance caps the page size below the 50
+asked, and when an older Forgejo counts other users' drafts but leaves them out
+(it then reads one page more). Without the header nothing is proven
+(`unreadable`). The budget, per list read: at most 4 pages (200 rows, review
+requests included) per pull request, 4 pull requests at once, 75 pages and 20 s
+in all — one page each for a full 50-PR list plus headroom. A read the page cap
+or the budget cut is `truncated`; a failed one `unreadable`; either way `latest`
+and `standing` stay absent. Only a complete answer is remembered, per principal
+and pull request, while its head SHA and `updated_at` stay the same (Forgejo
+raises `updated_at` on a review or a dismissal), at most 15 minutes. A cut of
+either kind or a failure is not, so the next list read tries again: a pull
+request with more than 200 review rows costs its 4 pages every build (every 5
+minutes), never more, and one the page cap cut is read after the others next
+time, so a few long histories cannot spend the sweep budget and starve the rest.
+A Forgejo write through the PR tools forgets the repository's entries
+(`invalidateForgejoPullRequestWrite`) and bumps its generation: a review read
+already in flight when it lands is neither remembered nor served as current
+(`truncated`), so the answer may not predate the write.
+
+**Your review is bound to the identity configured NOW.** `viewerReview.login` is
+the viewer GitHub named in the answer that carried it, and every inventory
+answer the client sees (`pullRequestInventoryResponse`) passes
+`bindGithubViewerReviews`: an item's evidence is served only while that login
+equals, ignoring case, `currentGithubViewerLogin(owner, repo)` — the login
+proven for the config `githubConfigForRepo` picks today. For a token config that
+is the login GitHub last named for that exact token (the list query's
+`viewer { login }`, or `/user`); for a gateway config, the login of the
+transport's latest answer. Evidence naming another login, naming none, or served
+while the current login is not yet proven (a fresh process before its first
+GitHub answer, a replaced PAT, GitHub turned off) is dropped to unknown in the
+answer; the snapshot file keeps what was read. So a replaced Settings PAT,
+another gateway connection or a coverage change never shows the previous
+account's review as yours, including from rows that failed refreshes retain or
+from a build that started under the old identity. A GitHub settings write (which
+a gateway coverage change also announces) additionally drops the project lists
+and rebuilds the inventory (`rereadPullRequestsForGithubIdentity`), so the new
+identity's evidence arrives at once rather than at the next cadence.
+
+The GitHub selection flags use the same `viewerReview.login` witness. With no
+matching proven login, the answer serves `mine` and `reviewRequested` as false
+and omits `assignedToMe` and `teamReviewRequests`. Merged and closed rows carry
+no witness. Last-known rows instead keep the request flag from the current
+account's follow record. This changes neither row membership nor the raw flags
+on disk. Once the login is proven, a snapshot read as that login can serve its
+flags again without a new build.
+
+Forgejo evidence is bound the same way (`bindForgejoViewerReviews`, in the same
+answer path) against `currentForgejoViewerLogin(repoWebUrl)`: the `/user` login
+`resolveForgejoLogin` last proved under exactly the configured principal
+(`knownForgejoLogin`) — the instance and token, or for the gateway the login of
+the transport's latest answer — and null when Forgejo is off, the repository is
+on another instance, or nothing proved it yet (a fresh process, a replaced
+token, an edge token that changed hands). A local token's login is reused for at
+most 60 s, shorter than the build cadence, so each build reads reviews against a
+login `/user` proved during that build. The account behind an unchanged token
+can be renamed, and its reviews then name the new login: the next build proves
+it, and evidence read as the old login is dropped.
 
 The per-worktree projection batches too: every row of one GitHub repository is
 answered by ONE GraphQL query (`branchStatuses`: the branch's pull request, the
@@ -1862,21 +2453,36 @@ Every REST GET through `githubRequest` is conditional after its first answer:
 the client keeps a bounded ETag cache (per token, Accept and URL; 256 entries,
 bodies up to 256 KiB) and sends `If-None-Match`, and GitHub does not charge a
 `304 Not Modified` against the REST budget. A poll that re-reads an unchanged
-pull request or check page — most of a check watch — therefore costs nothing. A
-304 that carries a `Link` header replaces the cached entry's `Link` with it, as
-HTTP caching updates stored headers from a 304. An answer that lands after a
-newer answer updated its entry is stale: for the same ETag it can add a next
-page to the newer entry but never clear one (a full answer included, which then
-answers with that next page too), and a 304 whose entry was replaced or evicted
-meanwhile answers from the entry it validated without storing it again. A stale
-full answer under another ETag, without one or too large to cache answers its
-caller alone and leaves the newer entry, whose ETag the next request sends; one
-whose entry was evicted meanwhile fills it, as does an answer under a login
-other than the one asked, which proves no overlap. The client also records each
-token's CORE REST budget from `x-ratelimit-remaining`/`-reset`
-(`githubRateLimit`) — GraphQL and search answers carry budgets of their own and
-are skipped — keeping the lowest remainder per window, since parallel reads
-answer out of order. The GitHub provider exposes it as `rateLimit()`.
+pull request or check page — most of a check watch — therefore costs nothing.
+Only a `200` answer is kept: a 304 answers as a 200 from its entry, so any other
+2xx (a `206` partial page, say) replaces the entry and keeps nothing, and the
+next request asks without `If-None-Match`. A 304 that carries a `Link` header
+replaces the cached entry's `Link` with it, as HTTP caching updates stored
+headers from a 304. An answer that lands after a newer answer updated its entry
+is stale: for the same ETag it can add a next page to the newer entry but never
+clear one (a full answer included, which then answers with that next page too),
+and a 304 whose entry was replaced or evicted meanwhile answers from the entry
+it validated without storing it again. A stale full answer under another ETag,
+without one or too large to cache answers its caller alone and leaves the newer
+entry, whose ETag the next request sends; one whose entry was evicted meanwhile
+fills it, as does an answer under a login other than the one asked, which proves
+no overlap. The client also records each token's CORE REST budget from
+`x-ratelimit-remaining`/`-reset` (`githubRateLimit`) — GraphQL and search
+answers carry budgets of their own and are skipped — keeping the lowest
+remainder per window, since parallel reads answer out of order. Both headers
+must be whole, non-negative decimals, and the reset epoch seconds that lie ahead
+and no later than the last second of the year 9999, so a far but real reset such
+as `4102444800` counts. Any other answer, milliseconds sent as seconds included,
+records nothing, keeps the prior window, never keeps a later one out and names
+no deadline. The GitHub provider exposes it as `rateLimit()`. The GraphQL budget
+is recorded apart (`githubGraphqlRateLimit`), under the same window rules and
+the answering principal, only from `/graphql` answers whose resource is
+`graphql` or unnamed and whose headers are whole numbers; never for a stateless
+config, in memory only, for at most 32 principals. Its reset must be epoch
+seconds that, in safe milliseconds, lie ahead by at most 2^31−1 ms (the longest
+timer delay); an answer with any other reset, such as milliseconds sent as
+seconds, records nothing, keeps the prior window, evicts no principal and names
+no deadline.
 
 Observers of one exact commit's CI share the check-runs and commit-status pair
 (`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of
@@ -1946,18 +2552,24 @@ one more deadline) instead of running beside it. Repeated whole-build failures
 back off to fifteen and then thirty minutes. A completed partial build keeps the
 normal cadence so one failed project cannot slow healthy ones. The production
 service is the single timer owner (`ASSISTANT_BACKGROUND_PR_SYNC=1`); previews
-cannot multiply provider traffic, while the ordinary development server enables
-the loop by default.
+cannot multiply provider traffic. The dev supervisor defaults the flag to `1`
+for the server child reached by `pnpm run dev`, `dev:server`, and `dev:sandbox`,
+including with `NODE_ENV` unset. Explicit `0` and `1` win. Other entrypoints do
+not infer ownership from `NODE_ENV`. Automatic `git fetch` has its own flag.
 
 A completed build is merged per project into the versioned, private cache file
 `DATA_DIR/cache/pull-requests/inventory.json`, written by tmp+rename. This is
 derived provider state rather than durable user-authored data, so a corrupt or
 old-version file is a cold cache. A project whose provider read failed retains
-its older items and timestamp; a successful empty answer removes them. Projects
-with no registered worktrees are swept. A mutation bumps the snapshot epoch, so
-a build that started before it cannot overwrite the newer state and runs again.
-Removing a worktree — every path: the panel's Remove, an agent's
-`worktree_remove`, a retirement, a run's cleanup — calls
+its older items and timestamp, except that a worktree whose provider reported an
+unrecognized lifecycle loses its cached merged and closed items. Open items keep
+their worktree links. Ordinary outages keep the older items, including for other
+worktrees in a failed batch that did not report an unrecognized lifecycle. The
+pruned cache is saved across restarts. A successful empty answer removes the
+older items. Projects with no registered worktrees are swept. A mutation bumps
+the snapshot epoch, so a build that started before it cannot overwrite the newer
+state and runs again. Removing a worktree — every path: the panel's Remove, an
+agent's `worktree_remove`, a retirement, a run's cleanup — calls
 `forgetWorktreeInPullRequestInventory` once the removal succeeded
 (`worktreeRemoval.ts`). It rewrites the snapshot at once, with no provider read:
 a merged or closed item listed for that checkout is dropped, an open one loses
@@ -1966,10 +2578,31 @@ that started before the removal cannot write the checkout back. Without this a
 cleaned-up pull request stayed in Needs cleanup until the next five-minute
 build.
 
-`GET /api/pull-requests` reads only this local snapshot. With a cold cache it
-answers `status: "cold"`; the client keeps the surface in its loading state
-until one provider-backed build lands rather than rendering an error or claiming
-the inventory is empty.
+`GET /api/pull-requests` reads the local snapshot and process-local `sync`
+state; it never starts a build. A cold response has no snapshot, even when
+`items` is empty. `sync.automatic` says whether the server is configured to
+refresh automatically, `sync.refreshing` means a refresh is in flight, and
+`sync.failed` reflects the last completed attempt, including a partial build,
+whole-build failure or timeout. These flags are not stored in the cache. A cold
+all-provider failure leaves the cache cold. A later successful build clears the
+failure flag and may establish a ready empty snapshot.
+
+While `sync.failed`, `sync.failureReasons` says why, as distinct short sentences
+the user can act on ("The GitHub token lacks the read:org scope.", "GitHub
+rejected the token; …", a rate limit, SAML single sign-on, a timeout).
+`gitHostingFailureReason.ts` owns them: every text is fixed there, and a
+provider answer is only matched, never passed on — the one value taken from one
+is a scope name, and only one of GitHub's literal scope names — so no token or
+upstream message (which a provider or proxy may echo a credential into) reaches
+the wire OR the log. `sync.limitations` carries what the last build whose
+snapshot was written could not read (`GitHostingProvider.openListLimitation`,
+today only the missing `read:org`); the client shows it as its own status note
+beside the rows whatever else the notice says (a failure elsewhere, sync off),
+and the failure note appends the reasons. The server log gets a failed project
+list ONCE per distinct cause — the same fixed sentence plus the error class and
+HTTP status, naming the projects — for as long as that cause persists: a cause
+that clears and comes back is logged again, one that persists is not re-logged
+every five minutes.
 
 Every key in this projection is a REPOSITORY and a number, never a number alone
 (`pullRequestIdentity.ts`: `<provider>#<owner>/<repo>#<number>`, derived from
@@ -2011,6 +2644,159 @@ slice; the persisted merge then keeps that project's last answer. A failed CI or
 review read leaves its field absent instead of inventing a clean answer, and
 neither a project's nor a pull request's failure may drop the others.
 
+### Replies to you
+
+Each open GitHub item you REVIEW may carry `viewerReplies`: who answered you
+since you last spoke, read by `githubViewerReplies.ts`. It is three-valued like
+your review — a listed reply, a complete part listing none, or a part marked
+`incomplete` (unknown) — and it never covers your own pull requests.
+
+- `threads` lists, in each review thread you commented in, every comment after
+  YOUR LAST one there. A PENDING comment (an unsubmitted draft) never counts,
+  yours or anyone's. A thread whose newest page does not show you but holds more
+  comments is `truncated`, as is a thread list longer than the page read.
+- `comments` lists the top-level comments posted after your latest submitted
+  review or comment (review-thread or top-level, whichever is newest). Without
+  either, nothing is a reply to you. Your review time unknown makes the part
+  `unreadable`; a page that does not reach back to that time is `truncated`.
+  Thread data the read did not see (an omitted older thread, an unreadable one)
+  may hold a newer comment of yours, so the part is then `truncated` and lists
+  nothing; a long thread whose newest page does not show you bounds that hidden
+  comment by the oldest comment read there, and only top-level comments after
+  that bound are listed.
+- Comments by a bot account (GraphQL `author.__typename` `Bot`: CI, coverage,
+  preview and review bots) are excluded from both parts: they post after every
+  push and are nobody answering you.
+- Each reply carries the provider node id, the author's login (absent for a
+  deleted account), `at` and the html `url` deep link; a part also carries
+  `count`. At most `PULL_REQUEST_REPLY_LIMIT` (50) replies per part: the NEWEST
+  50, listed oldest first, so a reply arriving after you marked a full list is
+  still listed. A part capped there is `truncated`. The ids of the unlisted
+  remainder (the oldest) stay on the server's snapshot only (`unlistedIds`,
+  stripped when served); the served `count` is the listed replies plus the
+  unlisted ones NOT read on the current head, so a reply you read that newer
+  ones pushed off the list stops counting.
+
+**Which pull requests are read.** Open, not yours, on a provider that implements
+`readViewerReplies` (GitHub), with `viewerReview.login` equal to the login
+proven for that repository NOW, and either a submitted review of yours
+(`viewerReview.latest`) or a follow under that login. A request with no review
+from you has nothing to reply to. Each build reads at most 50 pull requests, 10
+per aliased GraphQL query (`reviewThreads(last: 30)` × `comments(last: 20)` and
+`comments(last: 30)`, about 6,000 nodes per query), two queries at a time inside
+a 20 s budget. Answers are keyed by identity, login and review time. An answer
+younger than 5 minutes is served as is; older or missing ones are due, and each
+build reads the never-tried first, then the longest since its last ATTEMPT,
+failed or not — the 5 minutes equal the sync cadence, so a first-come pick would
+read the same 50 every build, and ordering by last success would let 50 reads
+that always fail take every turn. A due answer not yet re-read keeps serving its
+last value, so N candidates are all attempted within ceil(N / 50) builds (given
+the time budget). A re-read that fails or leaves the number out drops the old
+answer: the row is unknown until a read succeeds. Answers for pull requests that
+are no longer candidates are dropped, as is everything on the review and CI
+invalidation. The open-list query is deliberately not widened: it serves 50 pull
+requests to the Project page too, and threads × comments on every node would
+multiply its cost for rows that never need it.
+
+**Honesty rules.** A failed or cut-short query, an answer for another login, an
+unproven login or a pull request outside the read budget leaves `viewerReplies`
+ABSENT — unknown, never "no replies". `updatedAt` proves nothing about replies
+and is never used. Reply evidence is bound at serve time like your review
+(`bindViewerReplies`, inside `pullRequestInventoryResponse`): it reaches the
+client only while its `login` equals, ignoring case, the login proven for that
+repository now (`viewerFor`); any other answer, an unproven login (`null`) or a
+provider without accounts drops it. So does an item whose `headSha` is unknown:
+seen is stored against a head, so replies you already read would otherwise be
+served as unread. **Forgejo is unknown**: it implements no reply read, so its
+rows never carry the field and never move because of it.
+
+"You" is bound by LOGIN here, as for your reviews. The agent Watch on one review
+discussion
+([GitHub review discussion replies](watches.md#github-review-discussion-replies))
+instead proves you by numeric account id from a fresh identity read and keys
+comments by REST numeric id: the two seen sets are separate and cannot be
+joined, and a renamed or reused login is where they can disagree.
+
+**Whose turn.** `pullRequestTurn` reads it in ONE place (`replyTurn`), after the
+explicit review requests (first request, re-request, plain request keep their
+**Review**) and before every other reviewer rule, "head changed" included:
+
+- an UNSEEN thread reply: Your turn, "<author> replied to your review" (" · N
+  new" when several), action **View reply**;
+- else an unseen top-level comment: Your turn, "<author> commented", action
+  **View comment**.
+
+Unseen means listed and not marked read, or found over the cap, not listed and
+not read on this head (`count` above the list). Those keep the turn — "Others
+replied to your review · N new" when nothing listed is unread — and never fall
+through to Done. A part whose replies are all seen, or that is incomplete and
+proves nothing unseen, decides nothing and the row falls through to the review
+rules. Reply evidence can only ADD a turn, never remove Done: absent or
+incomplete evidence (Forgejo, an over-budget or failed read) leaves the review
+rules as they were, which may well say Done, or those rows could never reach it.
+The action is a real link (new tab) to the FIRST listed unseen reply of that
+kind, labelled **View reply**/**View comment**, and opening it marks exactly
+that kind's listed unseen ids read. When every unseen one is unlisted it is
+**Open on GitHub**: the pull request's page, marking nothing. The detail page's
+**Replies to you** card lists every listed unseen reply (author, kind, age,
+link), counts the unread unlisted ones with an "N more on GitHub" link to the
+pull request, says when a part was read only partially, and its **Mark as read**
+(offered while anything is unread) marks the listed ids and, with `unlisted`,
+every unlisted reply found on that head.
+
+**Seen.** `POST /api/pull-requests/replies-seen` with the four identity
+components, the `headSha` the client was shown (40 hex), up to 100 reply `ids`
+(each 1–200 characters) and optionally `"unlisted": true` answers
+`{ "recorded": boolean }`; `ids` may be empty only with `unlisted`. `unlisted`
+adds the unlisted ids of the snapshot's item, only when it still stands on that
+`headSha` and its evidence was read for the account proven now — the client
+never holds those ids. It records under the login proven for the repository now;
+with no proven login, an unknown provider account, a read-only store or a failed
+write it records nothing and answers `false` — memory changes only after the
+file holds the change — and the reply stays unread, with a toast naming the pull
+request. Seen is computed at SERVE time (`replySeen`): a reply is seen when the
+record for this pull request and account names its id on the CURRENT head. A new
+reply id is unseen; a new head makes every reply unseen again, because the
+change may answer differently than the reply said. Wall time is never compared.
+The inventory snapshot is not rewritten; the client refetches after marking.
+
+#### Storage
+
+`DATA_DIR/pull-requests/replies-seen.json` — user state beside `follows.json`,
+private (0600 in a 0700 directory) and written by tmp+rename:
+
+```json
+{
+  "version": 1,
+  "seen": [
+    {
+      "projectId": "pa",
+      "provider": "github",
+      "repositoryKey": "acme/app",
+      "number": 42,
+      "account": "me",
+      "headSha": "…40 hex, lowercase…",
+      "ids": ["PRRC_kwDO…", "IC_kwDO…"],
+      "at": 1797690000000
+    }
+  ]
+}
+```
+
+A sibling file rather than a `follows.json` format 3: follows stay untouched,
+and damage to one file cannot take the other down. The key is project, provider,
+lowercased repository, number and lowercased `account`. Marking on the recorded
+head adds ids; marking on another head replaces them. It is bounded: at most 700
+ids per record (above the 630 one read can find, so marking all found on a head
+fits; most recently marked kept) and 500 records (least recently marked dropped
+first). A follow RETIRED because its pull request merged or closed drops that
+pull request's records for every account; unfollowing alone keeps them. Reading
+follows the follows store's rules: a missing file is empty; unreadable is empty
+and READ-ONLY, retried next time; not JSON, an unknown shape or damaged entries
+are copied to `replies-seen.json.corrupt-<ms>` and the readable records
+rewritten (read-only if the copy fails); a NEWER `version` is left untouched and
+read-only.
+
 ## The Pull Requests view
 
 The inventory above has exactly one consumer: the **Pull Requests** sidebar
@@ -2041,27 +2827,116 @@ open-list annotations and the per-pull-request reads — marks an in-flight buil
 obsolete because it may already have read them, joins the one coalesced refresh
 and answers with the snapshot it wrote (the `GET` body). It runs regardless of
 `ASSISTANT_BACKGROUND_PR_SYNC`, which decides who owns the timer; one explicit
-request cannot multiply provider traffic. The client then refetches through the
-same keyed read as the poll, also reloads the idle-worktree half of the cleanup
-queue, and an open detail page re-reads its conversation with `fresh=1`: a new
-comment need not change anything the inventory carries. While it runs the rows
-stay under the bar's refresh indicator and the action is busy; a failure is an
-error toast and the shown inventory stays. The action's hint is the shown
-answer's age (`fetchedAt`), which is what decides whether to press it.
+request cannot multiply provider traffic. Concurrent explicit requests share the
+same cache invalidation and refresh. The client then refetches through the same
+keyed read as the poll, also reloads the worktree cleanup queue, and an open
+detail page re-reads its conversation with `fresh=1`: a new comment need not
+change anything the inventory carries.
+
+The list and direct detail routes offer inline **Refresh** when the inventory is
+cold and idle, automatic refresh is off, or a refresh failed. A local GET retry
+remains separate. Only a pending read or active first refresh shows a loading
+placeholder; while that first provider refresh runs the client checks local
+status more frequently. A failed refresh keeps any saved rows without presenting
+an incomplete result as empty or missing. A whole POST failure returns a generic
+error, never a provider diagnostic. The active surface owns the failure note; a
+requested refresh that fails after leaving the section uses a toast instead. The
+action stays busy while its POST runs. The toolbar's hint is the shown
+snapshot's age (`fetchedAt`). Cleanup has its own read and stays visible
+independently of the PR inventory.
 
 **Grouping, ordering and the row vocabulary are pure**
-(`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By
-reason, a row is filed under its STRONGEST reason — **Needs your review**,
-**Yours**, **Assigned to you**, **Team review requests**, **Needs cleanup** —
-with a review request outranking your own authorship (someone is blocked on it),
-a team request the weakest claim, and a terminal pull request always filed under
-cleanup (the checkout is its whole reason for being listed). The row's badges
-state every other reason. The team group starts folded: a CODEOWNERS rule can
-request a team on every pull request of a repository. The list can also be
-grouped by project or by date of the last update, and filtered by project, by
-reason and by hiding drafts; those choices are browser-local preferences. Within
-a group: most recently updated first, an absent `updatedAt` LAST rather than
-first, and a tie broken by the row's identity, which makes the order total.
+(`lib/pullRequestInbox.ts`) because every rule in them fails invisibly. By turn
+(the default), ONE classifier, `pullRequestTurn`, answers "whose move is it" for
+the group, the row's line and the detail page's whose-turn line, so the three
+cannot disagree. It returns a group, a one-line explanation, an actionable
+blocker ("CI failed", "Conflicts") the line does not already say, and the row's
+action (Review, or View reply/View comment with the reply's link and the ids it
+marks read). The groups, in order:
+
+1. **Your turn** — a first direct request with nothing of yours on it ("Review
+   requested"); the head moved past your review ("Head changed since you
+   requested changes" / "… since you approved" / "… since you commented"); a
+   CONFIRMED re-request ("Review requested again"); your review was dismissed;
+   assigned to you and proven unreviewed; your own pull request needing you
+   ("Address feedback", "Fix CI", "Resolve conflicts", in that order). Feedback
+   is a change request or a COUNTED unresolved thread ("Address feedback · 2
+   unresolved threads"); an uncounted total decides nothing. An unseen reply in
+   your review thread or an unseen comment after your review ("<author> replied
+   to your review", "<author> commented") is your turn too, ahead of "head
+   changed" (see [Replies to you](#replies-to-you)).
+2. **Their turn** — you requested changes on this head ("You requested changes ·
+   waiting for <author>"), you commented on this head with no decision, or your
+   own pull request waits for review.
+3. **Waiting on CI** — your own pull request whose only KNOWN blocker is a
+   running CI. A reviewer's row never waits on CI: running checks do not stop a
+   review.
+4. **Done for now** — your standing approval is on this exact head. Nothing else
+   is done; a running CI is said in the line.
+5. **Other** — team-only requests, drafts (yours or requested), a stale follow,
+   and every row whose evidence cannot decide: `viewerReview` unknown or
+   `incomplete`, or a reviewed commit or head that was not read. It starts
+   folded and is never counted as yours. Unknown is never drawn as done.
+6. **Needs cleanup** — merged or closed with a local worktree still holding the
+   head branch, when the cleanup section cannot cover that id. Covered checkouts
+   appear once under **Worktree cleanup**.
+
+A request is only a RE-request when the provider proves it: GitHub clears a
+direct request when you submit a review, and the request and `viewerReview` come
+from one list read, so a request beside a proven review was made after it.
+Elsewhere a request may persist through a review, so the review rules decide. A
+request whose review evidence is absent or incomplete is your turn as plain
+"Review requested", never "again". Approval compares the STANDING approval's
+commit with the head; a change request and a comment compare the LATEST review's
+commit, since a later comment on a new head means you have seen it. Both commits
+must be known, compared ignoring case.
+
+The old reasons — **Review requested**, **Following**, **Yours**, **Assigned to
+you**, **Team requests**, **Cleanup** — are FILTERS, not groups
+(`pullRequestReasonFilters`): a row is shown when ANY of its reasons is, and a
+terminal row only under Cleanup. The stored ids are the old group ids, so a
+saved filter keeps its meaning; a stored `reason` group-by reads as `turn`. The
+list can also be grouped by project or by date of the last update, and filtered
+by project and by hiding drafts; those choices are browser-local preferences.
+Group headers count exactly the rows they hold. Within a group: most recently
+updated first, an absent `updatedAt` LAST rather than first, and a tie broken by
+the row's identity, which makes the order total.
+
+**The row says one thing.** Project, author ("you" for your own) and age;
+`#number` and the title; then ONE line, the classifier's, with the blocker as
+one compact chip and exactly ONE action: **View reply** or **View comment** (a
+link to the first unseen reply, in a new tab, that marks it read) on a reply
+turn, or **Open on GitHub** when only replies over the cap are unread;
+**Review**, or **Open review** once that pull request's draft is staged (B1's
+preparation key), on a reviewer's your-turn row with a review host; and **Open**
+(the detail page) on every other row. The branch, the local-checkout mark, the
+other reasons, green CI and the aggregate review moved to the detail page, so
+the line never compacts into unlabeled icons at a 320 px rail or a 390 px phone;
+it truncates with its full text as a tooltip and in the row's accessible name.
+
+**A Start review job speaks through the same line and action.**
+`pullRequestRow(item, job)` (beside `pullRequestTurn`) is the row's one source:
+the group and the blocker chip are ALWAYS the turn's, so a job never moves a row
+between groups. A job for the row's CURRENT head (the newest job for the pull
+request, compared with the inventory's `headSha`) replaces the line and the
+action, a reply turn's included: the job is the newer, local, actionable state,
+so it speaks ahead of **View reply**/**View comment** while the row stays on
+Your turn and the detail page's "Replies to you" card keeps listing the replies:
+
+| Job                              | Line                                                                           | Action                                                                    |
+| -------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| queued / preparing / starting    | Review queued / Preparing review checkout / Starting review session, busy icon | **Open** (the detail page shows progress)                                 |
+| started                          | Review session started                                                         | **Open review** (opens that session; nothing navigates by itself)         |
+| refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                                 |
+| refused or failed, not retryable | the same                                                                       | the turn's own (**View reply** / **Review** / **Open review** / **Open**) |
+
+A job for an older head is history and says nothing on the row, so a reply turn
+keeps its line and **View reply**. Nor does any job, or any reply, on a terminal
+(**Needs cleanup**) row: a merged or closed pull request keeps its cleanup line
+and action, because a review is not its next step, and its detail page still
+shows the job. A stale (last-known) row DOES let a current-head job speak: the
+job is fresh local state, not provider data, so it claims nothing about the
+provider. The job adds no chip and no second action.
 
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`
@@ -2078,9 +2953,24 @@ one of them is reachable: two projects; two repositories of ONE project (a
 two numbers. Addressing on a subset gives two pull requests one URL, highlights
 both rows, and opens whichever came first.
 
+**Your review is stated apart from the aggregate**
+(`pullRequestViewerReviewState`) on the detail page. Its first line under the
+title is the row's: the turn's group ("Your turn", "Their turn", …), the same
+explanation and blocker. Its details list every reason it is listed for
+(**Listed for**), then **Your review** — the verdict, its date, the reviewed
+commit and a later comment, with "Head changed since your review" when the head
+moved — and, once the conversation is read, **Others**: the verdicts of everyone
+but your login. The aggregate review chip's tooltip says whether your own
+request counts toward it (`pullRequestChangesRequestedBy`): "by another
+reviewer" only when your standing decision is KNOWN not to be a change request
+(approved, dismissed, or proven none). When the standing decision is unknown (a
+truncated or unreadable read), "You commented" carries the qualifier "whether
+you still request changes or approve is unknown", and the aggregate stays
+unattributed.
+
 **Absent means unknown, in the UI too.** The wire's rule is only worth anything
-if the surface honours it, so the vocabulary keeps six answers apart that a
-naive renderer collapses into two:
+if the surface honours it, so the vocabulary keeps apart answers that a naive
+renderer collapses into two:
 
 - CI absent on an OPEN pull request is "CI unknown"; absent on a terminal one is
   "no checks", because there is nothing left to have checked. Neither is a pass.
@@ -2090,6 +2980,13 @@ naive renderer collapses into two:
   literally right after a push, and the Forgejo seam maps every draft's `false`
   onto it. It is never drawn as a conflict. `undefined` is "not read at all",
   and a terminal pull request has nothing to merge.
+- Your own review absent is "unknown", never "not reviewed": a row only your
+  review could decide files under Other ("Your review unknown"), never Done, and
+  the detail page says "Unknown". `none` is drawn only from a provider-proven
+  `latest: null`. "Head changed since your review" needs BOTH the
+  provider-proven reviewed commit and the provider head (`headSha`); whether
+  commits were added or the branch rewritten is not known, so it never says "new
+  commits".
 
 **The local joins are resolved by the client**, against state it already holds:
 `worktreeId` against `state.worktrees` plus one live git watch for the detail
@@ -2232,8 +3129,8 @@ own words, and whether the checkout was retired, refused with its `refusalKind`,
 failed, absent or not asked for), plus the Task suggestions the projection
 reports it actually WROTE. Merging a pull request with no local worktree works;
 the cleanup half is simply absent. A pull request that is already terminal
-performs no second merge and runs the cleanup alone — that is the Needs cleanup
-group's own button, and it is what makes a refused cleanup retryable.
+performs no second merge and runs the cleanup alone. The cleanup report offers
+the separate verified removal action for the surviving checkout.
 
 That rule reaches back into the shared seam: once the provider has ACCEPTED,
 every local projection is best-effort. The card patches are wrapped per card
@@ -2294,12 +3191,12 @@ request.
 Failures stay INLINE on the object: the dialog holds the refusal that it asked
 for — and keeps it across a close, since the dialog is the flow that issued the
 write and the one place it is retried — and there is no banner. Success is
-silent while the object survives — a merge that keeps the checkout leaves the
-pull request listed under Needs cleanup, where the state change speaks for
-itself. Only when the pull request LEAVES the inventory with its checkout does
-the sanctioned toast speak, naming it and reporting the server's own account of
-each phase. The inventory is refetched after every attempt rather than patched
-locally.
+silent while the object survives. A merge that keeps the checkout leaves its
+pull request in the inventory and linked from the cleanup report or, if
+uncovered, the Needs cleanup group. Only when the pull request LEAVES the
+inventory with its checkout does the sanctioned toast speak, naming it and
+reporting the server's own account of each phase. The inventory is refetched
+after every attempt rather than patched locally.
 
 **A failure the server ANSWERED and one that never came back are different
 facts**, and the surface says so. An answered refusal (`PullRequestApiError`)
@@ -2573,16 +3470,83 @@ Two checkouts standing on the head branch is `ambiguous-checkout`, on the same
 rule as the cleanup's: it is not "no checkout", and adding a third is the one
 thing nobody asked for. Nothing is fetched or created in that case.
 
-**The session.** On success the web NAVIGATES to the staged new-session composer
-with the project, the returned worktree and the linked Task attached and a
-PR-flavoured review prompt prefilled but NOT sent. It reuses `App.tsx`'s
-existing staging mechanism — the staged context states plus the composer draft,
-shared with the worktree comment review and the `/review` handoff — rather than
-building a second one; the prompt is an editable draft, so the shared
-review-report convention is appended at the first send exactly as `/review`'s
-is. The prompt names the pull request, its number, its `base...head` range and
-its URL, because the agent lands in a checkout and that prose is all it has to
-tell which change it is looking at.
+The answer does not wait for the inventory rebuild. Before answering, a
+non-refused checkout joins itself in the persisted snapshot
+(`joinWorktreeInPullRequestInventory`: the item's `worktreeId` and the
+checkout's `taskIds`, with no provider read) and bumps the build epoch so an
+older build cannot write the old join back. The coalesced rebuild then starts in
+the background. A client's next local `GET` therefore already shows the
+checkout: Create worktree refetches on its answer, and Review refetches when its
+draft takes the answer. Merge keeps the bounded two-second wait for its rebuild,
+because what it changes is provider state (an open pull request leaving the
+list) that only a rebuild can show.
+
+**The session.** Review (**Customize…** beside Start review, below) opens the
+draft AT ONCE and prepares the checkout behind it ([Task-1675](pa://task/1675)).
+The press navigates straight to the staged new-session composer, with the
+project, the PR-flavoured review prompt (prefilled, NOT sent) and a provisional
+Task from the pull request's own links (below), while
+`POST /api/pull-requests/checkout` runs. Staging reuses `App.tsx`'s existing
+mechanism — the staged context states plus the composer draft, shared with the
+worktree comment review and the `/review` handoff — rather than building a
+second one. The prompt is an editable draft, so the shared review-report
+convention is appended at the first send exactly as `/review`'s is. The prompt
+names the pull request, its number, its `base...head` range and its URL, because
+the agent lands in a checkout and that prose is all it has to tell which change
+it is looking at.
+
+The draft's dock line (`PullRequestReviewPreparationNote`) says what the
+checkout is doing: **Preparing the checkout…**, then **Checkout ready** with the
+branch and the verified head, or the server's refusal or the failure with
+**Retry checkout**. Send stays disabled until the server has answered with a
+verified checkout, and only that answer's worktree id is staged as the draft's
+worktree. The session is therefore bound to that checkout exactly as before, and
+it can never start in another cwd. The Send guard reads the preparation alone,
+never what a picker shows.
+
+While the checkout prepares or has failed, the draft's worktree and project are
+LOCKED to it. The quick start's worktree row shows the checkout as the selected
+card: the head branch over **PR #N · Preparing…**, or **PR #N · Failed ·
+Retry**, which retries. Every other worktree card, **+ New worktree** and every
+other project are disabled, and a line under the row says why (**Waiting for the
+pull request checkout**). The App's staging callbacks refuse the same picks, so
+no other path (the Task picker's worktree derivation, a chip, a keyboard press)
+can claim the draft either. A Task of the pull request's project may still be
+picked; one of another project is refused. Once the checkout is ready the lock
+lifts and the draft is an ordinary one: picking another worktree is the user's
+choice, as it was before Task-1675, and the **Checkout ready** line stands down
+while the draft no longer stands in that checkout. The way out before then is to
+discard the draft (any fresh draft retires it) or **Cancel review checkout** on
+the dock line: the draft drops the pull request's review context and goes on as
+an ordinary draft. Its text stays editable, the review-report convention is no
+longer appended, the worktree is the user's to pick, and the provisional Task
+stays staged (it is the pull request's own link, removable like any). The
+cancelled request's answer lands silently. The decisions live in
+`lib/pullRequestReviewPreparation.ts`. The request, the React state and the
+toasts live in `usePullRequestReviewPreparation`, which the App owns, because
+the press leaves the pull request's surface and the answer still has to land
+somewhere. The rules:
+
+- One request per pull request. A double click, or Review again while it
+  prepares, returns to the draft and starts nothing. A to B to A shares the
+  first request for A, which the server's per-pull-request lock would otherwise
+  refuse as busy. Review again after a failure is the retry.
+- The draft is named by its staged token. Any other fresh draft, and the first
+  send, retire it. Until the checkout is ready, the token alone decides whether
+  the preparation speaks for the draft.
+- Nothing is left preparing. An answer binds or fails the draft waiting on it.
+  One whose draft is gone retires the preparation that waited, cancel retires it
+  at once, and a retry starts from a failure only.
+- A verified checkout re-decides the Task with the full rule below. It replaces
+  the provisional Task only while the user has not changed it.
+- An answer never navigates. One whose draft is gone (replaced or closed, not
+  cancelled) is a toast NAMING the pull request: a ready checkout carries
+  **Review it**, which stages a fresh draft already holding it, and a refusal or
+  failure says why. An answer for a draft that is still staged while the user is
+  elsewhere is staged, and a toast carries **Open draft**.
+- Progress is browser-local: a reload loses an in-flight preparation. The server
+  finishes the checkout anyway, and Review again finds it. Start review (below)
+  is the durable server-side job.
 
 The Task is derived by the shared rule (`lib/sessionHandoff.ts`), and WHICH Task
 it is comes from server ids only. Three tiers, strongest relationship first: the
@@ -2606,22 +3570,175 @@ is chosen is staged under the canonical `Task-<id>` label when no answered list
 can name it, since dropping a server-authoritative link because a browser has
 not caught up is the other half of the loss this shape exists to prevent.
 
-Runtime and persona stay the ordinary new-session defaults — a review wants an
-independent look. The row busies only itself (R5), and success is SILENT: the
-navigation is the confirmation. A refusal, and a failure that is not a stated
-refusal — a dropped response — are said on a toast NAMING the pull request,
-because the row that asked is a menu entry with no durable inline home (closed
-on a wide layout the moment it was chosen; a button rather than a failure
-surface in the dock); this is the rule the worktree panel's delivery rows
-already follow, never a banner. The row stays the retry and the failure says so,
-which is honest because the act converges: a checkout whose answer was lost is
-found by the next attempt as the existing checkout and merely brought up to
-date.
+Runtime stays the ordinary new-session default — a review wants an independent
+look — and the persona is the coding one from the start, since the draft is
+about a checkout. Review never busies its row: the press leaves the surface, and
+pressing it again is how the user returns to the draft. Success on the draft is
+SILENT, because the draft's own line says Ready. A refusal and a dropped
+response stay on the draft, the object they are about, with its retry. That is
+honest because the act converges: a checkout whose answer was lost is found by
+the next attempt as the existing checkout and merely brought up to date.
 
-One case is not silent either. A checkout takes seconds and the panel is keyed
-by the pull request, so the answer can land after the reader has moved to
-another one or out of the section entirely. NAVIGATING then would yank them into
-a composer for something they left, so the hand-off does not happen by itself:
-the outcome is said in the sanctioned toast NAMING the pull request, carrying
-the hand-off as its ACTION. This is the messaging rule's own case — an event
-whose surface is gone — not an exception to it.
+### Start review
+
+**Start review** is the one-click review ([Task-1676](pa://task/1676)): one
+press, and the server prepares the checkout and starts a review session there in
+the background, with choices saved once. The draft flow above becomes
+**Customize…** (**Customize review…** in the Actions list), for choosing for one
+review. On the detail page both sit beside the sessions; the row's Actions list
+has both; once a review of the current head has started, **Open review** takes
+Start review's place.
+
+**Saved defaults.** `settings.pullRequestReview` holds the model slot (provider,
+model, effort, account pin), the persona (`developer` or `workshop`), an agent
+definition name, a prompt template, and `defaultsSaved`. The user sets them in
+Settings → Pull request ("Start review"), or from a review draft with **Remember
+these choices for Start review**, which writes the draft's runtime, persona and
+agent and switches `defaultsSaved` on. Without saved defaults, Start review
+opens the draft instead, and the endpoint refuses (409). The template's
+placeholders are `{number} {title} {repository} {base} {head} {url}`; empty uses
+the built-in one, which names the same facts the draft's prompt does. The
+review-report convention is always appended.
+
+**The job.** `POST /api/pull-requests/review-jobs` with the pull request's
+identity and the head the user saw returns `{ job, created }` at once; the job
+runs on. The job PINS the saved defaults as they stand at that press (engine,
+model, effort, account, persona, agent, prompt template): every retry, resume
+and boot recovery runs on the pinned runtime, never on the defaults as they
+stand later, so the engine (and with it whose id a session takes) cannot change
+under a job that reserved an id or attempted a creation. A second press for the
+same identity and head returns the existing job (`created: false`). When that
+job settled `refused` or `failed`:
+
+- if it provably created nothing (no creation attempt, no session) and is
+  `retryable` or failed because its pinned runtime cannot run, the press starts
+  it over on the CURRENT defaults (re-pinned, any unused Claude reservation
+  dropped): a new job in all but its row;
+- if it has a session and is `retryable`, the press runs its Retry, on the
+  pinned runtime;
+- otherwise the job is answered as it stands.
+
+The client says what a press that found a settled job means, so a press is never
+a silent no-op: a started job offers **Open review** in a toast (never opens
+it), and a job that cannot run again states its reason. A different head is a
+new job. The job is refused before it exists when the pull request is not in the
+inventory (404) or not open (409). `POST /api/pull-requests/review-jobs/retry`
+with `{ id }` runs a refused or failed job again on its pinned runtime, refused
+with 409 when it is not `retryable` or a session may exist that it cannot name
+(below).
+
+A pinned runtime that can no longer run at all (its engine is switched off, its
+pinned account was deleted) is checked before the checkout of a job that has
+created nothing, and fails the job NOT retryable: Retry would only run the same
+runtime again. Its reason says to press Start review, which starts it over on
+the current defaults. A refusal that may pass (an account at its limit, a model
+or agent the account does not offer now) is the first send's and stays
+retryable.
+
+The states are `queued → preparing → starting → started`, or `refused`/`failed`
+with a reason. `refused` means a rule said no (the checkout was refused, the
+pull request closed or moved); `failed` means something broke. The runner
+(`pullRequestReviewJobRunner.ts`):
+
+- **preparing** runs the same checkout as Review (`checkoutPullRequestFromView`,
+  its per-pull-request lock and its git guards). A checkout whose verified head
+  is not the job's head refuses the job, not retryable: the checkout moved to
+  the new head, and that head is a new Start review.
+- **starting** first rechecks the pull request through the provider: it must
+  still be open and at the job's head, or the job is refused, not retryable, and
+  no session starts. It then derives the Task by the three tiers above (the
+  checkout's `taskIds`, a live Task claiming a session in the checkout, the pull
+  request's own links; several candidates in a tier means none), and runs the
+  ordinary first send (`firstSendFlow.ts`, shared with `Connection`): the same
+  persona gate, account admission, model checks, developer-worktree guard and
+  runtime-prompt door. The staged worktree is the verified checkout's id, so the
+  session is bound to it exactly as Review's draft is. No session exists before
+  creation; there is no placeholder.
+- **started** is written when the prompt is APPENDED to the session's log. The
+  job then carries the session id. A receipt that settles without an append
+  fails the job, retryable, and the retry prompts the same session.
+
+The job always knows whether its session exists. The first-send flow tells its
+host twice: `creating` right before the engine creates the session (recorded as
+`session_attempted_at_ms`), and `sessionExists` the moment creation returns,
+before the window step, the staged context or the prompt can refuse or throw.
+The job writes the session id then. Claude takes the job's id, which is RESERVED
+on the row before creation but stays server-side: the wire's `sessionId` (and
+every **Open session**) names only a session that exists. A retry creates under
+the same reserved id on the pinned Claude runtime, so it can never be a second
+session.
+
+**The retry rule.** A retry (explicit Retry, Start review's auto-retry, or a job
+boot recovery fails with Retry) is allowed only when the absence of a created
+session is provable (`creating` never fired) or the created session's id is on
+the row: confirmed by `sessionExists`, or the id reserved for the pinned engine
+that creates under it. Every other job fails NOT retryable, live or at boot,
+because a retry could start a second session:
+
+- a pi job whose creation began and never reported a session (pi mints its own
+  id); the reason says to look among the checkout's sessions;
+- a job whose engine reported the session but whose id the job then failed to
+  write, for any reason (the reason names the session). The send stops there:
+  nothing more runs on a session the job cannot name.
+
+A refusal before `creating` created nothing, and Retry stays.
+
+A retry of a job with a session (or a reserved id that turns out to hold one)
+never creates another session. It acquires that session and prompts it, unless
+its log already has messages (the prompt landed; the job is `started`). The
+resumed prompt carries the first-send context a fresh start applies: the Task
+the job derived before creation (recorded on the row, so the resume links the
+same one) and the project context, through the same resolution
+(`firstSendContext`, `resumeFirstSendContext`). The step that failed may have
+come before the context was applied or after, so applying it again is
+idempotent: Task and Project links are upserts, and the attachments ride the one
+prompt. A session that failed its window step after creation is resumed the same
+way, with the window it got at creation. A recorded session that no longer
+exists is forgotten, and fails the job, not retryable, when the user deleted it.
+
+**On the client.** Jobs travel on the `pullRequestReviewJobs` state topic
+(`docs/state-sync.md`), held on every surface because a job's outcome is
+announced wherever the user is. The mutation replies carry the one job, never a
+list. The list row states a job for its current head in its one line and one
+action ("The row says one thing" above); the detail page shows it as a line
+under Sessions, a failure as an `ErrorNote` with Retry and the session link.
+Nothing navigates. A job that SETTLES while held raises one toast naming the
+pull request: started carries **Open session**; a refusal or failure says why,
+except while that pull request's detail page is open and claims it
+(`lib/messageArrival.ts`). Jobs already settled in the first snapshot raise
+nothing.
+
+#### Storage
+
+Table `pull_request_review_jobs` (migration `0115`):
+
+| Column                                               | Meaning                                                                                                                                                          |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                                                 | Job id (UUID).                                                                                                                                                   |
+| `project_id`, `provider`, `repository_key`, `number` | The pull request identity.                                                                                                                                       |
+| `head_sha`                                           | The head the user pressed Start review on.                                                                                                                       |
+| `state`                                              | One of the six states (`CHECK`).                                                                                                                                 |
+| `revision`                                           | Stamped from a sequence on every write; the state topic's row revision.                                                                                          |
+| `format_version`                                     | The shape of `detail_json`; version 1.                                                                                                                           |
+| `session_id`                                         | The review session once it exists; before that, Claude's reserved id.                                                                                            |
+| `session_attempted_at_ms`                            | When the engine was first asked to create the session.                                                                                                           |
+| `selection_json`                                     | The pinned runtime: harness, provider, model, effort, account pin, persona, agent, prompt template. Replaced only by a restart.                                  |
+| `created_at_ms`, `updated_at_ms`                     | Timestamps.                                                                                                                                                      |
+| `detail_json`                                        | v1: title, url, harness, reason, retryable, worktreeId, promptAppended, sessionExists (`session_id` names a session that exists), attachTaskId, runtimeUnusable. |
+
+A unique index on identity + `head_sha` is the dedup key. Every transition is a
+compare-and-set on the expected state in one change set, so the topic event
+follows the commit and a step that lost its job to a retry or a recovery writes
+nothing. A recorded `session_id` is never replaced by a different one. A row of
+another `format_version` is reported unreadable and left for a migration, never
+read as v1.
+
+At boot (`recoverPullRequestReviewJobs`), settled jobs older than 7 days are
+dropped, and settled jobs beyond the newest 200; no in-flight job is ever
+pruned. Then nothing stays in flight: `queued` and `preparing` jobs have created
+nothing and run again; a `starting` job whose prompt was appended is `started`;
+any other `starting` job is `failed` with Retry, except one the retry rule above
+refuses (a creation attempt with neither a confirmed session nor a reservation
+for the pinned engine), which fails NOT retryable so a retry cannot start a
+second session. A deployment drain stops new runs; queued jobs wait for the
+restart.

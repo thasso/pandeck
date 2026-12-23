@@ -33,7 +33,7 @@ const HEADER_SAFE_RE = /^[\x21-\x7e]+$/;
 
 /** Where to connect instead of the provider's host (tests): never the URL. */
 export interface VaultEndpoint extends TokenEndpoint {
-  /** Test seam: each call's deadline; 8 s. */
+  /** Test seam: overrides the production deadline for this request. */
   timeoutMs?: number;
 }
 
@@ -68,6 +68,7 @@ export function vaultCall(
     body?: string;
   },
   endpoint: VaultEndpoint | undefined,
+  timeoutMs = VAULT_HTTP_TIMEOUT_MS,
 ): Promise<HttpAnswer> {
   return new Promise((resolve) => {
     let settled = false;
@@ -90,7 +91,7 @@ export function vaultCall(
     });
     const timer = setTimeout(
       () => settle({ kind: "unreachable", code: "timeout" }),
-      endpoint?.timeoutMs ?? VAULT_HTTP_TIMEOUT_MS,
+      endpoint?.timeoutMs ?? timeoutMs,
     );
     req.on("error", (err) =>
       settle({ kind: "unreachable", code: errnoOf(err) }),

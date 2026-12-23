@@ -186,7 +186,7 @@ test("an idle started session switches model and effort; the next epoch resumes 
   const h = makeHarness();
   try {
     const first = await runTurn(h, "first");
-    assert.equal(first.params.options?.model, "claude-opus-5-5");
+    assert.equal(first.params.options?.model, "claude-opus-5-6");
     const persistsBefore = h.persists();
 
     await h.session.setModel("haiku");
@@ -223,7 +223,7 @@ test("a change during a running turn is refused and leaves the selection", async
     h.queries[0]!.output.emit(result("running-result"));
     await turn;
     const next = await runTurn(h, "after");
-    assert.equal(next.params.options?.model, "claude-opus-5-5");
+    assert.equal(next.params.options?.model, "claude-opus-5-6");
   } finally {
     h.session.dispose();
   }

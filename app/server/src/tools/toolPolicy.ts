@@ -9,6 +9,7 @@
  * module, so anything a tool can reach must not read the catalog back.
  */
 import type { AgentTool } from "../mcp/tool.ts";
+import { GATEWAY_RELAY } from "../config.ts";
 import { getGoogleSettings } from "../googleSettings.ts";
 import { getConfluenceSettings } from "../confluenceSettings.ts";
 import { getJiraSettings } from "../jiraSettings.ts";
@@ -39,6 +40,8 @@ export interface IntegrationToolGates {
   github: boolean;
   /** Client mode: the gateway is connected and GitHub is turned on. */
   gatewayGithub: boolean;
+  /** Boot-time client mode; Coder availability is answered on each call. */
+  gatewayCoder: boolean;
   /** Self-hosted Forgejo instance (enabled + a base URL configured). */
   forgejo: boolean;
   /** Raw Playwright MCP passthrough escape hatch (workshop/developer only). */
@@ -92,6 +95,7 @@ export function currentIntegrationToolGates(): IntegrationToolGates {
     gatewaySlack: remoteToolGate("slack"),
     github: getGithubSettings().enabled,
     gatewayGithub: remoteToolGate("github"),
+    gatewayCoder: Boolean(GATEWAY_RELAY),
     forgejo: isForgejoConfigured(),
     browserRawMcp: getBrowserToolSettings().rawMcpEnabled,
     knowledgeBase: knowledgeBaseEnabled(),

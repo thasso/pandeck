@@ -7,15 +7,42 @@ import {
   type FormEvent,
 } from "react";
 import {
+  GITHUB_COMMENT_AUTHORS,
+  GITHUB_ISSUE_WATCH_EVENTS,
+  GITHUB_REVIEW_REQUEST_RECIPIENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
+  githubIssueWatchStartAllowed,
   githubWatchStartAllowed,
   type WatchCommand,
 } from "@assistant/shared/watches";
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
   GITHUB_CI_EVENT_LABEL,
+  GITHUB_COMMENT_AUTHORS_HELP,
+  GITHUB_COMMENT_AUTHORS_LABEL,
+  GITHUB_ISSUE_COMMENT_RULES,
+  GITHUB_ISSUE_EVENT_HELP,
+  GITHUB_ISSUE_EVENT_LABEL,
+  GITHUB_ISSUE_RULES,
+  GITHUB_PULL_REQUEST_COMMENT_RULES,
+  GITHUB_REVIEW_EVENT_HELP,
+  GITHUB_REVIEW_EVENT_LABEL,
+  GITHUB_REVIEW_REQUEST_RECIPIENT_HELP,
+  GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL,
+  GITHUB_REVIEW_REQUEST_RULES,
+  GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
+  githubIssueCommentWatchFields,
+  githubIssueWatchFields,
+  githubPullRequestCommentWatchFields,
+  githubReviewRequestWatchFields,
+  githubReviewWatchFields,
+  GITHUB_THREAD_REPLY_RULES,
+  GITHUB_THREAD_RESOLUTION_RULES,
+  githubThreadReplyWatchFields,
+  githubThreadResolutionWatchFields,
   githubWatchFields,
   localDateTimeValue,
   MERGED_BUILD_EXPIRY_MS,
@@ -23,6 +50,13 @@ import {
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
   type GithubCiWatchDraft,
+  type GithubIssueCommentWatchDraft,
+  type GithubIssueWatchDraft,
+  type GithubPullRequestCommentWatchDraft,
+  type GithubReviewRequestWatchDraft,
+  type GithubReviewWatchDraft,
+  type GithubThreadReplyWatchDraft,
+  type GithubThreadResolutionWatchDraft,
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
@@ -63,20 +97,43 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack" | "github" | "ci";
+type SourceKind =
+  | "jira"
+  | "slack"
+  | "github"
+  | "ci"
+  | "review"
+  | "thread"
+  | "resolution"
+  | "comments"
+  | "issue"
+  | "issueComments"
+  | "requests";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
+type ReviewField = "repo" | "number";
+type CommentField = "repo" | "number" | "authors" | "authorLogin";
+type IssueField = "repo" | "number" | "start";
+type RequestField = "repo" | "recipient";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
- * shown. The CI form's fields are controlled state, kept the same way.
+ * shown. The CI, review and review discussion forms' fields are controlled
+ * state, kept the same way.
  */
 const SOURCE_FIELDS = {
   jira: ["issue", "anchor"],
   slack: ["channel", "thread", "actor"],
   github: ["repo", "number"],
   ci: [],
+  review: [],
+  thread: [],
+  resolution: [],
+  comments: [],
+  issue: [],
+  issueComments: [],
+  requests: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -116,6 +173,13 @@ const GITHUB_EVENT_HELP: Record<GithubWatchDraft["event"], string> = {
   conflict:
     "Prompts when two checks in a row see a merge conflict on the same head and base branch, so expect it about five to ten minutes late. A conflict already showing must clear first. The pull request must be open; a merge or close ends the Watch.",
 };
+
+const GITHUB_ISSUE_START_HELP: Record<GithubIssueWatchDraft["start"], string> =
+  {
+    now: "Only a change a check sees after you start the Watch counts.",
+    includeCurrent:
+      "If the issue is already closed, the Watch prompts the session right away, once.",
+  };
 
 const SLACK_START_HELP: Record<SlackWatchDraft["start"], string> = {
   now: "Only replies posted after you start the Watch count.",
@@ -194,6 +258,86 @@ export function WatchCreateDialog({
     start: "now",
   });
   const [ciError, setCiError] = useState<{ field: CiField; error: string }>();
+  const [review, setReview] = useState<GithubReviewWatchDraft>({
+    repo: "",
+    number: "",
+    event: "submitted",
+  });
+  const [reviewError, setReviewError] = useState<{
+    field: ReviewField;
+    error: string;
+  }>();
+  const [thread, setThread] = useState<GithubThreadReplyWatchDraft>({
+    link: "",
+  });
+  const [threadError, setThreadError] = useState<string>();
+  const [resolution, setResolution] =
+    useState<GithubThreadResolutionWatchDraft>({ link: "" });
+  const [resolutionError, setResolutionError] = useState<string>();
+  // No author filter is assumed: the user picks one of the three.
+  const [comments, setComments] = useState<GithubPullRequestCommentWatchDraft>({
+    repo: "",
+    number: "",
+    authors: "",
+    authorLogin: "",
+  });
+  const [commentsError, setCommentsError] = useState<{
+    field: CommentField;
+    error: string;
+  }>();
+  const [issue, setIssue] = useState<GithubIssueWatchDraft>({
+    repo: "",
+    number: "",
+    event: "closed",
+    start: "now",
+  });
+  const [issueError, setIssueError] = useState<{
+    field: IssueField;
+    error: string;
+  }>();
+  // No author filter is assumed here either.
+  const [issueComments, setIssueComments] =
+    useState<GithubIssueCommentWatchDraft>({
+      repo: "",
+      number: "",
+      authors: "",
+      authorLogin: "",
+    });
+  const [issueCommentsError, setIssueCommentsError] = useState<{
+    field: CommentField;
+    error: string;
+  }>();
+  const editIssueComments = (change: Partial<GithubIssueCommentWatchDraft>) => {
+    setIssueComments((draft) => ({ ...draft, ...change }));
+    setIssueCommentsError(undefined);
+  };
+  // Requests for you by default: team reads can fail where yours can't.
+  const [requests, setRequests] = useState<GithubReviewRequestWatchDraft>({
+    repo: "",
+    recipient: "me",
+  });
+  const [requestsError, setRequestsError] = useState<{
+    field: RequestField;
+    error: string;
+  }>();
+  const editRequests = (change: Partial<GithubReviewRequestWatchDraft>) => {
+    setRequests((draft) => ({ ...draft, ...change }));
+    setRequestsError(undefined);
+  };
+  const editIssue = (change: Partial<GithubIssueWatchDraft>) => {
+    setIssue((draft) => ({ ...draft, ...change }));
+    setIssueError(undefined);
+  };
+  const editComments = (
+    change: Partial<GithubPullRequestCommentWatchDraft>,
+  ) => {
+    setComments((draft) => ({ ...draft, ...change }));
+    setCommentsError(undefined);
+  };
+  const editReview = (change: Partial<GithubReviewWatchDraft>) => {
+    setReview((draft) => ({ ...draft, ...change }));
+    setReviewError(undefined);
+  };
   const editCi = (change: Partial<GithubCiWatchDraft>) => {
     setCi((draft) => ({ ...draft, ...change }));
     setCiError(undefined);
@@ -217,6 +361,83 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "issue") {
+      const fieldsIssue = githubIssueWatchFields(issue);
+      if ("error" in fieldsIssue) {
+        setIssueError(fieldsIssue);
+        return;
+      }
+      setIssueError(undefined);
+      setSentFor("issue");
+      onCreate({ ...settings, ...fieldsIssue });
+      return;
+    }
+    if (source === "requests") {
+      const fieldsRequests = githubReviewRequestWatchFields(requests);
+      if ("error" in fieldsRequests) {
+        setRequestsError(fieldsRequests);
+        return;
+      }
+      setRequestsError(undefined);
+      setSentFor("requests");
+      onCreate({ ...settings, ...fieldsRequests });
+      return;
+    }
+    if (source === "issueComments") {
+      const fieldsComments = githubIssueCommentWatchFields(issueComments);
+      if ("error" in fieldsComments) {
+        setIssueCommentsError(fieldsComments);
+        return;
+      }
+      setIssueCommentsError(undefined);
+      setSentFor("issueComments");
+      onCreate({ ...settings, ...fieldsComments });
+      return;
+    }
+    if (source === "comments") {
+      const fieldsComments = githubPullRequestCommentWatchFields(comments);
+      if ("error" in fieldsComments) {
+        setCommentsError(fieldsComments);
+        return;
+      }
+      setCommentsError(undefined);
+      setSentFor("comments");
+      onCreate({ ...settings, ...fieldsComments });
+      return;
+    }
+    if (source === "resolution") {
+      const fieldsResolution = githubThreadResolutionWatchFields(resolution);
+      if ("error" in fieldsResolution) {
+        setResolutionError(fieldsResolution.error);
+        return;
+      }
+      setResolutionError(undefined);
+      setSentFor("resolution");
+      onCreate({ ...settings, ...fieldsResolution });
+      return;
+    }
+    if (source === "thread") {
+      const fieldsThread = githubThreadReplyWatchFields(thread);
+      if ("error" in fieldsThread) {
+        setThreadError(fieldsThread.error);
+        return;
+      }
+      setThreadError(undefined);
+      setSentFor("thread");
+      onCreate({ ...settings, ...fieldsThread });
+      return;
+    }
+    if (source === "review") {
+      const fieldsReview = githubReviewWatchFields(review);
+      if ("error" in fieldsReview) {
+        setReviewError(fieldsReview);
+        return;
+      }
+      setReviewError(undefined);
+      setSentFor("review");
+      onCreate({ ...settings, ...fieldsReview });
+      return;
+    }
     if (source === "ci") {
       const fieldsCi = githubCiWatchFields(ci);
       if ("error" in fieldsCi) {
@@ -312,6 +533,83 @@ export function WatchCreateDialog({
           "aria-describedby": `${id}-ci-${name}-error`,
         }
       : {};
+  const reviewInvalid = (name: ReviewField) =>
+    reviewError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": `${id}-rv-${name}-error`,
+        }
+      : {};
+  const reviewFieldError = (name: ReviewField) =>
+    reviewError?.field === name ? (
+      <FieldError id={`${id}-rv-${name}-error`}>{reviewError.error}</FieldError>
+    ) : null;
+  const commentsInvalid = (name: CommentField, help?: string) =>
+    commentsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-pc-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const commentsFieldError = (name: CommentField) =>
+    commentsError?.field === name ? (
+      <FieldError id={`${id}-pc-${name}-error`}>
+        {commentsError.error}
+      </FieldError>
+    ) : null;
+  const issueCommentsInvalid = (name: CommentField, help?: string) =>
+    issueCommentsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-ic-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const issueCommentsFieldError = (name: CommentField) =>
+    issueCommentsError?.field === name ? (
+      <FieldError id={`${id}-ic-${name}-error`}>
+        {issueCommentsError.error}
+      </FieldError>
+    ) : null;
+  const requestsInvalid = (name: RequestField, help?: string) =>
+    requestsError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-rr-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const requestsFieldError = (name: RequestField) =>
+    requestsError?.field === name ? (
+      <FieldError id={`${id}-rr-${name}-error`}>
+        {requestsError.error}
+      </FieldError>
+    ) : null;
+  const issueInvalid = (name: IssueField, help?: string) =>
+    issueError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-is-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const issueFieldError = (name: IssueField) =>
+    issueError?.field === name ? (
+      <FieldError id={`${id}-is-${name}-error`}>{issueError.error}</FieldError>
+    ) : null;
   const ciFieldError = (name: CiField) =>
     ciError?.field === name ? (
       <FieldError id={`${id}-ci-${name}-error`}>{ciError.error}</FieldError>
@@ -371,7 +669,16 @@ export function WatchCreateDialog({
                     setDrafts(draft);
                     const next = event.target.value;
                     setKind(
-                      next === "slack" || next === "github" || next === "ci"
+                      next === "slack" ||
+                        next === "github" ||
+                        next === "ci" ||
+                        next === "review" ||
+                        next === "thread" ||
+                        next === "resolution" ||
+                        next === "comments" ||
+                        next === "issue" ||
+                        next === "issueComments" ||
+                        next === "requests"
                         ? next
                         : "jira",
                     );
@@ -379,6 +686,13 @@ export function WatchCreateDialog({
                     setSlackError(undefined);
                     setGithubError(undefined);
                     setCiError(undefined);
+                    setReviewError(undefined);
+                    setThreadError(undefined);
+                    setResolutionError(undefined);
+                    setCommentsError(undefined);
+                    setIssueError(undefined);
+                    setIssueCommentsError(undefined);
+                    setRequestsError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -394,6 +708,27 @@ export function WatchCreateDialog({
                   <NativeSelectOption value="ci">
                     GitHub CI outcome
                   </NativeSelectOption>
+                  <NativeSelectOption value="review">
+                    GitHub pull request reviews
+                  </NativeSelectOption>
+                  <NativeSelectOption value="thread">
+                    GitHub review discussion replies
+                  </NativeSelectOption>
+                  <NativeSelectOption value="resolution">
+                    GitHub review discussion resolution
+                  </NativeSelectOption>
+                  <NativeSelectOption value="comments">
+                    GitHub pull request comments
+                  </NativeSelectOption>
+                  <NativeSelectOption value="issue">
+                    GitHub issue closed or reopened
+                  </NativeSelectOption>
+                  <NativeSelectOption value="issueComments">
+                    GitHub issue comments
+                  </NativeSelectOption>
+                  <NativeSelectOption value="requests">
+                    GitHub review requests
+                  </NativeSelectOption>
                 </NativeSelect>
               </Field>
             )}
@@ -408,7 +743,543 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {source === "ci" ? (
+            {source === "thread" ? (
+              <Fragment key="thread">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-th-link`}>
+                    Original comment link
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-th-link`}
+                    value={thread.link}
+                    onChange={(event) => {
+                      setThread({ link: event.target.value });
+                      setThreadError(undefined);
+                    }}
+                    placeholder="https://github.com/octo-org/web/pull/7#discussion_r51"
+                    required
+                    maxLength={300}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={
+                      threadError
+                        ? `${id}-th-link-help ${id}-th-link-error`
+                        : `${id}-th-link-help`
+                    }
+                    {...(threadError ? { "aria-invalid": true as const } : {})}
+                  />
+                  <FieldDescription id={`${id}-th-link-help`}>
+                    The link of the discussion’s first inline comment on an open
+                    GitHub.com pull request, not a reply’s. Creating the Watch
+                    checks that it is.
+                  </FieldDescription>
+                  {threadError ? (
+                    <FieldError id={`${id}-th-link-error`}>
+                      {threadError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_THREAD_REPLY_RULES}
+                </p>
+              </Fragment>
+            ) : source === "resolution" ? (
+              <Fragment key="resolution">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rs-link`}>
+                    Original comment link
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-rs-link`}
+                    value={resolution.link}
+                    onChange={(event) => {
+                      setResolution({ link: event.target.value });
+                      setResolutionError(undefined);
+                    }}
+                    placeholder="https://github.com/octo-org/web/pull/7#discussion_r51"
+                    required
+                    maxLength={300}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={
+                      resolutionError
+                        ? `${id}-rs-link-help ${id}-rs-link-error`
+                        : `${id}-rs-link-help`
+                    }
+                    {...(resolutionError
+                      ? { "aria-invalid": true as const }
+                      : {})}
+                  />
+                  <FieldDescription id={`${id}-rs-link-help`}>
+                    The link of the discussion’s first inline comment on an open
+                    GitHub.com pull request, not a reply’s. Creating the Watch
+                    checks that it is and reads whether it is resolved now.
+                  </FieldDescription>
+                  {resolutionError ? (
+                    <FieldError id={`${id}-rs-link-error`}>
+                      {resolutionError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_THREAD_RESOLUTION_RULES}
+                </p>
+              </Fragment>
+            ) : source === "issue" ? (
+              <Fragment key="issue">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-is-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-is-repo`}
+                    value={issue.repo}
+                    onChange={(event) =>
+                      editIssue({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...issueInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The issue’s repository on GitHub.com, as owner/repo.
+                  </FieldDescription>
+                  {issueFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-is-number`}>
+                    Issue number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-is-number`}
+                    value={issue.number}
+                    onChange={(event) =>
+                      editIssue({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={10}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...issueInvalid("number")}
+                  />
+                  <FieldDescription>
+                    An issue, not a pull request: creating the Watch checks that
+                    it is.
+                  </FieldDescription>
+                  {issueFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-is-event`}>Event</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-is-event`}
+                    value={issue.event}
+                    aria-describedby={`${id}-is-event-help`}
+                    onChange={(event) => {
+                      const next =
+                        GITHUB_ISSUE_WATCH_EVENTS.find(
+                          (value) => value === event.target.value,
+                        ) ?? "closed";
+                      // A start this event can't take never stays chosen.
+                      editIssue(
+                        githubIssueWatchStartAllowed(next, issue.start)
+                          ? { event: next }
+                          : { event: next, start: "now" },
+                      );
+                    }}
+                  >
+                    {GITHUB_ISSUE_WATCH_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_ISSUE_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-is-event-help`}>
+                    {GITHUB_ISSUE_EVENT_HELP[issue.event]}
+                  </FieldDescription>
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-is-start`}>Start</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-is-start`}
+                    value={issue.start}
+                    onChange={(event) =>
+                      editIssue({
+                        start:
+                          event.target.value === "includeCurrent"
+                            ? "includeCurrent"
+                            : "now",
+                      })
+                    }
+                    {...issueInvalid("start", `${id}-is-start-help`)}
+                  >
+                    <NativeSelectOption value="now">
+                      Changes from now
+                    </NativeSelectOption>
+                    {githubIssueWatchStartAllowed(
+                      issue.event,
+                      "includeCurrent",
+                    ) ? (
+                      <NativeSelectOption value="includeCurrent">
+                        Include an issue already closed
+                      </NativeSelectOption>
+                    ) : null}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-is-start-help`}>
+                    {GITHUB_ISSUE_START_HELP[issue.start]}
+                  </FieldDescription>
+                  {issueFieldError("start")}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_ISSUE_RULES}
+                </p>
+              </Fragment>
+            ) : source === "comments" ? (
+              <Fragment key="comments">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-pc-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-pc-repo`}
+                    value={comments.repo}
+                    onChange={(event) =>
+                      editComments({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...commentsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {commentsFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-pc-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-pc-number`}
+                    value={comments.number}
+                    onChange={(event) =>
+                      editComments({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={10}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...commentsInvalid("number")}
+                  />
+                  <FieldDescription>
+                    The pull request must be open.
+                  </FieldDescription>
+                  {commentsFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-pc-authors`}>
+                    Whose comments count
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-pc-authors`}
+                    value={comments.authors}
+                    required
+                    onChange={(event) =>
+                      editComments({
+                        authors:
+                          GITHUB_COMMENT_AUTHORS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "",
+                      })
+                    }
+                    {...commentsInvalid("authors", `${id}-pc-authors-help`)}
+                  >
+                    <NativeSelectOption value="" disabled>
+                      Choose…
+                    </NativeSelectOption>
+                    {GITHUB_COMMENT_AUTHORS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_COMMENT_AUTHORS_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-pc-authors-help`}>
+                    {comments.authors
+                      ? `${GITHUB_COMMENT_AUTHORS_HELP[comments.authors]} `
+                      : "Everyone, bots, or one GitHub user. "}
+                    {GITHUB_PULL_REQUEST_COMMENT_RULES}
+                  </FieldDescription>
+                  {commentsFieldError("authors")}
+                </Field>
+                {comments.authors === "user" ? (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-pc-login`}>
+                      GitHub username
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-pc-login`}
+                      value={comments.authorLogin}
+                      onChange={(event) =>
+                        editComments({ authorLogin: event.target.value })
+                      }
+                      placeholder="octocat"
+                      required
+                      maxLength={40}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      {...commentsInvalid("authorLogin")}
+                    />
+                    <FieldDescription>
+                      Not your own account. Looked up once, when the Watch is
+                      created.
+                    </FieldDescription>
+                    {commentsFieldError("authorLogin")}
+                  </Field>
+                ) : null}
+              </Fragment>
+            ) : source === "requests" ? (
+              <Fragment key="requests">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rr-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-rr-repo`}
+                    value={requests.repo}
+                    onChange={(event) =>
+                      editRequests({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...requestsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    One repository on GitHub.com, as owner/repo. Every open pull
+                    request in it is checked, drafts included.
+                  </FieldDescription>
+                  {requestsFieldError("repo")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-rr-recipient`}>
+                    Requested from
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-rr-recipient`}
+                    value={requests.recipient}
+                    required
+                    onChange={(event) =>
+                      editRequests({
+                        recipient:
+                          GITHUB_REVIEW_REQUEST_RECIPIENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "me",
+                      })
+                    }
+                    {...requestsInvalid("recipient", `${id}-rr-recipient-help`)}
+                  >
+                    {GITHUB_REVIEW_REQUEST_RECIPIENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-rr-recipient-help`}>
+                    {`${GITHUB_REVIEW_REQUEST_RECIPIENT_HELP[requests.recipient]} `}
+                    {GITHUB_REVIEW_REQUEST_RULES}
+                  </FieldDescription>
+                  {requestsFieldError("recipient")}
+                </Field>
+              </Fragment>
+            ) : source === "issueComments" ? (
+              <Fragment key="issueComments">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-ic-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-ic-repo`}
+                    value={issueComments.repo}
+                    onChange={(event) =>
+                      editIssueComments({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...issueCommentsInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The issue’s repository on GitHub.com, as owner/repo.
+                  </FieldDescription>
+                  {issueCommentsFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-ic-number`}>
+                    Issue number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-ic-number`}
+                    value={issueComments.number}
+                    onChange={(event) =>
+                      editIssueComments({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={10}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...issueCommentsInvalid("number")}
+                  />
+                  <FieldDescription>
+                    An issue, open or closed, not a pull request.
+                  </FieldDescription>
+                  {issueCommentsFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-ic-authors`}>
+                    Whose comments count
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-ic-authors`}
+                    value={issueComments.authors}
+                    required
+                    onChange={(event) =>
+                      editIssueComments({
+                        authors:
+                          GITHUB_COMMENT_AUTHORS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "",
+                      })
+                    }
+                    {...issueCommentsInvalid(
+                      "authors",
+                      `${id}-ic-authors-help`,
+                    )}
+                  >
+                    <NativeSelectOption value="" disabled>
+                      Choose…
+                    </NativeSelectOption>
+                    {GITHUB_COMMENT_AUTHORS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_COMMENT_AUTHORS_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-ic-authors-help`}>
+                    {issueComments.authors
+                      ? `${GITHUB_COMMENT_AUTHORS_HELP[issueComments.authors]} `
+                      : "Everyone, bots, or one GitHub user. "}
+                    {GITHUB_ISSUE_COMMENT_RULES}
+                  </FieldDescription>
+                  {issueCommentsFieldError("authors")}
+                </Field>
+                {issueComments.authors === "user" ? (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-ic-login`}>
+                      GitHub username
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-ic-login`}
+                      value={issueComments.authorLogin}
+                      onChange={(event) =>
+                        editIssueComments({ authorLogin: event.target.value })
+                      }
+                      placeholder="octocat"
+                      required
+                      maxLength={40}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      {...issueCommentsInvalid("authorLogin")}
+                    />
+                    <FieldDescription>
+                      Not your own account. Looked up once, when the Watch is
+                      created.
+                    </FieldDescription>
+                    {issueCommentsFieldError("authorLogin")}
+                  </Field>
+                ) : null}
+              </Fragment>
+            ) : source === "review" ? (
+              <Fragment key="review">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rv-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-rv-repo`}
+                    value={review.repo}
+                    onChange={(event) =>
+                      editReview({ repo: event.target.value })
+                    }
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...reviewInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {reviewFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-rv-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-rv-number`}
+                    value={review.number}
+                    onChange={(event) =>
+                      editReview({ number: event.target.value })
+                    }
+                    placeholder="42"
+                    required
+                    maxLength={16}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...reviewInvalid("number")}
+                  />
+                  <FieldDescription>
+                    The pull request must be open.
+                  </FieldDescription>
+                  {reviewFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-rv-event`}>Event</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-rv-event`}
+                    value={review.event}
+                    aria-describedby={`${id}-rv-event-help`}
+                    onChange={(event) =>
+                      editReview({
+                        event:
+                          GITHUB_REVIEW_WATCH_EVENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "submitted",
+                      })
+                    }
+                  >
+                    {GITHUB_REVIEW_WATCH_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_REVIEW_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-rv-event-help`}>
+                    {GITHUB_REVIEW_EVENT_HELP[review.event]}{" "}
+                    {GITHUB_REVIEW_RULES}
+                  </FieldDescription>
+                </Field>
+              </Fragment>
+            ) : source === "ci" ? (
               <Fragment key="ci">
                 <Field>
                   <FieldLabel htmlFor={`${id}-ci-repo`}>Repository</FieldLabel>
@@ -799,6 +1670,52 @@ export function WatchCreateDialog({
                   {WATCH_FREQUENCY_LABEL.continuous}
                 </NativeSelectOption>
               </NativeSelect>
+              {source === "review" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new review.
+                  On new matches prompts once per check with every new review it
+                  found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "thread" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new reply.
+                  On new matches prompts once per check with every new reply it
+                  found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "comments" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new comment.
+                  On new matches prompts once per check with every new comment
+                  it found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "requests" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the lowest-numbered pull
+                  request with a new request, then ends. On new matches prompts
+                  once per check with every pull request that has new requests,
+                  until you pause or remove the Watch.
+                </FieldDescription>
+              ) : source === "issueComments" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new comment.
+                  On new matches prompts once per check with every new comment
+                  it found, closed issue or not, until you pause or remove the
+                  Watch.
+                </FieldDescription>
+              ) : source === "issue" ? (
+                <FieldDescription>
+                  Once prompts for the first change a check sees, then ends.
+                  Continuous prompts for each one, until you pause or remove the
+                  Watch.
+                </FieldDescription>
+              ) : source === "resolution" ? (
+                <FieldDescription>
+                  On the first match prompts once, then ends. On new matches
+                  prompts each time a check sees the discussion resolved again
+                  after seeing it reopened, until the final check after a merge
+                  or close.
+                </FieldDescription>
+              ) : null}
             </Field>
             <Field>
               <FieldLabel htmlFor={`${id}-expiry`}>

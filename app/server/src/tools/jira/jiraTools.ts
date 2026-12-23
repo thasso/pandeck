@@ -1,7 +1,9 @@
+import { randomBytes } from "node:crypto";
 import type { ApprovalCard } from "@assistant/shared";
-import { defineAgentTool } from "../../mcp/tool.ts";
+import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import { getJiraToolConfig } from "../../jiraSettings.ts";
 import {
+  approvalsForSession,
   createApproval,
   proposalSnapshot,
   registerApprovalExecutor,
@@ -23,6 +25,16 @@ import {
   updateCustomFieldProfile,
   type JiraCustomFieldProfile,
 } from "../../jiraFieldCache.ts";
+import {
+  JIRA_ATTACHMENT_MAX_BYTES,
+  JIRA_DOWNLOAD_DEFAULT_BYTES,
+  JIRA_DOWNLOAD_DESCRIPTION,
+  JIRA_DOWNLOAD_LABEL,
+  JIRA_DOWNLOAD_SCHEMA,
+  JIRA_DOWNLOAD_SEARCH_HINT,
+  downloadJiraAttachment,
+  type JiraDownloadParams,
+} from "../../jiraAttachments.ts";
 import {
   JIRA_LOOKUP_DESCRIPTION,
   lookupParamsSchema,
@@ -51,6 +63,17 @@ import {
   type SearchIssuesParams,
 } from "../../jiraSearch.ts";
 import { errorText } from "../../errors.ts";
+import {
+  discardStagedAttachment,
+  resolveSessionAttachment,
+  stageSessionAttachment,
+} from "../../sessionAttachments.ts";
+import {
+  freezeUploadSource,
+  readStagedBytes,
+  statUploadSource,
+  UploadOverLimitError,
+} from "../confluence/confluenceAttachments.ts";
 import { applyOnGateway } from "../gateway/remoteApply.ts";
 import { GATEWAY_ROUTE } from "../gateway/remoteWriteRules.ts";
 import { resolveUserNames } from "../../jiraUsers.ts";
@@ -236,6 +259,55 @@ export const jiraLookupTool = defineAgentTool<LookupParams>({
   },
 });
 
+/** `maxBytes` within `[1, JIRA_ATTACHMENT_MAX_BYTES]`, the default when absent. */
+function downloadLimit(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value))
+    return JIRA_DOWNLOAD_DEFAULT_BYTES;
+  return Math.min(JIRA_ATTACHMENT_MAX_BYTES, Math.max(1, Math.trunc(value)));
+}
+
+export const jiraDownloadAttachmentTool = defineAgentTool<JiraDownloadParams>({
+  name: "jira_download_attachment",
+  label: JIRA_DOWNLOAD_LABEL,
+  description: JIRA_DOWNLOAD_DESCRIPTION,
+  searchHint: JIRA_DOWNLOAD_SEARCH_HINT,
+  parameters: JIRA_DOWNLOAD_SCHEMA,
+  async execute(params, ctx) {
+    const config = getJiraToolConfig();
+    const { metadata, bytes, contentType } = await downloadJiraAttachment(
+      config,
+      params.attachmentId,
+      downloadLimit(params.maxBytes),
+      ctx.signal,
+    );
+    const staged = stageSessionAttachment(ctx.session.sessionId, {
+      name: metadata.filename || metadata.id,
+      mimeType: metadata.mimeType ?? contentType ?? "",
+      bytes,
+      source: "jira",
+    });
+    return jsonResult({
+      status: "saved_attachment",
+      attachment: metadata,
+      sessionAttachment: {
+        id: staged.id,
+        name: staged.name,
+        mimeType: staged.mimeType,
+        size: staged.size,
+        path: staged.path,
+      },
+    });
+  },
+});
+
+/** A fresh id, absent from the session before the copy is written. */
+function jiraStagingId(sessionId: string): string {
+  for (;;) {
+    const id = `jup-${randomBytes(8).toString("hex")}`;
+    if (!resolveSessionAttachment(sessionId, id)) return id;
+  }
+}
+
 /**
  * @payload JiraIssueMutationDisplay
  * @purpose Structured approval proposal/result for Jira creates, Markdown content, fields, transitions, comments, and native links.
@@ -250,33 +322,91 @@ export const jiraMutateIssueTool = defineAgentTool<JiraMutationParams>({
   parameters: mutateIssueParamsSchema,
   async execute(params, ctx) {
     const config = getJiraToolConfig();
-    const { items, warnings } = await buildJiraMutationItems(
-      config,
-      params.items ?? [],
-      {
+    const { sessionId } = ctx.session;
+    const owned: string[] = [];
+    const discardOwned = () => {
+      for (const id of owned) {
+        try {
+          discardStagedAttachment(sessionId, id);
+        } catch {
+          // Try every copy and preserve the original error.
+        }
+      }
+    };
+    let prepared: Awaited<ReturnType<typeof buildJiraMutationItems>>;
+    let title: string;
+    let summary: string;
+    try {
+      prepared = await buildJiraMutationItems(config, params.items ?? [], {
         fieldMap: () => getJiraFieldMap(config),
         issueLinkTypes: () => getJiraIssueLinkTypes(config),
-        // Today's naming read with the tool call's signal; the other prepare
-        // reads carry none locally.
+        // Other operations keep their existing prepare signals.
         userNames: (accountIds) =>
           proposalSnapshot(
             () => resolveUserNames(config, accountIds, ctx.signal),
             ctx.signal,
           ),
+        uploadSignal: ctx.signal,
+        statUpload: (request) => statUploadSource(sessionId, request),
+        async freezeUpload(request, limitBytes) {
+          const stageId = request.sourcePath?.trim()
+            ? jiraStagingId(sessionId)
+            : undefined;
+          if (stageId) owned.push(stageId);
+          try {
+            return await freezeUploadSource(sessionId, request, {
+              ...(limitBytes !== undefined ? { limitBytes } : {}),
+              ...(stageId !== undefined ? { stageId } : {}),
+            });
+          } catch (err) {
+            if (err instanceof UploadOverLimitError) return "overLimit";
+            throw err;
+          }
+        },
         describeError: errorText,
         matchesHttpStatus: jiraMessageMatchesHttpStatus,
-      },
-    );
-    const title = jiraMutationTitle(items);
-    const summary = jiraProposalSummary(items, warnings);
-    const card = createApproval({
-      sessionId: ctx.session.sessionId,
-      kind: "jiraIssue",
-      title,
-      ...(summary ? { summary: summary } : {}),
-      sourceToolCallId: ctx.toolCallId,
-      body: { kind: "jiraIssue", jiraHost: config.jiraHost, items },
-    });
+      });
+      title = jiraMutationTitle(prepared.items);
+      summary = jiraProposalSummary(prepared.items, prepared.warnings);
+      if (prepared.items.some((item) => item.operation === "uploadAttachment"))
+        ctx.signal?.throwIfAborted();
+    } catch (err) {
+      discardOwned();
+      throw err;
+    }
+
+    const { items, warnings } = prepared;
+    let card: ApprovalCard;
+    try {
+      card = createApproval({
+        sessionId,
+        kind: "jiraIssue",
+        title,
+        ...(summary ? { summary } : {}),
+        sourceToolCallId: ctx.toolCallId,
+        body: { kind: "jiraIssue", jiraHost: config.jiraHost, items },
+      });
+    } catch (err) {
+      // A subscriber can throw after insertion. Only discard if no durable
+      // card references this proposal's copies.
+      if (owned.length > 0) {
+        let committed: boolean | undefined;
+        try {
+          committed = approvalsForSession(sessionId).some(
+            ({ body }) =>
+              body.kind === "jiraIssue" &&
+              body.items.some(
+                ({ attachment }) =>
+                  attachment && owned.includes(attachment.stagedAttachmentId),
+              ),
+          );
+        } catch {
+          // If the store cannot confirm absence, keep the copies.
+        }
+        if (committed === false) discardOwned();
+      }
+      throw err;
+    }
     const text = jiraProposalText(items, warnings, card);
     return { content: [{ type: "text", text }], terminate: true };
   },
@@ -318,6 +448,8 @@ registerApprovalExecutor("jiraIssue", {
       {
         fieldMap: () => getJiraFieldMap(config),
         describeError: errorText,
+        stagedBytes: (attachment) =>
+          readStagedBytes(card.sessionId, attachment),
       },
     );
     return { resultSummary, ...(resultUrl != null ? { resultUrl } : {}) };
@@ -340,6 +472,7 @@ export const assistantJiraTools = [
   jiraGetIssueTool,
   jiraSearchIssuesTool,
   jiraLookupTool,
+  jiraDownloadAttachmentTool,
   jiraMutateIssueTool,
 ];
 

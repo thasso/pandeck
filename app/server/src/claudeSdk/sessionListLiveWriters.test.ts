@@ -23,7 +23,22 @@ vi.mock("../sessionNaming.ts", async (importOriginal) => ({
   generateSessionTitle: () =>
     new Promise<string | null>((resolve) => naming.pending.push(resolve)),
 }));
+// Mirror the Claude Agent SDK's sdk.mjs SessionStore project key. The SDK
+// uses canonical cwd (e.g. /private/var/folders on macOS) and NFC on Darwin.
+function projectKeyFor(cwd: string): string {
+  const real = realpathSync(cwd);
+  const canonical =
+    process.platform === "darwin" ? real.normalize("NFC") : real;
+  const key = canonical.replace(/[^a-zA-Z0-9]/g, "-");
+  if (key.length <= 200) return key;
+  let hash = 0;
+  for (let i = 0; i < canonical.length; i++)
+    hash = (Math.imul(31, hash) + canonical.charCodeAt(i)) | 0;
+  return `${key.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
+}
+
 const tmp = mkdtempSync(join(tmpdir(), "claude-row-writers-"));
+const projectKey = projectKeyFor(tmp);
 process.env.DATA_DIR = join(tmp, "data");
 process.env.ASSISTANT_CWD = tmp;
 const { assertSessionRowsReported: oracle } =
@@ -121,15 +136,7 @@ function installSeam() {
             root,
             "the fake provider must receive its isolated profile root",
           );
-          const path = join(
-            root,
-            "projects",
-            // The real CLI/SDK derives project keys from canonical cwd. On
-            // macOS /var/folders aliases /private/var/folders; a fake provider
-            // must write the same store key the actual SDK will later read.
-            realpathSync(tmp).replace(/\//g, "-"),
-            `${id}.jsonl`,
-          );
+          const path = join(root, "projects", projectKey, `${id}.jsonl`);
           mkdirSync(dirname(path), { recursive: true });
           const previous = existsSync(path) ? readFileSync(path, "utf8") : "";
           const userUuid = randomUUID();
@@ -332,7 +339,7 @@ test("Claude acquisition, configure, prompt, native fork and failed fork compens
       join(
         claudeProfileSessionStore(parent.credentialProfileId).root,
         "projects",
-        realpathSync(tmp).replace(/\//g, "-"),
+        projectKey,
         `${deleted.mock.calls[0]![0]}.jsonl`,
       ),
     ),

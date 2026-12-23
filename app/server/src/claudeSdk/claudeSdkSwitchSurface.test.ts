@@ -147,6 +147,7 @@ test("each engine renders its own prompt and tools from the one frozen record", 
     timelineEntries: () => [],
     broadcastState: () => {},
     assertToolAdmission() {},
+    captureCardPayload: () => undefined,
   });
   const client = new Client({ name: "switch-surface", version: "0.0.0" });
   const [clientTransport, serverTransport] =

@@ -1,8 +1,10 @@
 /**
  * `jira_lookup` (Task-1439): its schema, description and run (fields,
- * projects, users, issue link types and sprints), shared by Pandeck's local
- * tool and the gateway edge's (`jiraRead.ts`).
+ * projects, users, issue link types, sprints and, Task-1704, an issue's
+ * attachments), shared by Pandeck's local tool and the gateway edge's
+ * (`jiraRead.ts`).
  */
+import { lookupJiraAttachments } from "./jiraAttachments.ts";
 import { jiraGet, type JiraConfig } from "./jiraClient.ts";
 import type { JiraFieldMeta } from "./jiraFields.ts";
 import {
@@ -22,7 +24,12 @@ import {
 import { lookupSprints } from "./jiraSprintLookup.ts";
 
 type LookupKind =
-  "fields" | "projects" | "users" | "issueLinkTypes" | "sprints";
+  | "fields"
+  | "projects"
+  | "users"
+  | "issueLinkTypes"
+  | "sprints"
+  | "attachments";
 
 /** Unified discovery params for jira_lookup; each field applies to specific kinds. */
 export type LookupParams = {
@@ -43,6 +50,8 @@ export type LookupParams = {
   // kind=sprints
   boardId?: number;
   sprintStates?: string[];
+  // kind=attachments
+  issue?: string;
   // kind=projects | users
   fields?: string[];
   render?: boolean;
@@ -57,7 +66,7 @@ type JiraProjectSearchResponse = {
 };
 
 export const JIRA_LOOKUP_DESCRIPTION =
-  "Read-only Jira discovery in one tool: kind=fields (system/custom fields + JQL clause names), kind=projects (visible projects), kind=users (users/accountIds), kind=issueLinkTypes (site-global issue link relationship types), or kind=sprints (sprints of a board or a project's boards, with ids and dates).";
+  "Read-only Jira discovery in one tool: kind=fields (system/custom fields + JQL clause names), kind=projects (visible projects), kind=users (users/accountIds), kind=issueLinkTypes (site-global issue link relationship types), kind=sprints (sprints of a board or a project's boards, with ids and dates), or kind=attachments (one issue's attachments: ids, file names, types, sizes; download one with jira_download_attachment).";
 
 export const lookupParamsSchema = {
   type: "object",
@@ -66,9 +75,16 @@ export const lookupParamsSchema = {
   properties: {
     kind: {
       type: "string",
-      enum: ["fields", "projects", "users", "issueLinkTypes", "sprints"],
+      enum: [
+        "fields",
+        "projects",
+        "users",
+        "issueLinkTypes",
+        "sprints",
+        "attachments",
+      ],
       description:
-        "What to look up: Jira fields (incl. custom fields/JQL clause names), projects, users/accountIds, issueLinkTypes (site-global issue link relationship types), or sprints (a board's sprints with ids, state and dates).",
+        "What to look up: Jira fields (incl. custom fields/JQL clause names), projects, users/accountIds, issueLinkTypes (site-global issue link relationship types), sprints (a board's sprints with ids, state and dates), or attachments (one issue's files, newest first).",
     },
     query: {
       type: "string",
@@ -78,11 +94,12 @@ export const lookupParamsSchema = {
     maxResults: {
       type: "number",
       description:
-        "Total results desired; the tool paginates internally. Defaults to 50 (max: fields 500, projects 1000, users 10000, sprints 200).",
+        "Total results desired; the tool paginates internally. Defaults to 50 (max: fields 500, projects 1000, users 10000, sprints 200, attachments 100).",
     },
     startAt: {
       type: "number",
-      description: "projects|users: zero-based result offset. Defaults to 0.",
+      description:
+        "projects|users|attachments: zero-based result offset. Defaults to 0.",
     },
     custom: {
       type: "boolean",
@@ -117,6 +134,10 @@ export const lookupParamsSchema = {
       type: "integer",
       description:
         "sprints: Jira Agile board id whose sprints to list. A board is read to 500 sprints and projectKey alone to 10 boards; a capped read sets exhausted=false and a note.",
+    },
+    issue: {
+      type: "string",
+      description: "attachments: issue key or id, e.g. OPS-73.",
     },
     sprintStates: {
       type: "array",
@@ -197,7 +218,9 @@ export async function runJiraLookup(
               clampDesiredResults(params.maxResults, 50, 200),
               deps.signal,
             )
-          : await lookupFields(config, params, deps);
+          : params.kind === "attachments"
+            ? await lookupJiraAttachments(config, params, deps.signal)
+            : await lookupFields(config, params, deps);
 }
 
 /** Shallow-drop null/undefined/empty-string/empty-array keys to keep discovery payloads compact. */

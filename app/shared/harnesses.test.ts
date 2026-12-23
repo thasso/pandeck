@@ -20,9 +20,19 @@ test("every descriptor is keyed by its own id", () => {
 
 test("a Claude SDK model runs on the Claude harness; any other on pi", () => {
   expect(harnessForModelProvider(CLAUDE_SDK_PROVIDER)).toBe("claude-sdk");
-  expect(harnessForModelProvider("github-copilot")).toBe("pi");
-  expect(harnessForModelProvider("openai-codex")).toBe("pi");
-  expect(harnessForModelProvider(undefined)).toBe("pi");
+  for (const upstream of [
+    "github-copilot",
+    "openai-codex",
+    "openai-compatible-0123456789ab",
+    "claude",
+    "Claude-sdk",
+    "",
+    "__proto__",
+    "constructor",
+    "toString",
+    undefined,
+  ])
+    expect(harnessForModelProvider(upstream)).toBe("pi");
 });
 
 test("only a harness with one picker provider names it", () => {

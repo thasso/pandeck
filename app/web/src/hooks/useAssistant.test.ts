@@ -209,6 +209,42 @@ describe("useAssistant message arrivals on their object", () => {
     contextInfo: null,
   };
 
+  it("clears Coder activity on ready and accepts the replay if enabled", () => {
+    const message = {
+      type: "coderActivity",
+      status: {
+        busy: true,
+        reasons: { turns: 1, backgroundJobs: 0, monitors: 0, watches: 0 },
+        report: { state: "pending" },
+      },
+    } as const satisfies ServerMessage;
+    const configured = apply(message);
+    expect(configured.coderActivity).toEqual(message.status);
+    const ready = apply(readyMessage, configured);
+    expect(ready.coderActivity).toBeNull();
+    expect(apply(message, ready).coderActivity).toEqual(message.status);
+  });
+
+  it("replays Schedule wake after ready and clears it when a value is no longer confirmed", () => {
+    const message = {
+      type: "scheduleWake",
+      status: {
+        state: "unavailable",
+        reason: "state_write",
+        remembered: false,
+      },
+    } as const satisfies ServerMessage;
+    const offline = apply(message);
+    expect(offline.scheduleWake).toEqual(message.status);
+    const fresh = apply(readyMessage, offline);
+    expect(fresh.scheduleWake).toBeNull();
+    const replay = apply(message, fresh);
+    expect(replay.scheduleWake).toEqual(message.status);
+    expect(
+      apply({ type: "scheduleWake", status: null }, replay).scheduleWake,
+    ).toBeNull();
+  });
+
   // Recovery WITHOUT a dismissal first: a stale "cannot be opened" note must
   // not stand over the chat that did open.
   it("retires the unavailable note when that session opens after all", () => {

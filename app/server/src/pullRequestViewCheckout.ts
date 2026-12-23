@@ -36,6 +36,7 @@ import type {
   PullRequestCheckoutRefusalKind,
   PullRequestViewCheckoutRequest,
   PullRequestViewCheckoutResponse,
+  WorktreePurposePullRequest,
   WorktreeSyncResponse,
 } from "@assistant/shared";
 import type { WorktreeRow } from "./db/worktreeStore.ts";
@@ -46,12 +47,15 @@ import {
   type GitHostingProvider,
 } from "./gitHosting.ts";
 import { pullRequestIdentityThrough } from "./pullRequestIdentity.ts";
-import { invalidatePullRequestInventorySnapshot } from "./pullRequestInventorySync.ts";
+import { joinWorktreeInPullRequestInventory } from "./pullRequestInventorySync.ts";
 import { withPullRequestMutation } from "./pullRequestMerge.ts";
 import type { CheckoutSide } from "./workers/placement.ts";
 import { checkoutSideOf } from "./worktrees/knowledgeCheckout.ts";
 import { PullRequestViewMergeError } from "./pullRequestViewMerge.ts";
-import { taskIdsForWorktree } from "./db/worktreeStore.ts";
+import {
+  recordWorktreeReviewedHead,
+  taskIdsForWorktree,
+} from "./db/worktreeStore.ts";
 import { taskSummaryFor } from "./tasks.ts";
 import { sanitizeWorktreeSuffix } from "./worktrees/worktreeNaming.ts";
 import { isMainWorktreeId } from "./worktrees/worktreeResolve.ts";
@@ -153,6 +157,12 @@ export interface PullRequestViewCheckoutOperations {
     /** The verified commit to check out; the branch is created AT it. */
     headCommit: string;
     preferredBaseBranch: string;
+    /**
+     * The pull request this checkout is created to review, persisted as the
+     * worktree's purpose. Only a NEW checkout records one: an existing tree
+     * this action reuses keeps whatever purpose it was created with.
+     */
+    pullRequest: WorktreePurposePullRequest;
   }): Promise<CreatedCheckout>;
   /**
    * `pull-rebase`, which takes the repository lock itself — and which is given
@@ -173,8 +183,15 @@ export interface PullRequestViewCheckoutOperations {
    * "no live Task", in exactly the sense a browser's fresh list means it.
    */
   taskIdsFor(worktreeId: string): string[];
-  /** Schedule the persisted inventory to pick up a changed local checkout. */
-  inventoryChanged?(): void;
+  /**
+   * Join the checkout in the persisted inventory now and schedule its rebuild.
+   * The HTTP answer no longer waits for that rebuild, so the join is what keeps
+   * a client's next local GET from missing the checkout.
+   */
+  inventoryChanged?(
+    request: PullRequestViewCheckoutRequest,
+    outcome: Exclude<PullRequestCheckoutOutcome, { status: "refused" }>,
+  ): void;
 }
 
 /**
@@ -277,6 +294,13 @@ const defaultOperations: PullRequestViewCheckoutOperations = {
         headCommit: input.headCommit,
         preferredBaseBranch: input.preferredBaseBranch,
       },
+      purpose: {
+        kind: "review",
+        source: "pull-request-checkout",
+        pullRequest: input.pullRequest,
+        // The creation pins this exact commit.
+        reviewedHead: input.headCommit,
+      },
     });
     return {
       worktreeId: record.id,
@@ -295,14 +319,33 @@ const defaultOperations: PullRequestViewCheckoutOperations = {
       ).stdout.trim(),
     };
   },
-  update: (row, expected) => syncWorktree(row, "pull-rebase", { expected }),
+  async update(row, expected) {
+    const sync = await syncWorktree(row, "pull-rebase", { expected });
+    // Recorded only when THIS update moved the checkout from the head the app
+    // last recorded onto the head the provider reported. "Already there"
+    // records nothing: a checkout can stand on the pull request's head because
+    // its own commit was pushed there, and that tip is local work, not a head
+    // the app placed it at. A replayed local commit lands elsewhere and proves
+    // nothing either.
+    if (sync.head === expected.upstream && sync.head !== expected.head)
+      recordWorktreeReviewedHead(row.id, {
+        from: expected.head,
+        to: expected.upstream,
+      });
+    return sync;
+  },
   // Filtered through the SAME projection a client's Tasks list is built from,
   // so the two agree on what "it has no Task" means.
   taskIdsFor: (worktreeId) =>
     taskIdsForWorktree(worktreeId).filter(
       (taskId) => taskSummaryFor(taskId) !== null,
     ),
-  inventoryChanged: invalidatePullRequestInventorySnapshot,
+  inventoryChanged: (request, outcome) =>
+    joinWorktreeInPullRequestInventory(
+      request,
+      outcome.worktreeId,
+      outcome.taskIds,
+    ),
 };
 
 /** Test seam: the production git operations, for exercising them for real. */
@@ -310,10 +353,19 @@ export function pullRequestCheckoutOperationsForTests(): PullRequestViewCheckout
   return defaultOperations;
 }
 
-export async function checkoutPullRequestFromView(
+/**
+ * The project's main checkout and the provider it PROVES publishes to the
+ * requested repository: the one resolution both the checkout and the review
+ * job's recheck use, so they cannot disagree about which pull request "#N" is.
+ */
+async function resolveViewRepository(
   request: PullRequestViewCheckoutRequest,
-  operations: PullRequestViewCheckoutOperations = defaultOperations,
-): Promise<PullRequestViewCheckoutResponse> {
+  operations: PullRequestViewCheckoutOperations,
+): Promise<{
+  rows: WorktreeRow[];
+  main: WorktreeRow;
+  provider: GitHostingProvider;
+}> {
   const rows = (await operations.worktreeRows()).filter(
     (row) => row.projectId === request.projectId && row.status === "active",
   );
@@ -337,7 +389,47 @@ export async function checkoutPullRequestFromView(
       `The main checkout of project ${request.projectId} does not publish to ${request.repositoryKey} on ${request.provider}, so pull request #${request.number} cannot be checked out here.`,
       404,
     );
+  return { rows, main, provider };
+}
 
+/**
+ * What the provider says about this pull request NOW: its state and head. The
+ * review job reads this right before it starts a session, so a pull request
+ * closed or pushed to while its checkout was prepared is not reviewed at a
+ * head nobody asked for.
+ */
+export async function readPullRequestForView(
+  request: PullRequestViewCheckoutRequest,
+  operations: PullRequestViewCheckoutOperations = defaultOperations,
+): Promise<{
+  state: "open" | "merged" | "closed";
+  headSha: string;
+  headBranch: string;
+  baseBranch: string;
+}> {
+  const { provider } = await resolveViewRepository(request, operations);
+  const detail = await provider.pullRequestDetail(request.number);
+  if (!detail)
+    throw new PullRequestViewMergeError(
+      `Pull request #${request.number} could not be read from ${request.provider}. Nothing was done — try again.`,
+      409,
+    );
+  return {
+    state: detail.state,
+    headSha: detail.headSha,
+    headBranch: detail.headBranch,
+    baseBranch: detail.baseBranch,
+  };
+}
+
+export async function checkoutPullRequestFromView(
+  request: PullRequestViewCheckoutRequest,
+  operations: PullRequestViewCheckoutOperations = defaultOperations,
+): Promise<PullRequestViewCheckoutResponse> {
+  const { rows, main, provider } = await resolveViewRepository(
+    request,
+    operations,
+  );
   const response = await withPullRequestMutation(
     {
       side: checkoutSideOf(main),
@@ -349,7 +441,8 @@ export async function checkoutPullRequestFromView(
     "a review checkout",
     () => checkout(request, provider, main, rows, operations),
   );
-  if (response.outcome.status !== "refused") operations.inventoryChanged?.();
+  if (response.outcome.status !== "refused")
+    operations.inventoryChanged?.(request, response.outcome);
   return response;
 }
 
@@ -446,6 +539,11 @@ async function create(
       // moved by another fetch.
       headCommit,
       preferredBaseBranch: detail.baseBranch,
+      pullRequest: {
+        provider: request.provider,
+        repositoryKey: request.repositoryKey,
+        number: request.number,
+      },
     });
     return {
       status: "created",

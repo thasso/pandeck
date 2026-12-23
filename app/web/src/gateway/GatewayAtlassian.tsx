@@ -53,6 +53,7 @@ import type { LoadState } from "../lib/loadState.ts";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { goTo } from "./navigate.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 export interface GatewayAtlassianProps {
   status: LoadState<GatewayUiAtlassian>;
@@ -84,8 +85,7 @@ const CONNECT_TEXT: Record<GatewayUiAtlassianConnectCode, string> = {
     "This gateway is not set up to finish Atlassian sign-ins. Ask its operator.",
   vault_locked:
     "The gateway's vault is locked, so the sign-in could not be kept. Ask its operator to unlock it.",
-  vault_unavailable:
-    "The gateway's vault did not answer, so the sign-in may not have been kept. Reload the page to see the credential.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   busy: "Another change to this credential was still running. Sign in with Atlassian again.",
   tools_unavailable: "This gateway does not run the Jira tools.",
   signed_out:
@@ -116,7 +116,7 @@ const SAVE_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
   integration_unreachable:
     "Atlassian could not be reached to check the credential. Try again.",
   vault_locked: "The gateway's vault is locked. Ask its operator to unlock it.",
-  vault_unavailable: "The gateway's vault did not answer. Try again.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   tools_unavailable: "This gateway does not run the Jira tools.",
   integration_busy:
     "Another change to this credential is still running. Try again.",

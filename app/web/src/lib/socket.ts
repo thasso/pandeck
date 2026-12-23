@@ -16,6 +16,12 @@ import {
 
 type Listener = (msg: ServerMessage) => void;
 type StatusListener = (connected: boolean) => void;
+type PendingSend =
+  | ClientMessage
+  | (() => Extract<
+      ClientMessage,
+      { type: "loadSession" | "openPermanentAssistant" }
+    >);
 
 /**
  * How long a page coming back waits for any frame on its open socket before it
@@ -45,11 +51,12 @@ export class AssistantSocket {
   private ws: WebSocket | undefined;
   private listeners = new Set<Listener>();
   private statusListeners = new Set<StatusListener>();
-  private queue: ClientMessage[] = [];
+  private queue: PendingSend[] = [];
   private reconnectTimer: number | undefined;
   private closed = false;
   /** Set while a liveness probe waits for proof the open socket still works. */
-  private probe: { id: string; timer: number } | undefined;
+  private probe:
+    { id: string; timer: number; trustedInput: boolean } | undefined;
   private removeLifecycleListeners: (() => void) | undefined;
   /**
    * What the CURRENT socket's server last heard about this window. A new
@@ -57,6 +64,7 @@ export class AssistantSocket {
    * anything to say.
    */
   private reportedAttended = false;
+  private reportedInteraction = false;
 
   constructor(private readonly url: string | (() => string)) {}
 
@@ -105,6 +113,7 @@ export class AssistantSocket {
     );
     this.ws = ws;
     this.reportedAttended = false;
+    this.reportedInteraction = false;
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
@@ -142,6 +151,7 @@ export class AssistantSocket {
       // Ignore a superseded socket's close; only the active socket drives
       // status + reconnect.
       if (this.ws !== ws) return;
+      this.endProbe();
       this.ws = undefined;
       this.emitStatus(false);
       if (!this.closed) this.scheduleReconnect();
@@ -217,12 +227,14 @@ export class AssistantSocket {
       this.emitStatus(false);
       this.open();
     }, LIVENESS_PROBE_TIMEOUT_MS);
-    this.probe = { id, timer };
+    this.probe = { id, timer, trustedInput: false };
   }
 
   private socketProvedAlive(): void {
+    const trustedInput = this.probe?.trustedInput;
     this.endProbe();
     this.sendPresence();
+    if (trustedInput) this.writeInteraction();
     const pending = this.queue;
     this.queue = [];
     for (const msg of pending) this.send(msg);
@@ -242,7 +254,11 @@ export class AssistantSocket {
   unsentRequestIds(): ReadonlySet<string> {
     const ids = new Set<string>();
     for (const msg of this.queue)
-      if ("requestId" in msg && typeof msg.requestId === "string")
+      if (
+        typeof msg !== "function" &&
+        "requestId" in msg &&
+        typeof msg.requestId === "string"
+      )
         ids.add(msg.requestId);
     return ids;
   }
@@ -254,7 +270,10 @@ export class AssistantSocket {
    */
   withdraw(requestId: string): boolean {
     const index = this.queue.findIndex(
-      (msg) => "requestId" in msg && msg.requestId === requestId,
+      (msg) =>
+        typeof msg !== "function" &&
+        "requestId" in msg &&
+        msg.requestId === requestId,
     );
     if (index < 0) return false;
     this.queue.splice(index, 1);
@@ -270,12 +289,17 @@ export class AssistantSocket {
     };
     const onResume = () => this.checkLiveness();
     const onFocusChange = () => this.sendPresence();
+    const onInput = (event: Event) => this.sendInteraction(event);
+    document.addEventListener("pointerdown", onInput, true);
+    document.addEventListener("keydown", onInput, true);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onResume);
     window.addEventListener("online", onResume);
     window.addEventListener("focus", onFocusChange);
     window.addEventListener("blur", onFocusChange);
     this.removeLifecycleListeners = () => {
+      document.removeEventListener("pointerdown", onInput, true);
+      document.removeEventListener("keydown", onInput, true);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onResume);
       window.removeEventListener("online", onResume);
@@ -310,11 +334,38 @@ export class AssistantSocket {
     );
   }
 
-  send(msg: ClientMessage): void {
+  private sendInteraction(event: Event): void {
+    if (!event.isTrusted || this.reportedInteraction) return;
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    if (this.probe) {
+      // This evidence belongs to this probe only, not the reconnect queue.
+      this.probe.trustedInput = true;
+      return;
+    }
+    this.writeInteraction();
+  }
+
+  private writeInteraction(): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.reportedInteraction)
+      return;
+    try {
+      ws.send(
+        JSON.stringify({ type: "userInteraction" } satisfies ClientMessage),
+      );
+      this.reportedInteraction = true;
+    } catch {
+      // The write didn't happen, so this socket's next input can still count.
+    }
+  }
+
+  send(msg: PendingSend): void {
     // While a probe is out the socket may be dead: hold sends until it answers
     // or is replaced, so nothing is written into a connection nobody reads.
     if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.probe) {
-      this.ws.send(JSON.stringify(msg));
+      // A view chooses and pins its optional cache base on the socket that
+      // actually sends it, not while its command is waiting in the queue.
+      this.ws.send(JSON.stringify(typeof msg === "function" ? msg() : msg));
     } else {
       this.queue.push(msg);
     }

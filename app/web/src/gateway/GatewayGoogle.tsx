@@ -27,6 +27,7 @@ import type { LoadState } from "../lib/loadState.ts";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { goTo } from "./navigate.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { VAULT_WRITE_UNKNOWN_TEXT } from "./vaultWriteText.ts";
 
 export interface GatewayGoogleProps {
   status: LoadState<GatewayUiGoogle>;
@@ -57,7 +58,7 @@ const CONNECT_TEXT: Record<GatewayUiGoogleConnectCode, string> = {
   not_configured:
     "This gateway is not set up to finish Google connections. Ask its operator.",
   unavailable:
-    "Google or the gateway's vault could not be reached. Reload the page to see whether the connection was kept, and connect again if it was not.",
+    "Google or the gateway's vault could not be reached. The connection may still complete. Reload the page to see the result.",
   signed_out:
     "Your gateway session ended before Google answered. Sign in, then use Connect Google again.",
   expired:
@@ -80,7 +81,7 @@ const PROBLEM_TEXT: Record<GatewayUiGoogleProblem, string> = {
 /** Fixed text per refusal; nothing from the gateway's answer is shown. */
 const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
   vault_locked: "The gateway's vault is locked. Ask its operator to unlock it.",
-  vault_unavailable: "The gateway's vault did not answer. Try again.",
+  vault_unavailable: VAULT_WRITE_UNKNOWN_TEXT,
   integration_busy:
     "Another change to this connection is still running. Try again.",
   signed_out: "Your session ended. Reload the page and sign in again.",

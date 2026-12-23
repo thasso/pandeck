@@ -1,8 +1,8 @@
 /**
  * Line-comment widgets shared by DiffSurface and FileSurface: the thread card
  * rendered under an anchored line (pierre annotation slot — full React), the
- * new-comment composer, and the `useLineComments` hook that turns comment
- * threads + selection state into pierre annotation props.
+ * new-comment composer, and the `useLineCommentComposer` hook that connects
+ * native selection to the composer and produces annotation entries.
  */
 import {
   createContext,
@@ -17,6 +17,7 @@ import {
 import { Check, Reply, RotateCcw, Trash2 } from "lucide-react";
 import type { WorktreeComment } from "@assistant/shared";
 import type { SelectorBundle } from "@assistant/shared/comments";
+import type { DocumentLineAnchor } from "@assistant/shared/documentTargets";
 import { bundleFromOffsets } from "../../lib/describeAnchor.ts";
 import { showToast } from "../../lib/toast.ts";
 import {
@@ -28,6 +29,7 @@ import { CommentComposer as CommentComposerRow } from "../common/CommentComposer
 import { IconButton } from "../common/IconButton.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
+import { anchorSelection } from "./anchorSelection.ts";
 
 /** Callbacks the surfaces need to mutate comments (wired to WS actions). */
 export interface CommentActions {
@@ -374,6 +376,81 @@ export interface LineCommentsConfig {
   refOid?: string;
 }
 
+/** Each mounted file or diff owns its draft and its route selection target. */
+export function useLineCommentComposer({
+  root,
+  contents,
+  comments: config,
+  lineAnchor,
+  side,
+}: {
+  root: HTMLElement | null;
+  contents: string | undefined;
+  comments: LineCommentsConfig | undefined;
+  lineAnchor: DocumentLineAnchor | undefined;
+  side?: "additions";
+}) {
+  const comments = useStableCommentsConfig(config);
+  const source = useRef<object>({}).current;
+  const [draft, setDraft] = useState<{
+    line: number;
+    selectors: SelectorBundle;
+  } | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [selectedLines, setSelectedLines] = useState(() =>
+    anchorSelection(lineAnchor, side),
+  );
+  useEffect(() => {
+    setSelectedLines(anchorSelection(lineAnchor, side));
+  }, [lineAnchor, side]);
+
+  const cancelComposer = useCallback(() => {
+    setDraft(null);
+    setDirty(false);
+    setSelectedLines(null);
+  }, []);
+  const selectors = draft?.selectors;
+  const submitComment = useCallback(
+    (body: string, line: number) => {
+      if (comments)
+        comments.actions.onAddComment({
+          body,
+          path: comments.path,
+          line,
+          ...(comments.refOid ? { ref: comments.refOid } : {}),
+          ...(selectors ? { selectors } : {}),
+        });
+      cancelComposer();
+    },
+    [comments, selectors, cancelComposer],
+  );
+  const entries = useLineComments(
+    comments,
+    draft?.line ?? null,
+    submitComment,
+    cancelComposer,
+    setDirty,
+  );
+  useDismissEmptyComposerOnOutsideTap(draft !== null && !dirty, cancelComposer);
+  useFocusComment(root, comments?.focus?.commentId, comments?.focus?.nonce);
+  const activateTextSelection = useCallback(
+    (line: number, selectors: SelectorBundle) => {
+      setSelectedLines(null);
+      setDraft({ line, selectors });
+    },
+    [],
+  );
+  useDiffTextSelection({
+    root,
+    contents,
+    source,
+    enabled: Boolean(comments) && draft === null,
+    onActivate: activateTextSelection,
+  });
+
+  return { entries, selectedLines };
+}
+
 function AuthorChip({ comment }: { comment: WorktreeComment }) {
   return comment.author.kind === "agent" ? (
     <Badge
@@ -513,14 +590,8 @@ export function CommentThread({
 }
 
 /**
- * The composer for a comment on a LINE: the app's one comment row
- * (`common/CommentComposer`), on the line it annotates.
- *
- * It says nothing about which line that is. It opens directly under it, the
- * reader is the one who just pressed the gutter there, and the caption that used
- * to state it existed only to carry a ✕ — which is now the composer's own cancel
- * action, beside the send button, where leaving is offered in every other
- * composer in the app.
+ * The shared comment row (`common/CommentComposer`) opens below the last
+ * line of the native text selection, so it needs no line caption.
  */
 export function CommentComposer({
   onSubmit,
@@ -529,7 +600,7 @@ export function CommentComposer({
 }: {
   onSubmit: (body: string) => void;
   onCancel: () => void;
-  /** Reported upward so a tap on another line knows whether it may retarget. */
+  /** Only an empty draft may close on an outside tap. */
   onDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   // Escape is the way out of a composer that holds text (a tap elsewhere is
@@ -603,7 +674,7 @@ const FOCUS_RETRY_FRAMES = 90;
  * every render and turn the effect into a permanent re-scroll loop. Pairing
  * them here means no caller can get that wrong.
  */
-export function useFocusComment(
+function useFocusComment(
   root: HTMLElement | null,
   commentId: string | undefined,
   nonce: number | undefined,
@@ -650,13 +721,10 @@ export function useFocusComment(
 }
 
 /**
- * Dismiss an EMPTY line composer when you tap away from the diff — the Knowledge
- * viewer's rule, so the two behave the same. Taps INSIDE a diff surface are left
- * to the line handler (which moves the composer to the line you tapped, or closes
- * it when that is its own line); Pierre retargets shadow-DOM taps to its host
- * element, so one class check covers both the surface and our slotted composer.
+ * Dismiss an empty draft on taps outside the diff/file views. Pierre retargets
+ * shadow-DOM taps to its host, so the same check covers code and slotted content.
  */
-export function useDismissEmptyComposerOnOutsideTap(
+function useDismissEmptyComposerOnOutsideTap(
   active: boolean,
   onDismiss: () => void,
 ) {
@@ -691,16 +759,6 @@ export interface LineAnnotationEntry {
 const ANNOTATION_CLASS = "block whitespace-normal break-words";
 
 /**
- * Turn the file's comment threads + an optional open composer into annotation
- * entries (one per line).
- *
- * Current-content surfaces (no `refOid`) place roots at their re-anchored
- * `current` position; orphaned threads surface in the page-level comments
- * panel instead. Committed surfaces (`refOid`) place roots at their immutable
- * creation anchor for exactly that commit — those positions are always valid
- * for that commit's content and never move.
- */
-/**
  * Hold a comments config by VALUE.
  *
  * Every caller builds this object inline (`commentsConfigFor(path)`), under a
@@ -709,7 +767,7 @@ const ANNOTATION_CLASS = "block whitespace-normal break-words";
  * fresh object, which makes pierre re-render the whole surface. Nothing about
  * the config changed, so hold the previous one.
  */
-export function useStableCommentsConfig(
+function useStableCommentsConfig(
   config: LineCommentsConfig | undefined,
 ): LineCommentsConfig | undefined {
   const held = useRef(config);
@@ -734,6 +792,16 @@ function sameCommentsConfig(
   );
 }
 
+/**
+ * Turn the file's comment threads + an optional open composer into annotation
+ * entries (one per line).
+ *
+ * Current-content surfaces (no `refOid`) place roots at their re-anchored
+ * `current` position; orphaned threads surface in the page-level comments
+ * panel instead. Committed surfaces (`refOid`) place roots at their immutable
+ * creation anchor for exactly that commit — those positions are always valid
+ * for that commit's content and never move.
+ */
 export function useLineComments(
   config: LineCommentsConfig | undefined,
   composerLine: number | null,

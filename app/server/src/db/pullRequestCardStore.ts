@@ -204,6 +204,57 @@ export const pullRequestCardStore = {
     );
   },
 
+  /** A bounded receipt/history read without conversation or PR body text. */
+  forCleanupReport(worktreeId: string, limit: number, mergedOnly: boolean) {
+    const where = `WHERE worktree_id = ?${mergedOnly ? " AND status = 'merged'" : ""}`;
+    const count = (
+      getDb()
+        .prepare(`SELECT COUNT(*) AS count FROM pull_request_cards ${where}`)
+        .get(worktreeId) as { count: number }
+    ).count;
+    const rows = getDb()
+      .prepare(
+        `SELECT status, updated_at_ms AS updatedAt,
+      json_extract(card_json, '$.provider') AS provider,
+      json_extract(card_json, '$.number') AS number,
+      substr(json_extract(card_json, '$.url'), 1, 2048) AS url,
+      substr(json_extract(card_json, '$.headBranch'), 1, 512) AS headBranch,
+      substr(json_extract(card_json, '$.baseBranch'), 1, 512) AS baseBranch,
+      json_extract(card_json, '$.linkedTask.id') AS taskId,
+      substr(json_extract(context_json, '$.remote'), 1, 128) AS remote,
+      substr(json_extract(context_json, '$.observedHeadSha'), 1, 65) AS observedHead
+      FROM pull_request_cards ${where}
+      ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'creating' THEN 0 WHEN 'choosing-task' THEN 0 WHEN 'merged' THEN 1 ELSE 2 END, seq DESC LIMIT ?`,
+      )
+      .all(worktreeId, limit) as {
+      status: PullRequestCard["status"];
+      updatedAt: number;
+      provider: PullRequestCard["provider"] | null;
+      number: number | null;
+      url: string | null;
+      headBranch: string | null;
+      baseBranch: string | null;
+      taskId: string | null;
+      remote: string | null;
+      observedHead: string | null;
+    }[];
+    // Even cards outside the display sample can affect counts, tasks and
+    // correlated inventory facts. Track their origins separately from rows.
+    const sourceLimit = 64;
+    const origins = getDb()
+      .prepare(
+        `SELECT DISTINCT session_id AS id FROM pull_request_cards ${where}
+         ORDER BY session_id LIMIT ?`,
+      )
+      .all(worktreeId, sourceLimit + 1) as { id: string }[];
+    return {
+      count,
+      rows,
+      sourceSessionIds: origins.slice(0, sourceLimit).map(({ id }) => id),
+      sourcesIncomplete: origins.length > sourceLimit,
+    };
+  },
+
   sessionsWithStatus(status: PullRequestCard["status"]): Set<string> {
     const rows = getDb()
       .prepare(PULL_REQUEST_CARD_SQL.sessionsWithStatus)

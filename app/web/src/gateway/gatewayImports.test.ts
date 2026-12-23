@@ -1,7 +1,9 @@
 /**
  * The gateway page stays token-free and small (Task-1402 B2): `src/gateway/`
  * imports B1's login view, `ui/`, a few `common/` leaves, the fetch-state
- * hook, the shared gateway wire model and its own modules; never
+ * hook, the shared gateway wire model, the import-free OpenAI-compatible
+ * endpoint rules (Task-1617: the same early checks Settings makes) and its
+ * own modules; never
  * `serverOrigin`, `useAssistant`, `useAccountLogin` or Pandeck's dialog host.
  *
  * Dynamic imports: only the literal local form `import("./Name.tsx")`, to a
@@ -22,6 +24,7 @@ const ALLOWED = [
   /^react-dom\/client$/,
   /^lucide-react$/,
   /^@assistant\/shared\/gatewayUi$/,
+  /^@assistant\/shared\/openAiCompatibleValidation$/,
   /^\.\/[A-Za-z]+\.tsx?$/,
   /^\.\.\/components\/AccountLoginDialogView\.tsx$/,
   /^\.\.\/components\/ui\/[a-z-]+\.tsx$/,

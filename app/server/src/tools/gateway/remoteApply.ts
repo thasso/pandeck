@@ -30,20 +30,19 @@
  * are exactly `{messageId, effects}` and merge nothing, and its
  * {@link MAY_HAVE_WRITTEN} is {@link MAY_HAVE_ARCHIVED} (D-TEXT).
  *
- * A Confluence card with upload items (Task-1441 P8a, v02 AC5, v03 K1/K3)
- * first sends its approved bytes. After the bounded wait, the route is
- * checked once so an unavailable route reads no file. Then `uploads.open`
+ * A Confluence or Jira upload first sends its approved bytes. After the
+ * bounded wait, the route is checked so an unavailable route reads no file.
+ * Then `uploads.open`
  * reserves the edge's one transfer for the card's sources and W, and each
  * source streams from its staged copy in 1 MiB chunks, one `uploads.put`
  * outstanding at a time. Each source must end with its approved length and
  * digest, `streamComplete`, and `sealed` only after the last. The fence
  * above follows, then `tools.apply` names the sealed upload. Up to that
- * attempt nothing reached Atlassian: any failure releases the upload
- * without waiting and says nothing was written; a refused open shows the
- * edge's own text (ruling P8A-V10-O1). From the attempt on, nothing is
- * released (only the edge's holds end an attached upload), and every row
- * above that says {@link MAY_HAVE_WRITTEN} says
- * {@link MAY_HAVE_WRITTEN_UPLOAD}.
+ * attempt nothing reached Atlassian: a failure releases only an upload
+ * it opened and says nothing was written. A refused open shows the edge's
+ * own text (P8A-V10-O1). From the attempt on, Pandeck releases nothing, and
+ * every row above that says {@link MAY_HAVE_WRITTEN} uses the product's
+ * upload uncertainty text.
  *
  * Imports no catalog, tool group or local tool module
  * (`architecture.test.ts`).
@@ -127,6 +126,8 @@ const MAY_HAVE_ARCHIVED =
  */
 const MAY_HAVE_WRITTEN_UPLOAD =
   "The gateway did not confirm the result. Changes may have been written, and an upload already sent can still finish within about three minutes. Wait three minutes, then check the page; ask again only for what is missing. Don't approve the same upload again unchecked.";
+const MAY_HAVE_WRITTEN_UPLOAD_ISSUE =
+  "The gateway did not confirm the result. Changes may have been written, and an upload already sent can still finish within about three minutes. Wait three minutes, then check the issue; ask again only for what is missing. Don't approve the same upload again unchecked.";
 /** A confirmed answer in which a failed item may have written first. */
 const PARTIAL_EFFECTS =
   "Some failed changes may have been partly written before they failed; the card shows each item's outcome. Check the site and ask again only for what is missing. Don't approve the same change again unchecked.";
@@ -159,8 +160,9 @@ interface GatewayKind<Item, Rec extends object> {
   merge(card: Item, record: Rec, trimmed: boolean): void;
   /** The local summary owner; throws its all-failed text. */
   summarize(items: Item[]): Applied;
-  /** The card's upload sources, when it has any (Confluence only). */
+  /** Upload sources and uncertainty text for products that support uploads. */
   uploads?(items: Item[]): CardUploads | undefined;
+  uncertainUpload?: string;
 }
 
 const JIRA: GatewayKind<JiraIssueMutationItemDisplay, JiraResultRecord> = {
@@ -182,6 +184,8 @@ const JIRA: GatewayKind<JiraIssueMutationItemDisplay, JiraResultRecord> = {
   checkResult: checkJiraResult,
   merge: mergeJiraResult,
   summarize: summarizeJiraApplication,
+  uploads: cardUploads,
+  uncertainUpload: MAY_HAVE_WRITTEN_UPLOAD_ISSUE,
 };
 
 const CONFLUENCE: GatewayKind<
@@ -297,7 +301,7 @@ async function applyWith<Item, Rec extends object>(
     sent,
     site,
     outcome,
-    upload ? MAY_HAVE_WRITTEN_UPLOAD : kind.uncertain,
+    upload ? (kind.uncertainUpload ?? MAY_HAVE_WRITTEN_UPLOAD) : kind.uncertain,
   );
 }
 

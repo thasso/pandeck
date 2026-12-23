@@ -5,6 +5,7 @@ import type { ObservationAnswer, ObservationBatch } from "./observations.ts";
 export function observationTransport(
   options: https.RequestOptions,
   timeoutMs: number,
+  onEdgeForbidden?: () => void,
 ) {
   return (
     batch: ObservationBatch,
@@ -29,6 +30,7 @@ export function observationTransport(
       request.on("error", reject);
       request.on("close", () => clearTimeout(deadline));
       request.on("response", (response) => {
+        if (response.statusCode === 403) onEdgeForbidden?.();
         const chunks: Buffer[] = [];
         let size = 0;
         let oversized = false;

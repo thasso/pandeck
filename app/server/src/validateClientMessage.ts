@@ -51,10 +51,18 @@ import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
 import {
   GITHUB_CI_WATCH_EVENTS,
+  GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubIssueWatchStartAllowed,
   githubWatchStartAllowed,
+  isGithubThreadPullNumber,
+  isGithubIssueWatchNumber,
+  GITHUB_REVIEW_REQUEST_RECIPIENTS,
+  type GithubReviewRequestRecipient,
+  isGithubThreadResolutionPullNumber,
+  isGithubWatchLogin,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -312,6 +320,30 @@ const GITHUB_CREATE_KEYS = new Set([
   "start",
 ]);
 const GITHUB_CI_CREATE_KEYS = new Set([...GITHUB_CREATE_KEYS, "sha"]);
+const GITHUB_THREAD_REPLY_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "rootCommentId",
+  "start",
+]);
+const GITHUB_COMMENT_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "authors",
+  "authorLogin",
+  "start",
+]);
+const GITHUB_REVIEW_REQUEST_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "recipient",
+  "start",
+]);
 const MERGED_BUILD_CREATE_KEYS = new Set([
   ...CREATE_SETTINGS,
   "source",
@@ -325,18 +357,44 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const slack = command.source === "slackThreadReply";
   const github = command.source === "githubPullRequestState";
   const ci = command.source === "githubCi";
+  const review = command.source === "githubPullRequestReview";
+  const thread = command.source === "githubReviewThreadReply";
+  const resolution = command.source === "githubReviewThreadResolved";
+  const comment = command.source === "githubPullRequestComment";
+  const issue = command.source === "githubIssueState";
+  const issueComment = command.source === "githubIssueComment";
+  const reviewRequest = command.source === "githubReviewRequest";
   const mergedBuild = command.source === "githubMergedBuild";
-  if (command.source !== undefined && !slack && !github && !ci && !mergedBuild)
+  if (
+    command.source !== undefined &&
+    !slack &&
+    !github &&
+    !ci &&
+    !review &&
+    !thread &&
+    !resolution &&
+    !comment &&
+    !issue &&
+    !issueComment &&
+    !reviewRequest &&
+    !mergedBuild
+  )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : ci
-      ? GITHUB_CI_CREATE_KEYS
-      : github
-        ? GITHUB_CREATE_KEYS
-        : slack
-          ? SLACK_CREATE_KEYS
-          : JIRA_CREATE_KEYS;
+    : reviewRequest
+      ? GITHUB_REVIEW_REQUEST_CREATE_KEYS
+      : comment || issueComment
+        ? GITHUB_COMMENT_CREATE_KEYS
+        : thread || resolution
+          ? GITHUB_THREAD_REPLY_CREATE_KEYS
+          : ci
+            ? GITHUB_CI_CREATE_KEYS
+            : github || review || issue
+              ? GITHUB_CREATE_KEYS
+              : slack
+                ? SLACK_CREATE_KEYS
+                : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -368,6 +426,57 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         githubWatchSha(command.sha) !== undefined) &&
       GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
       (command.start === "now" || command.start === "includeCurrent")
+    );
+  // An explicit author filter, never broadened: a username only with, and
+  // always with, one user's comments.
+  if (comment || issueComment)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      (issueComment
+        ? isGithubIssueWatchNumber(command.number)
+        : isGithubThreadResolutionPullNumber(command.number)) &&
+      (command.authors === "user"
+        ? isGithubWatchLogin(command.authorLogin)
+        : (command.authors === "all" || command.authors === "bots") &&
+          !("authorLogin" in command)) &&
+      command.start === "now"
+    );
+  // An explicit recipient, never defaulted, and the one start.
+  if (reviewRequest)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      GITHUB_REVIEW_REQUEST_RECIPIENTS.includes(
+        command.recipient as GithubReviewRequestRecipient,
+      ) &&
+      command.start === "includeCurrent"
+    );
+  // includeCurrent only for closed: a reopen needs a closed issue seen first.
+  if (issue)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubIssueWatchNumber(command.number) &&
+      githubIssueWatchStartAllowed(command.event, command.start)
+    );
+  if (resolution)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadResolutionPullNumber(command.number) &&
+      isGithubWatchNumber(command.rootCommentId) &&
+      command.start === "now"
+    );
+  if (thread)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubThreadPullNumber(command.number) &&
+      isGithubWatchNumber(command.rootCommentId) &&
+      command.start === "now"
+    );
+  if (review)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubWatchNumber(command.number) &&
+      GITHUB_REVIEW_WATCH_EVENTS.some((event) => event === command.event) &&
+      command.start === "now"
     );
   if (github)
     return (
@@ -490,7 +599,12 @@ function compileValidator(spec: MessageSpec): Validator {
   };
 }
 
-const LIVE_BODY_KINDS = new Set(["thinking", "toolInput", "toolOutput"]);
+const LIVE_BODY_KINDS = new Set([
+  "thinking",
+  "toolInput",
+  "toolOutput",
+  "toolCardPayload",
+]);
 
 /** A bounded list of well-formed body keys; the handler scopes them to the viewed session. */
 const validateSetLiveBodySubscriptions: Validator = (msg) => {
@@ -1593,6 +1707,9 @@ const REGISTRY = defineRegistry({
   loadArchivedSessions: fields({ requestId: STRING }),
   ping: fields({ id: STRING }),
   clientPresence: fields({ visible: BOOLEAN, focused: BOOLEAN }),
+  userInteraction: fields({}, {}, (msg) =>
+    Object.keys(msg).length === 1 ? null : "Unexpected interaction fields",
+  ),
   resolveObjectLinks: fields({ requestId: STRING, uris: STRING_ARRAY }),
   deleteSession: fields({ id: STRING }, { requestId: STRING }),
   archiveSession: fields(

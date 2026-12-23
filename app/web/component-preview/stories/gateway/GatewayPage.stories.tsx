@@ -27,6 +27,9 @@ const accounts = (
   accounts: state,
   login: idleLogin,
   remove: () => Promise.resolve(),
+  saveCompat: () =>
+    Promise.resolve({ accountId: "openai-compatible-0a1b2c3d4e5f" }),
+  discoverCompat: () => Promise.resolve({ models: 3 }),
 });
 const atlassian = (
   status: GatewayAtlassianProps["status"],

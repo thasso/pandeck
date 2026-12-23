@@ -3,13 +3,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type {
+  PullRequestConversationResponse,
   PullRequestInventoryItem,
   SessionListItem,
   TaskSummary,
   WorktreeRecord,
 } from "@assistant/shared";
 import { PullRequestDetailPage } from "./PullRequestDetailPage.tsx";
-import { loading, ready } from "../../lib/loadState.ts";
+import { loading, ready, type LoadState } from "../../lib/loadState.ts";
+import { pullRequestTurn } from "../../lib/pullRequestInbox.ts";
 import type {
   JoinSource,
   PullRequestJoinSources,
@@ -115,6 +117,7 @@ const COLD: JoinSource<never> = { rows: null, fresh: false };
 function render(
   item: PullRequestInventoryItem,
   joins: Partial<PullRequestJoinSources> = {},
+  conversation: LoadState<PullRequestConversationResponse> = loading(),
 ) {
   act(() =>
     root!.render(
@@ -128,7 +131,7 @@ function render(
           sessions: joins.sessions ?? fresh<SessionListItem>([]),
           tasks: joins.tasks ?? fresh<TaskSummary>([]),
         }}
-        conversation={loading()}
+        conversation={conversation}
         onReloadConversation={() => {}}
         onOpenWorktree={() => {}}
         onOpenSession={() => {}}
@@ -259,6 +262,125 @@ describe("the status block", () => {
     expect(el.textContent).not.toContain("Conflicts with the base branch");
   });
 
+  describe("your review", () => {
+    const head = "b".repeat(40);
+    const changes = {
+      id: "r1",
+      verdict: "changes-requested" as const,
+      submittedAt: Date.parse("2026-10-01T00:00:00Z"),
+      commitSha: "a".repeat(40),
+    };
+
+    it("is unknown when the provider sent no evidence, never not reviewed", () => {
+      const text = render(pr({ headSha: head })).textContent;
+      expect(text).toContain(
+        "Your reviewUnknown — not reported for this pull request",
+      );
+      expect(text).not.toContain("not reviewed");
+    });
+
+    it("states your change request apart from the aggregate, and a moved head", () => {
+      const text = render(
+        pr({
+          headSha: head,
+          review: { changesRequested: true },
+          viewerReview: { login: "me", latest: changes, standing: changes },
+        }),
+      ).textContent;
+      expect(text).toContain("You requested changes · Oct 1 on aaaaaaaaaaaa");
+      expect(text).toContain("Head changed since your review");
+      expect(text).toContain("Changes requested — yours counts here");
+    });
+
+    it("does not settle whose change request it is from a later comment while your verdict is unknown", () => {
+      // You requested changes and then commented; GitHub's opinionated list was
+      // cut before your entry, so only the comment is proven.
+      const comment = { ...changes, id: "r2", verdict: "commented" as const };
+      const text = render(
+        pr({
+          headSha: changes.commitSha,
+          review: { changesRequested: true },
+          viewerReview: {
+            login: "me",
+            latest: comment,
+            incomplete: "truncated",
+          },
+        }),
+      ).textContent;
+      expect(text).not.toContain("by another reviewer");
+      expect(text).toContain("You commented · Oct 1 on aaaaaaaaaaaa");
+      expect(text).toContain(
+        "whether you still request changes or approve is unknown",
+      );
+      expect(text).toContain("ReviewChanges requested");
+    });
+
+    it("attributes the aggregate to another reviewer once you are proven never to have reviewed", () => {
+      const text = render(
+        pr({
+          review: { changesRequested: true },
+          viewerReview: { login: "me", latest: null, standing: null },
+        }),
+      ).textContent;
+      expect(text).toContain("Changes requested by another reviewer");
+    });
+
+    it("leaves your own verdict out of the other reviewers' fact", () => {
+      const approved = { ...changes, verdict: "approved" as const };
+      const conversation: PullRequestConversationResponse = {
+        number: 7,
+        fetchedAt: 0,
+        body: "",
+        timeline: [
+          {
+            kind: "review",
+            verdict: "changes-requested",
+            id: "t1",
+            author: "lee",
+            body: "",
+            createdAt: 1,
+          },
+          {
+            kind: "review",
+            verdict: "approved",
+            id: "t2",
+            author: "me",
+            body: "",
+            createdAt: 2,
+          },
+        ],
+      };
+      const text = render(
+        pr({
+          headSha: approved.commitSha,
+          viewerReview: { login: "me", latest: approved, standing: approved },
+        }),
+        {},
+        ready(conversation),
+      ).textContent;
+      expect(text).toContain("You approved · Oct 1");
+      expect(text).toContain("OthersChanges requested by lee");
+      expect(text).not.toContain("Head changed since your review");
+    });
+  });
+
+  it("counts requested teams the provider would not name", () => {
+    const conversation: PullRequestConversationResponse = {
+      number: 7,
+      fetchedAt: 0,
+      body: "",
+      requestedReviewers: {
+        users: ["ada"],
+        teams: ["core"],
+        unnamedReviewers: 2,
+      },
+    };
+    const text = render(pr(), {}, ready(conversation)).textContent;
+    expect(text).toContain(
+      "Reviewersada, @core, 2 not visible to the token (likely teams)",
+    );
+  });
+
   it("states an unread CI as unknown rather than as a pass", () => {
     expect(render(pr()).textContent).toContain("CI unknown");
   });
@@ -273,5 +395,47 @@ describe("the status block", () => {
       "#7 conflicts with main. Merging is not offered until the branch is updated.",
     );
     expect(render(pr()).textContent).not.toContain("Merging is not offered");
+  });
+});
+
+describe("whose turn", () => {
+  it("leads with the same turn and line the row states", () => {
+    const changes = {
+      id: "r1",
+      verdict: "changes-requested" as const,
+      submittedAt: Date.parse("2026-10-01T00:00:00Z"),
+      commitSha: "a".repeat(40),
+    };
+    const item = pr({
+      mine: false,
+      author: "alex",
+      headSha: "b".repeat(40),
+      review: { changesRequested: true },
+      ci: { state: "failure", total: 3 },
+      viewerReview: { login: "me", latest: changes, standing: changes },
+      followed: { since: 1, reasons: ["reviewed"] },
+    });
+    const line = render(item).querySelector("[data-pull-request-whose-turn]")!;
+    const turn = pullRequestTurn(item);
+    expect(line.getAttribute("data-pull-request-whose-turn")).toBe(turn.group);
+    expect(line.textContent).toBe(
+      "Your turn·Head changed since you requested changesCI failed",
+    );
+  });
+
+  it("states unknown as unknown, under Other", () => {
+    const line = render(
+      pr({ mine: false, followed: { since: 1, reasons: ["reviewed"] } }),
+    ).querySelector("[data-pull-request-whose-turn]")!;
+    expect(line.textContent).toBe("Other·Your review unknown");
+  });
+
+  it("lists every reason it is in your list, which the row no longer badges", () => {
+    const text = render(
+      pr({ mine: true, assignedToMe: true, teamReviewRequests: ["core"] }),
+    ).textContent;
+    expect(text).toContain(
+      "Listed forYou opened itYou are assignedReview requested from your team @core",
+    );
   });
 });
