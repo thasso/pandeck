@@ -395,6 +395,33 @@ describe("the issuer's listing and admission", () => {
     expect(s.fileBudget.reserved).toBeGreaterThan(0);
   });
 
+  test("semantic begin validation identifies the bad file and rule before reservation", async () => {
+    const s = setup();
+    const c = mcpCaller();
+    const result = await s.host.mcpCall(
+      GATEWAY_UPLOAD_BEGIN,
+      {
+        files: [
+          { fileName: "valid.txt", size: 1, sha256: "a".repeat(64) },
+          { fileName: " invalid.txt", size: 1, sha256: "b".repeat(64) },
+        ],
+      },
+      c.caller,
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      code: "tool_error",
+      message: expect.stringContaining(
+        "File 2 fileName must not have leading or trailing whitespace.",
+      ),
+    });
+    expect(result.ok ? "" : result.message).not.toContain("invalid.txt");
+    expect(c.reads()).toBe(0);
+    expect(s.fileBudget.reserved).toBe(0);
+    expect(s.store.transfers.held).toEqual({ uploads: 0, scopes: 0 });
+    expect(s.transfers.addresses).toBe(0);
+  });
+
   test("an answer the edge did not flush discards the upload; a flushed one keeps it", async () => {
     const s = setup();
     const files = {

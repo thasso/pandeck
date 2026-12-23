@@ -10,7 +10,6 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { TransferCaller } from "./descriptor.ts";
 import { createFileBudget, type FileBudget } from "./host.ts";
 import {
-  BEGIN_INVALID,
   BEGIN_RELAY_TOO_OLD,
   BEGIN_UNAVAILABLE,
   canonicalFileName,
@@ -177,31 +176,71 @@ describe("begin", () => {
   });
 
   test.each([
-    ["a padded name", { fileName: " a.txt" }],
-    ["a trailing space", { fileName: "a.txt " }],
-    ["an empty name", { fileName: "" }],
-    ["a blank name", { fileName: "   " }],
-    ["a slash", { fileName: "dir/a.txt" }],
-    ["a backslash", { fileName: "dir\\a.txt" }],
-    ["a control character", { fileName: "a\u0007.txt" }],
-    ["a C1 control character", { fileName: "a\u0085.txt" }],
-    ["a 256-character name", { fileName: "x".repeat(256) }],
-    ["size 0", { size: 0 }],
-    ["a fractional size", { size: 1.5 }],
-    ["size over 100 MiB", { size: 100 * MIB + 1 }],
-    ["an uppercase digest", { sha256: "A".repeat(64) }],
-    ["a short digest", { sha256: "a".repeat(63) }],
-    ["a 256-character mimeType", { mimeType: "m".repeat(256) }],
-  ])("refuses %s before any reservation", (_label, change) => {
+    [
+      "a padded name",
+      { fileName: " a.txt" },
+      "fileName must not have leading or trailing whitespace",
+    ],
+    [
+      "a trailing space",
+      { fileName: "a.txt " },
+      "fileName must not have leading or trailing whitespace",
+    ],
+    ["an empty name", { fileName: "" }, "fileName must be 1-255 characters"],
+    [
+      "a blank name",
+      { fileName: "   " },
+      "fileName must not have leading or trailing whitespace",
+    ],
+    ["a slash", { fileName: "dir/a.txt" }, "fileName must not contain / or \\"],
+    [
+      "a backslash",
+      { fileName: "dir\\a.txt" },
+      "fileName must not contain / or \\",
+    ],
+    [
+      "a control character",
+      { fileName: "a\u0007.txt" },
+      "fileName must not contain control characters",
+    ],
+    [
+      "a C1 control character",
+      { fileName: "a\u0085.txt" },
+      "fileName must not contain control characters",
+    ],
+    [
+      "a 256-character name",
+      { fileName: "x".repeat(256) },
+      "fileName must be 1-255 characters",
+    ],
+    ["size 0", { size: 0 }, "size must be an integer"],
+    ["a fractional size", { size: 1.5 }, "size must be an integer"],
+    ["size over 100 MiB", { size: 100 * MIB + 1 }, "size must be an integer"],
+    [
+      "an uppercase digest",
+      { sha256: "A".repeat(64) },
+      "sha256 must be 64 lowercase hexadecimal characters",
+    ],
+    [
+      "a short digest",
+      { sha256: "a".repeat(63) },
+      "sha256 must be 64 lowercase hexadecimal characters",
+    ],
+    [
+      "a 256-character mimeType",
+      { mimeType: "m".repeat(256) },
+      "mimeType must be a string",
+    ],
+  ])("refuses %s before any reservation", (_label, change, rule) => {
     const s = setup();
     const outcome = s.transfers.begin(
       [{ fileName: "a.txt", size: 10, sha256: "a".repeat(64), ...change }],
       RELAY,
     );
-    expect(outcome).toEqual({
+    expect(outcome).toMatchObject({
       ok: false,
       code: "invalid_params",
-      message: BEGIN_INVALID,
+      message: expect.stringContaining(`File 1 ${rule}`),
     });
     s.empty();
   });
@@ -219,7 +258,11 @@ describe("begin", () => {
       "not a list",
     ]) {
       const outcome = s.transfers.begin(files, RELAY);
-      expect(outcome.ok).toBe(false);
+      expect(outcome).toMatchObject({
+        ok: false,
+        code: "invalid_params",
+        message: expect.stringContaining("Nothing was reserved."),
+      });
       s.empty();
     }
   });

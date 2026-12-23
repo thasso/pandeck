@@ -59,8 +59,8 @@ const BEARER_RE = /^Bearer (pgt_[A-Za-z0-9_-]{43})$/;
 /** How long a refused request keeps its socket after the reply. */
 const REFUSED_GRACE_MS = 1_000;
 
-export const BEGIN_INVALID =
-  "Each file needs a fileName of 1-255 characters with no leading or trailing space, control character, / or \\, a size from 1 byte to 104857600, a lowercase hex sha256 and a mimeType of at most 255 characters; 1-10 files and 104857600 bytes in all. Nothing was reserved.";
+const BEGIN_INVALID =
+  "Files must contain 1-10 entries and total at most 104857600 bytes. Nothing was reserved.";
 export const BEGIN_UNAVAILABLE =
   "Uploading is not available on this connection; nothing was uploaded.";
 export const BEGIN_RELAY_TOO_OLD =
@@ -110,32 +110,68 @@ const isUploadSize = (value: unknown): value is number =>
   (value as number) >= 1 &&
   (value as number) <= UPLOAD_MAX_BYTES;
 
-/** `files` as a valid begin's files (AC1), else undefined. */
-function beginFiles(files: unknown): BeginFile[] | undefined {
+/**
+ * Validate the entire batch before reservation and retain only fixed,
+ * schema-owned diagnostics. Never include a caller-supplied field value.
+ */
+function beginFiles(
+  files: unknown,
+): { files: BeginFile[] } | { error: string } {
   if (
     !Array.isArray(files) ||
     files.length < 1 ||
     files.length > BEGIN_MAX_FILES
   )
-    return undefined;
+    return { error: BEGIN_INVALID };
   const valid: BeginFile[] = [];
   let total = 0;
-  for (const file of files as unknown[]) {
-    if (typeof file !== "object" || file === null) return undefined;
+  for (const [index, file] of files.entries()) {
+    const number = index + 1;
+    if (typeof file !== "object" || file === null)
+      return {
+        error: `File ${number} must be an object. Nothing was reserved.`,
+      };
     const { fileName, size, sha256, mimeType } = file as Record<
       string,
       unknown
     >;
+    if (typeof fileName !== "string")
+      return {
+        error: `File ${number} fileName must be a string. Nothing was reserved.`,
+      };
+    if (fileName.length < 1 || fileName.length > FILE_NAME_MAX)
+      return {
+        error: `File ${number} fileName must be 1-255 characters. Nothing was reserved.`,
+      };
+    if (fileName !== fileName.trim())
+      return {
+        error: `File ${number} fileName must not have leading or trailing whitespace. Nothing was reserved.`,
+      };
+    if (/[\p{Cc}]/u.test(fileName))
+      return {
+        error: `File ${number} fileName must not contain control characters. Nothing was reserved.`,
+      };
+    if (fileName.includes("/") || fileName.includes("\\"))
+      return {
+        error: `File ${number} fileName must not contain / or \\. Nothing was reserved.`,
+      };
+    if (!isUploadSize(size))
+      return {
+        error: `File ${number} size must be an integer from 1 to 104857600 bytes. Nothing was reserved.`,
+      };
+    if (typeof sha256 !== "string" || !SHA256_RE.test(sha256))
+      return {
+        error: `File ${number} sha256 must be 64 lowercase hexadecimal characters. Nothing was reserved.`,
+      };
     if (
-      !canonicalFileName(fileName) ||
-      !isUploadSize(size) ||
-      typeof sha256 !== "string" ||
-      !SHA256_RE.test(sha256) ||
-      (mimeType !== undefined &&
-        (typeof mimeType !== "string" || mimeType.length > MIME_TYPE_MAX))
+      mimeType !== undefined &&
+      (typeof mimeType !== "string" || mimeType.length > MIME_TYPE_MAX)
     )
-      return undefined;
+      return {
+        error: `File ${number} mimeType must be a string of at most 255 characters. Nothing was reserved.`,
+      };
     total += size;
+    if (total > UPLOAD_MAX_BYTES) return { error: BEGIN_INVALID };
     valid.push({
       fileName,
       size,
@@ -143,7 +179,7 @@ function beginFiles(files: unknown): BeginFile[] | undefined {
       ...(mimeType === undefined ? {} : { mimeType }),
     });
   }
-  return total <= UPLOAD_MAX_BYTES ? valid : undefined;
+  return { files: valid };
 }
 
 /** The answered command: the secret on stdin, never curl's argv or the URL. */
@@ -276,9 +312,14 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
     },
 
     begin(files, caller) {
-      const valid = beginFiles(files);
-      if (!valid)
-        return { ok: false, code: "invalid_params", message: BEGIN_INVALID };
+      const validation = beginFiles(files);
+      if ("error" in validation)
+        return {
+          ok: false,
+          code: "invalid_params",
+          message: validation.error,
+        };
+      const valid = validation.files;
       if (!caller)
         return { ok: false, code: "tool_error", message: BEGIN_UNAVAILABLE };
       if (caller.origin === undefined)
