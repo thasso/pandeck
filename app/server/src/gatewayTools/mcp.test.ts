@@ -60,7 +60,7 @@ async function serve(
   // A fake without `mcpNames` admits what it lists.
   const handle = createMcpHandler(
     {
-      mcpList: (filter) => host.mcpList(filter),
+      mcpListing: (filter) => host.mcpList(filter),
       mcpCall: (name, args, caller) => host.mcpCall(name, args, caller),
       mcpNames: () =>
         host.mcpNames?.() ?? host.mcpList(() => true).map((tool) => tool.name),

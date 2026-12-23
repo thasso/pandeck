@@ -1,0 +1,565 @@
+/**
+ * `PUT /mcp-transfer/<id>` (Task-1470 PR1 D3, AC3/AC4) on a real HTTP
+ * server: every redemption refusal, the body's end seal, the single winner,
+ * the done socket and log hygiene. The listener here is a minimal stand-in
+ * for milestone 2's: it dispatches the prefix (and `checkContinue`) to the
+ * handler and dispatches nothing more on a socket a transfer used. Every value
+ * is fake; digests are computed from the `i % 251` fixtures.
+ */
+import { createHash } from "node:crypto";
+import http from "node:http";
+import net from "node:net";
+import { afterEach, describe, expect, test } from "vitest";
+import type { TransferCaller } from "./descriptor.ts";
+import { createFileBudget } from "./host.ts";
+import {
+  MCP_TRANSFER_PREFIX,
+  TRANSFER_TEXT,
+  createMcpTransfers,
+  isTransferSocket,
+  type TransferRoute,
+} from "./mcpTransfers.ts";
+import { createUploadStore, type TransferOwner } from "./uploads.ts";
+
+const MIB = 1024 * 1024;
+const fixture = (size: number, seed = 0) =>
+  Uint8Array.from({ length: size }, (_, i) => (i + seed) % 251);
+const sha = (bytes: Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+
+const open: { close(): unknown }[] = [];
+afterEach(async () => {
+  while (open.length) await open.pop()!.close();
+});
+
+const RELAY_ROUTE: TransferRoute["listener"] = {
+  path: "relay",
+  userId: "user-1",
+  clientId: "client-1",
+};
+
+async function setup(
+  options: {
+    listener?: TransferRoute["listener"];
+    caller?: TransferCaller;
+    exposed?: TransferRoute["exposed"];
+    admits?: () => boolean;
+  } = {},
+) {
+  const fileBudget = createFileBudget();
+  const store = createUploadStore({ fileBudget });
+  const lines: string[] = [];
+  let clock = 1_000_000;
+  const admitted: number[] = [];
+  const others: string[] = [];
+  const transfers = createMcpTransfers({
+    store: store.transfers,
+    admits: options.admits ?? (() => true),
+    log: (line) => lines.push(line),
+    now: () => clock,
+  });
+  const route: TransferRoute = {
+    listener: options.listener ?? RELAY_ROUTE,
+    exposed: options.exposed ?? (() => () => true),
+  };
+  const dispatch = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    // Milestone 2's rule: nothing more is dispatched on a socket a transfer
+    // used. It is left unanswered, never destroyed here: a pipelined request
+    // arrives while the transfer may still run, and the transfer's own
+    // `connection: close` ends the socket after its reply.
+    if (isTransferSocket(req.socket)) return;
+    if (req.url?.startsWith(MCP_TRANSFER_PREFIX))
+      return transfers.handle(req, res, route, {
+        admitLongBody: () => admitted.push(1),
+      });
+    others.push(req.url ?? "");
+    res.end("other");
+  };
+  const server = http.createServer(dispatch);
+  server.on("checkContinue", dispatch);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  open.push({
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  });
+  const port = (server.address() as net.AddressInfo).port;
+  const caller: TransferCaller = options.caller ?? {
+    userId: "user-1",
+    binding: { path: "relay", clientId: "client-1" },
+    origin: `http://127.0.0.1:${port}`,
+  };
+  /** A delivered begin; each file's path, secret and metadata. */
+  const begin = (files: Uint8Array[]) => {
+    const outcome = transfers.begin(
+      files.map((bytes, i) => ({
+        fileName: `f${i}.bin`,
+        size: bytes.byteLength,
+        sha256: sha(bytes),
+      })),
+      caller,
+    );
+    if (!outcome.ok) throw new Error(outcome.message);
+    outcome.delivered(true);
+    return outcome.answer.files.map((file) => ({
+      ...file,
+      path: new URL(file.put.url).pathname,
+      secret: /'(pgt_[^']+)'/.exec(file.put.command)![1]!,
+    }));
+  };
+  const owner: TransferOwner = {
+    userId: caller.userId,
+    binding: caller.binding,
+  };
+  const claimAll = (files: ReturnType<typeof begin>) =>
+    store.transfers.claim(
+      owner,
+      files.map((file) => ({
+        ref: file.sourceUploadRef,
+        fileName: file.fileName,
+        size: file.size,
+        sha256: file.sha256,
+      })),
+    );
+  return {
+    port,
+    fileBudget,
+    store,
+    transfers,
+    lines,
+    admitted,
+    others,
+    begin,
+    claimAll,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+interface Reply {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  text: string;
+}
+
+/** One PUT through `http.request`, as curl would send it. */
+function put(
+  port: number,
+  path: string,
+  body: Uint8Array,
+  headers: Record<string, string> = {},
+  method = "PUT",
+): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method,
+        headers: { "content-length": String(body.byteLength), ...headers },
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            text: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end(Buffer.from(body));
+  });
+}
+
+/** Raw bytes on one socket; everything read until it closes. */
+function raw(
+  port: number,
+  parts: (string | Uint8Array)[],
+  options: { endAfter?: boolean; holdMs?: number } = {},
+): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, "127.0.0.1");
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", () => {});
+    socket.on("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
+    socket.on("connect", () => {
+      for (const part of parts) socket.write(part);
+      if (options.endAfter) socket.end();
+      if (options.holdMs !== undefined)
+        setTimeout(() => socket.destroy(), options.holdMs);
+    });
+  });
+}
+
+const head = (
+  path: string,
+  secret: string,
+  length: number,
+  extra: string[] = [],
+) =>
+  [
+    `PUT ${path} HTTP/1.1`,
+    "Host: 127.0.0.1",
+    `Authorization: Bearer ${secret}`,
+    `Content-Length: ${length}`,
+    ...extra,
+    "",
+    "",
+  ].join("\r\n");
+
+const until = async (check: () => boolean) => {
+  for (let i = 0; i < 200 && !check(); i += 1)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+};
+
+describe("an admitted PUT", () => {
+  test("seals the stream at the body's end; the claim gets exactly the bytes", async () => {
+    const s = await setup();
+    const bytes = fixture(3 * MIB + 5);
+    const [file] = s.begin([bytes]);
+    const reply = await put(s.port, file!.path, bytes, {
+      authorization: `Bearer ${file!.secret}`,
+    });
+    expect(reply).toMatchObject({
+      status: 200,
+      text: TRANSFER_TEXT.received,
+    });
+    expect(reply.headers.connection).toBe("close");
+    expect(reply.headers["cache-control"]).toBe("no-store");
+    expect(s.admitted).toHaveLength(1);
+    const claimed = s.claimAll([file!]);
+    if (!claimed.ok) throw new Error(claimed.message);
+    const got = await claimed.upload.stagedBytes({
+      stagedAttachmentId: file!.sourceUploadRef,
+      size: bytes.byteLength,
+      sha256: sha(bytes),
+    });
+    expect(got.byteLength).toBe(bytes.byteLength);
+    expect(sha(got)).toBe(sha(bytes));
+    claimed.outputSettled();
+    claimed.upload.executionSettled();
+    expect(s.fileBudget.reserved).toBe(0);
+    expect(s.transfers.addresses).toBe(0);
+    expect(s.store.transfers.held).toEqual({ uploads: 0, scopes: 0 });
+    // Only outcome codes: no address id, secret or ref in any line.
+    expect(s.lines).toEqual(["mcp-transfer relay sealed"]);
+  });
+
+  test("a replay after success is refused and changes nothing", async () => {
+    const s = await setup();
+    const bytes = fixture(100);
+    const files = s.begin([bytes, fixture(10, 4)]);
+    const auth = { authorization: `Bearer ${files[0]!.secret}` };
+    expect((await put(s.port, files[0]!.path, bytes, auth)).status).toBe(200);
+    const replay = await put(s.port, files[0]!.path, bytes, auth);
+    expect(replay).toMatchObject({ status: 404, text: TRANSFER_TEXT.invalid });
+    expect(s.lines).toEqual([
+      "mcp-transfer relay received",
+      "mcp-transfer relay taken",
+    ]);
+    // The other stream is still writable and seals the upload.
+    expect(
+      (
+        await put(s.port, files[1]!.path, fixture(10, 4), {
+          authorization: `Bearer ${files[1]!.secret}`,
+        })
+      ).status,
+    ).toBe(200);
+    expect(s.claimAll(files).ok).toBe(true);
+  });
+
+  test("two concurrent takes: one winner, the loser refused untouched", async () => {
+    const s = await setup();
+    const bytes = fixture(64 * 1024);
+    const [file] = s.begin([bytes]);
+    const header = head(file!.path, file!.secret, bytes.byteLength);
+    // Both heads arrive before either body.
+    const first = raw(s.port, [header], { holdMs: 1_000 });
+    const second = raw(s.port, [header], { holdMs: 1_000 });
+    const answers = await Promise.all([first, second]);
+    const refused = answers.filter((text) => text.startsWith("HTTP/1.1 404"));
+    expect(refused).toHaveLength(1);
+    expect(s.admitted).toHaveLength(1);
+    expect(s.lines).toContain("mcp-transfer relay taken");
+  });
+
+  test("a pipelined second request on the transfer's socket is never dispatched", async () => {
+    const s = await setup();
+    const bytes = fixture(1000);
+    const [file] = s.begin([bytes]);
+    const text = await raw(s.port, [
+      Buffer.concat([
+        Buffer.from(head(file!.path, file!.secret, bytes.byteLength)),
+        Buffer.from(bytes),
+        Buffer.from("GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+      ]),
+    ]);
+    expect(text.startsWith("HTTP/1.1 200")).toBe(true);
+    expect(text.match(/HTTP\/1\.1 /g)).toHaveLength(1);
+    expect(s.others).toEqual([]);
+    expect(s.claimAll([file!]).ok).toBe(true);
+  });
+
+  test("Expect: 100-continue gets its continue only after admission", async () => {
+    const s = await setup();
+    const bytes = fixture(2 * MIB);
+    const [file] = s.begin([bytes]);
+    const reply = await put(s.port, file!.path, bytes, {
+      authorization: `Bearer ${file!.secret}`,
+      expect: "100-continue",
+    });
+    expect(reply.status).toBe(200);
+    const refused = await raw(s.port, [
+      head(file!.path, "pgt_" + "A".repeat(43), 50 * MIB, [
+        "Expect: 100-continue",
+      ]),
+    ]);
+    expect(refused).not.toContain("100 Continue");
+    expect(refused.startsWith("HTTP/1.1 404")).toBe(true);
+  });
+});
+
+describe("a body that does not complete", () => {
+  test("a short body discards the whole upload", async () => {
+    const s = await setup();
+    const files = [fixture(1000), fixture(10, 2)];
+    const [file] = s.begin(files);
+    await raw(
+      s.port,
+      [
+        head(file!.path, file!.secret, 1000),
+        Buffer.from(files[0]!.subarray(0, 600)),
+      ],
+      { endAfter: true },
+    );
+    await until(() => s.fileBudget.reserved === 0);
+    expect(s.fileBudget.reserved).toBe(0);
+    expect(s.transfers.addresses).toBe(0);
+    expect(s.lines).toEqual(["mcp-transfer relay aborted"]);
+  });
+
+  test("a digest off by one byte is refused and discards the upload", async () => {
+    const s = await setup();
+    const bytes = fixture(5000);
+    const [file] = s.begin([bytes]);
+    const changed = bytes.slice();
+    changed[4999] = (changed[4999]! + 1) % 256;
+    const reply = await put(s.port, file!.path, changed, {
+      authorization: `Bearer ${file!.secret}`,
+    });
+    expect(reply).toMatchObject({ status: 422, text: TRANSFER_TEXT.mismatch });
+    expect(s.fileBudget.reserved).toBe(0);
+    expect(s.transfers.addresses).toBe(0);
+  });
+});
+
+describe("refusals before the take: nothing read, nothing consumed", () => {
+  test.each([
+    [
+      "a query",
+      (path: string, secret: string) =>
+        put(s0.port, `${path}?x=1`, fixture(10), auth(secret)),
+      400,
+      "query",
+    ],
+    [
+      "GET",
+      (path: string, secret: string) =>
+        put(s0.port, path, new Uint8Array(0), auth(secret), "GET"),
+      405,
+      "method",
+    ],
+    [
+      "an Origin",
+      (path: string, secret: string) =>
+        put(s0.port, path, fixture(10), {
+          ...auth(secret),
+          origin: "https://x.test",
+        }),
+      403,
+      "origin",
+    ],
+    [
+      "no Authorization",
+      (path: string) => put(s0.port, path, fixture(10)),
+      401,
+      "authorization",
+    ],
+    [
+      "a Basic Authorization",
+      (path: string, secret: string) =>
+        put(s0.port, path, fixture(10), { authorization: `Basic ${secret}` }),
+      401,
+      "authorization",
+    ],
+    [
+      "two Authorization headers",
+      (path: string, secret: string) =>
+        raw(s0.port, [
+          head(path, secret, 10, [`Authorization: Bearer ${secret}`]),
+        ]).then((text) => ({ status: Number(text.slice(9, 12)) })),
+      401,
+      "authorization",
+    ],
+    [
+      "an unknown id",
+      (_path: string, secret: string) =>
+        put(
+          s0.port,
+          `${MCP_TRANSFER_PREFIX}${"0".repeat(32)}`,
+          fixture(10),
+          auth(secret),
+        ),
+      404,
+      "unknown",
+    ],
+    [
+      "a wrong secret",
+      (path: string) =>
+        put(s0.port, path, fixture(10), auth(`pgt_${"B".repeat(43)}`)),
+      404,
+      "secret",
+    ],
+    [
+      "a length other than the declared size",
+      (path: string, secret: string) =>
+        put(s0.port, path, fixture(11), auth(secret)),
+      400,
+      "length",
+    ],
+    [
+      "a chunked body",
+      (path: string, secret: string) =>
+        raw(s0.port, [
+          [
+            `PUT ${path} HTTP/1.1`,
+            "Host: 127.0.0.1",
+            `Authorization: Bearer ${secret}`,
+            "Transfer-Encoding: chunked",
+            "",
+            "a",
+            "0123456789",
+            "0",
+            "",
+            "",
+          ].join("\r\n"),
+        ]).then((text) => ({ status: Number(text.slice(9, 12)) })),
+      400,
+      "length",
+    ],
+  ])("%s", async (_label, send, status, word) => {
+    s0 = await setup();
+    const bytes = fixture(10);
+    const [file] = s0.begin([bytes]);
+    const reply = await send(file!.path, file!.secret);
+    expect(reply.status).toBe(status);
+    expect(s0.lines).toEqual([`mcp-transfer relay ${word}`]);
+    expect(s0.admitted).toEqual([]);
+    // The address still stands: the right request then succeeds.
+    expect(
+      (await put(s0.port, file!.path, bytes, auth(file!.secret))).status,
+    ).toBe(200);
+    for (const line of s0.lines) {
+      expect(line).not.toContain(file!.secret);
+      expect(line).not.toContain(file!.path.slice(MCP_TRANSFER_PREFIX.length));
+    }
+  });
+
+  test("an expired address is refused", async () => {
+    const s = await setup();
+    const bytes = fixture(10);
+    const [file] = s.begin([bytes]);
+    s.advance(120_001);
+    const reply = await put(s.port, file!.path, bytes, auth(file!.secret));
+    expect(reply).toMatchObject({ status: 404, text: TRANSFER_TEXT.invalid });
+    expect(s.lines).toEqual(["mcp-transfer relay unknown"]);
+  });
+
+  test.each([
+    [
+      "another relay client",
+      { path: "relay", userId: "user-1", clientId: "client-2" } as const,
+    ],
+    [
+      "another user on the same client id",
+      { path: "relay", userId: "user-2", clientId: "client-1" } as const,
+    ],
+    ["the page, for a relay address", { path: "direct" } as const],
+  ])("%s is refused as a binding mismatch", async (_label, listener) => {
+    const s = await setup({ listener });
+    const bytes = fixture(10);
+    const [file] = s.begin([bytes]);
+    const reply = await put(s.port, file!.path, bytes, auth(file!.secret));
+    expect(reply).toMatchObject({ status: 404, text: TRANSFER_TEXT.invalid });
+    expect(s.lines).toEqual(
+      ["mcp-transfer relay binding"].map((line) =>
+        listener.path === "direct" ? "mcp-transfer direct binding" : line,
+      ),
+    );
+    expect(s.fileBudget.reserved).toBeGreaterThan(0);
+  });
+
+  test("a relay listener is refused for a direct address; the page accepts it", async () => {
+    const direct: TransferCaller = {
+      userId: "user-1",
+      binding: { path: "direct", grantId: "g1" },
+      origin: "https://gateway.test",
+    };
+    let s = await setup({ caller: direct });
+    let [file] = s.begin([fixture(10)]);
+    let path = new URL(file!.put.url).pathname;
+    expect(
+      (await put(s.port, path, fixture(10), auth(file!.secret))).status,
+    ).toBe(404);
+    const seen: TransferOwner[] = [];
+    s = await setup({
+      caller: direct,
+      listener: { path: "direct" },
+      exposed: (owner) => {
+        seen.push(owner);
+        return () => true;
+      },
+    });
+    [file] = s.begin([fixture(10)]);
+    path = new URL(file!.put.url).pathname;
+    expect(file!.put.url.startsWith("https://gateway.test/mcp-transfer/")).toBe(
+      true,
+    );
+    expect(
+      (await put(s.port, path, fixture(10), auth(file!.secret))).status,
+    ).toBe(200);
+    // The grant comes from the address record, not the request.
+    expect(seen).toEqual([
+      { userId: "user-1", binding: { path: "direct", grantId: "g1" } },
+    ]);
+  });
+
+  test("an upload tool no longer admitted, or a caller gone, is refused as off", async () => {
+    let admitted = true;
+    const s = await setup({ admits: () => admitted });
+    const bytes = fixture(10);
+    const [file] = s.begin([bytes]);
+    admitted = false;
+    const reply = await put(s.port, file!.path, bytes, auth(file!.secret));
+    expect(reply).toMatchObject({ status: 403, text: TRANSFER_TEXT.off });
+    const gone = await setup({ exposed: () => undefined });
+    const [other] = gone.begin([bytes]);
+    expect(
+      (await put(gone.port, other!.path, bytes, auth(other!.secret))).status,
+    ).toBe(403);
+    expect(gone.lines).toEqual(["mcp-transfer relay off"]);
+  });
+});
+
+let s0: Awaited<ReturnType<typeof setup>>;
+const auth = (secret: string) => ({ authorization: `Bearer ${secret}` });

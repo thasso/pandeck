@@ -60,10 +60,12 @@ test("both listings drop what the predicate turns off; mcpNames stays the whole 
   const mcp = host.mcpList((name) => !OFF.includes(name)).map((t) => t.name);
   assert.equal(mcp.includes("slack_search"), false);
   assert.equal(mcp.includes("jira_mutate_issue"), false);
-  assert.deepEqual(
-    host.mcpNames(),
-    host.mcpList(() => true).map((tool) => tool.name),
-  );
+  // The admission is the policy's whole view plus the upload issuer, which
+  // the policy never sees (Task-1470 D5).
+  assert.deepEqual(host.mcpNames(), [
+    ...host.mcpList(() => true).map((tool) => tool.name),
+    "gateway_upload_begin",
+  ]);
   assert.ok(host.mcpNames().includes("slack_search"));
 });
 

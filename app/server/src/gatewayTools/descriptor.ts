@@ -22,7 +22,12 @@ import { raceAbort as raceRequestAbort } from "../httpRetry.ts";
 import type { GithubAccess } from "./github.ts";
 import type { GoogleAccessView } from "./google.ts";
 import type { SlackAccessView } from "./slack.ts";
-import type { AttachedUpload, UploadEntry } from "./uploads.ts";
+import type {
+  AttachedUpload,
+  TransferBinding,
+  TransferEntry,
+  UploadEntry,
+} from "./uploads.ts";
 import type {
   ApplyAnswer,
   ApplyRequest,
@@ -196,6 +201,61 @@ export interface ToolContext<C> {
    * (Task-1441 P7b, v09 U1); set exactly when `maxFileBytes` is.
    */
   maxFileCap?: number;
+  /**
+   * The `/mcp` upload this call claimed (Task-1470 D8), set only by the host
+   * for a tool with `uploadRefs` whose items name refs; absent, an upload
+   * item must be refused.
+   */
+  transfer?: ClaimedTransfer;
+}
+
+/** A claimed `/mcp` upload as the tool's `execute` sees it (D8). */
+export interface ClaimedTransfer {
+  /** Each ref's begin metadata: `fileName` is the destination name. */
+  entries: ReadonlyMap<string, TransferEntry>;
+  /**
+   * The sealed bytes of one ref, rechecked: `stagedAttachmentId` is the
+   * ref. Throws `UPLOAD_MISMATCH` (a defect) before any write for it.
+   */
+  stagedBytes: AttachedUpload["stagedBytes"];
+  /** The items' total bytes, as the deadline counted them. */
+  work: number;
+}
+
+/** One write item as a tool's `uploadRefs` classifies it (D7). */
+export type UploadRefItem =
+  | { kind: "none" }
+  | { kind: "invalid" }
+  | {
+      kind: "ref";
+      ref: string;
+      fileName: string;
+      size: number;
+      sha256: string;
+    };
+
+/**
+ * A tool's `/mcp` uploads (Task-1470 D7, T1/T2): which items carry a
+ * `sourceUploadRef`, judged per item and never by an operation name in the
+ * host, and the `/mcp` schema that lists AND runs the tool there. The client
+ * link keeps `inputSchema` and never consults this.
+ */
+export interface UploadRefsSpec {
+  /** The call's write items, from params that passed `mcpInputSchema`. */
+  items(params: Record<string, unknown>): readonly unknown[];
+  classify(item: unknown): UploadRefItem;
+  mcpInputSchema: ObjectSchema;
+}
+
+/**
+ * The caller's transfer identity on `/mcp` (Task-1470 D3/D4), set by the
+ * gateway: the user, the binding the addresses are tied to, and the origin
+ * their URLs use. `origin` is absent on a relay too old to report its port.
+ */
+export interface TransferCaller {
+  userId: string;
+  binding: TransferBinding;
+  origin?: string;
 }
 
 /**
@@ -290,6 +350,8 @@ interface ToolDescriptorBase {
    * hosts itself. Never with `clientOnly`, `file` or `phases`.
    */
   mcpOnly?: true;
+  /** Takes `/mcp` uploads by `sourceUploadRef` (Task-1470 D7). */
+  uploadRefs?: UploadRefsSpec;
 }
 
 /** A tool run with the user's Atlassian credential. */
@@ -392,6 +454,35 @@ export type GoogleToolDescriptor = ToolDescriptorBase & {
   phases?: TwoPhaseTool<GoogleAccessView>;
 };
 
+/** What a credential-free gateway tool runs with (Task-1470 D5). */
+interface GatewayToolContext extends Omit<
+  ToolContext<never>,
+  "credential" | "transfer"
+> {
+  /** The caller's transfer identity; absent where the gateway gave none. */
+  transferCaller?: TransferCaller;
+  /**
+   * Registers `fn` to learn, once, whether this call's successful answer was
+   * flushed by the edge (`true`) or never will be (`false`).
+   */
+  onDelivered(fn: (flushed: boolean) => void): void;
+}
+
+/**
+ * A credential-free `/mcp` issuer (Task-1470 D5, `gateway_upload_begin`):
+ * `mcpOnly`, outside the tool exposure policy's catalog, switches and grant
+ * scopes, and listed and admitted only while some `uploadRefs` tool passes
+ * the caller's `exposed`.
+ */
+export type GatewayToolDescriptor = ToolDescriptorBase & {
+  integration: "gateway";
+  mcpOnly: true;
+  execute(
+    params: Record<string, unknown>,
+    ctx: GatewayToolContext,
+  ): Promise<unknown>;
+};
+
 /**
  * One edge tool. `integration` selects the credential its `execute` gets, so
  * the host's dispatch is typed per integration without casts.
@@ -400,7 +491,8 @@ export type ToolDescriptor =
   | AtlassianToolDescriptor
   | SlackToolDescriptor
   | GithubToolDescriptor
-  | GoogleToolDescriptor;
+  | GoogleToolDescriptor
+  | GatewayToolDescriptor;
 
 /**
  * A failure whose fixed, edge-owned text the caller sees; `invalid_params`

@@ -27,6 +27,30 @@
  *   exactly once, when the apply's execution and its answer's output have
  *   both settled (P7a H1's two holds).
  *
+ * **`/mcp` transfers** (Task-1470 D6, `mcpTransfers.ts`) use the same budget
+ * and bytes through `store.transfers`, in an *unconnected* scope keyed by the
+ * gateway user and the begin's binding (a relay client, or a direct grant):
+ *
+ * - `open` (one reservation per `gateway_upload_begin`) names each stream by
+ *   its `sourceUploadRef` with the destination `fileName`, `size`, `sha256`
+ *   and an unverified `mimeType` hint. Its answer's `delivered(false)`
+ *   (an answer the edge never flushed) discards the upload at once.
+ * - Each stream must be `take`n (its address redeemed, one winner) within
+ *   `MCP_TRANSFER_START_MS` of the open, hard and per stream: a miss
+ *   discards the whole upload, even while another stream is progressing.
+ *   Idle `MCP_TRANSFER_IDLE_MS`, sliding from the open, each put and each
+ *   finish; `UPLOAD_MAX_UNATTACHED_MS` in all.
+ * - An HTTP-fed stream completes only at `finish` (the body's end), with
+ *   exactly `size` bytes and the declared digest; its last put never seals
+ *   it. A writer's `abort` discards the upload.
+ * - `claim` resolves refs only in the caller's own scope. Unknown, foreign,
+ *   mixed, still receiving or attached refs are refused touching nothing; on
+ *   the one owned, unattached, sealed upload every stream must be named
+ *   exactly once with its begin metadata, else that upload is discarded.
+ *   Claimed, it is attached and released by the same two holds.
+ * - Every terminal path frees the budget, the upload's ids and refs, its
+ *   empty scope, and calls the open's `onGone` (the addresses' cleanup).
+ *
  * Every refusal is a fixed text: no id, name, size or byte reaches one, and
  * nothing here logs.
  */
@@ -48,7 +72,11 @@ export const UPLOAD_IDLE_MS = 60_000;
 /** An unattached upload this long after its open is discarded. */
 export const UPLOAD_MAX_UNATTACHED_MS = 600_000;
 /** The upload apply's deadline ceiling (v02 AC9). */
-const UPLOAD_APPLY_MAX_MS = 145_000;
+export const UPLOAD_APPLY_MAX_MS = 145_000;
+/** A `/mcp` transfer stream not taken this long after its open: discarded. */
+export const MCP_TRANSFER_START_MS = 120_000;
+/** A `/mcp` transfer with no progress for this long: discarded (sliding). */
+export const MCP_TRANSFER_IDLE_MS = 120_000;
 /** Ids remembered per connection as expired, to answer `UPLOAD_EXPIRED`. */
 const EXPIRED_REMEMBERED = 16;
 
@@ -66,6 +94,18 @@ export const UPLOAD_INVALID =
 /** A put or release naming an upload an apply already took. */
 export const UPLOAD_IN_USE =
   "This upload is already being applied; nothing was changed.";
+/** A claim naming refs the caller's scope does not hold sealed and free. */
+export const TRANSFER_UNKNOWN =
+  "The gateway holds no finished upload for these sourceUploadRef values; nothing was written. They may have expired or been used: start again with gateway_upload_begin.";
+/** A claim whose refs belong to more than one begin. */
+export const TRANSFER_MIXED =
+  "These sourceUploadRef values come from different gateway_upload_begin calls; nothing was written. Name every ref of exactly one begin in one call.";
+/** A claim while a stream is still arriving. */
+export const TRANSFER_RECEIVING =
+  "The gateway is still receiving a file of this upload; nothing was written. Wait until every upload command has finished, then call again.";
+/** A claim whose refs or metadata do not match the sealed upload. */
+export const TRANSFER_MISMATCH =
+  "The files named do not match the upload: name every sourceUploadRef of the begin exactly once, with its fileName, size and sha256. The gateway discarded the upload and nothing was written.";
 
 /**
  * The edge's upload apply deadline (v08 N1, v09 P3): the tool's own write
@@ -161,8 +201,94 @@ export interface UploadScope {
   consume(uploadId: string, items: readonly unknown[]): UploadConsumed;
 }
 
+/** Whom a `/mcp` transfer belongs to: the begin's binding (Task-1470 D3). */
+export type TransferBinding =
+  { path: "relay"; clientId: string } | { path: "direct"; grantId: string };
+
+export interface TransferOwner {
+  userId: string;
+  binding: TransferBinding;
+}
+
+/** One stream a `gateway_upload_begin` declares, keyed by its ref. */
+export interface TransferStreamSpec {
+  ref: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  mimeType?: string;
+}
+
+/** A claimed ref's begin metadata; `mimeType` is the unverified hint. */
+export interface TransferEntry {
+  fileName: string;
+  size: number;
+  sha256: string;
+  mimeType?: string;
+}
+
+/** One claim item: a ref and the metadata the write repeats. */
+export interface TransferClaimItem {
+  ref: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+}
+
+type TransferOpenAnswer =
+  { ok: true; uploadId: string; delivered(flushed: boolean): void } | Refusal;
+
+/** The one winner's writer of a taken stream (`take`). */
+interface TransferWriter {
+  /** Copied before this returns; at most `UPLOAD_CHUNK_MAX_BYTES`. */
+  put(chunk: Uint8Array): { ok: true } | Refusal;
+  /** The body ended: exactly `size` bytes and the digest, or discarded. */
+  finish(): { ok: true; sealed: boolean } | Refusal;
+  /** The body failed: the upload is discarded. */
+  abort(): void;
+}
+
+/** `claim`'s outcome; `outputSettled` registers at once, whatever it is. */
+type TransferClaim =
+  | {
+      ok: true;
+      upload: AttachedUpload;
+      entries: ReadonlyMap<string, TransferEntry>;
+      outputSettled: () => void;
+    }
+  | {
+      ok: false;
+      code: "tool_error" | "invalid_params";
+      message: string;
+      outputSettled: () => void;
+    };
+
+/** The `/mcp` transfers' side of the store (Task-1470 D6). */
+export interface TransferStore {
+  /** One reservation; `onGone` runs once, on whichever terminal path. */
+  open(
+    owner: TransferOwner,
+    streams: readonly TransferStreamSpec[],
+    onGone: () => void,
+  ): TransferOpenAnswer;
+  /**
+   * The atomic take of one untaken stream of a receiving upload, before any
+   * body byte: one winner gets the writer; every other call nothing, and
+   * changes nothing.
+   */
+  take(uploadId: string, ref: string): TransferWriter | undefined;
+  /** The host's synchronous claim for one `/mcp` call (D8 step 5). */
+  claim(
+    owner: TransferOwner,
+    items: readonly TransferClaimItem[],
+  ): TransferClaim;
+  /** The live transfer uploads and scopes; diagnostics and tests. */
+  readonly held: { uploads: number; scopes: number };
+}
+
 export interface UploadStore {
   scope(userId: string): UploadScope;
+  transfers: TransferStore;
 }
 
 interface Stream {
@@ -172,6 +298,15 @@ interface Stream {
   buffer: Uint8Array | undefined;
   hash: Hash | undefined;
   complete: boolean;
+}
+
+/** A `/mcp` transfer stream: HTTP-fed, sealed only by `finish`. */
+interface TransferStream extends Stream {
+  fileName: string;
+  mimeType: string | undefined;
+  taken: boolean;
+  /** The hard start window, until `take`. */
+  start: ReturnType<typeof setTimeout> | undefined;
 }
 
 type UploadState = "receiving" | "sealed" | "attached" | "gone";
@@ -190,6 +325,9 @@ interface StoreOptions {
   fileBudget: FileBudget;
   idleMs?: number;
   maxUnattachedMs?: number;
+  /** Test seams for `/mcp` transfers' start and idle bounds. */
+  transferStartMs?: number;
+  transferIdleMs?: number;
 }
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -315,6 +453,330 @@ export function probeUploadAllocations(): {
   };
 }
 
+/**
+ * Appends `parts` (`length` bytes in all) at the stream's received offset:
+ * slice by slice, straight into place, the put's only copy (F004a), hashed
+ * as it goes. The caller has checked the offset and the bounds.
+ */
+function copyIn(
+  stream: Stream,
+  parts: readonly Uint8Array[],
+  length: number,
+): void {
+  stream.buffer ??= allocateStream(stream.size);
+  stream.hash ??= createHash("sha256");
+  let at = stream.received;
+  for (const part of parts) {
+    stream.buffer.set(part, at);
+    stream.hash.update(part);
+    at += part.byteLength;
+  }
+  stream.received += length;
+}
+
+/**
+ * The attached upload's view for the apply that took it: sealed bytes
+ * rechecked for length and digest, and the execution hold.
+ */
+function attachedView(
+  upload: Upload,
+  executionSettled: () => void,
+): AttachedUpload {
+  return {
+    work: upload.work,
+    async stagedBytes(attachment) {
+      const stream =
+        typeof attachment.stagedAttachmentId === "string"
+          ? upload.streams.get(attachment.stagedAttachmentId)
+          : undefined;
+      const bytes = stream?.complete ? stream.buffer : undefined;
+      if (
+        !stream ||
+        !bytes ||
+        bytes.byteLength !== stream.size ||
+        attachment.size !== stream.size ||
+        attachment.sha256 !== stream.sha256 ||
+        createHash("sha256").update(bytes).digest("hex") !== stream.sha256
+      )
+        throw new UploadMismatchError();
+      return bytes;
+    },
+    executionSettled,
+  };
+}
+
+/** `owner` as its scope's map key: one scope per user and binding. */
+function ownerKey(owner: TransferOwner): string {
+  const { binding } = owner;
+  const bound =
+    binding.path === "relay"
+      ? `relay\u0000${binding.clientId}`
+      : `direct\u0000${binding.grantId}`;
+  return `${owner.userId}\u0000${bound}`;
+}
+
+interface TransferUpload extends Upload {
+  id: string;
+  streams: Map<string, TransferStream>;
+  key: string;
+  onGone: () => void;
+}
+
+/** Whether `streams` is a valid begin's open (Task-1470 AC1). */
+function validTransferOpen(streams: readonly TransferStreamSpec[]): boolean {
+  if (streams.length < 1 || streams.length > UPLOAD_MAX_STREAMS) return false;
+  const refs = new Set<string>();
+  let total = 0;
+  for (const stream of streams) {
+    if (typeof stream.ref !== "string" || refs.has(stream.ref)) return false;
+    refs.add(stream.ref);
+    if (
+      !isSize(stream.size) ||
+      !SHA256_RE.test(stream.sha256) ||
+      typeof stream.fileName !== "string"
+    )
+      return false;
+    total += stream.size;
+  }
+  return total <= UPLOAD_MAX_BYTES;
+}
+
+function createTransferStore(context: {
+  fileBudget: FileBudget;
+  drop: (upload: Upload) => void;
+  startMs: number;
+  idleMs: number;
+  maxUnattachedMs: number;
+}): TransferStore {
+  const { fileBudget, drop, startMs, idleMs, maxUnattachedMs } = context;
+  /** Each scope's refs, by owner key; a scope exists only while non-empty. */
+  const scopes = new Map<string, Map<string, TransferUpload>>();
+  const byId = new Map<string, TransferUpload>();
+
+  /**
+   * Remove the upload's ids, refs and empty scope, drop its bytes and
+   * timers, and run its `onGone`. The caller decides when the budget goes.
+   */
+  const forget = (id: string, upload: TransferUpload): void => {
+    byId.delete(id);
+    const scope = scopes.get(upload.key);
+    if (scope) {
+      for (const ref of upload.streams.keys()) scope.delete(ref);
+      if (scope.size === 0) scopes.delete(upload.key);
+    }
+    drop(upload);
+    upload.onGone();
+  };
+
+  /** Discard an unattached upload now, budget included. */
+  const discard = (id: string, upload: TransferUpload): void => {
+    if (upload.state !== "receiving" && upload.state !== "sealed") return;
+    forget(id, upload);
+    upload.release();
+  };
+
+  const touch = (id: string, upload: TransferUpload): void => {
+    clearTimeout(upload.idle);
+    upload.idle = setTimeout(() => discard(id, upload), idleMs);
+    upload.idle.unref?.();
+  };
+
+  return {
+    get held() {
+      return { uploads: byId.size, scopes: scopes.size };
+    },
+
+    open(owner, specs, onGone) {
+      if (!validTransferOpen(specs)) return refusal(UPLOAD_INVALID);
+      const work = specs.reduce((sum, spec) => sum + spec.size, 0);
+      const release = fileBudget.reserve(2 * work + UPLOAD_RESERVE_OVERHEAD);
+      if (!release) return refusal(UPLOAD_BUSY);
+      const id = `upl-${randomBytes(16).toString("hex")}`;
+      const key = ownerKey(owner);
+      const upload: TransferUpload = {
+        state: "receiving",
+        work,
+        streams: new Map(),
+        release,
+        idle: undefined,
+        absolute: undefined,
+        id,
+        key,
+        onGone,
+      };
+      for (const spec of specs) {
+        const stream: TransferStream = {
+          size: spec.size,
+          sha256: spec.sha256,
+          received: 0,
+          buffer: undefined,
+          hash: undefined,
+          complete: false,
+          fileName: spec.fileName,
+          mimeType: spec.mimeType,
+          taken: false,
+          start: undefined,
+        };
+        // Hard and per stream: a miss discards the whole upload (AC9).
+        stream.start = setTimeout(() => discard(id, upload), startMs);
+        stream.start.unref?.();
+        upload.streams.set(spec.ref, stream);
+      }
+      byId.set(id, upload);
+      const scope = scopes.get(key) ?? new Map<string, TransferUpload>();
+      for (const ref of upload.streams.keys()) scope.set(ref, upload);
+      scopes.set(key, scope);
+      touch(id, upload);
+      upload.absolute = setTimeout(() => discard(id, upload), maxUnattachedMs);
+      upload.absolute.unref?.();
+      return {
+        ok: true,
+        uploadId: id,
+        delivered(flushed) {
+          if (!flushed) discard(id, upload);
+        },
+      };
+    },
+
+    take(uploadId, ref) {
+      const upload = byId.get(uploadId);
+      const stream =
+        upload?.state === "receiving" ? upload.streams.get(ref) : undefined;
+      if (!upload || !stream || stream.taken) return undefined;
+      stream.taken = true;
+      clearTimeout(stream.start);
+      stream.start = undefined;
+      touch(uploadId, upload);
+      const live = () =>
+        upload.state === "receiving" && byId.get(uploadId) === upload;
+      let done = false;
+      return {
+        put(chunk) {
+          if (
+            done ||
+            !live() ||
+            chunk.byteLength < 1 ||
+            chunk.byteLength > UPLOAD_CHUNK_MAX_BYTES ||
+            stream.received + chunk.byteLength > stream.size
+          ) {
+            done = true;
+            discard(uploadId, upload);
+            return refusal(UPLOAD_INVALID);
+          }
+          copyIn(stream, [chunk], chunk.byteLength);
+          touch(uploadId, upload);
+          return { ok: true };
+        },
+        finish() {
+          if (done || !live() || stream.received !== stream.size) {
+            done = true;
+            discard(uploadId, upload);
+            return refusal(UPLOAD_INVALID);
+          }
+          done = true;
+          // A zero-length stream never reaches here: size is at least 1.
+          const digest = stream.hash?.digest("hex");
+          stream.hash = undefined;
+          if (digest !== stream.sha256) {
+            discard(uploadId, upload);
+            return refusal(UPLOAD_MISMATCH);
+          }
+          stream.complete = true;
+          const sealed = [...upload.streams.values()].every(
+            (each) => each.complete,
+          );
+          if (sealed) upload.state = "sealed";
+          touch(uploadId, upload);
+          return { ok: true, sealed };
+        },
+        abort() {
+          if (done) return;
+          done = true;
+          if (live()) discard(uploadId, upload);
+        },
+      };
+    },
+
+    claim(owner, items) {
+      const nothing = () => {};
+      const refused = (
+        message: string,
+        code: "tool_error" | "invalid_params" = "tool_error",
+        outputSettled: () => void = nothing,
+      ): TransferClaim => ({ ok: false, code, message, outputSettled });
+      const scope = scopes.get(ownerKey(owner));
+      // Resolution first, touching nothing: each ref in the caller's scope.
+      let upload: TransferUpload | undefined;
+      for (const item of items) {
+        const found = scope?.get(item.ref);
+        if (!found) return refused(TRANSFER_UNKNOWN);
+        if (upload && found !== upload) return refused(TRANSFER_MIXED);
+        upload = found;
+      }
+      if (!upload || upload.state === "attached" || upload.state === "gone")
+        return refused(TRANSFER_UNKNOWN);
+      if (upload.state === "receiving") return refused(TRANSFER_RECEIVING);
+      const { id } = upload;
+      // The owned, unattached, sealed upload: every stream exactly once,
+      // with its begin metadata, else that upload is discarded.
+      const named = new Set<string>();
+      let matches = items.length === upload.streams.size;
+      for (const item of items) {
+        const stream = upload.streams.get(item.ref);
+        if (
+          !stream?.complete ||
+          named.has(item.ref) ||
+          item.fileName !== stream.fileName ||
+          item.size !== stream.size ||
+          item.sha256 !== stream.sha256
+        )
+          matches = false;
+        named.add(item.ref);
+      }
+      if (!matches) {
+        // The bytes and ids go now, the reservation once the refusal's output
+        // has settled (as `consume`).
+        forget(id, upload);
+        return refused(TRANSFER_MISMATCH, "invalid_params", upload.release);
+      }
+      upload.state = "attached";
+      clearTimeout(upload.idle);
+      clearTimeout(upload.absolute);
+      upload.idle = undefined;
+      upload.absolute = undefined;
+      const entries = new Map<string, TransferEntry>();
+      for (const [ref, stream] of upload.streams)
+        entries.set(ref, {
+          fileName: stream.fileName,
+          size: stream.size,
+          sha256: stream.sha256,
+          ...(stream.mimeType === undefined
+            ? {}
+            : { mimeType: stream.mimeType }),
+        });
+      let execution = false;
+      let output = false;
+      const settle = () => {
+        if (!execution || !output || upload.state === "gone") return;
+        forget(id, upload);
+        upload.release();
+      };
+      return {
+        ok: true,
+        upload: attachedView(upload, () => {
+          execution = true;
+          settle();
+        }),
+        entries,
+        outputSettled() {
+          output = true;
+          settle();
+        },
+      };
+    },
+  };
+}
+
 export function createUploadStore(options: StoreOptions): UploadStore {
   const idleMs = options.idleMs ?? UPLOAD_IDLE_MS;
   const maxUnattachedMs = options.maxUnattachedMs ?? UPLOAD_MAX_UNATTACHED_MS;
@@ -330,11 +792,22 @@ export function createUploadStore(options: StoreOptions): UploadStore {
     for (const stream of upload.streams.values()) {
       stream.buffer = undefined;
       stream.hash = undefined;
+      if ("start" in stream) {
+        clearTimeout((stream as TransferStream).start);
+        (stream as TransferStream).start = undefined;
+      }
     }
     upload.streams.clear();
   };
 
   return {
+    transfers: createTransferStore({
+      fileBudget,
+      drop,
+      startMs: options.transferStartMs ?? MCP_TRANSFER_START_MS,
+      idleMs: options.transferIdleMs ?? MCP_TRANSFER_IDLE_MS,
+      maxUnattachedMs,
+    }),
     scope(_userId) {
       // The scope object is the connection's identity: an id is looked up
       // only in the map of the scope that opened it.
@@ -432,19 +905,10 @@ export function createUploadStore(options: StoreOptions): UploadStore {
           }
           // Copied and hashed synchronously, before anything can await: the
           // request's payload is not kept past this call (v03 K7).
-          stream.buffer ??= allocateStream(stream.size);
-          stream.hash ??= createHash("sha256");
-          // Slice by slice, straight into place: the put's only copy (F004a).
-          let at = offset;
-          for (const part of parts) {
-            stream.buffer.set(part, at);
-            stream.hash.update(part);
-            at += part.byteLength;
-          }
-          stream.received += length;
+          copyIn(stream, parts, length);
           let streamComplete = false;
           if (stream.received === stream.size) {
-            const digest = stream.hash.digest("hex");
+            const digest = stream.hash?.digest("hex");
             stream.hash = undefined;
             if (digest !== stream.sha256) {
               discard(uploadId, upload);
@@ -519,31 +983,10 @@ export function createUploadStore(options: StoreOptions): UploadStore {
             drop(upload);
             upload.release();
           };
-          const attached: AttachedUpload = {
-            work: upload.work,
-            async stagedBytes(attachment) {
-              const stream =
-                typeof attachment.stagedAttachmentId === "string"
-                  ? upload.streams.get(attachment.stagedAttachmentId)
-                  : undefined;
-              const bytes = stream?.complete ? stream.buffer : undefined;
-              if (
-                !stream ||
-                !bytes ||
-                bytes.byteLength !== stream.size ||
-                attachment.size !== stream.size ||
-                attachment.sha256 !== stream.sha256 ||
-                createHash("sha256").update(bytes).digest("hex") !==
-                  stream.sha256
-              )
-                throw new UploadMismatchError();
-              return bytes;
-            },
-            executionSettled() {
-              execution = true;
-              settle();
-            },
-          };
+          const attached = attachedView(upload, () => {
+            execution = true;
+            settle();
+          });
           return {
             ok: true,
             upload: attached,

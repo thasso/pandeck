@@ -39,6 +39,11 @@
  *   exchange's bound ends when the SDK answers; the body then has its own
  *   output bound. The host's file permit settles once the response has
  *   finished or closed and the writer has stopped.
+ * - `tools/list` is the host's `mcpListing` (Task-1470 D5): the issuer
+ *   appears only while an upload tool passes `exposed`. A call learns
+ *   whether its answer was delivered (`onDelivered`): true only when this
+ *   response carried the SDK's answer and finished, never for a timeout,
+ *   an internal error or a response that closed first.
  */
 import type http from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -49,6 +54,7 @@ import {
   ListToolsRequestSchema,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/sdk/types.js";
+import type { TransferCaller } from "./descriptor.ts";
 import type { CredentialSource } from "./toolCredential.ts";
 import { NO_SUCH_TOOL, type ToolHost } from "./host.ts";
 import {
@@ -84,6 +90,11 @@ export interface McpCaller extends CredentialSource {
   clientId: string;
   /** Whether the user's policy offers `name` on `/mcp` (Task-1551). */
   exposed(name: string): boolean;
+  /**
+   * The caller's transfer identity (Task-1470 D3/D4), from the gateway;
+   * without it nothing is begun or claimed.
+   */
+  transferCaller?: TransferCaller;
 }
 
 export interface McpHandlerOptions {
@@ -208,7 +219,7 @@ function readBody(req: http.IncomingMessage): Promise<Body> {
  * `callForClient`, `prepare` or `apply` (Task-1463 P6a).
  */
 export function createMcpHandler(
-  host: Pick<ToolHost, "mcpList" | "mcpNames" | "mcpCall">,
+  host: Pick<ToolHost, "mcpListing" | "mcpNames" | "mcpCall">,
   log: (line: string) => void,
   options: McpHandlerOptions = {},
 ): (
@@ -227,6 +238,8 @@ export function createMcpHandler(
   ): Promise<void> => {
     // Registered before any await, so no `finish` or `close` is missed.
     const output = createOutputHold(res);
+    /** Whether this response carries the SDK's answer (D6). */
+    let carried = false;
     if (req.method !== "POST") {
       req.resume();
       return rpcError(res, 405, -32000, "Method not allowed.", {
@@ -345,7 +358,7 @@ export function createMcpHandler(
     // A file tool is listed and run only with `file.mcp` (Task-1441 P7b).
     server.setRequestHandler(ListToolsRequestSchema, () => ({
       tools: host
-        .mcpList((name) => caller.exposed(name))
+        .mcpListing((name) => caller.exposed(name))
         .map((tool) => ({
           name: tool.name,
           description: tool.description,
@@ -379,9 +392,14 @@ export function createMcpHandler(
               }
             : {}),
           ...(githubCoverage ? { githubCoverage } : {}),
+          ...(caller.transferCaller
+            ? { transferCaller: caller.transferCaller }
+            : {}),
           signal: AbortSignal.any([controller.signal, extra.signal]),
           // The file permit's output hold: this response's end (v08 T3).
           onSettled: output.onSettled,
+          onDelivered: (fn) =>
+            output.onSettled(() => fn(carried && res.writableFinished)),
         },
       );
       if (!answer.ok)
@@ -425,7 +443,10 @@ export function createMcpHandler(
       close();
       if (text === undefined)
         return rpcError(res, 500, -32603, "Internal error.");
-      if (!file) return send(res, response.status, text);
+      if (!file) {
+        carried = !res.headersSent && !res.destroyed;
+        return send(res, response.status, text);
+      }
       // Exactly one placeholder, or no file byte is written (v03 Y2).
       const parts = (options.fileSeams?.body?.(text) ?? text).split(
         file.placeholder,

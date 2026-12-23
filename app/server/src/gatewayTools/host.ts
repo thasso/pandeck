@@ -52,6 +52,19 @@
  * it nor knows its name, whatever `exposed` says, so `call`,
  * `callForClient`, `prepare` and `apply` answer "No such tool." before the
  * policy, the phase rule and any credential read.
+ *
+ * `/mcp` uploads (Task-1470 D5/D8). The credential-free issuer
+ * (`gateway_upload_begin`, `integration: "gateway"`) is neither in `list`
+ * nor `mcpList`, so the policy's catalog, switches and grant scopes never
+ * see it; `mcpListing` adds it, and every entry admits it, only while some
+ * `uploadRefs` tool passes the caller's `exposed`. A `/mcp` call of a tool
+ * with `uploadRefs` checks its `/mcp` schema, classifies every item, and,
+ * when items name refs, claims the caller's sealed upload synchronously,
+ * before any credential read and before its timer is armed; the claim's
+ * output hold is registered at once, whatever the outcome, and its execution
+ * hold is the tool's own promise. The call then runs to at least the upload
+ * deadline for its bytes. An issuer's successful answer reports whether the
+ * edge flushed it (`onDelivered`), so an undelivered begin is discarded.
  */
 import { createHash } from "node:crypto";
 import {
@@ -61,12 +74,15 @@ import {
   abortError,
   raceAbort,
   type AtlassianToolDescriptor,
+  type ClaimedTransfer,
   type FileSpec,
   type GoogleToolDescriptor,
   type ObjectSchema,
   type ToolContext,
   type ToolDescriptor,
+  type TransferCaller,
   type TwoPhaseTool,
+  type UploadRefsSpec,
 } from "./descriptor.ts";
 import { githubAccessOf } from "./github.ts";
 import { googleExpiryText, type GoogleAccessView } from "./google.ts";
@@ -78,8 +94,11 @@ import {
 } from "./toolCredential.ts";
 import { checkArguments } from "./schema.ts";
 import {
+  UPLOAD_APPLY_MAX_MS,
   uploadApplyDeadlineMs,
   type AttachedUpload,
+  type TransferClaimItem,
+  type TransferStore,
   type UploadEntry,
   type UploadScope,
 } from "./uploads.ts";
@@ -125,6 +144,16 @@ export interface ToolCaller extends CredentialSource {
    * that has it.
    */
   onSettled?: (fn: () => void) => void;
+  /**
+   * `/mcp` only (Task-1470): the caller's transfer identity, from the
+   * gateway; without it no upload is begun or claimed.
+   */
+  transferCaller?: TransferCaller;
+  /**
+   * `/mcp` only: registers `fn` to learn, once the response has settled,
+   * whether it carried this call's answer and was flushed (D6).
+   */
+  onDelivered?: (fn: (flushed: boolean) => void) => void;
 }
 
 export type ToolFailureCode =
@@ -161,6 +190,18 @@ type Route = "mcp" | "client";
 type TwoPhaseDescriptor =
   | (AtlassianToolDescriptor & { phases: TwoPhaseTool })
   | (GoogleToolDescriptor & { phases: TwoPhaseTool<GoogleAccessView> });
+
+/** A `/mcp` call's claimed upload (Task-1470 D8). */
+interface Claimed {
+  upload: AttachedUpload;
+  entries: ClaimedTransfer["entries"];
+}
+
+/** An issuer call's delivery hooks (Task-1470 D6). */
+interface Delivery {
+  register(fn: (flushed: boolean) => void): void;
+  settle(ok: boolean): void;
+}
 
 /** One run's answer, with a `/mcp` file answer's URI beside it. */
 interface Ran {
@@ -222,11 +263,18 @@ export interface ToolHost {
    */
   list(exposed: (name: string) => boolean): ListedTool[];
   /**
-   * `/mcp`'s listing: the tools `mcpVisible` admits (P7b, v07 R2) and
-   * `exposed` offers (Task-1551).
+   * The policy's view of `/mcp`: the tools `mcpVisible` admits (P7b, v07 R2)
+   * and `exposed` offers (Task-1551); never an issuer (Task-1470 D5).
    */
   mcpList(exposed: (name: string) => boolean): McpListedTool[];
-  /** The names `/mcp` admits, whatever any policy says. */
+  /**
+   * `/mcp`'s `tools/list`: `mcpList`, plus the issuers while some
+   * `uploadRefs` tool passes `exposed` (Task-1470 D5).
+   */
+  mcpListing(exposed: (name: string) => boolean): McpListedTool[];
+  /** Whether some `/mcp` tool with `uploadRefs` passes `exposed`. */
+  admitsUploads(exposed: (name: string) => boolean): boolean;
+  /** The names `/mcp` admits, whatever any policy says; issuers included. */
   mcpNames(): string[];
   /** The `clientOnly` names: outside the tool exposure policy (Task-1551). */
   clientOnlyNames(): string[];
@@ -293,6 +341,11 @@ export interface ToolHostOptions {
   log?: (line: string) => void;
   /** The edge process's file budget; one per host unless given. */
   fileBudget?: FileBudget;
+  /**
+   * The upload store's `/mcp` transfers (Task-1470), on the same budget;
+   * without it a call naming refs is refused unclaimed.
+   */
+  transfers?: Pick<TransferStore, "claim">;
 }
 
 /** The edge's file memory: one live reservation at most (OD-7a1). */
@@ -310,6 +363,18 @@ export const FILE_BUSY =
 /** P7A-R2: a file call whose answer's departure nobody reports. */
 const FILE_NEEDS_OUTPUT =
   "This tool can only be called over a gateway client connection.";
+/** The issuer while no `uploadRefs` tool passes the caller's policy. */
+const MCP_UPLOADS_OFF =
+  "Uploading is turned off for /mcp on the gateway page: no tool that takes uploaded files is on.";
+/** An item `uploadRefs.classify` judged invalid (Task-1470 D7). */
+export const UPLOAD_ITEM_INVALID =
+  "An upload item needs sourceUploadRef, fileName, size and sha256 exactly as gateway_upload_begin answered them, and no other item may carry those fields; nothing was written.";
+/** An issuer on a caller that cannot report its answer's delivery. */
+const ISSUER_UNAVAILABLE =
+  "Uploading is not available on this connection; nothing was uploaded.";
+/** A call naming refs on a caller that cannot claim them. */
+const TRANSFER_UNAVAILABLE =
+  "Uploaded files cannot be used on this connection; nothing was written.";
 const fileTooLarge = (spec: FileSpec, limit: number) =>
   `The file is larger than the ${limit}-byte limit; nothing was saved. Raise ${spec.limitParam} (at most ${spec.maxBytes}) to fetch it.`;
 
@@ -447,6 +512,31 @@ function checkFileSpec(tool: ToolDescriptor): void {
 }
 
 /**
+ * Refuses at construction an issuer or an `uploadRefs` tool the `/mcp`
+ * upload path cannot run (Task-1470 D5/D7).
+ */
+function checkTransferTool(tool: ToolDescriptor): void {
+  const fail = (why: string) => {
+    throw new Error(`transfer tool ${tool.name}: ${why}`);
+  };
+  if (tool.integration === "gateway") {
+    if (!tool.mcpOnly) fail("an issuer is mcp-only");
+    if (tool.effect !== "read") fail("an issuer is a read");
+    if (tool.uploadRefs) fail("an issuer takes no uploads");
+  }
+  const refs = tool.uploadRefs;
+  if (!refs) return;
+  if (tool.file) fail("an upload tool has no file");
+  if (tool.clientOnly) fail("an upload tool runs on /mcp");
+  if (
+    typeof refs.items !== "function" ||
+    typeof refs.classify !== "function" ||
+    refs.mcpInputSchema?.type !== "object"
+  )
+    fail("uploadRefs has items, classify and mcpInputSchema");
+}
+
+/**
  * Refuses at construction an `mcpOnly` tool the client link would otherwise
  * need: one also `clientOnly`, file-capable or two-phase.
  */
@@ -481,13 +571,30 @@ export function longestDeadlineMs(
 
 /**
  * The longest deadline a `/mcp` call can run under: over the tools `/mcp`
- * lists (P7b, v09 U2), so a file tool counts only with `file.mcp`.
+ * lists (P7b, v09 U2), so a file tool counts only with `file.mcp`; and the
+ * upload ceiling whenever an `uploadRefs` tool is among them (Task-1470
+ * AC12), whatever else is listed.
  */
 export function mcpDeadlineMs(
-  tools: readonly Pick<ToolDescriptor, "deadlineMs" | "file">[],
+  tools: readonly Pick<
+    ToolDescriptor,
+    "deadlineMs" | "file" | "clientOnly" | "uploadRefs"
+  >[],
   hostDeadlineMs?: number,
 ): number {
-  return longestDeadlineMs(tools.filter(mcpVisible), hostDeadlineMs);
+  const listed = tools.filter(mcpVisible);
+  const longest = longestDeadlineMs(listed, hostDeadlineMs);
+  return listed.some((tool) => tool.uploadRefs)
+    ? Math.max(longest, UPLOAD_APPLY_MAX_MS)
+    : longest;
+}
+
+/**
+ * The deadline of a `/mcp` call that claimed `work` uploaded bytes
+ * (Task-1470 D8): never shorter than the tool's own.
+ */
+function transferDeadlineMs(baseMs: number, work: number): number {
+  return Math.max(baseMs, uploadApplyDeadlineMs(work));
 }
 
 /** A failure's fixed text, by the tool's effect. */
@@ -526,6 +633,7 @@ export function createToolHost(
   for (const tool of tools) {
     checkFileSpec(tool);
     checkMcpOnly(tool);
+    checkTransferTool(tool);
   }
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   /**
@@ -537,6 +645,69 @@ export function createToolHost(
     return tool?.mcpOnly ? undefined : tool;
   };
   const fileBudget = options.fileBudget ?? createFileBudget();
+  /** The `/mcp` tools that take uploads: the issuers' admission (D5). */
+  const uploadConsumers = tools.filter(
+    (tool) => tool.uploadRefs !== undefined && mcpVisible(tool),
+  );
+  const admitsUploads = (exposed: (name: string) => boolean): boolean =>
+    uploadConsumers.some((tool) => exposed(tool.name));
+
+  /**
+   * A `/mcp` call's upload claim (Task-1470 D8 steps 3-6), synchronous:
+   * every item classified, any invalid one refused; no ref, the ordinary
+   * path. Without the output seam or the caller's transfer identity the refs
+   * are refused unclaimed; otherwise the claim's output hold is registered
+   * at once, whatever its outcome.
+   */
+  const claimTransfer = (
+    refs: UploadRefsSpec,
+    params: Record<string, unknown>,
+    caller: ToolCaller,
+  ): { claim?: Claimed } | { refused: ToolAnswer } => {
+    const items: TransferClaimItem[] = [];
+    for (const item of refs.items(params)) {
+      const judged = refs.classify(item);
+      if (judged.kind === "invalid")
+        return {
+          refused: {
+            ok: false,
+            code: "invalid_params",
+            message: UPLOAD_ITEM_INVALID,
+          },
+        };
+      if (judged.kind === "ref")
+        items.push({
+          ref: judged.ref,
+          fileName: judged.fileName,
+          size: judged.size,
+          sha256: judged.sha256,
+        });
+    }
+    if (items.length === 0) return {};
+    const owner = caller.transferCaller;
+    if (!caller.onSettled || !owner || !options.transfers)
+      return {
+        refused: {
+          ok: false,
+          code: "tool_error",
+          message: TRANSFER_UNAVAILABLE,
+        },
+      };
+    const claimed = options.transfers.claim(
+      { userId: owner.userId, binding: owner.binding },
+      items,
+    );
+    caller.onSettled(claimed.outputSettled);
+    return claimed.ok
+      ? { claim: { upload: claimed.upload, entries: claimed.entries } }
+      : {
+          refused: {
+            ok: false,
+            code: claimed.code,
+            message: claimed.message,
+          },
+        };
+  };
 
   /**
    * One call on `route` (v09 U1). On `/mcp` a file tool without `file.mcp`
@@ -554,7 +725,12 @@ export function createToolHost(
       return {
         answer: { ok: false, code: "unknown_tool", message: NO_SUCH_TOOL },
       };
-    const checked = checkArguments(tool.inputSchema, args);
+    // On `/mcp` an upload tool's own schema lists and runs it (D7).
+    const refs = route === "mcp" ? tool.uploadRefs : undefined;
+    const checked = checkArguments(
+      refs ? refs.mcpInputSchema : tool.inputSchema,
+      args,
+    );
     if (!checked.ok)
       return {
         answer: {
@@ -563,6 +739,19 @@ export function createToolHost(
           message: checked.message,
         },
       };
+    if (
+      tool.integration === "gateway" &&
+      (!caller.onDelivered || !caller.onSettled)
+    )
+      return {
+        answer: { ok: false, code: "tool_error", message: ISSUER_UNAVAILABLE },
+      };
+    let claim: Claimed | undefined;
+    if (refs) {
+      const claimed = claimTransfer(refs, checked.params, caller);
+      if ("refused" in claimed) return { answer: claimed.refused };
+      claim = claimed.claim;
+    }
     let file: FilePermit | undefined;
     if (spec) {
       // P7A-R2: without the output seam the permit could never be released.
@@ -580,9 +769,47 @@ export function createToolHost(
       file = filePermit(tool, caller, spec, route, limit, release);
     }
     const cardPayload = route === "client" && caller.cardPayload === true;
-    const ran = await runCall(tool, checked.params, caller, file, cardPayload);
-    file?.answered(ran.answer);
-    return ran;
+    const delivery =
+      tool.integration === "gateway" ? deliveryFor(caller) : undefined;
+    let ok = false;
+    try {
+      const ran = await runCall(tool, checked.params, caller, {
+        file,
+        cardPayload,
+        claim,
+        delivery,
+      });
+      ok = ran.answer.ok;
+      file?.answered(ran.answer);
+      return ran;
+    } finally {
+      delivery?.settle(ok);
+    }
+  };
+
+  /**
+   * An issuer call's delivery (Task-1470 D6): its hooks learn `false` unless
+   * the call answered successfully and the caller reports the response that
+   * carried it as flushed.
+   */
+  const deliveryFor = (caller: ToolCaller): Delivery => {
+    const hooks: ((flushed: boolean) => void)[] = [];
+    let settled = false;
+    const runAll = (flushed: boolean) => {
+      for (const fn of hooks.splice(0)) fn(flushed);
+    };
+    return {
+      register(fn) {
+        if (settled) fn(false);
+        else hooks.push(fn);
+      },
+      settle(ok) {
+        if (settled) return;
+        settled = true;
+        if (ok && caller.onDelivered) caller.onDelivered(runAll);
+        else runAll(false);
+      },
+    };
   };
 
   /**
@@ -742,11 +969,25 @@ export function createToolHost(
     tool: ToolDescriptor,
     params: Record<string, unknown>,
     caller: ToolCaller,
-    file: FilePermit | undefined,
-    cardPayload: boolean,
+    {
+      file,
+      cardPayload,
+      claim,
+      delivery,
+    }: {
+      file: FilePermit | undefined;
+      cardPayload: boolean;
+      claim: Claimed | undefined;
+      delivery: Delivery | undefined;
+    },
   ): Promise<Ran> => {
     const deadline = new AbortController();
-    const deadlineMs = effectiveDeadlineMs(tool, options.deadlineMs);
+    // A claimed upload's deadline grows with its bytes (D8), fixed here,
+    // before the timer is armed.
+    const baseMs = effectiveDeadlineMs(tool, options.deadlineMs);
+    const deadlineMs = claim
+      ? transferDeadlineMs(baseMs, claim.upload.work)
+      : baseMs;
     const deadlineAt = Date.now() + deadlineMs;
     const timer = setTimeout(() => deadline.abort(), deadlineMs);
     const signal = caller.signal
@@ -759,11 +1000,17 @@ export function createToolHost(
     > = file
       ? { maxFileBytes: file.limit, maxFileCap: file.spec.maxBytes }
       : {};
+    const transfer: ClaimedTransfer | undefined = claim && {
+      entries: claim.entries,
+      stagedBytes: claim.upload.stagedBytes,
+      work: claim.upload.work,
+    };
     const context = {
       signal,
       deadlineAt,
       ...fileLimit,
       ...(cardPayload ? { cardPayload: true as const } : {}),
+      ...(transfer ? { transfer } : {}),
     };
     try {
       const executing = Promise.resolve().then(() => {
@@ -794,6 +1041,16 @@ export function createToolHost(
               ...context,
               credential: googleViewFor(tool, caller, signal),
             });
+          case "gateway":
+            return tool.execute(params, {
+              signal,
+              deadlineAt,
+              ...(caller.transferCaller
+                ? { transferCaller: caller.transferCaller }
+                : {}),
+              onDelivered: (fn) =>
+                delivery ? delivery.register(fn) : fn(false),
+            });
           default: {
             const never: never = tool;
             return never;
@@ -802,6 +1059,10 @@ export function createToolHost(
       });
       // H1: the execution hold is the tool's own promise, not the race.
       file?.executing(executing);
+      if (claim) {
+        const settled = () => claim.upload.executionSettled();
+        executing.then(settled, settled);
+      }
       return answerOf(
         tool,
         await raceAbort(executing, signal),
@@ -1054,9 +1315,15 @@ export function createToolHost(
     started: number,
   ) => logged(tool.name, phase, caller, started, { ok: false, code: "off" });
 
-  /** Whether the caller's policy turns `tool` off; never a client-only one. */
+  /**
+   * Whether the caller's policy turns `tool` off; never a client-only one.
+   * An issuer is outside the policy: off exactly while no upload tool
+   * passes it (D5).
+   */
   const off = (tool: ToolDescriptor, caller: ToolCaller): boolean =>
-    !tool.clientOnly && !caller.exposed(tool.name);
+    tool.integration === "gateway"
+      ? !admitsUploads((name) => caller.exposed(name))
+      : !tool.clientOnly && !caller.exposed(tool.name);
 
   /** One call on `route`, logged; never throws. */
   const callOn = async (
@@ -1070,7 +1337,12 @@ export function createToolHost(
     // On `/mcp` a file tool without `file.mcp` stays unknown (`run`).
     if (tool && (route === "client" || mcpVisible(tool)) && off(tool, caller)) {
       loggedOff(tool, "", caller, started);
-      return { answer: offAnswer(route) };
+      return {
+        answer:
+          tool.integration === "gateway"
+            ? { ok: false, code: "tool_error", message: MCP_UPLOADS_OFF }
+            : offAnswer(route),
+      };
     }
     const ran: Ran = tool
       ? await run(tool, args, caller, route).catch((): Ran => ({
@@ -1091,13 +1363,14 @@ export function createToolHost(
     (await callOn(name, args, caller, "client")).answer;
 
   // `/mcp`'s listing, fixed at construction: the descriptors never change.
-  const mcpListed = tools.filter(mcpVisible).map((tool) => {
+  const mcpForm = (tool: ToolDescriptor): McpListedTool => {
     const mcp = tool.file?.mcp;
     return {
       name: tool.name,
       description: mcp ? mcp.description : tool.description,
-      inputSchema:
-        tool.file && mcp
+      inputSchema: tool.uploadRefs
+        ? tool.uploadRefs.mcpInputSchema
+        : tool.file && mcp
           ? withLimitDescription(
               tool.inputSchema,
               tool.file.limitParam,
@@ -1106,7 +1379,16 @@ export function createToolHost(
           : tool.inputSchema,
       effect: tool.effect,
     };
-  });
+  };
+  // The policy's view never holds an issuer (D5): catalog, switches, scopes.
+  const mcpListed = tools
+    .filter((tool) => mcpVisible(tool) && tool.integration !== "gateway")
+    .map(mcpForm);
+  const issuersListed = tools
+    .filter((tool) => tool.integration === "gateway")
+    .map(mcpForm);
+  const mcpList = (exposed: (name: string) => boolean) =>
+    mcpListed.filter((tool) => exposed(tool.name));
 
   return {
     jiraApi: createJiraApi(log),
@@ -1139,8 +1421,13 @@ export function createToolHost(
               }
             : {}),
         })),
-    mcpList: (exposed) => mcpListed.filter((tool) => exposed(tool.name)),
-    mcpNames: () => mcpListed.map((tool) => tool.name),
+    mcpList,
+    mcpListing: (exposed) => [
+      ...mcpList(exposed),
+      ...(admitsUploads(exposed) ? issuersListed : []),
+    ],
+    admitsUploads,
+    mcpNames: () => [...mcpListed, ...issuersListed].map((tool) => tool.name),
     clientOnlyNames: () =>
       tools.filter((tool) => tool.clientOnly).map((tool) => tool.name),
     async mcpCall(name, args, caller) {
