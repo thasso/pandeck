@@ -87,8 +87,32 @@ describe("new session runtime selection", () => {
       mode: "plan",
     } as Pick<SessionState, "model" | "thinkingLevel" | "mode">;
 
-    expect(firstPromptRuntimeSelection(session).mode).toBe("plan");
-    expect(firstPromptRuntimeSelection(null).mode).toBeUndefined();
+    const planned = firstPromptRuntimeSelection(session);
+    expect(planned).toMatchObject({ mode: "plan" });
+    const fresh = firstPromptRuntimeSelection(null);
+    expect(fresh).toMatchObject({ mode: undefined });
+  });
+
+  it("rejects a stale explicit provider even when the displayed model would run", () => {
+    const reason = { refused: "Antigravity is not available in Pandeck yet." };
+    expect(
+      firstPromptRuntimeSelection({
+        model: { ...sonnet, provider: "antigravity" },
+        thinkingLevel: "off",
+      }),
+    ).toEqual(reason);
+    expect(
+      firstPromptRuntimeSelection(
+        { model: sonnet, thinkingLevel: "off" },
+        {
+          harness: "claude-sdk",
+          provider: "antigravity",
+        },
+      ),
+    ).toEqual(reason);
+    expect(
+      newSessionRuntimeDefaults({ ...sonnet, provider: "antigravity" }, "off"),
+    ).toEqual(newSessionRuntimeDefaults(undefined, "off"));
   });
 
   // Model and thinking level are remembered picks; Plan is not. A fresh staging
@@ -115,16 +139,13 @@ describe("review handoff session target", () => {
   };
 
   it("carries the whole staged runtime, mode included", () => {
-    expect(
-      reviewHandoffSessionTarget({
-        ...base,
-        runtime: firstPromptRuntimeSelection({
-          model: terra,
-          thinkingLevel: "medium",
-          mode: "plan",
-        } as Pick<SessionState, "model" | "thinkingLevel" | "mode">),
-      }),
-    ).toEqual({
+    const runtime = firstPromptRuntimeSelection({
+      model: terra,
+      thinkingLevel: "medium",
+      mode: "plan",
+    });
+    if ("refused" in runtime) throw new Error(runtime.refused);
+    expect(reviewHandoffSessionTarget({ ...base, runtime })).toEqual({
       kind: "new",
       harness: "pi",
       agentType: "developer",

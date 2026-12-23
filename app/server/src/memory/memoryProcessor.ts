@@ -12,7 +12,11 @@
  * leaves observations retryable within bounded attempts.
  */
 import { createHash } from "node:crypto";
-import { CLAUDE_SDK_PROVIDER, isValidIanaTimeZone } from "@assistant/shared";
+import {
+  CLAUDE_SDK_PROVIDER,
+  isValidIanaTimeZone,
+  unavailableHarnessReason,
+} from "@assistant/shared";
 import { addLocalDays } from "@assistant/shared/zonedTime";
 import type {
   MemoryCard,
@@ -182,6 +186,8 @@ export interface ProcessorConfigStatus {
  */
 export async function processorConfigStatus(): Promise<ProcessorConfigStatus> {
   const { processor } = getSettings().memory;
+  const unavailable = unavailableHarnessReason(undefined, processor.provider);
+  if (unavailable) return { configured: false, message: unavailable };
   if (processor.provider === CLAUDE_SDK_PROVIDER) {
     if (!getSettings().claudeSdk.enabled)
       return {

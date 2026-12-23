@@ -7,7 +7,12 @@
  * ports for each creation flow.
  */
 import { randomUUID } from "node:crypto";
-import { isSessionPeerTurnCap, modelKey } from "@assistant/shared";
+import {
+  isHarness,
+  isSessionPeerTurnCap,
+  modelKey,
+  unavailableHarnessReason,
+} from "@assistant/shared";
 import type {
   AgentType,
   Harness,
@@ -186,6 +191,12 @@ export type NewSession =
  * frozen before its first query.
  */
 export async function createSession(spec: NewSession): Promise<LiveSession> {
+  const unavailable = unavailableHarnessReason(
+    spec.harness,
+    spec.harness === "pi" ? spec.model?.provider : undefined,
+  );
+  if (unavailable) throw new Error(unavailable);
+  if (!isHarness(spec.harness)) throw new Error("Unknown session harness.");
   assertEnterpriseProfile(spec);
   if (spec.peerTurnCap !== undefined && !isSessionPeerTurnCap(spec.peerTurnCap))
     throw new Error("Peer turn cap must be an integer from 1 to 16.");

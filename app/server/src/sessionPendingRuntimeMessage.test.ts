@@ -43,6 +43,9 @@ vi.mock("./harnesses/models.ts", async (importOriginal) => {
 });
 
 const { Connection } = await import("./connection.ts");
+const { hub } = await import("./hub.ts");
+const { pendingSwitchHandoffTokens } =
+  await import("./sessionPendingRuntime.ts");
 const profiles = await import("./credentialProfiles.ts");
 const { sessionStore } = await import("./db/sessionStore.ts");
 const { validateClientMessage } = await import("./validateClientMessage.ts");
@@ -51,10 +54,11 @@ const { FakeRuntimeDriver } = await import("./test/fakeRuntimeDriver.ts");
 const { setAccountMoveHostForTests } = await import("./sessionAccountMove.ts");
 const { setPendingRuntimeHostForTests } =
   await import("./sessionPendingRuntime.ts");
+const wake = vi.fn();
 setPendingRuntimeHostForTests({
   stateChanged: async () => {},
   publishRows: async () => {},
-  wake: () => {},
+  wake,
 });
 const { resetClaudeAccountModelsForTests } =
   await import("./harnesses/claudeAccountModels.ts");
@@ -205,6 +209,113 @@ test("lists the eligible accounts; picking one makes it pending, a reset drops i
     assert.equal(sessionStore.get(id)?.pendingRuntime, undefined);
     assert.equal(answers(sent, "error").length, 0);
   } finally {
+    connection.dispose();
+  }
+});
+
+test("unavailable runtime changes and continuations keep the binding and pending selection", async () => {
+  const from = account("Reserved source");
+  const work = account("Reserved target", true);
+  const id = session(from);
+  const { sent, connection } = connect();
+  const model = { provider: "antigravity", id: "gemini-fixture" };
+  const error = "Antigravity is not available in Pandeck yet.";
+  const acquire = vi.spyOn(hub, "acquireById");
+  try {
+    await connection.handle({
+      type: "setPendingRuntime",
+      sessionId: id,
+      requestId: "ordinary",
+      account: { kind: "account", id: work },
+    });
+    assert.deepEqual(answers(sent, "pendingRuntimeAnswer").at(-1), {
+      type: "pendingRuntimeAnswer",
+      requestId: "ordinary",
+      sessionId: id,
+    });
+    const row = sessionStore.get(id);
+    const bindings = sessionStore.bindings(id);
+    assert.deepEqual(row?.pendingRuntime?.account, {
+      kind: "account",
+      id: work,
+    });
+    wake.mockClear();
+    await connection.handle({
+      type: "setPendingRuntime",
+      sessionId: id,
+      requestId: "unavailable",
+      model,
+    });
+    await connection.handle({
+      type: "continueOnModel",
+      sessionId: id,
+      requestId: "continue",
+      model,
+      failureAt: 123,
+    });
+    assert.deepEqual(answers(sent, "pendingRuntimeAnswer").at(-1), {
+      type: "pendingRuntimeAnswer",
+      requestId: "unavailable",
+      sessionId: id,
+      error,
+    });
+    assert.deepEqual(answers(sent, "continueOnModelAnswer"), [
+      {
+        type: "continueOnModelAnswer",
+        requestId: "continue",
+        sessionId: id,
+        error,
+      },
+    ]);
+    assert.deepEqual(sessionStore.get(id), row);
+    assert.deepEqual(sessionStore.bindings(id), bindings);
+    assert.equal(acquire.mock.calls.length, 0);
+    assert.equal(wake.mock.calls.length, 0);
+
+    const stale = { ...row!.pendingRuntime!, model };
+    sessionStore.setPendingRuntime(id, stale);
+    assert.equal(await pendingSwitchHandoffTokens(id), null);
+    await connection.handle({
+      type: "listSessionAccountMoveTargets",
+      sessionId: id,
+      requestId: "stale-targets",
+    });
+    assert.deepEqual(
+      answers(sent, "sessionAccountMoveTargets").at(-1)?.accounts,
+      [],
+    );
+    assert.equal(
+      answers(sent, "sessionAccountMoveTargets").at(-1)?.boundEligible,
+      false,
+    );
+    await connection.handle({
+      type: "setPendingRuntime",
+      sessionId: id,
+      requestId: "partial",
+      thinkingLevel: "low",
+    });
+    assert.deepEqual(answers(sent, "pendingRuntimeAnswer").at(-1), {
+      type: "pendingRuntimeAnswer",
+      requestId: "partial",
+      sessionId: id,
+      error,
+    });
+    assert.deepEqual(sessionStore.get(id)?.pendingRuntime, stale);
+    assert.equal(wake.mock.calls.length, 0);
+    await connection.handle({
+      type: "clearPendingRuntime",
+      sessionId: id,
+      requestId: "reset",
+    });
+    assert.deepEqual(answers(sent, "pendingRuntimeAnswer").at(-1), {
+      type: "pendingRuntimeAnswer",
+      requestId: "reset",
+      sessionId: id,
+    });
+    assert.equal(sessionStore.get(id)?.pendingRuntime, undefined);
+    assert.deepEqual(sessionStore.bindings(id), bindings);
+  } finally {
+    acquire.mockRestore();
     connection.dispose();
   }
 });

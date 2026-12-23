@@ -12,7 +12,7 @@
 import {
   accountServesModel,
   agentRuntimeOf,
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
   type AgentType,
   type CredentialProfileProvider,
   type EntryLibraryList,
@@ -263,6 +263,8 @@ export function agentDraft(
   | undefined {
   const prefill = agentPrefill(list, name, accounts);
   if (!prefill) return undefined;
+  const harness = executableHarnessForModelProvider(prefill.provider);
+  if (!harness) return undefined;
   const serves = (candidate: StagingAccount) =>
     accountServesModel(candidate, prefill.provider);
   const account =
@@ -271,7 +273,7 @@ export function agentDraft(
     ) ?? accounts.find(serves);
   if (!account) return undefined;
   return {
-    harness: harnessForModelProvider(prefill.provider),
+    harness,
     agentType: prefill.persona,
     provider: prefill.provider,
     modelId: prefill.modelId,

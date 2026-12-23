@@ -32,7 +32,7 @@ import {
   type ApprovalCard,
   type ApprovalResolutionEdits,
   HARNESSES,
-  harnessForModelProvider,
+  unavailableHarnessReason,
   type ModelOption,
   type SessionSpawnApprovalBody,
   type SessionSpawnApprovalItem,
@@ -316,6 +316,8 @@ async function resolveRuntime(
   const level = row.thinkingLevel ?? fallback?.thinkingLevel ?? "medium";
 
   const wantedProvider = hintedProvider || fallback?.provider;
+  const unavailable = unavailableHarnessReason(undefined, wantedProvider);
+  if (unavailable) throw new SpawnProposalError(unavailable);
   const wantedModelId = hintedModelId || fallback?.modelId;
   // Either field alone is a hint: `modelId: "sonnet"` from an OpenAI parent
   // resolves against the PARENT's provider and usually fails, and the user must
@@ -1075,12 +1077,13 @@ async function spawnOne(
   }
   // Binding admission check: nothing may yield between this and creation.
   options.assertAdmittedRuntime?.(item);
-  const sessionId = (await deps.create(spec)).sessionId;
+  const live = await deps.create(spec);
+  const { sessionId } = live;
   // From here the session is real: claim it on the result row immediately so
   // any later metadata, context, or delivery failure still reports the child.
   item.resultSessionId = sessionId;
   options.onCreated?.(sessionId);
-  const harness = harnessForModelProvider(item.provider);
+  const harness = activeEngine(live).harness;
   // Both real creation paths already write metadata. This merge is also the
   // explicit ordering gate for injected adapters and future harnesses: the
   // foreign-keyed spawn edge is written only after the child row exists, and

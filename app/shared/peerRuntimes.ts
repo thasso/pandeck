@@ -13,6 +13,7 @@
  * guessing at model names.
  */
 import { accountPinForModel } from "./accountKinds.ts";
+import { unavailableHarnessReason } from "./harnesses.ts";
 import type { AccountModelOption } from "./protocol.ts";
 import {
   isThinkingLevel,
@@ -150,6 +151,8 @@ export function peerRuntimeUnavailableReason(
   // a withdrawn model.
   if (!runtime.provider)
     return "This row records no provider — pick its account and model again.";
+  const unavailable = unavailableHarnessReason(undefined, runtime.provider);
+  if (unavailable) return unavailable;
   // Rule P: a compatible model's row runs on its own account, pinned or not.
   const credentialProfileId = accountPinForModel(
     runtime.provider,

@@ -2,6 +2,7 @@ import {
   type AppSettings,
   type ModelOption,
   modelKey,
+  unavailableHarnessReason,
 } from "@assistant/shared";
 
 /**
@@ -14,26 +15,25 @@ import {
  */
 export function visibleModels(
   models: ModelOption[],
-  settings: AppSettings,
+  settings: Pick<AppSettings, "models">,
 ): ModelOption[] {
   const { hidden, order } = settings.models;
   const hiddenSet = new Set(hidden);
   const rank = new Map(order.map((key, i) => [key, i]));
-  return (
-    models
+  return models
+    .filter((model) => {
+      if (unavailableHarnessReason(undefined, model.provider)) return false;
       // An exact Claude version hides with its alias; it has no row of its own.
-      .filter(
-        (m) =>
-          !hiddenSet.has(
-            modelKey(
-              m.versionOf ? { provider: m.provider, id: m.versionOf } : m,
-            ),
-          ),
-      )
-      .sort((a, b) => {
-        const ra = rank.get(modelKey(a)) ?? Infinity;
-        const rb = rank.get(modelKey(b)) ?? Infinity;
-        return ra - rb; // stable for equal ranks → preserves the incoming order
-      })
-  );
+      const key = modelKey(
+        model.versionOf
+          ? { provider: model.provider, id: model.versionOf }
+          : model,
+      );
+      return !hiddenSet.has(key);
+    })
+    .sort((a, b) => {
+      const ra = rank.get(modelKey(a)) ?? Infinity;
+      const rb = rank.get(modelKey(b)) ?? Infinity;
+      return ra - rb; // stable for equal ranks → preserves the incoming order
+    });
 }

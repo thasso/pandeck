@@ -30,6 +30,10 @@ Which account may run a model is decided per model (`accountServesModel`, and
   that grammar.
 - An OpenAI account runs every other pi provider, a Claude account only Claude
   models. Nothing serves across.
+- No account serves the reserved `antigravity` picker provider. It has no
+  default account kind, even when the caller knows only a pi account id.
+  Automatic, a saved pin, and a disabled default cannot run it. This does not
+  change eligibility for `google-antigravity` or other upstream pi providers.
 
 **Rule P.** Since a compatible model has one account, its identity fixes the
 account: every stored pin on such a model names that account
@@ -81,7 +85,9 @@ directory or record is made for a missing default:
   Claude SDK > Claude profiles."; other kinds say "No account is available for
   this background model". A disabled protected default still runs as
   `disabled-default` first. The scanned-PDF fallback degrades with either Claude
-  sentence as its note.
+  sentence as its note. When enabled with an unavailable saved provider, the
+  fallback reports that reason before looking for a Claude account or sending
+  the document.
 - An unbound session's turn, fork or reopen refuses with `noAccountError` ("No …
   account is set up. Add one in Settings > Claude SDK > Claude profiles." or
   "... Settings > OpenAI > OpenAI profiles."). Its interrupted-turn evidence and

@@ -9,6 +9,7 @@ import {
   ACCOUNT_MODEL_REFUSAL_HINT,
   CLAUDE_SDK_PROVIDER,
   harnessForModelProvider,
+  unavailableHarnessReason,
 } from "@assistant/shared";
 import {
   claudeSdkModelOption,
@@ -48,6 +49,8 @@ export const CLAUDE_SDK_DISABLED_MESSAGE =
  * picked or anything moves (`sessionPendingRuntime.ts`).
  */
 export function engineDisabledRefusal(provider: string): string | undefined {
+  const unavailable = unavailableHarnessReason(undefined, provider);
+  if (unavailable) return unavailable;
   return harnessForModelProvider(provider) === "claude-sdk" &&
     !getSettings().claudeSdk.enabled
     ? CLAUDE_SDK_DISABLED_MESSAGE

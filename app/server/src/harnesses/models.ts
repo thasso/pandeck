@@ -17,8 +17,9 @@ import type {
 import {
   CLAUDE_SDK_PROVIDER,
   claudeVersionName,
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
   isClaudeExactVersion,
+  unavailableHarnessReason,
 } from "@assistant/shared";
 import {
   claudeAliasModels,
@@ -270,7 +271,9 @@ export async function accountOffersModel(
   modelId: string,
   pin: ClaudeModelPin = {},
 ): Promise<boolean> {
-  if (harnessForModelProvider(provider) === "claude-sdk") {
+  const harness = executableHarnessForModelProvider(provider);
+  if (!harness) return false;
+  if (harness === "claude-sdk") {
     if (pin.pinnedModelId !== undefined)
       return !!(await pinnedModelOption(profileId, provider, modelId, pin));
     if (!getSettings().claudeSdk.enabled || !isClaudeModelId(modelId))
@@ -352,7 +355,9 @@ export async function accountLacksModel(
   modelId: string,
   pin: ClaudeModelPin = {},
 ): Promise<boolean> {
-  if (harnessForModelProvider(provider) !== "claude-sdk")
+  const harness = executableHarnessForModelProvider(provider);
+  if (!harness) return true;
+  if (harness !== "claude-sdk")
     return modelMarkedUnavailable(profileId, provider, modelId);
   await ensureClaudeAccountModels(profileId);
   return !claudeModelRuns(profileId, modelId, pin);
@@ -371,11 +376,12 @@ export function storedBindingModelOption(end: {
 
 /** The display option of the model a stored session names, when it is known. */
 export function storedSessionModelOption(
-  harness: Harness,
+  harness: Harness | undefined,
   provider: string | undefined,
   modelId: string | undefined,
 ): ModelOption | undefined {
-  if (!modelId) return undefined;
+  if (!harness || !modelId || unavailableHarnessReason(harness, provider))
+    return undefined;
   if (harness === "claude-sdk") return curatedModelOption(harness, modelId);
   if (!provider) return undefined;
   const model = findModel(provider, modelId);

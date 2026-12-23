@@ -4,11 +4,12 @@
  * model its own way, then creates through `createSession`; the connection keeps
  * the comments, the persona guard, the view and the prompt.
  */
-import type {
-  AgentType,
-  Harness,
-  SessionMode,
-  ThinkingLevel,
+import {
+  unavailableHarnessReason,
+  type AgentType,
+  type Harness,
+  type SessionMode,
+  type ThinkingLevel,
 } from "@assistant/shared";
 import { resolveSessionAccount } from "../sessionAccount.ts";
 import type { LiveSession } from "../harness.ts";
@@ -99,6 +100,11 @@ const engines: Record<Harness, HandoffEngine> = {
 };
 
 /** How a review handoff opens a new session on `harness`. */
-export function handoffEngine(harness: Harness): HandoffEngine {
+export function handoffEngine(
+  harness: Harness,
+  modelProvider?: string,
+): HandoffEngine {
+  const unavailable = unavailableHarnessReason(harness, modelProvider);
+  if (unavailable) throw new Error(unavailable);
   return engines[harness];
 }

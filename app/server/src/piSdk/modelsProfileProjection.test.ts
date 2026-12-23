@@ -17,6 +17,13 @@ interface FakeModel {
   contextWindow: number;
 }
 
+const reserved: FakeModel = {
+  id: "gemini-fixture",
+  name: "Colliding registry entry",
+  provider: "antigravity",
+  reasoning: true,
+  contextWindow: 100_000,
+};
 const modelsByAuthPath = new Map<string, FakeModel[]>();
 const staleAvailableAuthPaths = new Set<string>();
 
@@ -27,7 +34,10 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
 
     constructor(options: { authPath: string }) {
       this.authPath = options.authPath;
-      this.models = modelsByAuthPath.get(options.authPath) ?? [];
+      this.models = [
+        ...(modelsByAuthPath.get(options.authPath) ?? []),
+        reserved,
+      ];
     }
 
     static async create(options: { authPath: string }) {
@@ -39,6 +49,9 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
       return undefined;
     }
     async refresh() {}
+    getModels(provider: string) {
+      return this.models.filter((model) => model.provider === provider);
+    }
     getError() {
       return undefined;
     }
@@ -64,7 +77,16 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
     unregisterProvider() {}
   }
 
-  return { ModelRegistry: FakeModelRegistry, ModelRuntime: FakeModelRuntime };
+  return {
+    ModelRegistry: FakeModelRegistry,
+    ModelRuntime: FakeModelRuntime,
+    DefaultResourceLoader: vi.fn(),
+    SessionManager: vi.fn(),
+    defineTool: vi.fn(),
+    createAgentSession: vi.fn(() => {
+      throw new Error("This fixture only resolves models.");
+    }),
+  };
 });
 
 const { createCredentialProfile, piAgentDir } =
@@ -92,8 +114,15 @@ modelsByAuthPath.set(join(piAgentDir(secondary.id), "auth.json"), [
   secondaryModel,
 ]);
 
-const { findModelForProfile, listModelsForProfile } =
-  await import("./models.ts");
+const {
+  availableModelsForProfile,
+  findModel,
+  findModelForProfile,
+  listModels,
+  listModelsForProfile,
+  modelRegistry,
+} = await import("./models.ts");
+const { selectPiModelWithFallback } = await import("./oneShot.ts");
 
 // Runs on an install that still has its protected default accounts.
 await seedLegacyDefaultAccounts();
@@ -122,11 +151,65 @@ test("persisted OpenAI auth projects models before the SDK availability refresh 
   const authPath = join(piAgentDir(secondary.id), "auth.json");
   writeFileSync(authPath, '{"openai-codex":{}}', { mode: 0o600 });
   staleAvailableAuthPaths.add(authPath);
+  try {
+    assert.deepEqual(
+      (await listModelsForProfile(secondary.id)).map((model) => model.id),
+      ["secondary-only"],
+    );
+  } finally {
+    staleAvailableAuthPaths.delete(authPath);
+  }
+});
 
-  assert.deepEqual(
-    (await listModelsForProfile(secondary.id)).map((model) => model.id),
-    ["secondary-only"],
-  );
+test("a catalog collision is neither displayed nor available as an exact or fallback model", async () => {
+  const upstream = { ...reserved, provider: "google-antigravity" };
+  const entries = [reserved, upstream] as ReturnType<
+    typeof modelRegistry.getAvailable
+  >;
+  const global = vi
+    .spyOn(modelRegistry, "getAvailable")
+    .mockReturnValue(entries);
+  const lookup = vi.spyOn(modelRegistry, "find");
+  try {
+    assert.deepEqual(
+      listModels().map(({ provider }) => provider),
+      [upstream.provider, defaultModel.provider],
+    );
+    assert.equal(findModel(reserved.provider, reserved.id), undefined);
+    assert.equal(lookup.mock.calls.length, 0);
+    assert.deepEqual(
+      (await availableModelsForProfile(secondary.id)).map(({ id }) => id),
+      [secondaryModel.id],
+    );
+    assert.equal(
+      await findModelForProfile(secondary.id, reserved.provider, reserved.id),
+      undefined,
+    );
+    // An unknown profile normally reaches runtime creation; this must refuse first.
+    assert.equal(
+      await findModelForProfile(
+        "unknown-account",
+        reserved.provider,
+        reserved.id,
+      ),
+      undefined,
+    );
+    await assert.rejects(
+      selectPiModelWithFallback(
+        { provider: reserved.provider, modelId: reserved.id },
+        secondary.id,
+      ),
+      /Antigravity is not available in Pandeck yet/,
+    );
+    const ordinaryMiss = await selectPiModelWithFallback(
+      { provider: "openai-codex", modelId: "missing" },
+      secondary.id,
+    );
+    assert.equal(ordinaryMiss?.id, secondaryModel.id);
+  } finally {
+    global.mockRestore();
+    lookup.mockRestore();
+  }
 });
 
 afterAll(() => {

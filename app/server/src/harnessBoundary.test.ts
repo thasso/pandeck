@@ -38,7 +38,8 @@ const EXEMPT_FOLDER = /^(?:piSdk|claudeSdk|harnesses|test)\//;
 /** An engine folder or anything in it: the folder alone loads its index. */
 const ENGINE_FOLDER = /^(?:piSdk|claudeSdk)(?:\/|$)/;
 
-const HARNESS_IDS = new Set(["pi", "claude-sdk"]);
+const HARNESS_IDS = new Set(["pi", "claude-sdk", "antigravity"]);
+const PILOT_FOLDER = /^antigravity(?:\/|$)/;
 
 /** State-only modules: engines may not import any export, including types. */
 const STATE_PROJECTION_MODULES = new Set([
@@ -260,6 +261,7 @@ function scanModule(
   source: string,
 ): {
   engineImports: string[];
+  pilotImports: string[];
   stateProjectionImports: string[];
   harnessComparisons: number;
   computedImports: number;
@@ -276,6 +278,7 @@ function scanModule(
     `${relative(SRC_ROOT, file)} must parse for the boundary scan`,
   );
   const imports = new Set<string>();
+  const pilotImports = new Set<string>();
   const stateProjectionImports = new Set<string>();
   let harnessComparisons = 0;
   // A path the scan cannot read could name an engine module unseen.
@@ -308,6 +311,7 @@ function scanModule(
     else return;
     const target = relative(SRC_ROOT, path);
     if (ENGINE_FOLDER.test(target)) imports.add(target);
+    if (PILOT_FOLDER.test(target)) pilotImports.add(target);
     // tsx also resolves extensionless and .js specifiers to our .ts sources.
     const projectionTarget = extname(target)
       ? target.replace(/\.js$/, ".ts")
@@ -515,6 +519,7 @@ function scanModule(
 
   return {
     engineImports: [...imports].sort(),
+    pilotImports: [...pilotImports].sort(),
     stateProjectionImports: [...stateProjectionImports].sort(),
     harnessComparisons,
     computedImports,
@@ -601,6 +606,27 @@ test("app code reaches engine folders only through the pinned exceptions", () =>
     ENGINE_IMPORT_EXCEPTIONS,
     "Engine imports changed. A new one goes through harnesses/ instead; a removed one deletes its entry in ENGINE_IMPORT_EXCEPTIONS (docs/agent-harnesses.md).",
   );
+});
+
+test("the ACP pilot has no app or engine callers", () => {
+  for (const file of sourceFiles(SRC_ROOT)) {
+    const rel = relative(SRC_ROOT, file);
+    if (PILOT_FOLDER.test(rel)) continue;
+    assert.deepEqual(
+      scanModule(file, readFileSync(file, "utf8")).pilotImports,
+      [],
+      rel,
+    );
+  }
+  const fixture = scanModule(
+    join(SRC_ROOT, "harnesses", "fixture.ts"),
+    `
+    const pilot = import("../antigravity/localHost.ts");
+    if (harness === "antigravity") pilot();
+  `,
+  );
+  assert.deepEqual(fixture.pilotImports, ["antigravity/localHost.ts"]);
+  assert.equal(fixture.harnessComparisons, 1);
 });
 
 test("app code compares harness ids only where pinned", () => {

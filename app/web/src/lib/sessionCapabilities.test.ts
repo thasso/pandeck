@@ -100,7 +100,17 @@ describe("startedModelDisabled", () => {
         ).toBe(true);
   });
 
-  it("offers everything before the first turn", () => {
+  it("refuses the reserved provider before and after the first turn", () => {
+    for (const started of [false, true]) {
+      const session = { ...pi(login), started };
+      expect(startedModelDisabled(session, model("antigravity"))).toBe(true);
+      expect(startedModelDisabled(session, model("google-antigravity"))).toBe(
+        false,
+      );
+    }
+  });
+
+  it("offers executable choices across accounts before the first turn", () => {
     expect(
       startedModelDisabled(
         { harness: "pi", started: false, account: endpointA },

@@ -44,7 +44,10 @@ import {
 } from "../sessionStorage.ts";
 import { owedSwitchContext } from "../sessionSwitchHandoff.ts";
 import { logPathFor } from "../session/log/persistence.ts";
-import { ensureRuntimeSessionWithRuntime } from "../session/runtimePrompt.ts";
+import {
+  ensureRuntimeSessionWithRuntime,
+  promptRuntimeSessionWithRuntime,
+} from "../session/runtimePrompt.ts";
 import { installClaudeStateBuilder } from "../test/claudeSdkSession.ts";
 import { claudeTurnSeam } from "../test/claudeTurnSeam.ts";
 import { seedLegacyDefaultAccounts } from "../test/legacyDefaultAccounts.ts";
@@ -178,6 +181,50 @@ const PENDING_PI: SessionPendingRuntime = {
   account: { kind: "automatic" },
   setBy: "user",
 };
+
+test("an unavailable switch never raises a fence, releases the source, or runs the old target", async () => {
+  const id = freshId();
+  await onClaude(id);
+  const resident = claudeSdkStore.get(id)!;
+  const specs = piOpensForReal();
+  const bindings = sessionStore.bindings(id);
+  const cursor = sessionRuntime.logCursor(id);
+  const pending = {
+    ...PENDING_PI,
+    model: { provider: "antigravity", id: "gemini-fixture" },
+  };
+  sessionStore.setPendingRuntime(id, pending);
+  const row = sessionStore.get(id);
+  const admit = vi.fn();
+  for (const target of [
+    { ...TO_PI, model: pending.model },
+    { ...TO_PI, harness: "antigravity" as never },
+  ]) {
+    await assert.rejects(
+      prepareEngineSwitch(id, target, pending, admit),
+      /Antigravity is not available in Pandeck yet/,
+    );
+    assert.equal(isSwitchingEngines(id), false);
+    assert.equal(harnessRegistry.residentById(id), resident);
+    assert.deepEqual(sessionStore.get(id), row);
+  }
+  await assert.rejects(
+    promptRuntimeSessionWithRuntime(
+      sessionRuntime,
+      resident,
+      "Do not prompt the old engine",
+    ),
+    /Antigravity is not available in Pandeck yet.*change or reset/,
+  );
+  assert.deepEqual(sessionStore.get(id)?.pendingRuntime, pending);
+  assert.deepEqual(sessionStore.bindings(id), bindings);
+  assert.equal(sessionRuntime.logCursor(id), cursor);
+  assert.equal(harnessRegistry.residentById(id), resident);
+  assert.equal(isSwitchingEngines(id), false);
+  assert.deepEqual(wakes, []);
+  assert.deepEqual(specs, []);
+  assert.equal(admit.mock.calls.length, 0);
+});
 
 test("a switch moves the session to pi under its id, fenced until the binding commits", async () => {
   const id = freshId();

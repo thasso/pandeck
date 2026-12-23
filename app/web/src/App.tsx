@@ -39,7 +39,8 @@ import {
   claudeSdkModelOption,
   type Harness,
   type InboxPositionEntry,
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
+  unavailableHarnessReason,
   isCodingAgentType,
   KNOWLEDGE_WORKTREE_ID,
   modelKey,
@@ -2185,7 +2186,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     ? pickerModels.find((m) => modelKey(m) === prefs.lastModelKey)
     : undefined;
   const defaultNewSessionModel =
-    rememberedModel ?? currentSessionModel ?? pickerModels[0];
+    rememberedModel ??
+    (unavailableHarnessReason(undefined, currentSessionModel?.provider)
+      ? undefined
+      : currentSessionModel) ??
+    pickerModels[0];
   const defaultNewSessionThinking = clampThinkingLevelForModel(
     defaultNewSessionModel,
     prefs.lastThinkingLevel ?? state.session?.thinkingLevel ?? "off",
@@ -2214,16 +2219,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       (route.name === "new" || route.name === "sessions"
         ? {
             id: "pending-pi-session",
-            // The harness MUST follow the default model's provider. A remembered
-            // Claude SDK model with a hardcoded "pi" harness would send the first
-            // prompt down the pi path, where findModel("claude-sdk", …) fails with
-            // "model is not available".
-            harness: harnessForModelProvider(defaultNewSessionModel?.provider),
+            ...newSessionRuntimeDefaults(
+              defaultNewSessionModel,
+              defaultNewSessionThinking,
+            ),
             agentType: "assistant" as AgentType,
-            provider: defaultNewSessionModel?.provider,
-            modelId: defaultNewSessionModel?.id,
-            thinkingLevel: defaultNewSessionThinking,
-            mode: undefined as SessionMode | undefined,
             agent: undefined as string | undefined,
           }
         : null),
@@ -4885,6 +4885,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // refuses every run until the user acknowledges running in the app directory,
   // so the composer stays disabled behind the banner that offers exactly that.
   const worktreeMissing = Boolean(displaySession?.worktreeMissing);
+  const firstPromptRuntime = firstPromptRuntimeSelection(
+    displaySession,
+    stagedStart,
+  );
+  const draftRuntimeRefusal =
+    isNewChatRoute && "refused" in firstPromptRuntime
+      ? firstPromptRuntime.refused
+      : undefined;
   // The welcome screen's composer is inert and says why itself; the "no
   // visible models" reason would only repeat that as an error.
   const credentialProfileSendBlockedReason =
@@ -5211,6 +5219,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     () => ({
       ...actions,
       setModel: (provider, id) => {
+        const harness = executableHarnessForModelProvider(provider);
+        if (!harness) return;
         // A started session changes from its next turn: the pick becomes its
         // pending selection (`docs/session-runtime-switching.md`), and nothing
         // here touches what new chats default to.
@@ -5241,9 +5251,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         // chats. The account is not remembered: each new session starts on
         // Automatic.
         update({ lastModelKey: modelKey({ provider, id }) });
-        // Provider implies the harness. The agentType comes from the top-left
-        // agent picker, applied to every harness.
-        const harness = harnessForModelProvider(provider);
         if (isNewChatRoute && !runtimeHasStarted) {
           startStagedSession({
             // Keep the staged identity across a harness switch too: it keys the
@@ -5400,25 +5407,30 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    * runs (`reissuedFirstSend`), whichever control re-issues it.
    */
   const draftId = (pendingStart ?? stagedStart)?.id;
-  const draftRuntime: DraftRuntime = {
-    ...(draftId !== undefined && draftId !== "pending-pi-session"
-      ? { id: draftId }
-      : {}),
-    ...firstPromptRuntimeSelection(displaySession),
-    agentType: displayAgentType,
-    ...(credentialProfileId !== null ? { credentialProfileId } : {}),
-    requiresEnterprise,
-    agent: (pendingStart ?? stagedStart)?.agent,
-    ...(newSessionWindow !== undefined
-      ? { compactionWindow: newSessionWindow }
-      : {}),
-  };
+  const draftRuntime =
+    "refused" in firstPromptRuntime
+      ? null
+      : ({
+          ...(draftId !== undefined && draftId !== "pending-pi-session"
+            ? { id: draftId }
+            : {}),
+          ...firstPromptRuntime,
+          agentType: displayAgentType,
+          ...(credentialProfileId !== null ? { credentialProfileId } : {}),
+          requiresEnterprise,
+          agent: (pendingStart ?? stagedStart)?.agent,
+          ...(newSessionWindow !== undefined
+            ? { compactionWindow: newSessionWindow }
+            : {}),
+        } satisfies DraftRuntime);
   const draftRuntimeRef = useRef(draftRuntime);
   draftRuntimeRef.current = draftRuntime;
   // "Remember these choices" on the review draft: the runtime, persona and
   // agent the draft shows become Start review's saved defaults. The prompt is
   // not taken — the draft's text is this pull request's, not a template.
-  const reviewChoices = reviewDefaultsFromDraft(draftRuntime);
+  const reviewChoices = draftRuntime
+    ? reviewDefaultsFromDraft(draftRuntime)
+    : null;
   const savedReview = state.settings.pullRequestReview;
   const reviewChoicesRemembered =
     reviewChoices !== null &&
@@ -5431,7 +5443,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     savedReview.agentType === reviewChoices.agentType &&
     savedReview.agent === reviewChoices.agent;
   const rememberReviewChoices = useCallback(() => {
-    const choices = reviewDefaultsFromDraft(draftRuntimeRef.current);
+    const runtime = draftRuntimeRef.current;
+    if (!runtime) return;
+    const choices = reviewDefaultsFromDraft(runtime);
     if (!choices) return;
     actions.writeSettings(
       Object.entries({ ...choices, defaultsSaved: true }).map(
@@ -5809,6 +5823,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       reviewCheckoutPending ||
       newSessionNeedsWorktree ||
       credentialProfileSendBlockedReason ||
+      draftRuntimeRefusal ||
       worktreeMissing
     )
       return;
@@ -5847,12 +5862,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         : undefined;
     const review = !displayHasUserPrompt ? pendingWorktreeReview : null;
     if (isNewChatRoute && review) {
-      const runtime = firstPromptRuntimeSelection(displaySession);
+      if (!draftRuntime) return;
       const handoff = {
         worktreeId: review.worktreeId,
         commentIds: review.commentIds,
         target: reviewHandoffSessionTarget({
-          runtime,
+          runtime: draftRuntime,
           agentType: displayAgentType,
           ...(credentialProfileId !== null ? { credentialProfileId } : {}),
           requiresEnterprise,
@@ -5885,7 +5900,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       // Send that exact runtime — model AND the harness derived from it —
       // rather than trusting a possibly incomplete staging record (notably
       // sessions started from a worktree or a Task).
-      const runtime = firstPromptRuntimeSelection(displaySession);
+      const runtime = draftRuntime;
+      if (!runtime) return;
       // Re-sending after a failed first send reuses the HELD send: its staged
       // context (project to provision in, Task, worktree) was already consumed
       // and cleared, so rebuilding it from the pickers would silently drop it.
@@ -5895,7 +5911,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       // rides along so the visible prompt is replaced rather than duplicated.
       const input: HarnessSendInput =
         routing === "reissue-first-send"
-          ? reissuedFirstSend(stagedSend!.input!, draftRuntimeRef.current, {
+          ? reissuedFirstSend(stagedSend!.input!, runtime, {
               text: sentText,
               attachments: allAttachments,
             })
@@ -6024,7 +6040,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    */
   const retryFirstSend = useCallback(() => {
     const send = stagedSend;
-    if (!send) return;
+    const runtime = draftRuntimeRef.current;
+    if (!send || !runtime) return;
     pinTranscriptToBottom();
     if (!send.input) {
       // A review handoff: its bundle is re-run as it was.
@@ -6035,7 +6052,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // A held first send runs what the pickers show NOW, like a composer
     // retry: a pick made after the failure, or an agent the draft dropped
     // since, must not be overruled by the copy held from before it.
-    const input = reissuedFirstSend(send.input, draftRuntimeRef.current, {
+    const input = reissuedFirstSend(send.input, runtime, {
       text: send.input.text,
       ...(send.input.attachments !== undefined
         ? { attachments: send.input.attachments }
@@ -7183,8 +7200,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           ? undefined
           : newSessionNeedsWorktree
             ? "Developer sessions run in a worktree — pick one to continue."
-            : credentialProfileSendBlockedReason,
-        sendBlocked: credentialProfileSendBlocked || reviewCheckoutPending,
+            : (draftRuntimeRefusal ?? credentialProfileSendBlockedReason),
+        sendBlocked:
+          Boolean(draftRuntimeRefusal) ||
+          credentialProfileSendBlocked ||
+          reviewCheckoutPending,
         inertPlaceholder: welcomeScreen
           ? "Connect an account to start chatting"
           : undefined,

@@ -12,6 +12,7 @@
 import {
   clampThinkingLevelForModel,
   modelKey,
+  unavailableHarnessReason,
   type AppSettings,
   type ModelOption,
   type SessionContinueChoice,
@@ -200,6 +201,11 @@ export async function continueOnModel(
     resumeHold: HumanResumeToken | undefined;
   },
 ): Promise<void> {
+  const unavailable = unavailableHarnessReason(
+    undefined,
+    request.model.provider,
+  );
+  if (unavailable) throw new Error(unavailable);
   const sessionId = driver.sessionId;
   const choice = stillOffered(driver, request);
   let continued: Promise<void> | undefined;
