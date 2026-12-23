@@ -42,13 +42,13 @@ vi.mock("./harnesses/models.ts", async (importOriginal) => {
       {
         provider: "claude-sdk",
         id: "sonnet",
-        name: "Claude Sonnet",
+        name: "Sonnet",
         contextWindow: 200_000,
       } as ModelOption,
       {
         provider: "claude-sdk",
         id: "fable",
-        name: "Claude Fable",
+        name: "Fable",
         contextWindow: 200_000,
       } as ModelOption,
     ],
@@ -330,10 +330,7 @@ test("the turn runs on the new engine with the handoff, and an attached viewer f
       model ?? "",
       /^<session-switch>\nSession switch: this session/,
     );
-    assert.match(
-      model ?? "",
-      /moved from Claude Sonnet · Claude to GPT-5\.6 Sol · /,
-    );
+    assert.match(model ?? "", /moved from Sonnet · Claude to GPT-5\.6 Sol · /);
     assert.match(
       model ?? "",
       /<session-history>[\s\S]*first ask[\s\S]*a reply/,
@@ -546,11 +543,11 @@ test("Claude → pi → Claude through the set path: marker, estimate, handoff, 
     assert.ok(onPi, "the session opened on pi");
     const toPi = contextOf(onPi.promptTexts[0], "second ask");
     assert.equal(estimate.tokens, estimateTokens(toPi));
-    assert.match(toPi, /moved from Claude Sonnet · Claude to GPT-5\.6 Sol · /);
+    assert.match(toPi, /moved from Sonnet · Claude to GPT-5\.6 Sol · /);
     assert.match(toPi, /<session-history>[\s\S]*first ask[\s\S]*a reply/);
     assert.match(
       notices(id).at(-1) ?? "",
-      /^Switched from Claude Sonnet · Claude to GPT-5\.6 Sol · Default OpenAI — chosen by you\.$/,
+      /^Switched from Sonnet · Claude to GPT-5\.6 Sol · Default OpenAI — chosen by you\.$/,
     );
 
     // Back to Claude on the account that holds its transcript, which the
@@ -578,7 +575,7 @@ test("Claude → pi → Claude through the set path: marker, estimate, handoff, 
     assert.doesNotMatch(toClaude, /first ask/);
     assert.match(
       notices(id).at(-1) ?? "",
-      /^Switched from GPT-5\.6 Sol · .+ to Claude Sonnet · .+ — chosen by you\.$/,
+      /^Switched from GPT-5\.6 Sol · .+ to Sonnet · .+ — chosen by you\.$/,
     );
     assert.deepEqual(
       sessionStore.bindings(id).map((binding) => binding.harness),
@@ -701,7 +698,7 @@ test("with the Claude SDK disabled a switch to Claude is refused when set and he
   // Applied: held with the setting's own refusal; the session stays on pi.
   await assert.rejects(
     promptRuntimeSessionWithRuntime(sessionRuntime, onPi, "third ask"),
-    /Couldn't switch to Claude Sonnet: Claude SDK is disabled in settings\./,
+    /Couldn't switch to Sonnet: Claude SDK is disabled in settings\./,
   );
   assert.match(
     sessionStore.get(id)?.lastError?.message ?? "",

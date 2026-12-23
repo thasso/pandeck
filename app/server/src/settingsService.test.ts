@@ -872,6 +872,7 @@ describe("the settings message checks come from the registry", () => {
       "models.hidden": ["anthropic:claude"],
       "models.order": ["anthropic:claude"],
       "models.compactionWindows": { "claude-sdk:opus": 400_000 },
+      "claudeSdk.aliasVersions": { opus: "claude-opus-5-5" },
       "speechToText.vocabulary": [{ from: "colour", to: "color" }],
       skills: { notes: "on" },
       peerSpawnRuntimes: [{ id: "runtime", modelId: "model" }],

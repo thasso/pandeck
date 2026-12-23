@@ -521,7 +521,7 @@ test("a Claude processor pinned to an account whose listing lacks its model is n
     });
     const lacking = await proc.processorConfigStatus();
     assert.equal(lacking.configured, false);
-    assert.match(lacking.message ?? "", /Private can't run Claude Haiku\./);
+    assert.match(lacking.message ?? "", /Private can't run Haiku\./);
 
     // An older concrete id runs the same unlisted model; another id the
     // account does list stays configured, as before, whatever its spelling.

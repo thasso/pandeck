@@ -871,7 +871,7 @@ test.each(["runCompleted", "messageCompleted", "prompt result"] as const)(
     const { runtime, adapter } = makeRuntime();
     const local = { kind: "unknown", localPolicy: true } as const;
     const text =
-      "usage limit 401 account can't run Claude Mythos. Refresh the model list or sign in again to retry.";
+      "usage limit 401 account can't run Mythos. Refresh the model list or sign in again to retry.";
     const reports: import("./liveSession.ts").RunFailureReport[] = [];
     const off = subscribeSessionRunFailed((report) => reports.push(report));
     try {

@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { harnessForModelProvider, type Harness } from "@assistant/shared";
 import { getSettings } from "../settings.ts";
 import type { NewSession, PiModel, SessionStart } from "./create.ts";
-import { claudeModelAlias } from "./curatedModels.ts";
+import { claudeSessionModel } from "./curatedModels.ts";
 import {
   piModelForAccount,
   piModelForSlot,
@@ -96,7 +96,8 @@ const engines: Record<Harness, RuntimeSessionEngine> = {
       spec: {
         ...start,
         harness: "claude-sdk",
-        modelId: policy.kind === "merge" ? claudeModelAlias(modelId) : modelId,
+        modelId:
+          policy.kind === "merge" ? claudeSessionModel(modelId) : modelId,
         ...(policy.kind === "named" ? { id: policy.deps.newSessionId() } : {}),
         ...(policy.kind === "assistant"
           ? { additionalSystemPrompt: policy.profileInstructions }

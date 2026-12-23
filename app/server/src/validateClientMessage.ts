@@ -28,6 +28,7 @@ import {
   isPeerRuntimeRelativeCost,
   isThinkingLevel,
   parseRuntimeAccount,
+  parseClaudeVersion,
   parseRuntimeModel,
   MAX_INBOX_POSITIONS,
   MAX_PEER_RUNTIME_DESCRIPTION_CHARS,
@@ -1063,6 +1064,19 @@ function validateModelCompactionWindows(value: unknown): string | null {
   return null;
 }
 
+/** Claude alias to one exact version of that alias's family. */
+function validateClaudeAliasVersions(value: unknown): string | null {
+  if (!isPlainObject(value)) return "must be an object";
+  for (const [alias, version] of Object.entries(value)) {
+    if (
+      typeof version !== "string" ||
+      parseClaudeVersion(version)?.family !== alias
+    )
+      return `.${alias} must name one exact ${alias} version`;
+  }
+  return null;
+}
+
 /**
  * Deep checks for the `json` settings, which are written whole. Keyed by
  * registry path; a test requires one for every `json` descriptor. A reason
@@ -1077,6 +1091,7 @@ export const JSON_SETTING_VALIDATORS: Record<
   "models.order": (value) =>
     isStringArray(value) ? null : "must be a string array",
   "models.compactionWindows": validateModelCompactionWindows,
+  "claudeSdk.aliasVersions": validateClaudeAliasVersions,
   "speechToText.vocabulary": validateVocabulary,
   skills: validateSkillToggles,
   peerSpawnRuntimes: validatePeerSpawnRuntimes,

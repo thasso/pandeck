@@ -21,7 +21,7 @@ const profile: CredentialProfileSummary = {
 const model: ModelOption = {
   provider: "claude-sdk",
   id: "sonnet",
-  name: "Claude Sonnet",
+  name: "Sonnet",
   reasoning: true,
   supportedThinkingLevels: ["low"],
   contextWindow: 200_000,

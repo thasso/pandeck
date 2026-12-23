@@ -13,7 +13,7 @@ import type {
   SessionConfigModel,
 } from "@assistant/shared/session";
 import {
-  claudeModelAlias,
+  claudeSessionModel,
   curatedClaudeModelIds,
 } from "../../harnesses/curatedModels.ts";
 import type { ProviderBinding } from "../log/identity.ts";
@@ -233,7 +233,7 @@ class ClaudeSdkAdapter implements PromptableAdapter {
     await this.driver.setModel(model.id);
     this.emit({
       type: "sessionConfigChanged",
-      model: { provider: PROVIDER, id: claudeModelAlias(model.id) },
+      model: { provider: PROVIDER, id: claudeSessionModel(model.id) },
     });
   }
 

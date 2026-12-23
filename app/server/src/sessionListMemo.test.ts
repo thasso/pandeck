@@ -291,7 +291,7 @@ test("a stored Claude SDK row lists the picker's model, not its credential kind"
   assert.deepEqual(row?.model, {
     provider: "claude-sdk",
     id: "opus",
-    name: "Claude Opus",
+    name: "Opus",
   });
   assert.equal(row?.thinkingLevel, "high");
 });

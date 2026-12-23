@@ -13,12 +13,12 @@ type Captured = Readonly<{
 }>;
 
 /**
- * A trusted isolated host owns the executable, writable mounts and processes.
+ * A trusted host owns the executable, profile directories and processes.
  * Callbacks are already bound. They use only the command's cwd, argv and
- * replacement environment, without a shell. Captured/terminal commands
- * enforce limits and settle on exit, including on failure. Confirmation proves
- * there are no remaining or pending launches for the slot, not just that a
- * signal was sent. The host fences unconfirmed slots independently.
+ * replacement environment, without a shell. Captured and terminal commands
+ * enforce limits and wait for exit. If exit cannot be confirmed, the host
+ * fences the slot. Confirmation proves there are no remaining or pending
+ * launches for the slot, not just that a signal was sent.
  */
 export type AccountSlot = Readonly<{
   isolationId: string;

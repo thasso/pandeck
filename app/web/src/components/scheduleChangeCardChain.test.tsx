@@ -200,7 +200,7 @@ it("a chat card's definition defaults come from the host's agent library", async
   const opus: AccountModelOption = {
     provider: "claude-sdk",
     id: "opus",
-    name: "Claude Opus",
+    name: "Opus",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high"],
     contextWindow: 200_000,
@@ -236,7 +236,7 @@ it("a chat card's definition defaults come from the host's agent library", async
   const model = regionNamed("Roadmap update").querySelector<HTMLElement>(
     '[role="group"][aria-label="Model"]',
   )!;
-  expect(model.textContent).toContain("Agent default (Claude Opus)");
+  expect(model.textContent).toContain("Agent default (Opus)");
   expect(model.textContent).toContain("from roadmap-agent");
 });
 

@@ -26,7 +26,7 @@ vi.mock("./harnesses/models.ts", async (importOriginal) => {
       {
         provider: "claude",
         id: "opus",
-        name: "Claude Opus",
+        name: "Opus",
         contextWindow: 200_000,
       } as ModelOption,
     ],

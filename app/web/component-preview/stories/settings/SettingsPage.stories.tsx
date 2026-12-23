@@ -18,6 +18,7 @@ import {
   settingsAgents,
   settingsSkills,
 } from "../../fixtures/settings.ts";
+import { claudeVersionModels } from "../../fixtures/claudeModels.ts";
 import { ready, loading, failFrom } from "../../../src/lib/loadState.ts";
 
 const noop = () => {};
@@ -167,6 +168,19 @@ export const ModelsHidden: Story = {
         hidden: ["openai-codex:gpt-5.4"],
         order: [],
         compactionWindows: { "claude-sdk:opus": 400_000 },
+      },
+    },
+  },
+};
+export const ModelsClaudeVersions: Story = {
+  args: {
+    section: "models",
+    models: claudeVersionModels,
+    settings: {
+      ...settingsFixture,
+      claudeSdk: {
+        ...settingsFixture.claudeSdk,
+        aliasVersions: { sonnet: "claude-sonnet-5-5" },
       },
     },
   },

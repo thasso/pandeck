@@ -108,7 +108,7 @@ const models: AccountModelOption[] = [
   {
     provider: "claude-sdk",
     id: "sonnet",
-    name: "Claude Sonnet",
+    name: "Sonnet",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high"],
     contextWindow: 200_000,
@@ -118,7 +118,7 @@ const models: AccountModelOption[] = [
   {
     provider: "claude-sdk",
     id: "opus",
-    name: "Claude Opus",
+    name: "Opus",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high"],
     contextWindow: 200_000,
@@ -384,7 +384,7 @@ describe("the Runtime section (S1, D11)", () => {
       }),
     );
     const model = group("Model");
-    expect(model.textContent).toContain("Claude Opus · Work");
+    expect(model.textContent).toContain("Opus · Work");
     expect(model.textContent).toContain("set here");
     expect(model.textContent).toContain("not in reviewer's models");
     const thinking = group("Thinking level");
@@ -407,9 +407,7 @@ describe("the Runtime section (S1, D11)", () => {
       { onSave },
     );
     act(() => buttonIn(group("Model"), "Use agent default").click());
-    expect(group("Model").textContent).toContain(
-      "Agent default (Claude Sonnet)",
-    );
+    expect(group("Model").textContent).toContain("Agent default (Sonnet)");
     expect(group("Model").textContent).toContain("from reviewer");
     save();
     expect(onSave).toHaveBeenCalledWith("a", {
@@ -482,7 +480,7 @@ describe("the Runtime section (S1, D11)", () => {
       { onSave },
     );
     await pick(selectNamed("Agent"), "writer");
-    expect(group("Model").textContent).toContain("Claude Sonnet · Work");
+    expect(group("Model").textContent).toContain("Sonnet · Work");
     expect(group("Model").textContent).toContain("not in writer's models");
     expect(group("Thinking level").textContent).toContain(
       "Agent default (Medium)",
@@ -514,9 +512,7 @@ describe("the Runtime section (S1, D11)", () => {
     );
     expect(() => buttonIn(group("Model"), "Use agent default")).toThrow();
     await pick(selectNamed("Agent"), "reviewer");
-    expect(group("Model").textContent).toContain(
-      "Agent default (Claude Sonnet)",
-    );
+    expect(group("Model").textContent).toContain("Agent default (Sonnet)");
     expect(group("Thinking level").textContent).toContain(
       "Agent default (High)",
     );
@@ -545,7 +541,7 @@ describe("the Runtime section (S1, D11)", () => {
       modelId: "sonnet",
       thinkingLevel: "high",
     });
-    expect(group("Model").textContent).toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Sonnet");
     expect(group("Model").textContent).not.toContain("Work");
     expect(group("Thinking level").textContent).toContain("High");
     expect(text()).not.toContain("Use agent default");
@@ -591,8 +587,8 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     renderDetail(newSession({}, { requiresEnterprise: true }), { onSave });
     await pick(selectNamed("Agent"), "Assistant");
     await answerRetarget(opusHigh);
-    expect(group("Model").textContent).toContain("Claude Opus");
-    expect(group("Model").textContent).not.toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Opus");
+    expect(group("Model").textContent).not.toContain("Sonnet");
     save();
     // Sent as shown (user decision 2026-11-29, F010).
     expect(onSave).toHaveBeenLastCalledWith("a", {
@@ -617,7 +613,7 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     renderDetail(newSession(), { onSave, agentLibrary: degraded });
     await pick(selectNamed("Agent"), "Assistant");
     await answerRetarget(sonnetHigh);
-    expect(group("Model").textContent).toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Sonnet");
     save();
     // Sent as shown (user decision 2026-11-29, F010).
     expect(onSave).toHaveBeenLastCalledWith("a", {
@@ -633,7 +629,7 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     renderDetail(stored, { onSave });
     await pick(selectNamed("Agent"), "Assistant");
     await answerRetarget(sonnetHigh);
-    expect(group("Model").textContent).toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Sonnet");
     // The library changes after the preview answered: Save waits for the
     // re-read instead of saving against the old preview.
     const changed = { ...library };
@@ -669,7 +665,7 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
       mutations: { [key]: ready(true) },
       attempts,
     });
-    expect(group("Model").textContent).toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Sonnet");
     expect(group("Thinking level").textContent).toContain("High");
     expect(retargetReads).toEqual([]);
     // A later, separate change to the stored row shows as stored; the old
@@ -687,8 +683,8 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
       mutations: { [key]: ready(true) },
       attempts,
     });
-    expect(group("Model").textContent).toContain("Claude Opus");
-    expect(group("Model").textContent).not.toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Opus");
+    expect(group("Model").textContent).not.toContain("Sonnet");
     expect(group("Thinking level").textContent).toContain("Medium");
     expect(retargetReads).toEqual([]);
   });
@@ -729,7 +725,7 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     expect(retargetReads).toHaveLength(1);
     await answerRetarget(opusHigh);
     expect(text()).not.toContain(refusal);
-    expect(group("Model").textContent).toContain("Claude Opus");
+    expect(group("Model").textContent).toContain("Opus");
     save();
     expect(onSave).toHaveBeenCalledTimes(1);
   });
@@ -743,8 +739,8 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     expect(retargetReads[0]!.url.searchParams.get("projectId")).toBe("p2");
     await answerRetarget(opusHigh);
     await act(async () => first[0]!.answer(200, { runtime: sonnetHigh }));
-    expect(group("Model").textContent).toContain("Claude Opus");
-    expect(group("Model").textContent).not.toContain("Claude Sonnet");
+    expect(group("Model").textContent).toContain("Opus");
+    expect(group("Model").textContent).not.toContain("Sonnet");
   });
 
   it("reads again when the requirement rises or the accounts' models change", async () => {
@@ -759,12 +755,12 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     save();
     expect(onSave).not.toHaveBeenCalled();
     await answerRetarget(opusHigh);
-    expect(group("Model").textContent).toContain("Claude Opus");
+    expect(group("Model").textContent).toContain("Opus");
     const stored = newSession({}, { requiresEnterprise: true, updatedAtMs: 2 });
     renderDetail(stored, { onSave, accountModelsState: ready([...models]) });
     expect(retargetReads).toHaveLength(1);
     // Refreshing keeps the answer on screen, but Save waits for it.
-    expect(group("Model").textContent).toContain("Claude Opus");
+    expect(group("Model").textContent).toContain("Opus");
     save();
     expect(onSave).not.toHaveBeenCalled();
     await answerRetarget(opusHigh);

@@ -123,7 +123,7 @@ function modelName(model: { provider: string; id: string }): string {
   return modelOption(model)?.name ?? model.id;
 }
 
-/** "Claude Opus · Work" — what the next turn would run on, for messages. */
+/** "Opus · Work" — what the next turn would run on, for messages. */
 function targetText(
   pending: SessionPendingRuntime,
   account?: CredentialProfile,
@@ -917,7 +917,7 @@ async function applyEngineSwitch(
 
 /**
  * The display-only transcript marker of an engine switch (Q21): "Switched from
- * GPT-6 · OpenAI to Claude Opus · Work — chosen by you." Never model context.
+ * GPT-6 · OpenAI to Opus · Work — chosen by you." Never model context.
  */
 function engineSwitchNotice(
   row: SessionMeta,

@@ -67,7 +67,7 @@ function model(
 
 const models: AccountModelOption[] = [
   model(),
-  model({ id: "claude-haiku-4-5", name: "Claude Haiku" }),
+  model({ id: "claude-haiku-4-5", name: "Haiku" }),
   model({
     provider: "openai-codex",
     id: "gpt-5.6",

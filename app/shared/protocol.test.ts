@@ -5,7 +5,10 @@ import {
   CLAUDE_SDK_PROVIDER,
   claudeModelAlias,
   claudeSdkModelOption,
+  claudeVersionName,
   hasWatchTools,
+  isClaudeExactVersion,
+  parseClaudeVersion,
   OPENAI_COMPATIBLE_PROVIDER_ID,
   PEER_PROMPT_EXCERPT_CHARS,
   peerPromptExcerpt,
@@ -198,5 +201,36 @@ test("mythos is its own Claude alias, never sonnet", () => {
   expect(claudeModelAlias("mythos")).toBe("mythos");
   expect(claudeModelAlias("claude-mythos-5-1")).toBe("mythos");
   expect(claudeModelAlias("claude-mythos-5-2")).toBe("mythos");
-  expect(claudeSdkModelOption("mythos")?.name).toBe("Claude Mythos");
+  expect(claudeSdkModelOption("mythos")?.name).toBe("Mythos");
+});
+
+test("a Claude version id parses and names as family-major.minor; anything else is no version", () => {
+  expect(parseClaudeVersion("claude-opus-5-6")).toEqual({
+    id: "claude-opus-5-6",
+    family: "opus",
+    major: 5,
+    minor: 6,
+  });
+  expect(claudeVersionName("claude-opus-5-5")).toBe("Opus-5.5");
+  expect(claudeVersionName("claude-opus-5")).toBe("Opus-5");
+  expect(claudeVersionName("claude-lyra-6-10")).toBe("Lyra-6.10");
+  for (const id of ["opus", "claude-opus-5-5-20261201", "CLAUDE-OPUS-5-5"])
+    expect(isClaudeExactVersion(id), id).toBe(false);
+  expect(claudeSdkModelOption("claude-opus-5-5")).toMatchObject({
+    id: "claude-opus-5-5",
+    name: "Opus-5.5",
+    versionOf: "opus",
+  }); // A family the curated list lacks keeps its own identity, never Sonnet's.
+  expect(claudeSdkModelOption("lyra")).toMatchObject({
+    provider: "claude-sdk",
+    id: "lyra",
+    name: "Lyra",
+  });
+  expect(claudeSdkModelOption("claude-lyra-6")).toMatchObject({
+    id: "claude-lyra-6",
+    name: "Lyra-6",
+    versionOf: "lyra",
+  });
+  expect(claudeSdkModelOption(undefined)?.id).toBe("sonnet");
+  expect(claudeSdkModelOption("claude-opus-4-1-20250805")?.id).toBe("opus");
 });

@@ -15,7 +15,7 @@ import {
 const opus: ModelOption = {
   provider: "claude-sdk",
   id: "claude-opus",
-  name: "Claude Opus",
+  name: "Opus",
   reasoning: true,
   supportedThinkingLevels: ["low", "medium", "high"],
   contextWindow: 200_000,
@@ -62,9 +62,7 @@ describe("runtime slash commands", () => {
     expect(resolveRuntimeCommand("model", "claude-opus", context())).toEqual(
       change,
     );
-    expect(resolveRuntimeCommand("model", "claude OPUS", context())).toEqual(
-      change,
-    );
+    expect(resolveRuntimeCommand("model", "OPUS", context())).toEqual(change);
     expect(resolveRuntimeCommand("model", "gpt-5.5", context())).toEqual({
       kind: "change",
       change: { model: { provider: "openai-codex", id: "gpt-5.5" } },
@@ -122,7 +120,7 @@ describe("runtime slash commands", () => {
 
   it("offers each argument, every harness's models enabled", () => {
     expect(runtimeArgumentOptions("model", context())).toEqual([
-      { value: "claude-opus", label: "Claude Opus" },
+      { value: "claude-opus", label: "Opus" },
       { value: "gpt-5.5", label: "GPT-5.5" },
     ]);
     expect(
@@ -153,7 +151,7 @@ describe("runtime slash commands", () => {
   it("completes a model two endpoints offer as provider/id, each to its own endpoint (F024)", () => {
     const options = runtimeArgumentOptions("model", endpoints);
     expect(options).toEqual([
-      { value: "claude-opus", label: "Claude Opus" },
+      { value: "claude-opus", label: "Opus" },
       {
         value: "openai-compatible-111111111111/llama3",
         label: "Llama 3",

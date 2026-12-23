@@ -114,7 +114,7 @@ test("a move asked for while a model change waits on A's listing waits; the chan
       credentialProfileId: f.live.credentialProfileId,
       model: f.live.modelSelection().model,
     }),
-    /B can't run Claude Mythos/,
+    /B can't run Mythos/,
   );
 });
 
