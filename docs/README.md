@@ -81,9 +81,10 @@ only binding rules; everything else lives here.
   complete), the server moving to guided setup when it sees a usable account
   (pinning the assistant's model to it and naming it Larry), the welcome screen
   and first-account card that reuse Settings' sign-in flows, the guided setup
-  chat with the Personal Assistant (its frozen setup prompt, `models_read`, the
-  Git, GitHub and folder steps, `onboarding_finish`, Finish setup), and the
-  focused shell (no panels, top bar or edge-back) while it lasts.
+  chat with the Personal Assistant (its frozen setup prompt: how Pandeck works,
+  accounts, Git, GitHub, integrations, memory and a first request;
+  `onboarding_finish`, Finish setup), and the focused shell (no panels, top bar
+  or edge-back) while it lasts.
 - `google-read-tools.md` — edge Google read deadlines and the MCP lifecycle
   margin.
 - `github.md` — the one GitHub token: why a classic token, what each scope
