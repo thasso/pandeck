@@ -32,6 +32,7 @@ export function renderedGoogleAnswer(text: string): string {
     !payload ||
     typeof payload !== "object" ||
     Array.isArray(payload) ||
+    ("cardShown" in payload && payload.cardShown === true) ||
     "error" in payload ||
     !("renderRequested" in payload) ||
     typeof payload.renderRequested !== "boolean"
@@ -59,6 +60,7 @@ export function expandRenderArgs(
       includeDescriptions: true,
       includeMeetRecords: true,
       includeMeetArtifacts: true,
+      maxResults: args.maxResults ?? 100,
     };
   }
   if (name === "google_meet_list_records") {

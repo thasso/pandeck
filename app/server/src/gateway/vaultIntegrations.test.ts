@@ -33,11 +33,10 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import tls from "node:tls";
-import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import {
   FAKE_CLIENT,
   FAKE_CLOUD_ID,
@@ -82,6 +81,7 @@ import {
   startGoogleOAuthFake,
   type GoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   WorkerConnection,
   WorkerMethodError,
@@ -115,7 +115,7 @@ import {
 } from "./vaultServer.ts";
 import { selfSignedIdentity } from "./x509.ts";
 
-const root = mkdtempSync(join(tmpdir(), "vault-int-"));
+const root = makeShortSocketDir();
 const vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
   "localhost",
   "127.0.0.1",
@@ -578,6 +578,22 @@ test("bounded remote calls: a held reply answers unavailable on schedule, an abo
   });
 });
 
+test("a remote Atlassian get still accepts an answer after 25 seconds", async () => {
+  const held = await holdingVault();
+  const remote = await link(held.port);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const reading = remote.integrationGet("u1", "atlassian");
+    await until(() => held.held === 1, "the vault get");
+    await vi.advanceTimersByTimeAsync(25_000);
+    held.release();
+    assert.equal((await reading).ok, true);
+  } finally {
+    held.release();
+    vi.useRealTimers();
+  }
+});
+
 // --- Atlassian OAuth records (Task-1411) -----------------------------------
 
 const DIR_ID = integrationDirId("u1", "atlassian");
@@ -902,28 +918,70 @@ test("GitHub: a mint held across a stop is cut and its token dropped; github.tok
   noGithubSecretsIn(v.lines);
 });
 
-test("an edge-side timeout during a held refresh answers unavailable; the vault still stores and serves the rotation", async () => {
+test.each(["timeout", "abort", "disconnect"] as const)(
+  "an edge %s during refresh leaves one flight for later callers and seals the rotation",
+  async (mode) => {
+    const { dir } = sealingDir();
+    const v = await oauthVault(dir);
+    const first = await link(v.port);
+    await unlock(v.control);
+    atl.expiresInS = 60;
+    await connectU1(first);
+    first.close();
+    const remote = await link(v.port, mode === "timeout" ? 300 : undefined);
+    atl.expiresInS = 3600;
+    const sealed = readFileSync(sealedOf(dir), "utf8");
+    const sent = refreshesSent().length;
+    const held = atl.hold("token");
+    const caller = new AbortController();
+    try {
+      const reading = remote.integrationGet("u1", "atlassian", {
+        signal: caller.signal,
+      });
+      await held.arrived;
+      if (mode === "abort") caller.abort();
+      if (mode === "disconnect") remote.close();
+      assert.deepEqual(await reading, { ok: false, unavailable: true });
+      const joined = (
+        mode === "disconnect" ? await link(v.port) : remote
+      ).integrationGet("u1", "atlassian");
+      held.release();
+      accessOf(await joined);
+      assert.equal(refreshesSent().length, sent + 1);
+      assert.equal(storedRefresh(dir), atl.issuedRefresh.at(-1));
+      assert.notEqual(readFileSync(sealedOf(dir), "utf8"), sealed);
+      noSecretsIn(v.lines);
+    } finally {
+      held.release();
+    }
+  },
+);
+
+test("a timed-out Atlassian grant can recover and seal via one immediate reuse", async () => {
   const { dir } = sealingDir();
-  const v = await oauthVault(dir);
-  const first = await link(v.port);
+  const v = await vault(dir, {
+    integrationClients: { atlassian: FAKE_CLIENT },
+    atlassianEndpoint: { ...atl.endpoint, timeoutMs: 250 },
+  });
+  const remote = await link(v.port);
   await unlock(v.control);
   atl.expiresInS = 60;
-  await connectU1(first);
-  first.close();
-  const remote = await link(v.port, 300);
-  atl.expiresInS = 3600;
-  const held = atl.hold("token");
-  const reading = remote.integrationGet("u1", "atlassian");
-  await held.arrived;
-  assert.deepEqual(await reading, { ok: false, unavailable: true });
-  held.release();
-  const rotated = (): boolean =>
-    storedRefresh(dir) === atl.issuedRefresh.at(-1);
-  await until(rotated, "the rotated record");
+  assert.equal((await connectU1(remote)).ok, true);
+  const stored = storedRefresh(dir);
+  const sealed = readFileSync(sealedOf(dir), "utf8");
   const sent = refreshesSent().length;
-  // Cached by the finished refresh: no second refresh.
+  const issued = atl.issuedRefresh.length;
+  let attempts = 0;
+  atl.expiresInS = 3600;
+  atl.token = (request, res) => {
+    // The provider rotates on both attempts, but the first answer is lost.
+    atlToken(request, ++attempts === 1 ? { ...res, status: () => {} } : res);
+  };
   accessOf(await remote.integrationGet("u1", "atlassian"));
-  assert.equal(refreshesSent().length, sent);
+  assert.deepEqual(refreshesSent().slice(sent), [stored, stored]);
+  assert.equal(atl.issuedRefresh.length, issued + 2);
+  assert.equal(storedRefresh(dir), atl.issuedRefresh.at(-1));
+  assert.notEqual(readFileSync(sealedOf(dir), "utf8"), sealed);
   noSecretsIn(v.lines);
 });
 
@@ -2013,7 +2071,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.12");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -2720,8 +2778,7 @@ test("a 1.10 edge links to a 1.9 vault: no slack-token request is sent; get answ
   assert.ok(remote.connected(), "the link stays up");
 });
 
-test("a 1.11 edge links to a 1.10 vault: no tempo request is sent; get answers absent, put and clear unavailable; slack-token and context7 still asked", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+test("against a 1.10 vault no tempo request is sent; get answers absent, puts and clears unavailable; older integrations still asked", async () => {
   const old = await vault12(
     {
       version: "gateway-vault/1.10",
@@ -2765,6 +2822,124 @@ test("a 1.11 edge links to a 1.10 vault: no tempo request is sent; get answers a
     `${VAULT_METHODS.integrationGet} context7`,
   ]);
   assert.ok(remote.connected(), "the link stays up");
+});
+
+const CODER_RECORD_FIXTURE = JSON.stringify({
+  kind: "coder-token",
+  v: 1,
+  deploymentUrl: "https://coder.example.test",
+  coderUserId: "11111111-1111-4111-8111-111111111111",
+  username: "fixture-owner",
+  token: "fake-coder-vault-sentinel",
+  addedAt: 1_900_000_000_000,
+});
+
+test("F003 token-only and compatible records cannot dispatch an OAuth connect on the vault wire", async () => {
+  const { dir } = sealingDir();
+  const v = await githubVault(dir);
+  await unlock(v.control);
+  const raw = await rawCodeLink(v.port);
+  const before = accountsSnapshot(dir);
+  const sent = atl.seen.length + github.seen.length + slack.seen.length;
+  for (const integration of [
+    "github-pat",
+    "forgejo",
+    "context7",
+    "brave",
+    "tempo",
+    "slack-token",
+    "openai-compatible",
+    "coder",
+  ]) {
+    assert.equal(
+      await raw(VAULT_METHODS.integrationConnect, {
+        userId: "u1",
+        integration,
+        code: FAKE_CODE,
+        redirectUri: FAKE_REDIRECT,
+      }),
+      VAULT_INVALID_PARAMS,
+      integration,
+    );
+    assert.equal(
+      atl.seen.length + github.seen.length + slack.seen.length,
+      sent,
+      "no exchange",
+    );
+    assert.equal(accountsSnapshot(dir), before, "no record written");
+  }
+});
+
+test("Coder records require a sealing vault, stay per user and clear the sealed copy", async () => {
+  const plainDir = mkdtempSync(join(root, "vault-plain-"));
+  const plainVault = await vault(plainDir);
+  const plain = await link(plainVault.port);
+  assert.deepEqual(
+    await plain.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: false, unsealed: true },
+  );
+  const recordId = integrationDirId("u1", "coder");
+  assert.equal(existsSync(join(plainDir, "accounts", recordId)), false);
+
+  const { dir } = sealingDir();
+  const sealedVault = await githubVault(dir);
+  const remote = await link(sealedVault.port);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: false, locked: true },
+  );
+  await unlock(sealedVault.control);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: true },
+  );
+  const path = join(dir, "sealed", recordId, `${INTEGRATION_FILE}.sealed`);
+  assert.ok(existsSync(path));
+  assert.ok(!readFileSync(path, "utf8").includes("fake-coder-vault-sentinel"));
+  assert.deepEqual(await remote.integrationGet("u1", "coder"), {
+    ok: true,
+    credential: CODER_RECORD_FIXTURE,
+  });
+  assert.deepEqual(await remote.integrationGet("u2", "coder"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "coder"), { ok: true });
+  assert.equal(existsSync(path), false);
+  assert.deepEqual(await remote.integrationGet("u1", "coder"), {
+    ok: false,
+    absent: true,
+  });
+  for (const line of [...plainVault.lines, ...sealedVault.lines])
+    assert.ok(!line.includes("fake-coder-vault-sentinel"));
+});
+
+test("a 1.12 edge does not ask a 1.11 vault about Coder records", async () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.12");
+  const old = await vault12(
+    {
+      version: "gateway-vault/1.11",
+      compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+    },
+    ["tempo"],
+  );
+  const remote = await link(old.port);
+  assert.deepEqual(await remote.integrationGet("u1", "coder"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "coder", CODER_RECORD_FIXTURE),
+    { ok: false, unavailable: true },
+  );
+  assert.deepEqual(await remote.integrationClear("u1", "coder"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(old.asked, []);
+  await remote.integrationGet("u1", "tempo");
+  assert.deepEqual(old.asked, [`${VAULT_METHODS.integrationGet} tempo`]);
+  assert.ok(remote.connected());
 });
 
 // --- version skew: gateway-vault/1.3 is additive (Task-1444 AC7, F14) ------

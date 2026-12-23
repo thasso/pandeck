@@ -241,10 +241,10 @@ for (const failure of [
   "write",
   "mismatch",
 ] as const) {
-  test(`all eleven settings slots and peers converge independently of migration ${failure}`, () => {
+  test(`all twelve settings slots and peers converge independently of migration ${failure}`, () => {
     const seed = structuredClone(getSettings());
     const slots = listSettingsModelSlots(seed);
-    assert.equal(slots.length, 11);
+    assert.equal(slots.length, 12);
     for (const { slot } of slots)
       Object.assign(slot, {
         provider: ID,

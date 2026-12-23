@@ -315,6 +315,59 @@ describe("injected seams (AC3, AC8)", () => {
   });
 });
 
+describe("advanced field changes", () => {
+  test("an edit reads each advanced field's current value from Jira", async () => {
+    // Jira answers only the fields the read names, as the real API does.
+    vi.mocked(jiraGet).mockImplementation(async (_config, path, query) => {
+      const answer = jiraAnswer(path) as { fields?: Record<string, unknown> };
+      if (!/^\/rest\/api\/3\/issue\/NEB-1$/.test(path)) return answer as never;
+      const held: Record<string, unknown> = {
+        ...answer.fields,
+        [POINTS.id]: 3,
+        [EPIC.id]: "NEB-5",
+      };
+      const asked = String(
+        (query as Record<string, unknown> | undefined)?.fields ?? "",
+      ).split(",");
+      return {
+        ...answer,
+        fields: Object.fromEntries(
+          Object.entries(held).filter(([id]) => asked.includes(id)),
+        ),
+      } as never;
+    });
+    const { items } = await buildJiraMutationItems(
+      config,
+      [{ issue: "NEB-1", fields: { "Story Points": 5, [EPIC.id]: "NEB-7" } }],
+      prepareDeps(),
+    );
+    expect(
+      items[0]!.fieldChanges.map(({ fieldId, from, to }) => ({
+        fieldId,
+        from,
+        to,
+      })),
+    ).toEqual([
+      { fieldId: POINTS.id, from: "3", to: "5" },
+      { fieldId: EPIC.id, from: "NEB-5", to: "NEB-7" },
+    ]);
+  });
+
+  test("a field given by id is labelled with Jira's name for it", async () => {
+    const { items } = await buildJiraMutationItems(
+      config,
+      [{ issue: "NEB-1", fields: { [POINTS.id]: 5, "Epic Link": "NEB-7" } }],
+      prepareDeps(),
+    );
+    expect(
+      items[0]!.fieldChanges.map(({ fieldId, label }) => ({ fieldId, label })),
+    ).toEqual([
+      { fieldId: POINTS.id, label: "Story Points" },
+      { fieldId: EPIC.id, label: "Epic Link" },
+    ]);
+  });
+});
+
 describe("typed errors (AC4a)", () => {
   test("a rejected write is a JiraWriteHttpError and the row shows today's text", async () => {
     const message =
@@ -919,6 +972,288 @@ describe("prepare honours a signal (AC5c)", () => {
     expect(vi.mocked(jiraGet).mock.calls.map((call) => call[1])).toEqual([
       "/rest/api/3/issue/NEB-1",
     ]);
+  });
+});
+
+describe("upload prepare at the Jira client seam (T3)", () => {
+  const request = {
+    operation: "uploadAttachment",
+    issue: " neb-1 ",
+    sourcePath: "/fixture/report.bin",
+  } as const;
+  const frozen = {
+    name: "report.bin",
+    mimeType: "",
+    size: 1000,
+    source: "/fixture/report.bin",
+    stagedAttachmentId: "fixture",
+    sha256: "a".repeat(64),
+  };
+  const issue = { fields: { summary: "Subject", attachment: [] } };
+  const permitted = {
+    permissions: { CREATE_ATTACHMENTS: { havePermission: true } },
+  };
+  const get = vi.mocked(jiraGet);
+
+  function mockReads(meta: unknown = {}, issueAnswer: unknown = issue) {
+    get
+      .mockResolvedValueOnce(issueAnswer)
+      .mockResolvedValueOnce(permitted)
+      .mockResolvedValueOnce(meta);
+  }
+
+  test.each(["signal", "uploadSignal"] as const)(
+    "all three reads are bounded and use %s",
+    async (seam) => {
+      mockReads({ enabled: true, uploadLimit: 1000 });
+      const { signal } = new AbortController();
+      const statUpload = vi.fn(() => ({ size: 1000 }));
+      const freezeUpload = vi.fn(async () => frozen);
+      const built = await buildJiraMutationItems(
+        config,
+        [request],
+        prepareDeps({
+          ...(seam === "signal"
+            ? { uploadSignal: new AbortController().signal }
+            : {}),
+          [seam]: signal,
+          statUpload,
+          freezeUpload,
+        }),
+      );
+      expect(get.mock.calls).toEqual([
+        [
+          config,
+          "/rest/api/3/issue/NEB-1",
+          { fields: "summary,attachment" },
+          { maxResponseBytes: 4 * 1024 * 1024, signal },
+        ],
+        [
+          config,
+          "/rest/api/3/mypermissions",
+          { issueKey: "NEB-1", permissions: "CREATE_ATTACHMENTS" },
+          { maxResponseBytes: 64 * 1024, signal },
+        ],
+        [
+          config,
+          "/rest/api/3/attachment/meta",
+          undefined,
+          { maxResponseBytes: 64 * 1024, signal },
+        ],
+      ]);
+      expect(statUpload).toHaveBeenCalledExactlyOnceWith(request);
+      expect(freezeUpload).toHaveBeenCalledExactlyOnceWith(request, 1000);
+      expect(statUpload.mock.invocationCallOrder[0]).toBeGreaterThan(
+        get.mock.invocationCallOrder[2]!,
+      );
+      expect(freezeUpload).toHaveBeenCalledAfter(statUpload);
+      expect(built).toEqual({
+        warnings: [],
+        items: [
+          {
+            clientId: "item-1",
+            issueKey: "NEB-1",
+            operation: "uploadAttachment",
+            issueUrl: "https://example.atlassian.net/browse/NEB-1",
+            issueSummary: "Subject",
+            fieldChanges: [],
+            attachment: {
+              fileName: "report.bin",
+              mediaType: null,
+              size: 1000,
+              source: "/fixture/report.bin",
+              stagedAttachmentId: "fixture",
+              sha256: frozen.sha256,
+            },
+          },
+        ],
+      });
+    },
+  );
+
+  test("comment permission arguments are unchanged with or without a general signal", async () => {
+    const { signal } = new AbortController();
+    const uploadSignal = AbortSignal.abort();
+    const comment = {
+      operation: "comment",
+      issue: "NEB-1",
+      commentBody: "Hi",
+    } as const;
+    await buildJiraMutationItems(
+      config,
+      [comment],
+      prepareDeps({ uploadSignal }),
+    );
+    await buildJiraMutationItems(
+      config,
+      [comment],
+      prepareDeps({ uploadSignal, signal }),
+    );
+    const query = { issueKey: "NEB-1", permissions: "ADD_COMMENTS" };
+    expect(get.mock.calls).toEqual([
+      [config, "/rest/api/3/mypermissions", query],
+      [config, "/rest/api/3/mypermissions", query, { signal }],
+    ]);
+  });
+
+  const overLimit =
+    "The file for uploadAttachment item item-1 is larger than this Jira site's 1000-byte attachment limit; nothing was prepared.";
+
+  test("an issue 404 propagates without a permission check or freeze", async () => {
+    const missing = new AtlassianHttpError("Issue not found", 404);
+    get.mockRejectedValueOnce(missing);
+    const freezeUpload = vi.fn(async () => frozen);
+    await expect(
+      buildJiraMutationItems(config, [request], prepareDeps({ freezeUpload })),
+    ).rejects.toBe(missing);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(freezeUpload).not.toHaveBeenCalled();
+  });
+
+  test("denied permission stops before the meta read or freeze", async () => {
+    get.mockResolvedValueOnce(issue).mockResolvedValueOnce({
+      permissions: { CREATE_ATTACHMENTS: { havePermission: false } },
+    });
+    const freezeUpload = vi.fn(async () => frozen);
+    await expect(
+      buildJiraMutationItems(config, [request], prepareDeps({ freezeUpload })),
+    ).rejects.toThrow(
+      "Jira does not grant permission to attach files to NEB-1 (CREATE_ATTACHMENTS).",
+    );
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(freezeUpload).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    [
+      { enabled: false },
+      "Attachments are turned off on this Jira site; nothing was prepared.",
+    ],
+    [{ uploadLimit: 1000 }, overLimit],
+  ] as const)("refuses meta %j before freezing", async (meta, message) => {
+    mockReads(meta);
+    const statUpload = vi.fn(() => ({ size: 1001 }));
+    const freezeUpload = vi.fn(async () => frozen);
+    await expect(
+      buildJiraMutationItems(
+        config,
+        [request],
+        prepareDeps({ statUpload, freezeUpload }),
+      ),
+    ).rejects.toThrow(message);
+    expect(freezeUpload).not.toHaveBeenCalled();
+  });
+
+  test.each(["overLimit", { ...frozen, size: 1001 }] as const)(
+    "refuses an over-limit freeze (%j)",
+    async (result) => {
+      mockReads({ uploadLimit: 1000 });
+      const freezeUpload = vi.fn(async () => result);
+      await expect(
+        buildJiraMutationItems(
+          config,
+          [request],
+          prepareDeps({ freezeUpload }),
+        ),
+      ).rejects.toThrow(overLimit);
+      expect(freezeUpload).toHaveBeenCalledExactlyOnceWith(request, 1000);
+    },
+  );
+
+  test.each(
+    [
+      null,
+      [],
+      {},
+      { enabled: "no", uploadLimit: "1000" },
+      { enabled: 0, uploadLimit: -1 },
+      { uploadLimit: 0 },
+      { uploadLimit: 1000.5 },
+      { uploadLimit: Number.MAX_SAFE_INTEGER + 1 },
+      { uploadLimit: 100 * 1024 * 1024 },
+      { uploadLimit: 100 * 1024 * 1024 + 1 },
+    ].map((meta) => ({ meta })),
+  )(
+    "meta $meta does not refuse or lower the default freeze bound",
+    async ({ meta }) => {
+      mockReads(meta);
+      const freezeUpload = vi.fn(async () => frozen);
+      const result = await buildJiraMutationItems(
+        config,
+        [request],
+        prepareDeps({ freezeUpload }),
+      );
+      expect(result.items).toHaveLength(1);
+      expect(freezeUpload).toHaveBeenCalledExactlyOnceWith(request, undefined);
+    },
+  );
+
+  test("a matching name warns and uses the trimmed override", async () => {
+    mockReads(
+      {},
+      { fields: { attachment: [null, { filename: "renamed.bin" }] } },
+    );
+    const result = await buildJiraMutationItems(
+      config,
+      [{ ...request, fileName: " renamed.bin " }],
+      prepareDeps({
+        freezeUpload: async () => ({
+          ...frozen,
+          mimeType: "application/octet-stream",
+        }),
+      }),
+    );
+    expect(result.items[0]?.attachment).toMatchObject({
+      fileName: "renamed.bin",
+      mediaType: "application/octet-stream",
+    });
+    expect(result.warnings).toEqual([
+      "renamed.bin already exists on NEB-1; Jira keeps both files.",
+    ]);
+  });
+
+  test("missing issue, missing seam, gateway config and already-aborted uploads send no requests", async () => {
+    const freezeUpload = vi.fn(async () => frozen);
+    const deps = prepareDeps({ freezeUpload });
+    await expect(
+      buildJiraMutationItems(config, [{ ...request, issue: " " }], deps),
+    ).rejects.toThrow("uploadAttachment item item-1 requires issue.");
+    await expect(
+      buildJiraMutationItems(config, [request], prepareDeps()),
+    ).rejects.toThrow("uploadAttachment is not available here.");
+    await expect(
+      buildJiraMutationItems(
+        { jiraHost: config.jiraHost, gateway: true },
+        [request],
+        deps,
+      ),
+    ).rejects.toThrow(
+      "Jira attachments are not available through the gateway's Jira API; nothing was requested.",
+    );
+    const uploadSignal = AbortSignal.abort(CALLER_GAVE_UP);
+    await expect(
+      buildJiraMutationItems(config, [request], { ...deps, uploadSignal }),
+    ).rejects.toBe(CALLER_GAVE_UP);
+    expect(get).not.toHaveBeenCalled();
+    expect(freezeUpload).not.toHaveBeenCalled();
+  });
+
+  test("an abort during freeze rejects instead of returning an approval item", async () => {
+    mockReads();
+    const controller = new AbortController();
+    await expect(
+      buildJiraMutationItems(
+        config,
+        [request],
+        prepareDeps({
+          uploadSignal: controller.signal,
+          freezeUpload: async () => {
+            controller.abort(CALLER_GAVE_UP);
+            return frozen;
+          },
+        }),
+      ),
+    ).rejects.toBe(CALLER_GAVE_UP);
   });
 });
 

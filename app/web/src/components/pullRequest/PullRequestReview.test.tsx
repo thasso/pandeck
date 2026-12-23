@@ -17,12 +17,12 @@ import type { LoadState } from "../../lib/loadState.ts";
  * The checkout actions of the Pull Requests view's object panel: Review and
  * Create worktree, plus the session action the checkout enables.
  *
- * What they must not get wrong: they address the pull request by all four
- * identity components and nothing else, each busies itself alone while the
- * checkout runs (R5), and they hand off ONLY what the server reported — a
- * refusal reaches no composer and is said on a toast NAMING the pull request
- * (a menu row has no inline home), and the hand-off carries the server's
- * worktree id rather than one this surface had lying around.
+ * What they must not get wrong: Create worktree addresses the pull request by
+ * all four identity components and nothing else, busies itself alone while the
+ * checkout runs (R5), and says what the SERVER reported on a toast NAMING the
+ * pull request (a menu row has no inline home). Review hands the item to the
+ * App at once: the draft opens before the checkout exists, and the App owns
+ * that checkout (`usePullRequestReviewPreparation.test.tsx`).
  */
 
 (
@@ -30,11 +30,7 @@ import type { LoadState } from "../../lib/loadState.ts";
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 const requests: PullRequestViewCheckoutRequest[] = [];
-const handoffs: {
-  number: number;
-  worktreeId: string;
-  outcome: PullRequestCheckoutOutcome;
-}[] = [];
+const reviews: number[] = [];
 const sessions: string[] = [];
 const opened: string[] = [];
 const toasts: {
@@ -176,7 +172,7 @@ let root: Root | undefined;
 
 beforeEach(() => {
   requests.length = 0;
-  handoffs.length = 0;
+  reviews.length = 0;
   sessions.length = 0;
   opened.length = 0;
   toasts.length = 0;
@@ -213,9 +209,10 @@ async function render(
       item={dataOf(state) ?? null}
       onReload={onReload}
       onStartSession={(worktreeId) => sessions.push(worktreeId)}
-      onReview={(handed, worktreeId, outcome) =>
-        handoffs.push({ number: handed.number, worktreeId, outcome })
-      }
+      onReview={(handed) => reviews.push(handed.number)}
+      onStartReview={() => {}}
+      onRetryReviewJob={() => {}}
+      reviewJobs={[]}
     >
       <PullRequestInspector
         state={state}
@@ -273,88 +270,29 @@ async function release(): Promise<void> {
 
 /* --------------------------------- review --------------------------------- */
 
-it("addresses the pull request by all four identity components", async () => {
+it("hands Review to the App at once and checks nothing out itself", async () => {
   answer = created();
-  await render(pr());
-  await click(button(/Review in a session/));
-
-  expect(requests).toEqual([
-    {
-      projectId: "pa",
-      provider: "forgejo",
-      repositoryKey: "acme/pa",
-      number: 7,
-    },
-  ]);
-});
-
-it("hands off the server's worktree id and outcome, and says nothing", async () => {
-  answer = created({ worktreeId: "wt-42" });
   await render(pr({ worktreeId: "wt-stale" }));
-  await click(button(/Review in a session/));
+  await click(button(/Customize review/));
 
-  // The item on screen carries `wt-stale`; the hand-off carries what the
-  // checkout ANSWERED, because that is the checkout that now exists.
-  expect(handoffs).toEqual([
-    {
-      number: 7,
-      worktreeId: "wt-42",
-      outcome: created({ worktreeId: "wt-42" }).outcome,
-    },
-  ]);
-  // Success is silent: the navigation to the composer is the confirmation.
+  // The draft opens immediately and the App prepares the checkout behind it
+  // (`usePullRequestReviewPreparation.test.tsx`); this surface sends nothing.
+  expect(reviews).toEqual([7]);
+  expect(requests).toEqual([]);
   expect(toasts).toEqual([]);
-  expect(host.textContent).not.toContain("wt-42");
 });
 
-it("busies its own row only, and stops when the checkout answers", async () => {
-  answer = created();
-  gate = hold();
+it("never busies Review: pressing it again is how the user returns to the draft", async () => {
   await render(pr({ worktreeId: "wt-1" }));
-  await click(button(/Review in a session/));
+  await click(button(/Customize review/));
 
-  const review = button(/Review in a session/);
-  expect(review.disabled).toBe(true);
-  expect(review.getAttribute("aria-busy")).toBe("true");
-  // R5: everything around it stays interactive.
+  const review = button(/Customize review/);
+  expect(review.disabled).toBe(false);
+  expect(review.getAttribute("aria-busy")).not.toBe("true");
   expect(button(/Merge & clean up/).disabled).toBe(false);
   expect(button(/Update worktree/).disabled).toBe(false);
-
-  await release();
-  expect(button(/Review in a session/).disabled).toBe(false);
-  expect(handoffs).toHaveLength(1);
-});
-
-it("says a refusal on a toast naming the pull request, and hands nothing off", async () => {
-  answer = refused({
-    kind: "diverged",
-    reason:
-      "The checkout on pull-requests is at abc123, which is not in the pull request's head def456.",
-    worktreeId: "wt-1",
-  });
-  await render(pr({ worktreeId: "wt-1" }));
-  await click(button(/Review in a session/));
-
-  expect(handoffs).toEqual([]);
-  expect(toasts.map((toast) => toast.message)).toEqual([
-    "#7: The checkout on pull-requests is at abc123, which is not in the pull request's head def456.",
-  ]);
-  // The act stays on offer — it is the retry.
-  expect(button(/Review in a session/).disabled).toBe(false);
-});
-
-it("states a failure without claiming which side it happened on", async () => {
-  answer = new Error("network down.");
-  await render(pr());
-  await click(button(/Review in a session/));
-
-  expect(handoffs).toEqual([]);
-  expect(toasts).toHaveLength(1);
-  expect(toasts[0]?.message).toContain("#7");
-  expect(toasts[0]?.message).toContain("network down.");
-  expect(toasts[0]?.message).toContain(
-    "Trying again picks up a checkout that was created.",
-  );
+  await click(review);
+  expect(reviews).toEqual([7, 7]);
 });
 
 /* -------------------------------- identity --------------------------------- */
@@ -363,13 +301,13 @@ it("never shows one pull request's busy state under another", async () => {
   answer = created();
   gate = hold();
   await render(pr());
-  await click(button(/Review in a session/));
-  expect(button(/Review in a session/).disabled).toBe(true);
+  await click(button(/Create worktree/));
+  expect(button(/Create worktree/).disabled).toBe(true);
 
   // Same panel component, a DIFFERENT pull request: its state is not this
   // one's.
   await render(pr({ number: 9, url: "https://forge/acme/pa/pulls/9" }));
-  expect(button(/Review in a session/).disabled).toBe(false);
+  expect(button(/Create worktree/).disabled).toBe(false);
   await release();
 });
 
@@ -381,7 +319,7 @@ it("offers neither review nor a checkout for a terminal pull request", async () 
 
   // Its head branch is normally deleted, so the only possible answer would be
   // that the branch is gone — that is not an offer.
-  expect(optionalButton(/Review in a session/)).toBeUndefined();
+  expect(optionalButton(/Customize review/)).toBeUndefined();
   expect(optionalButton(/(Create|Update) worktree/)).toBeUndefined();
   expect(optionalButton(/Clean up/)).toBeDefined();
 });
@@ -423,9 +361,16 @@ it("creates the checkout, refetches, and offers the session on the toast", async
   await render(pr());
   await click(button(/Create worktree/));
 
-  expect(requests).toHaveLength(1);
+  expect(requests).toEqual([
+    {
+      projectId: "pa",
+      provider: "forgejo",
+      repositoryKey: "acme/pa",
+      number: 7,
+    },
+  ]);
   // The checkout alone: no composer, no navigation.
-  expect(handoffs).toEqual([]);
+  expect(reviews).toEqual([]);
   expect(reloads).toBe(1);
   expect(toasts).toHaveLength(1);
   expect(toasts[0]?.message).toBe("#7: created the checkout of pull-requests.");
@@ -453,7 +398,7 @@ it("busies the checkout row alone, and states a refusal on the toast", async () 
   await click(button(/Update worktree/));
 
   expect(button(/Update worktree/).disabled).toBe(true);
-  expect(button(/Review in a session/).disabled).toBe(false);
+  expect(button(/Customize review/).disabled).toBe(false);
 
   await release();
   expect(button(/Update worktree/).disabled).toBe(false);
@@ -469,47 +414,6 @@ it("busies the checkout row alone, and states a refusal on the toast", async () 
 // reader can be somewhere else when it answers. Navigating them into a composer
 // for a pull request they left is the failure; the toast NAMING it, with the
 // hand-off as its action, is what `docs/messaging.md` reserves for exactly this.
-it("does not navigate once its surface is gone; it says so instead", async () => {
-  answer = created();
-  gate = hold();
-  await render(pr());
-  await click(button(/Review in a session/));
-
-  await act(async () => {
-    root?.unmount();
-    root = undefined;
-  });
-  await release();
-
-  expect(handoffs).toEqual([]);
-  expect(toasts.map((toast) => toast.message)).toEqual([
-    "#7: the checkout of pull-requests is ready.",
-  ]);
-  expect(toasts[0]?.action?.label).toBe("Review it");
-  toasts[0]?.action?.onClick();
-  expect(handoffs).toEqual([
-    { number: 7, worktreeId: "wt-new", outcome: created().outcome },
-  ]);
-});
-
-it("states a refusal that lands after its surface is gone, on the toast", async () => {
-  answer = refused({ reason: "The checkout on pull-requests is dirty." });
-  gate = hold();
-  await render(pr());
-  await click(button(/Review in a session/));
-
-  await act(async () => {
-    root?.unmount();
-    root = undefined;
-  });
-  await release();
-
-  expect(handoffs).toEqual([]);
-  expect(toasts.map((toast) => toast.message)).toEqual([
-    "#7: The checkout on pull-requests is dirty.",
-  ]);
-});
-
 /* ------------------------------ the read itself ---------------------------- */
 
 // The panel renders the read's three answers apart (R1): only a read that has

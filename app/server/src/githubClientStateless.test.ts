@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "vitest";
 import {
   fetchRedirectedWithoutCredential,
   githubClientStateHolds,
+  githubGraphqlRateLimit,
   GithubHttpError,
   GithubOriginRefusal,
   githubPrincipal,
@@ -489,4 +490,33 @@ test("a job log refuses an http hop and a fourth redirect (F002)", async () => {
   ).rejects.toMatchObject({ name: "GithubOriginRefusal", kind: "redirect" });
   // The first request and three followed hops; the fourth is refused.
   expect(calls).toHaveLength(4);
+});
+
+test("a stateless GraphQL answer records no GraphQL budget, and refuseRedirects follows not even a same-origin redirect", async () => {
+  const token = "FAKE-GITHUB-TOKEN-SENTINEL-0099";
+  const { calls } = stubFetch((url) =>
+    url.endsWith("/graphql")
+      ? json(
+          { data: {} },
+          {
+            "x-ratelimit-remaining": "4000",
+            "x-ratelimit-reset": "1900000000",
+            "x-ratelimit-resource": "graphql",
+          },
+        )
+      : redirect(301, "https://api.github.com/graphql"),
+  );
+  const config = stateless(token);
+  await githubRequest(config, "POST", "/graphql", { body: {} });
+  expect(githubGraphqlRateLimit(config)).toBe(null);
+  expect(githubClientStateHolds(token)).toBe(false);
+  const error = await githubRequest(config, "GET", "/moved", {
+    refuseRedirects: true,
+  }).catch((err: unknown) => err);
+  expect(error).toBeInstanceOf(GithubHttpError);
+  expect((error as GithubHttpError).status).toBe(301);
+  expect(calls.map((call) => new URL(call.url).pathname)).toEqual([
+    "/graphql",
+    "/moved",
+  ]);
 });

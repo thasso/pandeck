@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
   createHash,
+  createPublicKey,
   generateKeyPairSync,
   randomBytes,
   X509Certificate,
@@ -30,6 +31,7 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { DATA_DIR } from "../config.ts";
+import { deferred } from "../test/deferred.ts";
 import {
   CLAUDE_PATH,
   modelRequest as loopbackRequest,
@@ -38,21 +40,33 @@ import {
   type FakeUpstreams,
 } from "../test/gatewayFixtures.ts";
 import {
+  encodeControlFrame,
+  FrameDecoder,
+  type Frame,
+} from "../workerProtocol/codec.ts";
+import {
   WorkerConnection,
   WorkerRequestError,
+  type MethodHandler,
 } from "../workerProtocol/connection.ts";
 import { createCompatUpstream } from "./compatUpstream.ts";
 import {
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
+  CLIENT_REVOKED,
   GATEWAY_CLIENT_PROTOCOL,
   FileAnswerRefusal,
   PREPARE_ANSWER_MAX_BYTES,
   decodeAccounts,
   decodeApplyAnswer,
+  decodeCoderClientAnswer,
   decodeFileAnswer,
   decodeIntegrationStatus,
   decodePrepareAnswer,
+  decodeScheduleWakeAttendedAnswer,
+  decodeScheduleWakeProbe,
+  decodeScheduleWakeReleaseAnswer,
+  decodeScheduleWakeSetAnswer,
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
@@ -84,7 +98,7 @@ import { fakeJiraAnswer, isWrite } from "../test/jiraMutateFetch.ts";
 import { decodeLeaseGranted, decodeLeaseRevoked } from "./controlMethods.ts";
 import { startGateway, type RunningGateway } from "./gateway.ts";
 import { socketEndpoint } from "../workerProtocol/unixSocketTransport.ts";
-import { edgeTlsFor, issueClientCertificate } from "./x509.ts";
+import { edgeTlsFor, issueClientCertificate, type EdgeTls } from "./x509.ts";
 import { ClientRegistry } from "./clientRegistry.ts";
 import {
   modelConnection,
@@ -124,6 +138,31 @@ import {
   type AtlassianToolDescriptor,
 } from "../gatewayTools/descriptor.ts";
 import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
+import {
+  CODER_ORIGIN,
+  CODER_OWNER,
+  CODER_TOKEN,
+  coderReply,
+  startCoderFake,
+} from "../test/coderFake.ts";
+import {
+  ACTIVE,
+  BUILDS,
+  EXTEND,
+  NEW_BUILD,
+  PATH,
+  SOURCE,
+  WS,
+  diagnostic,
+  form,
+  parameter,
+  queued,
+  serveCoderWrites,
+  uuid,
+  workspace,
+} from "../test/coderWriteFixture.ts";
+import { encodeCoderTokenRecord } from "./coderToken.ts";
+import type { CoderClientRequest, CoderOp } from "../coderWire.ts";
 import { forgejoJson, startForgejoFake } from "../test/forgejoFake.ts";
 import { fakeSlackWatchCredential } from "../test/slackWatchFixture.ts";
 import { encodeApiKeyRecord } from "./apiKeyRecord.ts";
@@ -247,12 +286,19 @@ function newKey() {
   const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   return {
     key: pair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
-    publicKeyPem: pair.publicKey.export({ type: "spki", format: "pem" }),
+    publicKeyPem: pair.publicKey.export({
+      type: "spki",
+      format: "pem",
+    }) as string,
   };
 }
 
-async function enroll(gateway: Edge, userId = "u1"): Promise<Identity> {
-  const code = gateway.clients!.registry.createCode(userId, "test");
+async function enroll(
+  gateway: Edge,
+  userId = "u1",
+  label = "test",
+): Promise<Identity> {
+  const code = gateway.clients!.registry.createCode(userId, label);
   const { key, publicKeyPem } = newKey();
   const { status, json } = await postEnroll(gateway, { code, publicKeyPem });
   assert.equal(status, 200);
@@ -303,6 +349,7 @@ async function dialClient(
   pushes?: string[],
   payloads?: { method: string; json: unknown }[],
   protocol = GATEWAY_CLIENT_PROTOCOL,
+  probe?: MethodHandler,
 ): Promise<WorkerConnection> {
   const socket = tls.connect({
     host: "127.0.0.1",
@@ -318,21 +365,24 @@ async function dialClient(
   const connection = new WorkerConnection(socketEndpoint(socket), {
     handshake: { role: "worker", workerId: "test-client" },
     protocol,
-    handlers: Object.fromEntries(
-      [
-        CLIENT_METHODS.accountsChanged,
-        CLIENT_METHODS.loginEvent,
-        CLIENT_METHODS.toolsChanged,
-        CLIENT_METHODS.settingsEvents,
-      ].map((method) => [
-        method,
-        (payload: { json?: unknown }) => {
-          pushes?.push(method);
-          payloads?.push({ method, json: payload.json });
-          return Promise.resolve(encodeClientMessage({}));
-        },
-      ]),
-    ),
+    handlers: {
+      ...Object.fromEntries(
+        [
+          CLIENT_METHODS.accountsChanged,
+          CLIENT_METHODS.loginEvent,
+          CLIENT_METHODS.toolsChanged,
+          CLIENT_METHODS.settingsEvents,
+        ].map((method) => [
+          method,
+          (payload: { json?: unknown }) => {
+            pushes?.push(method);
+            payloads?.push({ method, json: payload.json });
+            return Promise.resolve(encodeClientMessage({}));
+          },
+        ]),
+      ),
+      ...(probe ? { [CLIENT_METHODS.scheduleWakeProbe]: probe } : {}),
+    },
   });
   open.push({ close: () => connection.end("test done") });
   return connection;
@@ -430,40 +480,175 @@ test("an enrollment code is used once, expires, and yields a certificate of the 
   assert.equal(registry.clients().length, 1);
 });
 
-test("the edge refuses no, foreign and revoked certificates, and a revoked client's open connection", async () => {
+const REVOCATION_PROBES = {
+  modelPort: Buffer.from("GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+  clientPort: encodeControlFrame({
+    type: "hello",
+    version: GATEWAY_CLIENT_PROTOCOL.version,
+    workerId: "test-client",
+  }),
+};
+
+/** All bytes up to close, with a bound even if the gateway never answers. */
+async function probeRefusal(
+  gateway: Edge,
+  port: keyof typeof REVOCATION_PROBES,
+  options: Pick<tls.ConnectionOptions, "key" | "cert"> = {},
+) {
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: gateway.clients![port],
+    ca: gateway.clients!.caPem,
+    ...options,
+  });
+  const chunks: Buffer[] = [];
+  socket.on("error", () => {});
+  socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+  socket.once("secureConnect", () => socket.write(REVOCATION_PROBES[port]));
+  try {
+    await within(
+      new Promise<void>((resolve) => socket.once("close", resolve)),
+      5_000,
+      `${port} refusal`,
+    );
+    return Buffer.concat(chunks);
+  } finally {
+    socket.destroy();
+  }
+}
+
+test("a revoked certificate gets an explicit refusal and close on new model and client sockets", async () => {
+  const gateway = await gatewayWithClients();
+  const identity = await enroll(gateway);
+  assert.equal(gateway.clients!.registry.revoke(identity.clientId), true);
+
+  // The actual HTTPS client sees the fixed JSON, independent of path or token.
+  const response = await modelRequest(gateway, identity, "unused");
+  assert.equal(response.status, 403);
+  assert.deepEqual(JSON.parse(response.text), { error: "client_revoked" });
+
+  const bytes = await probeRefusal(gateway, "clientPort", identity);
+  const frames: Frame[] = [];
+  const decoder = new FrameDecoder();
+  decoder.push(bytes, (frame) => frames.push(frame));
+  decoder.finish();
+  assert.deepEqual(frames, [
+    {
+      type: "refused",
+      version: GATEWAY_CLIENT_PROTOCOL.version,
+      reason: "client_revoked",
+    },
+  ]);
+  assert.equal(upstreams.anthropic.length, 0);
+  assert.deepEqual(gateway.leases.records(), []);
+});
+
+test("only a TLS-verified exact revoked entry gets any refusal bytes on either port", async () => {
+  const gateway = await gatewayWithClients();
+  const registry = gateway.clients!.registry;
+  const edgeTls = JSON.parse(
+    await readFile(join(stateDirs.get(gateway)!, "edge-tls.json"), "utf8"),
+  ) as EdgeTls;
+  const identity = await enroll(gateway);
+  assert.equal(registry.revoke(identity.clientId), true);
+
+  const issue = (issuer: EdgeTls, id: string, keys = newKey()) => {
+    const { certificatePem: cert, fingerprint } = issueClientCertificate(
+      issuer,
+      id,
+      createPublicKey(keys.publicKeyPem),
+    );
+    return { key: keys.key, cert, fingerprint };
+  };
+  // Even an exact revoked record cannot replace certificate verification.
+  const foreign = issue(edgeTlsFor(["localhost"], undefined), "foreign");
+  const old = vi
+    .spyOn(Date, "now")
+    .mockReturnValue(Date.now() - 826 * 86_400_000);
+  const expired = issue(edgeTls, "expired");
+  old.mockRestore();
+  assert.ok(Date.parse(new X509Certificate(expired.cert).validTo) < Date.now());
+  for (const [id, { fingerprint }] of [
+    ["foreign", foreign],
+    ["expired", expired],
+  ] as const) {
+    const code = registry.createCode("u1", id);
+    assert.ok(
+      registry.redeem(code, ({ userId, label }) => ({
+        id,
+        userId,
+        label,
+        fingerprint,
+        createdAt: clock,
+      })),
+    );
+    assert.equal(registry.revoke(id), true);
+  }
+
+  const pending = newKey();
+  const approval = registry.startRequest({
+    publicKeyPem: pending.publicKeyPem,
+    mcpTokenHash: "a".repeat(64),
+    name: "pending",
+    kind: "devbox",
+    from: "127.0.0.1",
+  });
+  assert.ok(approval.ok);
+  assert.equal(registry.decide(approval.userCode, "u1", true), "approved");
+  // Approval didn't create an enrolled client. Even with a cert that verifies
+  // for the approved key, the peer has no matching record before it collects.
+  const notEnrolled = issue(edgeTls, "pending", pending);
+  const cases = [
+    ["missing certificate", {}],
+    ["foreign CA, exact revoked fingerprint", foreign],
+    ["expired local certificate, exact revoked fingerprint", expired],
+    ["malformed identity (empty CN)", issue(edgeTls, "")],
+    ["unknown client id", issue(edgeTls, "unknown")],
+    [
+      "revoked CN, wrong local certificate fingerprint",
+      issue(edgeTls, identity.clientId),
+    ],
+    ["approved but not yet enrolled", notEnrolled],
+  ] as const;
+  for (const [name, options] of cases) {
+    for (const port of ["modelPort", "clientPort"] as const)
+      assert.equal(
+        (await probeRefusal(gateway, port, options)).length,
+        0,
+        `${port}: ${name}`,
+      );
+  }
+
+  // An unreadable registry supplies no revocation evidence, even for the
+  // exact previously enrolled certificate.
+  await writeFile(
+    join(stateDirs.get(gateway)!, "clients.json"),
+    "corrupt json",
+  );
+  for (const port of ["modelPort", "clientPort"] as const)
+    assert.equal((await probeRefusal(gateway, port, identity)).length, 0, port);
+});
+
+test("revocation still refuses requests on already attached model and client connections", async () => {
+  // Leave the sockets attached so the per-request checks, not the periodic
+  // revocation sweep, see the registry change first.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const gateway = await gatewayWithClients();
   const a = await enroll(gateway);
   const connection = await dialClient(gateway, a);
   const { token } = await grant(connection);
-
-  // No client certificate, and one from another CA: the handshake fails.
-  await assert.rejects(modelRequest(gateway, undefined, token));
-  const foreign = edgeTlsFor(["localhost"], undefined);
-  const { key, publicKeyPem } = newKey();
-  const { createPublicKey } = await import("node:crypto");
-  const forged = issueClientCertificate(
-    foreign,
-    a.clientId,
-    createPublicKey(publicKeyPem),
-  );
-  await assert.rejects(
-    modelRequest(gateway, { key, cert: forged.certificatePem }, token),
-  );
-
-  // The enrolled client forwards on a kept-alive connection.
   const agent = new https.Agent({ keepAlive: true, maxSockets: 1 });
   open.push({ close: () => agent.destroy() });
   assert.equal((await modelRequest(gateway, a, token, agent)).status, 200);
-  assert.equal(upstreams.anthropic.length, 1);
 
-  gateway.clients!.registry.revoke(a.clientId);
-  // The same open connection is refused on its next request ...
-  assert.equal((await modelRequest(gateway, a, token, agent)).status, 403);
-  // ... a new one at the handshake's end, and so is the client protocol.
-  // The timer may already have closed the protocol connection.
-  await assert.rejects(modelRequest(gateway, a, token));
+  assert.equal(gateway.clients!.registry.revoke(a.clientId), true);
+  const model = await modelRequest(gateway, a, token, agent);
+  assert.equal(model.status, 403);
+  assert.notDeepEqual(JSON.parse(model.text), { error: CLIENT_REVOKED });
   await assert.rejects(
     connection.request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
+    (err: unknown) =>
+      err instanceof WorkerRequestError && err.code === CLIENT_REVOKED,
   );
   assert.equal(upstreams.anthropic.length, 1);
 });
@@ -2041,14 +2226,24 @@ async function listenerWith(
   options: ClientListenerOptions = {},
   fileOutputMs?: number,
   logs?: string[],
-  endpoints?: Pick<
-    Parameters<typeof startClientListener>[0],
-    "forgejoApiEndpoint" | "apiKeyEndpoints"
+  endpoints?: Partial<
+    Pick<
+      Parameters<typeof startClientListener>[0],
+      | "forgejoApiEndpoint"
+      | "apiKeyEndpoints"
+      | "coderEndpoint"
+      | "coderDeadline"
+      | "scheduleWakeTimer"
+      | "now"
+      | "stateDir"
+    >
   >,
 ): Promise<Edge> {
   const clients = await startClientListener(
     {
-      stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+      stateDir:
+        endpoints?.stateDir ??
+        (await mkdtemp(join(DATA_DIR, "client-listener-"))),
       leases: new LeaseTable(),
       profiles: new ProfileRegistry(),
       compat: createCompatUpstream(),
@@ -2071,10 +2266,724 @@ async function listenerWith(
     options,
   );
   open.push(clients);
-  clients.registry.addUser("u1");
-  clients.registry.addUser("u2");
+  if (!endpoints?.stateDir) {
+    clients.registry.addUser("u1");
+    clients.registry.addUser("u2");
+  }
   return { clients };
 }
+
+const WAKE_DUE = 1_900_000_000_000;
+const WAKE_LEAD = 300_000;
+const WAKE_BOOT = "12".repeat(16);
+const WAKE_LABEL = "fixture-owner/old-box";
+const WAKE_LOOKUP = `/api/v2/users/${CODER_OWNER}/workspace/old-box?include_deleted=false`;
+
+async function wakeListener() {
+  const fake = await startCoderFake();
+  open.push(fake);
+  const vault = stubVault();
+  vault.stored.set(
+    "u1",
+    encodeCoderTokenRecord({
+      deploymentUrl: CODER_ORIGIN,
+      coderUserId: CODER_OWNER,
+      username: "fixture-owner",
+      token: CODER_TOKEN,
+      addedAt: 1,
+    }),
+  );
+  const row = workspace();
+  row.latest_build.status = "stopped";
+  row.latest_build.transition = "stop";
+  const logs: string[] = [];
+  const stateDir = await mkdtemp(join(DATA_DIR, "schedule-listener-"));
+  let now = WAKE_DUE - WAKE_LEAD - 10;
+  let wake: (() => void) | undefined;
+  const deadlines: { ms: number; at: number; controller: AbortController }[] =
+    [];
+  const replyTo = {
+    get: (send: () => void, _res: http.ServerResponse) => send(),
+    post: (send: () => void, _res: http.ServerResponse) => send(),
+  };
+  fake.respond((request, res) => {
+    const reply = (status: number, body: unknown) =>
+      coderReply(status, body)(request, res);
+    if (request.path === WAKE_LOOKUP) return reply(200, row);
+    if (request.path === PATH && request.method === "GET")
+      return replyTo.get(() => reply(200, row), res);
+    if (request.path === BUILDS && request.method === "POST") {
+      const { transition } = JSON.parse(request.body) as { transition: string };
+      const build = {
+        ...queued(transition),
+        ...(transition === "stop" ? { id: uuid(30) } : {}),
+      };
+      return replyTo.post(() => reply(201, build), res);
+    }
+    reply(404, {});
+  });
+  const reopen = () =>
+    listenerWith(
+      vault,
+      undefined,
+      undefined,
+      { coderDeploymentUrl: CODER_ORIGIN },
+      undefined,
+      logs,
+      {
+        stateDir,
+        coderEndpoint: fake.endpoint,
+        now: () => now,
+        coderDeadline(ms) {
+          const controller = new AbortController();
+          deadlines.push({ ms, at: now + ms, controller });
+          return controller.signal;
+        },
+        scheduleWakeTimer(callback) {
+          wake = callback;
+          return () => {
+            if (wake === callback) wake = undefined;
+          };
+        },
+      },
+    );
+  const edge = await reopen();
+  edge.clients!.registry.addUser("u1");
+  edge.clients!.registry.addUser("u2");
+  const identity = await enroll(edge, "u1", WAKE_LABEL);
+  function advance(ms: number) {
+    now += ms;
+    for (const limit of deadlines)
+      if (limit.at <= now) limit.controller.abort();
+  }
+  return {
+    edge,
+    identity,
+    reopen,
+    stateDir,
+    row,
+    logs,
+    deadlines,
+    advance,
+    replyTo,
+    fake,
+    posts: () =>
+      fake.seen
+        .filter((item) => item.method === "POST")
+        .map(({ path, body }) => [path, JSON.parse(body) as unknown]),
+    dial: (probe?: MethodHandler) =>
+      dialClient(
+        edge,
+        identity,
+        undefined,
+        undefined,
+        GATEWAY_CLIENT_PROTOCOL,
+        probe,
+      ),
+    fire() {
+      assert.ok(wake);
+      advance(Math.max(0, WAKE_DUE - WAKE_LEAD - now));
+      wake();
+    },
+    done: (status: string) =>
+      waitFor(() => logs.includes(`scheduleWake: wake ${status}`)),
+  };
+}
+
+const sendWakeSet = async (
+  client: WorkerConnection,
+  dueAtMs: number | null,
+  bootId = WAKE_BOOT,
+) =>
+  decodeScheduleWakeSetAnswer(
+    await client.request(
+      CLIENT_METHODS.scheduleWakeSet,
+      encodeClientMessage({ dueAtMs, bootId }),
+    ),
+  );
+const sendWakeRelease = async (client: WorkerConnection, bootId = WAKE_BOOT) =>
+  decodeScheduleWakeReleaseAnswer(
+    await client.request(
+      CLIENT_METHODS.scheduleWakeRelease,
+      encodeClientMessage({ buildId: NEW_BUILD, bootId }),
+    ),
+  );
+const readyClient = (peer: WorkerConnection) =>
+  peer.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+
+test("Schedule wake requires 1.23 and releases only to the same TLS client and first eligible boot", async () => {
+  // Exercise the attached request check before the sweep can close the socket.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const f = await wakeListener();
+  const old = await dialClient(f.edge, f.identity, undefined, undefined, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.22",
+  });
+  await readyClient(old);
+  await assert.rejects(sendWakeSet(old, WAKE_DUE), {
+    code: "schedule_wake_outdated",
+  });
+  await assert.rejects(sendWakeRelease(old), {
+    code: "schedule_wake_outdated",
+  });
+  await assert.rejects(
+    old.request(
+      CLIENT_METHODS.scheduleWakeAttended,
+      encodeClientMessage({ bootId: WAKE_BOOT }),
+    ),
+    { code: "schedule_wake_outdated" },
+  );
+  assert.deepEqual(f.fake.seen, []);
+  old.end("test: old client off");
+  const publisher = await f.dial();
+  assert.deepEqual(await sendWakeSet(publisher, WAKE_DUE), {
+    stored: true,
+    support: "available",
+  });
+  publisher.end("test: workspace off");
+  await waitFor(() =>
+    f.logs.some((line) =>
+      line.includes(`${f.identity.clientId} scheduleWake.set: ok`),
+    ),
+  );
+  f.replyTo.get = (send) => setImmediate(send);
+  f.fire();
+  await f.done("queued");
+  f.advance(1);
+  f.row.latest_build = { ...queued("start"), status: "running" };
+  const booted = await f.dial();
+  for (const user of ["u1", "u2"]) {
+    const wrong = await dialClient(
+      f.edge,
+      await enroll(f.edge, user, WAKE_LABEL),
+    );
+    assert.deepEqual(await sendWakeRelease(wrong), { refused: "not_owner" });
+    assert.deepEqual(
+      decodeScheduleWakeAttendedAnswer(
+        await wrong.request(
+          CLIENT_METHODS.scheduleWakeAttended,
+          encodeClientMessage({ bootId: WAKE_BOOT }),
+        ),
+      ),
+      { applied: false },
+    );
+  }
+  assert.deepEqual(await sendWakeRelease(booted), {
+    refused: "not_releasable",
+  });
+  assert.deepEqual((await sendWakeSet(booted, null)).scheduledStart, {
+    buildId: NEW_BUILD,
+    dueAtMs: WAKE_DUE,
+    attended: false,
+  });
+  const wrongBoot = "34".repeat(16);
+  assert.equal(
+    (await sendWakeSet(booted, null, wrongBoot)).scheduledStart,
+    undefined,
+  );
+  assert.deepEqual(await sendWakeRelease(booted, wrongBoot), {
+    refused: "not_releasable",
+  });
+  assert.deepEqual(await sendWakeRelease(booted), { released: true });
+  assert.deepEqual(await sendWakeRelease(booted), { refused: "used" });
+  assert.deepEqual(f.posts(), [
+    [BUILDS, { transition: "start", template_version_id: SOURCE }],
+    [BUILDS, { transition: "stop" }],
+  ]);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await assert.rejects(sendWakeSet(booted, WAKE_DUE), { code: CLIENT_REVOKED });
+});
+
+test("Schedule wake persistence fence reports the failed marker only to its TLS client", async () => {
+  // Exercise the attached request check before the sweep can close the socket.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const f = await wakeListener();
+  const owner = await f.dial();
+  const others = await Promise.all(
+    ["u1", "u2"].map(async (user) =>
+      dialClient(f.edge, await enroll(f.edge, user, WAKE_LABEL)),
+    ),
+  );
+  assert.deepEqual(await sendWakeSet(owner, WAKE_DUE), {
+    stored: true,
+    support: "available",
+  });
+  const file = join(f.stateDir, "schedule-wakes.json");
+  const persisted = await readFile(file, "utf8");
+  const reads = f.fake.seen.length;
+  await mkdir(`${file}.tmp`);
+  f.fire();
+  assert.ok(f.logs.includes("scheduleWake: state_write"));
+  // Removing the obstacle doesn't lift the in-process fence.
+  await rmdir(`${file}.tmp`);
+  const unavailable = {
+    stored: false,
+    support: "unavailable",
+    reason: "state_write",
+  };
+  assert.deepEqual(await sendWakeSet(owner, WAKE_DUE), {
+    ...unavailable,
+    lastWake: { dueAtMs: WAKE_DUE, outcome: "failed", code: "state_write" },
+  });
+  for (const other of others)
+    assert.deepEqual(await sendWakeSet(other, null), unavailable);
+  await assert.rejects(
+    owner.request(
+      CLIENT_METHODS.scheduleWakeAttended,
+      encodeClientMessage({ bootId: WAKE_BOOT }),
+    ),
+    { code: "state_write_failed" },
+  );
+  assert.deepEqual(await sendWakeRelease(owner), { refused: "failed" });
+  assert.equal(f.fake.seen.length, reads);
+  assert.deepEqual(f.posts(), []);
+  assert.equal(await readFile(file, "utf8"), persisted);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await assert.rejects(sendWakeSet(owner, WAKE_DUE), { code: CLIENT_REVOKED });
+});
+
+test("Schedule wake N1: a silent socket times out but a newer connection for that client fences the POST", async () => {
+  const f = await wakeListener();
+  const probing = deferred<void>();
+  const old = await f.dial(async (payload, signal) => {
+    decodeScheduleWakeProbe(payload);
+    probing.resolve();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return encodeClientMessage({});
+  });
+  await sendWakeSet(old, WAKE_DUE);
+  f.fire();
+  await probing.promise;
+  const recent = await f.dial();
+  await readyClient(recent);
+  f.advance(10_000);
+  await old.ended;
+  await f.done("client_online");
+  assert.equal(recent.isEnded, false);
+  await readyClient(recent);
+  assert.deepEqual(f.posts(), []);
+  assert.deepEqual((await sendWakeSet(recent, null)).lastWake, {
+    dueAtMs: WAKE_DUE,
+    outcome: "failed",
+    code: "client_online",
+    workspaceStatus: "stopped",
+  });
+});
+
+test("Schedule wake treats a valid unknown-method response as online", async () => {
+  const f = await wakeListener();
+  const old = await f.dial();
+  await sendWakeSet(old, WAKE_DUE);
+  f.fire();
+  await f.done("client_online");
+  assert.deepEqual(f.posts(), []);
+  assert.equal(old.isEnded, false);
+});
+
+test("Schedule wake N2: six seconds of reads plus one shared ten-second probe dispatch once; write deadline is separate", async () => {
+  const f = await wakeListener();
+  const probes: string[] = [];
+  const silent =
+    (id: string): MethodHandler =>
+    async (payload, signal) => {
+      decodeScheduleWakeProbe(payload);
+      probes.push(id);
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      return encodeClientMessage({});
+    };
+  const first = await f.dial(silent("first"));
+  const second = await f.dial(silent("second"));
+  const unrelated = await dialClient(
+    f.edge,
+    await enroll(f.edge, "u1", WAKE_LABEL),
+  );
+  await readyClient(unrelated);
+  await readyClient(second);
+  await sendWakeSet(first, WAKE_DUE);
+  const get = deferred<() => void>();
+  const post = deferred<() => void>();
+  f.replyTo.get = get.resolve;
+  f.replyTo.post = post.resolve;
+  f.deadlines.length = 0;
+  f.fire();
+  const finishGet = await get.promise;
+  assert.deepEqual(
+    f.deadlines.map(({ ms }) => ms),
+    [25_000],
+  );
+  f.advance(6_000);
+  finishGet();
+  await waitFor(() => probes.length === 2);
+  assert.deepEqual(new Set(probes), new Set(["first", "second"]));
+  assert.deepEqual(
+    f.deadlines.map(({ ms }) => ms),
+    [25_000, 10_000],
+  );
+  assert.deepEqual(
+    (
+      await first.request(
+        CLIENT_METHODS.coderApi,
+        encodeClientMessage({ op: "start", workspaceId: WS }),
+      )
+    ).json,
+    { ok: false, code: "coder_busy", effects: "none" },
+  );
+  f.advance(9_999);
+  assert.deepEqual(f.posts(), []);
+  f.advance(1);
+  const finishPost = await post.promise;
+  assert.deepEqual(f.posts(), [
+    [BUILDS, { transition: "start", template_version_id: SOURCE }],
+  ]);
+  assert.deepEqual(
+    f.deadlines.map(({ ms }) => ms),
+    [25_000, 10_000, 30_000],
+  );
+  await Promise.all([first.ended, second.ended]);
+  await readyClient(unrelated);
+  f.advance(10_000);
+  assert.equal(f.deadlines[0]!.controller.signal.aborted, true);
+  assert.equal(f.deadlines[2]!.controller.signal.aborted, false);
+  finishPost();
+  await f.done("queued");
+});
+
+test("Schedule wake N2: real pre-write and public read abort signals close held HTTPS reads", async () => {
+  const f = await wakeListener();
+  const publisher = await f.dial();
+  await sendWakeSet(publisher, WAKE_DUE);
+  for (const ms of [15_000, 25_000]) {
+    f.deadlines.length = 0;
+    const accepted = deferred<void>();
+    const closed = deferred<void>();
+    f.replyTo.get = (_send, res) => {
+      res.once("close", () => closed.resolve());
+      accepted.resolve();
+    };
+    if (ms === 15_000) {
+      const request = publisher.request(
+        CLIENT_METHODS.coderApi,
+        encodeClientMessage({ op: "get", workspaceId: WS }),
+      );
+      await accepted.promise;
+      assert.deepEqual(
+        f.deadlines.map((limit) => limit.ms),
+        [ms],
+      );
+      f.advance(ms);
+      await closed.promise;
+      assert.deepEqual((await request).json, {
+        ok: false,
+        code: "coder_unavailable",
+      });
+    } else {
+      // The lead is now past, as after an edge outage. The held workspace
+      // read itself must abort, without reaching the probe or a POST.
+      f.fire();
+      await accepted.promise;
+      assert.deepEqual(
+        f.deadlines.map((limit) => limit.ms),
+        [ms],
+      );
+      f.advance(ms);
+      await closed.promise;
+      await f.done("coder_unavailable");
+      assert.deepEqual(f.posts(), []);
+    }
+  }
+});
+
+test("Schedule wake N2: pre-write expiry during a probe still sends no POST", async () => {
+  const f = await wakeListener();
+  const probing = deferred<void>();
+  const peer = await f.dial(async (_payload, signal) => {
+    probing.resolve();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return encodeClientMessage({});
+  });
+  await sendWakeSet(peer, WAKE_DUE);
+  const get = deferred<() => void>();
+  f.replyTo.get = get.resolve;
+  f.deadlines.length = 0;
+  f.fire();
+  const finishGet = await get.promise;
+  f.advance(20_000);
+  finishGet();
+  await probing.promise;
+  f.advance(5_000);
+  await peer.ended;
+  await f.done("coder_unavailable");
+  assert.deepEqual(
+    f.deadlines.map(({ ms, controller }) => [ms, controller.signal.aborted]),
+    [
+      [25_000, true],
+      [10_000, false],
+    ],
+  );
+  assert.deepEqual(f.posts(), []);
+});
+
+test("Schedule wake startup prunes only after a successful registry read and keeps the attempt mark", async () => {
+  const f = await wakeListener();
+  const publisher = await f.dial();
+  await sendWakeSet(publisher, WAKE_DUE);
+  // The valid unknown-method response is a completed attempt with no write.
+  f.fire();
+  await f.done("client_online");
+  const wakesPath = join(f.stateDir, "schedule-wakes.json");
+  const registryPath = join(f.stateDir, "clients.json");
+  const original = await readFile(wakesPath, "utf8");
+  await f.edge.clients!.close();
+  await rename(registryPath, `${registryPath}.kept`);
+  const withoutRegistry = await f.reopen();
+  assert.ok(
+    f.logs.includes(
+      "client revocation check deferred: client registry unavailable",
+    ),
+  );
+  assert.equal(await readFile(wakesPath, "utf8"), original);
+  await withoutRegistry.clients!.close();
+  await rename(`${registryPath}.kept`, registryPath);
+  f.edge.clients!.registry.revoke(f.identity.clientId);
+  await f.reopen();
+  assert.deepEqual(JSON.parse(await readFile(wakesPath, "utf8")), {
+    version: 1,
+    clients: {},
+    attempts: { [WS]: WAKE_DUE },
+  });
+  assert.deepEqual(f.posts(), []);
+});
+
+test("coder.api is minor-gated and bound to the registry user, not the payload or tool host", async () => {
+  const fake = await startCoderFake();
+  open.push(fake);
+  const state = serveCoderWrites(fake);
+  const vault = stubVault();
+  vault.stored.set(
+    "u1",
+    encodeCoderTokenRecord({
+      deploymentUrl: CODER_ORIGIN,
+      coderUserId: CODER_OWNER,
+      username: "fixture-owner",
+      token: CODER_TOKEN,
+      addedAt: 1,
+    }),
+  );
+  const logs: string[] = [];
+  const edge = await listenerWith(
+    vault,
+    createEdgeTools({ log: () => {} }),
+    undefined,
+    { coderDeploymentUrl: CODER_ORIGIN },
+    undefined,
+    logs,
+    { coderEndpoint: fake.endpoint },
+  );
+  const identity = await enroll(edge);
+  const owner = await dialClient(edge, identity);
+  const other = await dialClient(edge, await enroll(edge, "u2"));
+  const old = await dialClient(edge, identity, undefined, undefined, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.21",
+  });
+  const raw = async (client: WorkerConnection, input: object) =>
+    (await client.request(CLIENT_METHODS.coderApi, encodeClientMessage(input)))
+      .json;
+  const call = async <K extends CoderOp>(input: CoderClientRequest<K>) => {
+    const reply = await owner.request(
+      CLIENT_METHODS.coderApi,
+      encodeClientMessage(input),
+    );
+    const answer = decodeCoderClientAnswer(input, reply);
+    assert.ok(answer, `unusable reply for ${input.op}`);
+    assert.doesNotMatch(
+      JSON.stringify(answer),
+      /SECRET-CANARY|fixture-coder-session-token/,
+    );
+    return answer;
+  };
+  await assert.rejects(raw(old, { op: "status" }), { code: "coder_outdated" });
+  await assert.rejects(
+    owner.request(CLIENT_METHODS.coderApi, {
+      json: { op: "status" },
+      text: { body: "unused" },
+    }),
+    { code: "invalid_params" },
+  );
+  for (const input of [
+    { op: "get", workspaceId: WS, userId: "u1" },
+    { op: "get", workspaceId: WS, deploymentUrl: CODER_ORIGIN },
+    { op: "start", workspaceId: WS, versionId: ACTIVE },
+    { op: "extend", workspaceId: WS, hours: 0 },
+    { op: "apply", proposal: { v: 1 }, expectedName: "old-box" },
+    { op: "request", path: PATH },
+  ])
+    assert.equal(
+      ((await raw(other, input)) as { code?: string }).code,
+      "invalid_params",
+    );
+  assert.deepEqual(vault.calls, []);
+  assert.deepEqual(fake.seen, []);
+  assert.deepEqual(await raw(other, { op: "get", workspaceId: WS }), {
+    ok: false,
+    code: "coder_not_connected",
+  });
+  assert.deepEqual(vault.calls, ["get u2"]);
+  assert.deepEqual(fake.seen, []);
+  assert.deepEqual(await call({ op: "status" }), {
+    ok: true,
+    op: "status",
+    status: { configured: true, username: "fixture-owner" },
+  });
+  assert.equal((await call({ op: "get", workspaceId: WS })).ok, true);
+  const config = await call({ op: "config", workspaceId: WS });
+  assert.ok(config.ok);
+  assert.equal(config.parameters.find((p) => p.name === "disk")?.value, "100");
+  const evaluate = state.evaluate;
+  state.evaluate = () =>
+    form(parameter("disk", "SECRET-CANARY", { diagnostics: [diagnostic] }));
+  const formError = await call({ op: "form", versionId: ACTIVE });
+  assert.ok(
+    !formError.ok &&
+      formError.code === "coder_form_error" &&
+      "parameters" in formError,
+  );
+  assert.equal(formError.parameters[0]?.name, "disk");
+  assert.equal(formError.parameters[0]?.value, undefined);
+  assert.deepEqual(formError.diagnostics, [
+    { severity: "error", parameter: "disk", code: "fixture.error" },
+  ]);
+  state.evaluate = evaluate;
+
+  const writes = () =>
+    fake.seen.filter((item) => item.path === BUILDS || item.path === EXTEND);
+  const configure = {
+    op: "prepare",
+    operation: "configure",
+    workspaceId: WS,
+    changes: { disk: "120" },
+  } as const;
+  const proposed = await call(configure);
+  assert.ok(proposed.ok);
+  state.evaluate = (version, inputs) =>
+    version === ACTIVE && inputs.disk === "120"
+      ? form(parameter("disk", "SECRET-CANARY", { diagnostics: [diagnostic] }))
+      : evaluate(version, inputs);
+  const refusal = { ok: false, code: "coder_form_error", effects: "none" };
+  const requests = [
+    configure,
+    { op: "apply", proposal: proposed.proposal },
+  ] as const;
+  const replies = await Promise.all(
+    requests.map((input) =>
+      owner.request(CLIENT_METHODS.coderApi, encodeClientMessage(input)),
+    ),
+  );
+  assert.deepEqual(
+    replies.map((reply) => reply.json),
+    [refusal, refusal],
+  );
+  assert.deepEqual(
+    requests.map((input, i) => decodeCoderClientAnswer(input, replies[i]!)),
+    [refusal, refusal],
+  );
+  assert.deepEqual(writes(), []);
+  state.evaluate = evaluate;
+
+  const prepared = await call({
+    op: "prepare",
+    operation: "delete",
+    workspaceId: WS,
+  });
+  assert.ok(prepared.ok);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(
+    await raw(owner, {
+      op: "apply",
+      proposal: prepared.proposal,
+      expectedName: "old-box",
+    }),
+    { ok: false, code: "invalid_params", effects: "none" },
+  );
+  const listed = await owner.request(
+    CLIENT_METHODS.toolsList,
+    encodeClientMessage({}),
+  );
+  assert.doesNotMatch(
+    JSON.stringify(listed.json),
+    /coder_workspace|coder\.api/,
+  );
+  const tool = await owner.request(
+    CLIENT_METHODS.toolsCall,
+    encodeClientMessage({
+      name: "coder_workspace_manage",
+      args: { operation: "delete", workspaceId: WS },
+    }),
+  );
+  assert.equal((tool.json as { ok?: boolean }).ok, false);
+  assert.deepEqual(writes(), []);
+  const applied = await call({ op: "apply", proposal: prepared.proposal });
+  assert.ok(applied.ok);
+  assert.equal(applied.outcome, "queued");
+  assert.equal(applied.build.transition, "delete");
+  assert.equal(
+    (await call({ op: "extend", workspaceId: WS, hours: 1 })).ok,
+    true,
+  );
+  state.row.latest_build.status = "stopped";
+  state.row.latest_build.transition = "stop";
+  assert.equal((await call({ op: "start", workspaceId: WS })).ok, true);
+  assert.deepEqual(
+    writes().map(({ path, body }) => [path, JSON.parse(body)]),
+    [
+      [BUILDS, { transition: "delete" }],
+      [EXTEND, { deadline: "2099-01-01T02:00:00.123Z" }],
+      [BUILDS, { transition: "start", template_version_id: SOURCE }],
+    ],
+  );
+  let accepted!: () => void;
+  let closed!: () => void;
+  const acceptedWrite = new Promise<void>((resolve) => {
+    accepted = resolve;
+  });
+  const writeClosed = new Promise<void>((resolve) => {
+    closed = resolve;
+  });
+  state.onWrite = (_request, res) => {
+    res.once("close", closed);
+    accepted();
+  };
+  const controller = new AbortController();
+  const cancelled = owner.request(
+    CLIENT_METHODS.coderApi,
+    encodeClientMessage({ op: "start", workspaceId: WS }),
+    controller.signal,
+  );
+  await within(acceptedWrite, 2_000, "Coder received one request");
+  controller.abort();
+  await within(writeClosed, 2_000, "client cancel closed Coder's response");
+  assert.deepEqual((await cancelled).json, {
+    ok: false,
+    code: "coder_unavailable",
+    effects: "possible",
+  });
+  assert.ok(vault.calls.slice(1).every((entry) => entry === "get u1"));
+  assert.doesNotMatch(
+    logs.join("\n"),
+    /SECRET-CANARY|fixture-coder-session-token|old-box/,
+  );
+  assert.equal(edge.clients!.registry.revoke(identity.clientId), true);
+  const reads = vault.calls.length;
+  await assert.rejects(raw(owner, { op: "start", workspaceId: WS }));
+  assert.equal(vault.calls.length, reads);
+  assert.equal(writes().length, 4);
+});
 
 const SET = {
   integration: "atlassian",
@@ -3142,6 +4051,51 @@ test("tools.list answers the host's listing; tools.call runs it with the registr
     { ok: true, text: "u1@x.test" },
   );
   assert.deepEqual(calls[1]!.args, { a: 1 });
+});
+
+test("tools.call passes card opt-in only from a 1.21 client that asked", async () => {
+  const calls: HostCall[] = [];
+  const requested: (true | undefined)[] = [];
+  const gateway = await gatewayWithHost(async (caller) => {
+    requested.push(caller.cardPayload);
+    return {
+      ok: true,
+      text: "{}",
+      ...(caller.cardPayload ? { cardPayload: '{"events":[]}' } : {}),
+    };
+  }, calls);
+  const identity = await enroll(gateway);
+  for (const version of ["gateway-client/1.20", "gateway-client/1.21"]) {
+    const connection = await dialClient(
+      gateway,
+      identity,
+      undefined,
+      undefined,
+      { ...GATEWAY_CLIENT_PROTOCOL, version },
+    );
+    for (const flag of [undefined, true]) {
+      const answer = await connection.request(
+        CLIENT_METHODS.toolsCall,
+        encodeClientMessage({
+          name: "stub_read",
+          ...(flag ? { cardPayload: flag } : {}),
+        }),
+      );
+      if (flag && version.endsWith(".21"))
+        assert.deepEqual(answer.json, {
+          ok: true,
+          text: "{}",
+          cardPayload: '{"events":[]}',
+        });
+      else assert.deepEqual(answer.json, { ok: true, text: "{}" });
+    }
+    connection.end("test done");
+  }
+  assert.deepEqual(requested, [undefined, undefined, undefined, true]);
+  assert.deepEqual(
+    calls.map(({ args }) => args),
+    [{}, {}, {}, {}],
+  );
 });
 
 test("tools.call refuses a malformed name or arguments before the host", async () => {
@@ -5413,7 +6367,7 @@ test("L-alpn: /github-git/ over the HTTP parser is not-push with only the fixed 
     assert.doesNotMatch(line, /fake-owner|fake-repo|service=/);
 });
 
-test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden at its head with the fixed path; this edge's revoke cuts it; revoked before connecting, no request is read", async () => {
+test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden at its head with the fixed path; this edge's revoke cuts it", async () => {
   const logs: string[] = [];
   const gateway = await gatewayWithClients(undefined, logs);
   const identity = await enroll(gateway);
@@ -5441,17 +6395,24 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? .*outcome=refused/);
   for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
+});
 
-  // Revoked before connecting: refused at the connection, no request read.
-  const late = await dialAlpn(gateway, identity, [PUSH_ALPN]).catch(
-    () => undefined,
+test("L-alpn: a pre-revoked client gets an explicit refusal without sending a push head", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  assert.equal(gateway.clients!.registry.revoke(identity.clientId), true);
+
+  const late = await dialAlpn(gateway, identity, [PUSH_ALPN]);
+  assert.equal(late.socket.alpnProtocol, PUSH_ALPN);
+  await within(late.closed, 5_000, "revoked push connection closed");
+  const body = '{"error":"client_revoked"}';
+  assert.equal(
+    late.text(),
+    "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n" +
+      `content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
   );
-  if (late) {
-    late.socket.write(pushInfo(relayId()));
-    await late.closed;
-    assert.equal(late.text(), "");
-  }
-  assert.equal(pushPaths(logs).length, 1);
+  assert.deepEqual(pushPaths(logs), []);
 });
 
 /**
@@ -6149,7 +7110,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.20");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.23");
   assert.equal(fake.seen.length, 0);
 });
 

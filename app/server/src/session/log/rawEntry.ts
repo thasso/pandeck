@@ -101,6 +101,11 @@ export type ToolResultRawEntry = RawEntryBase & {
   isError?: boolean;
   /** Rendering-only provider display diff with real file line numbers (pi edit tools). */
   resultDiff?: string;
+  /**
+   * Rendering-only card payload (serialized JSON, at most
+   * `TOOL_CARD_PAYLOAD_MAX_BYTES`), written with the entry; never model context.
+   */
+  cardPayload?: string;
 };
 
 /** Bookkeeping: links a (previously unbound) conversation entry to its native message id. */

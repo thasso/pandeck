@@ -35,6 +35,8 @@ export const REFUSAL_TEXT: Record<JiraReadRefusalCode, string> = {
   sprint_scope_missing: "kind=sprints requires boardId or projectKey.",
   sprint_state_unknown: "Unknown sprint state; use future, active, closed.",
   project_without_board: "No Jira board shows that project.",
+  attachments_issue_missing:
+    "kind=attachments requires issue (an issue key or id, e.g. OPS-73).",
 };
 
 /** The read's loaders and signal, nothing cached. */

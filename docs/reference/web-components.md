@@ -23,8 +23,10 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   pair there.
 - `Composer.tsx` owns both the prompt draft and the separate, transient
   chat-comment draft. `MessageList.tsx` captures transcript anchors and hands
-  them to that one composer; it never renders a floating comment editor. On
-  phones the dock's Send slot becomes Comment while a selection is live, with
+  them to that one composer; it never renders a floating comment editor. It
+  looks up the row's persistence time in current messages when a comment opens.
+  The last matching row wins, and a missing timestamp prevents opening a draft.
+  On phones the dock's Send slot becomes Comment while a selection is live, with
   recording taking precedence over the selection field. Comment mode covers an
   EXISTING pending comment too — selecting one (`chatComments.activeCommentId`,
   set by the chip's edit action or by tapping its highlight in the transcript)
@@ -460,8 +462,7 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   `InitiativesIndexPage` (by state), `InitiativeDetailPage` (header from the
   live summary, members from the keyed read, the five load states, Map/List
   switch), `InitiativeListView`, `InitiativeStateMarks` (Ready/Doing/Blocked/
-  Archived/Running/Outside, shared by node and row), the sidebar's
-  `InitiativeBrowserGroup` (with its own failure and retry),
+  Archived/Running/Outside, shared by node and row),
   `InitiativeInspectorSummary`, and `InitiativeMap`, the only importer of
   `@xyflow/react`, loaded lazily. The map draws the server's boxes and routes as
   they are, adds the built-in overview map, and judges each arrow by its
@@ -1316,39 +1317,42 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
 - `NewSessionQuickStart.tsx` owns the new-session landing's quick-pick rows. The
   rows, cards and sliders themselves come from `common/RuntimePicker.tsx`
   (shared with the workflow start sheet); this file owns which of them the
-  landing shows, in what order, and what a pick stages. Enabled credential
-  profiles are selectable as horizontal account cards in the runtime block
-  immediately after Agent and before Model; cards carry the provider brand icon
-  and are grouped Claude profiles first, then OpenAI profiles, preserving
-  registry order within each provider. Each card carries a fixed-height
-  subscription-usage slot (`common/UsageCycleMeters.tsx`) in place of the old
-  provider label line, fed by `usageIndicators` from the `usage` broadcast
-  topic; the provider word moved into the card's `title` (and the provider
-  icon's own label — deliberately NOT an `aria-label` on the button, which would
-  replace the accessible name and hide the meters from a screen reader) because
-  several accounts can share one provider, so the NAME has to stay visible. A
-  once-a-minute local clock ages those rows, since a snapshot goes stale (and a
-  window rolls over) with nothing arriving to say so. Choosing one scopes the
-  model cards to that account/provider and the profile is sent only on the
-  session's first prompt. There is no profile dropdown. Settings profile changes
-  notify the new-session picker immediately, while an established session always
-  keeps its own model list and binding. It renders (Tasks 119/120; there is NO
-  Task row — staging a Task from here went unused, and the space belongs to the
-  rows that are; a Task is still staged through the composer's context sheet.
-  There is NO hero greeting line — layout stability beats a greeting, the
-  composer placeholder carries it), top to bottom — context rows, then an `<hr>`
-  ruler, then the runtime block (Agent/Provider/Model/Thinking): Project (chips,
-  active projects only, >1 only; staging narrows the worktree cards; while
-  `projectsLoaded` is false the row renders same-height skeleton pills),
-  Worktree (ALWAYS rendered: snap-scroll two-line cards, main checkouts
-  included, tapping the selected card clears; the project line stays even when a
-  project is staged; an empty scope renders a same-height dashed "No worktrees"
-  placeholder so the row never collapses; a "More…" card (Ellipsis icon — the
-  semantic is "there is more to select") opens the composer's context sheet on
-  the Worktree field, rendered ONLY when the row shows worktrees AND the scope
-  hides others; while `worktreesLoaded` is false the row renders same-height
-  skeleton cards so the landing doesn't jump; the row ends with a dashed "+ New
-  worktree" card, rendered only with a project staged and staging through App's
+  landing shows, in what order, and what a pick stages. Its `reviewCheckout`
+  prop shows a pull request review draft's pending checkout as the selected
+  worktree card and disables the other worktree and project picks while the
+  draft is locked to it (`docs/pull-requests.md`). Enabled credential profiles
+  are selectable as horizontal account cards in the runtime block immediately
+  after Agent and before Model; cards carry the provider brand icon and are
+  grouped Claude profiles first, then OpenAI profiles, preserving registry order
+  within each provider. Each card carries a fixed-height subscription-usage slot
+  (`common/UsageCycleMeters.tsx`) in place of the old provider label line, fed
+  by `usageIndicators` from the `usage` broadcast topic; the provider word moved
+  into the card's `title` (and the provider icon's own label — deliberately NOT
+  an `aria-label` on the button, which would replace the accessible name and
+  hide the meters from a screen reader) because several accounts can share one
+  provider, so the NAME has to stay visible. A once-a-minute local clock ages
+  those rows, since a snapshot goes stale (and a window rolls over) with nothing
+  arriving to say so. Choosing one scopes the model cards to that
+  account/provider and the profile is sent only on the session's first prompt.
+  There is no profile dropdown. Settings profile changes notify the new-session
+  picker immediately, while an established session always keeps its own model
+  list and binding. It renders (Tasks 119/120; there is NO Task row — staging a
+  Task from here went unused, and the space belongs to the rows that are; a Task
+  is still staged through the composer's context sheet. There is NO hero
+  greeting line — layout stability beats a greeting, the composer placeholder
+  carries it), top to bottom — context rows, then an `<hr>` ruler, then the
+  runtime block (Agent/Provider/Model/Thinking): Project (chips, active projects
+  only, >1 only; staging narrows the worktree cards; while `projectsLoaded` is
+  false the row renders same-height skeleton pills), Worktree (ALWAYS rendered:
+  snap-scroll two-line cards, main checkouts included, tapping the selected card
+  clears; the project line stays even when a project is staged; an empty scope
+  renders a same-height dashed "No worktrees" placeholder so the row never
+  collapses; a "More…" card (Ellipsis icon — the semantic is "there is more to
+  select") opens the composer's context sheet on the Worktree field, rendered
+  ONLY when the row shows worktrees AND the scope hides others; while
+  `worktreesLoaded` is false the row renders same-height skeleton cards so the
+  landing doesn't jump; the row ends with a dashed "+ New worktree" card,
+  rendered only with a project staged and staging through App's
   `stageNewWorktree` so the first send provisions it), Agent (`QuickPill` chips
   like every other row, personas from `agentTypeDisplay.ts`'s
   `AGENT_TYPE_DISPLAY`, hidden with <2 personas; picking Developer without a

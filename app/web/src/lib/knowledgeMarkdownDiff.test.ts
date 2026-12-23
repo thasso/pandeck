@@ -1,22 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildRenderedDiffMarkdown,
   diffMarkdownLines,
   diffMarkdownWords,
-  stripFrontmatter,
 } from "./knowledgeMarkdownDiff.ts";
-
-describe("stripFrontmatter", () => {
-  it("removes a leading YAML frontmatter block", () => {
-    const text = "---\ntitle: X\nid: y\n---\n\n# Body\n\ntext";
-    expect(stripFrontmatter(text)).toBe("# Body\n\ntext");
-  });
-
-  it("leaves content without frontmatter unchanged", () => {
-    expect(stripFrontmatter("# Body\n\ntext")).toBe("# Body\n\ntext");
-    expect(stripFrontmatter("--- not a fence")).toBe("--- not a fence");
-  });
-});
 
 describe("diffMarkdownLines", () => {
   it("marks added and removed lines while keeping shared context equal", () => {
@@ -98,43 +84,5 @@ describe("diffMarkdownWords", () => {
       ignoreWhitespace: true,
     });
     expect(segments.every((segment) => segment.type === "equal")).toBe(true);
-  });
-});
-
-describe("buildRenderedDiffMarkdown", () => {
-  it("marks intra-paragraph word changes inline while keeping surrounding text", () => {
-    const { markdown, changed } = buildRenderedDiffMarkdown(
-      "The quick brown fox",
-      "The quick red fox",
-    );
-    expect(changed).toBe(true);
-    expect(markdown).toBe("The quick <del>brown</del><ins>red</ins> fox");
-  });
-
-  it("keeps a heading's block marker outside the change mark", () => {
-    const { markdown } = buildRenderedDiffMarkdown(
-      "## Introduction",
-      "## Overview",
-    );
-    expect(markdown).toBe("## <del>Introduction</del><ins>Overview</ins>");
-  });
-
-  it("hoists the list marker outside the mark for a wholly added line", () => {
-    const { markdown } = buildRenderedDiffMarkdown(
-      "- one\n- two",
-      "- one\n- two\n- three",
-    );
-    expect(markdown).toBe("- one\n- two\n- <ins>three</ins>");
-  });
-
-  it("wraps a removed paragraph in <del> and preserves blank-line structure", () => {
-    const { markdown } = buildRenderedDiffMarkdown("Keep\n\nGone", "Keep");
-    expect(markdown).toBe("Keep\n\n<del>Gone</del>");
-  });
-
-  it("reports no change for identical content", () => {
-    expect(buildRenderedDiffMarkdown("same\ntext", "same\ntext").changed).toBe(
-      false,
-    );
   });
 });

@@ -91,6 +91,7 @@ async function settle(): Promise<void> {
     await Promise.resolve();
     await Promise.resolve();
   });
+  await act(async () => vi.dynamicImportSettled());
   const tasks = idleTasks;
   idleTasks = [];
   await act(async () => {

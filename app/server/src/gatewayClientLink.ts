@@ -65,10 +65,12 @@
  * `settings.events` pushes in `DATA_DIR/settings/gateway-settings.json`.
  * Nothing reads that copy yet, and model links never wait for it.
  */
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type {
   GatewayCheckReason,
   GatewayCheckUnavailable,
+  ScheduleWakeStatus,
 } from "@assistant/shared";
 import {
   installRemoteCredentialProfileUpdater,
@@ -87,6 +89,8 @@ import {
   ACCOUNT_ROUTING_MINOR,
   ACCOUNT_UPDATE_MINOR,
   CLIENT_METHODS,
+  CLIENT_REVOKED,
+  CODER_API_MINOR,
   FORGEJO_API_MINOR,
   FORGEJO_KEYED_STATUS_MINOR,
   COMPAT_ACCOUNTS_MINOR,
@@ -98,10 +102,12 @@ import {
   KEYED_API_MAX_REQUEST_BYTES,
   KEYED_API_MINOR,
   LOGIN_CLEAR_MINOR,
+  SCHEDULE_WAKE_MINOR,
   SETTINGS_MINOR,
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
   SLACK_WATCH_MINOR,
+  TOOL_CARD_PAYLOAD_MINOR,
   TOOLS_CHANGED_MINOR,
   decodeJiraApiAnswer,
   decodeSlackWatchAnswer,
@@ -110,6 +116,7 @@ import {
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
+  decodeCoderClientAnswer,
   type PageOffer,
   decodeCompatSaved,
   decodeFileAnswer,
@@ -122,6 +129,10 @@ import {
   decodeIntegrationStatus,
   decodeKeyedStatusAnswer,
   decodeSlackStatusAnswer,
+  decodeScheduleWakeAttendedAnswer,
+  decodeScheduleWakeProbe,
+  decodeScheduleWakeReleaseAnswer,
+  decodeScheduleWakeSetAnswer,
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
@@ -139,6 +150,7 @@ import {
   decodeUploadReleaseAnswer,
   gatewayClientSpeaks,
   encodeClientMessage,
+  encodeCoderClientRequest,
   isCompatFailure,
   shownClientVersion,
   UNKNOWN_ACCOUNT,
@@ -176,7 +188,12 @@ import {
 import { installRemoteJiraPort } from "./remoteJira.ts";
 import { installSlackWatchPort } from "./watches/slackWatchPort.ts";
 import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
+import {
+  createRemoteCoderPorts,
+  type RemoteCoderApproval,
+} from "./remoteCoder.ts";
 import { installRemoteTempoPort } from "./remoteTempo.ts";
+import type { ScheduleWakeLink } from "./schedules/scheduleWakePublisher.ts";
 import {
   installRemoteForgejo,
   type RemoteForgejoResult,
@@ -292,6 +309,10 @@ const OPEN_CALL_MS = 30_000;
 const PUT_CALL_MS = 30_000;
 /** Bounds one logical settings read or write (Task-1652 AC11, PR2 AC8). */
 const SETTINGS_READ_MS = 15_000;
+// The edge bounds confirm/resolve to 15 seconds. Leave time for the link.
+const SCHEDULE_WAKE_CALL_MS = 20_000;
+// Release can use both the edge's 15 s read and its separate 30 s write bound.
+const SCHEDULE_WAKE_RELEASE_MS = 50_000;
 /**
  * How long a settings write waits for its own echo before the save returns
  * (Task-1652 PR2 AC9); a later echo is reconciled like any push.
@@ -342,6 +363,9 @@ export interface GatewayClientLinkOptions {
   /** The relay's loopback model port. */
   relayPort: number;
   log?: (line: string) => void;
+  /** Boot composition only: pass the sealed apply capability to the approval executor. */
+  installCoderApproval?: (approval: RemoteCoderApproval) => void;
+  scheduleWake?: ScheduleWakeLink;
 }
 
 function failure(err: unknown): string {
@@ -373,6 +397,35 @@ export function gatewayPageOffers(): readonly PageOffer[] | undefined {
   return pageOffers;
 }
 
+/** The relay's status survives exit, even if Pandeck did not have a dial open. */
+function relayRevoked(socketPath: string): boolean {
+  const expected = `${CLIENT_REVOKED}\n`;
+  try {
+    const fd = openSync(
+      `${socketPath}.revoked`,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const entry = fstatSync(fd);
+      if (
+        !entry.isFile() ||
+        entry.uid !== process.geteuid?.() ||
+        (entry.mode & 0o777) !== 0o600 ||
+        entry.size !== expected.length
+      )
+        return false;
+      const bytes = Buffer.alloc(expected.length);
+      return (
+        readSync(fd, bytes) === bytes.length && bytes.toString() === expected
+      );
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** Starts the remote link and installs it; it never throws on a dial. */
 export function startGatewayClientLink(
   options: GatewayClientLinkOptions,
@@ -384,6 +437,7 @@ export function startGatewayClientLink(
   let connection: WorkerConnection | undefined;
   let connecting: WorkerConnection | undefined;
   let closing = false;
+  let revoked: "marker" | "handshake" | undefined;
   let reconciled = false;
   let redial: ReturnType<typeof setTimeout> | undefined;
   const needsLogin = new Map<string, boolean>();
@@ -394,17 +448,32 @@ export function startGatewayClientLink(
   let relistAgain = false;
   const serverLeases = new Map<string, Promise<EngineGatewayAccess>>();
   const stateListeners = new Set<(state: GatewayConnectionState) => void>();
-  /** Connected or connecting only: client mode reports no unreachable yet. */
   const stateNow = (): GatewayConnectionState =>
-    connection ? "connected" : "connecting";
+    revoked ? "revoked" : connection ? "connected" : "connecting";
   const stateChanged = (): void => {
     const state = stateNow();
     for (const listener of [...stateListeners]) listener(state);
   };
   let resolveReady!: (ok: boolean) => void;
-  const ready = new Promise<boolean>((resolve) => {
-    resolveReady = resolve;
-  });
+  const nextReadiness = () =>
+    new Promise<boolean>((resolve) => {
+      resolveReady = resolve;
+    });
+  let ready = nextReadiness();
+  const markRevoked = (source: NonNullable<typeof revoked>): void => {
+    if (closing || revoked) return;
+    revoked = source;
+    clearTimeout(redial);
+    redial = undefined;
+    serverLeases.clear();
+    connection?.end("the client is revoked on the gateway");
+    connecting?.end("the client is revoked on the gateway");
+    resolveReady(false);
+    options.scheduleWake?.disconnected(true);
+    stateChanged();
+    log("this client was revoked on the gateway; re-enroll");
+    if (source === "marker") schedule();
+  };
 
   // Client mode from the start: no local account shows before the mirror.
   mirrorRemoteCredentialProfiles([]);
@@ -621,6 +690,10 @@ export function startGatewayClientLink(
       protocol: GATEWAY_CLIENT_PROTOCOL,
       limits: LINK_LIMITS,
       handlers: {
+        [CLIENT_METHODS.scheduleWakeProbe]: (payload) => {
+          decodeScheduleWakeProbe(payload);
+          return Promise.resolve(encodeControlDone());
+        },
         [CLIENT_METHODS.accountsChanged]: (payload) => {
           if (ownsAccountMirror(opened)) {
             const accounts = decodeAccounts(payload);
@@ -660,13 +733,26 @@ export function startGatewayClientLink(
           return Promise.resolve(encodeControlDone());
         },
       },
-      onEnd: (reason) => {
+      onEnd: (reason, { refusal }) => {
         settingsMirror.disconnected(opened);
-        if (connection === opened) {
+        const wasConnected = connection === opened;
+        if (wasConnected) {
           connection = undefined;
           markDisconnected();
           // Login events sent meanwhile are lost (the gateway keeps none).
           remoteLoginsDisconnected();
+        }
+        if (revoked) return;
+        if (!closing) {
+          if (relayRevoked(options.socketPath)) return markRevoked("marker");
+          if (
+            refusal?.reason === CLIENT_REVOKED &&
+            GATEWAY_CLIENT_PROTOCOL.compatible(refusal.version)
+          )
+            return markRevoked("handshake");
+        }
+        if (wasConnected) {
+          options.scheduleWake?.disconnected();
           stateChanged();
         }
         if (closing) return;
@@ -679,6 +765,22 @@ export function startGatewayClientLink(
 
   const connect = async (): Promise<void> => {
     redial = undefined;
+    if (closing || revoked === "handshake") return;
+    if (relayRevoked(options.socketPath)) {
+      if (revoked === "marker") schedule();
+      else markRevoked("marker");
+      return;
+    }
+    if (revoked === "marker") {
+      // A marker belongs to the last relay run. While it exists, the timer
+      // only checks the file. A successful relay start retires it, so even
+      // a link that started first can try the new relay.
+      revoked = undefined;
+      reconciled = false;
+      ready = nextReadiness();
+      stateChanged();
+      if (closing) return;
+    }
     let opened: WorkerConnection | undefined;
     try {
       opened = await dial();
@@ -729,6 +831,7 @@ export function startGatewayClientLink(
       pageOrigin = identity.pageOrigin;
       pageOffers = identity.pageOffers;
       connection = opened;
+      publishScheduleWakeConnection(opened);
       stateChanged();
       log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);
       log(`ready as client ${identity.clientId} of user ${identity.userId}`);
@@ -746,6 +849,8 @@ export function startGatewayClientLink(
         gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
       );
     } catch (err) {
+      if (closing || revoked) return;
+      if (relayRevoked(options.socketPath)) return markRevoked("marker");
       log(`unavailable: ${failure(err)}`);
       // An unpublished dial goes with its failed connect; the redial replaces it.
       if (opened && connection !== opened) opened.end("the connect failed");
@@ -848,19 +953,21 @@ export function startGatewayClientLink(
   };
 
   const schedule = (): void => {
-    if (closing || redial) return;
+    if (closing || revoked === "handshake" || redial) return;
     redial = setTimeout(() => void connect(), REDIAL_MS);
     redial.unref();
   };
 
   const readyWithin = (ms: number): Promise<boolean> =>
-    new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), ms);
-      void ready.then((ok) => {
-        clearTimeout(timer);
-        resolve(ok);
-      });
-    });
+    revoked
+      ? Promise.resolve(false)
+      : new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), ms);
+          void ready.then((ok) => {
+            clearTimeout(timer);
+            resolve(ok);
+          });
+        });
 
   const relayConnection = (): WorkerConnection => {
     if (!connection) throw new Error("the relay is not connected");
@@ -893,7 +1000,8 @@ export function startGatewayClientLink(
   // Discovery and server-side runs own the same single-flight server lease.
   // A second grant would revoke the first at the edge.
   const serverAccess = (profileId: string): Promise<EngineGatewayAccess> => {
-    if (closing) return Promise.reject(new GatewayUnavailableError());
+    if (closing || revoked)
+      return Promise.reject(new GatewayUnavailableError());
     const known = serverLeases.get(profileId);
     if (known) return known;
     const granting = grantClientLease(profileId);
@@ -1495,6 +1603,108 @@ export function startGatewayClientLink(
     }
   };
 
+  const decodeWakeSet = (payload: Payload) => {
+    const answer = decodeScheduleWakeSetAnswer(payload);
+    const status: ScheduleWakeStatus =
+      answer.support === "unavailable"
+        ? {
+            state: "unavailable",
+            reason: answer.reason,
+            remembered: answer.stored,
+          }
+        : answer.stored
+          ? { state: "available" }
+          : {
+              state: "unavailable",
+              reason: "gateway_unavailable",
+              remembered: false,
+            };
+    const last = answer.lastWake;
+    if (last && last.outcome !== "running" && last.outcome !== "started")
+      status.lastWake = { ...last, outcome: last.outcome };
+    return {
+      status,
+      ...(answer.stored &&
+        answer.scheduledStart && { scheduledStart: answer.scheduledStart }),
+    };
+  };
+
+  const publishScheduleWakeConnection = (opened: WorkerConnection): void => {
+    if (!options.scheduleWake) return;
+    if (!gatewayClientSpeaks(opened.peerVersion, SCHEDULE_WAKE_MINOR)) {
+      options.scheduleWake.connected(null);
+      return;
+    }
+    options.scheduleWake.connected({
+      set(input, signal) {
+        let retired = Promise.resolve();
+        const answer = boundedToolRequest<
+          ReturnType<typeof decodeWakeSet> | undefined
+        >(
+          opened,
+          CLIENT_METHODS.scheduleWakeSet,
+          encodeClientMessage(input),
+          signal,
+          decodeWakeSet,
+          () => undefined,
+          SCHEDULE_WAKE_CALL_MS,
+          (request) => {
+            retired = request.then(
+              () => undefined,
+              () => undefined,
+            );
+          },
+        ).catch((err: unknown) => {
+          if (!(err instanceof WorkerRequestError)) return undefined;
+          const reason =
+            err.code === "state_write_failed"
+              ? "state_write"
+              : err.code === "schedule_wake_outdated"
+                ? "old_gateway"
+                : err.code === CLIENT_REVOKED
+                  ? "client_revoked"
+                  : undefined;
+          return (
+            reason &&
+            ({
+              status: { state: "unavailable", reason, remembered: false },
+            } as const)
+          );
+        });
+        return { answer, retired };
+      },
+      async attended(bootId, signal) {
+        const answer = await boundedToolRequest<
+          ReturnType<typeof decodeScheduleWakeAttendedAnswer> | undefined
+        >(
+          opened,
+          CLIENT_METHODS.scheduleWakeAttended,
+          encodeClientMessage({ bootId }),
+          signal,
+          decodeScheduleWakeAttendedAnswer,
+          () => undefined,
+          SCHEDULE_WAKE_CALL_MS,
+        ).catch(() => undefined);
+        // Both valid applied values are acknowledgements. Refused, malformed
+        // and timed-out responses retain the pending bit.
+        return answer !== undefined;
+      },
+      async release(input, signal) {
+        if (connection !== opened || opened.isEnded || signal.aborted)
+          return false;
+        return boundedToolRequest(
+          opened,
+          CLIENT_METHODS.scheduleWakeRelease,
+          encodeClientMessage(input),
+          signal,
+          (payload) => "released" in decodeScheduleWakeReleaseAnswer(payload),
+          () => false,
+          SCHEDULE_WAKE_RELEASE_MS,
+        ).catch(() => false);
+      },
+    });
+  };
+
   /**
    * A request the link could not make, or an answer it refused, as the tool
    * groups' refusal: a file it cannot take is its own (Task-1441 P7a).
@@ -1604,16 +1814,23 @@ export function startGatewayClientLink(
   let fileCall: object | undefined;
 
   const uninstallTools = installRemoteToolPort({
-    async call(name, args, signal) {
+    async call(name, args, signal, options) {
       const opened = connection;
       if (!opened) throw new RemoteToolRefusal("gateway_unavailable");
+      const cardPayload =
+        options?.cardPayload === true &&
+        gatewayClientSpeaks(opened.peerVersion, TOOL_CARD_PAYLOAD_MINOR);
       try {
         return await boundedToolRequest<RemoteToolAnswer>(
           opened,
           CLIENT_METHODS.toolsCall,
-          encodeClientMessage({ name, args }),
+          encodeClientMessage({
+            name,
+            args,
+            ...(cardPayload ? { cardPayload } : {}),
+          }),
           signal,
-          decodeToolAnswer,
+          (payload) => decodeToolAnswer(payload, { cardPayload }),
           (code) => ({ ok: false, code, message: "" }),
           GOOGLE_LONG_READS.has(name) ? GOOGLE_READ_CALL_MS : TOOL_CALL_MS,
         );
@@ -1761,9 +1978,22 @@ export function startGatewayClientLink(
     },
     uploads,
   });
+  const coder = createRemoteCoderPorts(
+    () => (closing ? undefined : connection),
+    {
+      supports: (version) => gatewayClientSpeaks(version, CODER_API_MINOR),
+      encode: encodeCoderClientRequest,
+      decode: decodeCoderClientAnswer,
+      send: (peer, payload, signal) =>
+        peer.request(CLIENT_METHODS.coderApi, payload, signal),
+    },
+  );
   let uninstall: () => void = () => {};
   const link: GatewayLink = {
-    ready,
+    coder: coder.requests,
+    get ready() {
+      return ready;
+    },
     connectionState: stateNow,
     onConnectionState(listener) {
       stateListeners.add(listener);
@@ -1838,6 +2068,7 @@ export function startGatewayClientLink(
     async close() {
       if (closing) return;
       closing = true;
+      resolveReady(false);
       serverLeases.clear();
       uninstall();
       uninstallProfileUpdater();
@@ -1859,6 +2090,7 @@ export function startGatewayClientLink(
       mirrorRemoteCredentialProfiles(undefined);
     },
   };
+  options.installCoderApproval?.(coder.approval);
   uninstall = installGatewayLink(link);
   void connect();
   return link;

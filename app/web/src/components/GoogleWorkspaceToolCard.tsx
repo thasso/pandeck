@@ -1,4 +1,6 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import type { LazyBlockRef, LiveBodyRef } from "@assistant/shared/session";
+import { isMinutesLike } from "@assistant/shared/toolCards";
 import {
   CalendarDays,
   CheckCircle2,
@@ -23,7 +25,9 @@ import {
   XCircle,
 } from "lucide-react";
 import type { DisplayBlock } from "@assistant/shared";
+import { cardPayloadLoadError } from "../lib/cardPayload.ts";
 import { authHeaders, serverHttpOrigin } from "../lib/serverOrigin.ts";
+import type { ToolRenderContext } from "./tools/registry.tsx";
 import { normalizedToolName } from "./tools/toolName.ts";
 import {
   ChatWideCard,
@@ -32,7 +36,8 @@ import {
   ExternalTitle,
   Panel,
 } from "./ChatWideCard.tsx";
-import { ErrorNote, Skeleton } from "./common/load.tsx";
+import { ErrorNote, PaneLoading, Skeleton } from "./common/load.tsx";
+import { useViewportProximity } from "./common/useNearViewport.ts";
 import { LinkButton } from "./common/LinkButton.tsx";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -64,12 +69,19 @@ type CalendarPayload = {
   localTo?: string | null;
   eventCount?: number;
   events?: CalendarEvent[];
+  firstEventNumber?: number;
+  omittedEventCount?: number;
+  moreBeyondFetched?: boolean;
+  truncated?: boolean;
+  scanLimitReached?: boolean;
 };
 
 type CalendarEvent = {
   title?: string;
   htmlLink?: string | null;
   description?: string | null;
+  descriptionShortened?: boolean;
+  omittedDetails?: string[];
   localStart?: string | null;
   localEnd?: string | null;
   start?: string | null;
@@ -81,6 +93,7 @@ type CalendarEvent = {
   conferenceLinks?: ConferenceLink[];
   attachments?: CalendarAttachment[];
   meetRecords?: MeetRecord[];
+  meetDetailsNotLoaded?: boolean;
 };
 
 type CalendarAttachment = {
@@ -141,6 +154,7 @@ type MeetRecord = {
   endTime?: string | null;
   participantCount?: number;
   participants?: MeetParticipant[];
+  participantsOmitted?: number;
   calendarMatches?: CalendarMatch[];
   artifacts?: MeetArtifact[];
   artifactSummary?: {
@@ -274,22 +288,32 @@ type GmailFullMessage = GmailMessageSummary & {
   gmailUrl?: string | null;
 };
 
-export function shouldRenderGoogleWorkspaceTool(block: ToolBlock): boolean {
-  if (!block.done || block.isError) return false;
-  if (
-    block.name !== "google_calendar_list_events" &&
-    block.name !== "google_meet_list_records" &&
-    block.name !== "google_drive_get_file" &&
-    block.name !== "google_gmail_read"
-  )
-    return false;
-  const args = block.args as { render?: unknown } | null;
-  if (args?.render !== true) return false;
-  return Boolean(parseJson(block.output));
-}
-
-export function GoogleWorkspaceToolCard({ block }: { block: ToolBlock }) {
-  const payload = parseJson(block.output);
+export function GoogleWorkspaceToolCard({
+  block,
+  onLoadTimelineBlock,
+  onLiveBodyDemand,
+}: { block: ToolBlock } & Pick<
+  ToolRenderContext,
+  "onLoadTimelineBlock" | "onLiveBodyDemand"
+>) {
+  const { cardPayload } = block;
+  const lazy = cardPayload === undefined ? block.cardPayloadLazy : undefined;
+  const live = cardPayload === undefined ? block.cardPayloadLive : undefined;
+  const error =
+    lazy && cardPayloadLoadError in lazy
+      ? lazy[cardPayloadLoadError]
+      : undefined;
+  if (typeof error === "string") return <ErrorNote message={error} />;
+  if (lazy || live)
+    return (
+      <CardPayloadLoading
+        lazy={lazy}
+        live={live}
+        onLoadTimelineBlock={onLoadTimelineBlock}
+        onLiveBodyDemand={onLiveBodyDemand}
+      />
+    );
+  const payload = parseJson(cardPayload ?? block.output);
   if (!payload) return null;
   const name = normalizedToolName(block.name);
   if (name === "google_calendar_list_events")
@@ -303,21 +327,78 @@ export function GoogleWorkspaceToolCard({ block }: { block: ToolBlock }) {
   return null;
 }
 
+function CardPayloadLoading({
+  lazy,
+  live,
+  onLoadTimelineBlock,
+  onLiveBodyDemand,
+}: {
+  lazy: LazyBlockRef | undefined;
+  live: LiveBodyRef | undefined;
+  onLoadTimelineBlock: ToolRenderContext["onLoadTimelineBlock"];
+  onLiveBodyDemand: ToolRenderContext["onLiveBodyDemand"];
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const { near } = useViewportProximity(host);
+  useEffect(() => {
+    if (near && lazy)
+      onLoadTimelineBlock?.(lazy.entryId, lazy.blockIndex, lazy.kind);
+  }, [near, lazy, onLoadTimelineBlock]);
+
+  const streamId = live?.streamId;
+  const blockIndex = live?.blockIndex;
+  useEffect(() => {
+    if (
+      !near ||
+      !onLiveBodyDemand ||
+      streamId === undefined ||
+      blockIndex === undefined
+    )
+      return;
+    const key = { streamId, blockIndex, kind: "toolCardPayload" as const };
+    onLiveBodyDemand(key, true);
+    return () => onLiveBodyDemand(key, false);
+  }, [near, streamId, blockIndex, onLiveBodyDemand]);
+
+  return (
+    <div ref={host}>
+      <PaneLoading />
+    </div>
+  );
+}
+
 function CalendarCard({ payload }: { payload: CalendarPayload }) {
-  const events = payload.events ?? [];
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  const first = payload.firstEventNumber ?? 1;
+  const last = first + events.length - 1;
+  const omitted = payload.omittedEventCount ?? 0;
+  const count =
+    events.length > 0 &&
+    (payload.truncated || payload.firstEventNumber !== undefined)
+      ? calendarPageLabel(
+          first,
+          last,
+          omitted,
+          payload.moreBeyondFetched === true,
+        )
+      : `${events.length} event${events.length === 1 ? "" : "s"}`;
+  const footer = payload.scanLimitReached
+    ? "Too many events in this range to page through. Ask for a shorter range or add a query."
+    : payload.truncated
+      ? `${omitted > 0 ? "More events follow." : "More events may follow."} The assistant continues from event ${last + 1}.`
+      : undefined;
   return (
     <ChatWideCard
       icon={<CalendarDays />}
       title="Calendar"
       description={payload.calendarSummary || "Primary calendar"}
+      footerNote={footer}
       meta={
         <>
           <div>
             {payload.date || rangeLabel(payload.localFrom, payload.localTo)}
           </div>
-          <div>
-            {events.length} event{events.length === 1 ? "" : "s"}
-          </div>
+          <div>{count}</div>
         </>
       }
     >
@@ -358,7 +439,11 @@ function CalendarCard({ payload }: { payload: CalendarPayload }) {
             />
           ))}
           {events.length === 0 && (
-            <EmptyRow span={7}>No calendar events found.</EmptyRow>
+            <EmptyRow span={7}>
+              {payload.truncated
+                ? "No events in this part of the range."
+                : "No calendar events found."}
+            </EmptyRow>
           )}
         </TableBody>
       </Table>
@@ -366,11 +451,26 @@ function CalendarCard({ payload }: { payload: CalendarPayload }) {
   );
 }
 
+function calendarPageLabel(
+  first: number,
+  last: number,
+  omitted: number,
+  more: boolean,
+) {
+  const range = `Events ${first}–${last}`;
+  if (!more) return `${range} of ${last + omitted}`;
+  return omitted > 0
+    ? `${range} of at least ${last + omitted}`
+    : `${range} (more may follow)`;
+}
+
 function CalendarEventRow({ event }: { event: CalendarEvent }) {
   const meetRecords = event.meetRecords ?? [];
   const minutesLinks = minutesLinksForEvent(event);
+  const withheld = Boolean(event.omittedDetails?.length);
   const hasDetails = Boolean(
     event.description?.trim() ||
+    event.descriptionShortened ||
     meetRecords.length > 0 ||
     minutesLinks.length > 0,
   );
@@ -392,6 +492,11 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
               title={event.title || "(untitled)"}
               href={event.htmlLink}
             />
+            {event.meetDetailsNotLoaded === true && (
+              <div className="mt-0.5 text-muted-foreground">
+                Meet details didn't load
+              </div>
+            )}
             {event.location && <LocationLine location={event.location} />}
           </TableCell>
           <TableCell className="text-center align-top">
@@ -401,15 +506,27 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
             <MeetingLinkIcon event={event} />
           </TableCell>
           <TableCell className="text-center align-top">
-            <MinutesIcon links={minutesLinks} />
+            {event.meetDetailsNotLoaded === true ? null : withheld ? (
+              <span className="text-muted-foreground">not shown</span>
+            ) : (
+              <MinutesIcon links={minutesLinks} />
+            )}
           </TableCell>
           <TableCell className="text-center align-top">
-            <AttendanceIcon records={meetRecords} />
+            {event.meetDetailsNotLoaded === true ? null : withheld ? (
+              <span className="text-muted-foreground">not shown</span>
+            ) : (
+              <AttendanceIcon records={meetRecords} />
+            )}
           </TableCell>
         </>
       }
       details={
-        hasDetails ? (
+        withheld ? (
+          <p className="text-muted-foreground">
+            Details not shown to fit the answer size.
+          </p>
+        ) : hasDetails ? (
           <div className="grid gap-3 lg:grid-cols-2">
             <Panel title="Description">
               {event.description?.trim() ? (
@@ -418,8 +535,14 @@ function CalendarEventRow({ event }: { event: CalendarEvent }) {
                 </div>
               ) : event.location ? (
                 <LinkifiedText text={event.location} />
-              ) : (
+              ) : !event.descriptionShortened ? (
                 <p className="text-muted-foreground">No description.</p>
+              ) : null}
+              {event.descriptionShortened && (
+                <p className="text-muted-foreground">
+                  Shortened to fit the answer size. Open the event in Google
+                  Calendar for the full text.
+                </p>
               )}
             </Panel>
             <AttendancePanel
@@ -470,6 +593,7 @@ function AttendancePanel({
     .flatMap((r) => r.participants ?? [])
     .flatMap((p) => p.participantSessions ?? []).length;
   const artifactCount = records.flatMap((r) => r.artifacts ?? []).length;
+  const incomplete = records.some((r) => (r.participantsOmitted ?? 0) > 0);
   return (
     <Panel
       title="Meet attendance"
@@ -477,6 +601,7 @@ function AttendancePanel({
         records.length > 0 ? (
           <span>
             {records.length} record{records.length === 1 ? "" : "s"} ·{" "}
+            {incomplete ? "at least " : ""}
             {sessionCount} session{sessionCount === 1 ? "" : "s"} ·{" "}
             {artifactCount} artifact{artifactCount === 1 ? "" : "s"}
           </span>
@@ -516,6 +641,11 @@ function AttendancePanel({
                   participant={participant}
                 />
               ))}
+              {(record.participantsOmitted ?? 0) > 0 && (
+                <p className="text-muted-foreground">
+                  +{record.participantsOmitted} more participants not shown
+                </p>
+              )}
               <ArtifactList
                 artifacts={record.artifacts ?? []}
                 errors={record.artifactErrors ?? []}
@@ -1521,11 +1651,14 @@ function AttendanceIcon({ records }: { records: MeetRecord[] }) {
   const artifactText = artifactCount
     ? `, ${artifactCount} Meet artifact(s)`
     : "";
-  if (sessionCount > 0) {
+  const incomplete = records.some(
+    (record) => (record.participantsOmitted ?? 0) > 0,
+  );
+  if (sessionCount > 0 || incomplete) {
     return (
       <span
-        title={`${records.length} Meet record(s), ${sessionCount} participant session(s)${artifactText}`}
-        className="inline-flex justify-center text-success"
+        title={`${records.length} Meet record(s), ${incomplete ? "at least " : ""}${sessionCount} participant session(s)${artifactText}`}
+        className={`inline-flex justify-center ${sessionCount > 0 ? "text-success" : "text-warning"}`}
       >
         <Users className="size-4" />
       </span>
@@ -1597,11 +1730,6 @@ function minutesLinksForEvent(event: CalendarEvent): MinutesLink[] {
   }
 
   return links;
-}
-
-function isMinutesLike(title: string, mimeType?: string | null): boolean {
-  const haystack = `${title}\n${mimeType ?? ""}`.toLowerCase();
-  return /minute|notes?|transcript|gemini|meeting/.test(haystack);
 }
 
 function LocationLine({ location }: { location: string }) {

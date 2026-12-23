@@ -45,9 +45,9 @@ export interface JiraIssueLinkChangeDisplay {
   error?: string;
 }
 
-/** edit (default) = transition/field/link an existing issue; create = new issue; comment = add a comment; rank = reorder issues in a backlog; sprint = edit a sprint's name, dates or goal. */
+/** edit (default) = transition/field/link an existing issue; create = new issue; comment = add a comment; rank = reorder issues in a backlog; sprint = edit a sprint's name, dates or goal; uploadAttachment = attach a file to an issue. */
 export type JiraIssueMutationOperation =
-  "edit" | "create" | "comment" | "rank" | "sprint";
+  "edit" | "create" | "comment" | "rank" | "sprint" | "uploadAttachment";
 
 /** The sprint properties a `sprint` item can change. */
 export type JiraSprintField = "name" | "startDate" | "endDate" | "goal";
@@ -113,6 +113,16 @@ export interface JiraIssueRankStepDisplay {
   error?: string;
 }
 
+export interface JiraAttachmentUploadDisplay {
+  fileName: string;
+  mediaType: string | null;
+  size: number;
+  source: string;
+  stagedAttachmentId: string;
+  sha256: string;
+  resultId?: string | null;
+}
+
 export interface JiraIssueMutationItemDisplay {
   clientId: string;
   /** Empty for a create item until the issue is created; the new key lands in resultIssueKey. */
@@ -150,6 +160,8 @@ export interface JiraIssueMutationItemDisplay {
   rankResultOrder?: string[];
   /** sprint: the sprint and the properties the item changes. */
   sprint?: JiraSprintUpdateDisplay;
+  /** uploadAttachment only: the frozen source and its digest, which is never rendered. */
+  attachment?: JiraAttachmentUploadDisplay;
   /** create result: the created issue key. */
   resultIssueKey?: string | null;
   resultIssueUrl?: string | null;

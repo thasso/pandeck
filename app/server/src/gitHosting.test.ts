@@ -39,6 +39,7 @@ import type {
   WorktreePullRequestInfo,
 } from "@assistant/shared";
 import {
+  PullRequestStateUnknownError,
   changesRequestedFromReviews,
   ciBesideReviewGates,
   forgejoPullRequestTitle,
@@ -1745,9 +1746,19 @@ test("GitHub stack members are read bottom to top and validated", async () => {
     ],
   });
 
+  for (const state of [undefined, "future-state"])
+    await withScriptedFetch(
+      () => [200, { pull_requests: [{ number: 6, state }] }],
+      async () => {
+        await assert.rejects(
+          provider.stackMembers!(3),
+          PullRequestStateUnknownError,
+        );
+      },
+    );
   for (const body of [
     { pull_requests: { not: "a list" } },
-    { pull_requests: [{ number: 6 }] },
+    { pull_requests: [{}] },
     { members: [] },
   ])
     await withScriptedFetch(
@@ -2632,6 +2643,161 @@ function forgejoOpenPull(number: number, headBranch = "feature") {
     base: { ref: "main" },
   };
 }
+
+test.each([
+  ["GitHub", githubTestProvider, githubOpenPull],
+  ["Forgejo", forgejoTestProvider, forgejoOpenPull],
+] as const)(
+  "%s branch lookups reject unrecognized lifecycle evidence",
+  async (_, makeProvider, pull) => {
+    const provider = makeProvider();
+    const closed = { ...pull(1), state: "closed" };
+    for (const state of [undefined, "draft"]) {
+      const unknown = { ...pull(2), state };
+      await withRecordedFetch(
+        (req) => (req.query.state === "open" ? [] : [unknown]),
+        async () => {
+          await assert.rejects(
+            provider.findPullRequestForBranch("feature"),
+            PullRequestStateUnknownError,
+          );
+        },
+      );
+      const calls = await withRecordedFetch(
+        () => [unknown],
+        async () => {
+          await assert.rejects(
+            provider.findPullRequestsForBranch("feature"),
+            PullRequestStateUnknownError,
+          );
+        },
+      );
+      assert.deepEqual(
+        calls.map((call) => call.query.state),
+        ["open"],
+      );
+      for (const order of [
+        [closed, unknown],
+        [unknown, closed],
+      ]) {
+        await withRecordedFetch(
+          (req) => (req.query.state === "open" ? [] : order),
+          async () => {
+            await assert.rejects(
+              provider.findPullRequestsForBranch("feature"),
+              PullRequestStateUnknownError,
+            );
+          },
+        );
+      }
+    }
+  },
+);
+
+test.each([
+  ["GitHub", githubTestProvider, githubOpenPull],
+  ["Forgejo", forgejoTestProvider, forgejoOpenPull],
+] as const)(
+  "%s retains known states, ignores forks, and skips the recent read when open",
+  async (_, makeProvider, pull) => {
+    const provider = makeProvider();
+    const closed = { ...pull(1), state: "closed", merged: false };
+    const merged = { ...pull(2), state: "closed", merged: true };
+    const fork = {
+      ...pull(3),
+      state: "unknown",
+      head: { ...pull(3).head, repo: { full_name: "fork/repo" } },
+    };
+    await withRecordedFetch(
+      (req) => (req.query.state === "open" ? [] : [fork, closed, merged]),
+      async () => {
+        const answer = await provider.findPullRequestsForBranch("feature");
+        assert.deepEqual(answer.open, []);
+        assert.equal(answer.latestTerminal?.state, "closed");
+        assert.equal(answer.latestTerminal?.number, 1);
+      },
+    );
+    await withRecordedFetch(
+      (req) => (req.query.state === "open" ? [] : [merged]),
+      async () => {
+        assert.equal(
+          (await provider.findPullRequestsForBranch("feature")).latestTerminal
+            ?.state,
+          "merged",
+        );
+      },
+    );
+    const calls = await withRecordedFetch(
+      (req) => {
+        assert.equal(req.query.state, "open");
+        return [pull(4)];
+      },
+      async () => {
+        const answer = await provider.findPullRequestsForBranch("feature");
+        assert.equal(answer.open[0]?.state, "open");
+        assert.equal(answer.latestTerminal, undefined);
+      },
+    );
+    assert.equal(calls.length, 1);
+  },
+);
+
+test.each([
+  ["GitHub", githubTestProvider, githubOpenPull],
+  ["Forgejo", forgejoTestProvider, forgejoOpenPull],
+] as const)(
+  "%s successful creation needs no lifecycle field",
+  async (_, makeProvider, pull) => {
+    const provider = makeProvider();
+    for (const [state, expected] of [
+      [undefined, "open"],
+      ["open", "open"],
+      ["closed", "closed"],
+    ]) {
+      const calls = await withRecordedFetch(
+        () => ({ ...pull(12), state }),
+        async () => {
+          const created = await provider.createPullRequest({
+            title: "Feature",
+            head: "feature",
+            base: "main",
+          });
+          assert.equal(created.number, 12);
+          assert.equal(created.state, expected);
+        },
+      );
+      assert.deepEqual(
+        calls.map((call) => call.method),
+        ["POST"],
+      );
+    }
+  },
+);
+
+test("Forgejo detail requires explicit lifecycle evidence and a boolean merge flag", async () => {
+  const provider = forgejoTestProvider();
+  for (const [state, merged, expected] of [
+    [undefined, false, undefined],
+    ["draft", "true", undefined],
+    ["open", "false", "open"],
+    ["closed", "true", "closed"],
+    ["closed", true, "merged"],
+  ] as const) {
+    await withRecordedFetch(
+      () => ({ ...forgejoOpenPull(7), state, merged }),
+      async () => {
+        const detail = provider.pullRequestDetail(7);
+        if (!expected)
+          await assert.rejects(detail, PullRequestStateUnknownError);
+        else {
+          const answer = await detail;
+          assert.equal(answer?.state, expected);
+          assert.equal(answer?.merged, expected === "merged");
+        }
+      },
+    );
+  }
+});
 
 // "Exactly one open pull request" is only a real invariant if the read can see
 // past its first page: a second stale open PR sitting on page two used to be

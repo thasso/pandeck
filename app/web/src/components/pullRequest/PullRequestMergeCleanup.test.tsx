@@ -164,6 +164,9 @@ async function render(item: PullRequestInventoryItem): Promise<void> {
       onReload={onReload}
       onStartSession={() => {}}
       onReview={() => {}}
+      onStartReview={() => {}}
+      onRetryReviewJob={() => {}}
+      reviewJobs={[]}
     >
       <PullRequestInspector
         state={ready(item)}

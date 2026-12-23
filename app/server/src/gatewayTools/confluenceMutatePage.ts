@@ -61,6 +61,7 @@ import {
   WARNING_FALLBACK,
 } from "../mutationResultCodec.ts";
 import { confluenceConfigOf } from "./atlassian.ts";
+import { checkDeclaredSources, declaredSource } from "./declaredUploads.ts";
 import {
   ToolError,
   type AtlassianCredential,
@@ -76,7 +77,6 @@ import {
 } from "./twoPhase.ts";
 import { REDACTED } from "./upstreamText.ts";
 import {
-  UPLOAD_MAX_BYTES,
   UPLOAD_MISMATCH,
   UPLOAD_SOURCE_MISSING,
   type AttachedUpload,
@@ -545,53 +545,13 @@ const CONFLUENCE_WRITE: WriteProduct<ConfluenceConfig> = {
     err instanceof ConfluenceMutationError,
 };
 
-/**
- * v02 AC2's whole-call rules for a client's declared sources, before the
- * credential is read: every upload item names a declared source by
- * `sourceAttachmentId` and no `sourcePath`, every source is named, and the
- * items' total is at most 100 MiB. Any break is `UPLOAD_SOURCE_MISSING`.
- */
-function checkDeclaredSources(
-  items: ConfluenceMutateParams["items"],
-  uploads: ReadonlyMap<string, UploadEntry>,
-): void {
-  const named = new Set<string>();
-  let work = 0;
-  for (const item of items ?? []) {
-    if (item.operation !== "uploadAttachment") continue;
-    const entry =
-      item.sourceAttachmentId === undefined
-        ? undefined
-        : uploads.get(item.sourceAttachmentId);
-    if (!entry || item.sourcePath !== undefined)
-      throw new ToolError(UPLOAD_SOURCE_MISSING);
-    named.add(entry.stagedAttachmentId);
-    work += entry.size;
-  }
-  if (named.size !== uploads.size || work > UPLOAD_MAX_BYTES)
-    throw new ToolError(UPLOAD_SOURCE_MISSING);
-}
-
-/**
- * The edge's `freezeUpload` (v02 AC2): the declared source the item names,
- * as Pandeck froze it. Nothing is read; `source` stays card text.
- */
+/** The edge reuses the declared metadata; nothing is read. */
 const freezeDeclared =
   (uploads: ReadonlyMap<string, UploadEntry>) =>
   async (request: AttachmentChangeRequest): Promise<FrozenUpload> => {
-    const entry =
-      request.sourceAttachmentId === undefined || request.sourcePath
-        ? undefined
-        : uploads.get(request.sourceAttachmentId);
+    const entry = declaredSource(uploads, request);
     if (!entry) throw new ConfluenceMutationError(UPLOAD_SOURCE_MISSING);
-    return {
-      name: entry.name,
-      mimeType: entry.mimeType,
-      size: entry.size,
-      sha256: entry.sha256,
-      source: entry.source,
-      stagedAttachmentId: entry.stagedAttachmentId,
-    };
+    return entry;
   };
 
 /**

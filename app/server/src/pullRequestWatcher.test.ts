@@ -8,7 +8,17 @@ import type {
   WorktreeCiStatus,
 } from "@assistant/shared";
 import { insertWorktree } from "./db/worktreeStore.ts";
-import type { GitHostingProvider } from "./gitHosting.ts";
+import {
+  PullRequestStateUnknownError,
+  hostingProviderFor,
+  type GitHostingProvider,
+} from "./gitHosting.ts";
+import { getForgejoToolConfig } from "./forgejoSettings.ts";
+
+vi.mock("./forgejoSettings.ts", async (importActual) => ({
+  ...(await importActual<typeof import("./forgejoSettings.ts")>()),
+  getForgejoToolConfig: vi.fn(),
+}));
 import {
   beginPullRequestCardObservation,
   createPullRequestCard,
@@ -152,6 +162,63 @@ test("an older provider snapshot cannot overwrite a newer conflict observation",
     pullRequestCardRecord(card.id)?.context.observedHeadSha,
     "new-head",
   );
+});
+
+test("the watcher leaves an open card alone and schedules a retry on unknown lifecycle", async () => {
+  const card = openCard();
+  const read = vi.fn(async () => {
+    throw new PullRequestStateUnknownError({ number: 42 });
+  });
+  setPullRequestWatcherProviderResolverForTests(async () =>
+    fakeProvider({ pullRequestDetail: read }),
+  );
+
+  await sweepPullRequestWatcherForTests();
+
+  assert.equal(read.mock.calls.length, 1);
+  assert.equal(pullRequestCardById(card.id)?.status, "open");
+  assert.ok((nextPullRequestPollAt.get(card.id) ?? 0) > Date.now());
+});
+
+test("a malformed Forgejo merged flag does not mark a watched card merged", async () => {
+  vi.mocked(getForgejoToolConfig).mockReturnValue({
+    baseUrl: "https://git.example",
+    token: "fixture",
+  });
+  const provider = hostingProviderFor({
+    service: "forgejo",
+    owner: "acme",
+    repo: "repo",
+  });
+  const card = openCard({
+    provider: "forgejo",
+    url: "https://git.example/acme/repo/pulls/42",
+  });
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input) => {
+      assert.equal(
+        new URL(String(input)).pathname,
+        "/api/v1/repos/acme/repo/pulls/42",
+      );
+      return Response.json({
+        number: 42,
+        title: "Feature",
+        state: "open",
+        merged: "false",
+      });
+    });
+  setPullRequestWatcherProviderResolverForTests(async () =>
+    fakeProvider({ pullRequestDetail: provider.pullRequestDetail }, "forgejo"),
+  );
+  try {
+    await sweepPullRequestWatcherForTests();
+    assert.equal(fetch.mock.calls.length, 1);
+    assert.equal(pullRequestCardById(card.id)?.status, "open");
+  } finally {
+    fetch.mockRestore();
+    vi.mocked(getForgejoToolConfig).mockReset();
+  }
 });
 
 test("a watcher observation clears a draft when the provider reports ready", async () => {

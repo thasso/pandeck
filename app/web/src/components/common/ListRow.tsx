@@ -54,7 +54,7 @@ type Props = ContentProps &
  * @purpose Edge-to-edge browser rows with one identity line and optional
  * context and signal lines. Owns geometry, selection, focus and activation;
  * callers own domain content, shortcuts, disclosure, swipe and drag behavior.
- * @useWhen Settings, session history, Attention, Pull Requests or idle worktrees.
+ * @useWhen Settings, session history, Attention, Pull Requests or worktree cleanup.
  */
 export function ListRow({
   active = false,

@@ -15,7 +15,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `githubBranchDelete`      | `github_delete_branch`                                                                                                                     | `githubBranchDelete`                                                                                                              |
 | `forgejoPullRequest`      | `forgejo_{create,edit,review,comment,close}_pull_request`                                                                                  | `forgejo:create` … `forgejo:close`                                                                                                |
 | `forgejoRelease`          | `forgejo_create_release`                                                                                                                   | `forgejoRelease`                                                                                                                  |
-| `jiraIssue`               | `jira_mutate_issue`                                                                                                                        | `jira:edit`, `jira:create`, `jira:comment`, `jira:rank`, `jira:sprint`                                                            |
+| `jiraIssue`               | `jira_mutate_issue`                                                                                                                        | `jira:edit`, `jira:create`, `jira:comment`, `jira:rank`, `jira:sprint`, `jira:uploadAttachment`                                   |
 | `confluencePage`          | `confluence_mutate_page`                                                                                                                   | `confluence:create`, `…:edit`, `…:comment`, `…:delete`                                                                            |
 | `tempoWorklog`            | `tempo_mutate_worklogs`                                                                                                                    | `tempo:create`, `tempo:update`                                                                                                    |
 | `gmailArchive`            | `google_gmail_archive`                                                                                                                     | `gmailArchive`                                                                                                                    |
@@ -29,6 +29,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `sessionRuntime`          | `session_control` `set_runtime` changing a child's model to one its definition does not list, or a definition-less child's model or effort | none: never granted                                                                                                               |
 | `scheduleChange`          | not raised yet; `schedule_manage` (`docs/schedules.md`, "Who may change what")                                                             | `schedule`, only when every row is a grant row                                                                                    |
 | `watchChange`             | `watch_manage` ([Watches](watches.md#agent-tools))                                                                                         | `watch:create`, `watch:update`, `watch:pause`, `watch:resume` or `watch:delete`; only for a Watch targeting the proposing session |
+| `coderWorkspace`          | `coder_workspace_manage` ([Coder workspaces](coder-workspaces.md))                                                                         | none: never granted                                                                                                               |
 
 `github_resolve_review_thread` also raises a `githubPullRequest` card, with
 operation `resolveThread`. Resolving and reopening both use `github:comment`,
@@ -37,10 +38,49 @@ these thread actions; no new grant key is required. See
 [pull-requests.md](pull-requests.md#resolving-provider-review-threads).
 
 A `watchChange` card shows one exact, non-editable operation. Other targets
-always require a click. A create binds the resolved Jira source and anchor;
-existing Watches are bound by ID and definition/state fences. The executor
-rechecks a standing grant after asynchronous Jira reads and before writing.
-`watch:delete` may be granted on a card, not from the inspector's picker.
+always require a click. A create binds the exact reviewed source and the
+authority its proposal resolved, held on the server, not on the card: the Jira
+site, account, issue and any anchor comment; the Slack workspace, user and
+credential source; or the GitHub route and account with the pull request node (a
+CI Watch: the repository ID, and the node when following; a comment Watch for
+one user: also the account ID the username named at proposal, which execution's
+lookup must answer again; an issue Watch: the issue node instead, never its
+state, which execution reads again as the baseline; an issue comment Watch: the
+issue node and, for one user, that account ID, whatever the issue's state; a
+review request Watch: the repository node only, never a pull request, request or
+team, which execution reads again). Existing Watches are bound by ID and
+definition/state fences. The executor rechecks the grant or approval, the
+reviewed target and the expiry after its asynchronous reads and again before
+writing. Every Slack and GitHub create, and an issue, issue comment or review
+request Watch's resume, also requires the card to be still executing. A review
+request Watch change of any operation runs only the record as it was set
+executing: the resolution hands its executor a private copy taken before the
+executing card is broadcast, and the card it executes and the stored record at
+every guard must keep that copy's ID, caller session, kind, executing status,
+body and private context. GitHub review, review discussion, discussion
+resolution, pull request comment, issue, issue comment and review request
+creates, and an issue, issue comment or review request Watch resume's account
+proof, check synchronously right before each request leaves, including after a
+gateway queue wait and before a retry, so a revoked grant stops them unsent
+([Agent tools](watches.md#agent-tools)). A pull request comment, issue, issue
+comment or review request create's proposal checks its caller, target, expiry
+and cancellation the same way at each preview read and after the last, so it
+makes no card once its caller can't, and a damaged comment or issue Watch's
+resume is refused at proposal; so is a damaged issue comment or review request
+Watch's. A review request create's card says that requests already pending count
+at once and can prompt the session right away. An issue create's card says
+whether an issue already closed at execution prompts the session right away;
+only a Closed create can ask for that. `watch:delete` may be granted on a card,
+not from the inspector's picker.
+
+A `coderWorkspace` card records one exact create, configure, stop or delete
+proposal. Each requires a fresh click on its pending card, with no edits. A
+delete card names one immutable target and warns of permanent disk loss. The
+executor sends the stored proposal through the typed Coder approval port; it
+does not rebuild choices or replay an interrupted execution. The gateway
+rechecks the proposal against live Coder state but trusts the Pandeck server to
+enforce the click. See
+[trust and recovery](coder-workspaces.md#trust-failures-and-recovery).
 
 A `managedPullRequestMerge` card that confirmed a GitHub merge into the default
 branch offers [Watch the resulting build](watches.md#watch-the-resulting-build)
@@ -170,27 +210,37 @@ never half-merged. An answer that arrives after the 55 s bound is dropped and
 never changes the decided card.
 
 **Upload cards** (Task-1441 P8a, `docs/workers.md` "Gateway uploads"). A
-`confluencePage` card with `uploadAttachment` items is the local card: it shows
-each file as the local card does, from a copy frozen into the session's
-attachments before the proposal. Approved, the executor sends those bytes to the
-gateway (`uploads.open`, then 1 MiB `uploads.put`s) after the wait for the first
-listing and before the rechecks, which then also require the connection that
-took the bytes. A failure up to the send fails the card with nothing written:
-the gateway's own text for a refused open or put (busy, or an expired upload),
-"The approved file is no longer the same on this server; nothing was written.
-Ask for the upload again." for a copy that changed or a put answer that
-disagrees with what was sent, and unreachable for a lost one. The apply is
-bounded at `uploadApplyCallMs(W)`: the gateway's upload deadline (45 s plus 1 s
-per started MiB of the items' bytes, at most 145 s) plus 10 s, at most 155 s.
-Wherever the table says "may have written", an upload card reads instead: "The
-gateway did not confirm the result. Changes may have been written, and an upload
-already sent can still finish within about three minutes. Wait three minutes,
-then check the page; ask again only for what is missing. Don't approve the same
-upload again unchecked." Three minutes exceeds the gateway's 145 s plus margin.
+`confluencePage` or `jiraIssue` card with `uploadAttachment` items shows each
+file as the local card does, from a copy frozen into the session's attachments
+before the proposal. Approved, the executor sends those bytes to the gateway
+(`uploads.open`, then 1 MiB `uploads.put`s) after the wait for the first listing
+and before the rechecks, which then also require the connection that took the
+bytes. A failure up to the send fails the card with nothing written: the
+gateway's own text for a refused open or put (busy, or an expired upload), "The
+approved file is no longer the same on this server; nothing was written. Ask for
+the upload again." for a copy that changed or a put answer that disagrees with
+what was sent, and unreachable for a lost one. The apply is bounded at
+`uploadApplyCallMs(W)`: the gateway's upload deadline (45 s plus 1 s per started
+MiB of the items' bytes, at most 145 s) plus 10 s, at most 155 s. Wherever the
+table says "may have written", a Confluence upload card reads: "The gateway did
+not confirm the result. Changes may have been written, and an upload already
+sent can still finish within about three minutes. Wait three minutes, then check
+the page; ask again only for what is missing. Don't approve the same upload
+again unchecked." For Jira: "The gateway did not confirm the result. Changes may
+have been written, and an upload already sent can still finish within about
+three minutes. Wait three minutes, then check the issue; ask again only for what
+is missing. Don't approve the same upload again unchecked." Three minutes
+exceeds the gateway's 145 s plus margin.
 
 Items apply in order. An item that started finishes; once the connection drops
 or the bound expires the edge starts no further item, and the card says it may
 have written.
+
+In client mode for either product, a failed proposal discards the host-path
+copies it made only if the approval store confirms that no card references them.
+A committed card keeps its copies even if notification or transfer fails. A
+local Jira upload uses the same committed-card rule. Existing session
+attachments are never discarded by the proposal.
 
 ### Rolling P6b back
 
@@ -270,9 +320,9 @@ both described in `messaging.md` ("The agent is blocked on the user"):
 it performs as a grant for that session. A grant is an operation, never a
 target: `jira:comment` covers a comment on any issue. Keys and labels come from
 `approvalGrantKeys`/`approvalGrantLabel` in `app/shared/approvalGrants.ts`.
-Every card kind with a grant key offers the button; `settingsInput` and
-`managedCommitOverride` have none, so their cards never do, and the server
-ignores a for-session decision on such a card.
+Every card kind with a grant key offers the button. Keyless kinds such as
+`settingsInput`, `managedCommitOverride` and `coderWorkspace` never do. The
+server ignores the grant part of a for-session decision on such a card.
 
 - **Scope.** Every grant has one (`ApprovalGrant.inheritable`). "This session
   only" (false) covers the holder's own cards. "This session and the sessions it
@@ -361,8 +411,8 @@ shown on the card.
   (`requestableUpFront`), card-only ones included: the user decided that a
   long-running session may ask for a default-branch merge this way. Tag keys,
   the keyless kinds (`settingsInput`, `managedCommitOverride`,
-  `approvalGrantsRequest`) and unknown keys throw, and nothing is created. A
-  grant never adds a tool an agent definition denies.
+  `approvalGrantsRequest`, `coderWorkspace`) and unknown keys throw, and nothing
+  is created. A grant never adds a tool an agent definition denies.
 - **No card for what is held.** A key is dropped when its effective scope is at
   least the requested one. `effectiveGrantScope` reads it live and takes the
   strongest over the chain, not the nearest holder's: the session's own

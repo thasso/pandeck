@@ -1,7 +1,13 @@
 import { TriangleAlert } from "lucide-react";
 import {
   githubCommitHref,
+  githubIssueCommentHref,
+  githubIssueHref,
+  githubIssuePageCommentHref,
   githubPullRequestHref,
+  githubReviewCommentHref,
+  githubReviewHref,
+  githubReviewRequestMatchRef,
   jiraCommentHref,
   slackThreadHref,
   type WatchEventRefs,
@@ -10,6 +16,13 @@ import {
 import {
   formatWatchTime,
   githubCiOutcomeLabel,
+  githubIssueCommentMatchRefs,
+  githubIssueEventLabel,
+  githubIssueMatchRef,
+  githubPullRequestCommentMatchRefs,
+  githubReviewVerdictLabel,
+  githubThreadReplyMatchRefs,
+  githubThreadResolutionMatchRef,
   githubWatchEventLabel,
   githubWatchLocator,
   shortCommit,
@@ -17,14 +30,197 @@ import {
   watchCheckedLabel,
 } from "../../lib/watches.ts";
 
-/** Up to three external locators. Imported chat origins may be malformed. */
+/**
+ * Up to three external locators, or with `allPulls` every pull request a
+ * review request match names. Imported chat origins may be malformed.
+ */
 export function WatchMatchLinks({
   refs,
   includeIssue = false,
+  allPulls = false,
 }: {
   refs: WatchEventRefs;
   includeIssue?: boolean;
+  allPulls?: boolean;
 }) {
+  if (refs.issue !== undefined) {
+    // Checked first, so an issue ref mixed into any other kind links
+    // nothing: only a match exactly as a check or create writes it links,
+    // to the issue page built here from its checked repository and number.
+    const ref = githubIssueMatchRef(refs);
+    const href = ref && githubIssueHref(ref.repo, ref.number);
+    if (!ref || !href) return null;
+    return (
+      <a
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+        {ref.current
+          ? "Already closed when the Watch started"
+          : githubIssueEventLabel(ref.event)}
+      </a>
+    );
+  }
+  if (refs.reviewRequests !== undefined) {
+    // Only a match exactly as a check or create writes it links, mixed with
+    // no other kind: each pull request page built here from its checked
+    // repository and number.
+    const ref = githubReviewRequestMatchRef(refs);
+    if (!ref) return null;
+    const shown = allPulls ? ref.numbers : ref.numbers.slice(0, 3);
+    const more = ref.numbers.length - shown.length;
+    return (
+      <>
+        {ref.current ? <span>Pending when the Watch started</span> : null}
+        {shown.map((number) => {
+          const href = githubPullRequestHref(ref.repo, number);
+          return href ? (
+            <a
+              key={number}
+              className="text-primary underline"
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {includeIssue ? `${ref.repo}#${number}` : `#${number}`}
+            </a>
+          ) : null;
+        })}
+        {more > 0 ? <span>and {more} more</span> : null}
+      </>
+    );
+  }
+  if (refs.threadResolution !== undefined) {
+    // Only a batch exactly as a check writes it links: the original
+    // comment's anchor, never a supplied URL.
+    const ref = githubThreadResolutionMatchRef(refs);
+    const href =
+      ref && githubReviewCommentHref(ref.repo, ref.number, ref.rootCommentId);
+    if (!ref || !href) return null;
+    return (
+      <a
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+        Discussion resolved
+      </a>
+    );
+  }
+  if (refs.prComments !== undefined) {
+    // Only a batch exactly as a check writes it links: each comment's
+    // anchor on the pull request page, built here from its checked IDs.
+    const comments = githubPullRequestCommentMatchRefs(refs);
+    if (!comments) return null;
+    return comments.map((ref) => {
+      const href = githubIssueCommentHref(ref.repo, ref.number, ref.commentId);
+      if (!href) return null;
+      const created = formatWatchTime(ref.createdAtMs);
+      return (
+        <a
+          key={ref.commentId}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={`Created ${created}`}
+        >
+          {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+          {`Comment, ${created}`}
+        </a>
+      );
+    });
+  }
+  if (refs.issueComments !== undefined) {
+    // Only a batch exactly as a check writes it links: each comment's
+    // anchor on the issue page, built here from its checked IDs.
+    const comments = githubIssueCommentMatchRefs(refs);
+    if (!comments) return null;
+    return comments.map((ref) => {
+      const href = githubIssuePageCommentHref(
+        ref.repo,
+        ref.number,
+        ref.commentId,
+      );
+      if (!href) return null;
+      const created = formatWatchTime(ref.createdAtMs);
+      return (
+        <a
+          key={ref.commentId}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={`Created ${created}`}
+        >
+          {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+          {`Comment, ${created}`}
+        </a>
+      );
+    });
+  }
+  if (refs.threadReplies !== undefined) {
+    // Only a batch exactly as a check writes it links: each reply's anchor
+    // on the pull request page, labeled with when it was created.
+    const replies = githubThreadReplyMatchRefs(refs);
+    if (!replies) return null;
+    return replies.map((ref) => {
+      const href = githubReviewCommentHref(ref.repo, ref.number, ref.replyId);
+      if (!href) return null;
+      const created = formatWatchTime(ref.createdAtMs);
+      return (
+        <a
+          key={ref.replyId}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={`Created ${created}`}
+        >
+          {includeIssue ? `${ref.repo}#${ref.number} ` : ""}
+          {`Reply, ${created}`}
+        </a>
+      );
+    });
+  }
+  if (refs.reviews !== undefined) {
+    // Only validated anchors on the pull request page, by review ID.
+    if (!Array.isArray(refs.reviews)) return null;
+    return refs.reviews.slice(0, 3).map((review: unknown, i) => {
+      const ref = review as Record<string, unknown> | null;
+      if (
+        !ref ||
+        typeof ref !== "object" ||
+        ref.kind !== "githubPullRequestReview"
+      )
+        return null;
+      const href = githubReviewHref(ref.repo, ref.number, ref.reviewId);
+      const label = githubReviewVerdictLabel(ref.verdict);
+      if (!href || !label) return null;
+      return (
+        <a
+          key={`${String(ref.reviewId)}:${i}`}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          {...(typeof ref.submittedAtMs === "number" &&
+          // An imported time outside the Date range would throw on format.
+          Number.isFinite(new Date(ref.submittedAtMs).getTime())
+            ? { title: `Submitted ${formatWatchTime(ref.submittedAtMs)}` }
+            : {})}
+        >
+          {includeIssue ? `${String(ref.repo)}#${String(ref.number)} ` : ""}
+          {label}
+        </a>
+      );
+    });
+  }
   const ci = refs.ci;
   if (ci !== undefined) {
     // Only validated GitHub.com links, to the commit the check observed.
@@ -183,7 +379,42 @@ export function WatchStatus({ watch }: { watch: WatchSummary }) {
           {delivery.detail ? `: ${delivery.detail}` : ""}
         </p>
       ) : null}
-      {watch.endedBy === "pullRequestMerged" ? (
+      {watch.endedBy && watch.source.kind === "githubPullRequestReview" ? (
+        <p>
+          The pull request{" "}
+          {watch.endedBy === "pullRequestMerged"
+            ? "merged"
+            : "closed without merging"}{" "}
+          and its final review check found no match, so this Watch ended.
+        </p>
+      ) : watch.endedBy && watch.source.kind === "githubReviewThreadReply" ? (
+        <p>
+          The pull request{" "}
+          {watch.endedBy === "pullRequestMerged"
+            ? "merged"
+            : "closed without merging"}{" "}
+          and its final check found no new reply, so this Watch ended.
+        </p>
+      ) : watch.endedBy &&
+        watch.source.kind === "githubReviewThreadResolved" ? (
+        <p>
+          The pull request{" "}
+          {watch.endedBy === "pullRequestMerged"
+            ? "merged"
+            : "closed without merging"}{" "}
+          and its final check didn’t see the discussion become resolved, so this
+          Watch ended.
+        </p>
+      ) : watch.endedBy && watch.source.kind === "githubPullRequestComment" ? (
+        <p>
+          The pull request{" "}
+          {watch.endedBy === "pullRequestMerged"
+            ? "merged"
+            : "closed without merging"}{" "}
+          and its final check found no new comment that counts, so this Watch
+          ended.
+        </p>
+      ) : watch.endedBy === "pullRequestMerged" ? (
         <p>The pull request merged, so this Watch ended without a match.</p>
       ) : watch.endedBy === "pullRequestClosed" ? (
         <p>

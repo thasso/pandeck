@@ -31,6 +31,12 @@ import {
   GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES,
 } from "../googleDriveDownload.ts";
 import { pngOf } from "../test/imageHeaders.ts";
+import {
+  fixtureBytes,
+  rawAttachment,
+  sha256 as fixtureSha256,
+} from "../test/jiraAttachmentFixtures.ts";
+import { JIRA_DOWNLOAD_DESCRIPTION } from "../jiraAttachments.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import {
   DOWNLOAD_TEXT,
@@ -49,6 +55,7 @@ import {
   type ToolCaller,
   type ToolHost,
 } from "./host.ts";
+import { JIRA_DOWNLOAD_TEXT } from "./jiraDownload.ts";
 import { createMcpHandler, type McpHandlerOptions } from "./mcp.ts";
 import { MCP_FILE_MAX_BYTES } from "./mcpFileResult.ts";
 
@@ -290,6 +297,7 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "jira_get_issue",
       "jira_search_issues",
       "jira_lookup",
+      "jira_download_attachment",
       "confluence_search",
       "confluence_get_page",
       "confluence_lookup",
@@ -834,4 +842,130 @@ test("the download's /mcp texts, P7b's fixed file texts and its upload sentence 
   assert.deepEqual(denied([CONFLUENCE_DOWNLOAD_DESCRIPTION]), [
     CONFLUENCE_DOWNLOAD_DESCRIPTION,
   ]);
+});
+
+// --- jira_download_attachment on /mcp (Task-1704 PR-A, A13) -----------------
+
+/** The Jira client route's cap, the contract's number. */
+const JIRA_CLIENT_CAP = 104_857_600;
+const JIRA_METADATA = "/rest/api/3/attachment/10042";
+const JIRA_CONTENT = "/rest/api/3/attachment/content/10042";
+
+/**
+ * `fetch` answering attachment 10042's metadata (declaring `size`) and its
+ * content (`bytes`); records each URL.
+ */
+function stubJira(bytes: Uint8Array, size = bytes.byteLength): URL[] {
+  const seen: URL[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: URL | string) => {
+      const url = new URL(String(input));
+      seen.push(url);
+      if (url.pathname === JIRA_METADATA)
+        return Response.json(
+          rawAttachment("10042", { filename: "spec.pdf", size }),
+        );
+      if (url.pathname === JIRA_CONTENT)
+        return new Response(new Uint8Array(bytes), {
+          headers: { "content-type": "application/pdf" },
+        });
+      return new Response("", { status: 404 });
+    }),
+  );
+  return seen;
+}
+
+const jiraDownload = (args: Record<string, unknown>) =>
+  download(args, "jira_download_attachment");
+
+test("the /mcp listing has the Jira download with its own description and the 11534336 limit", async () => {
+  const { url } = await serveEdge();
+  const tools = (await post(url, listing)).json.result!.tools!;
+  const entry = tools.find((tool) => tool.name === "jira_download_attachment")!;
+  assert.notEqual(entry.description, JIRA_DOWNLOAD_DESCRIPTION);
+  assert.match(entry.description, /return its bytes in this result/);
+  assert.match(entry.description, /jira_lookup kind=attachments/);
+  assert.equal(
+    entry.inputSchema.properties.maxBytes!.description,
+    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
+  );
+  assert.ok(!JSON.stringify(entry).includes(String(JIRA_CLIENT_CAP)));
+  assert.ok(!JSON.stringify(entry).includes("52428800"));
+});
+
+test("a /mcp Jira download delivers a small PDF's bytes and exactly the five metadata fields, no path or URL", async () => {
+  const bytes = fixtureBytes(3000);
+  stubJira(bytes);
+  const edge = await serveEdge();
+  const answer = await post(edge.url, jiraDownload({ attachmentId: "10042" }));
+  assert.equal(edge.mcpCalls(), 1);
+  assert.equal(edge.calls(), 0);
+  assert.equal(edge.reads(), 1);
+  assert.deepEqual(metaOf(answer), {
+    status: "downloaded_attachment",
+    attachment: {
+      id: "10042",
+      filename: "spec.pdf",
+      mimeType: "application/pdf",
+      size: 3000,
+      created: "2026-12-01T10:00:00.000+0000",
+    },
+    file: {
+      name: "spec.pdf",
+      mimeType: "application/pdf",
+      size: 3000,
+      sha256: fixtureSha256(fixtureBytes(3000)),
+      deliveredAs: "resource",
+    },
+  });
+  const part = answer.json.result!.content[1] as {
+    type: string;
+    resource: { uri: string; mimeType: string; blob: string };
+  };
+  assert.equal(part.type, "resource");
+  assert.equal(part.resource.uri, "pandeck-gateway://jira/attachment/10042");
+  // Every blob is labelled octet-stream (v04 W1); the type is in `file`.
+  assert.equal(part.resource.mimeType, "application/octet-stream");
+  const decoded = Buffer.from(part.resource.blob, "base64");
+  assert.equal(fixtureSha256(decoded), fixtureSha256(fixtureBytes(3000)));
+  const text = answer.json.result!.content[0]!.text as string;
+  for (const absent of [
+    "sessionAttachment",
+    "path",
+    "author",
+    "Ada Lovelace",
+    "https://",
+    "atlassian.net",
+  ])
+    assert.ok(!text.includes(absent), absent);
+});
+
+test("on /mcp an 11534336-byte Jira attachment arrives whole with the limit omitted", async () => {
+  const bytes = fixtureBytes(11_534_336);
+  const seen = stubJira(bytes);
+  const edge = await serveEdge();
+  const answer = await post(edge.url, jiraDownload({ attachmentId: "10042" }));
+  const part = answer.json.result!.content[1] as {
+    resource: { blob: string };
+  };
+  const decoded = Buffer.from(part.resource.blob, "base64");
+  assert.equal(decoded.length, 11_534_336);
+  assert.equal(fixtureSha256(decoded), fixtureSha256(fixtureBytes(11_534_336)));
+  assert.equal(seen.filter((url) => url.pathname === JIRA_CONTENT).length, 1);
+}, 60_000);
+
+test("on /mcp an 11534337-byte declared Jira attachment is refused even with maxBytes 104857600, naming 11534336", async () => {
+  const seen = stubJira(new Uint8Array(1), 11_534_337);
+  const edge = await serveEdge();
+  const answer = await post(
+    edge.url,
+    jiraDownload({ attachmentId: "10042", maxBytes: JIRA_CLIENT_CAP }),
+  );
+  const text =
+    "The attachment is larger than the 11534336-byte limit; nothing was saved. Raise maxBytes (at most 11534336) to fetch it.";
+  assert.equal(JIRA_DOWNLOAD_TEXT.tooLarge(11_534_336, 11_534_336), text);
+  assert.deepEqual(answer.json.result, failure(text));
+  assert.ok(!answer.text.includes(String(JIRA_CLIENT_CAP)));
+  assert.equal(seen.filter((url) => url.pathname === JIRA_CONTENT).length, 0);
 });

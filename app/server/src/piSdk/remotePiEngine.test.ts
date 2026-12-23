@@ -3,6 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
+import type {
+  ContextInfo,
+  ServerMessage,
+  SessionState,
+} from "@assistant/shared";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream,
@@ -39,6 +44,9 @@ const { createSession } = await import("../harnesses/create.ts");
 const { sessionRuntime } = await import("../session/runtimeInstance.ts");
 const { ensureRuntimeSessionWithRuntime } =
   await import("../session/runtimePrompt.ts");
+const { RuntimeTransport } = await import("../session/transport/gateway.ts");
+const { SessionLogStore } = await import("../session/log/store.ts");
+const { assistantTimeTools } = await import("../tools/core/timeTools.ts");
 const inProcess = await import("../workers/inProcessWorker.ts");
 const { startGatewayLinkForTests } = await import("../test/gatewayLink.ts");
 await import("../hub.ts");
@@ -190,6 +198,209 @@ function reads(engine: PiEngineHandle) {
 
 const run = (engine: PiEngineHandle, text: string, userTurnIdleMs = 0) =>
   engine.submit(text, [], { steer: false, steerOnly: false, userTurnIdleMs });
+
+test("pi delivers reversed tool completions live and persists their cards on Stop", async () => {
+  const small = JSON.stringify({ rows: ["pi small card"] });
+  const large = JSON.stringify({ rows: ["é".repeat(9_000)] });
+  const first = "call_pi_card_first";
+  const second = "call_pi_card_second";
+  const orphan = "call_pi_unreported_card";
+  let returnOrphanPayload = true;
+  let releaseFirst!: () => void;
+  const firstWaits = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  // piStore freezes the tool's execute function into its binding when opening.
+  const execute = vi
+    .spyOn(assistantTimeTools[0]!, "execute")
+    .mockImplementation(async (_params, ctx) => {
+      if (ctx.toolCallId === first) await firstWaits;
+      return {
+        content: [{ type: "text", text: `digest for ${ctx.toolCallId}` }],
+        ...(ctx.toolCallId !== orphan || returnOrphanPayload
+          ? { cardPayload: ctx.toolCallId === second ? large : small }
+          : {}),
+      };
+    });
+  const { pi, native } = await freshSession("Card payloads");
+  const { id } = pi;
+  ensureRuntimeSessionWithRuntime(sessionRuntime, pi);
+  const live = sessionRuntime.get(id)!;
+  let waitingForStop = false;
+  let modelResults: Array<{ toolCallId: string; content: unknown }> = [];
+  let step = 0;
+  native.setAutoRetryEnabled(false);
+  native.agent.streamFunction = (model, context, options) => {
+    const stream = createAssistantMessageEventStream();
+    const current = step++;
+    const toolIds =
+      current === 0 ? [first, second] : current === 2 ? [orphan] : [];
+    const calls = toolIds.length > 0;
+    const assistant: AssistantMessage = {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: calls
+        ? toolIds.map((toolCallId) => ({
+            type: "toolCall",
+            id: toolCallId,
+            name: "current_time",
+            arguments: {},
+          }))
+        : [{ type: "text", text: "Waiting for Stop" }],
+      stopReason: calls ? "toolUse" : "stop",
+      timestamp: Date.now(),
+      usage: ZERO_USAGE,
+    };
+    queueMicrotask(() => {
+      stream.push({ type: "start", partial: assistant });
+      if (calls) {
+        stream.push({ type: "done", reason: "toolUse", message: assistant });
+        stream.end();
+        return;
+      }
+      if (current !== 1) {
+        stream.push({ type: "done", reason: "stop", message: assistant });
+        stream.end();
+        return;
+      }
+      modelResults = context.messages.filter(
+        (entry) => entry.role === "toolResult",
+      );
+      const stop = () => {
+        stream.push({
+          type: "error",
+          reason: "aborted",
+          error: { ...assistant, stopReason: "aborted" },
+        });
+        stream.end();
+      };
+      if (options?.signal?.aborted) stop();
+      else options?.signal?.addEventListener("abort", stop, { once: true });
+      waitingForStop = true;
+    });
+    return stream;
+  };
+
+  const sent: ServerMessage[] = [];
+  const events = () =>
+    sent.flatMap((f) => (f.type === "event" ? [f.event] : []));
+  const toolResults = (entries: ReturnType<typeof live.clientTimeline>) =>
+    entries.filter(
+      (entry) => entry.type === "message" && entry.role === "toolResult",
+    );
+  const transport = new RuntimeTransport(
+    id,
+    live,
+    {
+      send: (frame) => {
+        sent.push(frame);
+        if (
+          frame.type === "event" &&
+          frame.event.type === "toolEnded" &&
+          frame.event.streamId === second
+        )
+          releaseFirst();
+      },
+    },
+    {
+      buildState: () => ({ sessionId: id }) as SessionState,
+      buildContextInfo: () => ({ sessionId: id }) as ContextInfo,
+    },
+  );
+  transport.attach();
+  const turn = sessionRuntime.prompt(id, "show both cards");
+  void turn.catch(() => {});
+  try {
+    await vi.waitFor(() => assert.ok(waitingForStop), { timeout: 2_000 });
+    assert.deepEqual(
+      modelResults.map(({ toolCallId, content }) => [toolCallId, content]),
+      [
+        [first, [{ type: "text", text: `digest for ${first}` }]],
+        [second, [{ type: "text", text: `digest for ${second}` }]],
+      ],
+    );
+    const ended = events().filter((event) => event.type === "toolEnded");
+    const key = {
+      streamId: second,
+      kind: "toolCardPayload",
+      blockIndex: 0,
+    } as const;
+    assert.deepEqual(
+      ended.map((event) => [event.streamId, event.cardPayload]),
+      [
+        [second, { ...key, length: large.length }],
+        [first, small],
+      ],
+    );
+    assert.ok(!events().some((event) => event.type === "messageCompleted"));
+    const stream = live.liveStream(second);
+    assert.ok(stream?.kind === "tool");
+    assert.equal(stream.cardPayload, large);
+    transport.setLiveBodySubscriptions([key]);
+    assert.deepEqual(
+      events().filter((event) => event.type === "liveBody"),
+      [
+        {
+          type: "liveBody",
+          key,
+          mode: "replace",
+          offset: 0,
+          content: large,
+          length: large.length,
+        },
+      ],
+    );
+    assert.ok(!JSON.stringify(modelResults).includes("cardPayload"));
+    assert.ok(!JSON.stringify(modelResults).includes("pi small card"));
+    assert.deepEqual(toolResults(live.clientTimeline()), []);
+    const before = new SessionLogStore().open(id).rawEntries();
+    // The host answers this call, but the scripted provider never reports its
+    // completion to the driver before Stop.
+    await inProcess.appToolExecutorFor(id)(
+      "current_time",
+      {},
+      { toolCallId: orphan },
+    );
+
+    await sessionRuntime.abort(id);
+    await turn;
+    const after = live.clientTimeline();
+    const raw = new SessionLogStore().open(id).rawEntries();
+    assert.deepEqual(raw.slice(0, before.length), before, "Stop only appends");
+    assert.ok(
+      after.some(
+        (entry) =>
+          entry.type === "message" &&
+          entry.role === "assistant" &&
+          entry.stopReason === "aborted",
+      ),
+    );
+    assert.deepEqual(
+      toolResults(after).map((entry) => [entry.toolCallId, entry.cardPayload]),
+      [
+        [second, large],
+        [first, small],
+      ],
+    );
+    returnOrphanPayload = false;
+    await sessionRuntime.prompt(id, "ordinary result after Stop");
+    const ordinary = toolResults(live.clientTimeline()).at(-1);
+    assert.equal(ordinary?.toolCallId, orphan);
+    assert.equal(
+      ordinary.cardPayload,
+      undefined,
+      "Stop drops unmatched payloads",
+    );
+  } finally {
+    releaseFirst();
+    transport.detach();
+    if (live.isRunning) await sessionRuntime.abort(id);
+    await turn.catch(() => {});
+    execute.mockRestore();
+  }
+});
 
 test("every mirror read equals the Worker's local handle after each command and turn", async () => {
   const { pi, native } = await freshSession("Mirror parity");

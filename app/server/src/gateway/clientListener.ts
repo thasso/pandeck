@@ -88,6 +88,7 @@ import type { Payload } from "../workerProtocol/codec.ts";
 import {
   WorkerConnection,
   WorkerMethodError,
+  WorkerRequestError,
   type ConnectionLimits,
   type MethodContext,
   type MethodHandler,
@@ -98,17 +99,21 @@ import {
   CLIENT_METHODS,
   type PageOffer,
   CLIENT_REVOKED,
+  CODER_API_MINOR,
   COMPAT_ACCOUNTS_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
   LOGIN_CLEAR_MINOR,
+  SCHEDULE_WAKE_MINOR,
   SETTINGS_MINOR,
   SLACK_WATCH_MINOR,
+  TOOL_CARD_PAYLOAD_MINOR,
   TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
   decodeAccountUpdate,
   decodeClientGrant,
+  decodeCoderClientInput,
   decodeCompatSave,
   decodeGitCredentialRequest,
   decodeGitPushTicketRequest,
@@ -116,6 +121,9 @@ import {
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
   decodeLoginClear,
+  decodeScheduleWakeAttended,
+  decodeScheduleWakeRelease,
+  decodeScheduleWakeSet,
   decodeSettingsItems,
   decodeSettingsSubscribe,
   decodeSettingsWrite,
@@ -135,6 +143,7 @@ import {
   decodeLoginInput,
   decodeLoginStart,
   encodeClientMessage,
+  encodeCoderClientAnswer,
   gatewayClientSpeaks,
   settingsFailure,
   shownClientVersion,
@@ -144,6 +153,7 @@ import {
   type StatusIntegration,
 } from "./clientMethods.ts";
 import type { CompatFillOutcome } from "./compatAccounts.ts";
+import type { CompatDiscoveryLimits } from "./compatDiscovery.ts";
 import type { CompatUpstream } from "./compatUpstream.ts";
 import {
   ClientRegistry,
@@ -171,6 +181,8 @@ import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
 import { githubCoverage } from "./githubCoverage.ts";
 import { createForgejoApi, type ForgejoApiLimits } from "./forgejoApi.ts";
+import { createCoderApi, WAKE_PROBE_TIMEOUT_MS } from "./coderApi.ts";
+import { openScheduleWakes } from "./scheduleWakes.ts";
 import {
   createPushTickets,
   gitPushRefusal,
@@ -270,6 +282,7 @@ export const CLIENT_LIMITS: ConnectionLimits = {
 const SELF_LOGGED_METHODS: ReadonlySet<string> = new Set([
   CLIENT_METHODS.githubApi,
   CLIENT_METHODS.forgejoApi,
+  CLIENT_METHODS.coderApi,
 ]);
 /** The one method whose byte stream reaches its handler uncopied (F004a). */
 const UPLOAD_PUT_METHODS: ReadonlySet<string> = new Set([
@@ -380,6 +393,8 @@ export interface ClientListenerOptions {
    * answers `forgejo_not_configured`.
    */
   forgejoBaseUrl?: string;
+  /** The pinned origin for Coder workspace management, not for enrollment. */
+  coderDeploymentUrl?: string;
   /**
    * The edge's `context7` and `braveSearch` switches (Task-1609) and its
    * `tempo` switch (Task-1608), read once at edge start from the page's
@@ -499,6 +514,13 @@ interface ClientListenerDeps {
    * name still the instance's; no entry passes it.
    */
   forgejoApiEndpoint?: TokenEndpoint | undefined;
+  /** Tests only: moves the connection, not the Coder origin. */
+  coderEndpoint?: TokenEndpoint | undefined;
+  /** Tests only: drive the real Coder and probe abort signals. */
+  coderDeadline?: ((ms: number) => AbortSignal) | undefined;
+  /** Tests only: replace the Schedule wake timer, not the clock or deadlines. */
+  scheduleWakeTimer?:
+    ((callback: () => void, delay: number) => () => void) | undefined;
   /** Test seam: `forgejo.api`'s other bounds; no entry passes it. */
   forgejoApiLimits?: Partial<ForgejoApiLimits> | undefined;
   /**
@@ -506,6 +528,10 @@ interface ClientListenerDeps {
    * name still the fixed origin's; no entry passes it.
    */
   apiKeyEndpoints?: Partial<Record<KeyedService, TokenEndpoint>> | undefined;
+  /** Test seam: the CA a page discovery's https endpoint is checked against. */
+  compatCa?: string | string[] | undefined;
+  /** Test seam: a page discovery's shorter bounds; no entry passes it. */
+  compatDiscoveryLimits?: CompatDiscoveryLimits | undefined;
   /** Test seam: the push route's stamps, numbers only. */
   gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
   /** Tests only: drive the push route's timers. */
@@ -530,6 +556,8 @@ export interface RunningClientListener {
    * and the gateway page both use.
    */
   readonly userOperations: UserOperations;
+  /** Owner-bound Coder operations for the client and page, never the edge tool host. */
+  readonly coderApi: ReturnType<typeof createCoderApi>;
   /** Adds or replaces a user's account and tells its clients. */
   putAccount(account: UserAccountRecord): void;
   /** Removes an account, revokes its leases and tells its clients. */
@@ -802,15 +830,27 @@ export async function startClientListener(
     rejectUnauthorized: true,
   };
 
+  /** TLS verifies the chain, dates and key possession before the registry check. */
+  const admitClient = (
+    socket: net.Socket,
+  ): GatewayClient | typeof CLIENT_REVOKED | undefined => {
+    const identity = peerIdentity(socket);
+    if (!identity) return undefined;
+    const client = registry.matchCertificate(
+      identity.clientId,
+      identity.fingerprint,
+    );
+    if (!client) return undefined;
+    if (client.revokedAt !== undefined) return CLIENT_REVOKED;
+    authenticated.set(socket, client);
+    knownClients.add(client.id);
+    return client;
+  };
+
   /** The socket's client while it is enrolled with that certificate. */
   const activeClient = (socket: net.Socket): GatewayClient | undefined => {
-    const identity = peerIdentity(socket);
-    const client = registry.active(identity?.clientId, identity?.fingerprint);
-    if (client) {
-      authenticated.set(socket, client);
-      knownClients.add(client.id);
-    }
-    return client;
+    const admission = admitClient(socket);
+    return admission === CLIENT_REVOKED ? undefined : admission;
   };
 
   // --- accounts ---------------------------------------------------------
@@ -877,6 +917,7 @@ export async function startClientListener(
   const connections = new Map<WorkerConnection, GatewayClient>();
 
   const revokeClient = (clientId: string): void => {
+    scheduleWakes.revoke(clientId);
     // Remove before cancellation: a driver's final event must not push again.
     for (const [connection, client] of connections) {
       if (client.id !== clientId) continue;
@@ -1043,6 +1084,8 @@ export async function startClientListener(
     slackUserTokens,
     forgejoBaseUrl,
     forgejoEndpoint: deps.forgejoApiEndpoint,
+    coderDeploymentUrl: options.coderDeploymentUrl,
+    coderEndpoint: deps.coderEndpoint,
     keyedServices,
     apiKeyEndpoints: deps.apiKeyEndpoints,
     now,
@@ -1057,6 +1100,8 @@ export async function startClientListener(
     putAccount,
     removeAccount,
     compat: deps.compat,
+    compatCa: deps.compatCa,
+    compatDiscoveryLimits: deps.compatDiscoveryLimits,
     loginChanged: () => accountsChanged(LOGIN_CLEAR_MINOR),
     // Only a client's connections take events; a session reads its login.
     send: (actor, loginId, accountId, event) => {
@@ -1072,6 +1117,83 @@ export async function startClientListener(
     },
     log,
   });
+
+  const coderApi = createCoderApi({
+    deploymentUrl: options.coderDeploymentUrl,
+    endpoint: deps.coderEndpoint,
+    vault: deps.vault,
+    users: userOperations,
+    deadline: deps.coderDeadline,
+    log,
+  });
+
+  function registryClients() {
+    // Existing wake state implies a registry existed, even across a restart.
+    return registry
+      .clients(scheduleWakes.hasBindings())
+      .filter((client) => client.revokedAt === undefined);
+  }
+
+  const scheduleWakes = openScheduleWakes({
+    stateDir: deps.stateDir,
+    coder: coderApi,
+    now,
+    log,
+    timer: deps.scheduleWakeTimer,
+    active: ({ id, userId }) =>
+      registryClients().some(
+        (client) => client.id === id && client.userId === userId,
+      ),
+    connected: (id) =>
+      [...connections.values()].some((client) => client.id === id),
+    async probe(id, preWrite) {
+      const snapshot = [...connections]
+        .filter(([, client]) => client.id === id)
+        .map(([peer]) => peer);
+      if (snapshot.length === 0 || preWrite.aborted) return false;
+      const timeout =
+        deps.coderDeadline?.(WAKE_PROBE_TIMEOUT_MS) ??
+        AbortSignal.timeout(WAKE_PROBE_TIMEOUT_MS);
+      const signal = AbortSignal.any([preWrite, timeout]);
+      const pending = new Set(snapshot);
+      let answered = false;
+      let abort = () => {};
+      const expired = new Promise<void>((resolve) => {
+        abort = resolve;
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", abort, { once: true });
+      });
+      const settled = Promise.all(
+        snapshot.map(async (peer) => {
+          try {
+            await peer.request(
+              CLIENT_METHODS.scheduleWakeProbe,
+              encodeClientMessage({}),
+            );
+            answered = true;
+          } catch (error) {
+            // Even unknown-method is an answer from the box. A local close isn't.
+            if (error instanceof WorkerRequestError) answered = true;
+          } finally {
+            pending.delete(peer);
+          }
+        }),
+      );
+      await Promise.race([settled, expired]);
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted)
+        for (const peer of pending) peer.end("Schedule wake probe timed out");
+      return answered;
+    },
+  });
+
+  function requireScheduleWake(peerVersion: string | undefined) {
+    if (!gatewayClientSpeaks(peerVersion, SCHEDULE_WAKE_MINOR))
+      throw new WorkerMethodError(
+        "schedule_wake_outdated",
+        "Schedule wake requires gateway client 1.23.",
+      );
+  }
 
   /** A login refusal as the method error the client sees. */
   const loginCall = <T>(call: () => T): T => {
@@ -1100,6 +1222,7 @@ export async function startClientListener(
     uploads: UploadScope | undefined,
     /** The version the connection's handshake named. */
     peerVersion: string | undefined,
+    openedAt: number,
   ) => Payload | Promise<Payload>;
 
   /** The connection's upload scope, or the fixed refusal. */
@@ -1537,6 +1660,79 @@ export async function startClientListener(
         }),
       );
     },
+    [CLIENT_METHODS.coderApi]: async (
+      payload,
+      client,
+      signal,
+      context,
+      _uploads,
+      peerVersion,
+    ) => {
+      if (!gatewayClientSpeaks(peerVersion, CODER_API_MINOR))
+        throw new WorkerMethodError(
+          "coder_outdated",
+          "Coder requires gateway client 1.22.",
+        );
+      const input = decodeCoderClientInput(payload);
+      // Only a live registry client can reach this handler. Pandeck owns
+      // approval of apply; the edge owns identity, selection and replay checks.
+      const answer = await coderApi.call(client.userId, input, signal);
+      context?.onSettled(() => {}, {
+        ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+        reason: "a coder.api answer did not drain",
+      });
+      return encodeCoderClientAnswer(answer);
+    },
+    [CLIENT_METHODS.scheduleWakeSet]: async (
+      payload,
+      client,
+      signal,
+      _context,
+      _uploads,
+      peerVersion,
+      openedAt,
+    ) => {
+      requireScheduleWake(peerVersion);
+      return encodeClientMessage(
+        await scheduleWakes.set(
+          client,
+          decodeScheduleWakeSet(payload),
+          openedAt,
+          signal,
+        ),
+      );
+    },
+    [CLIENT_METHODS.scheduleWakeAttended]: (
+      payload,
+      client,
+      _signal,
+      _context,
+      _uploads,
+      peerVersion,
+    ) => {
+      requireScheduleWake(peerVersion);
+      decodeScheduleWakeAttended(payload);
+      return encodeClientMessage(scheduleWakes.attended(client));
+    },
+    [CLIENT_METHODS.scheduleWakeRelease]: async (
+      payload,
+      client,
+      signal,
+      _context,
+      _uploads,
+      peerVersion,
+      openedAt,
+    ) => {
+      requireScheduleWake(peerVersion);
+      return encodeClientMessage(
+        await scheduleWakes.release(
+          client,
+          decodeScheduleWakeRelease(payload),
+          openedAt,
+          signal,
+        ),
+      );
+    },
     // Only what the user's policy offers to Pandeck; a 1.13 client also
     // learns which of the tools it hosts itself are off (Task-1551).
     [CLIENT_METHODS.toolsList]: (
@@ -1561,8 +1757,15 @@ export async function startClientListener(
     // answer (a file, a failure, a cancel or timeout reply, plain text), a
     // file call's response holds the permit until it drains, so a client that
     // stops reading is ended after the drain bound rather than holding it.
-    [CLIENT_METHODS.toolsCall]: async (payload, client, signal, context) => {
-      const { name, args } = decodeToolCall(payload);
+    [CLIENT_METHODS.toolsCall]: async (
+      payload,
+      client,
+      signal,
+      context,
+      _uploads,
+      peerVersion,
+    ) => {
+      const { name, args, cardPayload } = decodeToolCall(payload);
       const drain = {
         ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
         reason: "a file call's answer did not drain",
@@ -1573,6 +1776,10 @@ export async function startClientListener(
         ...toolCredentials(client.userId),
         signal,
         ...(context ? { onSettled: (fn) => context.onSettled(fn, drain) } : {}),
+        ...(cardPayload &&
+        gatewayClientSpeaks(peerVersion, TOOL_CARD_PAYLOAD_MINOR)
+          ? { cardPayload: true }
+          : {}),
       });
       if (!answer.ok || !answer.file) return encodeClientMessage(answer);
       const { bytes, ...file } = answer.file;
@@ -1763,6 +1970,7 @@ export async function startClientListener(
 
   const attachClient = (socket: tls.TLSSocket, client: GatewayClient): void => {
     const identity = peerIdentity(socket)!;
+    const openedAt = now();
     // One upload scope per connection: the connection's identity for the
     // store, never named on the wire (Task-1441 P8a).
     const uploads = deps.tools?.uploads?.scope(client.userId);
@@ -1806,6 +2014,7 @@ export async function startClientListener(
               context,
               uploads,
               connection.peerVersion,
+              openedAt,
             );
             if (!SELF_LOGGED_METHODS.has(method))
               log(`client ${client.id} ${method}: ok`);
@@ -1863,6 +2072,28 @@ export async function startClientListener(
   const refuseClient = (socket: net.Socket): void => {
     log("client connection refused: unknown or revoked certificate");
     socket.destroy();
+  };
+
+  const revokedBody = JSON.stringify({ error: CLIENT_REVOKED });
+  const revokedHttp = Buffer.from(
+    `HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(revokedBody)}\r\nconnection: close\r\n\r\n${revokedBody}`,
+  );
+  const refuseRevokedModel = (socket: tls.TLSSocket): void => {
+    // Refuse the connection before either model handler takes it. Discard any
+    // bytes already on the way; the endpoint flushes with a bounded close.
+    const endpoint = socketEndpoint(socket);
+    socket.resume();
+    endpoint.write(revokedHttp);
+    endpoint.close();
+  };
+
+  const refuseRevokedClient = (socket: tls.TLSSocket): void => {
+    // Use the ordinary hello/refused exchange and its handshake/close bounds.
+    // No method handler or authenticated connection is installed.
+    new WorkerConnection(socketEndpoint(socket), {
+      protocol: GATEWAY_CLIENT_PROTOCOL,
+      handshake: { role: "server", admit: () => CLIENT_REVOKED },
+    });
   };
 
   /**
@@ -2151,7 +2382,9 @@ export async function startClientListener(
     (socket) => {
       track(socket);
       try {
-        if (!activeClient(socket)) return refuseClient(socket);
+        const admission = admitClient(socket);
+        if (admission === CLIENT_REVOKED) return refuseRevokedModel(socket);
+        if (!admission) return refuseClient(socket);
       } catch {
         socket.destroy();
         return;
@@ -2167,9 +2400,10 @@ export async function startClientListener(
   const clientServer = tls.createServer(mutualTls, (socket) => {
     track(socket);
     try {
-      const client = activeClient(socket);
-      if (!client) return refuseClient(socket);
-      attachClient(socket, client);
+      const admission = admitClient(socket);
+      if (admission === CLIENT_REVOKED) return refuseRevokedClient(socket);
+      if (!admission) return refuseClient(socket);
+      attachClient(socket, admission);
     } catch {
       socket.destroy();
     }
@@ -2503,15 +2737,10 @@ export async function startClientListener(
   // or running logins but no current connection. A failed read gives no new
   // revocation evidence; preserve the last successfully observed state.
   let registryReadFailed = false;
-  const revocations = setInterval(() => {
+  const sweepRevocations = () => {
     let active: Set<string>;
     try {
-      active = new Set(
-        registry
-          .clients()
-          .filter((client) => client.revokedAt === undefined)
-          .map((client) => client.id),
-      );
+      active = new Set(registryClients().map((client) => client.id));
     } catch {
       if (!registryReadFailed)
         log("client revocation check deferred: client registry unavailable");
@@ -2519,6 +2748,7 @@ export async function startClientListener(
       return;
     }
     registryReadFailed = false;
+    scheduleWakes.prune(active);
     for (const record of leases.records())
       if (record.owner.clientId) knownClients.add(record.owner.clientId);
     for (const clientId of knownClients) {
@@ -2529,7 +2759,10 @@ export async function startClientListener(
         log("client revocation persistence failed");
       }
     }
-  }, 250);
+  };
+  if (scheduleWakes.hasBindings()) sweepRevocations();
+  scheduleWakes.start();
+  const revocations = setInterval(sweepRevocations, 250);
   revocations.unref();
 
   return {
@@ -2542,6 +2775,7 @@ export async function startClientListener(
     registry,
     machinePool,
     userOperations,
+    coderApi,
     putAccount,
     removeAccount,
     accountsChanged,
@@ -2572,6 +2806,7 @@ export async function startClientListener(
     },
     async close() {
       clearInterval(revocations);
+      scheduleWakes.close();
       relayDedup.close();
       userOperations.close();
       for (const connection of [...connections.keys()])

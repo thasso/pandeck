@@ -27,6 +27,7 @@ import { DATA_DIR } from "./config.ts";
 import {
   type ForgejoApiConfig,
   forgejoRequest,
+  knownForgejoLogin,
   normalizeForgejoBaseUrl,
 } from "./forgejoClient.ts";
 import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
@@ -248,6 +249,22 @@ export function getForgejoConfigIfAvailable(): ForgejoApiConfig | null {
   const settings = readPrivate();
   const config = configOf(settings);
   return settings.enabled && config.baseUrl ? config : null;
+}
+
+/**
+ * Who "you" are on the Forgejo repository at `repoWebUrl` right now: the
+ * login proven for the config {@link getForgejoConfigIfAvailable} gives, or
+ * null when Forgejo is off, the repository sits on another instance, or
+ * nothing has proven the login yet. Evidence about "you" read under another
+ * identity (a replaced token, another gateway account) must not be served
+ * against it (`bindForgejoViewerReviews`).
+ */
+export function currentForgejoViewerLogin(repoWebUrl: string): string | null {
+  const config = getForgejoConfigIfAvailable();
+  if (!config) return null;
+  const base = normalizeForgejoBaseUrl(config.baseUrl);
+  if (!base || !repoWebUrl.startsWith(`${base}/`)) return null;
+  return knownForgejoLogin(config);
 }
 
 /** Full Forgejo config for tools. Throws a Settings hint when disabled or missing the base URL. */

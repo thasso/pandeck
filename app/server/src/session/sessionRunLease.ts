@@ -1,6 +1,6 @@
 /**
- * Mutual exclusion between "a session is about to RUN" and an exclusive
- * WORKTREE mutation (removal or agent-facing checked delivery).
+ * Mutual exclusion between prompt runs, session forks and WORKTREE removal.
+ * Checked delivery shares prompt admission but does not contend with forks.
  *
  * Sampling `isRunning` before a mutation cannot be enough, however late it is
  * sampled: another connection can start a prompt in the gap between the sample
@@ -17,15 +17,15 @@
  * refused if that worktree is held, so a link made after the hold is covered by
  * it too.
  *
- * Removal refuses every admitted prompt. Checked delivery may instead reserve
- * around its calling prompt when that is the only run in the target; callers
- * working elsewhere still require an idle target. Both reservations prevent a
- * new run from starting until they release.
+ * Removal refuses every admitted prompt and any fork inheriting the checkout.
+ * Checked delivery may reserve around its calling prompt when that is the only
+ * run in the target; callers working elsewhere still require an idle target.
+ * Both reservations prevent a new run from starting until they release.
  *
  * The check lives in `runtimePrompt.ts` — the ONE app-level prompt facade every
  * path is contractually required to use (`app/server/src/CLAUDE.md`, enforced by
- * `architecture.test.ts`) — so no caller has to remember it. Both operations are
- * SYNCHRONOUS: with a single-threaded runtime, a check-then-set with no `await`
+ * `architecture.test.ts`) — so no caller has to remember it. Admission and
+ * reservation are SYNCHRONOUS: a check-then-set with no `await`
  * between them cannot interleave, which is the whole reason this works where
  * sampling did not.
  *
@@ -35,6 +35,7 @@
 import { isCodingAgentType } from "@assistant/shared";
 import { sessionStore } from "../db/sessionStore.ts";
 import { worktreeIdForSession } from "../db/worktreeStore.ts";
+import { enterWorktreeRemoval } from "../db/worktreeAdmission.ts";
 
 function runnableWorktreeIdForSession(sessionId: string): string | undefined {
   const agentType = sessionStore.get(sessionId)?.agentType;
@@ -47,6 +48,8 @@ function runnableWorktreeIdForSession(sessionId: string): string | undefined {
 const worktreeHolds = new Map<string, string>();
 /** worktreeId → session id → admitted prompts not yet finished. */
 const promptsInFlight = new Map<string, Map<string, number>>();
+/** worktreeId → forks still inheriting this spawned checkout. */
+const forksInFlight = new Map<string, number>();
 
 type WorktreeResolver = (sessionId: string) => string | undefined;
 let resolveWorktree: WorktreeResolver = runnableWorktreeIdForSession;
@@ -94,10 +97,29 @@ export function beginPromptRun(sessionId: string): () => void {
 }
 
 /**
- * Hold a worktree for removal. `undefined` means REFUSED — a run is in flight
- * on it, or another removal already holds it — and the caller must not proceed.
- * While held, no session on that worktree can start a run, including one linked
- * to it after the hold was taken. The returned release MUST run in a `finally`.
+ * Count a fork against removal, not against prompt admission or delivery.
+ * The fork owner calls this in the same synchronous step as admitting the
+ * inherited worktree, then releases in `finally` after linking the child.
+ */
+export function beginWorktreeFork(worktreeId: string): () => void {
+  forksInFlight.set(worktreeId, (forksInFlight.get(worktreeId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (forksInFlight.get(worktreeId) ?? 1) - 1;
+    if (next > 0) forksInFlight.set(worktreeId, next);
+    else forksInFlight.delete(worktreeId);
+  };
+}
+
+/**
+ * Hold a worktree for removal. `undefined` means REFUSED: a prompt or fork is
+ * in flight or an exclusive mutation holds it. The caller must not proceed.
+ * While held, no session on that worktree can start a run, and no session can
+ * be LINKED to it either (`enterWorktreeRemoval`): a link made after the
+ * caller's last idle check would otherwise be settled by the removal without
+ * ever having been asked about. The returned release MUST run in a `finally`.
  */
 export function reserveWorktreeForRemoval(
   worktreeId: string,
@@ -105,7 +127,13 @@ export function reserveWorktreeForRemoval(
 ): (() => void) | undefined {
   if (worktreeHolds.has(worktreeId)) return undefined;
   if ((promptsInFlight.get(worktreeId)?.size ?? 0) > 0) return undefined;
-  return holdWorktree(worktreeId, reason);
+  if (forksInFlight.has(worktreeId)) return undefined;
+  const releaseGate = enterWorktreeRemoval(worktreeId);
+  const releaseHold = holdWorktree(worktreeId, reason);
+  return () => {
+    releaseHold();
+    releaseGate();
+  };
 }
 
 /**
@@ -141,5 +169,6 @@ function holdWorktree(worktreeId: string, reason: string): () => void {
 export function resetSessionRunLeasesForTests(): void {
   worktreeHolds.clear();
   promptsInFlight.clear();
+  forksInFlight.clear();
   resolveWorktree = runnableWorktreeIdForSession;
 }

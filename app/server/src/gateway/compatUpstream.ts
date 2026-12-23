@@ -40,7 +40,14 @@ export interface CompatTarget {
   readonly apiKeyConfigured: boolean;
 }
 
-function targetOf(url: URL, apiKey: string | undefined): CompatTarget {
+/**
+ * The target `/compat` connects to for a base URL and key; page discovery
+ * (`compatDiscovery.ts`) connects exactly the same way.
+ */
+export function compatTargetOf(
+  url: URL,
+  apiKey: string | undefined,
+): CompatTarget {
   const protocol = url.protocol === "https:" ? "https" : "http";
   const hostname = url.hostname.replace(/^\[(.*)\]$/, "$1");
   return Object.freeze({
@@ -104,7 +111,7 @@ export function createCompatUpstream(): CompatUpstream {
       targets.delete(profileId);
       return false;
     }
-    targets.set(profileId, targetOf(url, apiKey));
+    targets.set(profileId, compatTargetOf(url, apiKey));
     return true;
   };
   return {

@@ -70,6 +70,56 @@ test("tool finish forwards a live passthrough before the durable assistant and t
   );
 });
 
+test("a tool's card payload rides its live passthrough and its durable completion, even aborted", () => {
+  for (const aborted of [false, true]) {
+    const source = new NativeAdapterEventSource();
+    const out = collect(source);
+    source.messageStarted("t1");
+    source.toolStarted("tc-card", "carded", {});
+    source.toolStarted("tc-plain", "plain", {});
+    // Completed in reverse order; each keeps its own payload.
+    source.toolCompleted({
+      type: "toolEnd",
+      sessionId: "s",
+      id: "t1",
+      toolId: "tc-plain",
+      output: "plain",
+      isError: false,
+    });
+    source.toolCompleted({
+      type: "toolEnd",
+      sessionId: "s",
+      id: "t1",
+      toolId: "tc-card",
+      output: "digest",
+      isError: false,
+      cardPayload: '{"card":1}',
+    });
+    source.messageCompleted("t1", aborted ? { aborted: true } : undefined);
+
+    const passthrough = out.flatMap((e) =>
+      e.type === "passthrough" && e.envelope.type === "toolEnd"
+        ? [[e.envelope.toolId, e.envelope.cardPayload]]
+        : [],
+    );
+    assert.deepEqual(passthrough, [
+      ["tc-plain", undefined],
+      ["tc-card", '{"card":1}'],
+    ]);
+    const durable = out.flatMap((e) =>
+      e.type === "toolCompleted" ? [[e.toolCallId, e.cardPayload]] : [],
+    );
+    assert.deepEqual(durable, [
+      ["tc-plain", undefined],
+      ["tc-card", '{"card":1}'],
+    ]);
+    const plain = out.find(
+      (e) => e.type === "toolCompleted" && e.toolCallId === "tc-plain",
+    );
+    assert.ok(plain && !("cardPayload" in plain), "no empty key is written");
+  }
+});
+
 /* ------------------------- aborted turn --------------------------------- */
 test("aborted turn", () => {
   const source = new NativeAdapterEventSource();

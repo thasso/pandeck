@@ -26,6 +26,8 @@ const API_HOST = "api.atlassian.com";
 const TOKEN_PATH = "/oauth/token";
 const RESOURCES_PATH = "/oauth/token/accessible-resources";
 const MAX_SCOPE_CHARS = 2_048;
+/** The token endpoint took 15–25 s during degradation (Task-1476). */
+const TOKEN_GRANT_TIMEOUT_MS = 30_000;
 
 /** Where to connect instead of Atlassian's hosts (tests): never the URL. */
 export type AtlassianEndpoint = VaultEndpoint;
@@ -120,6 +122,7 @@ async function tokenGrant(
       body,
     },
     endpoint,
+    TOKEN_GRANT_TIMEOUT_MS,
   );
   if (answer.kind === "unreachable") return answer;
   if (isRejectedStatus(answer.status)) return { kind: "rejected" };
@@ -156,22 +159,38 @@ export async function exchangeAtlassianCode(
     : result;
 }
 
-/** One refresh; Atlassian rotates the refresh token with each. */
-export function refreshAtlassian(
+/** A vault-owned refresh, called inside the record's single flight. */
+export async function refreshAtlassian(
   client: OAuthClient,
   refreshToken: string,
   endpoint: AtlassianEndpoint | undefined,
 ): Promise<AtlassianTokenResult> {
-  return tokenGrant(
-    {
-      grant_type: "refresh_token",
-      client_id: client.clientId,
-      client_secret: client.clientSecret,
-      refresh_token: refreshToken,
-    },
-    endpoint,
-    (status) => status === 400 || status === 401 || status === 403,
-  );
+  const grant = {
+    grant_type: "refresh_token",
+    client_id: client.clientId,
+    client_secret: client.clientSecret,
+    refresh_token: refreshToken,
+  };
+  const attempt = () =>
+    tokenGrant(
+      grant,
+      endpoint,
+      (status) => status === 400 || status === 401 || status === 403,
+    );
+  const first = await attempt();
+  if (first.kind !== "unreachable" || first.code !== "timeout") return first;
+
+  // The vault missed the answer and Atlassian may already have rotated.
+  // Its 10-minute leeway is meant for this retry (see docs/workers.md).
+  // Only retry once, immediately and in the same lane, never on a caller's abort.
+  const retry = await attempt();
+  if (
+    retry.kind === "ok" &&
+    (retry.tokens.refreshToken === undefined ||
+      retry.tokens.refreshToken === refreshToken)
+  )
+    return { kind: "unreachable", code: "bad_response" };
+  return retry;
 }
 
 /** The sites the access token reaches, as Atlassian lists them. */

@@ -5,12 +5,15 @@
  * `worktreeId:updatedAt` so a watcher push naturally invalidates it.
  */
 import type {
-  IdleWorktreesResponse,
+  CleanupAssessmentRequest,
+  CleanupAssessmentResponse,
   WorktreeAutoCommitRequest,
   WorktreeAutoCommitResponse,
   WorktreeChangeFile,
   WorktreeChangesResponse,
   WorktreeCleanResponse,
+  WorktreeCleanupReport,
+  WorktreeCleanupResponse,
   WorktreeCommitRequest,
   WorktreeCommitResponse,
   WorktreeCreatePrRequest,
@@ -36,11 +39,13 @@ import type {
   SessionListItem,
   TaskSummary,
 } from "@assistant/shared";
+import { CLEANUP_REPORT_MAX_AGE_MS } from "@assistant/shared";
 import { authHeaders, serverHttpOrigin, withToken } from "./serverOrigin.ts";
 
-async function getJson<T>(path: string): Promise<T> {
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${serverHttpOrigin()}${path}`, {
     headers: { ...authHeaders() },
+    ...(signal ? { signal } : {}),
   });
   const body = (await res.json().catch(() => null)) as
     (T & { error?: string }) | null;
@@ -49,17 +54,85 @@ async function getJson<T>(path: string): Promise<T> {
   return body;
 }
 
-async function postJson<T>(path: string, payload: unknown): Promise<T> {
+async function postJson<T>(
+  path: string,
+  payload: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(`${serverHttpOrigin()}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...authHeaders() },
     body: JSON.stringify(payload ?? {}),
+    ...(signal ? { signal } : {}),
   });
   const body = (await res.json().catch(() => null)) as
     (T & { error?: string }) | null;
   if (!res.ok || !body)
-    throw new Error(body?.error || `Request failed (${res.status})`);
+    throw new WorktreePostError(
+      res.status,
+      body?.error || `Request failed (${res.status})`,
+    );
   return body;
+}
+
+class WorktreePostError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class CleanupAssessmentObsolete extends Error {}
+
+export async function fetchCleanupAssessment(
+  worktreeId: string,
+  request: CleanupAssessmentRequest,
+  signal: AbortSignal,
+): Promise<CleanupAssessmentResponse> {
+  try {
+    const result = await postJson<CleanupAssessmentResponse>(
+      `/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup-assessment`,
+      request,
+      signal,
+    );
+    if (
+      result.worktreeId !== worktreeId ||
+      result.evidenceId !== request.evidenceId
+    ) {
+      throw new CleanupAssessmentObsolete(
+        "Recheck before running the assessment again.",
+      );
+    }
+    if (
+      !(["keep", "investigate", "remove"] as const).includes(
+        result.recommendation,
+      ) ||
+      !result.completion ||
+      !(["appears-finished", "unfinished", "unknown"] as const).includes(
+        result.completion.state,
+      ) ||
+      !Array.isArray(result.completion.reasons) ||
+      result.completion.reasons.length < 1 ||
+      result.completion.reasons.length > 2 ||
+      !result.completion.reasons.every(
+        (text) => typeof text === "string" && text.length <= 350,
+      ) ||
+      typeof result.nextStep !== "string" ||
+      !Array.isArray(result.reasons) ||
+      !result.reasons.every((text) => typeof text === "string") ||
+      !Array.isArray(result.missingEvidence) ||
+      !result.missingEvidence.every((text) => typeof text === "string")
+    ) {
+      throw new Error("Could not read the assessment. Try again.");
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof WorktreePostError && error.status === 409)
+      throw new CleanupAssessmentObsolete(error.message);
+    throw error;
+  }
 }
 
 function scopeParams(scope: WorktreeDiffScope): URLSearchParams {
@@ -148,11 +221,45 @@ export function fetchWorktreeHostingAll(): Promise<WorktreeHostingListResponse> 
 }
 
 /**
- * The worktree half of the cleanup queue: every spawned worktree nobody is
- * working in, with what retiring it would lose (`docs/worktree-ownership.md`).
+ * The cleanup queue: every spawned worktree classified Ready, Blocked or Needs
+ * inspection, with the facts behind it (`docs/worktree-ownership.md`).
  */
-export function fetchIdleWorktrees(): Promise<IdleWorktreesResponse> {
-  return getJson(`/api/worktrees/idle`);
+export function fetchWorktreeCleanup(): Promise<WorktreeCleanupResponse> {
+  return getJson(`/api/worktrees/cleanup`);
+}
+
+export async function fetchWorktreeCleanupReport(
+  worktreeId: string,
+  signal: AbortSignal,
+) {
+  // Start before network work. The server's timestamp is for display, not
+  // expiry. Some browsers stop their monotonic clock during system sleep.
+  let tick = performance.now();
+  let wall = Date.now();
+  let remaining = CLEANUP_REPORT_MAX_AGE_MS;
+  const remainingMs = () => {
+    const nextTick = performance.now();
+    const nextWall = Date.now();
+    // Charge the larger elapsed interval. Forward wall jumps count as sleep;
+    // a backward jump cannot refund time we have already charged.
+    remaining = Math.max(
+      0,
+      remaining - Math.max(0, nextTick - tick, nextWall - wall),
+    );
+    tick = nextTick;
+    wall = nextWall;
+    return remaining;
+  };
+  const report = await getJson<WorktreeCleanupReport>(
+    `/api/worktrees/${encodeURIComponent(worktreeId)}/cleanup-report`,
+    signal,
+  );
+  if (
+    report.worktreeId !== worktreeId ||
+    !["unavailable", "changed", "inspected"].includes(report.status)
+  )
+    throw new Error("This reply did not contain the requested cleanup report.");
+  return { report, remainingMs, expiredOnReceipt: remainingMs() === 0 };
 }
 
 /** Create a pull request for the worktree branch against its base. */
@@ -305,28 +412,6 @@ export function hashContent(...parts: string[]): string {
     Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
     Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-}
-
-/* --------------------------------- grouping -------------------------------- */
-
-export interface WorktreeProjectGroup {
-  projectId: string;
-  worktrees: WorktreeRecord[];
-}
-
-/** Worktrees grouped by project (creation order inside a group). */
-export function groupWorktreesByProject(
-  worktrees: WorktreeRecord[],
-): WorktreeProjectGroup[] {
-  const groups = new Map<string, WorktreeRecord[]>();
-  for (const worktree of worktrees) {
-    const list = groups.get(worktree.projectId) ?? [];
-    list.push(worktree);
-    groups.set(worktree.projectId, list);
-  }
-  return [...groups.entries()]
-    .map(([projectId, list]) => ({ projectId, worktrees: list }))
-    .sort((a, b) => a.projectId.localeCompare(b.projectId));
 }
 
 /**

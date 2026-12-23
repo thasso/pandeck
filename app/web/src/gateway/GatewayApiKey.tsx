@@ -29,6 +29,7 @@ import { Input } from "../components/ui/input.tsx";
 import type { LoadState } from "../lib/loadState.ts";
 import { GatewayApiError, type GatewayApiKeyService } from "./gatewayApi.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
+import { vaultWriteUnknownText } from "./vaultWriteText.ts";
 
 export interface GatewayApiKeyProps {
   service: GatewayApiKeyService;
@@ -171,7 +172,11 @@ export function GatewayApiKey({
           running.current = false;
           setBusy(null);
           const code = err instanceof GatewayApiError ? err.code : undefined;
-          onError((code && refusalTexts(name)[code]) || fallback);
+          const unknownWrite =
+            kind === "check" ? undefined : vaultWriteUnknownText(err);
+          onError(
+            unknownWrite ?? ((code && refusalTexts(name)[code]) || fallback),
+          );
         },
       );
     },

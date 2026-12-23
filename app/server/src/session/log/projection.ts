@@ -29,6 +29,7 @@ import {
 import {
   lazyAssistantContent,
   lazyToolResultContent,
+  compactToolCardPayload,
   resultKeepsFullToolInput,
   shouldKeepFullToolInput,
   toolInputExceedsInline,
@@ -189,6 +190,9 @@ export function projectForClient(
         ...(entry.resultDiff !== undefined
           ? { resultDiff: entry.resultDiff }
           : {}),
+        ...(entry.cardPayload !== undefined
+          ? { cardPayload: entry.cardPayload }
+          : {}),
       };
   }
 }
@@ -315,7 +319,13 @@ export function projectLogTimelineForClient(
 export function projectTimelineDeltaForClient(
   entries: readonly SessionLogEntry[],
   entryId: string,
+  index?: TimelineDeltaIndex,
 ): ClientTimelineEntry[] {
+  const indexed = index?.project(entries, entryId);
+  if (indexed !== undefined) return indexed;
+
+  // Scan fallback, including duplicate entry ids: the first match decides what
+  // to touch, but all rows with those ids are projected in log order.
   const appended = entries.find((e) => e.id === entryId);
   if (!appended) return [];
   const ids = new Set([entryId]);
@@ -325,36 +335,185 @@ export function projectTimelineDeltaForClient(
       declarerId === entryId
         ? undefined
         : entries.find((e) => e.id === declarerId);
-    const call =
-      declarer && isConversationEntry(declarer) && declarer.role === "assistant"
-        ? declarer.content.find(
-            (
-              block,
-            ): block is Extract<AgentContentBlock, { type: "toolCall" }> =>
-              block.type === "toolCall" &&
-              block.toolCallId === appended.toolCallId,
-          )
-        : undefined;
-    // The client's copy was summarized only if the input exceeded the inline
-    // bound AND was not already whole for the running card (a question).
-    if (
-      call &&
-      toolInputExceedsInline(call.input) &&
-      !shouldKeepFullToolInput(call.name, call.input) &&
-      resultKeepsFullToolInput(
-        appended as ToolResultRawEntry,
-        {
-          entryId: declarerId,
-          blockIndex: 0,
-          name: call.name,
-          input: call.input,
-        },
-        textOf(appended.content),
-      )
-    )
-      ids.add(declarerId);
+    if (declarerCorrection(appended, declarer)) ids.add(declarerId);
   }
   return projectLogTimelineForClient(entries, { lazyBodies: true, only: ids });
+}
+
+function declarerCorrection(
+  result: ToolResultRawEntry,
+  declarer: SessionLogEntry | undefined,
+): AssistantRawEntry | undefined {
+  if (declarer?.type !== "message" || declarer.role !== "assistant")
+    return undefined;
+  // When one assistant declares the same id twice, correction uses its FIRST
+  // matching block. Body projection below instead uses the last global call.
+  const call = declarer.content.find(
+    (block): block is Extract<AgentContentBlock, { type: "toolCall" }> =>
+      block.type === "toolCall" && block.toolCallId === result.toolCallId,
+  );
+  // A running question already had the whole input, so it needs no correction.
+  if (
+    call &&
+    toolInputExceedsInline(call.input) &&
+    !shouldKeepFullToolInput(call.name, call.input) &&
+    resultKeepsFullToolInput(
+      result,
+      {
+        entryId: declarer.id,
+        blockIndex: 0,
+        name: call.name,
+        input: call.input,
+      },
+      textOf(result.content),
+    )
+  )
+    return declarer;
+  return undefined;
+}
+
+interface ToolHistory {
+  call?: ToolCallInfo;
+  results: ToolResultRawEntry[];
+  checkedResults: number;
+  keepsFullInput: boolean;
+}
+
+/**
+ * Per-log index for live deltas only. Catch up on read, never on adoption: a
+ * SessionLog can load, append or inherit rows without touching this projection.
+ * Raw records and blocks are immutable, so the index can retain references.
+ */
+export class TimelineDeltaIndex {
+  private cursor = 0;
+  private hasDuplicateIds = false;
+  private readonly rows = new Map<string, SessionLogEntry>();
+  private readonly bindings = new Map<string, EntryBinding>();
+  private readonly tools = new Map<string, ToolHistory>();
+  private readonly precedingDeclarers = new Map<string, string>();
+  private readonly lazyIndex: LazyProjectionIndex = {
+    toolCalls: { get: (id) => this.tools.get(id)?.call },
+    fullToolCallIds: { has: (id) => this.keepsFullToolInput(id) },
+  };
+
+  /** Undefined requests the scan fallback. An empty delta is a valid result. */
+  project(
+    entries: readonly SessionLogEntry[],
+    entryId: string,
+  ): ClientTimelineEntry[] | undefined {
+    if (this.hasDuplicateIds) return undefined;
+    try {
+      for (; this.cursor < entries.length; this.cursor++) {
+        const entry = entries[this.cursor]!;
+        if (this.rows.has(entry.id)) {
+          this.hasDuplicateIds = true;
+          this.clear();
+          return undefined;
+        }
+        this.add(entry);
+      }
+    } catch {
+      // A malformed persisted row may fail indexing. Do not retain a partial
+      // index or replace the scan path's behavior (e.g. a missing id is empty).
+      this.clear();
+      return undefined;
+    }
+
+    const entry = this.rows.get(entryId);
+    if (!entry) return [];
+    if (isConversationEntry(entry)) {
+      if (entry.role === "toolResult") {
+        const declarerId = this.precedingDeclarers.get(entryId);
+        const declarer =
+          declarerId === undefined ? undefined : this.rows.get(declarerId);
+        // Preceding declarer is in log order before the result, regardless of
+        // which call the full lazy policy uses for the bodies in those rows.
+        const correction = declarerCorrection(entry, declarer);
+        if (correction)
+          return [
+            this.projectConversation(correction),
+            this.projectConversation(entry),
+          ];
+      }
+      return [this.projectConversation(entry)];
+    }
+    if (isHostCommandResultEntry(entry))
+      return [projectHostCommandForClient(entry)];
+    if (entry.type === "provider.notice")
+      return [projectProviderNoticeForClient(entry)];
+    return [];
+  }
+
+  private clear(): void {
+    this.cursor = 0;
+    this.rows.clear();
+    this.bindings.clear();
+    this.tools.clear();
+    this.precedingDeclarers.clear();
+  }
+
+  private add(entry: SessionLogEntry): void {
+    this.rows.set(entry.id, entry);
+    if (entry.type === "message.providerBound")
+      this.bindings.set(entry.boundEntryId, entry);
+    if (!isConversationEntry(entry)) return;
+    if (entry.role === "assistant") {
+      entry.content.forEach((block, blockIndex) => {
+        if (block.type !== "toolCall") return;
+        const tool = this.toolHistory(block.toolCallId);
+        tool.call = {
+          entryId: entry.id,
+          blockIndex,
+          name: block.name,
+          input: block.input,
+        };
+        // Every result is interpreted against the latest global call, even a
+        // result that arrived before it. Recheck this id on its next read.
+        tool.checkedResults = 0;
+        tool.keepsFullInput = false;
+      });
+    } else if (entry.role === "toolResult") {
+      const tool = this.toolHistory(entry.toolCallId);
+      if (tool.call) this.precedingDeclarers.set(entry.id, tool.call.entryId);
+      tool.results.push(entry);
+    }
+  }
+
+  private toolHistory(id: string): ToolHistory {
+    let tool = this.tools.get(id);
+    if (!tool) {
+      tool = { results: [], checkedResults: 0, keepsFullInput: false };
+      this.tools.set(id, tool);
+    }
+    return tool;
+  }
+
+  private keepsFullToolInput(id: string): boolean {
+    const tool = this.tools.get(id);
+    if (!tool) return false;
+    if (tool.results.length === 0)
+      return shouldKeepFullToolInput(tool.call?.name, tool.call?.input);
+    // Result policy is an OR over that id's results. With an unchanged call,
+    // we only need the unchecked suffix, and can stop on the first match.
+    while (!tool.keepsFullInput && tool.checkedResults < tool.results.length) {
+      const result = tool.results[tool.checkedResults]!;
+      tool.keepsFullInput = resultKeepsFullToolInput(
+        result,
+        tool.call,
+        textOf(result.content),
+      );
+      tool.checkedResults++;
+    }
+    return tool.keepsFullInput;
+  }
+
+  private projectConversation(entry: ConversationRawEntry): SessionEntry {
+    return projectForClientLazy(
+      entry,
+      this.lazyIndex,
+      this.bindings.get(entry.id),
+    );
+  }
 }
 
 /**
@@ -387,8 +546,8 @@ export function rowEntryIdFor(
 }
 
 interface LazyProjectionIndex {
-  toolCalls: Map<string, ToolCallInfo>;
-  fullToolCallIds: Set<string>;
+  toolCalls: Pick<ReadonlyMap<string, ToolCallInfo>, "get">;
+  fullToolCallIds: Pick<ReadonlySet<string>, "has">;
 }
 
 function buildLazyProjectionIndex(
@@ -447,17 +606,22 @@ function projectForClientLazy(
       },
       binding,
     );
-  if (entry.role === "toolResult")
-    return projectForClient(
-      {
-        ...entry,
-        content: lazyToolResultContent(
-          entry as ToolResultRawEntry,
-          index.toolCalls.get(entry.toolCallId),
-        ),
-      },
-      binding,
-    );
+  if (entry.role === "toolResult") {
+    const { cardPayload: _cardPayload, ...rest } = entry;
+    return {
+      ...projectForClient(
+        {
+          ...rest,
+          content: lazyToolResultContent(
+            entry as ToolResultRawEntry,
+            index.toolCalls.get(entry.toolCallId),
+          ),
+        },
+        binding,
+      ),
+      ...compactToolCardPayload(entry as ToolResultRawEntry),
+    };
+  }
   return projectForClient(entry, binding);
 }
 

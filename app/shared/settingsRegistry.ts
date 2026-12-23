@@ -810,6 +810,80 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ),
   ...modelSlot("commitAgent", "commit", "Commit agent", "shared"),
   ...modelSlot("prAgent", "pull-request", "Pull request agent", "shared"),
+  // Start review's saved defaults: the user's standing approval to start a
+  // review session on their behalf, so agent settings tools may not widen it
+  // (`uiOnly`), and a box's own (a gateway may not grant it either).
+  setting(
+    "pullRequestReview.defaultsSaved",
+    "pull-request",
+    "Start review runs without the draft",
+    BOOLEAN,
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.provider",
+    "pull-request",
+    "Review session provider",
+    STRING,
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.modelId",
+    "pull-request",
+    "Review session model",
+    STRING,
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.thinkingLevel",
+    "pull-request",
+    "Review session effort",
+    oneOf(THINKING_LEVELS),
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.credentialProfileId",
+    "pull-request",
+    "Review session account",
+    STRING,
+    "box",
+    {
+      uiOnly: true,
+      optional: true,
+      hint: "Credential profile id; empty means pick an account automatically.",
+    },
+  ),
+  setting(
+    "pullRequestReview.agentType",
+    "pull-request",
+    "Review session persona",
+    oneOf(["developer", "workshop"]),
+    "box",
+    { uiOnly: true },
+  ),
+  setting(
+    "pullRequestReview.agent",
+    "pull-request",
+    "Review agent definition",
+    STRING,
+    "box",
+    { uiOnly: true, hint: "Agent definition name; empty for a plain session." },
+  ),
+  setting(
+    "pullRequestReview.promptTemplate",
+    "pull-request",
+    "Review prompt template",
+    TEXT,
+    "box",
+    {
+      uiOnly: true,
+      hint: "Placeholders: {number} {title} {repository} {base} {head} {url}. Empty uses the built-in prompt.",
+    },
+  ),
 
   // Tasks & automation
   ...modelSlot("taskIntakeAgent", "task-intake", "Task intake", "shared"),

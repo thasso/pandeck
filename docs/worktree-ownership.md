@@ -176,62 +176,331 @@ something to look at first; a restart drops it with the turn it interrupted.
 `force` discards uncommitted files and undelivered commits only when the user
 explicitly said to throw that work away.
 
-## Idle worktrees: the cleanup queue's other half
+## The cleanup queue
 
-The Pull Requests view's **Needs cleanup** group lists a merged or closed pull
-request whose checkout is still here. Most checkouts left behind never had a
-pull request, so the same view also lists **Idle worktrees**
-(`GET /api/worktrees/idle`, `worktrees/idleWorktrees.ts`).
+**Worktree cleanup** lists active spawned worktrees by checkout id, each
+classified **Ready**, **Blocked** or **Needs inspection** from cached facts
+(`GET /api/worktrees/cleanup`, `worktrees/worktreeCleanup.ts`). A merged or
+closed pull request with a covered checkout appears through that checkout's
+report instead of a duplicate Needs cleanup row. If the cleanup read fails or
+does not cover that id, the PR keeps its own row. The row opens the checkout's
+cleanup report. Only single-item removal is available.
 
-A spawned worktree is IDLE when:
+### Purpose
 
-- no session that holds it is live — its creator, the sessions running in it,
-  and every coordinator above any of them along the spawn edges, because a
-  coordinator may still act on what its peer left. Live is the removal guard's
-  own sense: neither settled, archived nor deleted;
-- no pull-request card for it is still moving (`choosing-task`, `creating`,
-  `open`) — that one is in the pull-request flow;
-- no merge is in flight on it;
-- no open Workflow Run owns it — a run's role sessions may all be settled
-  between steps, and the run still needs its workspace.
+Every creation path records why a worktree exists, as `worktrees.purpose_json`
+(migration 0116, additive): `review` with the pull request's identity
+(`pullRequestViewCheckout.ts`), `feature` from an agent's `worktree_create`, a
+Workflow Run or a first send, `user` from the new-worktree dialog. A row created
+before the column has none and reads unknown — no backfill — and a malformed
+value reads as absent. Without a record the queue infers `feature` from a
+creator, holder or card, else `unknown`; inference never yields `review`, so a
+reused feature tree is never mistaken for disposable review work.
 
-Each is classified by its live git status into what retiring it would lose:
-`delivered` (clean, and nothing outside the LOCAL base branch — a merged pull
-request alone is no evidence: a squash merge the local base has not caught up
-with and commits pushed after the merge look the same, so such a branch reads
-`unmerged`, worded "Pull request merged · N commits not in local base", and is
-never taken in bulk; retiring it one at a time refreshes the base and verifies),
-`unmerged` (commits the base does not contain, and whether they are pushed),
-`uncommitted` (a dirty tree), `missing` (the folder is gone) and `unknown` (git
-could not answer — a status with no HEAD is a read that failed, whatever its
-zero counts say — or the base resolves to nothing, or counting the branch
-against it failed: only the status read's own `merged` proof is delivered —
-never read as delivered). The read runs git status for the candidates only, four
-at a time, and only while the Pull Requests section is on screen
-(`hooks/useIdleWorktrees.ts`, beside the inventory's poll).
+A review purpose also records `reviewedHead`: the pull-request head the app last
+placed that checkout at, set at creation. Only an update that MOVED the checkout
+from exactly the recorded head onto the head the provider reported advances it
+(`recordWorktreeReviewedHead`, a compare-and-set). An update that finds the
+checkout already there records nothing: its own commit, pushed to the pull
+request's branch, makes the provider report a local tip. Nor does a move from
+any other head. It is the only write to a purpose after creation and never
+changes its kind.
 
-The read is single-flight and cached for 30 seconds, so every open tab shares
-one computation; any retirement drops the cache and the computation in flight,
-so the reload after a retirement never answers from before it.
+### Classification
 
-The browser drops a worktree a pull-request row already covers, filters the rest
-by the browser's search, orders them safest first and most idle first
-(`lib/idleWorktrees.ts`), and draws each with its pull request's mark. A row
-opens the worktree, whose own Remove carries the consent ladder. The one bulk
-act — **Remove N…** — takes only `delivered` worktrees that SOMEBODY ever held
-and nobody touched for a day: a fresh checkout a person made for upcoming work,
-or one a first send has not linked yet, is listed but never taken in bulk. It
-runs the ordinary removal path (`retireWorktree`) one at a time without force
-(refresh the base, verify containment, remove, settle) and sends `requireIdle`,
-so the server re-asks this whole idle rule for that worktree before AND under
-its removal hold (`worktreeIdleRefusal`): the rows are a snapshot, and a session
-that started working there since refuses the removal instead of being settled by
-it. Its dialog says what "nothing unmerged" does not cover: files git ignores
-(`.env`, local databases, caches) go with the checkout. The dialog owns the
-targets it was opened on: a poll, or a refusal that moves a checkout out of the
-queue, neither changes what runs nor closes it, and any refusal stays in it
-until dismissed. The section is its own read, so it shows even while the pull-
-request inventory is loading or has failed. Nothing is ever removed
+`classifyWorktreeCleanup` is pure and lists EVERY reason that applies; any
+blocking reason makes the row Blocked, any other makes it Needs inspection, none
+makes it Ready.
+
+- **Blocked** — live work: a live holder (its creator or a session running in
+  it), a live coordinator above one, an open Workflow Run, a merge in flight, a
+  pull-request card still being created, an open pull request. Live is the
+  removal guard's own sense: neither settled, archived nor deleted. Unpreserved
+  work: uncommitted files, commits only this checkout holds, a branch diverged
+  from its upstream. A live blocker skips the git read entirely.
+- **Needs inspection** — what only a person can judge: an unknown origin; a
+  person's checkout no session used; activity within the last day
+  (`CLEANUP_QUIET_MS`); a missing folder or a git read that did not answer; a
+  HEAD off its branch; ignored files removal would delete; content git status
+  does not show (`unaccounted-content`, see I1): a non-empty gitlink directory
+  with no `.git`, or a file whose edits the index hides; local review threads or
+  review sets removal would delete, including the main checkout's threads whose
+  branch subject is this worktree (deleting its branch purges them); pushed work
+  never merged, worded "closed without merging" when its pull request was
+  closed. A REVIEW checkout of a MERGED pull request whose tip is on the
+  author's branch is Ready: the work is the author's and stays on their branch.
+  One of a CLOSED pull request is Ready only when its tip is its `reviewedHead`
+  or an ancestor of it (`facts.reviewOnly`): a review tree later used for
+  feature work, or one with no recorded head, stays closed-unmerged.
+- **Ready** — nothing above applies, and the tip is preserved (`preservedBy`):
+  in the local base, the base's remote-tracking branch, a merged card's observed
+  head, or the branch's own upstream.
+
+Preservation is read from LOCAL refs only, so the list never touches the
+network. Ignored files are what `git ls-files --others --ignored --directory`
+reports, less rebuildable caches (`worktreeIgnoredFiles.ts`): a WHOLE ignored
+directory named `node_modules`, `dist`, `.venv` and the like, or a tool's own
+cache file. A file git reports by itself always counts, whatever directory it
+sits in — `config/build/.env` is not a build cache — and so do `.env` files and
+local databases. Every populated submodule is asked the same question, at any
+depth, with paths reported from the worktree root (`vendor/sub/.env`): a
+superproject's own status never shows a submodule's ignored files, and a
+submodule checkout is what makes removal pass a derived `--force` that deletes
+them.
+
+### The guarantees
+
+Three invariants hold for every removal, the queue's and the single-item Remove
+and Retire alike. Each is enforced in one place, so a new path inherits it
+rather than needing its own guard.
+
+**I1 — unknown content is never Ready and never deleted.** One scan,
+`scanCheckoutContent` (`worktrees/worktreeIgnoredFiles.ts`), answers what
+removal would delete: per checkout (the root, then every populated submodule at
+any depth) `git status --porcelain=v1 -uall --ignore-submodules=none` and
+`git ls-files --others --ignored --exclude-standard --directory` and
+`git ls-files -v -z`, plus a walk of every gitlink. A gitlink directory with no
+`.git` (never initialized, deinit'd, or its `.git` deleted) is invisible to the
+first two commands, so a non-empty one is `unaccounted`. So is a tracked file
+flagged assume-unchanged (a lowercase `ls-files -v` tag) or skip-worktree (`S`)
+whose path exists: git status never reports its edits, so the scan cannot tell
+whether removal would lose one. A skip-worktree path a sparse checkout left
+absent holds nothing and does not count. A git read that fails, or that warns it
+could not open a directory (git still exits 0 for that), throws
+`CheckoutContentUnverifiableError`. The SAME scan, with the same flags, feeds
+the classification (`dirtyFiles`, `ignoredFiles`, `unaccountedContent`; a throw
+makes the row unknown), the unforced pre-lock guard (`assertWorktreeRemovable`),
+the I3 last look and the derived submodule `--force` (`deriveSubmoduleForce`),
+which applies `--force` only when that scan proved nothing is at risk. A nested
+repository shows as untracked and so counts as uncommitted work.
+
+**I2 — no live holder appears on a retiring or retired worktree.** Every write
+that can make a session or run hold a spawned worktree calls a choke point in
+`db/worktreeAdmission.ts`, inside the write's own transaction:
+
+- `admitWorktreeHolder` — `linkSessionToWorktree` (fork, new session, relink),
+  `attachRunWorktree` and `recordWorktreeCreator`. Refused with
+  `WorktreeBeingRemovedError` while the gate is closed, and, for an execution
+  holder (a link or a run), with `WorktreeRetiredError` once the row is removed.
+  A creator edge on a removed row is history and is allowed; the backfill skips
+  rows being removed.
+- `admitLiveSessionTree` — `setSettled(false)`, `setArchived(false)`,
+  `restoreForScheduledDelivery`, and `linkSpawned` (which makes its parent a
+  coordinator). Refused while any worktree held by that session or by a session
+  it spawned, at any depth, is being removed. A session whose worktree is
+  already removed may still be restored: nothing is left to lose.
+
+A fork admits and holds its parent's captured spawned checkout before starting
+native work. The hold blocks removal until the child is linked; it does not
+count as a prompt or block checked delivery. A synthetic main edge still links
+without a hold. If the parent's checkout was already removed, both engines start
+the child unlinked in the app directory. Claude records that cwd explicitly and
+writes the child's native transcript under its project key. The parent
+transcript stays where it was.
+
+`db/worktreeAdmission.test.ts` scans the server for every write to these edges,
+the run's worktree, the liveness flags and spawn edges, and fails on one outside
+a function that calls a choke point unless it is listed there with its reason
+(the run outcome bump, `dismissRunFailure`, task edges, the archive batch).
+
+**I3 — re-verified at the last moment.** Inside the repository lock, after
+tracked work stopped and immediately before Git deletes anything,
+`removeWorktreeGated`'s `verifyAtDestruction` runs the I1 scan again, unforced,
+and then asks the caller's blockers once more (`verifyIdle`). For the
+single-item removal (`retireWorktree`) those are the session gate's blockers: a
+linked session running, with a queued prompt, or waiting on an approval. Idle
+linked sessions are settled with the checkout, not refused, and coordinators
+elsewhere never gate a single removal, as on main. The question is asked after
+every git read, so only `git worktree remove` follows it. Any change refuses
+with nothing removed (`WorktreeNoLongerIdleError` reaches the caller as a
+session refusal). Only this last look can follow the stop of tracked work, and
+it refuses only when something changed after every earlier check passed.
+
+The list runs git status four at a time, only while the Pull Requests section is
+on screen (`hooks/useWorktreeCleanup.ts`, beside the inventory's poll). It is
+single-flight and cached for 30 seconds and may serve a cached git status; any
+retirement drops the cache and the computation in flight. The pull-request facts
+come from the inventory snapshot, so they can lag the provider by one poll.
+
+### Cleanup report
+
+`GET /api/worktrees/:id/cleanup-report` reads one active spawned checkout on
+demand. The route takes only the registry id. A missing, removed or synthetic id
+has no report; a missing folder on an active record is different and can still
+have a managed branch to check. The queue keeps its cheap local reads, cache and
+live-use short circuit. A report checks the folder and branch even when a live
+session, coordinator, run or pull request blocks the queue. It reads session
+metadata and local records without loading a harness or sending session or
+review bodies. PR card and inventory observations have their own provenance and
+times; the inventory need not be available.
+
+The report separates checkout-only files and local review notes from Git
+history. File evidence uses the removal scan's flags, cache exclusions and
+submodule walk, with bounded path samples and lower bounds on incomplete reads.
+A submodule's own history is not verified. Local review sets and thread roots
+are counted separately from main checkout threads that name this branch.
+Deleting the checkout purges its notes; main branch notes are purged only on
+verified branch deletion (or separately when the owning merge finishes).
+Sessions retain their conversation history and links. Tasks, workflows and pull
+requests survive. Removing the folder also removes any local Git storage inside
+it, including an ignored backup.
+
+The checkout and common repository are verified on the checkout's Worker side.
+The report reads the real HEAD and the managed ref, rechecks identities and tips
+before returning them, and withholds proof off-branch or if identity changes.
+Unreadable sources and missing objects stay unknown. No checkout, index, ref,
+`FETCH_HEAD`, background fetch interest or inventory cache is changed. The
+checks are observations, not a simultaneous snapshot or a hold on worktree
+changes.
+
+- **Exact history on a remote** means the tip was reachable from a named ref
+  freshly advertised by a named fetch remote. The report says when and names
+  both refs and tips. An advanced remote only proves ancestry when the object is
+  readable locally. File remotes into the same common repository or with shared
+  object stores are excluded, and an independent file remote is labelled local.
+  When a file remote's repository, Git directory or object storage is inside the
+  checkout, it cannot prove the branch survives removal. The check resolves
+  paths and dependencies on the Worker, including aliases. The report names the
+  remote, not its URL, and explains that removing the folder removes the
+  backup's storage. A deleted ref or a cached tracking branch gives no proof; a
+  remote can move or disappear immediately after the check. The report does not
+  scan push-only URLs, tags or unconfigured remotes.
+- **Delivered** means an identity-bound merged card's provider-observed head
+  matches the exact tip and a fresh provider detail read confirms that head
+  merged into the recorded base. This covers squash merges without claiming that
+  the original commits survived. A receipt reachable from a later tip covers
+  only the earlier delivery; a card status, accepted creation SHA or unrelated
+  patch match is not a receipt. Do not equate this narrower read-only report
+  with removal's separate, semantic base containment check.
+- **Local base** means the exact history is reachable from another local branch.
+  It is not upstream. When known, the commit count and sample are relative to
+  that local base; a second count compares those commits with the readable
+  advertised refs checked here. Partial and unknown results do not prove
+  anything is absent elsewhere.
+
+Only two report reads at a time are admitted. Checkout identity and its final
+recheck each have 3 seconds. The intervening read stage has 6.5 seconds, with up
+to 4.5 seconds per remote or provider read. The report stops waiting on probe
+deadlines or client cancellation even if a Worker has not replied. A separate
+limit of 32 outstanding report and assessment verification probes includes
+abandoned waits until the underlying operation actually settles. The limit does
+not cancel other Worker traffic or let one missing reply claim a report slot. An
+incomplete read is not proof of absence. The report retains independent
+observations but drops Git and delivery proof if checkout identity cannot be
+rechecked. At most four named remotes and four associated PRs are read, and the
+number of advertised heads compared is capped.
+
+### Optional AI assessment
+
+**Ask AI to assess** opens an editable question. Only **Run assessment** or
+**Retry assessment** sends it. **Edit question** returns focus to the editor
+without running the model. The authenticated
+`POST /api/worktrees/:id/cleanup-assessment` accepts only `evidenceId` and
+`question` (800 characters; a 4 KiB JSON body cap). The id belongs to the
+current in-memory report for one active spawned checkout. The latest read
+replaces it, even on failure. The server expires reports 60 seconds after the
+check started; at most 24 evidence entries live in the process. The browser
+counts the same budget from the start of its request. It uses local elapsed and
+wall-clock intervals so network latency and sleep count without comparing with
+the server clock. A forward local clock jump can expire the report early; a
+backward jump does not restore time. The server timestamp still names the check.
+The browser rechecks freshness on wake and before report actions, including
+removal confirmation. Expiry stops new runs and removal on that check, without
+changing server verification. The app drops late answers and marks advice
+received while valid as outdated. Recheck, navigation, removal, or a known
+change in the checkout or tip discards it.
+
+The configured PR helper receives a bounded projection of recovery and blocker
+facts, counts, sampled PR facts, up to six linked Task titles and statuses, and
+up to six session titles and recorded outcome kinds. Task and session metadata
+carry their recorded update times. Labels are redacted before truncation;
+missing, limited and omitted records are marked. The helper gets no file
+contents or names, remote addresses, raw logs, descriptions, PR or review
+bodies, or chat transcripts. It does not get status cards, which don't retain
+provenance for every session they summarize. A Task title with no known user or
+session origin is omitted.
+
+Enterprise routing includes all linked holders, the creator and coordinator
+ancestors, origins of direct and prior-owner receipt cards, joined inventory
+sources, and sessions of the sampled Tasks. A display cap never relaxes routing.
+Unknown or capped provenance requires enterprise; a missing eligible model fails
+without a downgrade. Card and Task source IDs remain server-side. The server
+checks source policy and related records, registry identity and local evidence
+before and after the run. It compares the projection actually sent as well.
+Remote advertisements and PR reads remain timed observations.
+
+At most two assessments run at once, one per checkout, with a request deadline
+and bounded model attempts. Each before/after verification has 3 seconds and
+shares the report's probe budget. A timed-out verifier cannot leave the
+assessment slot held, but a model attempt still holds its slot until it settles.
+The helper has no tools and creates no user session, stored assessment or
+delegated job. It assesses completion for the question and selects up to two
+evidence references. A recorded Task status can support an apparent completion
+judgment; a Git copy or successful session turn alone cannot. The server
+validates the references against the shared records. It writes the short reasons
+and displays them as plain text, never arbitrary model prose. Where the records
+don't establish completion, the answer says so.
+
+The app's recommendation is separate from the completion judgment. Known local
+loss or use requires Keep; incomplete evidence or uncertain completion cannot
+yield Remove. Keeping the branch preserves its ref, not checkout-only files or
+notes. No advice authorizes removal, and the report and its removal checks
+continue to work without AI.
+
+### Preflight and removal
+
+`POST /api/worktrees/cleanup/preflight` classifies the named ids NOW — a forced,
+authoritative git status — and returns each with its facts and its full tip
+(`facts.head`); an id that names no active spawned worktree answers
+`unavailable`. The browser does not call it today; it is the check a later bulk
+removal (C1b) builds on.
+
+The report's **Remove worktree…** opens the same verified dialog and consent
+ladder (`useWorktreeRetire`) as the worktree and session surfaces. The first
+confirmation from the report asks for verification, never force based on the
+report or queue. It runs `retireWorktree`: refresh the base, re-prove
+containment for unforced branch deletion, refuse a running, queued or waiting
+linked session, then remove under the repository lock with the I1 scan and the
+I3 last look. Neither a fresh remote head nor a fetched base counts for branch
+deletion if the file remote depends on this checkout's storage. Retire and its
+preflight apply this rule before passing a refreshed base OID to Remove. Keeping
+the branch still skips the delivery guard and keeps the local ref, not the
+backup inside the folder. The queue's cached evidence stays advisory. An
+unforced removal refuses uncommitted files and unaccounted content; branch
+deletion also refuses an unpreserved tip. Like main, removal still deletes the
+root checkout's ignored files (a `.env`); the queue names them on the row as
+"Removal deletes …" under Needs inspection, so the user sees them before
+choosing Remove.
+
+An admitted prompt or in-flight fork refuses the removal hold with the same
+retryable "A run is starting in this worktree right now" session refusal. From
+the removal hold until the removal returns, the worktree's removal gate is
+closed (`enterWorktreeRemoval`, `db/worktreeAdmission.ts`): new or revived
+holders are refused (I2), and so is publishing a review comment or set on it, or
+a main-checkout comment whose branch subject it is, in the same synchronous step
+as the write. Sessions linked before the hold settle with the checkout.
+
+### Deferred: bulk removal (C1b)
+
+Removing several worktrees in one action is not part of this queue yet. Main's
+idle-worktrees section had a bulk "retire idle" act; this queue replaces that
+section and drops the act for now. C1b will add the selection, its server route
+and the per-item preconditions that consent needs (the idle rule over live
+coordinators and open runs, an expected tip, no review notes), each re-checked
+under the repository lock.
+
+### The view
+
+The server orders rows Ready, then Needs inspection, then Blocked, most idle
+first. The section filters them by state (All, Ready, Inspect, Blocked, with
+counts within the selected project). The toolbar's Cleanup reason includes this
+section in every PR grouping. Ready means ready to inspect, not ready to remove.
+Click the row, press Enter, or choose **Inspect** to open
+`/pull-requests/cleanup/:id`. Arrow keys move between visible PR and cleanup
+rows from the row or its action. **Open worktree** remains available from the
+report. The row has no Remove action. When removal finishes, the queue reloads
+with the worktree inventory. The section is its own read and still shows while
+the pull-request inventory is loading or has failed. Nothing is ever removed
 automatically.
 
 ## The creator backfill

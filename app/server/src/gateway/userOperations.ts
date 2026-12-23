@@ -20,12 +20,21 @@ import {
   type IntegrationFailure,
 } from "./clientMethods.ts";
 import { INVALID_PARAMS } from "./controlMethods.ts";
+import {
+  ATLASSIAN_CONNECT_WAIT_MS,
+  ATLASSIAN_GET_WAIT_MS,
+  waitForAtlassianVault,
+} from "./atlassianWait.ts";
 import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import {
   createCompatAccounts,
   type CompatAccountsDeps,
   type CompatFillOutcome,
 } from "./compatAccounts.ts";
+import {
+  createCompatDiscovery,
+  type CompatDiscoveryLimits,
+} from "./compatDiscovery.ts";
 import {
   ENROLLMENT_CODE_TTL_MS,
   EnrollmentLimitError,
@@ -68,6 +77,12 @@ import {
   isForgejoToken,
 } from "./forgejoToken.ts";
 import {
+  coderUser,
+  encodeCoderTokenRecord,
+  isCoderToken,
+  readCoderToken,
+} from "./coderToken.ts";
+import {
   apiKeyOf,
   encodeApiKeyRecord,
   isApiKey,
@@ -107,6 +122,8 @@ export class UserOperationRefusal extends Error {
       | GithubCheckFailure
       | GithubPatFailure
       | ForgejoTokenFailure
+      | "coder_not_configured"
+      | "coder_forbidden"
       | SlackTokenFailure
       | GoogleConnectFailure
       | "unknown_client"
@@ -322,6 +339,12 @@ export type GithubPatStatus =
       problem?: GithubPatProblem;
     };
 
+/** Only the bound username and whether the user needs to reconnect. */
+type CoderStatus =
+  | { configured: false }
+  | { configured: true; username: string; problem?: "rejected" }
+  | { configured: true; problem: "reconnect" };
+
 /**
  * The user's Forgejo access token for the gateway's instance (Task-1607):
  * the instance, whether a token is stored, its owner's login and when it
@@ -416,6 +439,9 @@ interface UserOperationsDeps {
   forgejoBaseUrl?: string | undefined;
   /** Test seam: where `GET /api/v1/user` connects for the instance. */
   forgejoEndpoint?: TokenEndpoint | undefined;
+  /** Pinned Coder workspace origin, not the Google enrollment preset. */
+  coderDeploymentUrl?: string | undefined;
+  coderEndpoint?: TokenEndpoint | undefined;
   /**
    * The edge's `context7`, `braveSearch` (Task-1609) and `tempo`
    * (Task-1608) switches, read once at edge start; absent, each is off. Off, that service's key operations
@@ -460,6 +486,10 @@ interface UserOperationsDeps {
   removeAccount(profileId: string): void;
   /** The forwarding pairs, for edge-owned compatible accounts (Task-1610). */
   compat: CompatAccountsDeps["compat"];
+  /** Test seam: the CA a page discovery's https endpoint is checked against. */
+  compatCa?: string | string[] | undefined;
+  /** Test seam: a page discovery's shorter bounds; no entry passes it. */
+  compatDiscoveryLimits?: CompatDiscoveryLimits | undefined;
   /** A change to whether an account has a current login. */
   loginChanged?(): void;
   /** A login event for a client actor's connections. */
@@ -485,6 +515,16 @@ export interface UserOperations {
   saveCompat(userId: string, input: CompatSave): Promise<string>;
   /** Fills a compatible account's forwarding pair, fenced. */
   fillCompat(profileId: string): Promise<CompatFillOutcome>;
+  /**
+   * The gateway page's model discovery for the user's compatible account
+   * (`compatDiscovery.ts`): answers the saved model count, or throws its
+   * fixed refusal, or its cancellation after `signal` aborted.
+   */
+  discoverCompat(
+    userId: string,
+    accountId: string,
+    signal: AbortSignal,
+  ): Promise<number>;
   /** Sets the supplied metadata on an account the user owns. */
   updateAccount(userId: string, accountId: string, update: AccountUpdate): void;
   /**
@@ -618,6 +658,15 @@ export interface UserOperations {
     token: unknown,
   ): Promise<Extract<ForgejoStatus, { configured: true }>>;
   clearForgejoToken(userId: string): Promise<void>;
+  coderStatus(
+    userId: string,
+    options: { check: boolean; signal?: AbortSignal },
+  ): Promise<CoderStatus>;
+  setCoderToken(
+    userId: string,
+    token: unknown,
+  ): Promise<{ configured: true; username: string }>;
+  clearCoderToken(userId: string): Promise<void>;
   /**
    * The user's Context7, Brave Search (Task-1609) or Tempo (Task-1608) API
    * key, only where the
@@ -726,6 +775,11 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     compat: deps.compat,
     log: deps.log,
   });
+  const compatDiscovery = createCompatDiscovery({
+    accounts: compatAccounts,
+    compatCa: deps.compatCa,
+    limits: deps.compatDiscoveryLimits,
+  });
 
   /** The user's login account by id, or the unknown-account refusal. */
   const ownedAccount = (userId: string, accountId: string): LoginProfile => {
@@ -772,21 +826,20 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
    * for another. Reads are never refused; another integration's record is
    * another slot.
    */
-  const writing: Record<
-    OAuthIntegration | "forgejo" | KeyedService,
-    Set<string>
-  > = {
+  type UserIntegration = OAuthIntegration | "forgejo" | "coder" | KeyedService;
+  const writing: Record<UserIntegration, Set<string>> = {
     atlassian: new Set(),
     slack: new Set(),
     github: new Set(),
     google: new Set(),
     forgejo: new Set(),
+    coder: new Set(),
     context7: new Set(),
     brave: new Set(),
     tempo: new Set(),
   };
   const alone = async <T>(
-    integration: OAuthIntegration | "forgejo" | KeyedService,
+    integration: UserIntegration,
     userId: string,
     run: () => Promise<T>,
   ): Promise<T> => {
@@ -905,6 +958,11 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
       throw new UserOperationRefusal("integration_not_configured");
     return deps.forgejoBaseUrl;
   };
+  const coderDeployment = (): string => {
+    if (deps.coderDeploymentUrl === undefined)
+      throw new UserOperationRefusal("coder_not_configured");
+    return deps.coderDeploymentUrl;
+  };
   /** The service's switch, checked first: off, nothing reads its record. */
   const keyedOn = (service: KeyedService): void => {
     if (deps.keyedServices?.[service] !== true)
@@ -971,6 +1029,8 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     ownedCompat: (userId, accountId) => compatAccounts.owned(userId, accountId),
     saveCompat: (userId, input) => compatAccounts.save(userId, input),
     fillCompat: (profileId) => compatAccounts.fill(profileId),
+    discoverCompat: (userId, accountId, signal) =>
+      compatDiscovery.discover(userId, accountId, signal),
     updateAccount(userId, accountId, { name, enabled, enterprise, priority }) {
       const profile =
         compatAccounts.owned(userId, accountId) ??
@@ -1021,7 +1081,10 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     endActor: (actor) => logins.endActor(actor),
     async atlassianStatus(userId, { check }) {
       const tools = atlassian();
-      const record = await deps.vault.integrationGet(userId, "atlassian", {});
+      const record = await waitForAtlassianVault(
+        deps.vault.integrationGet(userId, "atlassian", {}),
+        ATLASSIAN_GET_WAIT_MS,
+      );
       if (!record.ok) {
         if ("absent" in record) return { connected: false, connectWith };
         // The vault's refresh of an OAuth record was refused: reconnect.
@@ -1096,24 +1159,25 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     },
     async connectAtlassian(userId, { code, redirectUri, site }) {
       atlassian();
-      return alone(
-        "atlassian",
-        userId,
-        async (): Promise<AtlassianConnected> => {
-          const outcome = await deps.vault.integrationConnect(
-            userId,
-            "atlassian",
-            { code, redirectUri, ...(site !== undefined ? { site } : {}) },
-          );
-          if (!outcome.ok) throw connectRefusal(outcome);
-          return {
-            connected: true,
-            kind: "oauth",
-            site: outcome.site,
-            connectWith,
-          };
-        },
+      // Bound the caller outside the mutation slot. With an in-process vault
+      // the slot stays held until the connect itself settles, including a seal.
+      const outcome = await waitForAtlassianVault(
+        alone("atlassian", userId, () =>
+          deps.vault.integrationConnect(userId, "atlassian", {
+            code,
+            redirectUri,
+            ...(site !== undefined ? { site } : {}),
+          }),
+        ),
+        ATLASSIAN_CONNECT_WAIT_MS,
       );
+      if (!outcome.ok) throw connectRefusal(outcome);
+      return {
+        connected: true,
+        kind: "oauth",
+        site: outcome.site,
+        connectWith,
+      };
     },
     async slackStatus(userId) {
       const tools = slack();
@@ -1443,6 +1507,94 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
       forgejoInstance();
       await alone("forgejo", userId, async () =>
         wrote(await deps.vault.integrationClear(userId, "forgejo")),
+      );
+    },
+    async coderStatus(userId, { check, signal }) {
+      const deploymentUrl = coderDeployment();
+      const run = async (): Promise<CoderStatus> => {
+        const read = await readCoderToken(
+          deps.vault,
+          userId,
+          deploymentUrl,
+          signal,
+        );
+        switch (read.kind) {
+          case "locked":
+            throw new UserOperationRefusal("vault_locked");
+          case "unavailable":
+            throw new UserOperationRefusal("vault_unavailable");
+          case "absent":
+            return { configured: false };
+          case "reconnect":
+            return { configured: true, problem: "reconnect" };
+          case "ok":
+            break;
+        }
+        const { record } = read;
+        const status = { configured: true as const, username: record.username };
+        if (!check) return status;
+        const user = await coderUser(
+          deploymentUrl,
+          record.token,
+          deps.coderEndpoint,
+          signal
+            ? AbortSignal.any([signal, deps.checkSignal()])
+            : deps.checkSignal(),
+        );
+        if (user.kind === "rejected") return { ...status, problem: "rejected" };
+        if (user.kind === "forbidden")
+          throw new UserOperationRefusal("coder_forbidden");
+        if (user.kind !== "ok")
+          throw new UserOperationRefusal("integration_unreachable");
+        if (user.id !== record.coderUserId)
+          return { configured: true, problem: "reconnect" };
+        return { configured: true, username: user.username };
+      };
+      return check ? alone("coder", userId, run) : run();
+    },
+    async setCoderToken(userId, token) {
+      const deploymentUrl = coderDeployment();
+      if (!isCoderToken(token))
+        throw new UserOperationRefusal("integration_invalid");
+      return alone("coder", userId, async () => {
+        const user = await coderUser(
+          deploymentUrl,
+          token,
+          deps.coderEndpoint,
+          deps.checkSignal(),
+        );
+        switch (user.kind) {
+          case "invalid":
+            throw new UserOperationRefusal("integration_invalid");
+          case "rejected":
+            throw new UserOperationRefusal("integration_rejected");
+          case "forbidden":
+            throw new UserOperationRefusal("coder_forbidden");
+          case "unreachable":
+            throw new UserOperationRefusal("integration_unreachable");
+          case "ok":
+            break;
+        }
+        wrote(
+          await deps.vault.integrationPut(
+            userId,
+            "coder",
+            encodeCoderTokenRecord({
+              deploymentUrl,
+              coderUserId: user.id,
+              username: user.username,
+              token,
+              addedAt: now(),
+            }),
+          ),
+        );
+        return { configured: true, username: user.username };
+      });
+    },
+    async clearCoderToken(userId) {
+      coderDeployment();
+      await alone("coder", userId, async () =>
+        wrote(await deps.vault.integrationClear(userId, "coder")),
       );
     },
     async apiKeyStatus(service, userId, { check }) {

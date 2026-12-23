@@ -1,9 +1,9 @@
 import type { ReactNode } from "react";
 import {
-  ArrowLeft,
   ClipboardList,
   MessageSquare,
   MessageSquareQuote,
+  PanelLeft,
   SendHorizontal,
   Terminal,
   Wrench,
@@ -64,7 +64,7 @@ function PageHeaderBackButton({ label, onClick }: PageHeaderBack) {
       onClick={onClick}
       className="-ml-1"
     >
-      <ArrowLeft />
+      <PanelLeft />
     </IconButton>
   );
 }

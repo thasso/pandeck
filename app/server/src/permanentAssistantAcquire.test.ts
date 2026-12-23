@@ -245,7 +245,10 @@ test("a refused fallback notice never prevents opening the PA", async () => {
 test("pi singleton creation receives the resolved working directory too", async () => {
   const before = getSettings().permanentAssistant;
   const models = await import("./harnesses/models.ts");
-  vi.spyOn(models, "piModelForSlot").mockResolvedValue({ id: "test" } as never);
+  const fallback = { provider: "openai-codex", id: "test" } as never;
+  const slotLookup = vi
+    .spyOn(models, "piModelForSlot")
+    .mockResolvedValue(fallback);
   const cwd = join(tmp, "pi-cwd");
   mkdirSync(cwd);
   await saveSettings({
@@ -260,8 +263,13 @@ test("pi singleton creation receives the resolved working directory too", async 
     sessionId: "pi-assistant",
   } as never);
   await permanentAssistantSessionId();
-  assert.equal(createSpy.mock.calls[0]?.[0].harness, "pi");
-  assert.equal(createSpy.mock.calls[0]?.[0].cwd, cwd);
+  const spec = createSpy.mock.calls[0]?.[0];
+  assert.equal(spec?.harness, "pi");
+  assert.equal(spec.cwd, cwd);
+  assert.equal(spec.model, fallback);
+  assert.deepEqual(slotLookup.mock.calls, [
+    [getSettings().permanentAssistant, spec.credentialProfileId],
+  ]);
   await saveSettings({ permanentAssistant: before });
 });
 

@@ -10,7 +10,7 @@
  */
 import {
   accountServesModel,
-  isClaudeSdkModel,
+  harnessForModelProvider,
   type AgentType,
   type CredentialProfileProvider,
   type Harness,
@@ -57,22 +57,24 @@ export function startedModelDisabled(
   model: Pick<ModelOption, "provider" | "id">,
 ): boolean {
   if (!session.started) return false;
-  if (session.harness === "claude-sdk")
-    return (
-      !isClaudeSdkModel(model) ||
-      (session.accountModels !== undefined &&
+  if (session.harness !== harnessForModelProvider(model.provider)) return true;
+  switch (session.harness) {
+    case "claude-sdk":
+      return (
+        session.accountModels !== undefined &&
         !session.accountModels.some(
           (offered) =>
             offered.provider === model.provider && offered.id === model.id,
-        ))
-    );
-  // A started session whose harness is not known yet offers nothing.
-  if (session.harness !== "pi") return true;
-  if (isClaudeSdkModel(model)) return true;
-  return (
-    session.account !== undefined &&
-    !accountServesModel(session.account, model.provider)
-  );
+        )
+      );
+    case "pi":
+      return (
+        session.account !== undefined &&
+        !accountServesModel(session.account, model.provider)
+      );
+    default:
+      return true;
+  }
 }
 
 /**

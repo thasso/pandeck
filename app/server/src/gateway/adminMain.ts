@@ -290,18 +290,22 @@ if (command === "user" && sub === "add" && arg) {
     minutes > 1_440
   )
     usage();
+  registry.requireExisting();
   registry.claimUser(arg, values.email, minutes * 60_000);
   console.log(
     `user ${arg}: the next admitted sign-in with that email within ${minutes} minutes becomes this user`,
   );
 } else if (command === "enroll-code") {
   if (!values.user || !values.label) usage();
+  registry.requireExisting();
   console.log(registry.createCode(values.user, values.label));
 } else if (command === "clients" && sub === "list") {
   for (const client of registry.clients()) console.log(clientListLine(client));
 } else if (command === "clients" && sub === "revoke" && arg) {
+  registry.requireExisting();
   console.log(registry.revoke(arg) ? `client ${arg} revoked` : "no change");
 } else if (command === "clients" && sub === "mcp-token" && arg) {
+  registry.requireExisting();
   // Shown once, on stdout only; the registry keeps its hash.
   process.stdout.write(`${registry.setMcpToken(arg)}\n`);
 } else if (command === "mcp-grants" && sub === "list") {
@@ -324,6 +328,7 @@ if (command === "user" && sub === "add" && arg) {
   );
   console.log(`${grants.revokeUser(values.user)} MCP grant(s) revoked`);
 } else if (command === "clients" && sub === "mcp-token-revoke" && arg) {
+  registry.requireExisting();
   console.log(
     registry.clearMcpToken(arg)
       ? `client ${arg} MCP token revoked`

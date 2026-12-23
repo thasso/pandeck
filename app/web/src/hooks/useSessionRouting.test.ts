@@ -22,6 +22,7 @@ import {
   taskPath,
   WATCHES_PATH,
   watchPath,
+  worktreeCleanupPath,
   worktreePath,
 } from "./useSessionRouting.ts";
 import {
@@ -41,6 +42,21 @@ describe("parseRoute", () => {
     expect(parseRoute("/sessions/abc-123")).toEqual({
       name: "session",
       id: "abc-123",
+    });
+  });
+
+  it("opens cleanup by checkout ID in Pull Requests, not as the section index or as a PR", () => {
+    const id = "w%t-1";
+    const route = parseRoute(worktreeCleanupPath(id));
+    expect(route).toEqual({ name: "pullRequests", cleanupId: id });
+    expect(canonicalSidebarSection(route)).toEqual("pull-requests");
+    expect(sectionIndexPath(canonicalSidebarSection(route))).toBe(
+      pullRequestPath(),
+    );
+    expect(isSectionIndexRoute(route)).toBe(false);
+    expect(routeInspectsSession(route)).toBe(false);
+    expect(parseRoute("/pull-requests/cleanup/%E0%A4%A")).toEqual({
+      name: "pullRequests",
     });
   });
 
@@ -92,7 +108,7 @@ describe("parseRoute", () => {
     },
   );
 
-  it("parses Initiative routes, whose browse home is the Projects section", () => {
+  it("parses Initiative routes without changing their Projects sidebar section", () => {
     expect(parseRoute(INITIATIVES_PATH)).toEqual({ name: "initiatives" });
     expect(parseRoute("/initiatives/")).toEqual({ name: "initiatives" });
     expect(parseRoute(initiativePath("12"))).toEqual({

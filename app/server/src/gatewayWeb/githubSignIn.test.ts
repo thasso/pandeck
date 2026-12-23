@@ -37,6 +37,7 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "../test/gatewayUiIssuer.ts";
+import { manualSocketWatchdogs } from "../test/manualSocketWatchdogs.ts";
 import { FAKE_SLACK_CLIENT, FAKE_SLACK_CODE } from "../test/slackFake.ts";
 import type { GatewayWebAccounts } from "./accounts.ts";
 import type { GatewayWebClients } from "./clients.ts";
@@ -251,6 +252,8 @@ const NO_ACCOUNTS: GatewayWebAccounts = {
   input: () => {},
   cancel: () => {},
   read: () => ({ kind: "claude", state: "running", output: "", cursor: 0 }),
+  saveCompat: () => Promise.reject(new Error("unused")),
+  testCompat: () => Promise.reject(new Error("unused")),
   endActor: () => {},
 };
 
@@ -790,6 +793,41 @@ test("each connect refusal maps to its fixed ?github= code; anything else thrown
     );
   }
   assert.equal(fake.ops("connectGithub").length, cases.length);
+});
+
+test("a callback that outlasts the page wait redirects with the fixed vault refusal", async () => {
+  const { port, fake } = await startUi();
+  const session = await signIn(port);
+  const { state, pending } = await started(port, session);
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  let releaseVault!: () => void;
+  const vault = new Promise<void>((resolve) => {
+    releaseVault = resolve;
+  });
+  fake.integrations.connectGithub = () => {
+    markEntered();
+    return vault;
+  };
+  const watchdog = manualSocketWatchdogs(port, 40_000);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const answer = callback(port, { code: FAKE_GITHUB_CODE, state }, [
+      session,
+      pending,
+    ]);
+    void answer.catch(() => {});
+    await Promise.all([entered, watchdog.armed(40_000)]);
+    await vi.advanceTimersByTimeAsync(39_999);
+    watchdog.advance(40_000);
+    assert.equal(redirected(await answer), "/?github=vault_unavailable");
+    assert.deepEqual(watchdog.fired, [], "the page beat the socket watchdog");
+  } finally {
+    releaseVault();
+    vi.useRealTimers();
+  }
 });
 
 // --- provider separation ----------------------------------------------------

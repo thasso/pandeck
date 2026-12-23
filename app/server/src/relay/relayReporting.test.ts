@@ -2,14 +2,14 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { afterEach, test } from "vitest";
+import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import { edgeTlsFor, issueClientCertificate } from "../gateway/x509.ts";
 import { MACHINE_PLACEHOLDER } from "./credentialClass.ts";
 import { RELAY_REFUSAL_MARKER } from "./modelTraffic.ts";
@@ -33,7 +33,7 @@ type Received = {
   res: http.ServerResponse;
 };
 async function rig(extra: Partial<RelayOptions> = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "relay-report-"));
+  const dir = makeShortSocketDir();
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const events = new EventEmitter();
   const requests: Received[] = [];

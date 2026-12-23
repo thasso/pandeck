@@ -19,7 +19,13 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { afterAll, beforeEach, test } from "vitest";
+import { afterAll, beforeEach, test, vi } from "vitest";
+import type {
+  ContextInfo,
+  ServerMessage,
+  SessionState,
+} from "@assistant/shared";
+import { bodyContentHash } from "@assistant/shared/session";
 import { enableClaudeSdkForTests } from "../test/claudeSdkEnabled.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 import type {
@@ -71,6 +77,10 @@ const { registerClaudeHostedSession } = await import("./claudeEngineHosted.ts");
 const { openHostedClaudeQuery } = await import("./remoteClaudeQuery.ts");
 const { startGatewayLinkForTests } = await import("../test/gatewayLink.ts");
 const { installedGatewayLink } = await import("../gatewayLink.ts");
+const { assistantTimeTools } = await import("../tools/core/timeTools.ts");
+const { SessionLogStore } = await import("../session/log/store.ts");
+const { SessionRuntime } = await import("../session/runtime/runtime.ts");
+const { RuntimeTransport } = await import("../session/transport/gateway.ts");
 type LeaseRecord = import("../gateway/leases.ts").LeaseRecord;
 type ClaudeSessionToolServer =
   import("./toolServer.ts").ClaudeSessionToolServer;
@@ -669,6 +679,284 @@ test("a second epoch serves the session's tools through its own engine, and list
     session.dispose();
   }
   await until(() => inProcessWorkerEnginesForTests() === 0);
+});
+
+test("Claude card payloads join reversed tool results and survive reconnect, reload and fork", async () => {
+  const { session, queries } = makeSession();
+  const { id } = session;
+  const logs = new SessionLogStore();
+  const runtime = new SessionRuntime(logs);
+  const live = runtime.createSession(id, session.createRuntimeAdapter());
+  const small = JSON.stringify({ rows: ["small card"] });
+  // More than 16 KiB in UTF-8 but fewer than 16k UTF-16 code units.
+  const large = JSON.stringify({ rows: ["é".repeat(9_000)] });
+  const first = "toolu_card_first";
+  const second = "toolu_card_second";
+  const orphan = "toolu_card_unreported";
+  const sink = (frames: ServerMessage[]) => ({
+    send: (frame: ServerMessage) => frames.push(frame),
+  });
+  const options = {
+    buildState: () => ({ sessionId: id }) as SessionState,
+    buildContextInfo: () => ({ sessionId: id }) as ContextInfo,
+  };
+  const eventsOf = (frames: ServerMessage[]) =>
+    frames.flatMap((f) => (f.type === "event" ? [f.event] : []));
+  const toolResults = (entries: ReturnType<typeof live.clientTimeline>) =>
+    entries.filter(
+      (entry) => entry.type === "message" && entry.role === "toolResult",
+    );
+  const executed: string[] = [];
+  let releaseFirst!: () => void;
+  const firstWaits = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const execute = vi
+    .spyOn(assistantTimeTools[0]!, "execute")
+    .mockImplementation(async (_params, ctx) => {
+      executed.push(ctx.toolCallId);
+      if (ctx.toolCallId === first) await firstWaits;
+      return {
+        content: [{ type: "text", text: `digest for ${ctx.toolCallId}` }],
+        cardPayload: ctx.toolCallId === first ? small : large,
+      };
+    });
+  const sent: ServerMessage[] = [];
+  const original = new RuntimeTransport(id, live, sink(sent), options);
+  const reconnected: ServerMessage[] = [];
+  const reconnect = new RuntimeTransport(id, live, sink(reconnected), options);
+  original.attach();
+  const run = runtime.prompt(id, "show both cards");
+  // A failed assertion must not leave the query waiting on a fixture latch.
+  void run.catch(() => {});
+  const declare = (query: FakeQuery, uuid: string, ids: string[]) =>
+    query.output.emit({
+      type: "assistant",
+      uuid,
+      session_id: "provider-hosted",
+      message: {
+        id: uuid,
+        model: "claude-sonnet-4-6",
+        content: ids.map((toolId) => ({
+          type: "tool_use",
+          id: toolId,
+          name: "mcp__pa__current_time",
+          input: {},
+        })),
+        usage: { input_tokens: 1 },
+      },
+    } as unknown as ClaudeSdkMessage);
+  const report = (query: FakeQuery, toolId: string, digest: string) =>
+    query.output.emit({
+      type: "user",
+      uuid: `result-${toolId}`,
+      session_id: "provider-hosted",
+      parent_tool_use_id: null,
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: toolId, content: digest },
+        ],
+      },
+    } as unknown as ClaudeSdkMessage);
+  try {
+    await until(() => queries.length === 1);
+    const query = queries[0]!;
+    declare(query, "declares-card-calls", [first, second]);
+    await until(
+      () =>
+        eventsOf(sent).filter((event) => event.type === "toolStarted")
+          .length === 2,
+    );
+    const key = {
+      streamId: second,
+      kind: "toolCardPayload",
+      blockIndex: 0,
+    } as const;
+    original.setLiveBodySubscriptions([key]);
+    assert.ok(
+      !eventsOf(sent).some((event) => event.type === "liveBody"),
+      "an absent payload is not a request for tool output",
+    );
+    const client = await query.mcp();
+    const call = (toolId: string) =>
+      client.callTool({
+        name: "current_time",
+        arguments: {},
+        _meta: { "claudecode/toolUseId": toolId },
+      });
+    async function reportAnswer(
+      toolId: string,
+      answer: ReturnType<typeof call>,
+    ) {
+      const modelAnswer = await answer;
+      const digest = `digest for ${toolId}`;
+      assert.deepEqual(modelAnswer.content, [{ type: "text", text: digest }]);
+      assert.equal(modelAnswer._meta, undefined);
+      report(query, toolId, digest);
+    }
+    const firstAnswer = call(first);
+    await until(() => executed.includes(first));
+    await reportAnswer(second, call(second));
+    releaseFirst();
+    await reportAnswer(first, firstAnswer);
+    await until(
+      () =>
+        eventsOf(sent).filter((event) => event.type === "toolEnded").length ===
+        2,
+    );
+    const ended = eventsOf(sent).filter((event) => event.type === "toolEnded");
+    const ref = {
+      streamId: second,
+      kind: "toolCardPayload",
+      blockIndex: 0,
+      length: large.length,
+    } as const;
+    assert.deepEqual(
+      ended.map((event) => [event.streamId, event.cardPayload]),
+      [
+        [second, ref],
+        [first, small],
+      ],
+    );
+    const tool = live.liveStream(second);
+    assert.ok(tool?.kind === "tool");
+    assert.equal(tool.cardPayload, large);
+    assert.deepEqual(toolResults(live.clientTimeline()), []);
+    assert.ok(
+      !eventsOf(sent).some((event) => event.type === "messageCompleted"),
+    );
+    assert.ok(!JSON.stringify(sent).includes("é".repeat(9_000)));
+
+    reconnect.attach();
+    const snapshot = reconnected[0];
+    assert.ok(snapshot?.type === "snapshot");
+    const rejoined = snapshot.snapshot.streaming.find(
+      (entry) => entry.streamId === second,
+    );
+    assert.ok(rejoined?.kind === "tool");
+    assert.deepEqual(rejoined.cardPayloadLive, ref);
+    assert.equal(rejoined.cardPayload, undefined);
+    reconnect.setLiveBodySubscriptions([key]);
+    reconnect.setLiveBodySubscriptions([key]);
+    assert.deepEqual(
+      eventsOf(reconnected).filter((event) => event.type === "liveBody"),
+      [
+        {
+          type: "liveBody",
+          key,
+          mode: "replace",
+          offset: 0,
+          content: large,
+          length: large.length,
+        },
+      ],
+    );
+
+    // A subagent-like call answered through MCP without a matching result in
+    // this turn's observed transcript.
+    assert.notEqual((await call(orphan)).isError, true);
+    query.output.emit(result("card-turn-completed"));
+    await run;
+    const delta = eventsOf(sent).flatMap((event) =>
+      event.type === "timelineDelta" ? event.entries : [],
+    );
+    const durable = toolResults(delta);
+    assert.deepEqual(
+      durable.map((entry) => entry.toolCallId),
+      [second, first],
+    );
+    assert.equal(durable[1]?.cardPayload, small);
+    assert.equal(durable[0]?.cardPayload, undefined);
+    const lazy = durable[0]?.cardPayloadLazy;
+    assert.ok(lazy);
+    assert.deepEqual(lazy, {
+      entryId: durable[0]!.id,
+      blockIndex: 0,
+      kind: "toolCardPayload",
+      fullLength: large.length,
+      previewLength: 0,
+      contentHash: bodyContentHash(large),
+    });
+    assert.equal(
+      runtime.loadTimelineBlock(id, lazy.entryId, 0, "toolCardPayload"),
+      large,
+    );
+    assert.equal(
+      runtime.loadTimelineBlock(id, lazy.entryId, 1, "toolCardPayload"),
+      undefined,
+    );
+    assert.equal(
+      runtime.loadTimelineBlock(id, lazy.entryId, 0, "toolOutput"),
+      `digest for ${second}`,
+    );
+    const modelFacing = logs
+      .open(id)
+      .serverEntries()
+      .find((entry) => entry.id === lazy.entryId);
+    assert.deepEqual(modelFacing?.content, [
+      { type: "text", text: `digest for ${second}` },
+    ]);
+    const assistant = live
+      .clientTimeline()
+      .find((entry) => entry.type === "message" && entry.role === "assistant");
+    assert.ok(assistant);
+    const forkId = `${id}-child`;
+    assert.ok(runtime.forkLog(id, forkId, assistant.id));
+    const reloaded = new SessionLogStore();
+    const viewRuntime = new SessionRuntime(reloaded);
+    const reloadedFrames: ServerMessage[] = [];
+    const reloadedView = new RuntimeTransport(
+      id,
+      viewRuntime.openForView(id),
+      sink(reloadedFrames),
+      options,
+    );
+    try {
+      reloadedView.attach();
+      const reloadedSnapshot = reloadedFrames[0];
+      assert.ok(reloadedSnapshot?.type === "snapshot");
+      assert.deepEqual(
+        toolResults(reloadedSnapshot.snapshot.timeline),
+        durable,
+      );
+    } finally {
+      reloadedView.detach();
+      await viewRuntime.dispose();
+    }
+    const fork = reloaded.open(forkId);
+    assert.equal(
+      fork.loadTimelineBlock(lazy.entryId, 0, "toolCardPayload"),
+      large,
+    );
+    assert.equal(
+      fork.loadTimelineBlock(durable[1]!.id, 0, "toolCardPayload"),
+      small,
+    );
+
+    const next = runtime.prompt(id, "ordinary result after the prior turn");
+    void next.catch(() => {});
+    await until(() => queries.length === 2);
+    const nextQuery = queries[1]!;
+    declare(nextQuery, "declares-ordinary-call", [orphan]);
+    report(nextQuery, orphan, "ordinary result");
+    nextQuery.output.emit(result("ordinary-turn-completed"));
+    await next;
+    const ordinary = toolResults(live.clientTimeline()).at(-1);
+    assert.equal(ordinary?.toolCallId, orphan);
+    assert.equal(
+      ordinary.cardPayload,
+      undefined,
+      "turn end drops unmatched payloads",
+    );
+  } finally {
+    releaseFirst();
+    original.detach();
+    reconnect.detach();
+    await runtime.dispose();
+    session.dispose();
+    execute.mockRestore();
+  }
 });
 
 test("a standalone /compact opens one engine and reports the summary its hook captured before any message", async () => {

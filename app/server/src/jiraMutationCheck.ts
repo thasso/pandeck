@@ -4,13 +4,15 @@
  * `tools.apply` takes back. Every key of the item and of each nested type has
  * a rule (`mutationCheckRules.ts`); pure result fields
  * (`jiraMutationResult.ts`) are refused, and a create item carries exactly
- * `issueKey: ""`, the key it gets only once Jira made it. It checks shape,
+ * `issueKey: ""`, the key it gets only once Jira made it. Only an upload
+ * carries an attachment, with its complete frozen metadata. This checks shape,
  * not meaning: the executor keeps its own guards.
  *
  * Boundary-clean: only the shared types and the rule kit
  * (`workerBoundary.test.ts`).
  */
 import type {
+  JiraAttachmentUploadDisplay,
   JiraIssueLinkChangeDisplay,
   JiraIssueMutationFieldChangeDisplay,
   JiraIssueMutationItemDisplay,
@@ -48,6 +50,7 @@ const operation = oneOf<JiraIssueMutationOperation>()([
   "comment",
   "rank",
   "sprint",
+  "uploadAttachment",
 ]);
 const rankPosition = oneOf<JiraIssueRankPosition>()([
   "before",
@@ -121,6 +124,16 @@ export const JIRA_SPRINT_RULES = {
   result,
 } satisfies RuleTable<JiraSprintUpdateDisplay>;
 
+export const JIRA_ATTACHMENT_RULES = {
+  fileName: req(str),
+  mediaType: req(strOrNull),
+  size: req(count),
+  source: req(str),
+  stagedAttachmentId: req(str),
+  sha256: req(str),
+  resultId: result,
+} satisfies RuleTable<JiraAttachmentUploadDisplay>;
+
 export const JIRA_ITEM_RULES = {
   clientId: req(str),
   issueKey: req(str),
@@ -155,6 +168,7 @@ export const JIRA_ITEM_RULES = {
   ),
   rankResultOrder: result,
   sprint: opt(closed<JiraSprintUpdateDisplay>(JIRA_SPRINT_RULES)),
+  attachment: opt(closed<JiraAttachmentUploadDisplay>(JIRA_ATTACHMENT_RULES)),
   resultIssueKey: result,
   resultIssueUrl: result,
   resultCommentId: result,
@@ -164,12 +178,15 @@ export const JIRA_ITEM_RULES = {
 
 const closedItem = closed<JiraIssueMutationItemDisplay>(JIRA_ITEM_RULES);
 
-/** One item: closed, and a create's key still the empty one. */
+/** One closed item, with an attachment exactly when it uploads. */
 const jiraItem: Check<JiraIssueMutationItemDisplay> = (
   value,
   depth,
 ): value is JiraIssueMutationItemDisplay =>
   closedItem(value, depth) &&
+  (value.operation === "uploadAttachment"
+    ? Object.hasOwn(value, "attachment") && value.attachment !== undefined
+    : !Object.hasOwn(value, "attachment")) &&
   (value.operation !== "create" || value.issueKey === "");
 
 /** Whether `value` is a `jira_mutate_issue` proposal (1 to 10 items). */

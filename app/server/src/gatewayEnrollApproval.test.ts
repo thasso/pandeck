@@ -54,11 +54,12 @@ import {
   startGoogleFake,
   type GoogleFake,
 } from "./test/googleFake.ts";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 
 const EDGE_ISSUER = "https://issuer.test";
 const uiTls = edgeTlsFor(["localhost", "127.0.0.1"], undefined);
 const agent = new https.Agent({ ca: uiTls.caCertPem, keepAlive: true });
-const relayRoot = mkdtempSync(join(tmpdir(), "enroll-approval-"));
+const relayRoot = makeShortSocketDir();
 let distDir: string;
 const logs: string[] = [];
 const open: { close(): unknown }[] = [];

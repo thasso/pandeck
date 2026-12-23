@@ -28,7 +28,14 @@ import {
 } from "../lib/schedules.ts";
 import type { WatchSaveOutcome } from "../lib/watchEdit.ts";
 import { watchControlKey } from "../lib/watches.ts";
-import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import {
   readAppShellCacheRecord,
   writeAppShellCacheRecord,
@@ -107,6 +114,8 @@ import type {
   ProjectRecord,
   InitiativeDetail,
   InitiativeLayout,
+  CoderActivityStatus,
+  ScheduleWakeStatus,
   InitiativeLayoutTooLarge,
   InitiativeSummary,
   ProjectSummary,
@@ -178,6 +187,11 @@ import {
 } from "@assistant/shared/turnStats";
 import type { BuildInfo } from "@assistant/shared/buildInfo";
 import {
+  DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
+  type PullRequestReviewJob,
+} from "@assistant/shared/pullRequestReviewJobs";
+import { reviewJobsArrived } from "../lib/pullRequestReviewJobs.ts";
+import {
   approvalIdFromMessageId,
   approvalMessageId,
   type PaObjectLinkResolution,
@@ -187,12 +201,15 @@ import type { LiveRunProgress } from "../lib/runProgress.ts";
 import type {
   AgentContentBlock,
   LazyBlockKind,
+  LazyBlockRef,
   LiveBodyKey,
   LiveBodyRef,
   SnapshotRunState,
   StreamingEntry,
 } from "@assistant/shared/session";
 import { bodyContentHash, liveBodyKeyId } from "@assistant/shared/session";
+import { cardPayloadLoadError } from "../lib/cardPayload.ts";
+import { LazyBlockBodyCache } from "./lazyBlockBodyCache.ts";
 import {
   createDisplayProjectionCache,
   entriesToDisplayMessages,
@@ -215,6 +232,7 @@ import {
   expandTimelineSnapshot,
   loadSessionTimelineCache,
   saveSessionTimelineCache,
+  SessionTimelineMemoryCache,
   type SessionTimelineCacheRecord,
 } from "../lib/sessionTimelineCache.ts";
 import { forgetTranscriptScrollPosition } from "../lib/transcriptScroll.ts";
@@ -298,6 +316,7 @@ const defaultSettings: AppSettings = {
     ...DEFAULT_HELPER_MODEL,
     thinkingLevel: "off",
   },
+  pullRequestReview: DEFAULT_PULL_REQUEST_REVIEW_SETTINGS,
   sessionStatus: {
     ...DEFAULT_HELPER_MODEL,
     thinkingLevel: "high",
@@ -619,6 +638,8 @@ export interface UIState {
    * claim about a server nobody has spoken to yet).
    */
   serverBuild: BuildInfo | null;
+  coderActivity: CoderActivityStatus | null;
+  scheduleWake: ScheduleWakeStatus | null;
   slashCommands: SlashCommandInfo[];
   /** Boot-critical account/model projection, cached and silently revalidated by App. */
   credentialProfileProjection: CredentialProfileProjection | null;
@@ -736,17 +757,17 @@ export interface UIState {
   /** The Initiative a page is showing; its read is never pruned. */
   openInitiativeId: string | null;
   /**
-   * Live consumers of a read, counted per id (`retainInitiativeDetail`): an
-   * expanded browser row draws the graph, so its read is never pruned while it
-   * is mounted open. Pins sit beside the idle LRU, never inside its bound.
-   */
-  initiativeDetailPins: Readonly<Record<string, number>>;
-  /**
    * Canonical bounded background-work registry. Held only while the topic is
    * subscribed; per-session activity travels on the session row instead, so no
    * surface has to hold this list to know a session is busy.
    */
   backgroundWorkItems: BackgroundWorkItemSummary[];
+  /**
+   * Every retained one-click review job (`docs/pull-requests.md`, "Start
+   * review"). The topic is always held: the list is small, and a job settling
+   * while its pull request is off screen still owes a toast.
+   */
+  pullRequestReviewJobs: PullRequestReviewJob[];
   /**
    * The last snapshot was a window over a longer history. Rows this browser
    * never received are older, settled work — so a surface may say its list is
@@ -1194,6 +1215,8 @@ const emptyInitial: UIState = {
   settingOverrideActions: {},
   speechToText: null,
   serverBuild: null,
+  coderActivity: null,
+  scheduleWake: null,
   slashCommands: [],
   credentialProfileProjection: null,
   messages: [],
@@ -1232,8 +1255,8 @@ const emptyInitial: UIState = {
   initiativeDetailRevisions: {},
   initiativeDetailsLru: [],
   openInitiativeId: null,
-  initiativeDetailPins: {},
   backgroundWorkItems: [],
+  pullRequestReviewJobs: [],
   backgroundWorkTruncated: false,
   backgroundStopPending: [],
   backgroundStopAllPending: [],
@@ -2310,7 +2333,6 @@ type Action =
       error?: string;
     }
   | { kind: "setOpenInitiative"; id: string | null }
-  | { kind: "initiativeDetailPin"; id: string; delta: 1 | -1 }
   | { kind: "initiativeListRetry" }
   /** An `initiatives` subscribe went out: subscribing is the list read. */
   | { kind: "initiativeListSubscribed" }
@@ -2828,6 +2850,17 @@ function applyLiveBody(
     }
     if (s.kind !== "tool") return s;
     if (s.streamId !== key.streamId && s.toolCallId !== key.streamId) return s;
+    if (key.kind === "toolCardPayload") {
+      if (
+        s.cardPayloadLive === undefined ||
+        liveBodyKeyId(s.cardPayloadLive) !== liveBodyKeyId(key) ||
+        frame.mode !== "replace" ||
+        typeof frame.content !== "string"
+      )
+        return s;
+      const { cardPayloadLive: _ref, ...rest } = s;
+      return { ...rest, cardPayload: frame.content };
+    }
     const output = applyBodyFrame(s.output ?? "", frame);
     return output === null
       ? s
@@ -2869,7 +2902,8 @@ function jsonBodyHash(value: unknown): string | undefined {
 /**
  * A declaring correction uses the SAME lazy projection a reconnect would send,
  * but this viewer may already hold an exact body from a one-shot load. Preserve
- * those bodies so an expanded block never flashes back to its preview.
+ * those bodies so an expanded block never flashes back to its preview. For
+ * fetched bodies, keep the verified ref so a later snapshot can do the same.
  */
 function carryHydratedBodies(
   entry: ClientTimelineEntry,
@@ -2894,6 +2928,8 @@ function carryHydratedBodies(
       block.lazy.contentHash === bodyContentHash(previous.text)
     ) {
       changed = true;
+      if (getLoadedBodyRef(previous))
+        return hydrateTimelineContentBlock(block, "thinking", previous.text);
       const { lazy: _lazy, ...rest } = block;
       return { ...rest, text: previous.text };
     }
@@ -2913,6 +2949,12 @@ function carryHydratedBodies(
     )
       return block;
     changed = true;
+    if (getLoadedBodyRef(previousCall))
+      return hydrateTimelineContentBlock(
+        block,
+        "toolInput",
+        previousCall.input,
+      );
     const {
       inputLazy: _inputLazy,
       inputSummary: _inputSummary,
@@ -2983,9 +3025,11 @@ function carryLiveBodies(
     const stream = streams.find(
       (s) => s.kind === "tool" && s.toolCallId === entry.toolCallId,
     );
-    if (stream?.kind !== "tool" || stream.output === undefined) return entry;
+    if (stream?.kind !== "tool") return entry;
+    const result = carryCardPayload(entry, stream.cardPayload);
+    if (stream.output === undefined) return result;
     let changed = false;
-    const content = entry.content.map((block) => {
+    const content = result.content.map((block) => {
       if (
         block.type === "text" &&
         block.lazy &&
@@ -2999,9 +3043,61 @@ function carryLiveBodies(
       }
       return block;
     });
-    return changed ? { ...entry, content } : entry;
+    return changed ? { ...result, content } : result;
   }
   return entry;
+}
+
+type ToolResultEntry = Extract<ClientTimelineEntry, { role: "toolResult" }>;
+
+function carryCardPayload(
+  entry: ToolResultEntry,
+  cardPayload: string | undefined,
+): ToolResultEntry {
+  const ref = entry.cardPayloadLazy;
+  if (
+    ref?.contentHash === undefined ||
+    cardPayload === undefined ||
+    bodyContentHash(cardPayload) !== ref.contentHash
+  )
+    return entry;
+  const { cardPayloadLazy: _ref, ...rest } = entry;
+  return { ...rest, cardPayload };
+}
+
+/** Preserve the viewed session's loaded bodies, and reconcile card handoffs. */
+function reconcileHydratedSnapshot(
+  timeline: ClientTimelineEntry[],
+  state: UIState,
+): ClientTimelineEntry[] {
+  let previous: Map<string, ClientTimelineEntry> | undefined;
+  return timeline.map((row) => {
+    if (
+      row.type !== "message" ||
+      (row.role !== "assistant" && row.role !== "toolResult")
+    )
+      return row;
+    previous ??= new Map(state.timeline.map((entry) => [entry.id, entry]));
+    const durable = previous.get(row.id);
+    const entry = replayLoadedTimelineEntry(row, durable);
+    if (entry.role !== "toolResult" || !entry.cardPayloadLazy) return entry;
+    const live = state.liveStreams.find(
+      (s) => s.kind === "tool" && s.toolCallId === entry.toolCallId,
+    );
+    const result = carryCardPayload(
+      entry,
+      durable?.type === "message" && durable.role === "toolResult"
+        ? durable.cardPayload
+        : live?.kind === "tool"
+          ? live.cardPayload
+          : undefined,
+    );
+    const ref = result.cardPayloadLazy;
+    if (!ref || !(cardPayloadLoadError in ref)) return result;
+    // A cached range may reuse the ref object. The snapshot reissues failed reads.
+    const { [cardPayloadLoadError]: _error, ...retrying } = ref;
+    return { ...result, cardPayloadLazy: retrying };
+  });
 }
 
 /** Apply one runtime-native event to the keyed chat state. */
@@ -3104,9 +3200,9 @@ function applyRuntimeEvent(state: UIState, event: ClientRuntimeEvent): UIState {
       });
     }
     case "toolEnded":
-      // Stop the spinner before the durable result lands. A rich-card frame is
-      // authoritative inline data, so discard any subscribed body and its live
-      // ref rather than retaining stale text or hydrating the same body twice.
+      // Stop the spinner before the durable result lands. The bodies the card
+      // actually reads replace their live previews. A separate card payload
+      // leaves the model output as its own body, potentially still a live ref.
       return withChat(state, {
         liveStreams: state.liveStreams.map((s) => {
           if (
@@ -3135,31 +3231,45 @@ function applyRuntimeEvent(state: UIState, event: ClientRuntimeEvent): UIState {
             (s.streamId !== event.streamId && s.toolCallId !== event.streamId)
           )
             return s;
-          if (event.card) {
-            const {
-              outputLive: _outputLive,
-              inputLive: _inputLive,
-              ...inline
-            } = s;
-            let withInput = inline;
-            if (Object.hasOwn(event, "input")) {
-              const { inputSummary: _inputSummary, ...withoutSummary } = inline;
-              withInput = { ...withoutSummary, input: event.input };
-            }
-            return {
-              ...withInput,
-              output: typeof event.output === "string" ? event.output : "",
-              isError: event.isError,
-              done: true,
-            };
-          }
-          return {
-            ...s,
-            ...(typeof event.output === "string"
-              ? { output: event.output }
-              : { outputLive: event.output }),
+          const {
+            cardPayload: _payload,
+            cardPayloadLive: _payloadRef,
+            ...stream
+          } = s;
+          const payload = event.cardPayload;
+          const completion = {
             isError: event.isError,
             done: true,
+            ...(typeof payload === "string"
+              ? { cardPayload: payload }
+              : payload !== undefined
+                ? { cardPayloadLive: payload }
+                : {}),
+          };
+          const output =
+            typeof event.output === "string"
+              ? { output: event.output }
+              : { outputLive: event.output };
+          if (!event.card) return { ...stream, ...output, ...completion };
+
+          const {
+            outputLive: _outputLive,
+            inputLive: _inputLive,
+            ...inline
+          } = stream;
+          let withInput = inline;
+          if (Object.hasOwn(event, "input")) {
+            const { inputSummary: _inputSummary, ...withoutSummary } = inline;
+            withInput = { ...withoutSummary, input: event.input };
+          }
+          return {
+            ...withInput,
+            // Old output-less cards have no usable output ref. With a separate
+            // payload the transport can still serve the model output on demand.
+            ...(payload !== undefined || typeof event.output === "string"
+              ? output
+              : { output: "" }),
+            ...completion,
           };
         }),
       });
@@ -4167,6 +4277,36 @@ const backgroundReplica: TopicDescriptor<
   }),
 };
 
+type ReviewJobStateEventsMessage = StateEventsMessage<
+  "pullRequestReviewJobs",
+  PullRequestReviewJob
+>;
+
+/** The `pullRequestReviewJobs` topic's replica lenses; a new job goes first. */
+const reviewJobReplica: TopicDescriptor<
+  UIState,
+  PullRequestReviewJob,
+  Extract<ServerMessage, { type: "pullRequestReviewJobList" }>
+> = {
+  read: (state) => ({
+    items: state.pullRequestReviewJobs,
+    revisions: state.stateEventRevisions.pullRequestReviewJobs ?? {},
+  }),
+  write: (state, replica) => ({
+    ...state,
+    pullRequestReviewJobs: replica.items,
+    stateEventRevisions: {
+      ...state.stateEventRevisions,
+      pullRequestReviewJobs: replica.revisions,
+    },
+  }),
+  snapshot: (message) => ({
+    items: message.items,
+    revisions: message.revisions,
+  }),
+  place: (items, item) => [item, ...items],
+};
+
 type SessionListMessage = Extract<ServerMessage, { type: "sessionList" }>;
 type SessionStateEventsMessage = StateEventsMessage<
   "sessions",
@@ -4810,6 +4950,7 @@ function applyEvent(
     | ProjectStateEventsMessage
     | InitiativeStateEventsMessage
     | BackgroundStateEventsMessage
+    | ReviewJobStateEventsMessage
     | SessionStateEventsMessage
     | ScheduleStateEventsMessage
     | WatchStateEventsMessage,
@@ -4826,6 +4967,8 @@ function applyEvent(
     return applyTopicMessage(projectReplica, state, message);
   if (message.topic === "initiatives")
     return applyTopicMessage(initiativeReplica, state, message);
+  if (message.topic === "pullRequestReviewJobs")
+    return applyTopicMessage(reviewJobReplica, state, message);
   return applyTopicMessage(backgroundReplica, state, message);
 }
 
@@ -4888,7 +5031,7 @@ function staleInitiativeReads(
 }
 
 function pruneInitiativeDetails(
-  state: UIState,
+  openId: string | null,
   details: UIState["initiativeDetails"],
   revisions: UIState["initiativeDetailRevisions"],
   lru: string[],
@@ -4896,15 +5039,11 @@ function pruneInitiativeDetails(
   UIState,
   "initiativeDetails" | "initiativeDetailRevisions" | "initiativeDetailsLru"
 > {
-  // Pinned reads and the open page's are kept outside the idle bound, so
-  // seven open rows never take turns evicting each other.
-  const pinned = (id: string) =>
-    (state.initiativeDetailPins[id] ?? 0) > 0 || id === state.openInitiativeId;
-  const keep = new Set([
-    ...lru.filter((id) => !pinned(id)).slice(-INITIATIVE_DETAIL_CACHE_LIMIT),
-    ...lru.filter(pinned),
-    ...(state.openInitiativeId ? [state.openInitiativeId] : []),
-  ]);
+  // The open page's read does not count towards the idle limit.
+  const keep = new Set(
+    lru.filter((id) => id !== openId).slice(-INITIATIVE_DETAIL_CACHE_LIMIT),
+  );
+  if (openId !== null) keep.add(openId);
   const kept = <T>(record: Record<string, T>) =>
     Object.fromEntries(Object.entries(record).filter(([id]) => keep.has(id)));
   return {
@@ -5944,7 +6083,7 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
     return {
       ...state,
       ...pruneInitiativeDetails(
-        state,
+        state.openInitiativeId,
         { ...state.initiativeDetails, [action.id]: next },
         action.revision === undefined
           ? state.initiativeDetailRevisions
@@ -5975,30 +6114,11 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       : { ...state, initiativeListError: null };
   }
   if (action.kind === "setOpenInitiative") {
+    // Closing a page can precede mounting another with a cached read. Prune
+    // only on answers so that the next page can reuse that read.
     return state.openInitiativeId === action.id
       ? state
       : { ...state, openInitiativeId: action.id };
-  }
-  if (action.kind === "initiativeDetailPin") {
-    const count = (state.initiativeDetailPins[action.id] ?? 0) + action.delta;
-    const { [action.id]: _released, ...others } = state.initiativeDetailPins;
-    const pinned: UIState = {
-      ...state,
-      initiativeDetailPins:
-        count > 0 ? { ...others, [action.id]: count } : others,
-    };
-    // A released read rejoins the idle LRU, inside its bound again.
-    return action.delta < 0
-      ? {
-          ...pinned,
-          ...pruneInitiativeDetails(
-            pinned,
-            pinned.initiativeDetails,
-            pinned.initiativeDetailRevisions,
-            pinned.initiativeDetailsLru,
-          ),
-        }
-      : pinned;
   }
   if (action.kind === "setOpenProjectProjection") {
     return state.openProjectProjectionId === action.id
@@ -6867,6 +6987,9 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           settings: { ...defaultSettings, ...msg.settings },
           speechToText: msg.speechToText,
           serverBuild: msg.serverBuild,
+          // Configured servers replay Coder status after ready; ordinary installs send nothing.
+          coderActivity: null,
+          scheduleWake: null,
           slashCommands: msg.slashCommands,
           // The Task list is NOT part of `ready` any more: it is a subscribed
           // topic, so a browser that shows a Backlog surface receives the
@@ -6929,7 +7052,9 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           ),
         },
         {
-          timeline: snap.timeline,
+          timeline: reattached
+            ? reconcileHydratedSnapshot(snap.timeline, state)
+            : snap.timeline,
           liveStreams: snap.streaming,
           optimistic: optimisticForSnapshot(
             state.optimistic,
@@ -7228,6 +7353,8 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       return state;
     case "backgroundWorkList":
       return applyTopicMessage(backgroundReplica, state, msg);
+    case "pullRequestReviewJobList":
+      return applyTopicMessage(reviewJobReplica, state, msg);
     case "backgroundWorkStopAnswer": {
       // Control feedback only: it retires the pending flag on the button that
       // was pressed and records a deferred host close. Nothing here writes a
@@ -7637,6 +7764,29 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           msg.content,
         ),
       });
+    case "timelineBlockFailed": {
+      if (
+        msg.kind !== "toolCardPayload" ||
+        msg.sessionId !== state.session?.sessionId
+      )
+        return state;
+      const timeline = state.timeline.map((entry) => {
+        if (
+          entry.id !== msg.entryId ||
+          entry.type !== "message" ||
+          entry.role !== "toolResult" ||
+          !entry.cardPayloadLazy ||
+          entry.cardPayloadLazy.blockIndex !== msg.blockIndex
+        )
+          return entry;
+        const failed = {
+          ...entry.cardPayloadLazy,
+          [cardPayloadLoadError]: msg.message,
+        };
+        return { ...entry, cardPayloadLazy: failed };
+      });
+      return withChat(state, { timeline });
+    }
     case "notice":
       // Said at its arrival; what remains is the viewed chat's outcome.
       return { ...state, error: msg.severity === "error" ? msg.message : null };
@@ -7650,6 +7800,10 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         gatewayStatus: msg.state,
         gatewayClient: msg.client ?? null,
       };
+    case "coderActivity":
+      return { ...state, coderActivity: msg.status };
+    case "scheduleWake":
+      return { ...state, scheduleWake: msg.status };
     case "onboarding":
       return { ...state, onboarding: msg.state };
     case "devReload":
@@ -7898,6 +8052,101 @@ interface PendingLazyBlockLoad {
 const LAZY_BLOCK_MAX_ATTEMPTS = 2;
 const LAZY_BLOCK_RETRY_MS = 1_500;
 
+// Remember which ref a durable reply hydrated on the reducer-owned object.
+// This neither keeps a second body nor goes on the wire or into JSON. A
+// resnapshot can match the ref without serializing or hashing the full body.
+const loadedBodyRef = Symbol("loadedBodyRef");
+type LoadedBodySource = { [loadedBodyRef]?: LazyBlockRef | undefined };
+
+function getLoadedBodyRef(source: object): LazyBlockRef | undefined {
+  return (source as LoadedBodySource)[loadedBodyRef];
+}
+
+function sameLoadedRef(source: object, ref: LazyBlockRef | undefined): boolean {
+  if (!ref) return false;
+  const held = getLoadedBodyRef(source);
+  return (
+    held === ref ||
+    (ref.contentHash !== undefined &&
+      held?.contentHash === ref.contentHash &&
+      held.kind === ref.kind &&
+      held.entryId === ref.entryId &&
+      held.blockIndex === ref.blockIndex)
+  );
+}
+
+function hydrateTimelineContentBlock(
+  block: AgentContentBlock,
+  kind: LazyBlockKind,
+  content: unknown,
+): AgentContentBlock & LoadedBodySource {
+  if (kind === "toolInput" && block.type === "toolCall") {
+    const { inputLazy, inputSummary: _summary, ...rest } = block;
+    if (!inputLazy && block.input === content) return block;
+    return { ...rest, input: content, [loadedBodyRef]: inputLazy };
+  }
+  if (
+    typeof content === "string" &&
+    ((kind === "thinking" && block.type === "thinking") ||
+      (kind === "toolOutput" && block.type === "text"))
+  ) {
+    const { lazy, ...rest } = block;
+    if (!lazy && block.text === content) return block;
+    return { ...rest, text: content, [loadedBodyRef]: lazy };
+  }
+  return block;
+}
+
+function hydrateTimelineCard(
+  entry: ToolResultEntry,
+  content: string,
+): ToolResultEntry & LoadedBodySource {
+  const { cardPayloadLazy, ...rest } = entry;
+  return { ...rest, cardPayload: content, [loadedBodyRef]: cardPayloadLazy };
+}
+
+function replayLoadedTimelineEntry(
+  entry: Extract<ClientTimelineEntry, { type: "message" }>,
+  previous: ClientTimelineEntry | undefined,
+): typeof entry {
+  if (previous?.type !== "message" || previous.role !== entry.role)
+    return entry;
+  if (
+    entry.role === "toolResult" &&
+    previous.role === "toolResult" &&
+    previous.cardPayload !== undefined &&
+    sameLoadedRef(previous, entry.cardPayloadLazy)
+  )
+    entry = hydrateTimelineCard(entry, previous.cardPayload);
+  let changed = false;
+  const content = entry.content.map((block, index) => {
+    const held = previous.content[index];
+    if (!held) return block;
+    if (
+      block.type === "toolCall" &&
+      held.type === "toolCall" &&
+      sameLoadedRef(held, block.inputLazy)
+    ) {
+      changed = true;
+      return hydrateTimelineContentBlock(block, "toolInput", held.input);
+    }
+    if (
+      (block.type === "thinking" || block.type === "text") &&
+      held.type === block.type &&
+      sameLoadedRef(held, block.lazy)
+    ) {
+      changed = true;
+      return hydrateTimelineContentBlock(
+        block,
+        block.type === "thinking" ? "thinking" : "toolOutput",
+        held.text,
+      );
+    }
+    return block;
+  });
+  return changed ? ({ ...entry, content } as typeof entry) : entry;
+}
+
 function applyTimelineBlockLoaded(
   timeline: ClientTimelineEntry[],
   entryId: string,
@@ -7912,33 +8161,23 @@ function applyTimelineBlockLoaded(
       !Array.isArray(entry.content)
     )
       return entry;
+    if (kind === "toolCardPayload") {
+      if (
+        entry.type !== "message" ||
+        entry.role !== "toolResult" ||
+        blockIndex !== 0 ||
+        !entry.cardPayloadLazy ||
+        typeof content !== "string"
+      )
+        return entry;
+      return hydrateTimelineCard(entry, content);
+    }
     const block = entry.content[blockIndex];
     if (!block) return entry;
+    const hydrated = hydrateTimelineContentBlock(block, kind, content);
+    if (hydrated === block) return entry;
     const nextContent = [...entry.content];
-    if (kind === "toolInput" && block.type === "toolCall") {
-      const {
-        inputLazy: _inputLazy,
-        inputSummary: _inputSummary,
-        ...rest
-      } = block;
-      nextContent[blockIndex] = { ...rest, input: content };
-    } else if (
-      kind === "thinking" &&
-      block.type === "thinking" &&
-      typeof content === "string"
-    ) {
-      const { lazy: _lazy, ...rest } = block;
-      nextContent[blockIndex] = { ...rest, text: content };
-    } else if (
-      kind === "toolOutput" &&
-      block.type === "text" &&
-      typeof content === "string"
-    ) {
-      const { lazy: _lazy, ...rest } = block;
-      nextContent[blockIndex] = { ...rest, text: content };
-    } else {
-      return entry;
-    }
+    nextContent[blockIndex] = hydrated;
     return { ...entry, content: nextContent } as ClientTimelineEntry;
   });
 }
@@ -8253,11 +8492,7 @@ export interface AssistantActions {
    * read in flight answers, dropping that answer.
    */
   requestInitiativeDetail: (id: string, collapsed?: readonly string[]) => void;
-  /**
-   * Hold `id`'s read in the cache while a surface draws it; call the returned
-   * release on collapse or unmount. Counted, so two holders need two releases.
-   */
-  retainInitiativeDetail: (id: string) => () => void;
+  /** Keep the detail page's read outside the idle cache limit until it closes. */
   setOpenInitiative: (id: string | null) => void;
   /**
    * Ask for the Initiative list again after it failed: the subscription is
@@ -8512,6 +8747,32 @@ export interface AssistantActions {
   clearWorkflowRunStart: (requestId: string) => void;
 }
 
+// Match the optional pre-render wait for the general browser store.
+const TIMELINE_CACHE_READ_TIMEOUT_MS = 300;
+
+function startTimelineCacheRead(sessionId: string) {
+  let cancel!: () => void;
+  const result = new Promise<SessionTimelineCacheRecord | undefined>(
+    (resolve) => {
+      const finish = (record?: SessionTimelineCacheRecord) => {
+        if (timer === undefined) return;
+        clearTimeout(timer);
+        timer = undefined;
+        resolve(record);
+      };
+      let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+        finish,
+        TIMELINE_CACHE_READ_TIMEOUT_MS,
+      );
+      cancel = () => finish();
+      // IndexedDB may still answer after the deadline. It only settles this
+      // promise, never touches the hook's cache or its next read.
+      void loadSessionTimelineCache(sessionId).then(finish, cancel);
+    },
+  );
+  return { result, cancel };
+}
+
 export function useAssistant({
   isolated = false,
   preview = false,
@@ -8631,7 +8892,7 @@ export function useAssistant({
   const heldCommentTargetsRef = useRef(new Map<string, CommentTarget>());
   /** Per-target reconnect snapshots already requested by the socket episode. */
   const commentResyncRef = useRef(new Set<string>());
-  const lazyBlockCacheRef = useRef(new Map<string, unknown>());
+  const [lazyBlockCache] = useState(() => new LazyBlockBodyCache());
   /**
    * Durable-body reads in flight, by cache key. A read leaves this map when
    * it is answered — loaded, or failed by name (`timelineBlockFailed`) — and is
@@ -8647,13 +8908,13 @@ export function useAssistant({
     new Map<string, PendingLazyBlockLoad>(),
   );
   /**
-   * Reads the server answered `unavailable`, by key, with what was asked: not
+   * Terminal unavailable reads and failed card reads, by key: not
    * asked again while the transport lasts, and asked ONCE more by the next
    * snapshot of their session — the snapshot is the server's new word, and the
    * block's own effect will not re-fire when a cache-hit snapshot keeps its
    * entry and ref objects by identity.
    */
-  const unavailableLazyBlocksRef = useRef(
+  const failedLazyBlockLoadsRef = useRef(
     new Map<string, PendingLazyBlockLoad>(),
   );
   /**
@@ -8670,55 +8931,69 @@ export function useAssistant({
     new Map<string, { sessionId: string; key: LiveBodyKey; count: number }>(),
   );
   const liveBodySendPendingRef = useRef(false);
-  const timelineCacheRef = useRef(
-    new Map<string, SessionTimelineCacheRecord>(),
-  );
-  const sessionLoadGenerationRef = useRef(0);
-  /** IndexedDB reads already running, so a warm and a load never read twice. */
+  const [timelineCache] = useState(() => new SessionTimelineMemoryCache());
+  /** Only the latest navigation waiting on disk may send a load. */
+  const pendingSessionLoadRef = useRef<{ id: string } | null>(null);
+  /** The connection URL itself requests a view before `ready`. */
+  const startupSessionIdRef = useRef<string | null>(null);
+  const timelineReadsActiveRef = useRef(false);
   const timelineReadsRef = useRef(
-    new Map<string, Promise<SessionTimelineCacheRecord | undefined>>(),
+    new Map<string, { ready: Promise<void>; cancel: () => void }>(),
   );
-  /**
-   * Read a session's cached timeline prefix into memory, joining the read that
-   * is already running for it.
-   *
-   * Everything that needs the prefix needs it as an ANSWER, not as a callback:
-   * the socket URL and `loadSession` both carry the cache descriptor, and
-   * sending either without it forfeits the server's tail-only delta. What can be
-   * overlapped is WHEN the read starts — a session row's tap warms it, and the
-   * boot read starts with the first render — so the await below is usually
-   * already settled by the time it is reached.
-   */
+  // A warm and a load share the read and its deadline, measured from the first
+  // caller. Waiters use the current cache, never a record held by the promise.
   const readTimelineCache = useCallback(
-    (sessionId: string): Promise<SessionTimelineCacheRecord | undefined> => {
-      const cached = timelineCacheRef.current.get(sessionId);
-      if (cached) return Promise.resolve(cached);
-      const running = timelineReadsRef.current.get(sessionId);
-      if (running) return running;
-      const read = loadSessionTimelineCache(sessionId)
-        .catch(() => undefined)
-        .then((loaded: SessionTimelineCacheRecord | undefined) => {
-          timelineReadsRef.current.delete(sessionId);
-          if (loaded) timelineCacheRef.current.set(sessionId, loaded);
-          return loaded;
-        });
-      timelineReadsRef.current.set(sessionId, read);
-      return read;
+    (sessionId: string): Promise<void> => {
+      if (timelineCache.has(sessionId)) return Promise.resolve();
+      const reads = timelineReadsRef.current;
+      const running = reads.get(sessionId);
+      if (running) return running.ready;
+      const { result, cancel } = startTimelineCacheRead(sessionId);
+      const read = {
+        cancel,
+        ready: result.then((record) => {
+          if (reads.get(sessionId) !== read) return;
+          reads.delete(sessionId);
+          if (record) timelineCache.set(record);
+        }),
+      };
+      reads.set(sessionId, read);
+      return read.ready;
     },
-    [],
+    [timelineCache],
   );
-  // Boot: the connection's URL carries the descriptor, so `socket.connect()`
-  // cannot start before this answers. Starting it here — during the first
-  // render, not in the socket effect — overlaps the read with the app's whole
-  // hydrating render instead of queueing it behind one.
-  const bootTimelineReadRef = useRef<Promise<unknown> | null>(null);
+  // A newer range takes precedence over disk, not over the intent to attach.
+  const retireTimelineRead = useCallback((sessionId: string) => {
+    const reads = timelineReadsRef.current;
+    const read = reads.get(sessionId);
+    reads.delete(sessionId);
+    read?.cancel();
+  }, []);
+  const cancelPendingSessionLoad = useCallback((sessionId: string) => {
+    if (pendingSessionLoadRef.current?.id === sessionId)
+      pendingSessionLoadRef.current = null;
+  }, []);
+  const invalidateTimelineCache = useCallback(
+    (sessionId: string) => {
+      retireTimelineRead(sessionId);
+      cancelPendingSessionLoad(sessionId);
+      if (startupSessionIdRef.current === sessionId)
+        startupSessionIdRef.current = null;
+      timelineCache.invalidate(sessionId);
+      void deleteSessionTimelineCache(sessionId);
+    },
+    [cancelPendingSessionLoad, retireTimelineRead, timelineCache],
+  );
+  // Start the optional deep-link read with the first render to overlap it with
+  // hydration. The socket effect joins the same bounded wait.
+  const bootTimelineReadRef = useRef<Promise<void> | null>(null);
   if (!bootTimelineReadRef.current) {
     const bootSessionId = isolated
       ? null
       : sessionIdFromPathname(location.pathname);
     bootTimelineReadRef.current = bootSessionId
       ? readTimelineCache(bootSessionId)
-      : Promise.resolve(undefined);
+      : Promise.resolve();
   }
   // Created eagerly (not in the effect) so it's available to child effects —
   // which run before the parent's effect — e.g. the Claude terminal subscribing
@@ -8730,14 +9005,15 @@ export function useAssistant({
   });
   if (!socketRef.current) {
     socketRef.current = new AssistantSocket(() => {
+      // The old socket cannot deliver to this hook once the new URL is built.
+      timelineCache.endEpisode();
       // The address bar names the MAIN pane's session. Opening on it here would
       // view that session from this connection and arm its read dwell.
       if (isolated) return defaultSocketUrl(undefined, false);
       const sessionId = sessionIdFromPathname(location.pathname);
+      startupSessionIdRef.current = sessionId;
       return defaultSocketUrl(
-        sessionId
-          ? timelineCacheRef.current.get(sessionId)?.descriptor
-          : undefined,
+        sessionId ? timelineCache.offer(sessionId, "url") : undefined,
       );
     });
   }
@@ -8791,6 +9067,7 @@ export function useAssistant({
   replicaTransportRef.current ??= createReplicaTransport<UIState>({
     topics: {
       background: backgroundReplica,
+      pullRequestReviewJobs: reviewJobReplica,
       tasks: taskReplica,
       projects: projectReplica,
       initiatives: initiativeReplica,
@@ -8867,7 +9144,10 @@ export function useAssistant({
   // says: the deciding slice for a record the watcher rewrites several times a
   // second, and the one that has to move for a remembered row silhouette to be
   // rewritten at all (`lib/worktreeRowStatuses.ts`).
-  const worktreeSilhouettes = worktreeSilhouetteKey(state.worktreeStatuses);
+  const worktreeSilhouettes = useMemo(
+    () => worktreeSilhouetteKey(state.worktreeStatuses),
+    [state.worktreeStatuses],
+  );
 
   useEffect(() => {
     if (isolated || state.hydrationSource !== "live") return;
@@ -8916,6 +9196,8 @@ export function useAssistant({
     const mutationLifecycle = mutationLifecycleRef.current;
     const watchLifecycle = watchLifecycleRef.current;
     let disposed = false;
+    const timelineReads = timelineReadsRef.current;
+    timelineReadsActiveRef.current = true;
     let socketConnected = false;
     let frame: number | null = null;
     let pendingFrameMessages: ServerMessage[] = [];
@@ -8937,7 +9219,10 @@ export function useAssistant({
     };
 
     /** Retries scheduled by failed durable-body reads; torn down with the socket. */
-    const lazyBlockRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+    const lazyBlockRetryTimers = new Map<
+      string,
+      ReturnType<typeof setTimeout>
+    >();
     const rearmScheduleHistory = () => {
       if (!scheduleHistoryRearmRef.current) return;
       scheduleHistoryRearmRef.current = false;
@@ -9039,28 +9324,53 @@ export function useAssistant({
         if (!heldTarget) return;
         msg = { ...msg, target: heldTarget };
       }
+      if (msg.type === "ready") {
+        startupSessionIdRef.current = null;
+        timelineCache.endStartup();
+        if (msg.state || !isolated)
+          timelineCache.setView(msg.state?.sessionId ?? null);
+      }
+      if (msg.type === "sessionViewCleared")
+        timelineCache.clearView(msg.sessionId);
       if (msg.type === "snapshot") {
-        const expanded = expandTimelineSnapshot(
-          msg.snapshot,
-          timelineCacheRef.current.get(msg.snapshot.sessionId),
-        );
+        const id = msg.snapshot.sessionId;
+        const startupView = startupSessionIdRef.current === id;
+        startupSessionIdRef.current = null;
+        const { timelineBase, timelineRejectedBase } = msg.snapshot;
+        const base = timelineBase
+          ? timelineCache.takeBase(id, timelineBase)
+          : undefined;
+        // A decline settles one offer, not the contents of the window. An
+        // unmarked window may be unrelated to any offer, even for this id.
+        const invalidatedOffer =
+          !timelineBase && timelineRejectedBase
+            ? timelineCache.finishOffer(id, timelineRejectedBase)?.invalidated
+            : base?.invalidated;
+        const expanded = expandTimelineSnapshot(msg.snapshot, base?.record);
         if (!expanded) {
-          // The server validated the anchor it received, but the matching local
-          // prefix is unavailable/corrupt — or the splice would render NOTHING
-          // (Task 450). Reattach with an explicit empty cache descriptor; offset
-          // zero is an authoritative full snapshot.
-          timelineCacheRef.current.delete(msg.snapshot.sessionId);
-          void deleteSessionTimelineCache(msg.snapshot.sessionId);
+          // The matching local range is unavailable or corrupt, or the splice
+          // would render nothing (Task 450). The explicit recovery load takes
+          // the place of any deferred load for this id.
+          invalidateTimelineCache(id);
           socket.send({
             type: "loadSession",
-            id: msg.snapshot.sessionId,
+            id,
             timelineCache: describeTimelineCache([]),
           });
           return;
         }
-        const record = cacheRecordForSnapshot(expanded);
+        retireTimelineRead(id);
+        // If the URL already attached this session, no second load is needed.
+        // Otherwise an id match alone does not answer the pending navigation:
+        // this snapshot could predate a switch away or a panel release.
+        if (startupView) cancelPendingSessionLoad(id);
+        // Pin on arrival; warm reads can land before React commits the view.
+        timelineCache.setView(id);
+        const record = invalidatedOffer
+          ? null
+          : cacheRecordForSnapshot(expanded);
         if (record) {
-          timelineCacheRef.current.set(record.sessionId, record);
+          timelineCache.set(record);
           void saveSessionTimelineCache(record);
         }
         msg = { ...msg, snapshot: expanded };
@@ -9083,11 +9393,11 @@ export function useAssistant({
             kind: pending.kind,
           });
         }
-        for (const [key, read] of unavailableLazyBlocksRef.current) {
+        for (const [key, read] of failedLazyBlockLoadsRef.current) {
           if (read.sessionId !== msg.snapshot.sessionId) continue;
-          unavailableLazyBlocksRef.current.delete(key);
+          failedLazyBlockLoadsRef.current.delete(key);
           if (
-            lazyBlockCacheRef.current.has(key) ||
+            lazyBlockCache.has(key) ||
             pendingLazyBlockLoadsRef.current.has(key)
           )
             continue;
@@ -9099,6 +9409,19 @@ export function useAssistant({
             kind: read.kind,
           });
         }
+      }
+      // A review job settling is announced as its message ARRIVES, against
+      // what this browser held until now (`lib/pullRequestReviewJobs.ts`).
+      if (!isolated) {
+        if (msg.type === "stateEvents" && msg.topic === "pullRequestReviewJobs")
+          reviewJobsArrived(
+            stateRef.current.pullRequestReviewJobs,
+            (msg as ReviewJobStateEventsMessage).events.flatMap((event) =>
+              event.kind === "upsert" ? [event.item] : [],
+            ),
+          );
+        if (msg.type === "pullRequestReviewJobList")
+          reviewJobsArrived(stateRef.current.pullRequestReviewJobs, msg.items);
       }
       if (shouldFrameBatchServerMessage(msg)) {
         pendingFrameMessages.push(msg);
@@ -9114,6 +9437,8 @@ export function useAssistant({
         replicaTransport.snapshotReceived("projects", msg.seq);
       if (msg.type === "backgroundWorkList")
         replicaTransport.snapshotReceived("background", msg.seq);
+      if (msg.type === "pullRequestReviewJobList")
+        replicaTransport.snapshotReceived("pullRequestReviewJobs", msg.seq);
       if (msg.type === "initiativeList")
         replicaTransport.snapshotReceived("initiatives", msg.seq);
       if (msg.type === "sessionList")
@@ -9509,8 +9834,12 @@ export function useAssistant({
           msg.kind,
         );
         pendingLazyBlockLoadsRef.current.delete(key);
-        unavailableLazyBlocksRef.current.delete(key);
-        lazyBlockCacheRef.current.set(key, msg.content);
+        failedLazyBlockLoadsRef.current.delete(key);
+        // Success retires the retry independently of cache admission or eviction.
+        const timer = lazyBlockRetryTimers.get(key);
+        if (timer !== undefined) clearTimeout(timer);
+        lazyBlockRetryTimers.delete(key);
+        lazyBlockCache.set(key, msg.content);
       }
       if (msg.type === "timelineBlockFailed") {
         const key = lazyBlockCacheKey(
@@ -9521,8 +9850,15 @@ export function useAssistant({
         );
         const pending = pendingLazyBlockLoadsRef.current.get(key);
         pendingLazyBlockLoadsRef.current.delete(key);
-        if (msg.reason === "unavailable") {
-          unavailableLazyBlocksRef.current.set(
+        const retryable =
+          msg.reason === "error" &&
+          pending &&
+          pending.attempts < LAZY_BLOCK_MAX_ATTEMPTS;
+        if (
+          msg.reason === "unavailable" ||
+          (!retryable && msg.kind === "toolCardPayload")
+        ) {
+          failedLazyBlockLoadsRef.current.set(
             key,
             pending ?? {
               sessionId: msg.sessionId,
@@ -9532,16 +9868,17 @@ export function useAssistant({
               attempts: 1,
             },
           );
-        } else if (pending && pending.attempts < LAZY_BLOCK_MAX_ATTEMPTS) {
+          if (msg.kind === "toolCardPayload") dispatch({ kind: "server", msg });
+        } else if (retryable && !lazyBlockRetryTimers.has(key)) {
           // One more try, later: the block is still what the reader is looking
           // at, and a transient read failure is not an answer.
           const retry = { ...pending, attempts: pending.attempts + 1 };
           const timer = setTimeout(() => {
-            lazyBlockRetryTimers.delete(timer);
+            lazyBlockRetryTimers.delete(key);
             if (stateRef.current.session?.sessionId !== retry.sessionId) return;
-            if (lazyBlockCacheRef.current.has(key)) return;
+            if (lazyBlockCache.has(key)) return;
             if (pendingLazyBlockLoadsRef.current.has(key)) return;
-            if (unavailableLazyBlocksRef.current.has(key)) return;
+            if (failedLazyBlockLoadsRef.current.has(key)) return;
             pendingLazyBlockLoadsRef.current.set(key, retry);
             socket.send({
               type: "loadTimelineBlock",
@@ -9550,7 +9887,7 @@ export function useAssistant({
               kind: retry.kind,
             });
           }, LAZY_BLOCK_RETRY_MS);
-          lazyBlockRetryTimers.add(timer);
+          lazyBlockRetryTimers.set(key, timer);
         }
         return;
       }
@@ -9631,6 +9968,8 @@ export function useAssistant({
         }
         transportHasConnectedRef.current = true;
       } else {
+        startupSessionIdRef.current = null;
+        timelineCache.endEpisode();
         replicaTransport.dropRequests();
         // Failed connection attempts also emit false. Writes still queued —
         // theirs, or held by a liveness probe that replaced a dead socket —
@@ -9638,6 +9977,9 @@ export function useAssistant({
         // on the next socket; only the writes a lost socket carried are
         // unknown.
         if (lostConnection) {
+          // Reconnect restores the route (or the panel requests its view again).
+          // A deferred load for the lost connection must not join its queue.
+          pendingSessionLoadRef.current = null;
           mutationLifecycle.disconnect(socket.unsentRequestIds());
           watchLifecycle.disconnect(socket.unsentRequestIds());
         }
@@ -9687,25 +10029,43 @@ export function useAssistant({
       }
       dispatch({ kind: "status", connected });
     });
-    // The read was started with the first render (see `readTimelineCache`); this
-    // only joins it, because the descriptor has to be on the connection's URL.
     void bootTimelineReadRef.current!.then(() => {
       if (!disposed) socket.connect();
     });
     return () => {
       disposed = true;
+      pendingSessionLoadRef.current = null;
+      startupSessionIdRef.current = null;
+      timelineCache.endEpisode();
+      timelineReadsActiveRef.current = false;
+      // Strict Mode replays the socket effect immediately. Its new listener
+      // still needs the in-flight boot read; a real unmount cancels the waits.
+      queueMicrotask(() => {
+        if (timelineReadsActiveRef.current) return;
+        for (const read of timelineReads.values()) read.cancel();
+        timelineReads.clear();
+      });
       if (frame !== null) window.cancelAnimationFrame(frame);
       pendingFrameMessages = [];
       replicaTransport.dropRequests();
       mutationLifecycle.cleanup();
       watchLifecycle.cleanup();
-      for (const timer of lazyBlockRetryTimers) clearTimeout(timer);
+      for (const timer of lazyBlockRetryTimers.values()) clearTimeout(timer);
       lazyBlockRetryTimers.clear();
       offMsg();
       offStatus();
       socket.dispose();
     };
-  }, [isolated, replicaTransport, socket]);
+  }, [
+    cancelPendingSessionLoad,
+    invalidateTimelineCache,
+    isolated,
+    lazyBlockCache,
+    replicaTransport,
+    retireTimelineRead,
+    socket,
+    timelineCache,
+  ]);
 
   const actions = useMemo<AssistantActions>(() => {
     const send = (msg: ClientMessage) => socketRef.current?.send(msg);
@@ -9723,23 +10083,44 @@ export function useAssistant({
       dispatch({ kind: "gatewayCheckSent", integration, checkId });
       return { checkId };
     };
+    const sendTimelineView = (
+      message: Extract<
+        ClientMessage,
+        { type: "loadSession" | "openPermanentAssistant" }
+      >,
+      id?: string,
+    ) => {
+      if (!id || !timelineCache.has(id)) {
+        send(message);
+        return;
+      }
+      socket.send(() => {
+        const descriptor = timelineCache.offer(id, "command");
+        return descriptor ? { ...message, timelineCache: descriptor } : message;
+      });
+    };
+    const sendSessionLoad = (id: string) => {
+      startupSessionIdRef.current = null;
+      sendTimelineView({ type: "loadSession", id }, id);
+    };
     // Reopening a retained view asks for the delta after its whole loaded range,
     // not a fresh tail that would discard older history.
     const retainTimelineForReopen = (sessionId: string) => {
       const current = stateRef.current;
-      if (current.historySessionId !== sessionId) return undefined;
+      if (current.historySessionId !== sessionId) return false;
       const descriptor = describeTimelineCache(
         current.timeline,
         current.timelineStart,
       );
-      timelineCacheRef.current.set(sessionId, {
+      retireTimelineRead(sessionId);
+      timelineCache.set({
         version: 2,
         sessionId,
         timeline: current.timeline,
         descriptor,
         savedAt: Date.now(),
       });
-      return descriptor;
+      return true;
     };
     /**
      * A settings request's terminal (F018): a copy still waiting for a socket
@@ -10216,7 +10597,8 @@ export function useAssistant({
         const sessionId = stateRef.current.session?.sessionId;
         if (!sessionId) return;
         const key = lazyBlockCacheKey(sessionId, entryId, blockIndex, kind);
-        if (lazyBlockCacheRef.current.has(key)) {
+        const cached = lazyBlockCache.get(key);
+        if (cached) {
           dispatch({
             kind: "server",
             msg: {
@@ -10225,13 +10607,13 @@ export function useAssistant({
               entryId,
               blockIndex,
               kind,
-              content: lazyBlockCacheRef.current.get(key),
+              content: cached.content,
             },
           });
           return;
         }
         if (pendingLazyBlockLoadsRef.current.has(key)) return;
-        if (unavailableLazyBlocksRef.current.has(key)) return;
+        if (failedLazyBlockLoadsRef.current.has(key)) return;
         pendingLazyBlockLoadsRef.current.set(key, {
           sessionId,
           entryId,
@@ -10341,57 +10723,51 @@ export function useAssistant({
         void readTimelineCache(id);
       },
       loadSession: (id) => {
-        const generation = ++sessionLoadGenerationRef.current;
+        pendingSessionLoadRef.current = null;
         recordSessionLoadMark("request", id);
-        if (isolated) {
-          const descriptor = retainTimelineForReopen(id);
-          if (descriptor) {
-            send({ type: "loadSession", id, timelineCache: descriptor });
-            return;
-          }
-        }
-        const cached = timelineCacheRef.current.get(id);
-        if (cached) {
-          send({ type: "loadSession", id, timelineCache: cached.descriptor });
+        if (
+          (isolated && retainTimelineForReopen(id)) ||
+          timelineCache.has(id)
+        ) {
+          sendSessionLoad(id);
           return;
         }
-        // A tap on the row usually warmed this read already, so the promise is
-        // settled and the load leaves on the same task as the navigation.
-        void readTimelineCache(id).then((loaded) => {
-          if (
-            generation !== sessionLoadGenerationRef.current ||
-            (!isolated && sessionIdFromPathname(location.pathname) !== id)
-          )
+        const pending = { id };
+        pendingSessionLoadRef.current = pending;
+        void readTimelineCache(id).then(() => {
+          if (pendingSessionLoadRef.current !== pending) return;
+          pendingSessionLoadRef.current = null;
+          if (!isolated && sessionIdFromPathname(location.pathname) !== id)
             return;
-          send({
-            type: "loadSession",
-            id,
-            ...(loaded ? { timelineCache: loaded.descriptor } : {}),
-          });
+          sendSessionLoad(id);
         });
       },
       openPermanentAssistant: () => {
+        startupSessionIdRef.current = null;
+        pendingSessionLoadRef.current = null;
         const current = stateRef.current;
-        const descriptor =
+        const id =
           current.session?.agentType === "personal-assistant"
-            ? retainTimelineForReopen(current.session.sessionId)
+            ? current.session.sessionId
             : undefined;
-        if (descriptor)
-          send({ type: "openPermanentAssistant", timelineCache: descriptor });
-        else send({ type: "openPermanentAssistant" });
+        sendTimelineView(
+          { type: "openPermanentAssistant" },
+          id && retainTimelineForReopen(id) ? id : undefined,
+        );
       },
       releaseSessionView: (sessionId) => {
         // A panel's load can still be waiting on its cache read. Sent after this
         // it would reach the server as a new view, unreleased. The main
         // connection's release is about a session it left, and must not cancel
         // the load of the one it is going to.
-        if (isolated) sessionLoadGenerationRef.current += 1;
+        if (isolated) pendingSessionLoadRef.current = null;
+        if (startupSessionIdRef.current === sessionId)
+          startupSessionIdRef.current = null;
         send({ type: "releaseSessionView", sessionId });
       },
       loadArchivedSessions: () => dispatch({ kind: "archivedReadRequested" }),
       deleteSession: (id) => {
-        timelineCacheRef.current.delete(id);
-        void deleteSessionTimelineCache(id);
+        invalidateTimelineCache(id);
         forgetTranscriptScrollPosition(id);
         const requestId = trackMutation(
           { topic: "sessions", objectIds: [id] },
@@ -10408,8 +10784,7 @@ export function useAssistant({
           send({ type: "archiveSession", id, archived });
           return;
         }
-        timelineCacheRef.current.delete(id);
-        void deleteSessionTimelineCache(id);
+        invalidateTimelineCache(id);
         const requestId = trackMutation(
           { topic: "sessions", objectIds: [id] },
           resyncSessions,
@@ -11176,15 +11551,6 @@ export function useAssistant({
         dispatch({ kind: "initiativeDetailLoad", id });
         send(initiativeReadMessage(id, requestId, wish));
       },
-      retainInitiativeDetail: (id) => {
-        dispatch({ kind: "initiativeDetailPin", id, delta: 1 });
-        let held = true;
-        return () => {
-          if (!held) return;
-          held = false;
-          dispatch({ kind: "initiativeDetailPin", id, delta: -1 });
-        };
-      },
       setOpenInitiative: (id) => dispatch({ kind: "setOpenInitiative", id }),
       retryInitiatives: () => {
         if (!topicsRef.current.has("initiatives")) return;
@@ -11598,9 +11964,14 @@ export function useAssistant({
         dispatch({ kind: "clearWorkflowRunStart", requestId }),
     };
   }, [
+    invalidateTimelineCache,
     isolated,
+    lazyBlockCache,
     readTimelineCache,
     replicaTransport,
+    retireTimelineRead,
+    socket,
+    timelineCache,
     scheduleLiveBodySubscriptions,
   ]);
 

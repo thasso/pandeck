@@ -1,8 +1,9 @@
 import {
   normalizePullRequestGroupBy,
-  PULL_REQUEST_GROUP_IDS,
+  PULL_REQUEST_REASON_IDS,
+  normalizePullRequestShownReasons,
   type PullRequestGroupBy,
-  type PullRequestGroupId,
+  type PullRequestReasonFilterId,
 } from "../lib/pullRequestInbox.ts";
 import {
   normalizeProjectGroupBy,
@@ -171,8 +172,13 @@ export interface Prefs {
   pullRequestGroupBy: PullRequestGroupBy;
   /** Pull Requests list: the one project shown, or null for all. */
   pullRequestProjectFilter: string | null;
-  /** Pull Requests list: the reasons (strongest per row) shown. */
-  pullRequestReasonFilter: PullRequestGroupId[];
+  /**
+   * Pull Requests list: the reasons shown (a row stays when any of its
+   * reasons is shown). Replaces
+   * `pullRequestReasonFilter`, saved before Following existed and migrated
+   * once on read (`normalizePullRequestShownReasons`).
+   */
+  pullRequestShownReasons: PullRequestReasonFilterId[];
   /** Pull Requests list: leave drafts out. */
   pullRequestHideDrafts: boolean;
   /** Projects browser: how projects are grouped. */
@@ -267,9 +273,9 @@ const defaults: Prefs = {
   backlogViewMode: "normal",
   backlogProjectFilter: ALL_PROJECT_FILTER,
   attentionFilters: DEFAULT_ATTENTION_FILTERS,
-  pullRequestGroupBy: "reason",
+  pullRequestGroupBy: "turn",
   pullRequestProjectFilter: null,
-  pullRequestReasonFilter: [...PULL_REQUEST_GROUP_IDS],
+  pullRequestShownReasons: [...PULL_REQUEST_REASON_IDS],
   pullRequestHideDrafts: false,
   projectGroupBy: "hierarchy",
   projectFilterId: null,
@@ -302,6 +308,10 @@ export function normalizeStoredPrefs(parsed: Partial<Prefs>): Prefs {
     backlogView: normalizeBacklogView(known.backlogView),
     attentionFilters: normalizeAttentionFilters(known.attentionFilters),
     pullRequestGroupBy: normalizePullRequestGroupBy(known.pullRequestGroupBy),
+    pullRequestShownReasons: normalizePullRequestShownReasons(
+      known.pullRequestShownReasons,
+      (parsed as { pullRequestReasonFilter?: unknown }).pullRequestReasonFilter,
+    ),
     projectGroupBy: normalizeProjectGroupBy(known.projectGroupBy),
     ...(workflowRoleRuntimes !== undefined ? { workflowRoleRuntimes } : {}),
   };

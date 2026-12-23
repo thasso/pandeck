@@ -139,6 +139,7 @@ let recorded: Recorded;
 let createFails: string | undefined;
 /** Runs inside the pi model lookup: the last await before creation. */
 let duringPiLookup: (() => void) | undefined;
+let duringIdAllocation: (() => void) | undefined;
 let deliverFails = false;
 /** Hand each opening prompt to the REAL peer-prompt engine after recording it. */
 let realDelivery = false;
@@ -370,6 +371,7 @@ beforeEach(() => {
   deliverFails = false;
   realDelivery = false;
   duringPiLookup = undefined;
+  duringIdAllocation = undefined;
   beforeCreate = undefined;
   const standIn = (sessionId: string) =>
     ({ sessionId, setTitle() {}, rename() {} }) as never;
@@ -380,7 +382,11 @@ beforeEach(() => {
     standIn(`pi-session-${(counter += 1)}`),
   );
   setSessionSpawnDepsForTests({
-    newSessionId: () => `claude-session-${(counter += 1)}`,
+    newSessionId: () => {
+      const id = `claude-session-${(counter += 1)}`;
+      duringIdAllocation?.();
+      return id;
+    },
     findPiModel: async (_profile, provider, modelId) => {
       duringPiLookup?.();
       return { provider, id: modelId } as never;
@@ -2479,6 +2485,37 @@ test("mixed batches spend only counted slots and low-only batches bypass a full 
   expect(recorded.pi).toHaveLength(5);
 });
 
+test("an admitted Claude peer reaches creation without yielding after ID allocation", async () => {
+  approveRuntimes();
+  let yielded = false;
+  duringIdAllocation = () =>
+    queueMicrotask(() => {
+      yielded = true;
+    });
+  duringPiLookup = () => {
+    throw new Error("unexpected pi model lookup");
+  };
+  beforeCreate = async () => {
+    expect(yielded).toBe(false);
+  };
+
+  const [result] = await spawnApprovedPeers({
+    senderSessionId: SENDER,
+    rows: [{ ...row(), profileId: "pr_sonnet", compactionWindow: 150_000 }],
+  });
+
+  expect(yielded).toBe(true);
+  expect(result?.error).toBeUndefined();
+  expect(recorded.claude).toEqual([
+    expect.objectContaining({
+      id: result?.sessionId,
+      modelId: "sonnet",
+      credentialProfileId: accountFor("claude"),
+    }),
+  ]);
+  expect(recorded.windowsAtDelivery).toEqual([150_000]);
+});
+
 test.each(["disabled", "removed", "repointed", "account-disabled"])(
   "a runtime %s during the final pi lookup creates nothing",
   async (change) => {
@@ -2937,6 +2974,8 @@ test.each([
     const created = await prepared.create({
       worktree: null,
       evidence: { hasAttachments: false },
+      creating: () => undefined,
+      exists: () => undefined,
     });
     expect("live" in created).toBe(true);
     if ("live" in created)
@@ -3490,6 +3529,7 @@ test.each([
     expect(text).toContain("No session was started.");
     expect(text).toMatch(/nothing was created|Nothing was created/);
     expect(recorded.pi).toHaveLength(0);
+    expect(recorded.delivered).toHaveLength(0);
   },
 );
 

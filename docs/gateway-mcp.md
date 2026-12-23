@@ -218,9 +218,9 @@ All four examples use the server name `pandeck-gateway`, port 8795 and
 
 Every example also raises the harness's time limit to 300 s. The gateway answers
 each call in one JSON response, after the tool has finished, and allows a call
-up to 155 s (`confluence_download_attachment` may take 150 s); a file answer
-then has up to 120 s more to arrive. Most tools finish in seconds, but a client
-with a 60 s limit would cut off the slow ones.
+up to 155 s (`confluence_download_attachment` and `jira_download_attachment` may
+take 150 s); a file answer then has up to 120 s more to arrive. Most tools
+finish in seconds, but a client with a 60 s limit would cut off the slow ones.
 
 #### Claude Code
 
@@ -337,6 +337,7 @@ Any client works if it meets all of these:
 | Connection refused                                                | The relay is not running, or the port is wrong.                                     | Start the relay (`sudo systemctl start pandeck-relay` under NixOS; `systemctl status pandeck-relay` shows why it stopped) and check its `--port`. |
 | 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token. | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                                   |
 | 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.     | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex.       |
+| 403 `client_revoked`, or the relay exited with status 3           | The gateway revoked this machine's client certificate.                              | [Re-enroll the relay](deployment.md#gateway-client-units). Replacing the MCP token does not restore the machine identity.                         |
 | 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                    | Use a non-browser client.                                                                                                                         |
 | 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                          | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                           |
 | 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).        | Check the relay's log and the gateway's reachability, then retry.                                                                                 |

@@ -47,6 +47,9 @@ export const INSTANCE_OWNED_ENV_VARS = [
   // Optional override for THIS server's Claude SDK executable. Runtime assets
   // capture it before the scrub; a worktree server must choose its own CLI.
   "ASSISTANT_CLAUDE_CLI_BIN",
+  // Only THIS instance reports activity for the configured workspace app.
+  "ASSISTANT_CODER_AGENT_SOCKET",
+  "ASSISTANT_CODER_APP_SLUG",
   // THIS deployment's integration config (Nix `settings`). Inherited, it would
   // outrank a worktree server's own config/app.json and point it at
   // production's Atlassian site, Slack workspace and OAuth clients.

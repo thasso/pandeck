@@ -30,10 +30,22 @@ describe("timeline payload policy", () => {
     });
     const input = { date: "2026-07-06", render: true };
     expect(
-      completedToolCardOf("google_calendar_list_events", input, output, false),
+      completedToolCardOf(
+        "google_calendar_list_events",
+        input,
+        output,
+        false,
+        false,
+      ),
     ).toBe("googleWorkspace");
     expect(
-      completedToolCardOf("google_calendar_list_events", {}, output, false),
+      completedToolCardOf(
+        "google_calendar_list_events",
+        {},
+        output,
+        false,
+        false,
+      ),
     ).toBeNull();
     expect(
       lazyToolResultContent(toolResult(output), {

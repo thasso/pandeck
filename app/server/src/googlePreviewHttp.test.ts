@@ -154,7 +154,7 @@ async function clientRequest(
   } = {},
 ) {
   seedStaleGoogleCredential(options.enabled ?? true);
-  const call = vi.fn(
+  const call = vi.fn<RemoteToolPort["call"]>(
     options.call ??
       (async () => ({
         ok: true as const,

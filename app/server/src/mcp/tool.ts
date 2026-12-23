@@ -23,11 +23,76 @@ type ToolContentBlock =
  * has no answer. `details` is a structured copy for logs/programmatic clients
  * and rides MCP `_meta["pa/details"]`, never `structuredContent`; `terminate`
  * hints the agent to stop after the current tool batch (also `_meta`).
+ *
+ * `cardPayload` is serialized JSON for the web's rich card ONLY, never model
+ * context: the server takes it off the result before any harness sees it
+ * (`workers/appToolHost.ts`), joins it to the call's durable tool-result entry,
+ * and drops it above {@link TOOL_CARD_PAYLOAD_MAX_BYTES}. A route that cannot
+ * deliver it to a card (MCP, pi's direct adapter) drops it. Progress partials
+ * never carry one.
  */
 export interface ToolResult {
   content: ToolContentBlock[];
   details?: unknown;
   terminate?: boolean;
+  cardPayload?: string;
+}
+
+/** The largest card payload the server keeps, in UTF-8 bytes; a larger one is dropped. */
+export const TOOL_CARD_PAYLOAD_MAX_BYTES = 262_144;
+
+/**
+ * Payloads a harness holds at most while waiting for the result they belong to.
+ * A result reports its payload right after the call answers, so only calls
+ * running in parallel ever wait together; the cap bounds a call whose result
+ * never comes (a subagent's, an interrupted one's) until the turn ends.
+ */
+const PENDING_CARD_PAYLOAD_LIMIT = 32;
+
+/**
+ * One harness session's captured card payloads, keyed by tool-call id until the
+ * harness reports that call's result and takes its payload, once. Oldest go
+ * first past {@link PENDING_CARD_PAYLOAD_LIMIT}; the harness clears the rest at
+ * turn end and dispose.
+ */
+export class PendingCardPayloads {
+  private readonly byCall = new Map<string, string>();
+  private generation = 0;
+
+  /** Bind before executing: a result returning after cleanup must not refill the map. */
+  capture(toolCallId: string): (payload: string) => void {
+    const generation = this.generation;
+    return (payload) => {
+      if (this.generation === generation) this.put(toolCallId, payload);
+    };
+  }
+
+  private put(toolCallId: string, payload: string): void {
+    this.byCall.delete(toolCallId);
+    this.byCall.set(toolCallId, payload);
+    for (const oldest of this.byCall.keys()) {
+      if (this.byCall.size <= PENDING_CARD_PAYLOAD_LIMIT) break;
+      this.byCall.delete(oldest);
+    }
+  }
+
+  take(toolCallId: string): string | undefined {
+    const payload = this.byCall.get(toolCallId);
+    this.byCall.delete(toolCallId);
+    return payload;
+  }
+
+  clear(): void {
+    this.generation += 1;
+    this.byCall.clear();
+  }
+}
+
+/** A result or partial without its card payload: what a harness or MCP client may see. */
+export function withoutCardPayload(result: ToolResult): ToolResult {
+  if (!("cardPayload" in result)) return result;
+  const { cardPayload: _cardPayload, ...rest } = result;
+  return rest;
 }
 
 /** The narrow session-manager surface tools may use (pi- and claude-backed). */

@@ -737,3 +737,571 @@ it("sends a CI Watch's chosen target only, lowercased, and refuses a short SHA i
   const [sent] = changeWatch.mock.lastCall as unknown as [object];
   expect(Object.keys(sent)).not.toContain("sha");
 });
+
+it("sends a review Watch's exact fields from now only, refuses a link in place, and states the review rules", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "review");
+  expect(named("repo")).toBeNull();
+  expect(bySuffix("rv-start")).toBeNull();
+  expect(form.textContent).toContain("The pull request must be open.");
+  expect(form.textContent).toContain("other accounts");
+  expect(form.textContent).toContain("inline-only");
+  expect(form.textContent).toContain("for the earliest new review");
+  named("name")!.value = "Approved";
+  named("prompt")!.value = "Merge once approved.";
+  typeInto(
+    bySuffix<HTMLInputElement>("rv-repo")!,
+    "https://github.com/acme/web",
+  );
+  typeInto(bySuffix<HTMLInputElement>("rv-number")!, "7");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  const repo = bySuffix<HTMLInputElement>("rv-repo")!;
+  expect(repo.getAttribute("aria-invalid")).toBe("true");
+  typeInto(repo, " acme/web ");
+  select("rv-event", "approved");
+  expect(form.textContent).toContain("Prepare the next step once approved.");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubPullRequestReview",
+    name: "Approved",
+    repo: "acme/web",
+    number: 7,
+    event: "approved",
+    start: "now",
+    frequency: "once",
+    prompt: "Merge once approved.",
+  });
+});
+
+it("sends a discussion resolution Watch's parsed link fields from now only, with its own draft, refusing a GraphQL-unsafe number in place", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  // The reply form's draft stays its own.
+  select("source", "thread");
+  typeInto(
+    bySuffix<HTMLInputElement>("th-link")!,
+    "https://github.com/acme/web/pull/7#discussion_r90",
+  );
+  select("source", "resolution");
+  expect(named("repo")).toBeNull();
+  expect(bySuffix("th-link")).toBeNull();
+  const link = bySuffix<HTMLInputElement>("rs-link")!;
+  expect(link.value).toBe("");
+  expect(form.textContent).toContain("Original comment link");
+  expect(form.textContent).toContain("whoever resolved it");
+  expect(form.textContent).toContain("already resolved");
+  expect(form.textContent).toContain("seeing it reopened");
+  named("name")!.value = "Parser resolved";
+  named("prompt")!.value = "Continue.";
+  typeInto(link, "https://github.com/acme/web/pull/2147483648#discussion_r51");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(link.getAttribute("aria-invalid")).toBe("true");
+  expect(link.getAttribute("aria-describedby")).toMatch(
+    /rs-link-help .*rs-link-error$/,
+  );
+  typeInto(link, " https://github.com/acme/web/pull/7#discussion_r51 ");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubReviewThreadResolved",
+    name: "Parser resolved",
+    repo: "acme/web",
+    number: 7,
+    rootCommentId: 51,
+    start: "now",
+    frequency: "once",
+    prompt: "Continue.",
+  });
+  select("source", "thread");
+  expect(bySuffix<HTMLInputElement>("th-link")!.value).toBe(
+    "https://github.com/acme/web/pull/7#discussion_r90",
+  );
+});
+
+it("sends a pull request comment Watch only with an explicit filter, asks for a username only for one user and never sends a hidden one", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "comments");
+  const authors = bySuffix<HTMLSelectElement>("pc-authors")!;
+  expect(authors.value).toBe("");
+  expect(
+    [...authors.options].map((option) => [option.textContent, option.disabled]),
+  ).toEqual([
+    ["Choose…", true],
+    ["Everyone", false],
+    ["Bots", false],
+    ["One user", false],
+  ]);
+  expect(bySuffix("pc-login")).toBeNull();
+  expect(form.textContent).toContain("Whose comments count");
+  expect(form.textContent).toContain("never inline review comments");
+  expect(form.textContent).toContain("final check");
+  named("name")!.value = "Comments";
+  named("prompt")!.value = "Answer.";
+  typeInto(bySuffix<HTMLInputElement>("pc-repo")!, " acme/web ");
+  typeInto(bySuffix<HTMLInputElement>("pc-number")!, "7");
+  // No filter is assumed.
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(authors.getAttribute("aria-invalid")).toBe("true");
+
+  select("pc-authors", "user");
+  expect(form.textContent).toContain("a later rename still matches");
+  const login = bySuffix<HTMLInputElement>("pc-login")!;
+  typeInto(login, "@ada lovelace");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(login.getAttribute("aria-invalid")).toBe("true");
+  typeInto(login, "  @Ada-Lovelace ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubPullRequestComment",
+    name: "Comments",
+    repo: "acme/web",
+    number: 7,
+    authors: "user",
+    authorLogin: "Ada-Lovelace",
+    start: "now",
+    frequency: "once",
+    prompt: "Answer.",
+  });
+
+  // A username typed before switching to bots never travels hidden.
+  select("pc-authors", "bots");
+  expect(bySuffix("pc-login")).toBeNull();
+  expect(form.textContent).toContain("GitHub itself classifies as bots");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.not.objectContaining({ authorLogin: expect.anything() }),
+  );
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubPullRequestComment",
+      authors: "bots",
+    }),
+  );
+  select("pc-authors", "all");
+  expect(form.textContent).toContain("your own included");
+});
+
+it("sends an issue Watch closed from now by default, offers an already closed issue only for Closed and keeps its own draft", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return element;
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "issue")?.textContent,
+  ).toBe("GitHub issue closed or reopened");
+  select("source", "github");
+  named("repo")!.value = "acme/pr";
+  select("source", "issue");
+  const event = bySuffix<HTMLSelectElement>("is-event")!;
+  const start = () => bySuffix<HTMLSelectElement>("is-start")!;
+  expect(event.value).toBe("closed");
+  expect(
+    [...event.options].map((option) => [option.value, option.textContent]),
+  ).toEqual([
+    ["closed", "Closed"],
+    ["reopened", "Reopened"],
+  ]);
+  expect(start().value).toBe("now");
+  expect(
+    [...start().options].map((option) => [option.value, option.textContent]),
+  ).toEqual([
+    ["now", "Changes from now"],
+    ["includeCurrent", "Include an issue already closed"],
+  ]);
+  expect(form.textContent).toContain("about every five minutes");
+  expect(form.textContent).toContain("Comments on the issue never count");
+  expect(form.textContent).toContain("An issue, not a pull request");
+  named("name")!.value = "Issue closed";
+  named("prompt")!.value = "Ship the fix notes.";
+  const repo = bySuffix<HTMLInputElement>("is-repo")!;
+  const number = bySuffix<HTMLInputElement>("is-number")!;
+  // The pull request draft never leaks into the issue's.
+  expect(repo.value).toBe("");
+  typeInto(repo, "https://github.com/acme/web/issues/7");
+  typeInto(number, "26242");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(repo.getAttribute("aria-invalid")).toBe("true");
+  typeInto(repo, " acme/web ");
+  typeInto(number, "#26242");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(number.getAttribute("aria-invalid")).toBe("true");
+  expect(repo.getAttribute("aria-invalid")).not.toBe("true");
+  typeInto(number, " 26242 ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubIssueState",
+    name: "Issue closed",
+    repo: "acme/web",
+    number: 26_242,
+    event: "closed",
+    start: "now",
+    frequency: "once",
+    prompt: "Ship the fix notes.",
+  });
+
+  select("is-start", "includeCurrent");
+  expect(form.textContent).toContain("If the issue is already closed");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ event: "closed", start: "includeCurrent" }),
+  );
+  // A reopen can't include the current state: the option goes and the start
+  // falls back to changes from now.
+  select("is-event", "reopened");
+  expect(start().value).toBe("now");
+  expect([...start().options].map((option) => option.value)).toEqual(["now"]);
+  expect(form.textContent).toContain("after a check saw it closed");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubIssueState",
+      event: "reopened",
+      start: "now",
+    }),
+  );
+  // Each source keeps its own draft.
+  select("source", "github");
+  expect(named("repo")!.value).toBe("acme/pr");
+  select("source", "issue");
+  expect(bySuffix<HTMLInputElement>("is-repo")!.value).toBe(" acme/web ");
+  expect(bySuffix<HTMLSelectElement>("is-event")!.value).toBe("reopened");
+});
+
+it("sends an issue comment Watch with an explicit filter from now only, explains closed issues and self-replies, and keeps its own draft apart from pull request comments", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "issueComments")
+      ?.textContent,
+  ).toBe("GitHub issue comments");
+  select("source", "comments");
+  typeInto(bySuffix<HTMLInputElement>("pc-repo")!, "acme/pr");
+  select("source", "issueComments");
+  expect(bySuffix("pc-repo")).toBeNull();
+  const repo = bySuffix<HTMLInputElement>("ic-repo")!;
+  const number = bySuffix<HTMLInputElement>("ic-number")!;
+  // The pull request comment draft never leaks into the issue's.
+  expect(repo.value).toBe("");
+  const authors = bySuffix<HTMLSelectElement>("ic-authors")!;
+  expect(authors.value).toBe("");
+  expect(
+    [...authors.options].map((option) => [option.textContent, option.disabled]),
+  ).toEqual([
+    ["Choose…", true],
+    ["Everyone", false],
+    ["Bots", false],
+    ["One user", false],
+  ]);
+  expect(form.textContent).toContain("open or closed, not a pull request");
+  expect(form.textContent).toContain("A closed issue stays watched");
+  for (const rule of [
+    "Only new comments by the chosen authors count",
+    "shows more than 1,000 comments",
+    "at most 1,000 comments over its life",
+    "deleted ones included",
+  ])
+    expect(form.textContent).toContain(rule);
+  expect(form.textContent).not.toContain("Every comment on the issue");
+  expect(form.textContent).toContain("closing or reopening it never matches");
+  expect(form.textContent).toContain("closed issue or not");
+  expect(form.textContent).not.toContain("final check");
+  named("name")!.value = "Maintainer reply";
+  named("prompt")!.value = "Answer.";
+  typeInto(repo, " acme/web ");
+  typeInto(number, "#26242");
+  select("ic-authors", "all");
+  expect(form.textContent).toContain("your own included");
+  expect(form.textContent).toContain("Continuous Watch match again");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(number.getAttribute("aria-invalid")).toBe("true");
+  typeInto(number, " 26242 ");
+  select("ic-authors", "user");
+  const login = bySuffix<HTMLInputElement>("ic-login")!;
+  typeInto(login, "  @Ada-Lovelace ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubIssueComment",
+    name: "Maintainer reply",
+    repo: "acme/web",
+    number: 26_242,
+    authors: "user",
+    authorLogin: "Ada-Lovelace",
+    start: "now",
+    frequency: "once",
+    prompt: "Answer.",
+  });
+  // A username typed before switching to bots never travels hidden.
+  select("ic-authors", "bots");
+  expect(bySuffix("ic-login")).toBeNull();
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.not.objectContaining({ authorLogin: expect.anything() }),
+  );
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ source: "githubIssueComment", authors: "bots" }),
+  );
+  // Each source keeps its own draft.
+  select("source", "comments");
+  expect(bySuffix<HTMLInputElement>("pc-repo")!.value).toBe("acme/pr");
+  select("source", "issueComments");
+  expect(bySuffix<HTMLInputElement>("ic-repo")!.value).toBe(" acme/web ");
+});
+
+it("sends a discussion Watch's parsed link fields from now only, refuses another link in place, and states the reply rules", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "thread");
+  expect(named("repo")).toBeNull();
+  expect(bySuffix("rv-event")).toBeNull();
+  expect(form.textContent).toContain("Original comment link");
+  expect(form.textContent).toContain("not a reply");
+  expect(form.textContent).toContain("other accounts");
+  expect(form.textContent).toContain("for the earliest new reply");
+  named("name")!.value = "Parser replies";
+  named("prompt")!.value = "Answer the reviewer.";
+  const link = bySuffix<HTMLInputElement>("th-link")!;
+  typeInto(link, "https://github.com/acme/web/pull/7");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(link.getAttribute("aria-invalid")).toBe("true");
+  expect(link.getAttribute("aria-describedby")).toMatch(
+    /th-link-help .*th-link-error$/,
+  );
+  typeInto(link, " https://github.com/acme/web/pull/7#discussion_r51 ");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubReviewThreadReply",
+    name: "Parser replies",
+    repo: "acme/web",
+    number: 7,
+    rootCommentId: 51,
+    start: "now",
+    frequency: "once",
+    prompt: "Answer the reviewer.",
+  });
+});
+
+it("sends a review request Watch for Me by default, explains the immediate wake, team visibility and limits before creating, and keeps its own draft", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "requests")
+      ?.textContent,
+  ).toBe("GitHub review requests");
+  select("source", "issueComments");
+  typeInto(bySuffix<HTMLInputElement>("ic-repo")!, "acme/issues");
+  select("source", "requests");
+  const repo = bySuffix<HTMLInputElement>("rr-repo")!;
+  expect(repo.value).toBe("");
+  const recipient = bySuffix<HTMLSelectElement>("rr-recipient")!;
+  expect(recipient.value).toBe("me");
+  expect([...recipient.options].map((option) => option.textContent)).toEqual([
+    "Me",
+    "My teams",
+    "Me and my teams",
+  ]);
+  for (const rule of [
+    "drafts included",
+    "already pending count as soon as the Watch is created",
+    "wake the session right away",
+    "more than 1,000 open pull requests",
+    "at most 1,000 requests",
+  ])
+    expect(form.textContent).toContain(rule);
+  expect(form.textContent).toContain("lowest-numbered pull request");
+  named("name")!.value = "Review queue";
+  named("prompt")!.value = "Review.";
+  typeInto(repo, "https://github.com/acme/web");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(repo.getAttribute("aria-invalid")).toBe("true");
+  typeInto(repo, " acme/web ");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubReviewRequest",
+    name: "Review queue",
+    repo: "acme/web",
+    recipient: "me",
+    start: "includeCurrent",
+    frequency: "once",
+    prompt: "Review.",
+  });
+  select("rr-recipient", "both");
+  for (const rule of [
+    "visibly belong",
+    "at most 99",
+    "fail instead of counting fewer requests",
+    "choosing Me works instead",
+  ])
+    expect(form.textContent).toContain(rule);
+  select("rr-recipient", "teams");
+  expect(form.textContent).toContain("visibly belong");
+  expect(form.textContent).toContain("at most 99");
+  expect(form.textContent).toContain("choosing Me works instead");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubReviewRequest",
+      recipient: "teams",
+    }),
+  );
+  // Each source keeps its own draft.
+  select("source", "issueComments");
+  expect(bySuffix<HTMLInputElement>("ic-repo")!.value).toBe("acme/issues");
+  select("source", "requests");
+  expect(bySuffix<HTMLInputElement>("rr-repo")!.value).toBe(" acme/web ");
+  expect(bySuffix<HTMLSelectElement>("rr-recipient")!.value).toBe("teams");
+});

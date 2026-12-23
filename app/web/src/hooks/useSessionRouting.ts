@@ -49,6 +49,7 @@ import {
  *                          a member Task for the object panel
  *   /pull-requests       → Pull Requests section index (a real surface)
  *   /pull-requests/:projectId/:provider/:repositoryKey/:number → one PR
+ *   /pull-requests/cleanup/:id → one spawned checkout's cleanup report
  *   /knowledge           → the Knowledge Base folder (files)
  *   /schedules           → every Schedule, Active or Done (a real page)
  *   /schedules/:id       → one Schedule's detail
@@ -86,8 +87,8 @@ export type Route =
   | { name: "tasks"; id?: string }
   | { name: "projects"; id?: string }
   /**
-   * Initiatives browse in a group at the top of the Projects section, since
-   * they sit above Projects (`docs/initiatives.md`). The index is a real page.
+   * Initiative detail and index are pages of their own (`docs/initiatives.md`).
+   * Both select Projects in the sidebar.
    */
   | { name: "initiatives"; id?: string }
   /**
@@ -111,6 +112,7 @@ export type Route =
    */
   | {
       name: "pullRequests";
+      cleanupId?: string;
       projectId?: string;
       provider?: GitHostingProviderKind;
       repositoryKey?: string;
@@ -209,6 +211,10 @@ export function pullRequestPath(target?: {
     String(target.number),
   ];
   return `${PULL_REQUESTS_PATH}/${segments.join("/")}`;
+}
+
+export function worktreeCleanupPath(id: string): string {
+  return `${PULL_REQUESTS_PATH}/cleanup/${encodeURIComponent(id)}`;
 }
 
 /** The Knowledge Base folder. */
@@ -349,6 +355,23 @@ export function parseRoute(pathAndSearch: string): Route {
   }
   if (pathname === PULL_REQUESTS_PATH || pathname === `${PULL_REQUESTS_PATH}/`)
     return { name: "pullRequests" };
+  const cleanup = pathname.match(
+    /^\/pull-requests\/cleanup\/([^/]{1,384})\/?$/,
+  );
+  if (cleanup?.[1]) {
+    try {
+      const cleanupId = decodeURIComponent(cleanup[1]);
+      if (
+        cleanupId.length <= 128 &&
+        !cleanupId.includes("/") &&
+        !cleanupId.includes(String.fromCharCode(0))
+      )
+        return { name: "pullRequests", cleanupId };
+    } catch {
+      // A malformed checkout id must never reach another detail route.
+    }
+    return { name: "pullRequests" };
+  }
   const pullRequestDetail = pathname.match(
     /^\/pull-requests\/([^/]+)\/([^/]+)\/([^/]+)\/(\d+)\/?$/,
   );
@@ -481,7 +504,7 @@ export function isSectionIndexRoute(route: Route): boolean {
     case "schedules":
       return !route.id;
     case "pullRequests":
-      return route.number === undefined;
+      return route.number === undefined && route.cleanupId === undefined;
     case "worktrees":
       // `/worktrees/:id/...` is the only worktree route left, and it is always
       // an object screen.
@@ -510,6 +533,8 @@ function routeKey(route: Route): string {
     return route.id ? `schedules:${route.id}` : "schedules";
   if (route.name === "watches")
     return route.id ? `watches:${route.id}` : "watches";
+  if (route.name === "pullRequests" && route.cleanupId !== undefined)
+    return `worktreeCleanup:${route.cleanupId}`;
   if (route.name === "pullRequests")
     return route.number === undefined
       ? "pullRequests"

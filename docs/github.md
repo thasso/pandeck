@@ -233,7 +233,138 @@ route. A GitHub CI Watch ([GitHub CI outcome](watches.md#github-ci-outcome))
 sends only these: `GET /user`, the pull request read when it follows one, and
 that check-runs and status pair. **Watch the resulting build**
 ([Watches](watches.md#watch-the-resulting-build)) reads the merged pull request
-once while creating its Watch, never while polling the pinned commit.
+once while creating its Watch, never while polling the pinned commit. A GitHub
+review Watch
+([GitHub pull request reviews](watches.md#github-pull-request-reviews)) sends
+`GET /user`, the pull request read and the review list
+([Review evidence reads](pull-requests.md#review-evidence-reads)) on the same
+lane, through the `pulls/{number}/reviews` route the edge already allows; it
+adds no route. A pull request's inline review comment list
+([Review comment evidence reads](pull-requests.md#review-comment-evidence-reads))
+is read the same way on the same lane, through `pulls/{number}/comments`, the
+edge's one entry added for it (`pulls.reviewComments`); an edge without that
+entry refuses it and the read fails as unsupported, with no fallback to the
+local token. A GitHub review discussion Watch
+([GitHub review discussion replies](watches.md#github-review-discussion-replies))
+reads only that list, `GET /user` and the pull request on the same lane: one
+list per pull request group, shared across the discussions it follows. Its
+create and delivery need no other route, and it never writes to GitHub. The
+review discussion resolution reads
+([Review discussion resolution reads](pull-requests.md#review-discussion-resolution-reads))
+use the same lane and routes the edge already allows: the original-comment
+lookup as a `graphql.query` repository read and the state as the exact
+`graphql.reviewThread` document. They add no route, gateway policy or forwarded
+header. A discussion resolution Watch
+([GitHub review discussion resolution](watches.md#github-review-discussion-resolution))
+reads only these, `GET /user` and the pull request, and never writes to GitHub.
+The general comment reads
+([General comment evidence reads](pull-requests.md#general-comment-evidence-reads))
+use the same lane: the comment list as a `graphql.query` repository read, and
+the username lookup as the exact `graphql.watchUser` document, the edge's one
+entry added for them. An edge without that entry refuses the lookup, which fails
+as unsupported with no fallback to the local token; the comment list still works
+there. A pull request comment Watch
+([GitHub pull request comments](watches.md#github-pull-request-comments)) reads
+only these, `GET /user` and the pull request, looks a username up only while it
+is proposed and created, and never writes to GitHub. The issue state read
+(`githubIssueState` in `gitHosting.ts`) uses the same lane as one
+`graphql.query` repository read: `repository { issueOrPullRequest }` by number,
+asking only the type, node ID, number, state and repository. It adds no route,
+gateway policy or forwarded header. A number that names a pull request is
+refused from the type alone, never read as one. An issue Watch
+([GitHub issue state](watches.md#github-issue-state)) reads only this and
+`GET /user`, and never writes to GitHub. The issue comment read
+(`githubIssueComments` in `gitHosting.ts`) is one more `graphql.query`
+repository read on the same lane: the same `issueOrPullRequest` by number and
+issue proof fields, plus `comments(first:100, after:…)` asking per comment only
+its numeric ID, creation time and author type, and a User's numeric account ID.
+No text, title, login, URL or timeline. It reads by the validated number and the
+issue's exact node ID from an earlier proof, at most ten pages of 100, and
+counts only a whole list: every page must prove that same open or closed issue
+node, with one total, exact page lengths, fresh cursors and unique IDs. More
+than 1,000 comments are refused on the first page; a pull request number, a
+moved issue, another node or any answer with GraphQL errors, partial data
+included, proves nothing. Only GitHub's `Bot` type is a bot; a missing author or
+another actor type is neither a User nor a Bot. The first page's proven state is
+handed to the caller once, so one list can also serve an issue state check; a
+later page's failure does not take it back. A username lookup for an issue uses
+the issue a setup read proved, through the same `graphql.watchUser` document. It
+adds no route, gateway policy or forwarded header, and never writes to GitHub.
+An issue comment Watch
+([GitHub issue comments](watches.md#github-issue-comments)) reads only these,
+`GET /user` and the issue state read, looks a username up only while it is
+proposed and created, and never writes to GitHub.
+
+The review request reads (`githubReviewRequestEvidence.ts`, sent by
+`gitHosting.ts`, guarded by `reviewRequestRepository`, `reviewRequests` and
+`teamMembership` in `watches/watchGithub.ts`) serve only the review request
+Watch ([GitHub review requests](watches.md#github-review-requests)): its
+proposal reads the repository preview, its creation, execution and checks the
+scan and, for My teams or both, the team read. They use the same lane and routes
+the edge already allows, and add no route, scope, gateway policy or forwarded
+header:
+
+- The repository preview is one `graphql.query` repository read asking only the
+  repository's node ID and `nameWithOwner`. It lists no pull request and reads
+  no team.
+- The scan is a `graphql.query` repository read of open pull requests, drafts
+  included, oldest first: `pullRequests(states:[OPEN], first:100, after:…)`. Per
+  pull request it asks only the node ID, number, state and
+  `reviewRequests(first:100)`. Per request it asks only the request's node ID,
+  the reviewer's type and a User's or Team's numeric `databaseId`. No title,
+  author, body, URL, login, slug, review or search. Its Team field needs
+  `read:org`, so a page asks it only while a My teams or both Watch still needs
+  it, checked again at the page's send; a Me scan never does
+  (`GITHUB_REVIEW_REQUESTS_DIRECT`, the same document without
+  `... on Team{databaseId}`).
+- Unlike the Pull Requests inventory (`githubTeamScope.ts`), the scan never
+  remembers a refusal and never reads teams from a cached or best-effort answer.
+  Only a whole `200` whose every error is a complete `read:org` refusal, without
+  data or a rate limit, counts as GitHub refusing the Team field, after the
+  account, cancellation and throttle checks. Its content is dropped. Team
+  Watches fail with a fixed text offering Me, and the same page is asked once
+  more without the Team field only while a Me Watch still needs it. Any other
+  error answer fails as before, with no second send.
+- Every page must name the requested repository, ignoring ASCII case, with one
+  node ID. With a pin, that must be the pinned node. The first page proves the
+  repository before any continuation is asked for.
+- At most ten pages of 100. Only a whole scan counts: one total, exact page
+  lengths, fresh cursors, literal `OPEN`, distinct pull request node IDs and
+  numbers, distinct request node IDs, and every inner list complete on its page
+  with no next page. Over 1,000 open pull requests are refused on the first
+  page. A pull request with more than 100 requests is refused when it is seen.
+  An answer with GraphQL errors, partial data included, proves nothing. An empty
+  repository is a whole, empty scan.
+- A requested reviewer is a User or a Team by type and positive numeric ID,
+  never by login, slug or a bare number, so user 7 and team 7 differ. GitHub's
+  `Bot` and `Mannequin` never match. A page without the Team field knows a
+  `Team` only by its type, as a reviewer that is not the viewer. An explicit
+  null reviewer on an otherwise whole answer is unidentified: never a match,
+  never proof of absence, and on a page with the Team field it ends that scan's
+  use for team choices. A missing reviewer, another type, a missing or
+  unselected ID refuses the scan. Only a scan read with the Team field on every
+  page and no unidentified reviewer can match My teams or both, even when it is
+  empty.
+- Team membership is one `user.teams` page, `GET /user/teams?per_page=100`, on
+  the same lane and proven account. It counts only as a complete array of fewer
+  than 100 distinct positive numeric team IDs. A next page in any form, or 100
+  rows or more, is refused because the edge allows no second page. Zero rows is
+  an empty visible membership. Only visible memberships count, never inferred
+  parent teams. The result is opaque: it answers whether one team ID is visible
+  and holds no names, slugs or records. It is never cached beyond the client's
+  ordinary same-account ETag revalidation. It is separate from the pull-request
+  view's 15-minute slug cache ([Pull requests](pull-requests.md)), which never
+  serves it.
+- A choice of Me needs only the viewer's proven numeric account ID, never the
+  team read. One batch shares the team read among checks on the same proof (lane
+  and account), never across batches or accounts. It leaves, and is retried
+  after a busy answer, only while at least one waiting check is still current
+  and wanted. Refusals carry fixed texts. A team read GitHub denies, one that
+  isn't a usable list, and one with 100 rows or more each have their own text
+  telling the user to choose Me; a throttle, a dropped connection or another
+  transport failure keeps the ordinary retry text and never suggests Me.
+
+They never write to GitHub.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
@@ -338,9 +469,15 @@ classic token form with them preselected:
 | `read:packages` | Pulling private GHCR images and private packages through the package proxy. The connection test reports whether the token has it.                                                                                                                                                                                        |
 | `notifications` | Reading the user's notification inbox (`github_list_notifications`) and the signals built on it.                                                                                                                                                                                                                         |
 
-Nothing needs `read:org`, `admin:org`, `user`, `delete_repo` or any
-`write:packages`/`delete:packages` scope. Team review requests are read through
-REST `/user/teams`, which `repo` covers (`pull-requests.md`).
+Nothing needs `admin:org`, `user`, `delete_repo` or any
+`write:packages`/`delete:packages` scope. `read:org` is optional: GitHub serves
+no field of a requested reviewer TEAM (not even its name) without it, so a token
+lacking it still lists every pull request, but review requests to your teams are
+unknown, and the Pull Requests view says so (`pull-requests.md`, "Team review
+requests"). A review request Watch for Me works without it; one for My teams or
+both fails with a text offering Me
+([GitHub review requests](watches.md#github-review-requests)). Your team
+membership itself is read through REST `/user/teams`, which `repo` covers.
 
 The link preselects the scopes; it grants nothing. The user can uncheck one
 whose features they will not use, and should set an expiration. A token for an

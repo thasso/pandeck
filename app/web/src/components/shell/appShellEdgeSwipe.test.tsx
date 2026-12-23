@@ -3,7 +3,7 @@ import { act, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AppShell, type ShellPanel } from "./AppShell.tsx";
+import { AppShell, type ShellEdgeSwipe, type ShellPanel } from "./AppShell.tsx";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -67,8 +67,8 @@ const FRAME_MS = 16;
 /** px per frame: a deliberate pull, well under the flick threshold. */
 const DRAG_STEP_PX = 8;
 
-const leftPanel = (): ShellPanel => ({
-  open: false,
+const leftPanel = (open = false): ShellPanel => ({
+  open,
   width: 280,
   minWidth: 200,
   onResize: () => {},
@@ -77,16 +77,22 @@ const leftPanel = (): ShellPanel => ({
   content: <div data-testid="browser">Browser</div>,
 });
 
+/** Back armed and landing on the browser screen, the shape most tests need. */
+function backTo(onNavigate: () => void, revealsLeft = true): ShellEdgeSwipe {
+  return { back: { onNavigate, revealsLeft } };
+}
+
 function renderShell(
-  edgeBack: { enabled: boolean; onBack: () => void },
+  edgeSwipe: ShellEdgeSwipe,
   stacked?: ReactNode,
+  { browserScreen = false } = {},
 ) {
   container ??= document.createElement("div");
   if (!container.isConnected) document.body.append(container);
   root ??= createRoot(container);
   act(() => {
     root!.render(
-      <AppShell mobile left={leftPanel()} edgeBack={edgeBack}>
+      <AppShell mobile left={leftPanel(browserScreen)} edgeSwipe={edgeSwipe}>
         <main data-testid="screen">Object screen</main>
         {stacked}
       </AppShell>,
@@ -188,6 +194,13 @@ function dragPath(
   return { prevented };
 }
 
+/** The plain layer under a screen whose destination the shell cannot draw. */
+function backdrop(): HTMLElement | null {
+  return document.body.querySelector<HTMLElement>(
+    "[data-testid='edge-swipe-backdrop']",
+  );
+}
+
 /** The destination mounted under the leaving screen, if the gesture is up. */
 function destination(): HTMLElement | null {
   return document.body
@@ -195,10 +208,10 @@ function destination(): HTMLElement | null {
     .item(0);
 }
 
-describe("AppShell edge-swipe back", () => {
+describe("AppShell edge-swipe history", () => {
   it("navigates once the screen has finished leaving, not before", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) });
+    renderShell(backTo(() => (backs += 1)));
 
     drag(500);
     // The gesture committed, but the screen is still running out: navigating
@@ -222,7 +235,7 @@ describe("AppShell edge-swipe back", () => {
       finishNavigation = resolve;
     });
     const asyncBack = (() => navigation) as () => void;
-    renderShell({ enabled: true, onBack: asyncBack });
+    renderShell(backTo(asyncBack));
 
     drag(500);
     act(() => {
@@ -239,7 +252,7 @@ describe("AppShell edge-swipe back", () => {
 
   it("springs home without navigating when the pull is short", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) });
+    renderShell(backTo(() => (backs += 1)));
 
     drag(120);
     expect(shellFrame().style.transform).toContain("0px");
@@ -253,7 +266,7 @@ describe("AppShell edge-swipe back", () => {
 
   it("keeps a pull that arcs downward, and stops the page scrolling under it", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) });
+    renderShell(backTo(() => (backs += 1)));
 
     // Rightward first, then a thumb's arc down the screen: past the vertical
     // yield, and far past it by the end. Once the first move has claimed the
@@ -274,7 +287,7 @@ describe("AppShell edge-swipe back", () => {
 
   it("leaves a scroll from the edge to the scroller", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) });
+    renderShell(backTo(() => (backs += 1)));
 
     // A touch in the strip that goes straight down is a scroll, and the page
     // has to keep it: nothing here is ever prevented.
@@ -293,7 +306,7 @@ describe("AppShell edge-swipe back", () => {
   });
 
   it("mounts the destination only while a gesture is in flight", () => {
-    renderShell({ enabled: true, onBack: () => {} });
+    renderShell(backTo(() => {}));
     expect(destination()).toBeNull();
     drag(120);
     act(() => {
@@ -305,7 +318,7 @@ describe("AppShell edge-swipe back", () => {
   it("frames the destination with the same macOS title-bar strip as the leaving screen", () => {
     document.documentElement.setAttribute("data-native-shell", "macos");
     try {
-      renderShell({ enabled: true, onBack: () => {} });
+      renderShell(backTo(() => {}));
       drag(500);
       // Without it the destination would step up 36px the frame the route lands.
       const layers = [
@@ -324,7 +337,7 @@ describe("AppShell edge-swipe back", () => {
 
   it("ignores a pull that starts away from the edge", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) });
+    renderShell(backTo(() => (backs += 1)));
 
     drag(700, { from: 200 });
     act(() => {
@@ -334,22 +347,20 @@ describe("AppShell edge-swipe back", () => {
     expect(shellFrame().style.transform).toBe("");
   });
 
-  it("stays asleep where the host does not own the edge", () => {
-    let backs = 0;
-    renderShell({ enabled: false, onBack: () => (backs += 1) });
+  it("stays asleep where the host arms neither edge", () => {
+    renderShell({});
 
     drag(500);
     act(() => {
       vi.advanceTimersByTime(250);
     });
-    expect(backs).toBe(0);
     expect(shellFrame().style.transform).toBe("");
   });
 
   it("does not navigate out from under a portaled modal", () => {
     let backs = 0;
     renderShell(
-      { enabled: true, onBack: () => (backs += 1) },
+      backTo(() => (backs += 1)),
       <PortaledModal />,
     );
 
@@ -365,7 +376,10 @@ describe("AppShell edge-swipe back", () => {
 
   it("does not navigate out from under an in-tree fixed layer", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) }, <InlineModal />);
+    renderShell(
+      backTo(() => (backs += 1)),
+      <InlineModal />,
+    );
 
     // This one IS in the shell's DOM, so the listeners see it: what refuses the
     // gesture is the layer being fixed over the screen rather than part of it.
@@ -379,7 +393,10 @@ describe("AppShell edge-swipe back", () => {
 
   it("still runs for a touch on ordinary screen content", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) }, <InlineModal />);
+    renderShell(
+      backTo(() => (backs += 1)),
+      <InlineModal />,
+    );
 
     // The guard is about what the finger LANDED on, not about a layer existing
     // somewhere: content under no fixed layer still drags.
@@ -395,7 +412,7 @@ describe("AppShell edge-swipe back", () => {
 
   it("ignores a mouse drag: this is a touch gesture", () => {
     let backs = 0;
-    renderShell({ enabled: true, onBack: () => (backs += 1) });
+    renderShell(backTo(() => (backs += 1)));
 
     const host = shellFrame();
     act(() => {
@@ -413,5 +430,95 @@ describe("AppShell edge-swipe back", () => {
       vi.advanceTimersByTime(250);
     });
     expect(backs).toBe(0);
+  });
+  it("pulls Forward from the trailing edge, sliding the screen the other way", () => {
+    let forwards = 0;
+    let backs = 0;
+    renderShell({
+      back: {
+        onNavigate: () => {
+          backs += 1;
+        },
+        revealsLeft: true,
+      },
+      forward: {
+        onNavigate: () => {
+          forwards += 1;
+        },
+      },
+    });
+
+    drag(500, { from: 1018 });
+    expect(shellFrame().style.transform).toContain("-1024px");
+    // Forward has no page the shell can draw: a plain backdrop, never the browser.
+    expect(destination()).toBeNull();
+    expect(backdrop()).not.toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(forwards).toBe(1);
+    expect(backs).toBe(0);
+    expect(shellFrame().style.transform).toBe("");
+  });
+
+  it("leaves the trailing edge alone while Forward has nowhere to go", () => {
+    let backs = 0;
+    renderShell(backTo(() => (backs += 1)));
+
+    const { prevented } = dragPath(
+      [
+        [1000, 400],
+        [900, 400],
+        [600, 400],
+      ],
+      { from: 1018 },
+    );
+    // Not claimed: a row swipe starting there keeps the touch.
+    expect(prevented).toEqual([false, false, false]);
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(backs).toBe(0);
+    expect(shellFrame().style.transform).toBe("");
+  });
+
+  it("draws a plain backdrop when Back does not land on the browser screen", () => {
+    let backs = 0;
+    renderShell(backTo(() => (backs += 1), false));
+
+    drag(500);
+    expect(destination()).toBeNull();
+    expect(backdrop()).not.toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(backs).toBe(1);
+    expect(backdrop()).toBeNull();
+  });
+
+  it("runs on the browser screen: the left panel as a screen is not stacked over one", () => {
+    let forwards = 0;
+    renderShell(
+      {
+        forward: {
+          onNavigate: () => {
+            forwards += 1;
+          },
+        },
+      },
+      undefined,
+      { browserScreen: true },
+    );
+    const browser = () =>
+      document.body.querySelector<HTMLElement>("[data-testid='browser']")!;
+
+    const { prevented } = drag(500, { from: 1018, on: browser });
+    // Claimed from the list's scroller like any other screen's.
+    expect(prevented.every(Boolean)).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(forwards).toBe(1);
   });
 });

@@ -107,6 +107,7 @@ import {
   pushAnswerOrigins,
   type PushAnswerOrigin,
 } from "./test/pushAnswerOrigin.ts";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 
 // V5's providers read a configured GitHub; the real settings stay untouched.
 vi.mock("./githubSettings.ts", async (importActual) => {
@@ -390,9 +391,7 @@ async function setUp(
       }),
     ]);
   }
-  // A short path: a socket path is bounded (108 bytes), and the sealing
-  // vault listens on it.
-  const controlDir = mkdtempSync(join(tmpdir(), "vc-"));
+  const controlDir = makeShortSocketDir();
   open.push({
     close: () => rmSync(controlDir, { recursive: true, force: true }),
   });
@@ -605,7 +604,7 @@ async function setUp(
   const relayLines: string[] = [];
   const relayDirs: string[] = [];
   const enroll = async () => {
-    const relayDir = mkdtempSync(join(tmpdir(), "relay-push-"));
+    const relayDir = makeShortSocketDir();
     open.push({
       close: () => rmSync(relayDir, { recursive: true, force: true }),
     });
@@ -709,6 +708,12 @@ async function setUp(
             `\tsslCAInfo = ${caFile}`,
           ]
         : []),
+      // The redaction scan reads every file in the fixture repos after the
+      // test. Don't let a background git job add or remove a maintenance lock.
+      "[maintenance]",
+      "\tauto = false",
+      "[gc]",
+      "\tauto = 0",
       "[user]",
       "\temail = test@example.org",
       "\tname = Test",

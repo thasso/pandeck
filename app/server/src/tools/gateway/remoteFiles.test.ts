@@ -26,6 +26,13 @@ import {
 } from "../../githubDownload.ts";
 import { updateGithubSettings } from "../../githubSettings.ts";
 import {
+  JIRA_DOWNLOAD_DESCRIPTION,
+  JIRA_DOWNLOAD_LABEL,
+  JIRA_DOWNLOAD_SCHEMA,
+  JIRA_DOWNLOAD_SEARCH_HINT,
+} from "../../jiraAttachments.ts";
+import { updateJiraSettings } from "../../jiraSettings.ts";
+import {
   GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION,
   GATEWAY_DRIVE_DOWNLOAD_SCHEMA,
 } from "../../googleDriveDownload.ts";
@@ -506,6 +513,188 @@ test("GitHub: the file text is checked exactly; each refusal stages nothing", as
   } finally {
     updateGithubSettings({ enabled: false });
   }
+});
+
+// --- jira_download_attachment (Task-1704 PR-A, A12) --------------------------
+
+const JIRA_NAME = "jira_download_attachment";
+const JIRA_ATTACHMENT = {
+  id: "10042",
+  filename: "report.pdf",
+  mimeType: "application/pdf",
+  size: 5,
+  created: "2026-12-01T10:00:00.000+0000",
+  author: "Ada Lovelace",
+};
+const JIRA_FIELDS = { status: "saved_attachment", attachment: JIRA_ATTACHMENT };
+
+/** The route contract's numbers: 50 MiB default, 100 MiB at most. */
+const jiraListed = () => ({
+  name: JIRA_NAME,
+  description: "ignored",
+  inputSchema: { type: "object" },
+  effect: "read",
+  actionKey: "jira:read",
+  file: {
+    limitParam: "maxBytes",
+    defaultBytes: 52_428_800,
+    maxBytes: 104_857_600,
+  },
+});
+
+const jiraAnswer = (text: unknown = JIRA_FIELDS): RemoteFileAnswer => ({
+  kind: "file",
+  text: typeof text === "string" ? text : JSON.stringify(text),
+  file: {
+    name: "report.pdf",
+    mimeType: "application/pdf",
+    size: 5,
+    sha256: "0".repeat(64),
+  },
+  bytes: new TextEncoder().encode("%PDF-"),
+});
+
+/** Runs `body` with the Jira download listed and Jira on. */
+async function withJira(body: () => Promise<void>): Promise<void> {
+  applyListing(acceptRemoteTools([listed(), jiraListed()]));
+  await updateJiraSettings({ enabled: true });
+  try {
+    await body();
+  } finally {
+    await updateJiraSettings({ enabled: false });
+  }
+}
+
+const jiraTool = () => {
+  const found = remoteToolsFor("jira").find((t) => t.name === JIRA_NAME);
+  assert.ok(found, "gateway-jira lists the download");
+  return found;
+};
+
+test("Jira: the local definition, E within 104857600, and one jira attachment in the local shape", async () => {
+  await withJira(async () => {
+    respond = (use) => Promise.resolve(use(jiraAnswer()));
+    const found = jiraTool();
+    assert.equal(found.label, JIRA_DOWNLOAD_LABEL);
+    assert.equal(found.description, JIRA_DOWNLOAD_DESCRIPTION);
+    assert.equal(found.searchHint, JIRA_DOWNLOAD_SEARCH_HINT);
+    assert.equal(found.parameters, JIRA_DOWNLOAD_SCHEMA);
+    for (const [maxBytes, expected] of [
+      [undefined, 52_428_800],
+      [67_108_864, 67_108_864],
+      [999_999_999, 104_857_600],
+    ] as const) {
+      const sessionId = `t1704-files-${sessions++}`;
+      const result = await found.execute(
+        { attachmentId: "10042", ...(maxBytes ? { maxBytes } : {}) },
+        { session: { sessionId } } as never,
+      );
+      assert.equal(seen.at(-1)?.maxBytes, expected);
+      const records = listSessionAttachments(sessionId);
+      assert.equal(records.length, 1);
+      const [record] = records;
+      assert.equal(record!.source, "jira");
+      assert.equal(record!.name, "report.pdf");
+      assert.equal(record!.mimeType, "application/pdf");
+      assert.equal(readFileSync(record!.path, "latin1"), "%PDF-");
+      const text =
+        result.content[0]?.type === "text" ? result.content[0].text : "";
+      assert.equal(
+        text,
+        JSON.stringify(
+          {
+            status: "saved_attachment",
+            attachment: JIRA_ATTACHMENT,
+            sessionAttachment: {
+              id: record!.id,
+              name: record!.name,
+              mimeType: record!.mimeType,
+              size: record!.size,
+              path: record!.path,
+            },
+          },
+          null,
+          2,
+        ),
+      );
+    }
+  });
+});
+
+test("Jira: the file text is checked exactly; each refusal stages nothing", async () => {
+  const { validateFileText } = FILE_ADAPTERS[JIRA_NAME].adapter;
+  assert.deepEqual(validateFileText(JSON.stringify(JIRA_FIELDS)), {
+    attachment: JIRA_ATTACHMENT,
+  });
+  const nulls = {
+    ...JIRA_ATTACHMENT,
+    mimeType: null,
+    size: null,
+    created: null,
+    author: null,
+  };
+  assert.deepEqual(
+    validateFileText(JSON.stringify({ ...JIRA_FIELDS, attachment: nulls })),
+    { attachment: nulls },
+  );
+  const { author: _author, ...noAuthor } = JIRA_ATTACHMENT;
+  const at = (attachment: Record<string, unknown>) => ({
+    ...JIRA_FIELDS,
+    attachment,
+  });
+  const refused: Array<[string, unknown]> = [
+    ["not JSON", "{"],
+    ["an array", [JIRA_FIELDS]],
+    ["an extra key", { ...JIRA_FIELDS, pageId: null }],
+    ["a missing attachment", { status: "saved_attachment" }],
+    ["another status", { ...JIRA_FIELDS, status: "downloaded_attachment" }],
+    ["an extra attachment key", at({ ...JIRA_ATTACHMENT, content: "x" })],
+    ["a missing attachment key", at(noAuthor)],
+    ["a path-like id", at({ ...JIRA_ATTACHMENT, id: "../x" })],
+    ["a numeric id", at({ ...JIRA_ATTACHMENT, id: 10042 })],
+    ["a null filename", at({ ...JIRA_ATTACHMENT, filename: null })],
+    [
+      "an oversize filename",
+      at({ ...JIRA_ATTACHMENT, filename: "f".repeat(513) }),
+    ],
+    [
+      "an oversize mimeType",
+      at({ ...JIRA_ATTACHMENT, mimeType: "m".repeat(256) }),
+    ],
+    ["an oversize author", at({ ...JIRA_ATTACHMENT, author: "a".repeat(256) })],
+    [
+      "an oversize created",
+      at({ ...JIRA_ATTACHMENT, created: "c".repeat(65) }),
+    ],
+    ["a fractional size", at({ ...JIRA_ATTACHMENT, size: 1.5 })],
+    ["a negative size", at({ ...JIRA_ATTACHMENT, size: -1 })],
+    ["a string size", at({ ...JIRA_ATTACHMENT, size: "5" })],
+  ];
+  for (const [label, value] of refused)
+    assert.equal(
+      validateFileText(
+        typeof value === "string" ? value : JSON.stringify(value),
+      ),
+      undefined,
+      label,
+    );
+  // A plain success is refused: the local tool has none without a file.
+  const plain: { validatePlainText(text: string): unknown } =
+    FILE_ADAPTERS[JIRA_NAME].adapter;
+  assert.equal(plain.validatePlainText(JSON.stringify(JIRA_FIELDS)), undefined);
+  // Through the tool: an extra key is refused and nothing is staged.
+  await withJira(async () => {
+    respond = (use) =>
+      Promise.resolve(use(jiraAnswer({ ...JIRA_FIELDS, extra: 1 })));
+    const sessionId = `t1704-files-${sessions++}`;
+    await assert.rejects(
+      jiraTool().execute({ attachmentId: "10042" }, {
+        session: { sessionId },
+      } as never),
+      { message: UNEXPECTED_FILE_ANSWER },
+    );
+    assert.deepEqual(listSessionAttachments(sessionId), []);
+  });
 });
 
 // --- google_drive_download (Task-1576 AC13, D-STAGE) -------------------------

@@ -144,30 +144,35 @@ Four layers, each depending only on the ones below it:
    - `createSession` (`harnesses/create.ts`) is the one place that knows each
      engine's creation sequence; a caller names what the session starts with
      (`NewSession`: persona, model, account, cwd and worktree, prompt evidence,
-     title) and keeps its own admission and model resolution. It calls the
-     stores directly, never `hub.ts`. Every session it creates has its current
-     library skills frozen before its first query, whichever engine runs it. A
-     worktree named without its path runs where its edge resolves, the same for
-     both engines and as a reopen would: in its checkout when that is live, else
-     in the app CWD (a workflow coordinator planning a recovery). A Claude
-     session's id is checked against every other holder right before its
-     registration, with nothing awaited in between: with the disk scan for an id
-     the caller names (a client's, or spawn's and the workflow's minted ones),
-     from memory and the row for one it mints itself. A Claude id that already
-     holds a session reopens it: its stored settings win, while the worktree
-     link and title still apply. Callers keep resolving a pi model handle
-     themselves (`NewSession.model`), so each still branches on the engine for
-     that one step. Spawn reaches `create.ts` through a dynamic import, as it
-     does `hub.ts`, because `create.ts` → the Claude store → the tool catalog →
-     spawn closes a cycle; the worktree merge agent reaches it the same way it
-     reaches `hub.ts`.
+     title) and keeps its own admission. It calls the stores directly, never
+     `hub.ts`. Every session it creates has its current library skills frozen
+     before its first query, whichever engine runs it. A worktree named without
+     its path runs where its edge resolves, the same for both engines and as a
+     reopen would: in its checkout when that is live, else in the app CWD (a
+     workflow coordinator planning a recovery). A Claude session's id is checked
+     against every other holder right before its registration, with nothing
+     awaited in between: with the disk scan for an id the caller names (a
+     client's, or one minted for spawn, a workflow or a schedule), from memory
+     and the row for one it mints itself. A Claude id that already holds a
+     session reopens it: its stored settings win, while the worktree link and
+     title still apply. The session preparation ports resolve pi model handles
+     on the chosen account. Spawn reaches `create.ts` through a dynamic import,
+     as it does `hub.ts`, because `create.ts` → the Claude store → the tool
+     catalog → spawn closes a cycle; the worktree merge agent reaches it the
+     same way it reaches `hub.ts`.
    - `prepareFork` (`harnesses/fork.ts`) is what a fork asks of the engine that
      holds the parent. The client names OUR log entry; each engine translates it
      into its own native cut (Claude slices its transcript inclusively, pi
      branches from the entry and needs our log cut to match its turn end) and
-     refuses one it cannot make before anything is written. It hands back the
-     step that forks, which also carries the parent's worktree edge to the
-     child; the connection keeps the persona guard, the view and the reply.
+     refuses one it cannot make before anything is written. The fork step
+     captures the parent's worktree edge, holds a spawned checkout against
+     removal, and links the child to that same id. Main edges link without a
+     hold. The engines refuse a changed edge when choosing the cwd. If the
+     parent's checkout was already removed, the child starts unlinked in the app
+     directory on either engine. Claude reads the source in the bound profile,
+     trying the SDK's requested key first and then a sole matching project key,
+     but writes the child at the key for its own cwd. The connection keeps the
+     persona guard, the view and the reply.
    - `LiveSession` (`harness.ts`) is the one driver interface every resident
      session implements: the read surface (`HarnessDriver`), prompting through
      the runtime, and what the app changes on it (mode, thinking level, the
@@ -373,12 +378,22 @@ Four layers, each depending only on the ones below it:
    - `harnesses/availability.ts` says whether an existing session may be opened
      now (`existingSessionRefusal`): a Claude session waits on the Claude SDK
      setting, a pi session on its persona's availability.
-   - `harnesses/runtimeSession.ts` (`runtimeSessionSpec`) turns a runtime a
-     caller resolved as harness, provider and model id into the engine's
-     `NewSession`: Claude under a freshly minted id and its model id, pi on the
-     model handle its account resolves (none when the account cannot run it). A
-     scheduled new session builds its creation this way and reports a missing
-     model itself.
+   - `harnesses/runtimeSession.ts` prepares a `NewSession` for peer spawn,
+     workflow roles, the Personal Assistant, worktree merge agents and
+     schedules. Schedules use their frozen harness and model; other callers
+     derive the harness from the picker provider. Peers, workflow roles and
+     schedules name the Claude session id. The Personal Assistant and merge
+     agent let creation mint it. Of these paths, only the merge agent normalizes
+     the configured Claude model id to an alias and refuses a disabled Claude
+     integration at this step. Only the Personal Assistant uses the pi slot
+     lookup with helper fallback, including when a Claude slot reaches
+     preparation with the integration disabled. Every other pi lookup here is
+     exact. Claude preparation stays synchronous. Peer spawn rechecks admission
+     after any pending lookup, using the resolved handle or curated option for
+     its creation window. Callers still choose the account and placement and
+     report a missing model. First send, handoff, fork, draft and
+     existing-session flows keep their own preparation; one-shots still use
+     `runOneShot`.
    - `harnesses/handoffSession.ts` (`handoffEngine`) is what a review handoff
      asks of the engine it opens a new session on: whether the persona needs the
      existing-session guard, and the account and model checks before
@@ -444,8 +459,9 @@ session's compaction window (`compactionWindow`, see `compaction-window.md`).
 Its optional `defaultModel` supplies the creation default when no model was
 selected: Claude declares `claude-sdk/sonnet`; otherwise admission uses
 `DEFAULT_HELPER_MODEL`. Callers read this capability rather than branch on a
-harness id. `harnessForModelProvider` names a model's harness. Accounts are not
-a harness fact: an account kind names its harness in `ACCOUNT_KINDS`, and which
+harness id. `harnessForModelProvider` looks up fixed picker providers in that
+same table and defaults absent or upstream providers to pi. Accounts are not a
+harness fact: an account kind names its harness in `ACCOUNT_KINDS`, and which
 account runs a model is `accountServesModel` (`docs/account-routing.md` "Account
 kinds"). Further capabilities join the table when a later step needs them.
 
@@ -471,7 +487,9 @@ kinds"). Further capabilities join the table when a later step needs them.
   strings never count. It does not cover the web client, which reaches no engine
   and reads the shared `HARNESSES` helpers, or scripts outside the server source
   such as `scripts/bun-runtime-probe.mjs`, which imports `piSdk/models.ts` on
-  purpose to probe the packaged runtime.
+  purpose to probe the packaged runtime. The scan also checks that the five
+  callers of `runtimeSession.ts` do not construct specs with a literal harness
+  id.
 - The pins in that test only shrink. A change that removes an engine import or a
   comparison deletes its entry in the same change, and a measurement module that
   needs neither any more leaves `MEASUREMENT_MODULES`; the test fails on a stale
@@ -499,6 +517,63 @@ kinds"). Further capabilities join the table when a later step needs them.
   one more catalog group, and a pi open waits for the gateway's first tool
   listing so its up-front registration holds them (`docs/workers.md` "Client
   mode").
+
+## Antigravity ACP pilot client
+
+`app/server/src/antigravity/accounts.ts` is an internal account library, not a
+registered harness. One trusted coordinator supplies each slot once: a canonical
+isolation ID for the private home, the absolute official CLI path, a fixed
+synthetic workspace and bound host callbacks. The host verifies real mounts and
+executable trust, prevents aliases and other writers, and provides OS isolation.
+A separate `HOME` is not a sandbox. The home and workspace must be disjoint, and
+the CLI must be outside both. Every command uses a replacement `HOME`-only
+environment and no shell. ACP runs in the workspace; status, login, logout and
+quota run in the home. No caller can override that authority on a connected
+view.
+
+`adopt` verifies an existing login without prompting. `login` requires a fresh
+host-provisioned slot and explicit absence, then runs `login --no-browser` in
+the host's private operator terminal. Pandeck sees only the exit code, never
+terminal input or output. A successful exit must be followed by a fresh positive
+`login --status`. The parser accepts only the observed CLI 1.6.2 Google OAuth
+success and explicit empty-home result, with exact exit, channel and line shape.
+An offline exit or an unfamiliar response is unavailable, not signed out. The
+reported email is compared exactly in private memory; it is not an immutable
+OAuth subject. Diagnostics omit it, host paths and command output.
+
+An idle account can explicitly re-login in a fresh slot for the same identity.
+Only a verified replacement retires the old view. Within an owner's lifetime, a
+different identity needs a different account ID, even after retirement. Before
+opening ACP, reading quota or logging out, the owner checks the current login
+again. Unavailable status blocks that call; explicit absence or drift retires
+the view. A local `disconnect` starts no process. `logout` retires the view
+before dispatch and requires fresh signed-out evidence after a successful exit.
+An uncertain logout never restores the view and a confirmed local logout does
+not prove provider revocation. The owner never deletes or reads saved
+credentials.
+
+The host enforces command deadlines (20 seconds for status and logout, ten
+minutes for private login) and bounds captured status and logout output to 32
+KiB per pipe. It provides a separate receipt that no processes remain. The owner
+refuses concurrent operations for the same account, including while setup fails
+or a cancelled command exits. An open session holds admission between turns and
+after Stop, until awaited disposal and host cleanup. A missing cleanup receipt
+permanently fences that slot. The host must independently fence and recover
+uncertain children and keep failed or retired slots inaccessible to the pilot.
+Different accounts with isolated slots can proceed independently.
+
+The underlying client opens or resumes one ACP v1 session per child with exact
+model and effort in default mode. It streams text and tool status, denies ACP
+permission requests, and bounds I/O, deadlines and shutdown. Resume handles are
+scoped to a fresh in-memory generation. After restart the coordinator must
+explicitly adopt a safely recovered login, and old handles cannot resume. Turn
+counts and `usage --json` readings do not enter the app's usage cache; missing
+quota buckets are not login evidence.
+
+Before activation, verify isolation with two distinct real identities. Two homes
+signed into one identity are not that proof. Enforce host, workspace,
+configuration, native-tool and MCP policy outside this client: ACP denial covers
+only actions that ask for permission.
 
 ## Status
 

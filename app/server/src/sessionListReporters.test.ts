@@ -440,6 +440,7 @@ const CLASSIFIED: Record<
       forSession: "read",
       withStatus: "read",
       forWorktree: "read",
+      forCleanupReport: "read",
       sessionsWithStatus: "read",
       sessionHasStatus: "read",
       summariesForSession: "read",
@@ -479,6 +480,8 @@ const CLASSIFIED: Record<
       getWorktree: "read",
       activeWorktreePaths: "read",
       listWorktrees: "read",
+      cleanupReceiptOwners: "read",
+      cleanupReviewNotes: "read",
       insertWorktree: "projected-write",
       updateWorktree: "projected-write",
       // Base branch and commit: no row reads them.
@@ -520,6 +523,9 @@ const CLASSIFIED: Record<
       clearWorktreeBranchCleanup: "non-projected-write",
       listOrphanedWorktreeComments: "read",
       deleteOrphanedWorktreeComments: "non-projected-write",
+      countMainCommentsForBranchSubject: "read",
+      // A review checkout's purpose: only the cleanup queue reads it.
+      recordWorktreeReviewedHead: "non-projected-write",
     },
   },
   sessionRetitlePending: {

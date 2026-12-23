@@ -441,6 +441,7 @@ export class ClientRegistry {
   private readonly now: () => number;
   private lockReported = false;
   private seenFile = false;
+  private missingReported = false;
 
   /**
    * `pause` waits between attempts at a held lock (10 ms); a test seam, so a
@@ -449,7 +450,7 @@ export class ClientRegistry {
   constructor(
     stateDir: string,
     now: () => number = Date.now,
-    private readonly reportLock: (message: string) => void = () => {},
+    private readonly report: (message: string) => void = () => {},
     private readonly pause: (ms: number) => void = sleep,
   ) {
     this.path = join(stateDir, "clients.json");
@@ -460,13 +461,17 @@ export class ClientRegistry {
     this.now = now;
   }
 
-  private load(): Stored {
-    return this.file.read<Stored, Stored>((value) => {
-      if (value === undefined) {
-        if (this.seenFile)
-          throw new Error("Gateway client registry file is missing.");
-        return empty();
-      }
+  /**
+   * For admin mutations that must not bootstrap. Check before taking the write
+   * lock; the locked reload must still find a file now that we've seen it.
+   */
+  requireExisting(): void {
+    this.load(true);
+  }
+
+  private load(requireFile = false): Stored {
+    const state = this.file.read<Stored, Stored | undefined>((value) => {
+      if (value === undefined) return undefined;
       if (
         !value ||
         value.v !== 1 ||
@@ -479,9 +484,22 @@ export class ClientRegistry {
           !Array.isArray(value.automaticApprovals))
       )
         throw new Error("Invalid gateway client registry.");
-      this.seenFile = true;
       return value;
     });
+    if (state !== undefined) {
+      this.seenFile = true;
+      this.missingReported = false;
+      return state;
+    }
+    if (!requireFile && !this.seenFile) return empty();
+    const error = new Error(
+      `Gateway client registry file is missing: ${this.path}`,
+    );
+    if (this.seenFile && !this.missingReported) {
+      this.missingReported = true;
+      this.report(error.message);
+    }
+    throw error;
   }
 
   private change<T>(
@@ -503,7 +521,7 @@ export class ClientRegistry {
           const error = new ClientRegistryLockedError(lock);
           if (!this.lockReported) {
             this.lockReported = true;
-            this.reportLock(error.message);
+            this.report(error.message);
           }
           throw error;
         }
@@ -1054,32 +1072,36 @@ export class ClientRegistry {
     );
   }
 
-  clients(): GatewayClient[] {
-    return this.load().clients.map((client) => ({ ...client }));
+  clients(requireFile = false): GatewayClient[] {
+    return this.load(requireFile).clients.map((client) => ({ ...client }));
+  }
+
+  /** Exact registry match, including revoked records. TLS verifies the peer. */
+  matchCertificate(
+    clientId: string,
+    fingerprint: string,
+  ): GatewayClient | undefined {
+    const client = this.load().clients.find((c) => c.id === clientId);
+    return client?.fingerprint === fingerprint ? client : undefined;
   }
 
   /** The client when it is enrolled with this certificate and not revoked. */
-  active(
-    clientId: string | undefined,
-    fingerprint: string | undefined,
-  ): GatewayClient | undefined {
-    if (!clientId || !fingerprint) return undefined;
-    const client = this.load().clients.find((c) => c.id === clientId);
-    return client &&
-      client.revokedAt === undefined &&
-      client.fingerprint === fingerprint
-      ? client
-      : undefined;
+  active(clientId: string, fingerprint: string): GatewayClient | undefined {
+    const client = this.matchCertificate(clientId, fingerprint);
+    return client?.revokedAt === undefined ? client : undefined;
   }
 
   /** Answers whether it revoked the client now. */
   revoke(clientId: string): boolean {
-    return this.change((state) => {
-      const client = state.clients.find((c) => c.id === clientId);
-      if (!client || client.revokedAt !== undefined) return false;
-      client.revokedAt = this.now();
-      return true;
-    });
+    return this.change(
+      (state) => {
+        const client = state.clients.find((c) => c.id === clientId);
+        if (!client || client.revokedAt !== undefined) return false;
+        client.revokedAt = this.now();
+        return true;
+      },
+      (changed) => changed,
+    );
   }
 
   /**

@@ -222,7 +222,9 @@ async function readFileOn(
   side: CheckoutSide,
   path: string,
   limit?: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
+  signal?.throwIfAborted();
   const armed = readThrow;
   readThrow = undefined;
   const guard = side === "server" ? readLocally : remote;
@@ -237,7 +239,12 @@ async function readFileOn(
   let bytes: Buffer | undefined;
   let readFailure: { error: unknown } | undefined;
   try {
-    bytes = await readFrom(file, limit, guard);
+    // A reply may still open a handle after the caller stops waiting. Close
+    // it below, but don't start a content read for a cancelled inspection.
+    bytes = await readFrom(file, limit, (read) => {
+      signal?.throwIfAborted();
+      return guard(read);
+    });
     if (armed?.at === "read") throw armed.error;
   } catch (error) {
     readFailure = { error };
@@ -315,13 +322,19 @@ export interface CheckoutFiles {
    * The bytes of `path` in the checkout at `root`, as production's `readFile`
    * reads them: no descriptor stat and no size limit, reading until a read
    * comes back short. With `limit`, one read of at most `limit` bytes; pass a
-   * cap + 1 to tell a file over the cap from one at it.
+   * cap + 1 to tell a file over the cap from one at it. If `signal` ends,
+   * don't start another read, but finish closing any handle that was opened.
    *
    * The file is always closed. When the read and the close both fail, the
    * error thrown is the first of: a Worker failure, an unclassified error, the
    * read's filesystem failure, the close's.
    */
-  readFile(root: string, path: string, limit?: number): Promise<Buffer>;
+  readFile(
+    root: string,
+    path: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<Buffer>;
 }
 
 const filesBySide = new Map<string, CheckoutFiles>();
@@ -342,7 +355,8 @@ export function checkoutFilesOn(side: CheckoutSide): CheckoutFiles {
       realpath: (_root, path) => realpathOn(bound, path),
       containedRealPath: (root, relPath) =>
         containedRealPathOn(bound, root, relPath),
-      readFile: (_root, path, limit) => readFileOn(bound, path, limit),
+      readFile: (_root, path, limit, signal) =>
+        readFileOn(bound, path, limit, signal),
     };
     filesBySide.set(key, files);
   }

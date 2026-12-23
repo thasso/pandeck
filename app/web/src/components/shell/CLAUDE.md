@@ -10,10 +10,10 @@ The three-pane shell of `app/web/docs/ui-shell.md`.
   `navOverflow.ts`, `dockState.ts`, `dockDrag.ts` or `edgeSwipe.ts`, with unit
   tests. Never measure a child whose size depends on the computed layout — that
   invites observer loops and makes the fold point drift with `--text-scale`.
-- The edge-swipe back gesture arms only where the host says the app owns the
-  screen edges (`lib/nativeShell.ts`; a browser's belong to its back/forward). A
-  history Back holds off-canvas until `popstate`; at rest the shell transform
-  stays `none`, or it becomes the containing block for every fixed descendant.
+- Edge swipes are history Back (leading) and Forward (trailing), armed only
+  where the host owns the edges (`lib/nativeShell.ts`). Draw no destination it
+  may not reach. A traversal holds off-canvas until `popstate`; at rest the
+  transform stays `none`, or it contains every fixed descendant.
 - It claims the touch from the scroller under it with a NON-PASSIVE `touchmove`
   `preventDefault`, before it engages and while the browser can still be told
   not to scroll; vertical movement decides nothing from then on.

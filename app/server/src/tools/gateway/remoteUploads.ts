@@ -1,7 +1,7 @@
 /**
- * Client-mode Confluence uploads, Pandeck's side (Task-1441 P8a): what the
- * gateway's `confluence_mutate_page` (`remoteWrites.ts`) does before
- * `tools.prepare`, and what its apply (`remoteApply.ts`) reads from the card.
+ * Client-mode uploads on Pandeck: freeze before `tools.prepare`, bind the
+ * prepared rows to the frozen sources, then read the card's sources for apply.
+ * Confluence and Jira have different target-name and media-type rules.
  *
  * Proposal (v02 AC1, v03 K4):
  * 1. A stat pre-check of every upload item reads and copies nothing: the
@@ -27,8 +27,8 @@
  * staged id, the items sharing one must agree, and W at most 100 MiB.
  */
 import { randomBytes } from "node:crypto";
-import type { ConfluencePageMutationItemDisplay } from "@assistant/shared";
 import type { FrozenUpload } from "../../confluenceAttachmentChange.ts";
+import { approvalsForSession } from "../../pendingApprovals.ts";
 import type {
   RemoteUploadSource,
   RemoteUploadStream,
@@ -63,6 +63,18 @@ interface UploadRequestItem {
   fileName?: unknown;
   sourceAttachmentId?: unknown;
   sourcePath?: unknown;
+}
+
+interface UploadRow {
+  operation?: string;
+  attachment?: {
+    fileName: string;
+    mediaType?: string | null;
+    size?: number | null;
+    source?: string;
+    stagedAttachmentId?: string;
+    sha256?: string;
+  };
 }
 
 /** A proposal's frozen sources, by item. */
@@ -206,12 +218,39 @@ export async function freezeRemoteUploads(
   };
 }
 
-/** Removes what this call staged; a card that persisted keeps its copies. */
-export function discardStaged(
+/** Try every owned id without masking the proposal failure. */
+function discardStaged(sessionId: string, stageIds: readonly string[]): void {
+  for (const stageId of stageIds) {
+    try {
+      discardStagedAttachment(sessionId, stageId);
+    } catch {
+      // Keep the original error and try the other ids.
+    }
+  }
+}
+
+/** A notification can throw after insertion. Only discard on known absence. */
+export function discardUnlessCommitted(
   sessionId: string,
   stageIds: readonly string[],
 ): void {
-  for (const stageId of stageIds) discardStagedAttachment(sessionId, stageId);
+  if (stageIds.length === 0) return;
+  try {
+    const committed = approvalsForSession(sessionId).some(
+      ({ body }) =>
+        (body.kind === "jiraIssue" || body.kind === "confluencePage") &&
+        body.items.some(
+          ({ attachment }) =>
+            attachment?.stagedAttachmentId !== undefined &&
+            stageIds.includes(attachment.stagedAttachmentId),
+        ),
+    );
+    if (committed) return;
+  } catch {
+    // An unreadable store cannot confirm that no card needs the bytes.
+    return;
+  }
+  discardStaged(sessionId, stageIds);
 }
 
 /**
@@ -222,7 +261,8 @@ export function discardStaged(
 export function bindsFrozenUploads(
   requested: readonly unknown[],
   frozen: FrozenSources | undefined,
-  prepared: readonly ConfluencePageMutationItemDisplay[],
+  prepared: readonly UploadRow[],
+  product: "confluence" | "jira",
 ): boolean {
   if (!frozen)
     return !prepared.some((row) => row.operation === "uploadAttachment");
@@ -239,12 +279,15 @@ export function bindsFrozenUploads(
       attachment.sha256 !== source.sha256 ||
       attachment.size !== source.size ||
       attachment.source !== source.source ||
-      attachment.mediaType !== source.mimeType
+      attachment.mediaType !==
+        (product === "jira" ? source.mimeType || null : source.mimeType)
     )
       return false;
-    const request = requested[index] as UploadRequestItem;
+    const request = requested[index];
+    if (!isUpload(request)) return false;
     const named = text(request.fileName)?.trim() ?? "";
-    if (text(request.attachmentId)?.trim()) {
+    if (product === "jira" && "attachmentId" in request) return false;
+    if (product === "confluence" && text(request.attachmentId)?.trim()) {
       // The site's title, which the card shows; the edge refused any other
       // name the request gave.
       if (
@@ -272,7 +315,7 @@ export interface CardUploads {
  * {@link UPLOAD_TOO_LARGE_NOTHING_WRITTEN}.
  */
 export function cardUploads(
-  items: readonly ConfluencePageMutationItemDisplay[],
+  items: readonly UploadRow[],
 ): CardUploads | undefined {
   const streams = new Map<string, RemoteUploadStream>();
   let work = 0;

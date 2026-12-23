@@ -17,6 +17,7 @@ import { checkoutGitOn, withRepoLock } from "../gitExec.ts";
 import { getWorktree, type WorktreeRow } from "../db/worktreeStore.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
+import { removalBaseRemoteCheck } from "./worktreeFetch.ts";
 import { invalidateWorktreeStatus } from "./worktreeStatus.ts";
 import { isMainWorktreeId, mainWorktreeId } from "./worktreeResolve.ts";
 import { baseBranchRemote, remoteNames } from "./worktreeRemote.ts";
@@ -392,12 +393,16 @@ async function rebaseOnMain(
 /** The oid to rebase onto: the selected remote's base, else the local ref. */
 export async function baseBranchTarget(
   row: WorktreeRow,
-  options: { remote?: string } = {},
+  options: { remote?: string; forBranchDeletion?: boolean } = {},
 ): Promise<string> {
   const side = checkoutSideOf(row);
   const { git, gitOptional } = checkoutGitOn(side);
   const remote = options.remote ?? (await baseBranchRemote(row));
-  if (remote) {
+  const stillSurvives =
+    remote && options.forBranchDeletion
+      ? await removalBaseRemoteCheck(row, row.path, remote)
+      : () => true;
+  if (remote && stillSurvives) {
     const namedRemote = (await remoteNames(row)).includes(remote);
     // Fetch is network-bound and therefore outside the repo lock's concern. It
     // always updates FETCH_HEAD; a configured remote name also gets its
@@ -416,7 +421,7 @@ export async function baseBranchTarget(
       undefined,
       REMOTE_ENV,
     );
-    return oid(side, row.path, "FETCH_HEAD");
+    if (await stillSurvives()) return oid(side, row.path, "FETCH_HEAD");
   }
   const local = await gitOptional(
     ["rev-parse", "--verify", `refs/heads/${row.baseBranch}`],

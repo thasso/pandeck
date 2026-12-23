@@ -21,6 +21,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 import type { Payload } from "./workerProtocol/codec.ts";
 
 const home = mkdtempSync(join(tmpdir(), "gateway-client-settings-home-"));
@@ -106,7 +107,7 @@ async function stubEdge(
     modes?: boolean;
   } = {},
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "stub-edge-settings-"));
+  const dir = makeShortSocketDir();
   const socketPath = join(dir, "edge.sock");
   const storeLines: string[] = [];
   let storeDirs = 0;

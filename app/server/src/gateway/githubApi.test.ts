@@ -15,7 +15,16 @@ import {
   RESOLVE_REVIEW_THREAD,
   REVIEW_THREAD_OF,
   UNRESOLVE_REVIEW_THREAD,
+  WATCH_USER,
 } from "../githubGraphqlDocuments.ts";
+import { REVIEW_THREAD_ORIGINALS } from "../githubThreadResolutionEvidence.ts";
+import { PULL_REQUEST_COMMENTS } from "../githubPullRequestCommentEvidence.ts";
+import { GITHUB_ISSUE_STATE } from "../githubIssueEvidence.ts";
+import { GITHUB_ISSUE_COMMENTS } from "../githubIssueCommentEvidence.ts";
+import {
+  GITHUB_REVIEW_REQUESTS,
+  GITHUB_REVIEW_REQUEST_REPOSITORY,
+} from "../githubReviewRequestEvidence.ts";
 import {
   githubJson,
   startGithubFake,
@@ -528,11 +537,121 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
     { method: "POST", path: `${repo}/actions/jobs/9003/rerun`, body: {} },
   ],
   ["graphql.reviewThread", gql(REVIEW_THREAD_OF, { id: THREAD })],
+  // Resolution Watches: the original-comment lookup is an ordinary
+  // repository read, as `githubReviewThreadOfOriginal` sends it.
+  [
+    "graphql.query",
+    gql(REVIEW_THREAD_ORIGINALS, {
+      owner: OWNER,
+      name: REPO,
+      number: 12,
+      after: null,
+    }),
+  ],
+  [
+    "graphql.query",
+    gql(REVIEW_THREAD_ORIGINALS, {
+      owner: OWNER,
+      name: REPO,
+      number: 12,
+      after: "Y3Vyc29yOnYyOpK5",
+    }),
+  ],
   ["graphql.resolveThread", gql(RESOLVE_REVIEW_THREAD, { threadId: THREAD })],
   [
     "graphql.unresolveThread",
     gql(UNRESOLVE_REVIEW_THREAD, { threadId: THREAD }),
   ],
+  // Reply Watches: one pull request's inline review comments, as
+  // `githubPullRequestReviewComments` sends them.
+  [
+    "pulls.reviewComments",
+    {
+      method: "GET",
+      path: `${repo}/pulls/12/comments`,
+      query: { per_page: "100", page: "1" },
+    },
+  ],
+  [
+    "pulls.reviewComments",
+    {
+      method: "GET",
+      path: `${repo}/pulls/12/comments`,
+      query: { page: "10", per_page: "1" },
+    },
+  ],
+  // Comment Watches: the general comment pages are an ordinary repository
+  // read, as `githubPullRequestComments` sends them; the username read is
+  // the exact `WATCH_USER` document with one valid `login`, as
+  // `githubUserAccountId` sends it.
+  [
+    "graphql.query",
+    gql(PULL_REQUEST_COMMENTS, {
+      owner: OWNER,
+      name: REPO,
+      number: 12,
+      after: null,
+    }),
+  ],
+  [
+    "graphql.query",
+    gql(PULL_REQUEST_COMMENTS, {
+      owner: OWNER,
+      name: REPO,
+      number: 2_147_483_647,
+      after: "Y3Vyc29yOnYyOpK5",
+    }),
+  ],
+  ...["fake-login", "a", "0", "A1", "a_b", "Octo-Cat_9", "a".repeat(39)].map(
+    (login): [string, Request] => [
+      "graphql.watchUser",
+      gql(WATCH_USER, { login }),
+    ],
+  ),
+  // Issue Watches: one issue's state is an ordinary repository read, as
+  // `githubIssueState` sends it; no new id.
+  ...[1, 26_242, 2_147_483_647].map((number): [string, Request] => [
+    "graphql.query",
+    gql(GITHUB_ISSUE_STATE, { owner: OWNER, name: REPO, number }),
+  ]),
+  // Issue comment Watches: one issue's comment pages are an ordinary
+  // repository read, as `githubIssueComments` sends them; no new id.
+  ...(
+    [
+      [1, null],
+      [26_242, "Y3Vyc29yOnYyOpK5"],
+      [2_147_483_647, "c".repeat(512)],
+    ] as const
+  ).map(([number, after]): [string, Request] => [
+    "graphql.query",
+    gql(GITHUB_ISSUE_COMMENTS, { owner: OWNER, name: REPO, number, after }),
+  ]),
+  // Review request Watches: the repository preview and the open pull
+  // request scan pages are ordinary repository reads, as
+  // `githubReviewRequestRepository` and `githubReviewRequests` send them;
+  // team membership is the existing `user.teams` page. No new id.
+  [
+    "graphql.query",
+    gql(GITHUB_REVIEW_REQUEST_REPOSITORY, { owner: OWNER, name: REPO }),
+  ],
+  ...[null, "Y3Vyc29yOnYyOpK5", "c".repeat(512)].flatMap(
+    (after): [string, Request][] => [
+      [
+        "graphql.query",
+        gql(GITHUB_REVIEW_REQUESTS, { owner: OWNER, name: REPO, after }),
+      ],
+      // A Me scan, and a team scan's re-read once GitHub refused its Team
+      // fields, send the same document without them.
+      [
+        "graphql.query",
+        gql(GITHUB_REVIEW_REQUESTS.replace(" ... on Team{databaseId}", ""), {
+          owner: OWNER,
+          name: REPO,
+          after,
+        }),
+      ],
+    ],
+  ),
 ];
 
 test("every allowlist entry accepts what gitHosting sends, and every id is covered", () => {
@@ -542,9 +661,16 @@ test("every allowlist entry accepts what gitHosting sends, and every id is cover
     [...new Set(ACCEPTED.map(([id]) => id))].sort(),
     [...GITHUB_API_IDS].sort(),
   );
-  // PR5's 22 and Task-1450's 17.
-  assert.equal(GITHUB_API_IDS.length, 39);
-  assert.equal(new Set(GITHUB_API_IDS).size, 39);
+  // PR5's 22, Task-1450's 17, the reply Watch's one and the comment
+  // Watch's one, in that order.
+  assert.equal(GITHUB_API_IDS.length, 41);
+  assert.equal(new Set(GITHUB_API_IDS).size, 41);
+  assert.equal(GITHUB_API_IDS[22], "user.get");
+  assert.equal(GITHUB_API_IDS[38], "graphql.unresolveThread");
+  assert.deepEqual(GITHUB_API_IDS.slice(39), [
+    "pulls.reviewComments",
+    "graphql.watchUser",
+  ]);
 });
 
 test("a label is one segment: an encoded `/` is data there and re-encoded as sent, and nowhere else", () => {
@@ -619,6 +745,19 @@ test("the matched path is re-encoded from its decoded segments, the query rebuil
 
 /** Requests near an entry that the allowlist refuses. */
 const NEAR_MISSES: [string, Request][] = [
+  // A review request Watch's team read has one page: no second one.
+  [
+    "a second page of teams",
+    {
+      method: "GET",
+      path: "/user/teams",
+      query: { per_page: "100", page: "2" },
+    },
+  ],
+  [
+    "more teams per page than allowed",
+    { method: "GET", path: "/user/teams", query: { per_page: "101" } },
+  ],
   // Paths.
   ["dot-dot owner", { method: "GET", path: "/repos/../r" }],
   ["dot owner", { method: "GET", path: "/repos/./r" }],
@@ -749,6 +888,64 @@ const NEAR_MISSES: [string, Request][] = [
       method: "GET",
       path: `${repo}/pulls/12`,
       query: { per_page: "1" },
+    },
+  ],
+  // Review comments: exactly GET with exactly `per_page` and `page`.
+  ...(
+    [
+      ["POST", `${repo}/pulls/12/comments`, { per_page: "100", page: "1" }],
+      ["PATCH", `${repo}/pulls/12/comments`, { per_page: "100", page: "1" }],
+      ["DELETE", `${repo}/pulls/12/comments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, {}],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100" }],
+      ["GET", `${repo}/pulls/12/comments`, { page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "101", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "0", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100", page: "11" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100", page: "0" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100", page: "01" }],
+      [
+        "GET",
+        `${repo}/pulls/12/comments`,
+        { per_page: "100", page: "1", sort: "created" },
+      ],
+      [
+        "GET",
+        `${repo}/pulls/12/comments`,
+        { per_page: "100", page: "1", since: "2026-01-01T00:00:00Z" },
+      ],
+      [
+        "GET",
+        `${repo}/pulls/12/comments`,
+        { per_page: "100", page: "1", direction: "asc" },
+      ],
+      ["GET", `${repo}/pulls/12/comments/`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments/5`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comment`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12%2Fcomments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments%2F`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/comments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/1e3/comments`, { per_page: "100", page: "1" }],
+      [
+        "GET",
+        `${repo}/pulls/1234567890123/comments`,
+        { per_page: "100", page: "1" },
+      ],
+      ["GET", `${repo}/pulls/comments/5`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/issues/12/comments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/issues/comments`, { per_page: "100", page: "1" }],
+    ] as const
+  ).map(([method, path, query]): [string, Request] => [
+    `review comments ${method} ${path}?${new URLSearchParams(query).toString()}`,
+    { method, path, query },
+  ]),
+  [
+    "review comments with a body",
+    {
+      method: "GET",
+      path: `${repo}/pulls/12/comments`,
+      query: { per_page: "100", page: "1" },
+      body: {},
     },
   ],
   // Merge.
@@ -1300,6 +1497,53 @@ const NEAR_MISSES: [string, Request][] = [
       body: { message: "x", sha: OID },
     },
   ],
+  // Comment Watches: the username document only as a plain POST to /graphql.
+  [
+    "WatchUser as a GET",
+    {
+      method: "GET",
+      path: "/graphql",
+      body: { query: WATCH_USER, variables: { login: "octo" } },
+    },
+  ],
+  [
+    "WatchUser with a query string",
+    {
+      method: "POST",
+      path: "/graphql",
+      query: { login: "octo" },
+      body: { query: WATCH_USER, variables: { login: "octo" } },
+    },
+  ],
+  [
+    "WatchUser on another path",
+    {
+      method: "POST",
+      path: "/graphql/",
+      body: { query: WATCH_USER, variables: { login: "octo" } },
+    },
+  ],
+  [
+    "WatchUser on a REST path",
+    {
+      method: "POST",
+      path: "/users/octo",
+      body: { query: WATCH_USER, variables: { login: "octo" } },
+    },
+  ],
+  [
+    "WatchUser with an operation name",
+    {
+      method: "POST",
+      path: "/graphql",
+      body: {
+        query: WATCH_USER,
+        variables: { login: "octo" },
+        operationName: null,
+      },
+    },
+  ],
+  ["WatchUser without a body", { method: "POST", path: "/graphql", query: {} }],
 ];
 
 test("near misses are refused, each before any effect", () => {
@@ -1421,6 +1665,97 @@ const REFUSED_GRAPHQL: [string, Request][] = [
       { threadId: THREAD },
     ),
   ],
+  // Comment Watches: the username document matches by exact text and one
+  // valid `login` only; no other `user` read is forwarded.
+  ["WatchUser, one more byte", gql(`${WATCH_USER} `, { login: "octo" })],
+  ["WatchUser, one byte less", gql(WATCH_USER.slice(0, -1), { login: "octo" })],
+  [
+    "WatchUser, other spacing",
+    gql(WATCH_USER.replace("{login databaseId}", "{ login databaseId }"), {
+      login: "octo",
+    }),
+  ],
+  [
+    "WatchUser, other line ends",
+    gql(WATCH_USER.replace("{user", "{\nuser"), { login: "octo" }),
+  ],
+  [
+    "WatchUser selecting more",
+    gql(WATCH_USER.replace("login databaseId", "login databaseId email"), {
+      login: "octo",
+    }),
+  ],
+  [
+    "WatchUser selecting a profile field instead",
+    gql(WATCH_USER.replace("databaseId", "name"), { login: "octo" }),
+  ],
+  [
+    "WatchUser, aliased root",
+    gql(WATCH_USER.replace("{user(", "{u:user("), { login: "octo" }),
+  ],
+  [
+    "WatchUser, aliased field",
+    gql(WATCH_USER.replace("databaseId}", "id:databaseId}"), {
+      login: "octo",
+    }),
+  ],
+  [
+    "WatchUser, named operation",
+    gql(WATCH_USER.replace("query(", "query U("), { login: "octo" }),
+  ],
+  [
+    "WatchUser, a second root",
+    gql(WATCH_USER.replace("databaseId}}", "databaseId} viewer{login}}"), {
+      login: "octo",
+    }),
+  ],
+  [
+    "a user root with a literal login",
+    gql(`{ user(login: "octo") { login } }`),
+  ],
+  [
+    "a user root with the same variable, other spacing",
+    gql(`query($login: String!) { user(login: $login) { login databaseId } }`, {
+      login: "octo",
+    }),
+  ],
+  [
+    "aliased repository: user",
+    gql(`{ repository: user(login: "octo") { login databaseId } }`),
+  ],
+  [
+    "WatchUser with an extra variable",
+    gql(WATCH_USER, { login: "octo", x: 1 }),
+  ],
+  ["WatchUser with name instead of login", gql(WATCH_USER, { name: "octo" })],
+  ["WatchUser without variables", gql(WATCH_USER, {})],
+  ["WatchUser with null variables", gql(WATCH_USER, null)],
+  ["WatchUser with array variables", gql(WATCH_USER, ["octo"])],
+  ["WatchUser with a numeric login", gql(WATCH_USER, { login: 1 })],
+  ["WatchUser with a null login", gql(WATCH_USER, { login: null })],
+  ["WatchUser with a list login", gql(WATCH_USER, { login: ["octo"] })],
+  ...[
+    "",
+    "-octo",
+    "octo-",
+    "_octo",
+    "octo_",
+    "a".repeat(40),
+    "oc to",
+    " octo",
+    "octo ",
+    "octo\n",
+    "@octo",
+    "oc.to",
+    "oc/to",
+    "octo%20",
+    "\u212Aelvin",
+    "\uFF4F\uFF43\uFF54\uFF4F",
+    "octo\u0000",
+  ].map((login): [string, Request] => [
+    `WatchUser with the login ${JSON.stringify(login)}`,
+    gql(WATCH_USER, { login }),
+  ]),
 ];
 
 test("GraphQL: only exact shared mutations; queries read only repository and viewer", () => {
@@ -2387,6 +2722,181 @@ test("Task-1450: a new write id on the PAT route follows the identity table; a r
   }
 });
 
-test("github.api needs no vault change of its own (V7): the vault protocol is gateway-vault/1.11, raised for the github-pat record (1.4, Task-1566), Google (1.5, Task-1573), the forgejo record (1.6, Task-1607), the openai-compatible record (1.7, Task-1610), the context7 and brave records (1.9, Task-1609), the slack-token record (1.10, Task-1620) and the tempo record (1.11, Task-1608)", () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+test("reply Watch: the review comment read reaches GitHub as sent on the user and the PAT route, its validator and Link passed on, logged only by id", async () => {
+  const pat = ["gh", "p_"].join("") + "FAKEPATREVIEWCOMMENTS".padEnd(40, "0");
+  const patRecord: IntegrationRecord = {
+    ok: true,
+    credential: encodeGithubPatRecord({
+      login: LOGIN,
+      githubUserId: 101,
+      tokenKind: githubPatKind(pat)!,
+      token: pat,
+      addedAt: 1_900_000_000_000,
+    }),
+  };
+  const connection: IntegrationRecord = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: LOGIN,
+      githubUserId: 101,
+      accessToken: TOKEN,
+    }),
+  };
+  // Twelve digits, the most a number segment takes: a short number such as 12
+  // also matches the logged elapsed time (12ms, 112ms), this one only after
+  // some 29 years, so its absence from the log proves the number unlogged.
+  const pull = "918273645501";
+  const request: Request = {
+    method: "GET",
+    path: `${repo}/pulls/${pull}/comments`,
+    query: { per_page: "100", page: "2" },
+    ifNoneMatch: '"prior"',
+  };
+  for (const credential of [undefined, "pat"] as const) {
+    fake.reset();
+    fake.script.other = answer;
+    fake.script.repo = answer;
+    const logs: string[] = [];
+    const api = createGithubApi({
+      toolOff: () => false,
+      vault: {
+        integrationGet: async (_userId: string, integration: string) =>
+          integration === "github-pat" ? patRecord : connection,
+      },
+      githubPersonalTokens: true,
+      log: (line) => logs.push(line),
+      endpoint: fake.endpoint,
+    });
+    const result = await api.call(
+      payloadOf({ ...request, ...(credential ? { credential } : {}) }),
+      CLIENT,
+      new AbortController().signal,
+    );
+    const json = result.json as { status: number; headers: object };
+    assert.equal(json.status, 200);
+    assert.deepEqual(json.headers, {
+      etag: '"fake-etag"',
+      link: '<https://api.github.com/x?page=2>; rel="next"',
+      "x-ratelimit-remaining": "4999",
+      "x-ratelimit-reset": "1700000000",
+      "x-ratelimit-resource": "core",
+    });
+    assert.equal(fake.seen.length, 1);
+    const seen = fake.seen[0]!;
+    assert.equal(seen.method, "GET");
+    assert.equal(
+      seen.path,
+      `${repo}/pulls/${pull}/comments?per_page=100&page=2`,
+    );
+    assert.equal(seen.headers["if-none-match"], '"prior"');
+    assert.equal(seen.body, "");
+    assert.equal(seen.bearer, credential ? pat : TOKEN);
+    assert.deepEqual(logs.length, 1);
+    assert.match(
+      logs[0]!,
+      new RegExp(
+        `^github\\.api: pulls\\.reviewComments 200 \\d+ms via ${credential ? "pat" : "user"}$`,
+      ),
+    );
+    for (const value of [OWNER, REPO, pull, TOKEN, pat, LOGIN])
+      assert.ok(!logs[0]!.includes(value), value);
+  }
+});
+
+test("comment Watch: the username read reaches GitHub byte for byte on the user and the PAT route, its answer passed on, logged only by id", async () => {
+  const pat = ["gh", "p_"].join("") + "FAKEPATWATCHUSER".padEnd(40, "0");
+  const patRecord: IntegrationRecord = {
+    ok: true,
+    credential: encodeGithubPatRecord({
+      login: LOGIN,
+      githubUserId: 101,
+      tokenKind: githubPatKind(pat)!,
+      token: pat,
+      addedAt: 1_900_000_000_000,
+    }),
+  };
+  const connection: IntegrationRecord = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: LOGIN,
+      githubUserId: 101,
+      accessToken: TOKEN,
+    }),
+  };
+  // A name no log line holds by chance, in either case.
+  const watched = "Fake-Watched_Person9";
+  const user = JSON.stringify({
+    data: { user: { login: "fake-watched_person9", databaseId: 918_273_645 } },
+  });
+  const body = { query: WATCH_USER, variables: { login: watched } };
+  for (const credential of [undefined, "pat"] as const) {
+    fake.reset();
+    fake.script.other = (_seen, res) => {
+      res.raw.writeHead(200, {
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "4998",
+        "x-ratelimit-reset": "1700000000",
+        "x-ratelimit-resource": "graphql",
+      });
+      res.raw.end(user);
+    };
+    const logs: string[] = [];
+    const api = createGithubApi({
+      toolOff: () => false,
+      vault: {
+        integrationGet: async (_userId: string, integration: string) =>
+          integration === "github-pat" ? patRecord : connection,
+      },
+      githubPersonalTokens: true,
+      log: (line) => logs.push(line),
+      endpoint: fake.endpoint,
+    });
+    const result = await api.call(
+      payloadOf({
+        method: "POST",
+        path: "/graphql",
+        body,
+        ...(credential ? { credential } : {}),
+      }),
+      CLIENT,
+      new AbortController().signal,
+    );
+    assert.deepEqual(result.json, {
+      status: 200,
+      headers: {
+        "x-ratelimit-remaining": "4998",
+        "x-ratelimit-reset": "1700000000",
+        "x-ratelimit-resource": "graphql",
+      },
+      body: user,
+      login: LOGIN,
+    });
+    assert.equal(fake.seen.length, 1);
+    const seen = fake.seen[0]!;
+    assert.equal(seen.method, "POST");
+    assert.equal(seen.path, "/graphql");
+    assert.equal(seen.body, JSON.stringify(body));
+    assert.equal(seen.bearer, credential ? pat : TOKEN);
+    assert.equal(logs.length, 1);
+    assert.match(
+      logs[0]!,
+      new RegExp(
+        `^github\\.api: graphql\\.watchUser 200 \\d+ms via ${credential ? "pat" : "user"}$`,
+      ),
+    );
+    for (const value of [
+      watched,
+      watched.toLowerCase(),
+      "918273645",
+      TOKEN,
+      pat,
+    ])
+      assert.ok(!logs[0]!.includes(value), value);
+  }
+});
+
+test("github.api needs no vault change of its own (V7); the current vault minor is 1.12 for the bound Coder record", () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.12");
 });

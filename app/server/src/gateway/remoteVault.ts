@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.11` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.12` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -15,6 +15,10 @@
 import { randomBytes, X509Certificate } from "node:crypto";
 import tls from "node:tls";
 import {
+  ATLASSIAN_CONNECT_WAIT_MS,
+  ATLASSIAN_GET_WAIT_MS,
+} from "./atlassianWait.ts";
+import {
   WorkerConnection,
   WorkerRequestError,
   WorkerRequestNotSentError,
@@ -25,6 +29,7 @@ import type { LeaseProvider, LoginBinding } from "./leases.ts";
 import { LoginNotRun, LoginOutcomeUnknown } from "./logins.ts";
 import type { GatewayProfile } from "./profiles.ts";
 import {
+  CODER_RECORD_MINOR,
   COMPAT_RECORD_MINOR,
   GATEWAY_VAULT_PROTOCOL,
   OUTSIDE_ACCOUNTS,
@@ -71,13 +76,7 @@ const CREDENTIAL_TIMEOUT_MS = 30_000;
 const KEEPALIVE_MS = 15_000;
 /** Dial, TLS handshake and `vault.hello` each get this long. */
 const CONNECT_TIMEOUT_MS = 10_000;
-/**
- * An integration call the vault has not answered by then is unavailable. A
- * get may wait for a refresh (8 s at the vault, behind its record's lane) and
- * a connect for an exchange and a site list (8 s each); the vault finishes
- * either way, so a late answer loses nothing there. A put or clear only
- * writes, behind the lane.
- */
+/** These bounds stop the edge's wait, not the vault's writer lane. */
 const INTEGRATION_WRITE_TIMEOUT_MS = 10_000;
 const INTEGRATION_GET_TIMEOUT_MS = 20_000;
 const INTEGRATION_CONNECT_TIMEOUT_MS = 30_000;
@@ -98,6 +97,7 @@ const TOKEN_ONLY_SINCE: Partial<Record<Integration, number>> = {
   brave: 9,
   "slack-token": 10,
   tempo: 11,
+  coder: CODER_RECORD_MINOR,
 };
 
 const UNAVAILABLE: VaultCredential = {
@@ -111,8 +111,7 @@ export interface RemoteVaultOptions {
   port: number;
   tls: VaultLinkTls;
   /**
-   * Test seam: every integration call's deadline; else 10 s for a put or
-   * clear, 20 s for a get, 30 s for a connect.
+   * Test seam: overrides the edge's wait bound for every integration call.
    */
   integrationTimeoutMs?: number;
 }
@@ -437,7 +436,9 @@ export function createRemoteVault(
   /**
    * One integration request, bounded (Task-1397): no link, the deadline or
    * `signal` first, or any request error answers unavailable; `VAULT_LOCKED`
-   * answers locked. A late reply settles a promise nobody reads.
+   * answers locked. The signal and timer only end this wait. Do not pass them
+   * to WorkerConnection.request: a vault get can start a rotating grant, and
+   * it must finish and store its result even when the caller is gone.
    */
   const integrationCall = async <T>(
     method: string,
@@ -587,7 +588,7 @@ export function createRemoteVault(
   /**
    * The linked vault answered a version older than the one that added this
    * token-only record (`github-pat` 1.4, `forgejo` 1.6, `context7` and
-   * `brave` 1.9, `slack-token` 1.10, `tempo` 1.11), so it keeps none.
+   * `brave` 1.9, `slack-token` 1.10, `tempo` 1.11, `coder` 1.12), so it keeps none.
    * Without a link (or before its handshake) this is false and the call
    * answers `unavailable` as any other.
    */
@@ -605,9 +606,13 @@ export function createRemoteVault(
    * absent.
    */
   const keepsNo = (integration: Integration): boolean => {
-    if (integration !== "openai-compatible") return oldVault(integration);
-    // Unlike `github-pat`, never sent before the handshake named 1.7.
-    return !vaultSpeaks(connection?.peerVersion, COMPAT_RECORD_MINOR);
+    if (integration === "openai-compatible")
+      return !vaultSpeaks(connection?.peerVersion, COMPAT_RECORD_MINOR);
+    // A Coder token also waits for the handshake to name its minor.
+    return (
+      (integration === "coder" && connection?.peerVersion === undefined) ||
+      oldVault(integration)
+    );
   };
   /** Each integration's connect over the link. */
   const connects: {
@@ -627,7 +632,7 @@ export function createRemoteVault(
           ...(site !== undefined ? { site } : {}),
         },
         decodeConnect.atlassian,
-        INTEGRATION_CONNECT_TIMEOUT_MS,
+        ATLASSIAN_CONNECT_WAIT_MS,
       ),
     slack: (userId, { code, redirectUri, team }) =>
       integrationCall(
@@ -766,9 +771,9 @@ export function createRemoteVault(
       return unsealed ? { ok: false, unsealed: true } : outcome;
     },
     integrationGet: (userId, integration, { signal } = {}) =>
-      // Before the handshake the vault's version is unknown: a compatible
-      // record read as absent would let a save replace the user's other keys.
-      integration === "openai-compatible" &&
+      // Before the handshake the vault's version is unknown. Don't report a
+      // compatible or Coder record as absent before we can ask.
+      (integration === "openai-compatible" || integration === "coder") &&
       connection?.peerVersion === undefined
         ? Promise.resolve({ ok: false, unavailable: true })
         : keepsNo(integration)
@@ -777,7 +782,9 @@ export function createRemoteVault(
               VAULT_METHODS.integrationGet,
               { userId, integration },
               decodeRecord,
-              INTEGRATION_GET_TIMEOUT_MS,
+              integration === "atlassian"
+                ? ATLASSIAN_GET_WAIT_MS
+                : INTEGRATION_GET_TIMEOUT_MS,
               signal,
             ),
     integrationClear: (userId, integration) =>

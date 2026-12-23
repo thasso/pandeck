@@ -6,7 +6,8 @@ import {
   type ScheduleActor,
   type ScheduleSummary,
 } from "@assistant/shared/schedules";
-import type { ProjectSummary } from "@assistant/shared";
+import type { ProjectSummary, ScheduleWakeStatus } from "@assistant/shared";
+import { scheduleWakeCopy } from "./scheduleWakeCopy.ts";
 import { PageHeader, type PageHeaderBack } from "../PageHeader.tsx";
 import { newSessionTargetLine } from "./scheduleTargetLine.ts";
 import { ListRow } from "../common/ListRow.tsx";
@@ -104,6 +105,7 @@ interface Props {
   listError: string | null;
   onRetry: () => void;
   paused: boolean;
+  scheduleWake?: ScheduleWakeStatus | null;
   /** `scheduleMutations`, by `scheduleMutationKey`/`SCHEDULES_PAUSE_KEY`. */
   mutations: Record<string, LoadState<true>>;
   /** `scheduleAttempts`: what each key's latest write asked for. */
@@ -135,6 +137,7 @@ export function SchedulesPage({
   listError,
   onRetry,
   paused,
+  scheduleWake,
   mutations,
   attempts,
   onSetPaused,
@@ -145,6 +148,7 @@ export function SchedulesPage({
   projects,
 }: Props) {
   const scrollRef = useListScroll({ listKey: "schedules" });
+  const wakeNote = scheduleWakeCopy(scheduleWake);
   const [filter, setFilter] = useState<ScheduleFilter>("active");
   const [deleting, setDeleting] = useState<ScheduleDeleteTarget | null>(null);
   const onHeadId = useId();
@@ -266,6 +270,9 @@ export function SchedulesPage({
               {SCHEDULES_PAUSED_NOTE}
             </p>
           ) : null}
+          {wakeNote && (
+            <p className="text-sm text-muted-foreground">{wakeNote}</p>
+          )}
           {listError ? (
             <ErrorNote message={listError} onRetry={onRetry} />
           ) : null}

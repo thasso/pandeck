@@ -32,6 +32,7 @@ import {
   requestSignal,
   requireData,
   requirePullRequestList,
+  requireStatedPullRequestState,
 } from "./hostingRequests.ts";
 import {
   closePullRequestWith,
@@ -129,15 +130,15 @@ export async function readPullRequest(
 
 /** The state fields every caller maps the same way; `gitHosting.ts` adds the stack. */
 export function githubPullRequestState(pull: GithubPull) {
-  const merged = pull.merged === true || Boolean(pull.merged_at);
+  const state = requireStatedPullRequestState(
+    pull.state,
+    pull.merged === true || Boolean(pull.merged_at),
+    pull.number,
+  );
   return {
     number: pull.number,
-    state: merged
-      ? ("merged" as const)
-      : pull.state === "open"
-        ? ("open" as const)
-        : ("closed" as const),
-    merged,
+    state,
+    merged: state === "merged",
     // GitHub computes this asynchronously and answers `null` right after a
     // push while it recomputes; never coerce that into `false` (conflict).
     mergeable: typeof pull.mergeable === "boolean" ? pull.mergeable : null,

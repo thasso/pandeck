@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "@assistant/shared";
 import { describeTimelineCache } from "@assistant/shared/runtime";
+import { bodyContentHash } from "@assistant/shared/session";
 
 /**
  * The lifecycle of a durable-body read (`loadTimelineBlock`), through the
@@ -76,6 +77,7 @@ class NearObserver {
 }
 
 await import("./components/MessageList.tsx");
+await import("./components/GoogleWorkspaceToolCard.tsx");
 const App = (await import("./App.tsx")).default;
 const { ShortcutsProvider } = await import("./components/common/shortcuts.tsx");
 
@@ -223,7 +225,9 @@ const TIMELINE = [
  * splices its OWN cached entry objects back in, so every lazy ref keeps its
  * identity and no block effect re-fires.
  */
-function snapshotMessage(cacheHit = false): ServerMessage {
+function snapshotMessage(
+  cacheHit = false,
+): Extract<ServerMessage, { type: "snapshot" }> {
   const base = describeTimelineCache(TIMELINE as never, 0);
   return {
     type: "snapshot",
@@ -248,7 +252,7 @@ function snapshotMessage(cacheHit = false): ServerMessage {
         : { timelineStart: 0, timeline: TIMELINE }),
       streaming: [],
     },
-  } as unknown as ServerMessage;
+  } as unknown as Extract<ServerMessage, { type: "snapshot" }>;
 }
 
 const BLOCK = { entryId: "a1", blockIndex: 0, kind: "thinking" as const };
@@ -260,7 +264,10 @@ function reads(socket: ScenarioSocket) {
   );
 }
 
-function loaded(sessionId: string, content: string): ServerMessage {
+function loaded(
+  sessionId: string,
+  content: string,
+): Extract<ServerMessage, { type: "timelineBlockLoaded" }> {
   return { type: "timelineBlockLoaded", sessionId, ...BLOCK, content };
 }
 
@@ -274,7 +281,7 @@ function failed(reason: "error" | "unavailable"): ServerMessage {
   };
 }
 
-async function openChat(): Promise<ScenarioSocket> {
+async function openChat(initial = snapshotMessage()): Promise<ScenarioSocket> {
   window.history.replaceState(null, "", `/sessions/${SESSION}`);
   await act(async () => {
     root!.render(
@@ -289,14 +296,14 @@ async function openChat(): Promise<ScenarioSocket> {
     socket.open();
     socket.receive(readyMessage());
   });
-  await act(async () => socket.receive(snapshotMessage()));
+  await act(async () => socket.receive(initial));
   await tick();
   return socket;
 }
 
 async function reconnect(
   previous: ScenarioSocket,
-  cacheHit = false,
+  snapshot = snapshotMessage(),
 ): Promise<ScenarioSocket> {
   await act(async () => previous.close());
   await tick(1_100);
@@ -306,12 +313,142 @@ async function reconnect(
   // snapshot first, then `ready` carrying that session's state.
   await act(async () => {
     next.open();
-    next.receive(snapshotMessage(cacheHit));
+    next.receive(snapshot);
     next.receive(readyMessage(true));
   });
   await tick();
   return next;
 }
+
+it("subscribes to a live card payload and keeps a terminal durable read failure on the card", async () => {
+  const live = '{"events":[{"title":"Live event"}]}';
+  const durable = '{"events":[{"title":"Next event"}]}';
+  const digest = '{"cardShown":true,"eventCount":1}';
+  const name = "google_calendar_list_events";
+  const key = {
+    streamId: "call",
+    blockIndex: 0,
+    kind: "toolCardPayload",
+  } as const;
+  const block = {
+    entryId: "result",
+    blockIndex: 0,
+    kind: "toolCardPayload",
+  } as const;
+  const initial = snapshotMessage();
+  const socket = await openChat({
+    ...initial,
+    snapshot: {
+      ...initial.snapshot,
+      runState: "running",
+      timeline: [],
+      totalEntryCount: 0,
+      streaming: [
+        {
+          kind: "tool",
+          streamId: key.streamId,
+          toolCallId: key.streamId,
+          name,
+          input: { render: true },
+          done: true,
+          cardPayloadLive: { ...key, length: live.length },
+        },
+      ],
+    },
+  });
+  expect(socket.sent).toContainEqual({
+    type: "setLiveBodySubscriptions",
+    sessionId: SESSION,
+    bodies: [key],
+  });
+  expect(reads(socket)).toEqual([]);
+  expect(container!.textContent).toContain("Loading…");
+
+  await act(async () =>
+    socket.receive({
+      type: "event",
+      sessionId: SESSION,
+      event: {
+        type: "liveBody",
+        key,
+        mode: "replace",
+        offset: 0,
+        content: live,
+        length: live.length,
+      },
+    }),
+  );
+  await tick();
+  expect(container!.querySelector("tbody")?.textContent).toContain(
+    "Live event",
+  );
+
+  await act(async () =>
+    socket.receive({
+      type: "event",
+      sessionId: SESSION,
+      event: {
+        type: "timelineDelta",
+        entries: [
+          {
+            type: "message",
+            role: "assistant",
+            id: "declared",
+            seq: 1,
+            createdAt: "t",
+            content: [
+              {
+                type: "toolCall",
+                toolCallId: key.streamId,
+                name,
+                input: { render: true },
+              },
+            ],
+          },
+          {
+            type: "message",
+            role: "toolResult",
+            id: block.entryId,
+            seq: 2,
+            createdAt: "t",
+            toolCallId: key.streamId,
+            content: [{ type: "text", text: digest }],
+            cardPayloadLazy: {
+              ...block,
+              fullLength: durable.length,
+              previewLength: 0,
+              contentHash: bodyContentHash(durable),
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await tick();
+  expect(reads(socket)).toEqual([{ type: "loadTimelineBlock", ...block }]);
+  expect(container!.querySelector("table")).toBeNull();
+  expect(container!.textContent).toContain("Loading…");
+
+  const failure = {
+    type: "timelineBlockFailed",
+    sessionId: SESSION,
+    ...block,
+    reason: "error",
+    message: "Synthetic read failure",
+  } as const;
+  await act(async () => socket.receive(failure));
+  await tick(1_600);
+  expect(reads(socket)).toHaveLength(2);
+  expect(container!.textContent).not.toContain(failure.message);
+  await act(async () => socket.receive(failure));
+  await tick(2_000);
+  expect(reads(socket)).toHaveLength(2);
+  expect(container!.querySelector('[role="alert"]')?.textContent).toBe(
+    failure.message,
+  );
+  expect(container!.querySelector("table")).toBeNull();
+  expect(container!.textContent).not.toContain("0 events");
+});
 
 describe("durable-body reads", () => {
   it("retries a failed read once, and a second failure is terminal for the transport", async () => {
@@ -348,7 +485,7 @@ describe("durable-body reads", () => {
     // entries, so the client splices its own cached entry objects back in.
     // Every lazy ref keeps its identity, no block effect re-fires — only the
     // pending-read reissue can ask again.
-    const second = await reconnect(socket, true);
+    const second = await reconnect(socket, snapshotMessage(true));
     expect(
       new URL(second.url, "http://localhost").searchParams.get("tlf"),
     ).toBe(describeTimelineCache(TIMELINE as never, 0).fingerprint);
@@ -359,6 +496,141 @@ describe("durable-body reads", () => {
     await act(async () => second.receive(loaded(SESSION, FULL)));
     await tick();
     expect(container!.textContent).toContain(FULL);
+  });
+
+  it("keeps fetched bodies through a declaring correction and reconnect after eviction", async () => {
+    window.localStorage.setItem(
+      "assistant.prefs",
+      JSON.stringify({
+        showThinking: true,
+        expandThinking: true,
+        showTools: true,
+        expandTools: true,
+      }),
+    );
+    const inputRef = {
+      entryId: BLOCK.entryId,
+      blockIndex: 1,
+      kind: "toolInput",
+    } as const;
+    const input = { details: "full tool input stays visible" };
+    const serialized = JSON.stringify(input);
+    function declaring(
+      summary: string,
+      thinkingHash: string,
+      inputHash: string,
+    ) {
+      return {
+        id: BLOCK.entryId,
+        seq: 2,
+        createdAt: "t",
+        type: "message",
+        role: "assistant",
+        content: [
+          {
+            type: "thinking",
+            text: PREVIEW,
+            lazy: {
+              ...BLOCK,
+              fullLength: FULL.length,
+              previewLength: PREVIEW.length,
+              contentHash: thinkingHash,
+            },
+          },
+          {
+            type: "toolCall",
+            toolCallId: "call",
+            name: "custom_tool",
+            input: null,
+            inputSummary: summary,
+            inputLazy: {
+              ...inputRef,
+              fullLength: serialized.length,
+              previewLength: 0,
+              contentHash: inputHash,
+            },
+          },
+        ],
+      } as const;
+    }
+    function snapshot(entry: ReturnType<typeof declaring>) {
+      const msg = snapshotMessage();
+      msg.snapshot.timeline = [
+        msg.snapshot.timeline[0]!,
+        { ...entry, content: [...entry.content] },
+      ];
+      return msg;
+    }
+    const thinkingHash = bodyContentHash(FULL);
+    const inputHash = bodyContentHash(serialized);
+    const corrected = snapshot(
+      declaring("corrected summary", thinkingHash, inputHash),
+    );
+    const socket = await openChat(
+      snapshot(declaring("preview summary", thinkingHash, inputHash)),
+    );
+    const requests = [BLOCK, inputRef].map((ref) => ({
+      type: "loadTimelineBlock",
+      ...ref,
+    }));
+    expect(reads(socket)).toEqual(requests);
+    await act(async () => {
+      socket.receive(loaded(SESSION, FULL));
+      socket.receive({
+        type: "timelineBlockLoaded",
+        sessionId: SESSION,
+        ...inputRef,
+        content: input,
+      });
+    });
+    function expectFullBodies() {
+      expect(container!.textContent).toContain(FULL);
+      expect(container!.textContent).toContain(input.details);
+    }
+    expectFullBodies();
+
+    function delta(target: ReturnType<typeof snapshotMessage>): ServerMessage {
+      return {
+        type: "event",
+        sessionId: SESSION,
+        event: {
+          type: "timelineDelta",
+          entries: [target.snapshot.timeline[1]!],
+        },
+      };
+    }
+    await act(async () => socket.receive(delta(corrected)));
+    expectFullBodies();
+    expect(reads(socket)).toEqual(requests);
+
+    // Three 3 MiB replies for another session force the two earlier bodies
+    // out of this hook's 8 MiB cache without replacing the mounted rows.
+    const pressure = "x".repeat(768 * 1024);
+    await act(async () => {
+      for (let i = 0; i < 3; i++)
+        socket.receive({
+          ...loaded(OTHER, pressure),
+          entryId: `pressure-${i}`,
+        });
+    });
+    expectFullBodies();
+    const next = await reconnect(socket, corrected);
+    expectFullBodies();
+    expect(reads(next)).toEqual([]);
+
+    // A changed hash does not authorize carrying a body, even at the same length.
+    const changed = snapshot(
+      declaring(
+        "unverified summary",
+        bodyContentHash(FULL.toUpperCase()),
+        bodyContentHash(serialized.toUpperCase()),
+      ),
+    );
+    await act(async () => next.receive(delta(changed)));
+    await tick();
+    expect(container!.textContent).not.toContain(FULL);
+    expect(container!.textContent).not.toContain(input.details);
+    expect(reads(next)).toEqual(requests);
   });
 
   it("stops asking for a block the server says is gone, until a snapshot says otherwise", async () => {
@@ -375,7 +647,7 @@ describe("durable-body reads", () => {
     // identity and the still-open block's effect does not re-fire — so the
     // ONE bounded read that follows can only come from the snapshot requeuing
     // what the server had refused. Then it is answered, with no toggle.
-    const second = await reconnect(socket, true);
+    const second = await reconnect(socket, snapshotMessage(true));
     expect(reads(second)).toEqual([{ type: "loadTimelineBlock", ...BLOCK }]);
     await tick(3_000);
     expect(reads(second)).toHaveLength(1);

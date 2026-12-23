@@ -48,6 +48,16 @@ describe("startedModelDisabled", () => {
     expect(startedModelDisabled(pi(login), model("claude-sdk"))).toBe(true);
   });
 
+  it("uses the pi account when known and does not treat its listing as authoritative", () => {
+    const listed = { ...pi(endpointA), accountModels: [model(endpointB.id)] };
+    expect(startedModelDisabled(listed, model(endpointA.id))).toBe(false);
+    expect(startedModelDisabled(listed, model(endpointB.id))).toBe(true);
+    const unbound = { ...listed, account: undefined };
+    expect(startedModelDisabled(unbound, model(endpointA.id))).toBe(false);
+    expect(startedModelDisabled(unbound, model("claude"))).toBe(false);
+    expect(startedModelDisabled(unbound, model("claude-sdk"))).toBe(true);
+  });
+
   it("lets a started Claude session pick the Claude models its account offers", () => {
     const claudeAccount = { id: "work", provider: "claude" } as const;
     const claude = (
@@ -64,7 +74,14 @@ describe("startedModelDisabled", () => {
     expect(startedModelDisabled(claude(), opus)).toBe(false);
     expect(startedModelDisabled(claude(), haiku)).toBe(false);
     expect(startedModelDisabled(claude(), model("openai-codex"))).toBe(true);
-    // Its list known: only what it offers.
+    expect(
+      startedModelDisabled(claude(), { ...opus, provider: "claude" }),
+    ).toBe(true);
+    // Its list known: only what it offers, matching both provider and id.
+    expect(startedModelDisabled(claude([]), opus)).toBe(true);
+    expect(
+      startedModelDisabled(claude([{ ...opus, provider: "claude" }]), opus),
+    ).toBe(true);
     expect(startedModelDisabled(claude([opus]), opus)).toBe(false);
     expect(startedModelDisabled(claude([opus]), haiku)).toBe(true);
     expect(startedModelDisabled(claude([opus]), model("openai-codex"))).toBe(
@@ -73,12 +90,14 @@ describe("startedModelDisabled", () => {
   });
 
   it("keeps a started session of unknown harness read-only", () => {
-    expect(
-      startedModelDisabled(
-        { harness: undefined, started: true, account: undefined },
-        model("openai-codex"),
-      ),
-    ).toBe(true);
+    for (const harness of [undefined, "constructor" as never])
+      for (const provider of ["openai-codex", "claude-sdk"])
+        expect(
+          startedModelDisabled(
+            { harness, started: true, account: undefined },
+            model(provider),
+          ),
+        ).toBe(true);
   });
 
   it("offers everything before the first turn", () => {

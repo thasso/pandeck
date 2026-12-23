@@ -280,13 +280,15 @@ gateway values or overrides. It holds what this box would use in local mode.
   mirror, which can still be empty.
 
 **The attempt.** A copy is eligible when the edge is supported, the copy is
-current, its user is the connected user and it has no `@profile`. Each mirror
-notification queues one attempt for an eligible identity that has none yet. When
-the attempt runs it checks again that the identity is unchanged and still
-eligible. If not, it is abandoned and sends nothing. Otherwise it sends
-`settings.write {mode: "initialize"}` with the seed (zero entries allowed),
-**fenced** to the identity: the link sends only while `writeFence()` names the
-same generation, namespace and user, and refuses as offline otherwise.
+current, its user is the connected user, it has no `@profile` and the box's
+first run is not `pending` ("First run" below). Each mirror notification, and
+first run leaving `pending`, queues one attempt for an eligible identity that
+has none yet. When the attempt runs it checks again that the identity is
+unchanged and still eligible. If not, it is abandoned and sends nothing.
+Otherwise it sends `settings.write {mode: "initialize"}` with the seed (zero
+entries allowed), **fenced** to the identity: the link sends only while
+`writeFence()` names the same generation, namespace and user, and refuses as
+offline otherwise.
 
 **Unreadable files (C10).** A box whose settings files can't be read does not
 initialize and shows nothing. It logs one line per identity, naming the file and
@@ -551,7 +553,11 @@ naming the assistant, the memory opt-out, pinning the assistant's model when its
 saved slot cannot run, and turning the Claude SDK on for a signed-in gateway
 Claude account. Before activation (a fresh box's boot window, an uninitialized
 profile, an older edge) they write `app.json` as in local mode, which an
-initialized profile then outranks and an uninitialized one is seeded from. The
+initialized profile then outranks and an uninitialized one is seeded from. A box
+whose first run is `pending` does not initialize the profile: the seed waits
+until setup begins, so it carries the model, name and switches first run chose
+on the first account. Seeded at the first connect, the profile would become
+active without them and the writers above could no longer add them. The
 profile's values are the user's choice, and one box must not rewrite a shared
 slot for every box or create an override on its own. The pin skip is silent.
 When the gateway's assistant slot cannot run on this box, starting a fresh
@@ -1252,6 +1258,20 @@ predates compatible accounts can't create or save them. Those actions answer
 "the gateway does not support OpenAI-compatible accounts yet; update it". The
 gateway replaces the key with `[redacted]` in error answers and withholds an
 error body it cannot check ("`/compat` error answers" there).
+
+The gateway's own web page (Task-1617, `docs/workers.md` "The gateway's sign-in
+and UI") manages the same accounts for its signed-in user: add (name, base URL,
+optional key, thinking control), edit (base URL, replace or remove the key,
+thinking control) and remove, with the same rules. Those changes reach this
+server like any other gateway change. Its Discover models action has the gateway
+read the account's models for the page, as Test here does; either one stores
+them for every client. Either way the gateway, not this server, calls the
+endpoint: it must be reachable from the gateway's host, which may differ from
+this server's. The gateway reaches what its host reaches, and Pandeck adds no
+address restriction. A company LLM gateway reachable only from the company's
+devbox network, for example, works from a gateway on that network; a cloud
+gateway outside it needs DNS or a route to it first, an operator prerequisite
+outside Pandeck.
 
 When the server sees an edit, a discovery result or a rename, it updates the
 account's pi runtime, including one a running session or one-shot already holds.

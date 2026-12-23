@@ -1,36 +1,42 @@
 import { useEffect, useState } from "react";
 
-import {
-  ensureLanguageLoaded,
-  isLanguageSupported,
-  resolveHighlighterLanguage,
-} from "./highlighter";
+type Highlighter = typeof import("./highlighter.ts");
+let highlighter: Highlighter | undefined;
+let pending: Promise<Highlighter> | undefined;
 
-/**
- * Return whether a Shiki language is ready, importing an on-demand grammar when
- * needed. Callers can render plaintext while this is false and will re-render
- * once loading completes.
- */
-export function useHighlighterLanguage(language?: string): boolean {
-  const resolved = resolveHighlighterLanguage(language);
-  // The counter's VALUE is never read: bumping it is only how a finished grammar
-  // import asks for the re-render that re-reads the registry below.
+function loadHighlighter(): Promise<Highlighter> {
+  return (pending ??= import("./highlighter.ts")
+    .then((module) => (highlighter = module))
+    .finally(() => {
+      pending = undefined;
+    }));
+}
+
+/** Return the shared highlighter once the requested grammar is ready. */
+export function useHighlighterLanguage(
+  language?: string,
+): Highlighter | undefined {
+  // Read the module and grammar caches on every render. Reopening an already
+  // highlighted block should not flash plaintext.
+  const ready = highlighter?.isLanguageSupported(language)
+    ? highlighter
+    : undefined;
   const [, setLoadVersion] = useState(0);
 
   useEffect(() => {
-    if (!resolved || isLanguageSupported(resolved)) return;
+    if (ready || !language || language === "plaintext") return;
     let cancelled = false;
-    void ensureLanguageLoaded(resolved).then((loaded) => {
-      if (!cancelled && loaded) setLoadVersion((current) => current + 1);
-    });
+    void (highlighter ? Promise.resolve(highlighter) : loadHighlighter())
+      .then((module) => module.ensureLanguageLoaded(language))
+      .then((loaded) => {
+        if (!cancelled && loaded) setLoadVersion((current) => current + 1);
+      })
+      // A failed optional import leaves the source usable as plaintext.
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [resolved]);
+  }, [ready, language]);
 
-  // A lookup against the module-level registry the effect above mutates, so it
-  // is read on every render. Memoizing it would key the answer on `resolved`
-  // alone and freeze a language at "unsupported" for as long as it stayed
-  // mounted, however long ago its grammar finished loading.
-  return isLanguageSupported(resolved);
+  return ready;
 }

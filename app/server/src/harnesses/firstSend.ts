@@ -58,6 +58,16 @@ interface FirstSendStart {
   worktree: { id: string; path: string } | null;
   /** The session-start evidence its prompt conditions freeze. */
   evidence: SessionPromptEvidence;
+  /**
+   * Said right before the engine creates the session: from here on a session
+   * may exist even when creation then throws.
+   */
+  creating(): void;
+  /**
+   * Said the moment creation returns, before any later step (its window, its
+   * context, its prompt) can refuse or throw: the session exists.
+   */
+  exists(live: LiveSession): void;
 }
 
 /** The session a first send created, and how a Task link names it. */
@@ -66,7 +76,11 @@ interface FirstSendSession {
   ref: TaskSessionRef;
 }
 
-/** Bring the session live; a refusal here still writes nothing. */
+/**
+ * Bring the session live. A refusal before {@link FirstSendStart.creating}
+ * writes nothing; one after {@link FirstSendStart.exists} names a session
+ * that exists.
+ */
 type CreateFirstSendSession = (
   start: FirstSendStart,
 ) => Promise<{ refusal: FirstSendRefusal } | FirstSendSession>;
@@ -355,9 +369,15 @@ const engines: Record<Harness, FirstSendEngine> = {
             },
           };
       }
-      const create: CreateFirstSendSession = async ({ worktree, evidence }) => {
+      const create: CreateFirstSendSession = async ({
+        worktree,
+        evidence,
+        creating,
+        exists,
+      }) => {
         const frozen = await agentAtCreation(req, profileId, agent);
         if ("refusal" in frozen) return frozen;
+        creating();
         const live = await createSession({
           harness: "pi",
           agentType: req.agentType,
@@ -373,6 +393,7 @@ const engines: Record<Harness, FirstSendEngine> = {
           requiresEnterprise: req.requiresEnterprise,
           promptEvidence: evidence,
         });
+        exists(live);
         const windowRefusal = await applyFirstSendWindow(
           live,
           req.compactionWindow,
@@ -426,9 +447,15 @@ const engines: Record<Harness, FirstSendEngine> = {
           throw err;
         }
       }
-      const create: CreateFirstSendSession = async ({ worktree, evidence }) => {
+      const create: CreateFirstSendSession = async ({
+        worktree,
+        evidence,
+        creating,
+        exists,
+      }) => {
         const frozen = await agentAtCreation(req, profileId, agent);
         if ("refusal" in frozen) return frozen;
+        creating();
         let live: LiveSession;
         try {
           live = await createSession({
@@ -457,6 +484,7 @@ const engines: Record<Harness, FirstSendEngine> = {
             return { refusal: { message: err.message, onSession: true } };
           throw err;
         }
+        exists(live);
         const windowRefusal = await applyFirstSendWindow(
           live,
           req.compactionWindow,

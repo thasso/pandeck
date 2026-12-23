@@ -114,6 +114,15 @@ test("an active listItems read uses a partial active index, globally and per own
   }
 });
 
+test("instance activity scans the partial active index without reading job history", () => {
+  const plan = planText(BACKGROUND_WORK_REGISTRY_SQL.activeWorkCounts, []);
+  assert.match(
+    plan,
+    /USING INDEX background_work_items_(boot|owner_active)_idx/,
+  );
+  assert.doesNotMatch(plan, /registry_idx/);
+});
+
 test("an owner's active counts search the owner's partial active index", () => {
   const plan = planText(BACKGROUND_WORK_REGISTRY_SQL.ownerActiveCounts, [
     OWNER,

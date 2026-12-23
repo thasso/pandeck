@@ -893,6 +893,35 @@ test("compatible role configs run on their own account, read-only (rule P)", asy
   );
 });
 
+test("a missing exact workflow model refuses without creation or delivery", async () => {
+  const { run } = createRun();
+  const step = appendAgent(run.id, {
+    role: "implementer",
+    objective: "implement",
+    resultContract: contracts.IMPLEMENTATION_RESULT_CONTRACT_ID,
+  });
+  const findPiModel = vi.fn().mockResolvedValue(undefined);
+  const create = vi.fn();
+  const prompt = vi.fn();
+  const executor = agentExecutor.createWorkflowAgentExecutor({
+    ...deps(),
+    findPiModel,
+    create,
+    prompt,
+  });
+
+  await assert.rejects(
+    executor.dispatch({ run, step, actor: ACTOR }),
+    /workflow model openai-codex:gpt-test is no longer available/,
+  );
+  assert.equal(store.getStep(step.id)?.executor, undefined);
+  assert.deepEqual(findPiModel.mock.calls, [
+    ["pi-profile", "openai-codex", "gpt-test"],
+  ]);
+  assert.equal(create.mock.calls.length, 0);
+  assert.equal(prompt.mock.calls.length, 0);
+});
+
 test("paused compatible workflow roles reload and resume through the engine without rewriting immutable inputs", async () => {
   const compat = {
     provider: "openai-compatible",

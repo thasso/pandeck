@@ -56,6 +56,11 @@ it("says the gateway's state below restart and connection, above a login, with a
     label: "Credential gateway incompatible",
     busy: false,
   });
+  expect(appStatus({ ...input, gatewayStatus: "revoked" })).toEqual({
+    kind: "gateway-revoked",
+    label: "Revoked on gateway. Re-enroll.",
+    busy: false,
+  });
   expect(appStatus({ ...input, gatewayStatus: "ok" })?.kind).toBe(
     "needs-login",
   );

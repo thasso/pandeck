@@ -21,6 +21,7 @@ import {
   renderedGoogleAnswer,
   renderProperty,
 } from "../../googleRenderArgs.ts";
+import { googleCalendarListEventsParamsSchema } from "../../googleReadSchemas.ts";
 import type { AgentTool } from "../../mcp/tool.ts";
 import {
   RemoteToolRefusal,
@@ -58,8 +59,23 @@ function remoteTool(descriptor: RemoteReadDescriptor): RemoteReadAgentTool {
     properties && typeof properties === "object" && !Array.isArray(properties)
       ? properties
       : {};
+  const calendar = name === "google_calendar_list_events";
   const localRender =
     render !== undefined && !Object.hasOwn(schemaProperties, "render");
+  const maxResults =
+    "maxResults" in schemaProperties ? schemaProperties.maxResults : undefined;
+  const calendarMaxResults =
+    calendar &&
+    maxResults &&
+    typeof maxResults === "object" &&
+    !Array.isArray(maxResults)
+      ? {
+          ...maxResults,
+          description:
+            googleCalendarListEventsParamsSchema.properties.maxResults
+              .description,
+        }
+      : undefined;
   return {
     name,
     label: name,
@@ -67,7 +83,11 @@ function remoteTool(descriptor: RemoteReadDescriptor): RemoteReadAgentTool {
     parameters: localRender
       ? {
           ...descriptor.inputSchema,
-          properties: { ...schemaProperties, render },
+          properties: {
+            ...schemaProperties,
+            render,
+            ...(calendarMaxResults ? { maxResults: calendarMaxResults } : {}),
+          },
         }
       : descriptor.inputSchema,
     sideEffects: "none",
@@ -76,12 +96,14 @@ function remoteTool(descriptor: RemoteReadDescriptor): RemoteReadAgentTool {
       if (!port || !remoteToolsConnected()) throw new Error(UNREACHABLE);
       if (!remoteProductEnabled(product)) throw new Error(DISABLED[product]);
       if (!remoteToolDispatchable(name)) throw new Error(noLongerOffered(name));
+      const withCard = calendar && params.render === true;
       let answer: RemoteToolAnswer;
       try {
         answer = await port.call(
           name,
           localRender ? expandRenderArgs(name, params) : params,
           ctx.signal ?? new AbortController().signal,
+          ...(withCard ? [{ cardPayload: true as const }] : []),
         );
       } catch (err) {
         if (err instanceof RemoteToolRefusal) {
@@ -92,6 +114,11 @@ function remoteTool(descriptor: RemoteReadDescriptor): RemoteReadAgentTool {
         throw new Error(UNREACHABLE);
       }
       if (!answer.ok) throw new Error(failureText(name, answer));
+      if (withCard && answer.cardPayload !== undefined)
+        return {
+          content: [{ type: "text", text: answer.text }],
+          cardPayload: answer.cardPayload,
+        };
       const text =
         render !== undefined && params.render === true
           ? renderedGoogleAnswer(answer.text)

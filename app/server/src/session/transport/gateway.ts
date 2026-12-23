@@ -56,11 +56,13 @@ import {
   compactToolInput,
   completedToolCardOf,
   shouldKeepFullToolInput,
+  TOOL_CARD_PAYLOAD_INLINE_BYTES,
 } from "../log/timelinePayloadPolicy.ts";
 
 const MESSAGE_DELTA_BATCH_MS = 50;
 
 export interface RuntimeViewer {
+  /** Treat the message and nested data as read-only. Timeline rows can be log-owned or shared across viewers. */
   send(message: ServerMessage): void;
 }
 
@@ -110,6 +112,38 @@ function bodyRef(
   };
 }
 
+/**
+ * A card payload as the wire carries it: whole when small, else a
+ * `toolCardPayload` ref the viewer subscribes to. Its length is in characters,
+ * as every live body's is; the inline bound is in UTF-8 bytes.
+ */
+function projectedCardPayload(
+  streamId: string,
+  payload: string | undefined,
+): { cardPayload?: string | LiveBodyRef } {
+  if (payload === undefined) return {};
+  if (Buffer.byteLength(payload) <= TOOL_CARD_PAYLOAD_INLINE_BYTES)
+    return { cardPayload: payload };
+  return {
+    cardPayload: bodyRef(
+      { streamId, blockIndex: 0, kind: "toolCardPayload" },
+      payload.length,
+    ),
+  };
+}
+
+/** The same choice in a stream's shape: inline `cardPayload` or `cardPayloadLive`. */
+function projectCardPayload(
+  streamId: string,
+  payload: string | undefined,
+): Pick<StreamingToolEntry, "cardPayload" | "cardPayloadLive"> {
+  const { cardPayload } = projectedCardPayload(streamId, payload);
+  if (cardPayload === undefined) return {};
+  return typeof cardPayload === "string"
+    ? { cardPayload }
+    : { cardPayloadLive: cardPayload };
+}
+
 function jsonLength(value: unknown): number {
   try {
     return Buffer.byteLength(JSON.stringify(value));
@@ -152,17 +186,25 @@ export class RuntimeTransport {
     // fetched backwards on demand (`loadTimelineRange`). A stale/malformed anchor
     // simply falls back to that window, preserving snapshot authority.
     const requestedCache = this.deps.timelineCache;
+    // An empty descriptor asks to reattach but offers no cached bodies.
+    // Echo only descriptor fields, not arbitrary fields from the request.
+    const offer =
+      requestedCache && requestedCache.entryCount > 0
+        ? {
+            projectionVersion: requestedCache.projectionVersion,
+            startIndex: requestedCache.startIndex,
+            entryCount: requestedCache.entryCount,
+            lastEntryId: requestedCache.lastEntryId,
+            lastEntrySeq: requestedCache.lastEntrySeq,
+            fingerprint: requestedCache.fingerprint,
+          }
+        : undefined;
     // Projected with bodies only where they are used: the tail the reader gets,
     // plus the range the browser claims to hold (which has to be fingerprinted
     // before a delta can answer it). Everything earlier is present, counted and
     // summed, but carries no blocks — see `SessionLog.clientTimelineForSnapshot`.
-    let projected = this.session.clientTimelineForSnapshot(
-      requestedCache?.startIndex,
-    );
+    let projected = this.session.clientTimelineForSnapshot(offer?.startIndex);
     let fullTimeline = projected.timeline;
-    // An EMPTY descriptor is the client's "my local copy is gone" signal, not a
-    // cache hit: it must fall through to the window like any other miss.
-    //
     // A MATCHING range is not enough either: the renderability floor applies to
     // an accepted anchor exactly as it does to the budget walk (Task 450). A
     // browser that cached an unrenderable range — all orphan tool results, e.g.
@@ -172,15 +214,14 @@ export class RuntimeTransport {
     // range cannot be extended here (the client holds only those entries), so
     // the anchor is DROPPED and the window answers instead.
     const base =
-      requestedCache &&
-      requestedCache.entryCount > 0 &&
-      timelineMatchesCacheDescriptor(fullTimeline, requestedCache) &&
+      offer &&
+      timelineMatchesCacheDescriptor(fullTimeline, offer) &&
       timelineRangeIsRenderable(
         fullTimeline,
-        requestedCache.startIndex,
+        offer.startIndex,
         fullTimeline.length,
       )
-        ? requestedCache
+        ? offer
         : undefined;
     // Where the browser will RENDER from once it prepends its cached range.
     let renderStart = base
@@ -214,7 +255,11 @@ export class RuntimeTransport {
         timeline: fullTimeline.slice(sendStart),
         timelineStart: sendStart,
         totalEntryCount: fullTimeline.length,
-        ...(base ? { timelineBase: base } : {}),
+        ...(base
+          ? { timelineBase: base }
+          : offer
+            ? { timelineRejectedBase: offer }
+            : {}),
         timelineCache:
           base && sendStart === fullTimeline.length
             ? base
@@ -302,10 +347,20 @@ export class RuntimeTransport {
       };
     }
     if (stream.kind !== "tool" || key.blockIndex !== 0) return undefined;
-    if (key.kind === "toolInput")
-      return { content: stream.input, length: jsonLength(stream.input) };
-    const output = stream.output ?? "";
-    return { content: output, length: output.length };
+    // Each tool body by its own kind: a payload key must never answer output.
+    switch (key.kind) {
+      case "toolInput":
+        return { content: stream.input, length: jsonLength(stream.input) };
+      case "toolOutput": {
+        const output = stream.output ?? "";
+        return { content: output, length: output.length };
+      }
+      case "toolCardPayload":
+        // Final at `toolEnd`, so one `replace` is all it ever sends.
+        return stream.cardPayload === undefined
+          ? undefined
+          : { content: stream.cardPayload, length: stream.cardPayload.length };
+    }
   }
 
   /* ------------------------------ projection ----------------------------- */
@@ -370,18 +425,24 @@ export class RuntimeTransport {
       inputSummary: _inputSummary,
       output: _output,
       outputLive: _outputLive,
+      cardPayload: _cardPayload,
+      cardPayloadLive: _cardPayloadLive,
       ...rest
     } = stream;
     const output = stream.output ?? "";
+    const hasCardPayload = stream.cardPayload !== undefined;
     const card = stream.done
       ? completedToolCardOf(
           stream.name,
           stream.input,
           output,
           stream.isError ?? false,
+          hasCardPayload,
         )
       : null;
     const keepInput = card !== null && toolCardReadsInput(card);
+    const keepOutput =
+      card !== null && toolCardReadsOutput(card, { hasCardPayload });
     const compact = compactToolInput(
       stream.name,
       stream.input,
@@ -401,8 +462,8 @@ export class RuntimeTransport {
             ),
           }
         : {}),
-      output: card !== null && toolCardReadsOutput(card) ? output : "",
-      ...(card === null
+      output: keepOutput ? output : "",
+      ...(card === null || (card === "googleWorkspace" && !keepOutput)
         ? {
             outputLive: bodyRef(
               { streamId: stream.streamId, blockIndex: 0, kind: "toolOutput" },
@@ -411,6 +472,7 @@ export class RuntimeTransport {
             ),
           }
         : {}),
+      ...projectCardPayload(stream.streamId, stream.cardPayload),
     };
   }
 
@@ -459,36 +521,46 @@ export class RuntimeTransport {
         if (event.envelope.type === "toolEnd") {
           // The runtime mirrored this completion into the tool stream already
           // (`liveSession.ts`), so the body below is its final output.
-          const { toolId, output, isError } = event.envelope;
+          const { toolId, output, isError, cardPayload } = event.envelope;
+          const hasCardPayload = cardPayload !== undefined;
           const stream = this.session.liveStream(toolId);
           const card =
             stream?.kind === "tool"
-              ? completedToolCardOf(stream.name, stream.input, output, isError)
+              ? completedToolCardOf(
+                  stream.name,
+                  stream.input,
+                  output,
+                  isError,
+                  hasCardPayload,
+                )
               : null;
-          // A card completion below is authoritative and already carries every
-          // output byte the card reads. Do not send the same final body first.
-          if (card === null) this.relayToolOutput(toolId, output, true);
+          const keepOutput =
+            card !== null && toolCardReadsOutput(card, { hasCardPayload });
+          // If the event doesn't inline the output, deliver its final bytes on
+          // demand. The question card has no body to show.
+          if (!keepOutput && card !== "agentQuestion")
+            this.relayToolOutput(toolId, output, true);
           this.flush();
           this.sendEvent({
             type: "toolEnded",
             streamId: toolId,
             isError,
-            output:
-              card !== null && toolCardReadsOutput(card)
-                ? output
-                : bodyRef(
-                    {
-                      streamId: toolId,
-                      blockIndex: 0,
-                      kind: "toolOutput",
-                    },
-                    output.length,
-                    countLines(output),
-                  ),
+            output: keepOutput
+              ? output
+              : bodyRef(
+                  {
+                    streamId: toolId,
+                    blockIndex: 0,
+                    kind: "toolOutput",
+                  },
+                  output.length,
+                  countLines(output),
+                ),
             ...(card !== null ? { card: true } : {}),
             ...(card !== null && toolCardReadsInput(card)
               ? { input: stream?.kind === "tool" ? stream.input : undefined }
               : {}),
+            ...projectedCardPayload(toolId, cardPayload),
           });
           return;
         }
@@ -499,6 +571,7 @@ export class RuntimeTransport {
         // Preserve event ordering: any terminal/non-delta event must see all
         // prior text/thinking first, even if the batch window has not elapsed.
         this.flush();
+        // Only the projected rows are shared across this append's deliveries.
         const entries = this.session.clientTimelineDelta(event.entry.id);
         // Never put a raw runtime entry on the client wire. All current append
         // sources project at least one row; an empty projection is safer to drop

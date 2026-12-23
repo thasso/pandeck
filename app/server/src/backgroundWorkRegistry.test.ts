@@ -8,13 +8,11 @@ import { test } from "vitest";
 import {
   backgroundWorkBlockedReason,
   settleBlockedReason,
-  type BackgroundWorkItemSummary,
   type ServerMessage,
   type SessionListItem,
 } from "@assistant/shared";
 import {
   backgroundWorkSnapshot,
-  backgroundWorkStateItems,
   backgroundWorkTopic,
   BACKGROUND_WORK_SNAPSHOT_MAX,
 } from "./backgroundWorkRegistry.ts";
@@ -23,6 +21,9 @@ import { getDb } from "./db/index.ts";
 import { setSessionListSink } from "./db/sessionListChanges.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { listSessions } from "./sessions.ts";
+import { createStateTopic } from "./stateTopicKernel.ts";
+
+const background = createStateTopic(backgroundWorkTopic);
 
 let serial = 0;
 function makeOwner(): string {
@@ -83,9 +84,16 @@ test("the summary carries PA identity and bounded facts, never provider or host 
     },
   });
 
-  const event = backgroundWorkStateItems([item.id])[0];
-  assert.equal(event?.kind, "upsert");
-  const summary = (event as { item: BackgroundWorkItemSummary }).item;
+  const [event] = background.items([item.id]);
+  assert.ok(event?.kind === "upsert");
+  assert.deepEqual(Object.keys(event).sort(), [
+    "id",
+    "item",
+    "kind",
+    "revision",
+  ]);
+  assert.equal(event.id, item.id);
+  const summary = event.item;
   assert.equal(summary.id, item.id);
   assert.equal(summary.ownerSessionId, owner);
   assert.equal(summary.backend, "claude-query");
@@ -131,24 +139,51 @@ test("the summary carries PA identity and bounded facts, never provider or host 
 test("state items converge: an unchanged row re-reads equal, a tombstone deletes", () => {
   const owner = makeOwner();
   const item = reserve(owner);
-  const first = backgroundWorkStateItems([item.id])[0];
-  const second = backgroundWorkStateItems([item.id])[0];
-  assert.deepEqual(first, second);
-  assert.ok(
-    backgroundWorkSnapshot().revisions.some((entry) => entry.id === item.id),
+  const ids = [item.id];
+  const first = background.items(ids);
+  const [initial] = first;
+  assert.ok(initial?.kind === "upsert");
+  assert.equal(initial.revision, item.revision);
+  assert.deepEqual(background.items(ids), first);
+
+  const before = background.subscribeAnswer(false);
+  assert.deepEqual(
+    before.items.find((entry) => entry.id === item.id),
+    initial.item,
+  );
+  assert.deepEqual(
+    before.revisions.find((entry) => entry.id === item.id),
+    {
+      id: item.id,
+      revision: initial.revision,
+    },
   );
 
   const running = backgroundWorkStore.markRunning({ itemId: item.id });
-  const moved = backgroundWorkStateItems([item.id])[0];
-  assert.equal(moved?.revision, running.revision);
-  assert.notEqual(moved?.revision, first?.revision);
+  const [moved] = background.items(ids);
+  assert.ok(moved?.kind === "upsert");
+  assert.equal(moved.item.state, "running");
+  assert.equal(moved.revision, running.revision);
+  assert.notEqual(moved.revision, initial.revision);
 
-  backgroundWorkStore.terminalize({ itemId: item.id, state: "completed" });
+  const terminal = backgroundWorkStore.terminalize({
+    itemId: item.id,
+    state: "completed",
+  });
   backgroundWorkStore.deleteOwnerSession(owner);
-  const deleted = backgroundWorkStateItems([item.id])[0];
-  assert.equal(deleted?.kind, "delete");
+  const [deleted] = background.items(ids);
+  assert.ok(deleted?.kind === "delete");
+  assert.equal(deleted.id, item.id);
+  assert.ok(deleted.revision > terminal.revision);
+  assert.deepEqual(Object.keys(deleted).sort(), ["id", "kind", "revision"]);
+
+  const after = background.subscribeAnswer(false);
   assert.equal(
-    backgroundWorkSnapshot().revisions.some((entry) => entry.id === item.id),
+    after.items.some((entry) => entry.id === item.id),
+    false,
+  );
+  assert.equal(
+    after.revisions.some((entry) => entry.id === item.id),
     false,
   );
 });

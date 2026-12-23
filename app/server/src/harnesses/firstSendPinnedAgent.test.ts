@@ -129,6 +129,8 @@ test.each(["x-first", "y-first"] as const)(
       const started = await prepared.create({
         worktree: null,
         evidence: { hasAttachments: false },
+        creating: () => undefined,
+        exists: () => undefined,
       });
       assert.ok("live" in started);
       created.push(pinnedSend.id);

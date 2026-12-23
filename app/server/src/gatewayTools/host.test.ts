@@ -5,8 +5,10 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
+import { TOOL_CARD_PAYLOAD_MAX_BYTES } from "../mcp/tool.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import {
+  CardResult,
   ToolError,
   type AtlassianToolDescriptor,
   type SlackToolDescriptor,
@@ -77,6 +79,7 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["jira_get_issue", "read", "jira:read"],
       ["jira_search_issues", "read", "jira:read"],
       ["jira_lookup", "read", "jira:read"],
+      ["jira_download_attachment", "read", "jira:read"],
       ["confluence_search", "read", "confluence:read"],
       ["confluence_get_page", "read", "confluence:read"],
       ["confluence_lookup", "read", "confluence:read"],
@@ -155,6 +158,91 @@ test("defaults fill in and the result comes back as JSON", async () => {
     ok: true,
     text: JSON.stringify({ got: { issue: "OPS-1", count: 2 } }),
   });
+});
+
+test("the opt-in card result obeys a separate UTF-8 byte limit and never reaches /mcp", async () => {
+  let payload = "界".repeat(87_381) + "x";
+  const flags: (true | undefined)[] = [];
+  const host = createToolHost(
+    [
+      tool(
+        async (_params, ctx) => {
+          flags.push(ctx.cardPayload);
+          return new CardResult({ cardShown: true }, payload);
+        },
+        { maxResultChars: 20 },
+      ),
+    ],
+    { log: () => {} },
+  );
+  const args = { issue: "OPS-1" };
+  const plain = { ok: true, text: '{"cardShown":true}' };
+  const withCard = { ...caller(), cardPayload: true as const };
+  assert.equal(Buffer.byteLength(payload), 262_144);
+  assert.equal(Buffer.byteLength(payload), TOOL_CARD_PAYLOAD_MAX_BYTES);
+  assert.deepEqual(await host.callForClient("probe", args, withCard), {
+    ...plain,
+    cardPayload: payload,
+  });
+  payload += "y";
+  assert.equal(Buffer.byteLength(payload), 262_145);
+  assert.deepEqual(await host.callForClient("probe", args, withCard), {
+    ok: false,
+    code: "result_too_large",
+    message: "The tool's result is too large.",
+  });
+  assert.deepEqual(await host.callForClient("probe", args, caller()), plain);
+  assert.deepEqual(await host.mcpCall("probe", args, withCard), plain);
+  assert.deepEqual(flags, [true, true, undefined, undefined]);
+});
+
+test("a card's journal follows its outcome line only when the card is published", async () => {
+  const lines: string[] = [];
+  let payload = "card";
+  let gate: Promise<void> = Promise.resolve();
+  const host = createToolHost(
+    [
+      tool(async () => {
+        await gate;
+        return new CardResult({ cardShown: true }, payload, "journal 1");
+      }),
+    ],
+    { log: (line) => lines.push(line) },
+  );
+  const args = { issue: "OPS-1" };
+  const withCard = { ...caller(), cardPayload: true as const };
+  const ok = /^tool probe client client-1 ok \d+ms$/;
+  assert.deepEqual(await host.callForClient("probe", args, withCard), {
+    ok: true,
+    text: '{"cardShown":true}',
+    cardPayload: "card",
+  });
+  assert.equal(lines.length, 2);
+  assert.match(lines[0]!, ok);
+  assert.equal(lines[1], "journal 1");
+  // No card answered: a plain route, /mcp, an oversized card, a cancel.
+  lines.length = 0;
+  assert.ok((await host.callForClient("probe", args, caller())).ok);
+  assert.ok((await host.mcpCall("probe", args, withCard)).ok);
+  payload = "x".repeat(TOOL_CARD_PAYLOAD_MAX_BYTES + 1);
+  const big = await host.callForClient("probe", args, withCard);
+  assert.ok(!big.ok && big.code === "result_too_large");
+  payload = "card";
+  let release!: () => void;
+  gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const controller = new AbortController();
+  const pending = host.callForClient("probe", args, {
+    ...caller(undefined, controller.signal),
+    cardPayload: true as const,
+  });
+  controller.abort();
+  const cancelled = await pending;
+  release();
+  assert.ok(!cancelled.ok && cancelled.code === "cancelled");
+  assert.equal(lines.length, 4);
+  assert.ok(!lines.includes("journal 1"));
 });
 
 test("a foreign error is a fixed failure; its text reaches neither the answer nor the log", async () => {
@@ -324,7 +412,7 @@ test("credential outcomes become fixed tool errors; an undecodable credential is
     ],
     [
       { ok: false, rejected: true },
-      "Atlassian rejected the credential; reconnect Jira on the gateway's page.",
+      "Atlassian rejected the refresh; use Sign in with Atlassian on the gateway's page.",
     ],
     [{ ok: false, locked: true }, "The vault is locked."],
     [{ ok: false, unavailable: true }, "The vault did not answer; try again."],
@@ -623,11 +711,13 @@ test("the two enriched Google reads extend /mcp's bound; other Google reads stay
 test("the /mcp bound counts only the tools /mcp lists: a file tool without file.mcp is left out (P7b N2a)", () => {
   const writes = EDGE_TOOLS.filter((tool) => !tool.file);
   const download = EDGE_TOOLS.filter((tool) => tool.file);
-  // The Confluence, GitHub and Drive downloads, all 150 s (Task-1566,
-  // Task-1576), and the Slack file read, 150 s without file.mcp (Task-1614).
+  // The Jira, Confluence, GitHub and Drive downloads, all 150 s (Task-1704,
+  // Task-1566, Task-1576), and the Slack file read, 150 s without file.mcp
+  // (Task-1614).
   assert.deepEqual(
     download.map((tool) => tool.name),
     [
+      "jira_download_attachment",
       "confluence_download_attachment",
       "slack_file_read",
       "github_download_file",

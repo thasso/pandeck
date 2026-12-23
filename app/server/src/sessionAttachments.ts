@@ -31,7 +31,7 @@ import { DATA_DIR } from "./config.ts";
 import { inferMimeFromName } from "./mimeByName.ts";
 
 export type SessionAttachmentSource =
-  "upload" | "slack" | "confluence" | "github" | "agent";
+  "upload" | "slack" | "confluence" | "jira" | "github" | "agent";
 
 /** One addressable attachment stored for a session. */
 export interface SessionAttachmentRecord {
@@ -63,6 +63,16 @@ export function sessionAttachmentsDir(sessionId: string): string {
 function safeAttachmentFileName(name: string): string {
   const cleaned = name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
   return cleaned || "attachment";
+}
+
+/** Bound the stored component while retaining a short, ordinary final suffix. */
+function boundedAttachmentFileName(name: string): string {
+  const cleaned = safeAttachmentFileName(name);
+  const dot = cleaned.lastIndexOf(".");
+  const suffix = dot > 0 ? cleaned.slice(dot) : "";
+  if (/^\.[a-zA-Z0-9]{1,16}$/.test(suffix))
+    return `${cleaned.slice(0, 120 - suffix.length)}${suffix}`;
+  return cleaned.slice(0, 120);
 }
 
 /** Persist an uploaded (base64) prompt attachment and index it. */
@@ -280,7 +290,8 @@ function writeAttachment(
 ): SessionAttachmentRecord {
   const dir = sessionAttachmentsDir(sessionId);
   mkdirSync(dir, { recursive: true });
-  const file = `${Date.now()}-${safeAttachmentFileName(input.id)}-${safeAttachmentFileName(input.name)}`;
+  const name = boundedAttachmentFileName(input.name);
+  const file = `${Date.now()}-${safeAttachmentFileName(input.id)}-${name}`;
   const path = join(dir, file);
   writeFileSync(path, input.bytes);
   const stored: StoredRecord = {

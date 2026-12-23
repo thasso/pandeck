@@ -17,15 +17,23 @@ const { prepareFork } = await import("./fork.ts");
 const { claudeSdkStore } = await import("../claudeSdk/claudeSdkStore.ts");
 const { piStore } = await import("../piSdk/piStore.ts");
 const worktreeStore = await import("../db/worktreeStore.ts");
+const worktreeAdmission = await import("../db/worktreeAdmission.ts");
 const { sessionStore } = await import("../db/sessionStore.ts");
 const { getDb } = await import("../db/index.ts");
 const { sessionRuntime } = await import("../session/runtimeInstance.ts");
+const leases = await import("../session/sessionRunLease.ts");
+const { CheckoutEdgeChangedError } = await import("../worktrees/sessionCwd.ts");
+const worktrees = await import("../worktrees/worktrees.ts");
+const compaction = await import("./compactionWindow.ts");
 const { piNativeFile } = await import("../sessionStorage.ts");
 const { claudeConfigDir, createCredentialProfile } =
   await import("../credentialProfiles.ts");
 
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  leases.resetSessionRunLeasesForTests();
+});
 
 const request = {
   id: "parent",
@@ -120,12 +128,272 @@ test("a Claude fork cuts at the chosen turn and carries the parent's worktree", 
     {
       anchor: "native-2",
       keepThroughEntryId: "entry-2",
+      expectedWorktreeId: "wt-parent",
+      unlinked: false,
       forkOrigin: undefined,
     },
   );
   assert.equal(fork.mock.calls[0]?.[1].forkOrigin.parentEntryId, "entry-2");
   assert.deepEqual(links, ["child->wt-parent"]);
 });
+
+test("a fork of a session whose worktree is being removed is refused before the engine forks", async () => {
+  vi.spyOn(worktreeStore, "worktreeIdForSession").mockImplementation((id) =>
+    id === "parent" ? "wt-retiring" : undefined,
+  );
+  const fork = vi.spyOn(claudeSdkStore, "forkSession");
+  const prepared = prepareFork("claude-sdk", {
+    ...request,
+    position: "at",
+    anchors: { entryFound: true, own: "native-2" },
+  });
+  assert.ok("fork" in prepared);
+  const release = worktreeAdmission.enterWorktreeRemoval("wt-retiring");
+  try {
+    await assert.rejects(
+      prepared.fork(),
+      worktreeAdmission.WorktreeBeingRemovedError,
+    );
+  } finally {
+    release();
+  }
+  assert.equal(fork.mock.calls.length, 0);
+});
+
+function insertWorktree(id: string): void {
+  worktreeStore.insertWorktree({
+    id,
+    projectId: "proj",
+    mainRepoRoot: join(tmp, "main"),
+    path: join(tmp, id),
+    branch: id,
+    baseBranch: "main",
+    baseCommit: "0".repeat(40),
+    status: "active",
+    mergeStateJson: null,
+    branchCleanupOid: null,
+    createdAt: 1,
+    updatedAt: 1,
+    removedAt: null,
+  });
+}
+
+function prepareCheckoutFork(
+  id: string,
+  harness: "pi" | "claude-sdk",
+  wt?: string,
+) {
+  sessionStore.upsert({ id, harness, agentType: "developer" });
+  if (wt) worktreeStore.linkSessionToWorktree(id, wt);
+  const prepared = prepareFork(harness, {
+    ...request,
+    id,
+    position: harness === "pi" ? "before" : "at",
+    anchors: { entryFound: true, own: "native-2" },
+  });
+  assert.ok("fork" in prepared);
+  return prepared.fork;
+}
+
+function fakeChild(
+  id: string,
+  harness: "pi" | "claude-sdk" = "claude-sdk",
+): never {
+  sessionStore.claimScope({ id, harness, agentType: "developer" });
+  return { sessionId: id } as never;
+}
+
+function assertRemovalAvailable(wt: string): void {
+  const release = leases.reserveWorktreeForRemoval(wt, "test removal");
+  assert.ok(release);
+  release();
+}
+
+test("a spawned checkout refuses removal inside the fork and through the child link", async () => {
+  const wt = "wt-r2";
+  insertWorktree(wt);
+  const run = prepareCheckoutFork("r2-parent", "claude-sdk", wt);
+  const hold = vi.spyOn(leases, "beginWorktreeFork");
+  vi.spyOn(claudeSdkStore, "forkSession").mockImplementationOnce(async () => {
+    const release = leases.reserveWorktreeForRemoval(wt, "test removal");
+    release?.();
+    assert.equal(release, undefined, "cannot reserve during the native fork");
+    return fakeChild("r2-child");
+  });
+  const link = worktreeStore.linkSessionToWorktree;
+  vi.spyOn(worktreeStore, "linkSessionToWorktree").mockImplementationOnce(
+    (id, worktree) => {
+      const release = leases.reserveWorktreeForRemoval(wt, "test removal");
+      release?.();
+      assert.equal(
+        release,
+        undefined,
+        "cannot reserve at the child link either",
+      );
+      link(id, worktree);
+    },
+  );
+  const child = await run();
+  assert.deepEqual(hold.mock.calls, [[wt]]);
+  assert.equal(worktreeStore.worktreeIdForSession(child.sessionId), wt);
+  assertRemovalAvailable(wt);
+});
+
+test("the child links to the checkout consumed by the engine, not the parent's replacement", async () => {
+  const wt = "wt-captured";
+  const other = "wt-other";
+  insertWorktree(wt);
+  insertWorktree(other);
+  const parent = "captured-parent";
+  const run = prepareCheckoutFork(parent, "claude-sdk", wt);
+  vi.spyOn(claudeSdkStore, "forkSession").mockImplementationOnce(async () => {
+    // The engine has consumed the original edge before this relink.
+    worktreeStore.linkSessionToWorktree(parent, other);
+    assertRemovalAvailable(other);
+    return fakeChild("captured-child");
+  });
+  const child = await run();
+  assert.equal(worktreeStore.worktreeIdForSession(parent), other);
+  assert.equal(worktreeStore.worktreeIdForSession(child.sessionId), wt);
+  assertRemovalAvailable(wt);
+});
+
+for (const stage of ["engine", "edge", "link", "compaction"] as const) {
+  test(`a ${stage} failure releases the fork hold and permits retry`, async () => {
+    const wt = `wt-fail-${stage}`;
+    insertWorktree(wt);
+    const run = prepareCheckoutFork(`parent-${stage}`, "claude-sdk", wt);
+    const first = `first-${stage}`;
+    const retry = `retry-${stage}`;
+    const error =
+      stage === "edge"
+        ? new CheckoutEdgeChangedError()
+        : new Error(`injected ${stage} failure`);
+    const fork = vi
+      .spyOn(claudeSdkStore, "forkSession")
+      .mockImplementationOnce(async () => {
+        if (stage === "edge" || stage === "engine") throw error;
+        return fakeChild(first);
+      })
+      .mockImplementationOnce(async () => fakeChild(retry));
+    const link = vi.spyOn(worktreeStore, "linkSessionToWorktree");
+    if (stage === "link")
+      link.mockImplementationOnce(() => {
+        throw error;
+      });
+    if (stage === "compaction")
+      vi.spyOn(compaction, "inheritCompactionWindow").mockRejectedValueOnce(
+        error,
+      );
+    await assert.rejects(run(), error);
+    assert.equal(
+      link.mock.calls.length,
+      stage === "engine" || stage === "edge" ? 0 : 1,
+    );
+    assert.equal(
+      worktreeStore.worktreeIdForSession(first),
+      stage === "compaction" ? wt : undefined,
+    );
+    assertRemovalAvailable(wt);
+    assert.equal((await run()).sessionId, retry);
+    assert.equal(fork.mock.calls.length, 2);
+    assert.equal(worktreeStore.worktreeIdForSession(retry), wt);
+    assertRemovalAvailable(wt);
+  });
+}
+
+test("parallel forks hold the same checkout until the last child is linked", async () => {
+  const wt = "wt-concurrent";
+  insertWorktree(wt);
+  const run = prepareCheckoutFork("concurrent-parent", "claude-sdk", wt);
+  let resume!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  vi.spyOn(claudeSdkStore, "forkSession")
+    .mockImplementationOnce(async () => {
+      await blocked;
+      return fakeChild("concurrent-last");
+    })
+    .mockImplementationOnce(async () => fakeChild("concurrent-first"));
+  const pending = run();
+  try {
+    const first = await run();
+    assert.equal(worktreeStore.worktreeIdForSession(first.sessionId), wt);
+    const release = leases.reserveWorktreeForRemoval(wt, "test removal");
+    release?.();
+    assert.equal(release, undefined);
+  } finally {
+    resume();
+    await pending;
+  }
+  assert.equal(
+    worktreeStore.worktreeIdForSession((await pending).sessionId),
+    wt,
+  );
+  assertRemovalAvailable(wt);
+});
+
+test("main is inherited and broadcast as usual without taking a fork hold", async () => {
+  const wt = "main:proj";
+  const run = prepareCheckoutFork("main-parent", "claude-sdk", wt);
+  const hold = vi.spyOn(leases, "beginWorktreeFork");
+  const broadcast = vi
+    .spyOn(worktrees, "broadcastWorktreeEdgeChange")
+    .mockImplementation(() => {});
+  vi.spyOn(claudeSdkStore, "forkSession").mockImplementationOnce(async () => {
+    assertRemovalAvailable(wt);
+    return fakeChild("main-child");
+  });
+  assert.equal(worktreeStore.worktreeIdForSession((await run()).sessionId), wt);
+  assert.equal(broadcast.mock.calls.length, 1);
+  assert.deepEqual(hold.mock.calls, []);
+});
+
+for (const harness of ["pi", "claude-sdk"] as const) {
+  test(`${harness} receives the exact expected edge and only starts unlinked after removal`, async () => {
+    const hold = vi.spyOn(leases, "beginWorktreeFork");
+    for (const state of ["active", "removed", "none"] as const) {
+      const wt = `wt-${harness}-${state}`;
+      if (state !== "none") insertWorktree(wt);
+      const expectedWorktreeId = state === "none" ? undefined : wt;
+      const run = prepareCheckoutFork(
+        `${wt}-parent`,
+        harness,
+        expectedWorktreeId,
+      );
+      if (state === "removed") worktreeStore.markWorktreeRemovedForTests(wt);
+      const childId = `${wt}-child`;
+      const engine = async () => {
+        if (state !== "active") assertRemovalAvailable(wt);
+        return fakeChild(childId, harness);
+      };
+      const pi = vi
+        .spyOn(piStore, "forkSession")
+        .mockImplementationOnce(engine);
+      const claude = vi
+        .spyOn(claudeSdkStore, "forkSession")
+        .mockImplementationOnce(engine);
+      await run();
+      const opts =
+        harness === "pi" ? pi.mock.calls[0]?.[5] : claude.mock.calls[0]?.[1];
+      assert.ok(opts);
+      assert.ok(
+        "expectedWorktreeId" in opts,
+        "absent and explicitly undefined have different meanings",
+      );
+      assert.equal(opts.expectedWorktreeId, expectedWorktreeId);
+      assert.equal(opts.unlinked, state === "removed");
+      assert.equal(
+        worktreeStore.worktreeIdForSession(childId),
+        state === "active" ? wt : undefined,
+      );
+      pi.mockRestore();
+      claude.mockRestore();
+    }
+    assert.deepEqual(hold.mock.calls, [[`wt-${harness}-active`]]);
+  });
+}
 
 test("a pi engine claims inherited enterprise metadata before returning its fork", async () => {
   const parentId = "pi-enterprise-parent";
@@ -376,7 +644,11 @@ test("a fork from an entry an earlier pi binding wrote cuts pi's transcript on i
       anchor: "pi-a",
       position: "before",
       entryId: "e3",
-      cut: { credentialProfileId: "cp_pi" },
+      cut: {
+        credentialProfileId: "cp_pi",
+        expectedWorktreeId: undefined,
+        unlinked: false,
+      },
     },
   );
 });
@@ -555,7 +827,13 @@ test("a fork at each binding of a long chain cuts each native session where it l
   for (const seq of [13, 33])
     assert.deepEqual(
       await forkAt(id, seq, "before"),
-      { pi: { credentialProfileId: "cp_pi" } },
+      {
+        pi: {
+          credentialProfileId: "cp_pi",
+          expectedWorktreeId: undefined,
+          unlinked: false,
+        },
+      },
       `e${seq}`,
     );
 });

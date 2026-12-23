@@ -55,7 +55,7 @@ import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { inflateRawSync } from "node:zlib";
+import { brotliDecompressSync, gunzipSync, inflateRawSync } from "node:zlib";
 
 const serverRequire = createRequire(
   new URL("../app/server/package.json", import.meta.url),
@@ -866,6 +866,43 @@ async function checkWebNotices() {
       notice.includes(`${entry.name} ${entry.version}`),
       `The package NOTICE does not name ${entry.name} ${entry.version}.`,
     );
+  return carriers[0];
+}
+
+/** Check real packaged sidecars against the final CSS and notice-bearing JS. */
+async function checkWebCompression(noticeChunk) {
+  const assets = join(runtimeRoot, "web", "assets");
+  const stylesheet = readdirSync(assets).find((name) => name.endsWith(".css"));
+  assert(stylesheet, "No stylesheet in the packaged web build.");
+  for (const name of [noticeChunk, stylesheet]) {
+    const path = join(assets, name);
+    const raw = readFileSync(path);
+    for (const [encoding, suffix, decode] of [
+      ["br", ".br", brotliDecompressSync],
+      ["gzip", ".gz", gunzipSync],
+    ]) {
+      const sidecar = readFileSync(`${path}${suffix}`);
+      assert(sidecar.length < raw.length, `${name}${suffix} did not shrink.`);
+      assert(
+        decode(sidecar).equals(raw),
+        `${name}${suffix} differs from the built file.`,
+      );
+      const res = await globalThis.fetch(`${baseUrl}/assets/${name}`, {
+        headers: { "Accept-Encoding": encoding },
+        decompress: false,
+      });
+      assert(
+        res.ok &&
+          res.headers.get("content-encoding") === encoding &&
+          res.headers.get("vary") === "Accept-Encoding",
+        `The packaged server did not negotiate ${encoding} for ${name}.`,
+      );
+      assert(
+        Buffer.from(await res.arrayBuffer()).equals(sidecar),
+        `The packaged server did not return ${name}${suffix} byte for byte.`,
+      );
+    }
+  }
 }
 
 /**
@@ -1619,7 +1656,7 @@ try {
     );
 
   checkElkjsNotices();
-  await checkWebNotices();
+  const noticeChunk = await checkWebNotices();
   await checkBunPragma();
   await checkParseLinkMemory();
   await checkNativeAssets();
@@ -1636,6 +1673,7 @@ try {
   await waitForHealth(first);
   checkEmptyHomeTranscriptImport();
   await checkWebAndSocket();
+  await checkWebCompression(noticeChunk);
   console.log(
     `Wrong-token WebSocket upgrade answered: ${await checkRejectedUpgrade()}`,
   );

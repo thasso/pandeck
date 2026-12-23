@@ -1,5 +1,5 @@
 /**
- * Applying a client-mode Confluence upload card (Task-1441 P8a, v02 AC5/AC9,
+ * Applying client-mode Confluence and Jira upload cards (Task-1441 P8a, v02 AC5/AC9,
  * v03 K1/K3) through the real approval runner with a scripted uploads port:
  * open, then each source in 1 MiB puts with one outstanding, sealed only
  * after the last, then the fence and `tools.apply` naming the upload. Up to
@@ -13,11 +13,14 @@ import { rmSync, writeFileSync } from "node:fs";
 import type {
   ApprovalCard,
   ConfluencePageMutationItemDisplay,
+  JiraIssueMutationItemDisplay,
 } from "@assistant/shared";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { updateConfluenceSettings } from "../../confluenceSettings.ts";
 import { sessionStore } from "../../db/sessionStore.ts";
+import { updateJiraSettings } from "../../jiraSettings.ts";
 import {
+  approvalForId,
   createApproval,
   resolveApproval,
   setApprovalBroadcastForTests,
@@ -34,8 +37,13 @@ import {
   type RemoteUploadPort,
   type RemoteUploadStream,
 } from "../../remoteTools.ts";
-import { stageSessionAttachment } from "../../sessionAttachments.ts";
+import {
+  listSessionAttachments,
+  resolveSessionAttachment,
+  stageSessionAttachment,
+} from "../../sessionAttachments.ts";
 import "../confluence/confluenceTools.ts";
+import "../jira/jiraTools.ts";
 import {
   UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN,
   UPLOAD_TOO_LARGE_NOTHING_WRITTEN,
@@ -57,6 +65,8 @@ const MAY_HAVE_WRITTEN =
   "The gateway did not confirm the result. Changes may have been written, and a change already sent can still finish within about a minute. Wait a minute, then check the site; ask again only for what is missing. Don't approve the same change again unchecked.";
 const MAY_HAVE_WRITTEN_UPLOAD =
   "The gateway did not confirm the result. Changes may have been written, and an upload already sent can still finish within about three minutes. Wait three minutes, then check the page; ask again only for what is missing. Don't approve the same upload again unchecked.";
+const MAY_HAVE_WRITTEN_UPLOAD_ISSUE =
+  "The gateway did not confirm the result. Changes may have been written, and an upload already sent can still finish within about three minutes. Wait three minutes, then check the issue; ask again only for what is missing. Don't approve the same upload again unchecked.";
 // The edge's fixed text (gatewayTools/uploads.ts), shown as is (P8A-V10-O1).
 const UPLOAD_BUSY =
   "The gateway is already transferring a file; try again when it finishes. Nothing was uploaded.";
@@ -70,6 +80,12 @@ const LISTING = [
     name: "confluence_mutate_page",
     effect: "write",
     actionKey: "confluence:write",
+    twoPhase: true,
+  },
+  {
+    name: "jira_mutate_issue",
+    effect: "write",
+    actionKey: "jira:write",
     twoPhase: true,
   },
 ];
@@ -87,7 +103,8 @@ type Event =
   | { call: "release"; uploadId: string }
   | {
       call: "apply";
-      items: ConfluencePageMutationItemDisplay[];
+      name: string;
+      items: unknown[];
       upload: RemoteApplyUpload | undefined;
     };
 
@@ -162,10 +179,11 @@ function port(): RemoteToolPort {
     call: () => Promise.reject(new Error("unused")),
     prepare: () => Promise.reject(new Error("unused")),
     uploads: uploadsPort(),
-    apply: (_name, _site, items, upload) => {
+    apply: (name, _site, items, upload) => {
       events.push({
         call: "apply",
-        items: structuredClone(items) as ConfluencePageMutationItemDisplay[],
+        name,
+        items: structuredClone(items),
         upload,
       });
       return onApply();
@@ -179,7 +197,7 @@ const answered = (results: object[]) => (): Promise<RemoteApplyOutcome> =>
     answer: { ok: true, results, effects: "possible" },
   });
 
-beforeEach(() => {
+beforeEach(async () => {
   events = [];
   outstanding = 0;
   maxOutstanding = 0;
@@ -200,14 +218,16 @@ beforeEach(() => {
   );
   uninstall = installRemoteToolPort(port());
   updateConfluenceSettings({ enabled: true });
+  await updateJiraSettings({ enabled: true });
   applyListing(acceptRemoteTools(LISTING));
 });
 
-afterEach(() => {
+afterEach(async () => {
   uninstall();
   uninstall = () => {};
   vi.unstubAllGlobals();
   updateConfluenceSettings({ enabled: false });
+  await updateJiraSettings({ enabled: false });
   setApprovalBroadcastForTests(null);
   setAutoApprovalDrainForTests(null);
 });
@@ -681,4 +701,136 @@ test("an answer that confirms nothing says the upload's text; one that certifies
     "The upload is no longer available. Nothing was written.",
   );
   assert.ok(!calls().includes("release"));
+});
+
+// --- Jira transfer ownership ------------------------------------------------
+
+function jiraCard(source: Source): ApprovalCard {
+  const item: JiraIssueMutationItemDisplay = {
+    clientId: "jira-1",
+    issueKey: "OPS-7",
+    fieldChanges: [],
+    operation: "uploadAttachment",
+    attachment: {
+      mediaType: "application/octet-stream",
+      fileName: "report.bin",
+      size: source.bytes.byteLength,
+      source: "session attachment report.bin",
+      stagedAttachmentId: source.id,
+      sha256: sha(source.bytes),
+    },
+  };
+  return createApproval({
+    sessionId,
+    kind: "jiraIssue",
+    title: "Attach report.bin to OPS-7",
+    body: { kind: "jiraIssue", jiraHost: SITE, items: [item] },
+    context: { ...GATEWAY_CONTEXT },
+  });
+}
+
+const jiraCases = [
+  "busy",
+  "open throws",
+  "expired put",
+  "changed bytes",
+  "missing copy",
+  "new route",
+] as const;
+
+test.each(jiraCases)(
+  "Jira transfer before apply: %s never writes or discards the card's copies",
+  async (scenario) => {
+    const source = staged("report.bin", bytesOf(17, 1));
+    const target = jiraCard(source);
+    let error: string;
+    let expectedCalls: string[];
+    const wrongRelease = vi.fn<(uploadId: string) => void>();
+    switch (scenario) {
+      case "busy":
+        onOpen = () => Promise.resolve({ ok: false, message: UPLOAD_BUSY });
+        error = `${UPLOAD_BUSY} Nothing was written.`;
+        expectedCalls = ["open"];
+        break;
+      case "open throws":
+        onOpen = () => Promise.reject(new Error("fixture timeout"));
+        error = UNREACHABLE;
+        expectedCalls = ["open"];
+        break;
+      case "expired put":
+        onPut = () => Promise.resolve({ ok: false, message: UPLOAD_EXPIRED });
+        error = UPLOAD_EXPIRED;
+        expectedCalls = ["open", "put", "release"];
+        break;
+      case "changed bytes":
+        writeFileSync(source.path, bytesOf(source.bytes.byteLength, 99));
+        error = UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN;
+        expectedCalls = ["open", "release"];
+        break;
+      case "missing copy":
+        rmSync(source.path);
+        error = UPLOAD_SOURCE_CHANGED_NOTHING_WRITTEN;
+        expectedCalls = ["open", "release"];
+        break;
+      case "new route": {
+        const replacement = port();
+        replacement.uploads.release = wrongRelease;
+        onPut = () => {
+          uninstall();
+          uninstall = installRemoteToolPort(replacement);
+          applyListing(acceptRemoteTools(LISTING));
+          return undefined;
+        };
+        error = NOT_CLIENT_MODE;
+        expectedCalls = ["open", "put", "release"];
+        break;
+      }
+    }
+    const before = listSessionAttachments(sessionId);
+    assert.equal(await fails(target), error);
+    assert.deepEqual(calls(), expectedCalls);
+    assert.deepEqual(
+      events.filter(({ call }) => call === "release"),
+      expectedCalls.includes("release")
+        ? [{ call: "release", uploadId: "upl-1" }]
+        : [],
+    );
+    assert.equal(wrongRelease.mock.calls.length, 0);
+    assert.equal(approvalForId(target.id)?.status, "failed");
+    assert.deepEqual(approvalForId(target.id)?.body, target.body);
+    assert.deepEqual(listSessionAttachments(sessionId), before);
+    if (scenario !== "missing copy")
+      assert.ok(resolveSessionAttachment(sessionId, source.id));
+  },
+);
+
+test.each(["lost", "timeout", "undecodable"] as const)(
+  "Jira upload apply %s uses the issue uncertainty text and does not release",
+  async (outcome) => {
+    onApply = () => Promise.resolve({ outcome });
+    const source = staged("report.bin", bytesOf(17, 2));
+    const target = jiraCard(source);
+    assert.equal(await fails(target), MAY_HAVE_WRITTEN_UPLOAD_ISSUE);
+    assert.deepEqual(calls(), ["open", "put", "apply"]);
+    assert.equal(approvalForId(target.id)?.status, "failed");
+    assert.ok(resolveSessionAttachment(sessionId, source.id));
+  },
+);
+
+test("successful Jira upload apply merges the vetted id without releasing or deleting the copy", async () => {
+  const source = staged("report.bin", bytesOf(17, 3));
+  onApply = answered([
+    { effects: "possible", attachment: { resultId: "10077" } },
+  ]);
+  const target = jiraCard(source);
+  const { card: applied } = await resolveApproval(target.id, "approved");
+  assert.equal(applied.status, "executed", applied.error);
+  assert.ok(applied.body.kind === "jiraIssue");
+  assert.equal(applied.body.items[0]?.attachment?.resultId, "10077");
+  assert.deepEqual(calls(), ["open", "put", "apply"]);
+  assert.ok(resolveSessionAttachment(sessionId, source.id));
+  const last = events.at(-1);
+  assert.ok(last?.call === "apply");
+  assert.equal(last.name, "jira_mutate_issue");
+  assert.deepEqual(last.upload, { uploadId: "upl-1", work: 17 });
 });

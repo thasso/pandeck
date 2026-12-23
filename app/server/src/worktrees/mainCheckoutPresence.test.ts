@@ -987,6 +987,9 @@ describe("session cwd primitives (Component 3)", () => {
   test("retired is a DB verdict only; a refusal applies the predicate to a check", async () => {
     const absent = spawnedRow(fresh("not-retired"));
     const removed = spawnedRow(fresh("retired"));
+    // Linked while active: removal keeps their edges and admits no new one.
+    const onRemoved = session(removed);
+    const coordinator = session(removed, "workflow-coordinator");
     markWorktreeRemovedForTests(removed);
     const plain = fresh("no-repo");
     mkdirSync(plain);
@@ -997,11 +1000,10 @@ describe("session cwd primitives (Component 3)", () => {
     await checkWorktreeCheckout(absent);
     assert.equal(sessionWorktreeMissing(onAbsent), true);
     assert.equal(sessionWorktreeRetired(onAbsent), false, "filesystem-derived");
-    assert.equal(sessionWorktreeRetired(session(removed)), true);
+    assert.equal(sessionWorktreeRetired(onRemoved), true);
     assert.equal(sessionWorktreeRetired(session(mainWorktreeId(noRepo))), true);
     assert.equal(sessionWorktreeRetired(session("main:no-such-project")), true);
     assert.equal(sessionWorktreeRetired(session()), false, "no edge");
-    const coordinator = session(removed, "workflow-coordinator");
     assert.equal(sessionWorktreeRetired(coordinator), false, "persona first");
 
     const checked = await checkWorktreeCheckout(absent);

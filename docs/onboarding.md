@@ -55,10 +55,12 @@ mode 0600. It only moves forward: `pending → setup → complete`.
   (below; a no-op once it can run), name the assistant (below; a no-op once
   named), retire a Personal Assistant conversation bound before setup (so the
   next one carries the setup prompt), persist `setup`, take it in memory, then
-  broadcast it once. A pin or name that was saved but whose follow-up effects
-  failed counts as done and is neither redone nor undone. The pin goes first
-  because a leaf write carries the whole current section: written after the
-  name, the default model would be stored as if the user had chosen it.
+  broadcast it once. On a gateway client whose settings profile no box has
+  initialized, the box then seeds the profile from what these steps saved
+  (`settings.md`, First run). A pin or name that was saved but whose follow-up
+  effects failed counts as done and is neither redone nor undone. The pin goes
+  first because a leaf write carries the whole current section: written after
+  the name, the default model would be stored as if the user had chosen it.
 - **Pinning the assistant's model.** When the saved Personal Assistant slot has
   no stored model, or one that no enabled, signed-in account can run, the server
   runs the assistant on the account it just found, as leaf writes of
@@ -209,11 +211,12 @@ they are not the way on. The screen reads `gatewayStatus.client` (Wire, below):
 - **Not connected yet.** The greeting and a card headed **Connecting to your
   Pandeck gateway** with a spinner, and no account rows: none could work before
   the link is up, and one already connected on the gateway may be about to
-  arrive. After 20 s (`GATEWAY_SLOW_MS`) the card becomes **Can't reach your
-  Pandeck gateway**, without the spinner, and says (as an alert) that this
-  Pandeck keeps trying and moves on by itself once it connects, and to ask
-  whoever runs the gateway whether it is up. The link keeps dialling; nothing
-  here retries, and a connect replaces the card.
+  arrive. The greeting says the gateway has to be reached first. After 20 s
+  (`GATEWAY_SLOW_MS`) the card becomes **Can't reach your Pandeck gateway**,
+  without the spinner, and says (as an alert) that this Pandeck keeps trying and
+  moves on by itself once it connects, and to ask whoever runs the gateway
+  whether it is up. The link keeps dialling; nothing here retries, and a connect
+  replaces the card.
 - **Connected, with a page.** The card is headed **Connect your AI
   subscription**: the accounts live on the gateway, and its primary action is
   **Open your gateway's page**, an external link to the origin the gateway

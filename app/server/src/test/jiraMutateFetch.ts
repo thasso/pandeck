@@ -1,7 +1,7 @@
 /**
  * A fake Jira for `jira_mutate_issue`'s prepare and apply (Task-1463), for
  * `stubJiraFetch` (`jiraEdgeFetch.ts`): every read the core makes for the
- * five operations answers here, and every write succeeds unless a test
+ * supported operations answer here, and every write succeeds unless a test
  * answers it first. Every value is fake.
  */
 import { json, type SeenJiraRequest } from "./jiraEdgeFetch.ts";
@@ -74,6 +74,7 @@ export function fakeJiraAnswer(
         ),
       });
     }
+    if (path === "/rest/api/3/attachment/meta") return json({ enabled: true });
     if (path === "/rest/api/3/issue/createmeta")
       return json({
         projects: [
@@ -125,6 +126,9 @@ export function fakeJiraAnswer(
         key,
         fields: {
           summary: "Subject",
+          ...(seen.query.fields === "summary,attachment"
+            ? { attachment: [] }
+            : {}),
           description: null,
           status: { name: "Open" },
           labels: ["old"],
@@ -145,6 +149,11 @@ export function fakeJiraAnswer(
   }
   if (method === "POST" && path === "/rest/api/3/issue")
     return json({ id: "10200", key: options.createdKey ?? "STAR-200" }, 201);
+  if (
+    method === "POST" &&
+    /^\/rest\/api\/3\/issue\/[^/]+\/attachments$/.test(path)
+  )
+    return json([{ id: "10077", filename: seen.upload?.fileName }], 201);
   if (method === "POST" && path.endsWith("/comment"))
     return json({ id: "1" }, 201);
   if (method === "POST" && path === "/rest/api/3/issueLink")

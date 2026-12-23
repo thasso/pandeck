@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.11` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.12` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -23,7 +23,8 @@
  *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat`, (1.5,
  *   Task-1573) `google`, (1.6, Task-1607) `forgejo`, (1.7, Task-1610)
  *   `openai-compatible`, (1.9, Task-1609) `context7` or `brave`, (1.10,
- *   Task-1620) `slack-token`, or (1.11, Task-1608) `tempo`; 1.8 was reserved
+ *   Task-1620) `slack-token`, (1.11, Task-1608) `tempo`, or (1.12,
+ *   Task-1695) `coder`; 1.8 was reserved
  *   and is unused. A put
  *   credential is opaque JSON, at most
  *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397), `MAX_COMPAT_CREDENTIAL`
@@ -64,6 +65,10 @@
  *   exactly like `context7`: put by the edge, answered verbatim, only by a
  *   sealing vault, never connected. An edge never sends `tempo` to a vault
  *   before 1.11.
+ * - (1.12, Task-1695) `coder` is a user's Coder token bound to the workspace
+ *   deployment origin and Coder user id. The edge verifies and puts the record;
+ *   only a sealing vault keeps it, verbatim, without connecting or refreshing.
+ *   An edge never sends `coder` before the vault names 1.12.
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
  *   team?, subject?}` (1.1; `slack` and `team` 1.2, `github` 1.3, `google`
  *   and `subject` 1.5) answers `{connect}`, an `IntegrationConnect` of that
@@ -108,7 +113,8 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.11";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.12";
+export const CODER_RECORD_MINOR = 12;
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
@@ -205,7 +211,7 @@ export const VAULT_INVALID_PARAMS = "invalid_params";
 export const VAULT_LOCKED = "vault_locked";
 /**
  * A token-only put (`github-pat` 1.4, `forgejo` 1.6, `context7` and `brave`
- * 1.9, `slack-token` 1.10, `tempo` 1.11) to a vault that keeps no sealed
+ * 1.9, `slack-token` 1.10, `tempo` 1.11, `coder` 1.12) to a vault that keeps no sealed
  * store.
  */
 export const VAULT_UNSEALED = "vault_unsealed";
@@ -232,6 +238,7 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "brave",
   "slack-token",
   "tempo",
+  "coder",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
@@ -248,7 +255,8 @@ export function isIntegration(
   | "context7"
   | "brave"
   | "slack-token"
-  | "tempo" {
+  | "tempo"
+  | "coder" {
   return INTEGRATIONS.has(value);
 }
 

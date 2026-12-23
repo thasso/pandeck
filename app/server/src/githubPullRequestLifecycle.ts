@@ -84,7 +84,7 @@ const TIMESTAMP =
  * date or time that `Date.parse` would roll over (Feb 29 of a common year,
  * April 31, 24:00, a 60th second) is refused, not normalized.
  */
-function timestampMs(text: string): number {
+export function githubTimestampMs(text: string): number {
   const parts = TIMESTAMP.exec(text);
   if (!parts) return NaN;
   const [year, month, day, hour, minute, second] = parts
@@ -181,7 +181,7 @@ export function parseGithubPullRequestLifecycle(
       : open;
   }
   if (merged && state === "closed" && typeof mergedAt === "string") {
-    const at = timestampMs(mergedAt);
+    const at = githubTimestampMs(mergedAt);
     if (Number.isFinite(at)) {
       const result = mergedResultOf(pull);
       return {

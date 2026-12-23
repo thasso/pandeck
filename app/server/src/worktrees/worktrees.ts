@@ -11,6 +11,7 @@ import {
   boundMergeMessage,
   type SessionPullRequestSummary,
   type WorktreeMergePhase,
+  type WorktreePurpose,
   type WorktreeRecord,
 } from "@assistant/shared";
 import {
@@ -53,7 +54,14 @@ import {
   taskIdsForWorktree,
   type WorktreeRow,
 } from "../db/worktreeStore.ts";
+import { enterWorktreeRemoval } from "../db/worktreeAdmission.ts";
 import { worktreeBroadcaster } from "./worktreeEvents.ts";
+import {
+  CheckoutContentUnverifiableError,
+  populatedSubmodules as populatedSubmoduleCheckouts,
+  scanCheckoutContent,
+  type CheckoutContentScan,
+} from "./worktreeIgnoredFiles.ts";
 import {
   fetchRepoIfDue,
   refreshRemovalBase,
@@ -209,6 +217,11 @@ export interface CreateWorktreeInput {
    */
   createdBySessionId?: string;
   /**
+   * Why it is being created, persisted once with the row. Every creation path
+   * states it; omitting it records an UNKNOWN purpose.
+   */
+  purpose?: WorktreePurpose;
+  /**
    * Called when the network-bound submodule checkout starts, and only when the
    * repository actually has submodules. It is the one step here that can take
    * minutes, so a caller showing progress must be able to say so rather than
@@ -319,6 +332,7 @@ export async function createWorktree(
       status: "active",
       mergeStateJson: null,
       branchCleanupOid: null,
+      purpose: input.purpose ?? null,
       createdAt: now,
       updatedAt: now,
       removedAt: null,
@@ -1018,10 +1032,22 @@ export interface RemoveWorktreeOptions {
   branchContainmentBase?: string;
   /**
    * Stop the tracked background work of the sessions that ran here. Runs after
-   * every refusal and before the checkout is deleted, so nothing is stopped
-   * for a removal that is then refused.
+   * every ordinary refusal and before the checkout is deleted, so an ordinary
+   * refusal stops nothing. Only the last look ({@link verifyIdle} and the
+   * content scan) follows it: it refuses only when something changed after
+   * every earlier check passed, and stopped work is then the lesser loss.
    */
   stopTrackedWork?: () => Promise<void>;
+  /**
+   * The caller's blockers, asked once more at the LAST moment: under the
+   * repository lock, after tracked work stopped and after the content scan,
+   * right before Git deletes anything (`docs/worktree-ownership.md`, I3). For
+   * `retireWorktree` that is its session blockers: a linked session running,
+   * holding a queued prompt or waiting on an answer. A sentence refuses the
+   * removal ({@link WorktreeNoLongerIdleError}) and nothing is deleted.
+   */
+  verifyIdle?: () =>
+    Promise<string | null | undefined> | string | null | undefined;
 }
 
 /** A pre-mutation guard refused removal without changing the repository. */
@@ -1029,6 +1055,14 @@ export class WorktreeRemovalBlockedError extends Error {
   // Widened to `string` so subclasses can name themselves; the literal type
   // would make `WorktreeUndeletableError`'s own name unassignable.
   override readonly name: string = "WorktreeRemovalBlockedError";
+}
+
+/**
+ * The last-moment blocker check refused: a session on the worktree became
+ * blocked after it was sampled. Its message is the blocker's own sentence.
+ */
+export class WorktreeNoLongerIdleError extends WorktreeRemovalBlockedError {
+  override readonly name: string = "WorktreeNoLongerIdleError";
 }
 
 /**
@@ -1104,29 +1138,13 @@ async function populatedSubmodules(
   side: CheckoutSide,
   root: string,
 ): Promise<string[]> {
-  const { gitOptionalExit } = checkoutGitOn(side);
-  const found: string[] = [];
-  const pending = [root];
-  while (pending.length) {
-    const dir = pending.shift()!;
-    // `-z` so a path Git would otherwise quote still resolves on disk.
-    const staged = await gitOptionalExit(["ls-files", "--stage", "-z"], dir);
-    if (staged.code !== 0) {
-      if (dir === root) continue;
-      throw new WorktreeRemovalBlockedError(unverifiableMessage(root, dir));
-    }
-    for (const entry of staged.stdout.split("\0")) {
-      if (!entry.startsWith("160000 ")) continue;
-      const path = join(dir, entry.slice(entry.indexOf("\t") + 1));
-      // Git counts a gitlink only when its directory is a real checkout, and a
-      // nested submodule lives inside one, so this both filters and recurses.
-      if (!(await checkoutFilesOn(side).pathExists(root, join(path, ".git"))))
-        continue;
-      found.push(path);
-      pending.push(path);
-    }
+  try {
+    return await populatedSubmoduleCheckouts(side, root);
+  } catch (err) {
+    if (err instanceof CheckoutContentUnverifiableError)
+      throw new WorktreeRemovalBlockedError(unverifiableMessage(err));
+    throw err;
   }
-  return found;
 }
 
 /**
@@ -1169,8 +1187,32 @@ async function hasSubmoduleCheckout(
   return (await populatedSubmodules(side, worktreePath)).length > 0;
 }
 
-function unverifiableMessage(root: string, submodule: string): string {
-  return `Submodule ${relative(root, submodule)} could not be checked for unpushed work. Force-remove to delete it anyway.`;
+function unverifiableMessage(err: CheckoutContentUnverifiableError): string {
+  return `What removal would delete could not be checked: ${err.message} Force-remove to delete it anyway.`;
+}
+
+/**
+ * The ONE content scan ({@link scanCheckoutContent}) as every removal guard
+ * reads it: a scan that cannot answer refuses, never reads as clean.
+ */
+async function scanForRemoval(
+  side: CheckoutSide,
+  path: string,
+): Promise<CheckoutContentScan> {
+  try {
+    return await scanCheckoutContent(side, path);
+  } catch (err) {
+    if (err instanceof CheckoutContentUnverifiableError)
+      throw new WorktreeRemovalBlockedError(unverifiableMessage(err));
+    throw new WorktreeRemovalBlockedError(
+      `What removal would delete could not be checked: ${errorText(err)} Force-remove to delete it anyway.`,
+    );
+  }
+}
+
+/** Unaccounted content refuses every unforced removal: Git deletes it unseen. */
+function unaccountedMessage(scan: CheckoutContentScan): string {
+  return `It holds files git status does not show, which removal would delete: ${scan.unaccounted.sample.join(", ")}${scan.unaccounted.count > scan.unaccounted.sample.length ? ", …" : ""}. Move them out or force-remove to delete them.`;
 }
 
 /**
@@ -1207,7 +1249,7 @@ async function submoduleWorkAtRisk(
     );
     if (localOnly.code !== 0)
       throw new WorktreeRemovalBlockedError(
-        unverifiableMessage(worktreePath, path),
+        `Submodule ${relative(worktreePath, path)} could not be checked for unpushed work. Force-remove to delete it anyway.`,
       );
     if (localOnly.stdout.trim() !== "0") return relative(worktreePath, path);
   }
@@ -1222,31 +1264,36 @@ async function submoduleWorkAtRisk(
  * this point under the repo lock. A caller-requested force never lands here: it
  * has already accepted the loss.
  *
+ * `--ignore-submodules=none` because a committed `.gitmodules` (or local
+ * config) may set `ignore = all` or `dirty`, which hides exactly the submodule
+ * changes `--force` would delete. And a submodule's IGNORED files — a `.env`
+ * in it — never show in any superproject status, yet `--force` deletes them
+ * too; an ordinary removal (Git's own rule) deletes only the superproject's.
+ *
  * Every probe fails CLOSED. A guard that cannot answer must not hand back the
  * force that disables it; refusing still leaves force-remove as the way out.
  */
 async function deriveSubmoduleForce(
   side: CheckoutSide,
   worktreePath: string,
+  scanned?: CheckoutContentScan,
 ): Promise<boolean> {
-  const { gitOptionalExit } = checkoutGitOn(side);
   if (!(await hasSubmoduleCheckout(side, worktreePath))) return false;
-  const status = await gitOptionalExit(
-    ["status", "--porcelain=v1", "-uall"],
-    worktreePath,
-  );
-  if (status.code !== 0)
-    throw new WorktreeRemovalBlockedError(
-      "Worktree cleanliness could not be verified. Force-remove to discard whatever is in it.",
-    );
-  if (status.stdout.trim())
+  const scan = scanned ?? (await scanForRemoval(side, worktreePath));
+  if (scan.changes > 0)
     throw new WorktreeRemovalBlockedError(
       "Worktree has uncommitted changes. Commit them or force-remove to discard.",
     );
+  if (scan.unaccounted.count > 0)
+    throw new WorktreeRemovalBlockedError(unaccountedMessage(scan));
   const risky = await submoduleWorkAtRisk(side, worktreePath);
   if (risky)
     throw new WorktreeRemovalBlockedError(
       `Submodule ${risky} has commits or stashed changes that no remote or tag has. Removing this worktree deletes them, so push them or force-remove to lose them.`,
+    );
+  if (scan.submoduleIgnored.count > 0)
+    throw new WorktreeRemovalBlockedError(
+      `Its submodules hold ignored files that removal would delete: ${scan.submoduleIgnored.sample.join(", ")}. Move them out or force-remove to delete them.`,
     );
   return true;
 }
@@ -1462,26 +1509,48 @@ export async function assertWorktreeRemovable(
       `Repository ${row.mainRepoRoot} no longer exists, so ${row.path} cannot be checked for uncommitted work. Force-remove to delete it.`,
     );
 
+  // Deletability is checked for EVERY removal, forced or not, before fetching
+  // or mutating Git — and before asking Git anything: force cannot make
+  // another user's files deletable, and no content answer changes that.
+  if (await exists(row.path)) await assertCheckoutDeletable(row);
   if (!opts.force && (await exists(row.path))) {
-    const status = await gitOptionalExit(
-      ["status", "--porcelain=v1", "-uall"],
-      row.path,
-    );
-    if (status.stdout.trim()) {
-      throw new WorktreeRemovalBlockedError(
-        "Worktree has uncommitted changes. Commit them or force-remove to discard.",
+    if (
+      !repositoryGone &&
+      (await isRegisteredWorktree(side, row.mainRepoRoot, row.path))
+    ) {
+      // The shared scan: what the cleanup queue classified from.
+      const scan = await scanForRemoval(side, row.path);
+      if (scan.changes > 0)
+        throw new WorktreeRemovalBlockedError(
+          "Worktree has uncommitted changes. Commit them or force-remove to discard.",
+        );
+      if (scan.unaccounted.count > 0)
+        throw new WorktreeRemovalBlockedError(unaccountedMessage(scan));
+    } else {
+      // Unregistered leftovers of a partial removal: Git cannot scan them,
+      // and the recovery path only finishes deleting what Git already let go.
+      const status = await gitOptionalExit(
+        ["status", "--porcelain=v1", "-uall", "--ignore-submodules=none"],
+        row.path,
       );
+      if (status.stdout.trim()) {
+        throw new WorktreeRemovalBlockedError(
+          "Worktree has uncommitted changes. Commit them or force-remove to discard.",
+        );
+      }
     }
   }
-  // Deletability is checked for EVERY removal, forced or not, before fetching
-  // or mutating Git: force cannot make another user's files deletable.
-  if (await exists(row.path)) await assertCheckoutDeletable(row);
   return { repositoryGone };
 }
 
 /**
  * Remove a worktree, refusing dirty files unless forced. Optional branch
  * deletion also requires proof that the exact tip is delivered or preserved.
+ *
+ * The worktree's removal gate is closed for the whole call, before the first
+ * `await`: no session can be linked to it and no review comment or set can be
+ * published on it (or on the main checkout naming its branch) while any check
+ * below runs, so nothing those checks did not see is purged with it.
  */
 export async function removeWorktree(
   id: string,
@@ -1489,6 +1558,18 @@ export async function removeWorktree(
 ): Promise<void> {
   if (isMainWorktreeId(id))
     throw new Error("The main checkout cannot be removed.");
+  const releaseGate = enterWorktreeRemoval(id);
+  try {
+    await removeWorktreeGated(id, opts);
+  } finally {
+    releaseGate();
+  }
+}
+
+async function removeWorktreeGated(
+  id: string,
+  opts: RemoveWorktreeOptions,
+): Promise<void> {
   const row = getWorktree(id);
   if (!row) throw new Error("Unknown worktree.");
   const side = checkoutSideOf(row);
@@ -1555,6 +1636,33 @@ export async function removeWorktree(
       );
   };
 
+  /**
+   * The LAST look before anything is deleted (`docs/worktree-ownership.md`,
+   * I3): under the repository lock, after tracked work stopped, the content
+   * scan and then the caller's blockers must hold NOW, not only when they were
+   * sampled.
+   * Throws and deletes nothing otherwise. For a registered checkout it answers
+   * the `--force` Git may use, re-derived from this same scan.
+   */
+  const verifyAtDestruction = async (registered: boolean): Promise<boolean> => {
+    let force = opts.force === true;
+    if (!force && registered) {
+      const scan = await scanForRemoval(side, row.path);
+      if (scan.changes > 0)
+        throw new WorktreeRemovalBlockedError(
+          "Worktree has uncommitted changes. Commit them or force-remove to discard.",
+        );
+      if (scan.unaccounted.count > 0)
+        throw new WorktreeRemovalBlockedError(unaccountedMessage(scan));
+      force = await deriveSubmoduleForce(side, row.path, scan);
+    }
+    // The idle rule LAST, after every git read: a session that became blocked
+    // while the scans ran is seen, and nothing but Git's own removal follows.
+    const notIdle = await opts.verifyIdle?.();
+    if (notIdle) throw new WorktreeNoLongerIdleError(notIdle);
+    return force;
+  };
+
   let finalized = false;
   /** What is still on disk once Git has stopped registering the checkout. */
   let residue: string | undefined;
@@ -1605,19 +1713,22 @@ export async function removeWorktree(
           // (force already required above) needs deleting.
           if (await exists(row.path)) {
             await releaseCheckout();
+            await verifyAtDestruction(false);
             residue = await removeUnregisteredCheckout(row);
-          }
+          } else await verifyAtDestruction(false);
         } else if (!(await exists(row.path))) {
           // Folder already gone (deleted externally): Git cleanup must still
           // succeed before comment lifetime can end.
+          await verifyAtDestruction(false);
           await git(["worktree", "prune"], row.mainRepoRoot);
           await assertGitUnregistered(row);
         } else if (
           await isRegisteredWorktree(side, row.mainRepoRoot, row.path)
         ) {
-          const force =
-            opts.force || (await deriveSubmoduleForce(side, row.path));
+          // Refuses before tracked work is stopped; asked again below.
+          if (!opts.force) await deriveSubmoduleForce(side, row.path);
           await releaseCheckout();
+          const force = await verifyAtDestruction(true);
           const args = [
             "worktree",
             "remove",
@@ -1646,6 +1757,7 @@ export async function removeWorktree(
           // what unsticks a row whose every retry answered "not a working tree".
           await git(["worktree", "prune"], row.mainRepoRoot);
           await releaseCheckout();
+          await verifyAtDestruction(false);
           residue = await removeUnregisteredCheckout(row);
           if (!residue) await assertGitUnregistered(row);
         }
@@ -2013,6 +2125,7 @@ function toRecord(
             parents ?? sessionStore.spawnedParentByChild(),
           ),
         }),
+    ...(!isMain && row.purpose ? { purpose: row.purpose } : {}),
     ...pullRequestProjection(row.id),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,

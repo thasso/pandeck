@@ -29,6 +29,7 @@ import { MACHINE_PLACEHOLDER } from "./relay/credentialClass.ts";
 import type { InterceptCa } from "./relay/interceptCa.ts";
 import type { ObservedUpstreamSeam } from "./relay/observedTraffic.ts";
 import type { RunningRelay } from "./relay/relay.ts";
+import { makeShortSocketDir } from "./test/shortSocketDir.ts";
 
 const home = mkdtempSync(join(tmpdir(), "relay-intercept-edge-home-"));
 process.env.HOME = home;
@@ -79,7 +80,7 @@ async function rig(
     observedUpstream?: ObservedUpstreamSeam;
   } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "relay-intercept-edge-"));
+  const root = makeShortSocketDir();
   const stateDir = join(root, "edge");
   const dir = join(root, "relay");
   const lines: string[] = [];

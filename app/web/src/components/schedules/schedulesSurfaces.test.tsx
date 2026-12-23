@@ -9,7 +9,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SessionListItem } from "@assistant/shared";
+import type { ScheduleWakeStatus, SessionListItem } from "@assistant/shared";
 import type { ScheduleSummary } from "@assistant/shared/schedules";
 import { failed, loading, ready, type LoadState } from "../../lib/loadState.ts";
 import {
@@ -92,6 +92,7 @@ interface PageProps {
   answered?: boolean;
   listError?: string | null;
   paused?: boolean;
+  scheduleWake?: ScheduleWakeStatus | null;
   mutations?: Record<string, LoadState<true>>;
 }
 
@@ -104,6 +105,7 @@ function renderPage(props: PageProps, spies: ReturnType<typeof pageSpies>) {
         listError={props.listError ?? null}
         onRetry={spies.onRetry}
         paused={props.paused ?? false}
+        scheduleWake={props.scheduleWake ?? null}
         mutations={props.mutations ?? {}}
         attempts={{}}
         onSetPaused={spies.onSetPaused}
@@ -142,6 +144,92 @@ describe("the Schedules page", () => {
       expect(text()).toContain(head);
     expect(text()).toContain("Weekly on Mon at 11:00");
     expect(text()).toContain("You");
+  });
+
+  it.each([
+    ["not_client_mode", "isn't connected to a client gateway"],
+    ["old_gateway", "gateway needs an update"],
+    ["gateway_unavailable", "gateway didn't confirm"],
+    ["client_revoked", "Enroll this workspace"],
+    ["local_state", "couldn't read the next Schedule time"],
+    ["not_configured", "hasn't configured Coder"],
+    ["not_connected", "Connect your Coder account"],
+    ["reconnect", "Reconnect your Coder account"],
+    ["vault_unavailable", "can't access the Coder connection"],
+    ["not_bound", "couldn't match this client"],
+    ["conflict", "Another client is still linked"],
+    ["rebind_needed", "workspace link is no longer valid"],
+    ["state_write", "couldn't save the wake setting"],
+  ] as const)("shows the Schedule wake reason %s in place", (reason, copy) => {
+    renderPage(
+      { scheduleWake: { state: "unavailable", reason, remembered: false } },
+      pageSpies(),
+    );
+    const note = [...container.querySelectorAll("p")].find((p) =>
+      p.textContent?.startsWith("Schedule wake unavailable."),
+    );
+    expect(note?.textContent).toContain(copy);
+    expect(note?.textContent).not.toContain("cleared");
+  });
+
+  it("only adds a line for an unavailable state or a failed, uncertain or missing last wake", () => {
+    const spies = pageSpies();
+    for (const scheduleWake of [null, { state: "available" }] as const) {
+      renderPage({ scheduleWake }, spies);
+      expect(text()).not.toMatch(/Schedule wake|last wake/i);
+    }
+    renderPage(
+      {
+        scheduleWake: {
+          state: "unavailable",
+          reason: "vault_unavailable",
+          remembered: true,
+          lastWake: {
+            dueAtMs: 1,
+            outcome: "failed",
+            code: "coder_not_stopped",
+            workspaceStatus: "stopping",
+          },
+        },
+      },
+      spies,
+    );
+    expect(text()).toContain("The gateway saved the current wake setting.");
+    expect(text()).toContain("The workspace was stopping.");
+    renderPage(
+      {
+        scheduleWake: {
+          state: "available",
+          lastWake: { dueAtMs: 1, outcome: "failed", code: "client_online" },
+        },
+      },
+      spies,
+    );
+    expect(text()).toContain(
+      "Pandeck was online while Coder reported the workspace stopped.",
+    );
+    renderPage(
+      {
+        scheduleWake: {
+          state: "available",
+          lastWake: { dueAtMs: 1, outcome: "uncertain" },
+        },
+      },
+      spies,
+    );
+    expect(text()).toContain(
+      "couldn't confirm whether the last wake started the workspace",
+    );
+    renderPage(
+      {
+        scheduleWake: {
+          state: "available",
+          lastWake: { dueAtMs: 1, outcome: "missing" },
+        },
+      },
+      spies,
+    );
+    expect(text()).toContain("couldn't find the workspace for the last wake");
   });
 
   it("says empty only once the list answered, per filter", () => {

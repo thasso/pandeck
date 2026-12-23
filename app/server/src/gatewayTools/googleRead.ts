@@ -32,7 +32,7 @@ import {
 } from "../googleApi.ts";
 import { isIanaTimeZone } from "../googleAnswerShapes.ts";
 import { readCalendarTimeZoneSetting } from "../googleCalendarRead.ts";
-import { ToolError, type ToolContext } from "./descriptor.ts";
+import { CardResult, ToolError, type ToolContext } from "./descriptor.ts";
 import type { GoogleAccessView } from "./google.ts";
 import { GOOGLE_REJECTED_TEXT } from "./toolCredential.ts";
 
@@ -113,7 +113,9 @@ export interface EdgeGoogleRead {
   areas: readonly GatewayUiGoogleArea[];
   /** The core's input refusals, before the credential read. */
   check(): void;
-  /** The read in the call's zone; its payload gains `timeZone`. */
+  /** Optional per-call request cap; other policy bounds stay the same. */
+  maxRequests?: number;
+  /** The read in the call's zone; plain results gain `timeZone`. */
   run(ctx: GoogleReadContext): Promise<object>;
 }
 
@@ -124,13 +126,18 @@ export interface EdgeGoogleRead {
 export function edgeGoogleContext(
   view: GoogleAccessView,
   signal: AbortSignal,
+  { maxRequests }: { maxRequests?: number } = {},
 ): GoogleReadContext {
   return {
     accessToken: view.accessToken,
     timeZone: "UTC",
     signal,
     cacheKey: view.subject,
-    policy: edgeReadPolicy({ signal, describeFailure: googleFailureText }),
+    policy: edgeReadPolicy({
+      signal,
+      describeFailure: googleFailureText,
+      ...(maxRequests === undefined ? {} : { maxRequests }),
+    }),
   };
 }
 
@@ -154,7 +161,7 @@ export async function runEdgeGoogleRead(
   ctx: ToolContext<GoogleAccessView>,
   params: Record<string, unknown>,
   read: EdgeGoogleRead,
-): Promise<Record<string, unknown>> {
+): Promise<object> {
   const requested = params.timeZone;
   if (requested !== undefined && !isIanaTimeZone(requested))
     throw new ToolError(GOOGLE_TIME_ZONE_TEXT);
@@ -165,7 +172,7 @@ export async function runEdgeGoogleRead(
   }
   const view = await ctx.credential();
   const granted = requireGoogleAreas(view, read.areas);
-  const base = edgeGoogleContext(view, ctx.signal);
+  const base = edgeGoogleContext(view, ctx.signal, read);
   try {
     const timeZone =
       requested !== undefined
@@ -174,7 +181,7 @@ export async function runEdgeGoogleRead(
           ? await readCalendarTimeZoneSetting(base)
           : "UTC";
     const payload = await read.run({ ...base, timeZone });
-    return { ...payload, timeZone };
+    return payload instanceof CardResult ? payload : { ...payload, timeZone };
   } catch (err) {
     googleFailure(err, ctx.signal);
   }

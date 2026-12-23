@@ -75,18 +75,29 @@ test("a compatible model runs on its own account alone; no account serves across
   expect(served("github-copilot")).toEqual(["default"]);
   expect(served("openai-compatible-x")).toEqual(["default"]);
   expect(served("openai-compatible-0123456789AB")).toEqual(["default"]);
+  expect(served("claude")).toEqual(["default"]);
+  expect(served("__proto__")).toEqual(["default"]);
   expect(served(CLAUDE_SDK_PROVIDER)).toEqual(["claude-default"]);
+  expect(
+    accountServesModel(
+      { id: NEW_COMPATIBLE, provider: "openai-codex" },
+      NEW_COMPATIBLE,
+    ),
+  ).toBe(false);
 
   // The Worker's id-only form agrees for every pi account.
   for (const account of accounts.filter((a) => a.provider !== "claude"))
     for (const modelProvider of [
       "openai-compatible",
       NEW_COMPATIBLE,
+      "openai-compatible-ffffffffffff",
       "openai-codex",
       "openai",
       "github-copilot",
       "openai-compatible-x",
       "openai-compatible-0123456789AB",
+      "claude",
+      "__proto__",
       CLAUDE_SDK_PROVIDER,
     ])
       expect(piAccountServesModel(account.id, modelProvider)).toBe(
@@ -105,7 +116,8 @@ test("rule P: a compatible model's pin is its account, whatever was stored", () 
 
 test("a model's account kind follows its provider, and runs on that kind's harness", () => {
   expect(accountKindForModelProvider(CLAUDE_SDK_PROVIDER)).toBe("claude");
-  expect(accountKindForModelProvider("github-copilot")).toBe("openai-codex");
+  for (const ordinary of ["github-copilot", "claude", "constructor", ""])
+    expect(accountKindForModelProvider(ordinary)).toBe("openai-codex");
   expect(accountKindForModelProvider("openai-codex")).toBe("openai-codex");
   expect(accountKindForModelProvider("openai-compatible")).toBe(
     "openai-compatible",

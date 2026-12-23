@@ -2660,7 +2660,9 @@ test("delivery heads read a local remote's presence on the checkout's side", asy
   const served = recorder.served
     .filter(inScope)
     .map((request) =>
-      request.args ? request.args.join(" ") : `exists ${request.path}`,
+      request.args
+        ? request.args.join(" ")
+        : `exists ${canonicalLocation(request.path)}`,
     );
   for (const [remote, path] of [
     ["by-url", fileRemote],
@@ -2668,17 +2670,25 @@ test("delivery heads read a local remote's presence on the checkout's side", asy
     ["by-path", realpathSync(plainRemote)],
     ["gone", missing],
   ] as const) {
-    const probe = served.indexOf(`exists ${path}`);
+    const probe = served.indexOf(`exists ${canonicalLocation(path)}`);
     assert.ok(probe >= 0, served.join("\n"));
-    // A present one is compared by repository identity first; a missing one
-    // goes straight on to `ls-remote`, as in base.
+    // A present path is inspected on the Worker before its advertisement.
+    // Keep the relative path unnormalized until lookup (link/.. can differ).
+    const following = served.slice(probe + 1);
     assert.equal(
-      served.slice(probe + 1).find((label) => label.startsWith("ls-remote")),
+      following.find((label) => label.startsWith("ls-remote")),
       `ls-remote --heads -- ${remote}`,
     );
+    if (remote !== "gone") {
+      assert.ok(
+        following
+          .slice(0, following.indexOf(`ls-remote --heads -- ${remote}`))
+          .some((label) => label.includes("--git-path objects")),
+      );
+    }
   }
   assert.equal(
-    served[served.indexOf(`exists ${missing}`) + 1],
+    served[served.indexOf(`exists ${canonicalLocation(missing)}`) + 1],
     "ls-remote --heads -- gone",
   );
 });
