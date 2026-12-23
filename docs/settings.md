@@ -764,6 +764,13 @@ page provides the named voice picker, speed and Preview voice. Preview uses
 current local voice/speed values even before a settings echo; stopping it,
 hiding the page or leaving Settings cancels fetch and playback.
 
+## Personal Assistant model admission
+
+Web and Slack prompts enter the same queue. An unavailable saved model provider
+refuses new turns before the queue opens the bound session. This does not clear
+the binding or prevent reading the conversation, even if a profile change left
+an older session bound.
+
 ## Personal Assistant working directory
 
 `permanentAssistant.workingDirectory` is refused on every agent settings-tool

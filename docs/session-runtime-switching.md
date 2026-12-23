@@ -24,10 +24,11 @@ has no expiry. A fork does not inherit it.
   parts; the server completes it from the current pending selection, else the
   session's current runtime, and clamps the effort to the target model. A target
   equal to what the session runs now clears the selection. Only static rules
-  refuse at set time: an unknown model, and for a chosen account another kind, a
-  disabled one, one that is not enterprise when the session requires it, or one
-  that does not offer the model at that effort. Health and benches are judged
-  when the turn starts. `setBy` records the user or the coordinator.
+  refuse at set time: an unknown model, an unavailable harness, and for a chosen
+  account another kind, a disabled one, one that is not enterprise when the
+  session requires it, or one that does not offer the model at that effort.
+  Health and benches are judged when the turn starts. `setBy` records the user
+  or the coordinator.
 - **Another engine.** A model whose kind the bound account does not serve (pi ↔
   Claude, or Codex ↔ an OpenAI-compatible endpoint within pi) is an engine
   switch. It is refused only when no enabled account of its kind, within the

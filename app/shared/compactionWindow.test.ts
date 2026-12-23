@@ -10,7 +10,11 @@ import {
   sessionCompactionWindowState,
   type CompactionWindowCapability,
 } from "./compactionWindow.ts";
-import { HARNESSES, modelCompactionWindowRange } from "./harnesses.ts";
+import {
+  HARNESSES,
+  estimateSpawnCompactionWindow,
+  modelCompactionWindowRange,
+} from "./harnesses.ts";
 import { CLAUDE_SDK_MODELS } from "./protocol.ts";
 
 const claude = HARNESSES["claude-sdk"]
@@ -201,6 +205,19 @@ test("the session projection: no capability, stored-only and live", () => {
     providerTrigger: 1,
     range: { min: 1, max: 255_616 },
   });
+});
+
+test("the reserved provider has no compaction range or spawn estimate", () => {
+  const model = { provider: "antigravity", contextWindow: 1_000_000 };
+  const reason = "Antigravity is not available in Pandeck yet.";
+  expect(modelCompactionWindowRange(model)).toEqual({ unavailable: reason });
+  expect(
+    estimateSpawnCompactionWindow(model, {
+      tokens: 200_000,
+      source: "row",
+      rowAbove: "refuse",
+    }),
+  ).toEqual({ refused: reason });
 });
 
 test("a model's range before any session: Claude's window, pi's default reserve", () => {

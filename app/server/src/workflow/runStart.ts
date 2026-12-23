@@ -25,6 +25,7 @@
 import {
   accountPinForModel,
   accountServesModel,
+  unavailableHarnessReason,
   isTerminalWorkflowRunLifecycle,
   normalizeWorkflowRunLimits,
   supportedThinkingLevelsForModel,
@@ -409,6 +410,9 @@ async function resolveRoleConfig(
       `The ${role} prompt override is ${promptOverride.length} characters; the limit is ${WORKFLOW_PROMPT_OVERRIDE_MAX_CHARS}.`,
     );
 
+  const unavailable = unavailableHarnessReason(undefined, provider);
+  if (unavailable)
+    throw new Error(`The ${role} role cannot start: ${unavailable}`);
   // Rule P: a compatible model's account is its provider id.
   let profileId = accountPinForModel(
     provider,

@@ -7,7 +7,9 @@ import {
   effectiveCompactionWindow,
   harnessForModelProvider,
   modelCompactionWindowRange,
+  isHarness,
   type Harness,
+  type RegisteredHarness,
   type SessionCompactionWindow,
 } from "@assistant/shared";
 import type { CompactionWindowEdit } from "../hooks/useAssistant.ts";
@@ -246,7 +248,12 @@ function DetailRow({
  * pi sizes its compaction summaries from the reserve a window leaves, so a
  * lower window costs more per compaction; shown where the window is picked.
  */
-export function CompactionSummaryCostHint({ harness }: { harness: Harness }) {
+export function CompactionSummaryCostHint({
+  harness,
+}: {
+  harness: RegisteredHarness;
+}) {
+  if (!isHarness(harness)) return null;
   const capability = HARNESSES[harness].compactionWindow;
   if (capability?.mapping !== "reserve" || !capability.summaryCostNote)
     return null;

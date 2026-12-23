@@ -219,6 +219,16 @@ test("an account offers exactly the model it can run", async () => {
   ]);
 });
 
+test("a reserved provider has no offer, without recording an account refusal", async () => {
+  const provider = "antigravity";
+  const id = "gemini-fixture";
+  vi.mocked(findModelForProfile).mockResolvedValue({ provider, id } as never);
+  assert.equal(await accountOffersModel("o1", provider, id), false);
+  assert.equal(await accountLacksModel("o1", provider, id), true);
+  assert.equal(vi.mocked(findModelForProfile).mock.calls.length, 0);
+  assert.equal(modelMarkedUnavailable("o1", provider, id), false);
+});
+
 test("only a curated harness resolves a model id to its option", () => {
   assert.equal(curatedModelOption("claude-sdk", "opus")?.id, "opus");
   assert.equal(

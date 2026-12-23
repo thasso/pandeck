@@ -14,6 +14,8 @@ import {
   ACCOUNT_MODEL_REFUSAL_HINT,
   accountServesModel,
   harnessForModelProvider,
+  executableHarnessForModelProvider,
+  unavailableHarnessReason,
   isSubscriptionAccountKind,
   type SessionAccountMoveTarget,
   type ThinkingLevel,
@@ -208,7 +210,7 @@ function lacksModelText(
 function modelName(model: { provider: string; id: string }): string {
   return (
     storedSessionModelOption(
-      harnessForModelProvider(model.provider),
+      executableHarnessForModelProvider(model.provider),
       model.provider,
       model.id,
     )?.name ?? model.id
@@ -355,6 +357,8 @@ async function crossKindChoices(sessionId: string): Promise<
   if (!row) throw new Error("Session does not exist or was deleted.");
   const pending = row.pendingRuntime;
   if (!pending || row.scope !== "user") return undefined;
+  if (unavailableHarnessReason(undefined, pending.model.provider))
+    return { accounts: [], boundEligible: false };
   const source = row.credentialProfileId
     ? credentialProfileById(row.credentialProfileId)
     : undefined;

@@ -160,6 +160,35 @@ test("only the assistant may use the pi slot fallback, including for a disabled 
   expect(slotLookup).toHaveBeenCalledTimes(2);
 });
 
+test("an unavailable selection never reaches named, assistant, merge or frozen dispatch", async () => {
+  const unavailable = { provider: "antigravity", modelId: "gemini-fixture" };
+  const reason = "Antigravity is not available in Pandeck yet.";
+  const exactLookup = vi
+    .spyOn(models, "piModelForAccount")
+    .mockResolvedValue(exact);
+  const fallback = vi.spyOn(models, "piModelForSlot").mockResolvedValue(helper);
+  const deps = {
+    findPiModel: vi.fn().mockResolvedValue(exact),
+    newSessionId: vi.fn(),
+  };
+  expect(() => prepareNamedRuntime(start, unavailable, deps)).toThrow(reason);
+  expect(() => prepareAssistantRuntime(start, unavailable, "profile")).toThrow(
+    reason,
+  );
+  expect(() => prepareMergeRuntime(start, unavailable)).toThrow(reason);
+  for (const harness of ["pi", "claude-sdk"] as const)
+    await expect(
+      runtimeSessionSpec(start, { ...unavailable, harness }),
+    ).rejects.toThrow(reason);
+  await expect(
+    runtimeSessionSpec(start, { ...pi, harness: "antigravity" as never }),
+  ).rejects.toThrow(reason);
+  expect(deps.findPiModel).not.toHaveBeenCalled();
+  expect(deps.newSessionId).not.toHaveBeenCalled();
+  expect(fallback).not.toHaveBeenCalled();
+  expect(exactLookup).not.toHaveBeenCalled();
+});
+
 test("the schedule resolver dispatches by the frozen harness, not a fresh provider classification", async () => {
   const lookup = vi.spyOn(models, "piModelForAccount").mockResolvedValue(exact);
   const spec = await runtimeSessionSpec(start, {

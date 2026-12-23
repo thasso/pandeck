@@ -314,11 +314,12 @@ function roleSummary(state: WorkflowStartRoleState): string {
 function accountsOf(models: readonly AccountModelOption[]): RuntimeAccount[] {
   const accounts = new Map<string, RuntimeAccount>();
   for (const model of models) {
-    if (accounts.has(model.credentialProfileId)) continue;
+    const provider = accountKindForModelProvider(model.provider);
+    if (!provider || accounts.has(model.credentialProfileId)) continue;
     accounts.set(model.credentialProfileId, {
       id: model.credentialProfileId,
       name: model.accountName,
-      provider: accountKindForModelProvider(model.provider),
+      provider,
     });
   }
   return [...accounts.values()];

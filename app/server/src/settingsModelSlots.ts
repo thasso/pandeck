@@ -16,7 +16,8 @@ import {
   accountKindForModelProvider,
   accountPinForModel,
   accountServesModel,
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
+  unavailableHarnessReason,
   type CredentialProfilePin,
   type CredentialProfileSlotUsage,
   type ThinkingLevel,
@@ -158,6 +159,8 @@ export class NoEnabledAccountError extends Error {
 }
 
 function noEnabledAccountMessage(provider: string): string {
+  const reason = unavailableHarnessReason(undefined, provider);
+  if (reason) return reason;
   if (accountKindForModelProvider(provider) !== "claude")
     return "No account is available for this background model.";
   if (
@@ -171,7 +174,7 @@ async function modelName(provider: string, modelId: string): Promise<string> {
   const { storedSessionModelOption } = await import("./harnesses/models.ts");
   return (
     storedSessionModelOption(
-      harnessForModelProvider(provider),
+      executableHarnessForModelProvider(provider),
       provider,
       modelId,
     )?.name ?? modelId
@@ -189,6 +192,8 @@ export async function assertAccountCanRunModel(
   modelId: string,
   pin: { pinnedModelId?: string; persistedPinnedModelId?: string } = {},
 ): Promise<void> {
+  const reason = unavailableHarnessReason(undefined, provider);
+  if (reason) throw new Error(reason);
   const { accountLacksModel } = await import("./harnesses/models.ts");
   if (!(await accountLacksModel(profileId, provider, modelId, pin))) return;
   const account = credentialProfileById(profileId)?.name ?? "This account";
@@ -201,8 +206,10 @@ export async function assertAccountCanRunModel(
 export async function noAccountCanRunModelError(
   provider: string,
   modelId: string,
-): Promise<ModelUnavailableOnAccountError> {
-  const label = ACCOUNT_KINDS[accountKindForModelProvider(provider)].label;
+): Promise<Error> {
+  const kind = accountKindForModelProvider(provider);
+  if (!kind) return new NoEnabledAccountError(provider);
+  const label = ACCOUNT_KINDS[kind].label;
   return new ModelUnavailableOnAccountError(
     `No ${label} account can run ${await modelName(provider, modelId)}. ${ACCOUNT_MODEL_REFUSAL_HINT}`,
   );
@@ -230,6 +237,8 @@ export interface SlotAccountResolution {
 export async function resolveSlotAccount(
   slot: SettingsModelSlot,
 ): Promise<SlotAccountResolution> {
+  if (!accountKindForModelProvider(slot.provider))
+    throw new NoEnabledAccountError(slot.provider);
   // Rule P: a compatible model's pin is its own account, whatever was stored.
   const pinned = accountPinForModel(
     slot.provider,

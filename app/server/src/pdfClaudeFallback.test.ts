@@ -133,6 +133,62 @@ describe("registerPdfClaudeFallback", () => {
     assert.equal(doc.source.media_type, "application/pdf");
   });
 
+  test("an unavailable saved provider does not send a scanned PDF to Claude", async () => {
+    updateSettings({
+      pdfConversion: {
+        ...CLAUDE_DEFAULTS,
+        fallbackEnabled: true,
+        provider: "antigravity",
+        modelId: "gemini-fixture",
+      },
+    });
+    const profiles = await import("./credentialProfiles.ts");
+    assert.ok(
+      profiles.listCredentialProfiles().some((p) => p.provider === "claude"),
+    );
+    const inspect = vi.spyOn(profiles, "listCredentialProfiles");
+    const state = { called: false };
+    setClaudeSdkOneShotSeam(() =>
+      Promise.resolve(fakeSeam("Wrong provider", state)),
+    );
+    registerPdfClaudeFallback();
+    vi.mocked(router.pickAccount).mockClear();
+    vi.mocked(health.observeAccountHealth).mockClear();
+    vi.mocked(health.reportAccountRunFailure).mockClear();
+    vi.mocked(health.reportAccountRunWorking).mockClear();
+
+    try {
+      const result = await convertPdfToMarkdown({
+        bytes: buildTestPdf({ pages: 2 }),
+      });
+      assert.equal(state.called, false, "document dispatch");
+      assert.equal(inspect.mock.calls.length, 0, "account inspection");
+      assert.equal(
+        vi.mocked(router.pickAccount).mock.calls.length,
+        0,
+        "routing or retries",
+      );
+      assert.equal(vi.mocked(health.observeAccountHealth).mock.calls.length, 0);
+      assert.equal(
+        vi.mocked(health.reportAccountRunFailure).mock.calls.length,
+        0,
+      );
+      assert.equal(
+        vi.mocked(health.reportAccountRunWorking).mock.calls.length,
+        0,
+      );
+      assert.equal(result.engine, "pdf2md");
+      assert.equal(result.lowText, true);
+      assert.equal(result.usedClaudeFallback, false);
+      assert.match(
+        result.note ?? "",
+        /Antigravity is not available in Pandeck yet\./,
+      );
+    } finally {
+      inspect.mockRestore();
+    }
+  });
+
   test("rejects a transcript cut short by an error result", async () => {
     updateSettings({
       pdfConversion: { fallbackEnabled: true, ...CLAUDE_DEFAULTS },

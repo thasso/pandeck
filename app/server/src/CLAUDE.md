@@ -13,12 +13,12 @@
 - `@earendil-works/*` (not `pi-mcp`) is imported only under `piSdk/`,
   `@anthropic-ai/claude-agent-sdk` only under `claudeSdk/`, and neither under
   `mcp/` or `tools/`. Prompts use `runtimePrompt.ts`, never raw engines
-  (`architecture.test.ts`). App code uses `harnesses/` by capability, not id;
-  only `harnessBoundary.test.ts` measurement modules are exempt
-  (`docs/agent-harnesses.md`). Drivers supply `nativeFacts()`; app-owned
-  `sessionState.ts` builds state, its builder required at engine construction.
-  Engine projection imports stay zero (`harnessBoundary.test.ts`). Existing
-  sessions use `agentHandoffs.ts`. Automatic drains wake `deliveryScheduler.ts`.
+  (`architecture.test.ts`). App code uses harness capabilities, not ids. Refuse
+  unavailable registrations before dispatch; app code never loads the ACP pilot.
+  `harnessBoundary.test.ts` pins exceptions (`docs/agent-harnesses.md`). Drivers
+  supply `nativeFacts()`; `sessionState.ts` builds state, its builder required
+  at open. Engines import no projections. Existing sessions use
+  `agentHandoffs.ts`. Automatic drains wake `deliveryScheduler.ts`.
 - Automatic: `accountRouter.ts`; enterprise propagates, never relaxes; host-side
   usage; peer/workflow pins stay exact, unpinned peers route.
   Health/benches/switches require explicit own-subscription runs. Switch after

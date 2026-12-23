@@ -24,6 +24,7 @@
  */
 import {
   CLAUDE_SDK_PROVIDER,
+  unavailableHarnessReason,
   type Harness,
   type ProviderErrorInfo,
   type ThinkingLevel,
@@ -187,6 +188,11 @@ type AttemptResult =
 export async function runOneShot(
   request: OneShotRequest,
 ): Promise<OneShotResult> {
+  const unavailable = unavailableHarnessReason(
+    undefined,
+    request.model.provider,
+  );
+  if (unavailable) throw new Error(unavailable);
   const requiresEnterprise = sourceRequiresEnterprise(
     [
       ...(request.sourceSessionIds ?? []),

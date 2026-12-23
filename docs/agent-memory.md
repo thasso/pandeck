@@ -172,7 +172,10 @@ The bounded no-tool processor (`memory/memoryProcessor.ts`) runs a configurable
 cheap model through the pi/Claude one-shot seams, requires strict JSON
 operations (`create`/`reinforce`/`replace`/`archive`/`ignore`), and applies
 validated ones through the lifecycle service — there is no candidate/approval
-state. Provenance is code-owned so the model cannot invent a source.
+state. Provenance is code-owned so the model cannot invent a source. An
+unavailable saved provider reports an unconfigured status with its reason.
+Claimed observations return to pending and consolidation defers, without
+reserving or calling a model.
 
 Model consolidation (merge duplicates/contradictions across existing memories)
 runs behind a mutation-threshold / daily-idle cadence through the SAME bounded

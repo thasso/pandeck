@@ -102,6 +102,27 @@ describe("Automatic model choices", () => {
     ).toEqual([]);
   });
 
+  it("omits an unavailable provider from Automatic and explicit account choices", () => {
+    const reserved = { ...gpt, provider: "antigravity" };
+    const standard = { ...gpt, provider: "google-antigravity" };
+    const profiles = [profile("openai", "openai-codex")];
+    const projection = { openai: [reserved, standard] };
+    expect(
+      automaticModels(profiles, projection).map(({ provider }) => provider),
+    ).toEqual([standard.provider]);
+    const options = slotModelOptions(
+      [reserved, standard].map((model) => ({
+        ...model,
+        credentialProfileId: "openai",
+        accountName: "OpenAI",
+      })),
+    );
+    expect(options.map(({ provider }) => provider)).toEqual([
+      standard.provider,
+      standard.provider,
+    ]);
+  });
+
   it("puts Automatic first in a settings slot and keeps every explicit account choice", () => {
     const accountModels: AccountModelOption[] = [
       { ...sonnet, credentialProfileId: "personal", accountName: "Personal" },
@@ -294,6 +315,15 @@ describe("Automatic effort levels", () => {
 
 describe("Automatic preview hint", () => {
   const profiles = [{ id: "work", name: "Work" }] as CredentialProfileSummary[];
+
+  it("does not give a stale unavailable slot an account label", () => {
+    expect(
+      automaticPreviewHint({ profileId: "work" }, profiles, "antigravity"),
+    ).toEqual({
+      text: "Antigravity is not available in Pandeck yet.",
+      warning: true,
+    });
+  });
 
   it("shows the limited fallback's time and optional model", () => {
     const hint = automaticPreviewHint(

@@ -14,6 +14,7 @@ import {
   isClaudeSdkModel,
   HARNESSES,
   SESSION_MODES,
+  unavailableHarnessReason,
   type AgentType,
   type AgentQuestionResponse,
   type BroadcastTopic,
@@ -894,23 +895,15 @@ export class Connection implements Viewer {
             );
           skillInvocation = { name: msg.skill, args: line.rawArgs };
         }
-        const driver = await this.ensureViewingDriver();
-        if (!driver) return;
-        // A session whose worktree is gone would run in the app CWD — the wrong
-        // repository. Refuse before anything is linked, attached or appended.
-        if (!this.guardMissingWorktree(driver.sessionId)) return;
-        if (skillInvocation) {
-          if (isPermanentAssistantSession(driver.sessionId))
+        const viewedId = this.viewing?.sessionId;
+        // The Assistant queue checks the saved profile before acquiring a
+        // driver. Queue intake must not open the viewed binding first.
+        if (viewedId && isPermanentAssistantSession(viewedId)) {
+          if (!this.guardMissingWorktree(viewedId)) return;
+          if (skillInvocation)
             return skillRefusal(
               `/${skillInvocation.name} is not available in this session.`,
             );
-          // Never a steer: a skill command is a turn of its own.
-          if (driver.isRunning)
-            return skillRefusal(
-              `/${skillInvocation.name} starts a new turn; send it when the current one finishes.`,
-            );
-        }
-        if (isPermanentAssistantSession(driver.sessionId)) {
           if (msg.attachments?.length) {
             this.send({
               type: "notice",
@@ -924,17 +917,27 @@ export class Connection implements Viewer {
               dedupeKey: `web:${msg.clientRequestId ?? crypto.randomUUID()}`,
               source: "web",
               sourceMetadata: {
-                sessionId: driver.sessionId,
+                sessionId: viewedId,
                 clientRequestId: msg.clientRequestId,
               },
               text: msg.text,
             },
             // A new message resumes a stopped Assistant once its intake row
             // is stored; a resend of one already stored does not.
-            resumeHold?.sessionId === driver.sessionId ? { resumeHold } : {},
+            resumeHold?.sessionId === viewedId ? { resumeHold } : {},
           );
           return;
         }
+        const driver = await this.ensureViewingDriver();
+        if (!driver) return;
+        // A session whose worktree is gone would run in the app CWD — the wrong
+        // repository. Refuse before anything is linked, attached or appended.
+        if (!this.guardMissingWorktree(driver.sessionId)) return;
+        // Never a steer: a skill command is a turn of its own.
+        if (skillInvocation && driver.isRunning)
+          return skillRefusal(
+            `/${skillInvocation.name} starts a new turn; send it when the current one finishes.`,
+          );
         const attachments = msg.attachments ? [...msg.attachments] : [];
         // A send into a RUNNING session attaches only what the user staged —
         // no worktree fallback: the session already has its checkout, and
@@ -1775,12 +1778,18 @@ export class Connection implements Viewer {
    * mode are fixed exactly when the conversation starts.
    */
   private async handleFirstSend(msg: FirstSendRequest): Promise<void> {
-    // A switched-off engine's sends are ignored outright.
-    if (firstSendEngine(msg.harness).disabled()) return;
+    const harness = msg.harness;
+    const unavailable = unavailableHarnessReason(harness, msg.modelProvider);
+    // A switched-off executable engine's ordinary sends are ignored outright.
+    if (!unavailable && firstSendEngine(harness).disabled()) return;
     // Reject a bad id before ANY side effect, even where the engine mints the
     // session's own: the message shape stays constrained.
     if (!isSafeId(msg.id)) {
       this.rejectBadId();
+      return;
+    }
+    if (unavailable) {
+      this.refuseFirstSend(msg, { message: unavailable, onSession: true });
       return;
     }
     let ticket: ReturnType<Connection["claimViewRequest"]> | undefined;
@@ -2879,7 +2888,7 @@ export class Connection implements Viewer {
   private async onAttachWorktreeComments(
     worktreeId: string,
     commentIds: string[],
-    target:
+    selection:
       | { kind: "existing"; sessionId: string; additionalPrompt?: string }
       | {
           kind: "new";
@@ -2895,6 +2904,13 @@ export class Connection implements Viewer {
           attachments?: PromptAttachment[];
         },
   ): Promise<void> {
+    const target =
+      selection.kind === "new"
+        ? {
+            ...selection,
+            engine: handoffEngine(selection.harness, selection.modelProvider),
+          }
+        : selection;
     // A handoff views the session it prompts: claimed on arrival (see
     // `onAttachComments`).
     const ticket = this.claimViewRequest(
@@ -2941,9 +2957,9 @@ export class Connection implements Viewer {
             `The "${String(target.agentType)}" agent cannot be created.`,
           );
         if (!this.guardDeveloperWorktree(target.agentType, row)) return;
-        const engine = handoffEngine(target.harness);
-        if (engine.guardsPersona && !this.guardKind(target.agentType)) return;
-        driver = await engine.create(target, { id: canonicalId, path });
+        if (target.engine.guardsPersona && !this.guardKind(target.agentType))
+          return;
+        driver = await target.engine.create(target, { id: canonicalId, path });
       }
 
       markCommentsAttached(commentIds, driver.sessionId);
@@ -4399,6 +4415,13 @@ export class Connection implements Viewer {
   }
 
   private async onSetModel(provider: string, id: string): Promise<void> {
+    const unavailable = unavailableHarnessReason(undefined, provider);
+    if (unavailable) {
+      this.applySessionConfig(() => {
+        throw new Error(unavailable);
+      });
+      return;
+    }
     if (this.refuseStartedRuntimeConfig()) return;
     // Route model changes through the runtime view (the pi adapter resolves the
     // model via the profile registry; the claude-sdk adapter takes the alias).
@@ -4487,6 +4510,15 @@ export class Connection implements Viewer {
     mode?: SessionMode,
     worktreeId?: string,
   ): Promise<void> {
+    // The validator checks the advisory harness. Bootstrap is still pi-only.
+    const unavailable = unavailableHarnessReason(
+      undefined,
+      selectedModel?.provider,
+    );
+    if (unavailable) {
+      this.send({ type: "error", message: unavailable });
+      return;
+    }
     // newSession is the pi bootstrap only. Claude harnesses are created on
     // first prompt via harnessSend, never here.
     const kind = agentType;
@@ -5325,11 +5357,14 @@ export class Connection implements Viewer {
     msg: Extract<ClientMessage, { type: "continueOnModel" }>,
   ): Promise<void> {
     const { sessionId, requestId } = msg;
-    const resumeHold = isSafeId(sessionId)
-      ? captureHumanResume(sessionId)
-      : undefined;
     try {
       if (!isSafeId(sessionId)) throw new Error("Invalid session id.");
+      const unavailable = unavailableHarnessReason(
+        undefined,
+        msg.model.provider,
+      );
+      if (unavailable) throw new Error(unavailable);
+      const resumeHold = captureHumanResume(sessionId);
       // A gone worktree refuses at the prompt door, with its reason.
       const view = await hub.acquireById(sessionId);
       const driver = view ? this.asRuntimePromptDriver(view) : undefined;

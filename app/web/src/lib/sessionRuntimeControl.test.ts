@@ -103,6 +103,26 @@ describe("sessionRuntimeControl", () => {
     expect(control.accounts!.nameOf("cp-b")).toBe("Work");
   });
 
+  it("keeps an unavailable pending target resettable without account or handoff controls", () => {
+    const unavailable = model("antigravity", "gemini");
+    const acts = actions();
+    const pending = {
+      model: unavailable,
+      thinkingLevel: "high",
+      account: { kind: "automatic" },
+      setBy: "user",
+    } as const;
+    const control = sessionRuntimeControl(
+      input({ pending, models: [unavailable, codex, claude], actions: acts }),
+    )!;
+    expect(control.models).toEqual([claude, codex]);
+    expect(control.pending).toBe(pending);
+    expect(control.accounts).toBeUndefined();
+    expect(control.engineSwitch).toBeUndefined();
+    control.onReset();
+    expect(acts.clearPendingRuntime).toHaveBeenCalledWith("s1");
+  });
+
   it("offers no account picker for an account that cannot move", () => {
     const control = sessionRuntimeControl(
       input({

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   accountPinForModel,
+  unavailableHarnessReason,
   compareReviewFindings,
   REVIEW_REPORT_CONVENTION,
   REVIEW_RESPONSE_CONVENTION,
@@ -293,8 +294,15 @@ export function createWorkflowAgentExecutor(
     dispatch: (context) => dispatchWorkflowAgentStep(context, deps, offers),
     offerPendingOnBoot() {
       for (const context of pendingWorkflowAgentsOnBoot()) {
-        const id = reusableRoleSessionIds(context.run, context.step)[0];
-        if (id) offers.offer(context, id, deps.isSessionBusy(id));
+        const { run, step } = context;
+        const id = reusableRoleSessionIds(run, step)[0];
+        if (!id) continue;
+        // Reconciliation reports the refusal through dispatch, without first
+        // asking the scheduler to acquire a reusable session for this step.
+        const config = payloadRecord(configForRole(run, step, roleOf(step)));
+        if (unavailableHarnessReason(undefined, stringValue(config.provider)))
+          continue;
+        offers.offer(context, id, deps.isSessionBusy(id));
       }
     },
     owes: (id) => owed(id).length > 0,
@@ -780,6 +788,8 @@ function roleConfigOf(
   const root = payloadRecord(run.config);
   const value = payloadRecord(configForRole(run, step, role));
   const provider = stringValue(value.provider);
+  const unavailable = unavailableHarnessReason(undefined, provider);
+  if (unavailable) throw new Error(unavailable);
   const modelId = stringValue(value.modelId);
   // Rule P, on read for execution only: a compatible model runs on its own
   // account whatever the immutable config recorded. The stored config, plan

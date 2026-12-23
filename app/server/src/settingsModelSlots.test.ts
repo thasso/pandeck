@@ -115,6 +115,20 @@ test("an enterprise helper on an enterprise endpoint resolves without degradatio
   assert.equal(vi.mocked(pickAccount).mock.calls.length, 0);
 });
 
+test("an unavailable slot refuses instead of degrading its missing, personal or automatic pin", async () => {
+  const slot = { provider: "antigravity", modelId: "gemini-fixture" };
+  for (const pin of [
+    {},
+    { credentialProfileId: "missing" },
+    { credentialProfileId: "default", requiresEnterprise: true },
+  ])
+    await assert.rejects(
+      resolveSlotAccount({ ...slot, ...pin }),
+      /Antigravity is not available in Pandeck yet/,
+    );
+  assert.equal(vi.mocked(pickAccount).mock.calls.length, 0);
+});
+
 test("an unpinned slot delegates model and effort to the router", async () => {
   const openai = await accountForSlot({
     provider: "github-copilot",
