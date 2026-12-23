@@ -880,6 +880,289 @@ test.each([true, false])(
   },
 );
 
+test.each([
+  "runtime release",
+  "explicit adapter disposal",
+  "Stop racing teardown",
+  "settled Stop",
+])(
+  "F001: active teardown preserves partial text before run.aborted with %s",
+  async (order) => {
+    const r = await local();
+    const link = wire(r.factory);
+    const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+    const { runtime, log } = runtimeOn(adapter);
+    const delta = nextDelta(adapter);
+    const receipt = runtime.prompt(APP_ID, "hold");
+    void receipt.catch(() => undefined);
+    const ended = vi.fn(() => log().map((entry) => entry.type));
+    receipt.observe((event) => {
+      if (event.type === "run-ended") ended();
+    });
+    expect(await delta).toBe("partial");
+    const stopping = order.includes("Stop") ? runtime.abort(APP_ID) : undefined;
+    if (order === "settled Stop") await receipt;
+    runtime.closeForTeardown(APP_ID);
+    runtime.closeForTeardown(APP_ID);
+    if (order === "explicit adapter disposal") await adapter.dispose();
+    await stopping;
+    await runtime.releaseHarness(APP_ID);
+    await receipt;
+    expect(log()).toMatchObject([
+      { type: "run.started", runId: receipt.runId },
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "text", text: "hold" }],
+      },
+      {
+        type: "message",
+        role: "assistant",
+        model: SELECT.model,
+        stopReason: "aborted",
+        content: [{ type: "text", text: "partial" }],
+      },
+      { type: "run.aborted", runId: receipt.runId },
+    ]);
+    expect(receipt.outcome).toMatchObject({
+      stopReason: "aborted",
+      abortRequested: true,
+    });
+    expect(ended.mock.results.map(({ value }) => value)).toEqual([
+      ["run.started", "message", "message", "run.aborted"],
+    ]);
+    expect(
+      r
+        .trace()
+        .filter(
+          ({ method }) =>
+            method === "session/prompt" || method === "session/cancel",
+        )
+        .map(({ method }) => method),
+    ).toEqual(["session/prompt", "session/cancel"]);
+    expect(link.worker.engines()).toBe(0);
+    expect(await r.view.status()).toBe("connected");
+  },
+);
+
+test("synchronous disposal from a live delta hands off text before native cleanup finishes", async () => {
+  const quiet = deferred<void>();
+  const allowQuiet = deferred<void>();
+  let holdQuiet = false;
+  const r = await local((slot) => ({
+    ...slot,
+    async confirmQuiet(limits) {
+      const confirmed = await slot.confirmQuiet(limits);
+      if (holdQuiet) {
+        quiet.resolve();
+        await allowQuiet.promise;
+      }
+      return confirmed;
+    },
+  }));
+  const link = wire(r.factory);
+  const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+  const { runtime, log } = runtimeOn(adapter);
+  const events: RuntimeEvent[] = [];
+  let released: Promise<void> | undefined;
+  runtime.openSessionStream(APP_ID, (event) => {
+    events.push(event);
+    if (event.type === "messageDelta") {
+      released = runtime.disposeSession(APP_ID);
+      void released.catch(() => undefined);
+    }
+  });
+  holdQuiet = true;
+  try {
+    const receipt = runtime.prompt(APP_ID, "hold");
+    await receipt;
+    expect(receipt.outcome).toMatchObject({
+      stopReason: "aborted",
+      abortRequested: true,
+    });
+    expect(log()).toMatchObject([
+      { type: "run.started" },
+      { type: "message", role: "user" },
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "partial" }],
+        stopReason: "aborted",
+      },
+      { type: "run.aborted" },
+    ]);
+    expect(
+      events.filter(({ type }) => type === "messageCompleted"),
+    ).toHaveLength(1);
+    await quiet.promise;
+    expect(released).toBeDefined();
+    expect(link.worker.engines()).toBe(1);
+    await expect(r.view.status()).rejects.toThrow("busy");
+    await expect(adapter.prompt("must not run")).resolves.toMatchObject({
+      stopReason: "error",
+    });
+  } finally {
+    holdQuiet = false;
+    allowQuiet.resolve();
+  }
+  await released;
+  expect(link.worker.engines()).toBe(0);
+  expect(await r.view.status()).toBe("connected");
+});
+
+test("teardown of an empty pending prompt creates no assistant message", async () => {
+  const dispatched = deferred<void>();
+  const r = await local();
+  const link = wire(r.factory, {
+    onRequest: (method) =>
+      method === ENGINE_METHODS.command
+        ? (payload, signal, real) => {
+            const answer = real(payload, signal);
+            if (decodeEngineCommand(payload).command === "prompt")
+              dispatched.resolve();
+            return answer;
+          }
+        : undefined,
+  });
+  const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+  const { runtime, log } = runtimeOn(adapter);
+  const receipt = runtime.prompt(APP_ID, "silent");
+  void receipt.catch(() => undefined);
+  await dispatched.promise;
+  await runtime.disposeSession(APP_ID);
+  await receipt;
+  expect(log().map((entry) => entry.type)).toEqual([
+    "run.started",
+    "message",
+    "run.aborted",
+  ]);
+  expect(receipt.outcome).toMatchObject({
+    stopReason: "aborted",
+    abortRequested: true,
+  });
+  expect(
+    r
+      .trace()
+      .filter(
+        ({ method }) =>
+          method === "session/prompt" || method === "session/cancel",
+      )
+      .map(({ method }) => method),
+  ).toEqual(["session/prompt", "session/cancel"]);
+});
+
+test("an undelivered terminal answer cannot replace the aborted handoff", async () => {
+  const terminalReady = deferred<void>();
+  const allowAnswer = deferred<void>();
+  const allText = deferred<void>();
+  const r = await local();
+  const link = wire(r.factory, {
+    onRequest: (method) =>
+      method === ENGINE_METHODS.command
+        ? async (payload, signal, real) => {
+            const answer = await real(payload, signal);
+            if (decodeEngineCommand(payload).command === "prompt") {
+              terminalReady.resolve();
+              await allowAnswer.promise;
+            }
+            return answer;
+          }
+        : undefined,
+  });
+  const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+  const { runtime, log } = runtimeOn(adapter);
+  adapter.subscribe((event) => {
+    if (event.type === "messageDelta" && event.delta.text === "β!")
+      allText.resolve();
+  });
+  const receipt = runtime.prompt(APP_ID, "ordinary");
+  void receipt.catch(() => undefined);
+  try {
+    await Promise.all([terminalReady.promise, allText.promise]);
+    runtime.closeForTeardown(APP_ID);
+    await receipt;
+    expect(receipt.outcome).toMatchObject({
+      stopReason: "aborted",
+      abortRequested: true,
+    });
+  } finally {
+    allowAnswer.resolve();
+  }
+  await runtime.releaseHarness(APP_ID);
+  expect(log()).toMatchObject([
+    { type: "run.started" },
+    { type: "message", role: "user" },
+    {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "🪶 β!" }],
+      stopReason: "aborted",
+    },
+    { type: "run.aborted" },
+  ]);
+  expect(log()[2]).not.toHaveProperty("usage");
+  expect(link.worker.engines()).toBe(0);
+});
+
+test.each([
+  ["runtime completion", "ordinary", "end", "end"],
+  ["adapter completion", "ordinary", "end", "end"],
+  ["runtime completion", "max_tokens", "error", "maxTokens"],
+  ["runtime status", "cancelled", "aborted", "aborted"],
+] as const)(
+  "teardown from %s preserves the sealed %s outcome",
+  async (where, text, outcome, assistantStop) => {
+    const r = await local();
+    const link = wire(r.factory);
+    const { adapter } = await openAntigravityAdapter(link.server, r.spec);
+    const closed = vi.fn();
+    const close = () => {
+      closed();
+      runtime.closeForTeardown(APP_ID);
+    };
+    if (where === "adapter completion") {
+      // Subscribe before the runtime, so the hook must return the sealed row.
+      adapter.subscribe((event) => {
+        if (event.type === "messageCompleted") close();
+      });
+    }
+    const { runtime, log } = runtimeOn(adapter);
+    runtime.openSessionStream(APP_ID, (event) => {
+      if (
+        (where === "runtime completion" && event.type === "messageCompleted") ||
+        (where === "runtime status" && event.type === "runStatus")
+      )
+        close();
+    });
+    const receipt = runtime.prompt(APP_ID, text);
+    if (outcome === "error")
+      await expect(receipt).rejects.toThrow(
+        "Antigravity did not complete the reply.",
+      );
+    else await receipt;
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(receipt.outcome).toMatchObject({
+      stopReason: outcome,
+      abortRequested: false,
+    });
+    await runtime.releaseHarness(APP_ID);
+    expect(log()).toMatchObject([
+      { type: "run.started" },
+      { type: "message", role: "user" },
+      {
+        type: "message",
+        role: "assistant",
+        stopReason: assistantStop,
+        content: [
+          { type: "text", text: text === "ordinary" ? "🪶 β!" : "partial" },
+        ],
+      },
+      { type: outcome === "aborted" ? "run.aborted" : "run.ended" },
+    ]);
+    expect(link.worker.engines()).toBe(0);
+  },
+);
+
 test("disposing a pending adapter closes its turn once before removing the engine", async () => {
   const r = await local();
   const link = wire(r.factory);

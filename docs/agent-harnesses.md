@@ -631,12 +631,14 @@ counters stay out of app usage.
 
 Prompt items belong to one command, and the channel applies them before settling
 its answer. The bridge bounds per-turn output. Failure, cutoff or cancellation
-preserves partial text without claiming a complete reply. An explicit close
-waits for the account owner's native cleanup receipt, then removes the channel.
-Disconnect retires the adapter without proving cleanup; it never redials or
-replays work. After confirmed release, the caller can explicitly resume in the
-same live account generation in a fresh child. This is not resume across an
-owner restart.
+preserves partial text without claiming a complete reply. On runtime teardown,
+this adapter hands off accepted text synchronously so the runtime can record it
+inside the aborted run. This closes the transcript, not the native process. The
+separate explicit close still waits for the account owner's native cleanup
+receipt before removing the channel. Disconnect retires the adapter without
+proving cleanup; it never redials or replays work. After confirmed release, the
+caller can explicitly resume in the same live account generation in a fresh
+child. This is not resume across an owner restart.
 
 Before activation, verify two distinct real identities. Two homes signed into
 one identity are not that proof. Define production placement, Bun compatibility,

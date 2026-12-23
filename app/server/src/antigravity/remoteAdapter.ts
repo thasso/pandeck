@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentStopReason, AgentUsage } from "@assistant/shared/session";
 import type {
   AdapterEvent,
+  AdapterTeardown,
   AgentRunResult,
   PromptableAdapter,
 } from "../session/adapters/contract.ts";
@@ -109,7 +110,8 @@ type Turn = {
   budget: TurnBudget;
   chunks: string[];
   stopped: boolean;
-  finishing: boolean;
+  result?: AgentRunResult;
+  completion?: AdapterTeardown;
 };
 
 function projectUsage(
@@ -140,12 +142,15 @@ function remoteAdapter(
   let commandId = 0;
   let run = 0;
   let active: Turn | undefined;
+  let publishing: Turn | undefined;
+  let transcriptClosed = false;
   let lost = false;
   let retired: string | undefined;
   let disposal: Promise<void> | undefined;
 
   function emit(event: AdapterEvent) {
     for (const listener of [...listeners]) {
+      if (transcriptClosed) break;
       if (!listeners.has(listener)) continue;
       try {
         listener(event);
@@ -184,7 +189,7 @@ function remoteAdapter(
             shape(item, ["seq", "kind", "promptId"]);
       if (
         !turn ||
-        turn.finishing ||
+        turn.result ||
         item.promptId !== turn.promptId ||
         !valid ||
         !turn.budget.accept(typeof text === "string" ? text : undefined)
@@ -274,22 +279,22 @@ function remoteAdapter(
         budget: new TurnBudget(),
         chunks: [],
         stopped: false,
-        finishing: false,
       };
       active = turn;
       let terminal;
       try {
         const reply = await channel.command(turn.promptId, "prompt", { text });
+        if (turn.result) return turn.result;
         terminal = decodeTerminal(reply, turn.promptId);
         if (!terminal) invalidate(INVALID_DATA);
       } catch {
         if (!retired) invalidate(TURN_FAILED);
       }
-      return finish(turn, terminal);
+      return turn.result ?? finish(turn, terminal);
     },
     async abort() {
       const turn = active;
-      if (retired || !turn || turn.finishing || turn.stopped) return;
+      if (retired || !turn || turn.result || turn.stopped) return;
       turn.stopped = true;
       try {
         if (
@@ -299,9 +304,34 @@ function remoteAdapter(
         )
           throw new Error(INVALID_DATA);
       } catch {
-        if (active === turn && !turn.finishing && !retired)
+        if (active === turn && !turn.result && !retired)
           invalidate(TURN_FAILED);
       }
+    },
+    prepareForTeardown() {
+      if (transcriptClosed) return;
+      transcriptClosed = true;
+      retired ??= "Antigravity engine was closed.";
+      const turn = active ?? publishing;
+      active = undefined;
+      if (!turn) return;
+      if (turn.completion) return turn.completion;
+      // Freeze accepted text and the eventual prompt answer now. This does not
+      // stop the child or confirm quiet; normal awaited disposal still must run.
+      turn.result = { stopReason: "aborted" };
+      const text = turn.chunks.join("");
+      turn.chunks = [];
+      if (!text) return;
+      return {
+        assistant: {
+          type: "messageCompleted",
+          streamId: turn.streamId,
+          run: turn.run,
+          model,
+          content: [{ type: "text", text }],
+          stopReason: "aborted",
+        },
+      };
     },
     setModel() {
       throw new Error("Antigravity model selection is fixed.");
@@ -319,8 +349,8 @@ function remoteAdapter(
     // Seal the outcome before messageCompleted listeners can call Stop. Keep
     // the turn reserved until its transcript is complete, then free it before
     // runCompleted, whose idle listeners may start the next prompt synchronously.
-    turn.finishing = true;
     const text = turn.chunks.join("");
+    turn.chunks = [];
     const observed = retired ? undefined : terminal;
     const usage = projectUsage(observed?.usage);
     let result: AgentRunResult;
@@ -336,36 +366,48 @@ function remoteAdapter(
           : "Antigravity did not complete the reply.";
       result = { stopReason: "error", errorMessage };
     }
-    if (text || usage) {
+    const stopReason: AgentStopReason =
+      result.stopReason === "error" && observed?.stopReason === "max_tokens"
+        ? "maxTokens"
+        : result.stopReason;
+    const assistant: AdapterTeardown["assistant"] =
+      text || usage
+        ? {
+            type: "messageCompleted",
+            streamId: turn.streamId,
+            run: turn.run,
+            model,
+            content: text ? [{ type: "text", text }] : [],
+            stopReason,
+            ...(usage ? { usage } : {}),
+            ...(result.errorMessage ? { error: result.errorMessage } : {}),
+          }
+        : undefined;
+    const completion: NonNullable<AdapterTeardown["terminal"]> = {
+      type: "runCompleted",
+      run: turn.run,
+      stopReason: result.stopReason,
+      ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      ...(turn.stopped ? { abortRequested: true } : {}),
+    };
+    turn.result = result;
+    turn.completion = {
+      terminal: completion,
+      ...(assistant ? { assistant } : {}),
+    };
+    publishing = turn;
+    if (assistant) {
       if (!text)
         emit({
           type: "messageStarted",
           streamId: turn.streamId,
           run: turn.run,
         });
-      const stopReason: AgentStopReason =
-        result.stopReason === "error" && observed?.stopReason === "max_tokens"
-          ? "maxTokens"
-          : result.stopReason;
-      emit({
-        type: "messageCompleted",
-        streamId: turn.streamId,
-        run: turn.run,
-        model,
-        content: text ? [{ type: "text", text }] : [],
-        stopReason,
-        ...(usage ? { usage } : {}),
-        ...(result.errorMessage ? { error: result.errorMessage } : {}),
-      });
+      emit(assistant);
     }
-    active = undefined;
-    emit({
-      type: "runCompleted",
-      run: turn.run,
-      stopReason: result.stopReason,
-      ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-      ...(turn.stopped ? { abortRequested: true } : {}),
-    });
+    if (active === turn) active = undefined;
+    emit(completion);
+    publishing = undefined;
     if (retired && !active) listeners.clear();
     return result;
   }

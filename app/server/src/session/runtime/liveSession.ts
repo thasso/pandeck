@@ -606,6 +606,9 @@ export class LiveRuntimeSession {
   private unrecordedFailures: RunFailureReport[] = [];
   /** The provider run the open turn belongs to, once one announced itself. */
   private turnProviderRun: ProviderRunId | undefined;
+  /** An opted-in adapter can hand this same completion back during teardown. */
+  private completedAssistantStream: string | undefined;
+  private teardownAnswer: { runId: string; result: AgentRunResult } | undefined;
   /** The newest provider run known to be over; nothing at or below it is open. */
   private lastClosedProviderRun: ProviderRunId = 0;
   /** An abort was asked of the open turn: how it ends is the abort's doing. */
@@ -734,6 +737,7 @@ export class LiveRuntimeSession {
     // A failure nothing could store yet gets another attempt.
     this.retryUnrecordedFailures();
     this.turnProviderRun = undefined;
+    this.completedAssistantStream = undefined;
     this.abortRequested = false;
     this.turnFailed = false;
     this.turnStartSeq = this.log.seqCursor;
@@ -972,7 +976,8 @@ export class LiveRuntimeSession {
     this.progressRun = undefined;
     if (!running) this.progress.stop();
     this.emit({ type: "runStateChanged", runState: next });
-    if (running) this.progress.start();
+    if (running && !(this.tornDown && this.adapter.prepareForTeardown))
+      this.progress.start();
     // A running→idle transition is the browser-independent trigger to drain any
     // peer prompts queued behind this turn, whatever drove it.
     if (next === "idle" && !this.tornDown) {
@@ -1337,6 +1342,8 @@ export class LiveRuntimeSession {
     if (entryId) this.turnPromptEntryIds.add(entryId);
     // Recovery may defer this run's final outcome until its continuation ends.
     this.setRunning(true);
+    // A synchronous running-state observer may have closed admission already.
+    if (this.tornDown && this.adapter.prepareForTeardown) return;
     // How this prompt saw its run end; a throw is a failed run.
     let settled: RunOutcome["stopReason"] = "error";
     let thrown: unknown;
@@ -1348,13 +1355,17 @@ export class LiveRuntimeSession {
         // whatever the provider answers afterwards — a default clean end
         // included — is no evidence of how it went.
         receipt.providerCalled(ownRunId);
+        const tornDown: AgentRunResult = { stopReason: "aborted" };
         result = await this.untilTeardown(
           this.adapter.prompt(modelText, {
             ...(clientRequestId !== undefined ? { clientRequestId } : {}),
             ...adapterOpts,
           }),
-          { stopReason: "aborted" },
+          tornDown,
         );
+        const answer = this.teardownAnswer;
+        if (result === tornDown && answer?.runId === ownRunId && answer)
+          result = answer.result;
       } catch (error) {
         // The prompt is already in the log, so a harness that throws instead
         // of answering ended this turn as surely as a failed run does.
@@ -1499,6 +1510,8 @@ export class LiveRuntimeSession {
 
   /** Translate an adapter event into transient-stream updates and/or log appends. */
   private ingest(event: AdapterEvent): void {
+    const teardownAware = this.adapter.prepareForTeardown !== undefined;
+    if (teardownAware && this.tornDown) return;
     switch (event.type) {
       case "messageStarted": {
         // Usually prompts enter through LiveRuntimeSession.prompt(), which marks
@@ -1514,6 +1527,7 @@ export class LiveRuntimeSession {
         )
           this.turnProviderRun = event.run;
         this.setRunning(true);
+        if (teardownAware && this.tornDown) return;
         const stream: StreamingMessageEntry = {
           streamId: event.streamId,
           kind: "message",
@@ -1540,6 +1554,7 @@ export class LiveRuntimeSession {
           appendDelta(stream.content, event.delta.kind, event.delta.text);
         if (this.creditsProgress(event.run) && event.delta.text.length > 0)
           this.progress.modelOutput();
+        if (teardownAware && this.tornDown) return;
         this.emit({
           type: "messageDelta",
           streamId: event.streamId,
@@ -1555,32 +1570,19 @@ export class LiveRuntimeSession {
           !this.isStaleRun(event.run, event.unowned)
         )
           this.reportRunFailure(this.openRunId(), event.error, event.failure);
-        // Remove the transient stream BEFORE broadcasting the durable replacement.
+        // A failure listener may already have handed off this completion.
+        if (teardownAware && this.tornDown) return;
         this.streaming.delete(event.streamId);
-        this.emit({ type: "messageCompleted", streamId: event.streamId });
-        const origin = this.pendingAssistantOrigin;
-        this.pendingAssistantOrigin = undefined;
-        const raw = this.log.append({
-          type: "message",
-          role: "assistant",
-          ...(origin !== undefined ? { origin } : {}),
-          content: event.content,
-          ...(event.model !== undefined ? { model: event.model } : {}),
-          ...(event.usage !== undefined ? { usage: event.usage } : {}),
-          ...(event.stopReason !== undefined
-            ? { stopReason: event.stopReason }
-            : {}),
-          ...(event.error !== undefined ? { error: event.error } : {}),
-          ...(event.providerMessageId !== undefined
-            ? { providerMessageId: event.providerMessageId }
-            : {}),
-          ...(event.startedAt !== undefined
-            ? { startedAt: event.startedAt }
-            : {}),
-          ...(event.completedAt !== undefined
-            ? { completedAt: event.completedAt }
-            : {}),
-        } as LogEntryDraft) as ConversationRawEntry;
+        const completed = {
+          type: "messageCompleted",
+          streamId: event.streamId,
+        } as const;
+        // A live listener can synchronously tear down the runtime. Put the
+        // opted-in row inside its run before that listener can close the bracket.
+        if (teardownAware) this.completedAssistantStream = event.streamId;
+        else this.emit(completed);
+        const raw = this.appendCompletedAssistant(event);
+        if (teardownAware) this.emit(completed);
         this.emit({ type: "entryAppended", entry: projectForClient(raw) });
         return;
       }
@@ -1707,6 +1709,7 @@ export class LiveRuntimeSession {
             event.errorMessage,
             event.failure,
           );
+        if (teardownAware && this.tornDown) return;
         // Clear any streams the provider left dangling on a failed/aborted run.
         if (event.stopReason !== "end") {
           // The run its failure report names, so the row's failure and the
@@ -1719,6 +1722,7 @@ export class LiveRuntimeSession {
             ...(event.errorMessage ? { message: event.errorMessage } : {}),
             ...(failedRunId ? { runId: failedRunId } : {}),
           });
+          if (teardownAware && this.tornDown) return;
         }
         // Adapter-observed completion is the authoritative end for out-of-band
         // turns; prompt()'s finally also calls this, so the normal path remains
@@ -1966,7 +1970,11 @@ export class LiveRuntimeSession {
 
   /** Best-effort outward delivery — a throwing subscriber is isolated and never corrupts state. */
   private deliver(event: RuntimeEvent): void {
+    const streaming =
+      event.type === "messageStarted" || event.type === "messageDelta";
     for (const listener of this.subscribers) {
+      // An earlier subscriber may have closed and replaced this stream.
+      if (streaming && this.tornDown && this.adapter.prepareForTeardown) break;
       try {
         listener(event);
       } catch {
@@ -2011,6 +2019,32 @@ export class LiveRuntimeSession {
     this.emit({ type: "sessionConfigChanged", config: this.snapshotConfig() });
   }
 
+  private appendCompletedAssistant(
+    event: Extract<AdapterEvent, { type: "messageCompleted" }>,
+  ): ConversationRawEntry {
+    const origin = this.pendingAssistantOrigin;
+    this.pendingAssistantOrigin = undefined;
+    return this.log.append({
+      type: "message",
+      role: "assistant",
+      ...(origin !== undefined ? { origin } : {}),
+      content: event.content,
+      ...(event.model !== undefined ? { model: event.model } : {}),
+      ...(event.usage !== undefined ? { usage: event.usage } : {}),
+      ...(event.stopReason !== undefined
+        ? { stopReason: event.stopReason }
+        : {}),
+      ...(event.error !== undefined ? { error: event.error } : {}),
+      ...(event.providerMessageId !== undefined
+        ? { providerMessageId: event.providerMessageId }
+        : {}),
+      ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
+      ...(event.completedAt !== undefined
+        ? { completedAt: event.completedAt }
+        : {}),
+    } as LogEntryDraft) as ConversationRawEntry;
+  }
+
   /* ----------------------------- lifecycle ------------------------------- */
 
   /**
@@ -2028,9 +2062,64 @@ export class LiveRuntimeSession {
   endForTeardown(): void {
     if (this.tornDown) return;
     this.tornDown = true;
+    let handoff;
+    try {
+      handoff = this.adapter.prepareForTeardown?.();
+    } catch {
+      // A broken handoff cannot keep the turn or its waiters open.
+    }
     if (this.turnOpen) {
+      const { assistant, terminal } = handoff ?? {};
+      if (
+        terminal?.stopReason === "error" &&
+        !terminal.abortRequested &&
+        !this.turnFailed
+      )
+        this.reportRunFailure(
+          this.openRunId(),
+          terminal.errorMessage,
+          terminal.failure,
+        );
+      let retained;
+      if (assistant && assistant.streamId !== this.completedAssistantStream) {
+        try {
+          retained = this.appendCompletedAssistant(assistant);
+        } catch {
+          console.error(
+            `[runtime] could not store the closing message in ${this.sessionId}`,
+          );
+        }
+      }
+      const stopReason = this.turnFailed
+        ? "error"
+        : (terminal?.stopReason ?? "aborted");
+      if (terminal && this.turnRunId) {
+        this.teardownAnswer = {
+          runId: this.turnRunId,
+          result: {
+            stopReason,
+            ...(terminal.errorMessage !== undefined
+              ? { errorMessage: terminal.errorMessage }
+              : {}),
+            ...(terminal.failure !== undefined
+              ? { failure: terminal.failure }
+              : {}),
+          },
+        };
+      }
       this.streaming.clear();
-      this.endTurn(this.turnFailed ? "error" : "aborted", undefined, true);
+      this.endTurn(
+        stopReason,
+        undefined,
+        terminal ? terminal.abortRequested === true : true,
+        terminal?.stopReason,
+      );
+      // The retained row and terminal marker precede any reentrant viewer
+      // callback (which may release the runtime and evict its log).
+      if (assistant && retained) {
+        this.emit({ type: "messageCompleted", streamId: assistant.streamId });
+        this.emit({ type: "entryAppended", entry: projectForClient(retained) });
+      }
     }
     this.setRunning(false);
     const pending = [...this.deferredSettlements].filter(
@@ -2052,6 +2141,11 @@ export class LiveRuntimeSession {
 
   /** `work`'s answer, or `onTeardown` if the session is torn down first. */
   private untilTeardown<T>(work: Promise<T>, onTeardown: T): Promise<T> {
+    if (this.tornDown && this.adapter.prepareForTeardown) {
+      // The adapter can emit synchronously, before this waiter is installed.
+      void work.catch(() => undefined);
+      return Promise.resolve(onTeardown);
+    }
     let wake: () => void = () => {};
     const torn = new Promise<T>((resolve) => {
       wake = () => resolve(onTeardown);

@@ -137,6 +137,8 @@ readline.on("line", (raw) => {
             ],
           },
         });
+      } else if (text === "silent") {
+        // Remain pending without emitting any assistant content.
       } else if (text === "flood") {
         chunk("accepted prefix");
         for (let i = 0; i < 4096; i++) chunk("");
