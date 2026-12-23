@@ -30,6 +30,10 @@ import {
   type GithubCiWatchSource,
   type GithubIssueCommentWatchCreate,
   type GithubIssueCommentWatchSource,
+  type GithubActionsRunEventRef,
+  type GithubActionsRunWatchCreate,
+  type GithubActionsRunWatchSource,
+  githubActionsRunLocator,
   type GithubReviewRequestEventRef,
   type GithubReviewRequestWatchCreate,
   type GithubReviewRequestWatchSource,
@@ -63,6 +67,8 @@ import {
   issueCommentsDamaged,
   isSlackWatch,
   reviewRequestsDamaged,
+  actionsRunDamaged,
+  isGithubActionsRunWatch,
   WATCH_INTERVAL_MS,
   watchStore,
   watchStoredUnreadably,
@@ -72,6 +78,8 @@ import {
   type GithubIssueCommentWatchDefinition,
   type GithubReviewRequestWatchCursor,
   type GithubReviewRequestWatchDefinition,
+  type GithubActionsRunWatchCursor,
+  type GithubActionsRunWatchDefinition,
   type GithubIssueWatchCursor,
   type GithubIssueWatchDefinition,
   type GithubPullRequestCommentWatchCursor,
@@ -94,6 +102,7 @@ import { wakeSessionDelivery } from "../deliveryWake.ts";
 import { baseKeyOf, isGithubNodeId } from "../githubPullRequestLifecycle.ts";
 import { isGithubThreadId } from "../githubThreadResolutionEvidence.ts";
 import { githubReviewRequestScanHasTeams } from "../githubReviewRequestEvidence.ts";
+import { isGithubActionsRunPins } from "../githubActionsRunEvidence.ts";
 import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
@@ -124,6 +133,10 @@ import {
   reviewRequestMatchesFor,
 } from "./watchGithubReviewRequests.ts";
 import { githubPullRequestCommentBaseline } from "./watchGithubPullRequestComments.ts";
+import {
+  githubActionsRunPinsOf,
+  githubActionsRunStep,
+} from "./watchGithubActionsRun.ts";
 import { githubReviewBaseline } from "./watchGithubReviews.ts";
 import { githubThreadReplyBaseline } from "./watchGithubThreadReplies.ts";
 import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
@@ -278,6 +291,20 @@ interface GithubReviewRequestCreatePlan {
   };
 }
 
+interface GithubActionsRunCreatePlan {
+  /** With the run's pins: the approval binds the run it reviewed. */
+  definition: GithubActionsRunWatchDefinition;
+  /**
+   * The attempt an execution's own read proved, and the match it owes at
+   * once when that attempt had completed: absent from a preview, which
+   * proves only the account and the run's identity and owes nothing.
+   */
+  observed?: {
+    cursor: GithubActionsRunWatchCursor;
+    match?: { actionsRun: GithubActionsRunEventRef; count: 1 };
+  };
+}
+
 type WatchCreatePlan =
   | JiraCreatePlan
   | SlackCreatePlan
@@ -289,7 +316,8 @@ type WatchCreatePlan =
   | GithubPullRequestCommentCreatePlan
   | GithubIssueCreatePlan
   | GithubIssueCommentCreatePlan
-  | GithubReviewRequestCreatePlan;
+  | GithubReviewRequestCreatePlan
+  | GithubActionsRunCreatePlan;
 
 /** What an approval card shows for a create: a preview's definition. */
 export type WatchCreatePreview = WatchCreatePlan["definition"];
@@ -359,7 +387,19 @@ export type WatchCreateBinding =
       source: GithubReviewRequestWatchSource;
       authority: GithubReviewRequestWatchDefinition["authority"];
       repositoryNodeId: string;
+    }
+  | {
+      /** Never the attempt or conclusion the preview saw: it owes nothing. */
+      source: GithubActionsRunWatchSource;
+      authority: GithubActionsRunWatchDefinition["authority"];
+      actionsRunPin: GithubActionsRunWatchDefinition["actionsRunPin"];
     };
+
+function isGithubActionsRunPlan(
+  plan: WatchCreatePlan,
+): plan is GithubActionsRunCreatePlan {
+  return plan.definition.source.kind === "githubActionsRun";
+}
 
 function isGithubReviewRequestPlan(
   plan: WatchCreatePlan,
@@ -411,6 +451,14 @@ function isGithubReviewPlan(
  * or an outcome.
  */
 export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if (isGithubActionsRunPlan(plan)) {
+    const { source, authority, actionsRunPin } = plan.definition;
+    return {
+      source: { ...source },
+      authority: { ...authority },
+      actionsRunPin: githubActionsRunPinsOf(actionsRunPin),
+    };
+  }
   if (isGithubReviewRequestPlan(plan)) {
     const { source, authority, repositoryNodeId } = plan.definition;
     return { source, authority, repositoryNodeId };
@@ -682,6 +730,10 @@ type GithubReviewRequestCreateBinding = Extract<
   WatchCreateBinding,
   { source: { kind: "githubReviewRequest" } }
 >;
+type GithubActionsRunCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "githubActionsRun" } }
+>;
 type JiraCreateBinding = Exclude<
   WatchCreateBinding,
   | SlackCreateBinding
@@ -694,6 +746,7 @@ type JiraCreateBinding = Exclude<
   | GithubIssueCreateBinding
   | GithubIssueCommentCreateBinding
   | GithubReviewRequestCreateBinding
+  | GithubActionsRunCreateBinding
 >;
 
 function isSlackBinding(
@@ -748,6 +801,12 @@ function isGithubIssueCommentBinding(
   binding: WatchCreateBinding,
 ): binding is GithubIssueCommentCreateBinding {
   return binding.source.kind === "githubIssueComment";
+}
+
+function isGithubActionsRunBinding(
+  binding: WatchCreateBinding,
+): binding is GithubActionsRunCreateBinding {
+  return binding.source.kind === "githubActionsRun";
 }
 
 function isGithubReviewRequestBinding(
@@ -2559,6 +2618,169 @@ async function resolveGithubReviewRequestCreate(
   }
 }
 
+const GITHUB_ACTIONS_RUN_CREATE_KEYS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+  "source",
+  "url",
+  "repo",
+  "runId",
+];
+
+/**
+ * Exact keys, settings and one run, refused rather than corrected: Once
+ * only, and exactly one of the run's link or its repository and numeric run
+ * ID (`githubActionsRunLocator`), never both, a part of either, an attempt,
+ * a job, an event or a pin. Nothing is read, the account included, for a
+ * refused request.
+ */
+function githubActionsRunCreateSource(
+  command: GithubActionsRunWatchCreate,
+): GithubActionsRunWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (
+    Object.keys(fields).some(
+      (key) => !GITHUB_ACTIONS_RUN_CREATE_KEYS.includes(key),
+    )
+  )
+    throw new WatchCommandError(
+      "An Actions run Watch takes only the run's link, or its repository and run ID.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "githubActionsRun" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  if (fields.frequency !== "once")
+    throw new WatchCommandError(
+      "An Actions run Watch prompts once, when the run finishes.",
+    );
+  const locator = githubActionsRunLocator(fields);
+  if (!locator)
+    throw new WatchCommandError(
+      "Enter the run's link, like https://github.com/octo-org/web/actions/runs/123, or its repository and run ID.",
+    );
+  return { kind: "githubActionsRun", ...locator };
+}
+
+/**
+ * Prove the GitHub route's account and read the run once (`actionsRun`):
+ * GitHub must show that run in that repository. A preview stops there: it
+ * pins the run's identity for the approval and owes nothing, whatever the
+ * run's state. An `execution`, a manual create or an approved one, reads the
+ * run again, so the attempt it proves becomes the Watch's cursor and, when
+ * that attempt has completed, owes its one match at once (`current`). With a
+ * reviewed binding, only that route, account and run identity are accepted:
+ * the whole binding is checked before any read, and the read must prove the
+ * pinned run. Authority, target and expiry are checked synchronously right
+ * before every request leaves (`beforeDispatch`), after each await and after
+ * the last read, so the first barred send stops the create unsent; a
+ * preview runs its proposer's `previewAllowed` the same way. One deadline
+ * and one create slot cover both reads.
+ */
+async function resolveGithubActionsRunCreate(
+  command: GithubActionsRunWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GithubActionsRunCreateBinding;
+    assertAllowed: () => void;
+  },
+  previewAllowed?: () => void,
+) {
+  const requestedAtMs = Date.now();
+  const source = githubActionsRunCreateSource(command);
+  const { expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !== "actionsRunPin,authority,source" ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The Actions run Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
+  // An approval executes only the reviewed run: without its pins it would
+  // adopt whatever the locator names now.
+  if (binding && !isGithubActionsRunPins(binding.actionsRunPin))
+    throw new WatchCommandError(
+      "The reviewed run is missing. Ask for the Watch again.",
+    );
+  let refusal: unknown;
+  const assertAllowed = execution ? execution.assertAllowed : previewAllowed;
+  const allowed = () => {
+    if (!assertAllowed) return;
+    try {
+      assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const { owner, repo } = githubWatchRepo(source.repo)!;
+    const github = await watchGithubBatch({
+      signal: createSignal(signal),
+      ...(assertAllowed ? { beforeDispatch: allowed } : {}),
+    }).connect({ owner, repo }, binding?.authority);
+    allowed();
+    const run = await github.actionsRun(source.runId, binding?.actionsRunPin);
+    github.assertCurrent();
+    // After the last read: nothing is planned for an authority lost in it.
+    allowed();
+    const definition: GithubActionsRunWatchDefinition = {
+      name,
+      source,
+      reaction: { kind: "promptSession" as const, prompt },
+      frequency: "once",
+      ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+      authority: { ...github.binding },
+      actionsRunPin: githubActionsRunPinsOf(run),
+    };
+    if (!execution) {
+      const plan: GithubActionsRunCreatePlan = { definition };
+      return { plan, github };
+    }
+    const step = githubActionsRunStep(source, undefined, run, true);
+    if ("error" in step) throw new WatchGithubError(step.error);
+    const plan: GithubActionsRunCreatePlan = {
+      definition,
+      observed: {
+        cursor: step.cursor,
+        ...(step.match ? { match: step.match } : {}),
+      },
+    };
+    return { plan, github };
+  } catch (error) {
+    if (error === refusal || error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(
+      error instanceof WatchGithubError
+        ? error.message
+        : "Couldn't read GitHub. Check the connection and try again.",
+    );
+  } finally {
+    finish();
+  }
+}
+
 /** Exact IDs only, refused rather than corrected: no link, name or rounding. */
 function slackCreateSource(command: SlackWatchCreate): SlackThreadWatchSource {
   const channelId = command.channelId.trim();
@@ -2749,6 +2971,15 @@ export async function previewWatchCreate(
   if (command.source === "githubIssueComment")
     return (
       await resolveGithubIssueCommentCreate(
+        command,
+        signal,
+        undefined,
+        previewAllowed,
+      )
+    ).plan;
+  if (command.source === "githubActionsRun")
+    return (
+      await resolveGithubActionsRunCreate(
         command,
         signal,
         undefined,
@@ -3099,6 +3330,38 @@ export async function saveWatchCreate(
       wakeSessionDelivery(command.sessionId);
     return id;
   }
+  if (command.source === "githubActionsRun") {
+    if (binding && !isGithubActionsRunBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each send.
+    const { plan, github } = await resolveGithubActionsRunCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!github.isCurrent() || !plan.observed)
+      throw new WatchCommandError(
+        "The GitHub connection changed during setup.",
+      );
+    // The attempt read now is the cursor; a completed one owes its match,
+    // pending in the same write as the cursor and its history.
+    const { cursor, match } = plan.observed;
+    const id = watchStore.createGithub(
+      command.sessionId,
+      plan.definition,
+      cursor,
+      now,
+      now + GITHUB_WATCH_INTERVAL_MS,
+      match ? { id: randomUUID(), matchedAtMs: now, ...match } : undefined,
+    );
+    if (match && targetState(command.sessionId) === "open")
+      wakeSessionDelivery(command.sessionId);
+    return id;
+  }
   if (command.source === "slackThreadReply") {
     if (binding && !isSlackBinding(binding))
       throw new WatchCommandError("The reviewed Watch source doesn't match.");
@@ -3131,7 +3394,8 @@ export async function saveWatchCreate(
       isGithubPullRequestCommentBinding(binding) ||
       isGithubIssueBinding(binding) ||
       isGithubIssueCommentBinding(binding) ||
-      isGithubReviewRequestBinding(binding))
+      isGithubReviewRequestBinding(binding) ||
+      isGithubActionsRunBinding(binding))
   )
     throw new WatchCommandError("The reviewed Watch source doesn't match.");
   const { plan, jira } = await resolveJiraCreate(command, undefined, binding);
@@ -3156,11 +3420,16 @@ export async function saveWatchCreate(
  * remove it but neither edit nor resume it. An edit would save settings over
  * the damage, and could even repair it into an owed match that delivers; a
  * resume would wake it. An issue Watch without that marker keeps its own
- * rules. Damaged review request evidence (`reviewRequestsDamaged`), on that
- * kind or any other, is held the same way.
+ * rules. Damaged review request or Actions run evidence
+ * (`reviewRequestsDamaged`, `actionsRunDamaged`), on that kind or any other,
+ * is held the same way.
  */
 function assertUsableIssueComments(row: WatchRecord): void {
-  if (issueCommentsDamaged(row) || reviewRequestsDamaged(row))
+  if (
+    issueCommentsDamaged(row) ||
+    reviewRequestsDamaged(row) ||
+    actionsRunDamaged(row)
+  )
     throw new WatchCommandError(new WatchGithubError("progress").message);
 }
 
@@ -3193,6 +3462,11 @@ export function editedWatchDefinition(
   if (edit.prompt !== undefined)
     next.reaction = { kind: "promptSession", prompt: cleanPrompt(edit.prompt) };
   if (edit.frequency !== undefined) next.frequency = edit.frequency;
+  // An Actions run Watch has no other setting: it prompts once.
+  if (isGithubActionsRunWatch(row) && next.frequency !== "once")
+    throw new WatchCommandError(
+      "An Actions run Watch prompts once, when the run finishes.",
+    );
   if (edit.expiresAtMs === null) delete next.expiresAtMs;
   else if (
     edit.expiresAtMs !== undefined &&

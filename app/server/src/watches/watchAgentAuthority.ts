@@ -1,6 +1,7 @@
 import { hasWatchTools, isPersonalAssistantAgentType } from "@assistant/shared";
 import { permanentAssistantStore } from "../db/permanentAssistantStore.ts";
 import { sessionStore, type SessionMeta } from "../db/sessionStore.ts";
+import { actionsRunTargetAgrees, type WatchRecord } from "../db/watchStore.ts";
 import { assertWatchTarget } from "./watchCommands.ts";
 
 /** A tool's caller comes from its registered session, not the action it named. */
@@ -34,4 +35,18 @@ export function agentWatchTarget(
   if (prompts && caller.requiresEnterprise && !target.requiresEnterprise)
     throw new Error("This Watch needs an enterprise-required target session.");
   return target;
+}
+
+/**
+ * An existing Watch an agent may read or manage: its row's session is an
+ * available target, and an Actions run Watch's binding agrees with that
+ * session ({@link actionsRunTargetAgrees}). Anything else is not found.
+ */
+export function assertAgentWatch(caller: SessionMeta, row: WatchRecord) {
+  try {
+    agentWatchTarget(caller, row.sessionId);
+  } catch {
+    throw new Error("Watch not found.");
+  }
+  if (!actionsRunTargetAgrees(row)) throw new Error("Watch not found.");
 }

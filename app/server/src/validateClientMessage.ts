@@ -63,6 +63,7 @@ import {
   isGithubIssueWatchNumber,
   GITHUB_REVIEW_REQUEST_RECIPIENTS,
   type GithubReviewRequestRecipient,
+  githubActionsRunLocator,
   isGithubThreadResolutionPullNumber,
   isGithubWatchLogin,
   isGithubWatchNumber,
@@ -346,6 +347,13 @@ const GITHUB_REVIEW_REQUEST_CREATE_KEYS = new Set([
   "recipient",
   "start",
 ]);
+const GITHUB_ACTIONS_RUN_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "url",
+  "repo",
+  "runId",
+]);
 const MERGED_BUILD_CREATE_KEYS = new Set([
   ...CREATE_SETTINGS,
   "source",
@@ -366,6 +374,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
   const issue = command.source === "githubIssueState";
   const issueComment = command.source === "githubIssueComment";
   const reviewRequest = command.source === "githubReviewRequest";
+  const actionsRun = command.source === "githubActionsRun";
   const mergedBuild = command.source === "githubMergedBuild";
   if (
     command.source !== undefined &&
@@ -379,24 +388,27 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
     !issue &&
     !issueComment &&
     !reviewRequest &&
+    !actionsRun &&
     !mergedBuild
   )
     return false;
   const keys = mergedBuild
     ? MERGED_BUILD_CREATE_KEYS
-    : reviewRequest
-      ? GITHUB_REVIEW_REQUEST_CREATE_KEYS
-      : comment || issueComment
-        ? GITHUB_COMMENT_CREATE_KEYS
-        : thread || resolution
-          ? GITHUB_THREAD_REPLY_CREATE_KEYS
-          : ci
-            ? GITHUB_CI_CREATE_KEYS
-            : github || review || issue
-              ? GITHUB_CREATE_KEYS
-              : slack
-                ? SLACK_CREATE_KEYS
-                : JIRA_CREATE_KEYS;
+    : actionsRun
+      ? GITHUB_ACTIONS_RUN_CREATE_KEYS
+      : reviewRequest
+        ? GITHUB_REVIEW_REQUEST_CREATE_KEYS
+        : comment || issueComment
+          ? GITHUB_COMMENT_CREATE_KEYS
+          : thread || resolution
+            ? GITHUB_THREAD_REPLY_CREATE_KEYS
+            : ci
+              ? GITHUB_CI_CREATE_KEYS
+              : github || review || issue
+                ? GITHUB_CREATE_KEYS
+                : slack
+                  ? SLACK_CREATE_KEYS
+                  : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -442,6 +454,12 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
         : (command.authors === "all" || command.authors === "bots") &&
           !("authorLogin" in command)) &&
       command.start === "now"
+    );
+  // Once only, and exactly one of the run's link or its repository and ID.
+  if (actionsRun)
+    return (
+      command.frequency === "once" &&
+      githubActionsRunLocator(command) !== undefined
     );
   // An explicit recipient, never defaulted, and the one start.
   if (reviewRequest)
