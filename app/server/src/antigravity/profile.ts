@@ -37,9 +37,10 @@ export function antigravityCommand(
 }
 
 /**
- * Internal only. The trusted host supplies real isolation, command and mount
- * validation, and owns descendant termination. Neither function may inherit
- * ambient environment or use a shell. Pass a new key after a login change.
+ * Internal only. The trusted host supplies a private profile directory,
+ * validates executable and directory bindings, and owns process cleanup.
+ * Commands may not inherit ambient environment or use a shell. Pass a new
+ * key after a login change.
  */
 export function bindAntigravityProfile(context: {
   profileKey: string;
