@@ -1663,11 +1663,11 @@ test("AC13: with the switch off the engines get exactly today's inputs", async (
   vi.mocked(runClaudeSdkOneShot).mockResolvedValue({ text: "ok", usage: {} });
   vi.mocked(runPiOneShot).mockResolvedValue({ text: "ok", usage: {} });
   await runOneShot(
-    request({ model: { provider: "claude-sdk", modelId: "s" } }),
+    request({ model: { provider: "claude-sdk", modelId: "sonnet" } }),
   );
   await runOneShot(request());
   assert.deepEqual(vi.mocked(runClaudeSdkOneShot).mock.calls[0]?.[0], {
-    modelId: "s",
+    modelId: "sonnet",
     sdkModelId: "claude-sonnet-5-6",
     thinkingLevel: "low",
     credentialProfileId: "profile-1",

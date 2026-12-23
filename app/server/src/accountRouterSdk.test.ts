@@ -615,6 +615,40 @@ test("real port: a healthy account listing a session's exact legacy pin is a ful
     }
   }));
 
+test("real port: an exact version older than the picker's newest three runs where it is listed", () =>
+  withClaudeSdk(async () => {
+    const target = healthyClaude("Many versions");
+    resetClaudeAccountModelsForTests({
+      read: async () => [
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-opus-5-7",
+        "claude-opus-5-8",
+        "claude-sonnet-5-6",
+      ],
+    });
+    const request = {
+      model: { provider: "claude-sdk", modelId: "claude-opus-5-5" },
+      thinkingLevel: "high" as const,
+    };
+    try {
+      const profile = listCredentialProfiles().find(({ id }) => id === target)!;
+      // The picker lists 5.8, 5.7 and 5.6 only; eligibility is not the picker's.
+      assert.ok(
+        !(await modelsForAccount(profile)).some(
+          (model) => model.id === "claude-opus-5-5",
+        ),
+      );
+      const candidate = await gatherAccountCandidate(profile, request);
+      assert.equal(candidate.offersModel, true);
+      assert.equal(candidate.lacksModel, undefined);
+      assert.deepEqual(await pickAccount(request), { profileId: target });
+    } finally {
+      setCredentialProfileEnabled(target, false);
+      resetClaudeAccountModelsForTests();
+    }
+  }));
+
 // Task-1483: a provider's model refusal is a hard filter for that account and
 // that concrete id only. Both registry orders, so neither result is the
 // tie-break's.

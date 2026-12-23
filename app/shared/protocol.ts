@@ -749,18 +749,36 @@ export function claudeVersionName(id: string): string {
 }
 
 /**
+ * A Claude family the curated list lacks (`lyra`), as the server offers it
+ * once a listing names it: adaptive thinking, the cautious 200k window.
+ */
+function listedClaudeFamilyOption(family: string): ModelOption {
+  return {
+    provider: CLAUDE_SDK_PROVIDER,
+    id: family,
+    name: claudeVersionName(family),
+    reasoning: true,
+    supportedThinkingLevels: ["low", "medium", "high", "xhigh"],
+    contextWindow: 200_000,
+  };
+}
+
+/**
  * Picker model for the in-process Claude SDK provider, by alias or exact
  * version, so the `claude-sdk` provider is preserved on the synthetic
- * optimistic session. An exact version is its alias's model under its own id
- * and name.
+ * optimistic session. An exact version is its family's model under its own id
+ * and name; a family the curated list lacks keeps its own name, never Sonnet.
  */
 export function claudeSdkModelOption(
   id: string | undefined,
   contextWindow?: number,
 ): ModelOption | undefined {
-  const alias = claudeModelAlias(id);
-  const base = CLAUDE_SDK_MODELS.find((model) => model.id === alias);
-  if (!base) return undefined;
+  const family =
+    parseClaudeVersion(id)?.family ??
+    (id && /^[a-z]+$/.test(id) ? id : claudeModelAlias(id));
+  const base =
+    CLAUDE_SDK_MODELS.find((model) => model.id === family) ??
+    listedClaudeFamilyOption(family);
   const option: ModelOption =
     id && isClaudeExactVersion(id)
       ? { ...base, id, name: claudeVersionName(id), versionOf: base.id }

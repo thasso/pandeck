@@ -220,5 +220,17 @@ test("a Claude version id parses and names as family-major.minor; anything else 
     id: "claude-opus-5-5",
     name: "Opus-5.5",
     versionOf: "opus",
+  }); // A family the curated list lacks keeps its own identity, never Sonnet's.
+  expect(claudeSdkModelOption("lyra")).toMatchObject({
+    provider: "claude-sdk",
+    id: "lyra",
+    name: "Lyra",
   });
+  expect(claudeSdkModelOption("claude-lyra-6")).toMatchObject({
+    id: "claude-lyra-6",
+    name: "Lyra-6",
+    versionOf: "lyra",
+  });
+  expect(claudeSdkModelOption(undefined)?.id).toBe("sonnet");
+  expect(claudeSdkModelOption("claude-opus-4-1-20250805")?.id).toBe("opus");
 });

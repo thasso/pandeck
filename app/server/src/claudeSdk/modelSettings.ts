@@ -60,8 +60,9 @@ export type CuratedClaudeModel = ModelOption & {
   /**
    * The concrete ids this alias runs, newest first. An account runs the first
    * one its model listing names; the first is also the account-free default.
+   * Empty only for a listed family no listing has named since boot.
    */
-  sdkModelIds: readonly [string, ...string[]];
+  sdkModelIds: readonly string[];
   /**
    * Whether an account whose listing is unknown (no successful read, gateway
    * off) may run this alias. False for an entitlement-gated model: it runs
@@ -203,17 +204,18 @@ const UNKNOWN_FAMILY_THINKING: ThinkingLevel[] = [
   "xhigh",
 ];
 
+function isCuratedAlias(id: string): boolean {
+  return CLAUDE_SDK_MODELS.some((model) => model.id === id);
+}
+
 /**
- * A family a listing named that the curated list lacks. It runs only where a
- * listing names one of its ids, like an entitlement-gated alias, and its
- * limits are the cautious defaults until the curated list learns them.
+ * A family the curated list lacks. It runs only where a listing names one of
+ * its ids, like an entitlement-gated alias, and its limits are the cautious
+ * defaults until the curated list learns them. Until a listing names one of
+ * its ids (a session restored before the first listing arrives) it has no
+ * candidate and runs nowhere: it never stands in for Sonnet.
  */
-function listedFamilyModel(family: string): CuratedClaudeModel | undefined {
-  if (CLAUDE_SDK_MODELS.some((model) => model.id === family)) return undefined;
-  const [newest, ...older] = newestClaudeVersionsFirst(
-    seenVersions.get(family) ?? [],
-  );
-  if (!newest) return undefined;
+function listedFamilyModel(family: string): CuratedClaudeModel {
   return {
     provider: CLAUDE_SDK_PROVIDER,
     id: family,
@@ -221,7 +223,7 @@ function listedFamilyModel(family: string): CuratedClaudeModel | undefined {
     reasoning: true,
     supportedThinkingLevels: UNKNOWN_FAMILY_THINKING,
     contextWindow: 200_000,
-    sdkModelIds: [newest, ...older],
+    sdkModelIds: newestClaudeVersionsFirst(seenVersions.get(family) ?? []),
     offeredWhenUnknown: false,
   };
 }
@@ -234,9 +236,9 @@ export function claudeAliasModels(): CuratedClaudeModel[] {
   return [
     ...CLAUDE_SDK_MODELS,
     ...[...seenVersions.keys()]
+      .filter((family) => !isCuratedAlias(family))
       .sort()
-      .map(listedFamilyModel)
-      .filter((model): model is CuratedClaudeModel => model !== undefined),
+      .map(listedFamilyModel),
   ];
 }
 
@@ -279,23 +281,28 @@ export function claudeSessionModelId(id: string | undefined): string {
   );
 }
 
-/** The alias entry for an alias/id (defaults to sonnet). */
+/**
+ * The alias entry for what a session stores (`claudeSessionModelId`): a
+ * curated alias, a listed family (an exact version is its family's), or
+ * Sonnet for anything else.
+ */
 export function claudeSdkModel(id: string | undefined): CuratedClaudeModel {
-  const alias = claudeSdkModelAlias(id);
+  const alias = claudeSessionModelId(id);
+  const family = parseClaudeVersion(alias)?.family ?? alias;
   return (
-    CLAUDE_SDK_MODELS.find((m) => m.id === alias) ??
-    listedFamilyModel(alias) ??
-    CLAUDE_SDK_MODELS[1]!
+    CLAUDE_SDK_MODELS.find((m) => m.id === family) ?? listedFamilyModel(family)
   );
 }
 
 /**
- * The account-free concrete SDK `--model` string for an alias/id: its first
- * (newest) candidate. A run on an account resolves per account instead
- * (`./modelResolution.ts`).
+ * The account-free concrete SDK `--model` string for an alias/id: an exact
+ * version itself, an alias its first (newest) candidate. A run on an account
+ * resolves per account instead (`./modelResolution.ts`).
  */
 export function claudeSdkModelId(id: string | undefined): string {
-  return claudeSdkModel(id).sdkModelIds[0];
+  if (id && isClaudeExactVersion(id)) return id;
+  const model = claudeSdkModel(id);
+  return model.sdkModelIds[0] ?? model.id;
 }
 
 /**

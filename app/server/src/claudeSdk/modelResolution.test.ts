@@ -13,6 +13,7 @@ import {
 import {
   claudeAliasModels,
   claudeSdkModel,
+  claudeSdkModelId,
   noteClaudeModelIds,
   resetSeenClaudeVersionsForTests,
 } from "./modelSettings.ts";
@@ -438,5 +439,37 @@ describe("versions", () => {
     } finally {
       resetSeenClaudeVersionsForTests();
     }
+  });
+
+  test("a restored family no listing named since boot runs nowhere until one does, never as Sonnet", () => {
+    resetSeenClaudeVersionsForTests();
+    try {
+      assert.equal(claudeSdkModel("lyra").id, "lyra");
+      assert.equal(claudeSdkModel("claude-lyra-6").id, "lyra");
+      assert.equal(resolveClaudeSdkModel("lyra", undefined), undefined);
+      assert.equal(resolveClaudeSdkModel("lyra", set(COMPANY)), undefined);
+      assert.equal(
+        resolveClaudeSdkModel("claude-lyra-6", undefined),
+        undefined,
+      );
+      // The account's listing, once read, names it.
+      assert.equal(
+        resolveClaudeSdkModel("lyra", set([...COMPANY, "claude-lyra-6"])),
+        "claude-lyra-6",
+      );
+      // Arbitrary configuration input still means Sonnet.
+      assert.equal(claudeSdkModel(undefined).id, "sonnet");
+      assert.equal(claudeSdkModel("Not a model").id, "sonnet");
+    } finally {
+      resetSeenClaudeVersionsForTests();
+    }
+  });
+
+  test("an exact version's account-free id is the version itself", () => {
+    assert.equal(claudeSdkModelId("claude-opus-5-5"), "claude-opus-5-5");
+    assert.equal(
+      claudeSdkModelId("opus"),
+      claudeSdkModel("opus").sdkModelIds[0],
+    );
   });
 });
