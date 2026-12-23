@@ -48,6 +48,12 @@ import {
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
+import {
+  GithubActionsRunRefusal,
+  assertGithubActionsRunLocator,
+  parseGithubActionsRun,
+  type GithubActionsRunEvidence,
+} from "./githubActionsRunEvidence.ts";
 import { readGithubCommitChecks } from "./githubCheckObservations.ts";
 import {
   GithubCiRefusal,
@@ -3464,6 +3470,59 @@ export async function githubTeamMembership(
     res.data,
     res.nextLinked || res.nextUrl !== null,
   );
+}
+
+/** How long one workflow run read may take, queue wait included. */
+const ACTIONS_RUN_READ_MS = 15_000;
+
+/**
+ * One GitHub Actions workflow run's identity and completion
+ * (`githubActionsRunEvidence.ts`) on `config`, with no fallback to another
+ * route, no other read and no tool tag: a single
+ * `GET /repos/{owner}/{repo}/actions/runs/{run_id}` with no query, its
+ * segments validated (`GithubActionsRunRefusal` `locator` before any send)
+ * and encoded, never a returned URL, the jobs, logs or an attempt. Bounded
+ * to 15 seconds including any gateway queue wait and the caller's own
+ * deadline, guarded by `dispatchGuard` at each actual send and following no
+ * redirect. The answer counts only as an effective `200` that names no next
+ * page in any form, made as a principal `answeredBy` accepts (`account`
+ * otherwise), and proving exactly this run (`evidence` otherwise).
+ * `answeredBy` also sees every answer's principal as it arrives
+ * (`githubRequest`'s), an error or unparsable one included, and its refusal
+ * rejects with `GithubPrincipalChanged`. An unchanged answer may be served
+ * by the client's ETag revalidation under the same principal; it is parsed
+ * and proven like a fresh one. A provider failure THROWS as from
+ * `githubRequest`, a rate limit, a redirect and an abort included, also one
+ * that fires as the answer arrives.
+ */
+export async function githubActionsRun(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  runId: number,
+  options: GithubThreadReadOptions,
+): Promise<GithubActionsRunEvidence> {
+  const locator = { owner: ref.owner, repo: ref.repo, runId };
+  assertGithubActionsRunLocator(locator);
+  const signal = requestSignal(options.signal, ACTIONS_RUN_READ_MS);
+  const res = await githubRequest<unknown>(
+    config,
+    "GET",
+    `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/actions/runs/${runId}`,
+    {
+      signal,
+      ...(options.dispatchGuard !== undefined
+        ? { dispatchGuard: options.dispatchGuard }
+        : {}),
+      answeredBy: options.answeredBy,
+      refuseRedirects: true,
+    },
+  );
+  signal.throwIfAborted();
+  if (!options.answeredBy(res.principal))
+    throw new GithubActionsRunRefusal("account");
+  if (res.status !== 200 || res.nextLinked || res.nextUrl !== null)
+    throw new GithubActionsRunRefusal("evidence");
+  return parseGithubActionsRun(res.data, locator);
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */

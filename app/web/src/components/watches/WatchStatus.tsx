@@ -1,5 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import {
+  githubActionsRunHref,
+  githubActionsRunMatchRef,
   githubCommitHref,
   githubIssueCommentHref,
   githubIssueHref,
@@ -15,6 +17,7 @@ import {
 } from "@assistant/shared/watches";
 import {
   formatWatchTime,
+  githubActionsRunConclusionLabel,
   githubCiOutcomeLabel,
   githubIssueCommentMatchRefs,
   githubIssueEventLabel,
@@ -61,6 +64,28 @@ export function WatchMatchLinks({
         {ref.current
           ? "Already closed when the Watch started"
           : githubIssueEventLabel(ref.event)}
+      </a>
+    );
+  }
+  if (refs.actionsRun !== undefined) {
+    // Only a completion exactly as a check or create writes it links, mixed
+    // with no other kind: the run page built here from its checked
+    // repository and run ID.
+    const ref = githubActionsRunMatchRef(refs);
+    const href = ref && githubActionsRunHref(ref.repo, ref.runId);
+    const label = ref && githubActionsRunConclusionLabel(ref.conclusion);
+    if (!ref || !href || !label) return null;
+    return (
+      <a
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${ref.repo} run ${ref.runId} ` : ""}
+        {label}
+        {ref.attempt > 1 ? `, attempt ${ref.attempt}` : ""}
+        {ref.current ? " (finished when the Watch started)" : ""}
       </a>
     );
   }

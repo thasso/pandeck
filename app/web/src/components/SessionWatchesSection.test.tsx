@@ -117,6 +117,16 @@ function typeInto(input: HTMLInputElement, value: string) {
   });
 }
 
+/**
+ * Pastes plain ASCII over an input the way a browser does: a rendered
+ * maxlength cuts the text before React hears it, which `typeInto` alone never
+ * enforces.
+ */
+function pasteInto(input: HTMLInputElement, value: string) {
+  const limit = input.getAttribute("maxlength");
+  typeInto(input, limit === null ? value : value.slice(0, Number(limit)));
+}
+
 function button(name: string) {
   const found = Array.from(document.querySelectorAll("button")).find(
     (item) =>
@@ -1304,4 +1314,205 @@ it("sends a review request Watch for Me by default, explains the immediate wake,
   select("source", "requests");
   expect(bySuffix<HTMLInputElement>("rr-repo")!.value).toBe(" acme/web ");
   expect(bySuffix<HTMLSelectElement>("rr-recipient")!.value).toBe("teams");
+});
+
+it("sends an Actions run Watch by link or by repository and run ID, always Once even after Continuous elsewhere, refuses bad fields in place and states the immediate wake", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "run")?.textContent,
+  ).toBe("GitHub Actions run finished");
+  select("source", "requests");
+  select("frequency", "continuous");
+  expect(bySuffix<HTMLSelectElement>("frequency")!.value).toBe("continuous");
+  select("source", "run");
+  const frequency = bySuffix<HTMLSelectElement>("frequency")!;
+  expect(frequency.value).toBe("once");
+  expect([...frequency.options].map((option) => option.value)).toEqual([
+    "once",
+  ]);
+  expect(form.textContent).toContain(
+    "Prompts once, when a check sees the run finished, then ends.",
+  );
+  const mode = bySuffix<HTMLSelectElement>("run-mode")!;
+  expect(mode.value).toBe("url");
+  expect([...mode.options].map((option) => option.textContent)).toEqual([
+    "By its link",
+    "By repository and run ID",
+  ]);
+  for (const rule of [
+    "One workflow run on GitHub.com.",
+    "whatever its conclusion",
+    "wakes the session right away",
+    "latest attempt counts",
+  ])
+    expect(form.textContent).toContain(rule);
+  named("name")!.value = "Release build";
+  named("prompt")!.value = "Report the outcome.";
+  const url = bySuffix<HTMLInputElement>("run-url")!;
+  typeInto(
+    url,
+    "https://github.com/acme/web/actions/runs/51288089270/attempts/2",
+  );
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(url.getAttribute("aria-invalid")).toBe("true");
+  expect(url.getAttribute("aria-describedby")).toMatch(
+    /run-url-error .*run-help$/,
+  );
+  expect(form.textContent).toContain("without an attempt or job");
+  typeInto(url, " https://github.com/acme/web/actions/runs/51288089270 ");
+  expect(url.getAttribute("aria-invalid")).toBeNull();
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubActionsRun",
+    name: "Release build",
+    url: "https://github.com/acme/web/actions/runs/51288089270",
+    frequency: "once",
+    prompt: "Report the outcome.",
+  });
+  select("run-mode", "id");
+  expect(bySuffix("run-url")).toBeNull();
+  const repo = bySuffix<HTMLInputElement>("run-repo")!;
+  const runId = bySuffix<HTMLInputElement>("run-id")!;
+  typeInto(repo, "acme/web");
+  typeInto(runId, "051288089270");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(runId.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("without leading zeros");
+  typeInto(runId, " 51288089270 ");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(2);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubActionsRun",
+    name: "Release build",
+    repo: "acme/web",
+    runId: 51288089270,
+    frequency: "once",
+    prompt: "Report the outcome.",
+  });
+  // Each source keeps its own draft.
+  select("source", "requests");
+  select("source", "run");
+  expect(bySuffix<HTMLSelectElement>("run-mode")!.value).toBe("id");
+  expect(bySuffix<HTMLInputElement>("run-id")!.value).toBe(" 51288089270 ");
+});
+
+/** Opens the create form on an Actions run Watch, in the given mode. */
+function openRunForm(mode: "url" | "id") {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const field = (suffix: string) =>
+    document.querySelector<HTMLInputElement>(`[id$="-${suffix}"]`)!;
+  const select = (suffix: string, value: string) => {
+    const element = document.querySelector<HTMLSelectElement>(
+      `[id$="-${suffix}"]`,
+    )!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  select("source", "run");
+  select("run-mode", mode);
+  (form.elements.namedItem("name") as HTMLInputElement).value = "Build";
+  (form.elements.namedItem("prompt") as HTMLInputElement).value = "Report.";
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  return { field, select, submit };
+}
+const runSent = {
+  kind: "create",
+  sessionId: "session-1",
+  source: "githubActionsRun",
+  name: "Build",
+  frequency: "once",
+};
+
+it("checks a pasted Actions run link in full, never the prefix a length limit would keep", () => {
+  const { field, select, submit } = openRunForm("url");
+  const link = "https://github.com/acme/web/actions/runs/51288089270";
+  // The first 300 characters are exactly a valid link.
+  const pad = " ".repeat(300 - link.length);
+  pasteInto(field("run-url"), `${pad}${link}/attempts/2`);
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(field("run-url").getAttribute("aria-invalid")).toBe("true");
+  pasteInto(field("run-url"), `${pad}${link} `);
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ...runSent, url: link }),
+  );
+  select("run-mode", "id");
+  select("run-mode", "url");
+  expect(field("run-url").value).toBe(`${pad}${link} `);
+});
+
+it("checks a pasted Actions run repository in full, never the prefix a length limit would keep", () => {
+  const { field, submit } = openRunForm("id");
+  // The longest valid repository, then one character more.
+  const longest = `${"o".repeat(39)}/${"r".repeat(100)}`;
+  pasteInto(field("run-repo"), `${longest}x`);
+  pasteInto(field("run-id"), "51288089270");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(field("run-repo").getAttribute("aria-invalid")).toBe("true");
+  pasteInto(field("run-repo"), ` ${longest} `);
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ...runSent, repo: longest, runId: 51288089270 }),
+  );
+});
+
+it("checks a pasted Actions run ID in full, never the prefix a length limit would keep", () => {
+  const { field, submit } = openRunForm("id");
+  pasteInto(field("run-repo"), "acme/web");
+  for (const overlong of ["5128808927012", "1000000000000"]) {
+    pasteInto(field("run-id"), overlong);
+    submit();
+    expect(changeWatch).not.toHaveBeenCalled();
+    expect(field("run-id").getAttribute("aria-invalid")).toBe("true");
+  }
+  for (const [pasted, runId] of [
+    ["  51288089270", 51288089270],
+    [" 999999999999 ", 999999999999],
+  ] as const) {
+    pasteInto(field("run-id"), pasted);
+    submit();
+    expect(changeWatch).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ...runSent, repo: "acme/web", runId }),
+    );
+  }
+  expect(changeWatch).toHaveBeenCalledTimes(2);
 });

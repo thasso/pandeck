@@ -27,7 +27,8 @@ export type WatchSource =
   | GithubPullRequestCommentWatchSource
   | GithubIssueWatchSource
   | GithubIssueCommentWatchSource
-  | GithubReviewRequestWatchSource;
+  | GithubReviewRequestWatchSource
+  | GithubActionsRunWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -699,6 +700,7 @@ const WATCH_REF_KEYS = [
   "issue",
   "issueComments",
   "reviewRequests",
+  "actionsRun",
 ] as const;
 
 const REVIEW_REQUEST_REF_KEYS = [
@@ -764,6 +766,216 @@ export function githubReviewRequestMatchRef(
     repo,
     recipient: recipient as GithubReviewRequestRecipient,
     numbers: checked,
+    current,
+  };
+}
+
+/** The largest run ID an Actions run Watch takes: twelve decimal digits. */
+export const GITHUB_ACTIONS_RUN_ID_MAX = 999_999_999_999;
+
+/**
+ * Whether `value` is a run ID an Actions run Watch takes: a safe integer
+ * from 1 to {@link GITHUB_ACTIONS_RUN_ID_MAX}, so its decimal text is
+ * canonical and within the twelve digits GitHub's run path is read with.
+ */
+export function isGithubActionsRunId(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= GITHUB_ACTIONS_RUN_ID_MAX
+  );
+}
+
+/** A run attempt a check can report: a positive safe integer. */
+export function isGithubActionsRunAttempt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * A completed run's conclusion as a Watch shows it: GitHub's documented
+ * values by their own labels, `other` for any later value GitHub may add
+ * and `unavailable` when GitHub named none. Neither of the last two means
+ * success. The server maps GitHub's answer to these and nothing else.
+ */
+export const GITHUB_ACTIONS_RUN_CONCLUSIONS = [
+  "success",
+  "failure",
+  "cancelled",
+  "timed_out",
+  "action_required",
+  "neutral",
+  "skipped",
+  "stale",
+  "startup_failure",
+  "other",
+  "unavailable",
+] as const;
+
+export type GithubActionsRunConclusion =
+  (typeof GITHUB_ACTIONS_RUN_CONCLUSIONS)[number];
+
+export function isGithubActionsRunConclusion(
+  value: unknown,
+): value is GithubActionsRunConclusion {
+  return GITHUB_ACTIONS_RUN_CONCLUSIONS.includes(
+    value as GithubActionsRunConclusion,
+  );
+}
+
+/**
+ * One GitHub Actions workflow run on GitHub.com (`docs/watches.md`): the
+ * repository as entered and the run's numeric ID. Always Once: the Watch
+ * prompts once when a check sees the run completed, whatever its
+ * conclusion, already completed at setup included. No start, event,
+ * attempt, job or filter: those make no different run Watch.
+ */
+export interface GithubActionsRunWatchSource {
+  kind: "githubActionsRun";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  runId: number;
+}
+
+/** A run ID as a link or form names it: canonical decimal, no leading zero. */
+function canonicalRunId(text: string): number | undefined {
+  if (!/^[1-9][0-9]{0,11}$/.test(text)) return;
+  const value = Number(text);
+  return isGithubActionsRunId(value) ? value : undefined;
+}
+
+/**
+ * The run a link names, or undefined. Only the exact literal shape GitHub
+ * shows, `https://github.com/owner/repo/actions/runs/123`, as typed: no
+ * whitespace, other host, scheme, port, userinfo, query, fragment, escape,
+ * dot segment, extra slash, attempt or job suffix, and a canonical run ID.
+ * Parsed as text, never normalized or fetched.
+ */
+export function parseGithubActionsRunUrl(
+  value: unknown,
+): Pick<GithubActionsRunWatchSource, "repo" | "runId"> | undefined {
+  if (typeof value !== "string") return;
+  const match =
+    /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/actions\/runs\/([0-9]+)$/.exec(
+      value,
+    );
+  if (!match) return;
+  const [, owner, name, digits] = match as unknown as [
+    string,
+    string,
+    string,
+    string,
+  ];
+  const repo = `${owner}/${name}`;
+  const runId = canonicalRunId(digits);
+  if (!githubWatchRepo(repo) || runId === undefined) return;
+  return { repo, runId };
+}
+
+/**
+ * The run ID a form field holds, or undefined: canonical decimal text from
+ * 1 to {@link GITHUB_ACTIONS_RUN_ID_MAX}, nothing else.
+ */
+export function parseGithubActionsRunId(value: unknown): number | undefined {
+  return typeof value === "string" ? canonicalRunId(value) : undefined;
+}
+
+/**
+ * The run a create names, or undefined: exactly one of its link, or its
+ * repository and numeric run ID together, never both or a part of either.
+ * Keys a create doesn't name must be absent, not empty.
+ */
+export function githubActionsRunLocator(fields: {
+  url?: unknown;
+  repo?: unknown;
+  runId?: unknown;
+}): Pick<GithubActionsRunWatchSource, "repo" | "runId"> | undefined {
+  const { url, repo, runId } = fields;
+  if (url !== undefined)
+    return repo === undefined && runId === undefined
+      ? parseGithubActionsRunUrl(url)
+      : undefined;
+  if (typeof repo !== "string" || !githubWatchRepo(repo)) return;
+  return isGithubActionsRunId(runId) ? { repo, runId } : undefined;
+}
+
+/** A run's own page on GitHub.com, built locally from checked scalars. */
+export function githubActionsRunHref(
+  repo: unknown,
+  runId: unknown,
+): string | undefined {
+  const parsed = githubWatchRepo(repo);
+  if (!parsed || !isGithubActionsRunId(runId)) return;
+  return `https://github.com/${parsed.owner}/${parsed.repo}/actions/runs/${runId}`;
+}
+
+/**
+ * The one completion an Actions run Watch observed: the attempt a check saw
+ * completed, its conclusion and whether the Watch's creation saw it
+ * (`current`). Nothing GitHub wrote: no workflow, branch, commit or actor.
+ * The batch's `count` is always 1. Links are built locally
+ * ({@link githubActionsRunHref}).
+ */
+export interface GithubActionsRunEventRef {
+  kind: "githubActionsRun";
+  repo: string;
+  runId: number;
+  attempt: number;
+  conclusion: GithubActionsRunConclusion;
+  current: boolean;
+}
+
+const ACTIONS_RUN_REF_KEYS = [
+  "kind",
+  "repo",
+  "runId",
+  "attempt",
+  "conclusion",
+  "current",
+] as const;
+
+/**
+ * An Actions run match's ref exactly as a check or create writes it, or
+ * undefined: only `actionsRun` among the ref kinds, a ref with exactly its
+ * own keys, a valid repository, run ID, attempt and conclusion, and a
+ * `count` of 1. A fresh copy, never the input. Imported chat origins and
+ * restored rows may hold anything, so nothing else names or links a run.
+ */
+export function githubActionsRunMatchRef(
+  match: unknown,
+): GithubActionsRunEventRef | undefined {
+  if (!match || typeof match !== "object" || Array.isArray(match)) return;
+  const fields = match as Record<string, unknown>;
+  if (
+    WATCH_REF_KEYS.some(
+      (key) => key !== "actionsRun" && fields[key] !== undefined,
+    )
+  )
+    return;
+  const ref = fields.actionsRun;
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const saved = ref as Record<string, unknown>;
+  const keys = Object.keys(saved);
+  const { repo, runId, attempt, conclusion, current } = saved;
+  if (
+    keys.length !== ACTIONS_RUN_REF_KEYS.length ||
+    !ACTIONS_RUN_REF_KEYS.every((key) => keys.includes(key)) ||
+    saved.kind !== "githubActionsRun" ||
+    typeof repo !== "string" ||
+    !githubWatchRepo(repo) ||
+    !isGithubActionsRunId(runId) ||
+    !isGithubActionsRunAttempt(attempt) ||
+    !isGithubActionsRunConclusion(conclusion) ||
+    typeof current !== "boolean" ||
+    fields.count !== 1
+  )
+    return;
+  return {
+    kind: "githubActionsRun",
+    repo,
+    runId,
+    attempt,
+    conclusion,
     current,
   };
 }
@@ -892,6 +1104,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -905,6 +1118,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -918,6 +1132,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -931,6 +1146,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       /**
@@ -948,6 +1164,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       /**
@@ -965,6 +1182,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -979,6 +1197,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       /**
@@ -996,6 +1215,7 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       /** One observed close or reopen; its batch's `count` is always 1. */
@@ -1010,6 +1230,7 @@ export type WatchEventRefs =
       prComments?: never;
       issueComments?: never;
       reviewRequests?: never;
+      actionsRun?: never;
     }
   | {
       /**
@@ -1018,6 +1239,7 @@ export type WatchEventRefs =
        */
       issueComments: GithubIssueCommentEventRef[];
       reviewRequests?: never;
+      actionsRun?: never;
       comments?: never;
       replies?: never;
       pullRequest?: never;
@@ -1041,6 +1263,22 @@ export type WatchEventRefs =
       prComments?: never;
       issue?: never;
       issueComments?: never;
+      actionsRun?: never;
+    }
+  | {
+      /** The one completion observed; its batch's `count` is always 1. */
+      actionsRun: GithubActionsRunEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -1089,7 +1327,8 @@ export interface WatchSummary {
     | Pick<GithubPullRequestCommentWatchSource, "kind" | "repo" | "number">
     | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">
     | Pick<GithubIssueCommentWatchSource, "kind" | "repo" | "number">
-    | Pick<GithubReviewRequestWatchSource, "kind" | "repo">;
+    | Pick<GithubReviewRequestWatchSource, "kind" | "repo">
+    | GithubActionsRunWatchSource;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -1337,6 +1576,28 @@ export type GithubReviewRequestWatchCreate = WatchCreateSettings & {
   start: GithubReviewRequestWatchSource["start"]["kind"];
 };
 
+/**
+ * An Actions run Watch: one run on GitHub.com, named by exactly one of its
+ * link (`url`, {@link parseGithubActionsRunUrl}) or its repository and run
+ * ID. Always `once`: it prompts once when a check sees the run completed,
+ * whatever its conclusion, already completed at setup included.
+ */
+export type GithubActionsRunWatchCreate = Omit<
+  WatchCreateSettings,
+  "frequency"
+> & {
+  source: "githubActionsRun";
+  frequency: "once";
+} & (
+    | { url: string; repo?: never; runId?: never }
+    | {
+        /** Exactly `owner/repo`: no link, host or path. */
+        repo: string;
+        runId: number;
+        url?: never;
+      }
+  );
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
@@ -1348,7 +1609,8 @@ export type WatchCreate =
   | GithubPullRequestCommentWatchCreate
   | GithubIssueWatchCreate
   | GithubIssueCommentWatchCreate
-  | GithubReviewRequestWatchCreate;
+  | GithubReviewRequestWatchCreate
+  | GithubActionsRunWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

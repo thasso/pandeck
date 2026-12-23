@@ -13,7 +13,10 @@ import {
   isJiraMutationItemIndex,
 } from "@assistant/shared/jiraMutation";
 import {
+  GITHUB_ACTIONS_RUN_CONCLUSIONS,
+  githubActionsRunLocator,
   githubIssueWatchStartAllowed,
+  parseGithubActionsRunId,
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
@@ -29,6 +32,8 @@ import {
   SLACK_TS,
   SLACK_USER_ID,
   watchEnded,
+  type GithubActionsRunConclusion,
+  type GithubActionsRunWatchCreate,
   type GithubCiEventRef,
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
@@ -255,6 +260,10 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
     return githubWatchRepo(source.repo)
       ? `Review requests in ${source.repo}`
       : "Review requests with an unreadable saved repository";
+  if (source.kind === "githubActionsRun")
+    return githubActionsRunLocator(source)
+      ? `Actions run ${source.runId} in ${source.repo}`
+      : "Actions run with an unreadable saved locator";
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -759,12 +768,14 @@ export function githubThreadReplyMatchRefs(
     issue,
     issueComments,
     reviewRequests,
+    actionsRun,
     count,
   } = match as Record<string, unknown>;
   if (
     issue !== undefined ||
     issueComments !== undefined ||
     reviewRequests !== undefined ||
+    actionsRun !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -904,12 +915,14 @@ export function githubThreadResolutionMatchRef(
     issue,
     issueComments,
     reviewRequests,
+    actionsRun,
     count,
   } = match as Record<string, unknown>;
   if (
     issue !== undefined ||
     issueComments !== undefined ||
     reviewRequests !== undefined ||
+    actionsRun !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1070,6 +1083,7 @@ const MATCH_REF_KEYS = [
   "issue",
   "issueComments",
   "reviewRequests",
+  "actionsRun",
 ] as const;
 
 /**
@@ -1295,6 +1309,7 @@ export function githubIssueMatchRef(
     issue,
     issueComments,
     reviewRequests,
+    actionsRun,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -1308,6 +1323,7 @@ export function githubIssueMatchRef(
     prComments !== undefined ||
     issueComments !== undefined ||
     reviewRequests !== undefined ||
+    actionsRun !== undefined ||
     count !== 1 ||
     !issue ||
     typeof issue !== "object" ||
@@ -1481,4 +1497,88 @@ export function githubReviewRequestWatchFields(
     recipient: draft.recipient,
     start: "includeCurrent",
   };
+}
+
+/** A completed run's conclusion as every Watch surface names it. */
+export const GITHUB_ACTIONS_RUN_CONCLUSION_LABEL: Record<
+  GithubActionsRunConclusion,
+  string
+> = {
+  success: "Succeeded",
+  failure: "Failed",
+  cancelled: "Cancelled",
+  timed_out: "Timed out",
+  action_required: "Action required",
+  neutral: "Neutral",
+  skipped: "Skipped",
+  stale: "Stale",
+  startup_failure: "Startup failure",
+  other: "Finished with another conclusion",
+  unavailable: "Finished with no conclusion",
+};
+
+/** A conclusion's label, or undefined for anything else. */
+export function githubActionsRunConclusionLabel(
+  value: unknown,
+): string | undefined {
+  return GITHUB_ACTIONS_RUN_CONCLUSIONS.includes(
+    value as GithubActionsRunConclusion,
+  )
+    ? GITHUB_ACTIONS_RUN_CONCLUSION_LABEL[value as GithubActionsRunConclusion]
+    : undefined;
+}
+
+/**
+ * The rules every Actions run Watch surface states (`docs/watches.md`):
+ * one prompt whatever the outcome, an already finished run wakes the
+ * session right away, the latest attempt counts and the observation gap.
+ */
+export const GITHUB_ACTIONS_RUN_RULES =
+  "Prompts once, the first time a check sees the run finished, whatever its conclusion, then ends. A run already finished when the Watch is created wakes the session right away. GitHub is checked about every five minutes, and the latest attempt counts: a rerun started before a check saw the run finish is waited for instead.";
+
+/** The Actions run fields of the create form, as typed. */
+export interface GithubActionsRunWatchDraft {
+  /** Whether the run is named by its link or by repository and run ID. */
+  mode: "url" | "id";
+  url: string;
+  repo: string;
+  runId: string;
+}
+
+/**
+ * The Actions run create fields a draft gives, or the first field that
+ * can't be sent and why: in link mode only the exact run link GitHub shows,
+ * otherwise `owner/repo` and a run ID in canonical decimal. Always Once.
+ */
+export function githubActionsRunWatchFields(
+  draft: GithubActionsRunWatchDraft,
+):
+  | Pick<GithubActionsRunWatchCreate, "source" | "frequency" | "url">
+  | Pick<GithubActionsRunWatchCreate, "source" | "frequency" | "repo" | "runId">
+  | { error: string; field: "url" | "repo" | "runId" } {
+  if (draft.mode === "url") {
+    const url = draft.url.trim();
+    if (!githubActionsRunLocator({ url }))
+      return {
+        field: "url",
+        error:
+          "Paste the run link as GitHub shows it, like https://github.com/octo-org/web/actions/runs/123456789, without an attempt or job.",
+      };
+    return { source: "githubActionsRun", frequency: "once", url };
+  }
+  const repo = draft.repo.trim();
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  const runId = parseGithubActionsRunId(draft.runId.trim());
+  if (runId === undefined)
+    return {
+      field: "runId",
+      error:
+        "Enter the run ID as digits, like 123456789, without leading zeros.",
+    };
+  return { source: "githubActionsRun", frequency: "once", repo, runId };
 }

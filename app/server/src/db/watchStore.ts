@@ -14,6 +14,7 @@ import {
   type GithubIssueWatchSource,
   type GithubIssueCommentWatchSource,
   type GithubReviewRequestWatchSource,
+  type GithubActionsRunWatchSource,
   type GithubReviewWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
@@ -78,6 +79,15 @@ import {
   savedReviewRequestBatch,
   savedReviewRequestState,
 } from "../watches/watchGithubReviewRequests.ts";
+import {
+  actionsRunClaimsOwed,
+  publicActionsRunProgress,
+  publicActionsRunSettings,
+  publicActionsRunSource,
+  savedActionsRunBatch,
+  savedActionsRunState,
+} from "../watches/watchGithubActionsRun.ts";
+import type { GithubActionsRunPins } from "../githubActionsRunEvidence.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
@@ -184,6 +194,13 @@ export type GithubIssueCommentWatchCursor = { issueCommentIds: number[] };
 export type GithubReviewRequestWatchCursor = {
   reviewRequests: Array<{ number: number; requestIds: string[] }>;
 };
+/**
+ * An Actions run Watch's progress (`docs/watches.md`): the highest run
+ * attempt a check (or its create) proved, never lowered. Its own key, so it
+ * is never read as another kind's. Private: never in a summary, detail,
+ * card, history, log or prompt; a match carries its own attempt.
+ */
+export type GithubActionsRunWatchCursor = { actionsRun: { attempt: number } };
 export type WatchCursor =
   | JiraWatchCursor
   | SlackWatchCursor
@@ -195,7 +212,8 @@ export type WatchCursor =
   | GithubPullRequestCommentWatchCursor
   | GithubIssueWatchCursor
   | GithubIssueCommentWatchCursor
-  | GithubReviewRequestWatchCursor;
+  | GithubReviewRequestWatchCursor
+  | GithubActionsRunWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -321,6 +339,19 @@ export type GithubReviewRequestWatchDefinition = DefinitionSettings & {
   repositoryNodeId: string;
 };
 
+/**
+ * An Actions run Watch's definition: its source (repository as entered and
+ * run ID), always Once, the proven account it checks with and the run's
+ * private pins (`actionsRunPin`: the run's node ID and its repository's
+ * numeric and node IDs), which every read must prove. Private, like the
+ * other pins: never in a summary, detail, card, history, log or prompt.
+ */
+export type GithubActionsRunWatchDefinition = DefinitionSettings & {
+  source: GithubActionsRunWatchSource;
+  authority: GithubWatchAuthority;
+  actionsRunPin: GithubActionsRunPins;
+};
+
 export type WatchDefinition =
   | JiraWatchDefinition
   | SlackWatchDefinition
@@ -332,7 +363,8 @@ export type WatchDefinition =
   | GithubPullRequestCommentWatchDefinition
   | GithubIssueWatchDefinition
   | GithubIssueCommentWatchDefinition
-  | GithubReviewRequestWatchDefinition;
+  | GithubReviewRequestWatchDefinition
+  | GithubActionsRunWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -347,6 +379,12 @@ type Progress = Pick<
   scanIndependently?: true;
   /** Slack retry planning only, never evidence of coverage or a continuation. */
   slackRetryThrough?: string;
+  /**
+   * An Actions run Watch's own session, stamped at creation and kept by
+   * every write: one whose row names another session is damage, never owed
+   * there (`savedActionsRunState`). Private; never shown.
+   */
+  actionsRunSessionId?: string;
 };
 
 export interface WatchRecord {
@@ -449,6 +487,15 @@ export type GithubReviewRequestWatchRecord = WatchRecord & {
   progress: Progress & { cursor: GithubReviewRequestWatchCursor };
 };
 
+/**
+ * An Actions run Watch's record. Its saved state is typed but unchecked:
+ * every consumer reads it strictly (`watchGithubActionsRun.ts`) first.
+ */
+export type GithubActionsRunWatchRecord = WatchRecord & {
+  definition: GithubActionsRunWatchDefinition;
+  progress: Progress & { cursor: GithubActionsRunWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -544,6 +591,13 @@ export function isGithubReviewRequestWatch(
   return row.definition.source.kind === "githubReviewRequest";
 }
 
+/** An Actions run Watch, by its source alone, like a review request Watch. */
+export function isGithubActionsRunWatch(
+  row: WatchRecord,
+): row is GithubActionsRunWatchRecord {
+  return row.definition.source.kind === "githubActionsRun";
+}
+
 /** Any kind of GitHub Watch: all poll, hold and deliver on one arm. */
 export function isGithubSourceWatch(
   row: WatchRecord,
@@ -556,7 +610,8 @@ export function isGithubSourceWatch(
   | GithubPullRequestCommentWatchRecord
   | GithubIssueWatchRecord
   | GithubIssueCommentWatchRecord
-  | GithubReviewRequestWatchRecord {
+  | GithubReviewRequestWatchRecord
+  | GithubActionsRunWatchRecord {
   return (
     isGithubWatch(row) ||
     isGithubCiWatch(row) ||
@@ -566,7 +621,8 @@ export function isGithubSourceWatch(
     isGithubPullRequestCommentWatch(row) ||
     isGithubIssueWatch(row) ||
     isGithubIssueCommentWatch(row) ||
-    isGithubReviewRequestWatch(row)
+    isGithubReviewRequestWatch(row) ||
+    isGithubActionsRunWatch(row)
   );
 }
 
@@ -618,6 +674,12 @@ export class WatchCapacityError extends Error {}
  */
 const unreadable = new WeakSet<object>();
 
+/**
+ * Stand-in definitions whose stored record carried Actions run evidence
+ * ({@link actionsRunMarked}) that the stand-in drops with its pins.
+ */
+const actionsRunEvidence = new WeakSet<object>();
+
 /** A plain object, or undefined: what a restore left needn't be one. */
 function objectOf(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -658,6 +720,20 @@ function reviewRequestMarked(definition: unknown, progress: unknown): boolean {
 }
 
 /**
+ * Whether a saved definition or progress carries an Actions run Watch's own
+ * evidence, whatever its value: its private pins (`actionsRunPin`), its
+ * cursor marker (`actionsRun`) or its session binding
+ * (`actionsRunSessionId`). Only that kind writes any of them.
+ */
+function actionsRunMarked(definition: unknown, progress: unknown): boolean {
+  return (
+    Object.hasOwn(objectOf(definition) ?? {}, "actionsRunPin") ||
+    Object.hasOwn(objectOf(objectOf(progress)?.cursor) ?? {}, "actionsRun") ||
+    Object.hasOwn(objectOf(progress) ?? {}, "actionsRunSessionId")
+  );
+}
+
+/**
  * A stored row as a Watch record. An issue or issue comment Watch whose
  * source, definition or progress can't be read (lost, not an object, naming
  * another or no kind, or JSON that doesn't parse) is still read, so it can't
@@ -675,8 +751,10 @@ function reviewRequestMarked(definition: unknown, progress: unknown): boolean {
  * repository pin or cursor marker whatever its kind says
  * ({@link reviewRequestMarked}), is evidence, never authority, and its
  * stand-in fails `savedReviewRequestState`. A stand-in is one only when no
- * issue evidence survives beside it. Damage that names none of these reads
- * as before.
+ * issue evidence survives beside it. An Actions run Watch is read the same
+ * way ({@link actionsRunMarked}, `savedActionsRunState`); its stand-in is
+ * one only when neither issue nor review request evidence survives beside
+ * it. Damage that names none of these reads as before.
  */
 function record(row: Row): WatchRecord {
   const base = {
@@ -696,6 +774,8 @@ function record(row: Row): WatchRecord {
   const named = kind === "githubIssueState" || kind === "githubIssueComment";
   const requestNamed = kind === "githubReviewRequest";
   const requestMarker = reviewRequestMarked(savedDefinition, savedProgress);
+  const runNamed = kind === "githubActionsRun";
+  const runMarker = actionsRunMarked(savedDefinition, savedProgress);
   const cursor = objectOf(savedProgress?.cursor) ?? {};
   const stateMarker = Object.hasOwn(cursor, "issueState");
   const commentMarker = commentMarked(savedProgress);
@@ -707,7 +787,11 @@ function record(row: Row): WatchRecord {
     stateMarker ||
     commentMarker;
   const requests = requestNamed || requestMarker;
-  if ((!issue && !requests) || ((named || requestNamed) && savedProgress))
+  const runs = runNamed || runMarker;
+  if (
+    (!issue && !requests && !runs) ||
+    ((named || requestNamed || runNamed) && savedProgress)
+  )
     return {
       ...base,
       // What parsed is kept; what didn't throws as it always has.
@@ -719,26 +803,30 @@ function record(row: Row): WatchRecord {
         : JSON.parse(row.progress_json)) as Progress,
     };
   let standIn = savedDefinition as unknown as WatchDefinition;
-  if (!named && !requestNamed) {
+  if (!named && !requestNamed && !runNamed) {
     // Its settings shown as stored scalars; never its pins or a locator.
     const {
       source: _source,
       authority: _authority,
       issueNodeId: _pin,
       repositoryNodeId: _repositoryPin,
+      actionsRunPin: _runPin,
       ...settings
     } = savedDefinition ?? {};
     standIn = {
       ...settings,
       source: {
         kind: !issue
-          ? "githubReviewRequest"
+          ? requests
+            ? "githubReviewRequest"
+            : "githubActionsRun"
           : commentMarker && !stateMarker
             ? "githubIssueComment"
             : "githubIssueState",
       },
     } as unknown as WatchDefinition;
     unreadable.add(standIn);
+    if (runs) actionsRunEvidence.add(standIn);
   }
   // Its progress, readable or not, is never written from this record.
   const saved = (savedProgress ?? {}) as Progress;
@@ -829,6 +917,7 @@ function insert(
       JSON.stringify(initial.progress),
     );
     recordHistory(id, {
+      sessionId,
       state: "active",
       definition,
       progress: initial.progress,
@@ -880,7 +969,8 @@ function createGithub(
     | GithubPullRequestCommentWatchDefinition
     | GithubIssueWatchDefinition
     | GithubIssueCommentWatchDefinition
-    | GithubReviewRequestWatchDefinition,
+    | GithubReviewRequestWatchDefinition
+    | GithubActionsRunWatchDefinition,
   cursor:
     | GithubWatchCursor
     | GithubCiWatchCursor
@@ -890,7 +980,8 @@ function createGithub(
     | GithubPullRequestCommentWatchCursor
     | GithubIssueWatchCursor
     | GithubIssueCommentWatchCursor
-    | GithubReviewRequestWatchCursor,
+    | GithubReviewRequestWatchCursor
+    | GithubActionsRunWatchCursor,
   now: number,
   nextCheckAtMs: number,
   match?: WatchMatchBatch,
@@ -899,6 +990,10 @@ function createGithub(
     nextCheckAtMs,
     progress: {
       cursor,
+      // The one place it is written: the session this Watch is created for.
+      ...(definition.source.kind === "githubActionsRun"
+        ? { actionsRunSessionId: sessionId }
+        : {}),
       lastCheckedAtMs: now,
       ...(match
         ? { lastMatch: match, delivery: { state: "pending", atMs: now } }
@@ -926,14 +1021,15 @@ function createGithub(
  * (`pullRequestCommentStatus`), and so is an issue Watch
  * (`savedIssueState`, `issueStatus`), an issue comment Watch
  * (`savedIssueCommentState`, `issueStatus`) and a review request Watch
- * (`savedReviewRequestState`, `issueStatus`). A record of another kind
- * carrying review request evidence ({@link reviewRequestMarked}) records
- * nothing.
+ * (`savedReviewRequestState`, `issueStatus`), and an Actions run Watch
+ * (`savedActionsRunState`, `issueStatus`). A record of another kind
+ * carrying review request or Actions run evidence
+ * ({@link reviewRequestMarked}, {@link actionsRunMarked}) records nothing.
  */
 function recordHistory(
   id: string,
-  saved: Pick<WatchRecord, "state" | "definition" | "progress">,
-  before?: Pick<WatchRecord, "state" | "definition" | "progress">,
+  saved: Pick<WatchRecord, "sessionId" | "state" | "definition" | "progress">,
+  before?: Pick<WatchRecord, "sessionId" | "state" | "definition" | "progress">,
 ): void {
   const { source } = saved.definition;
   const resolution = source.kind === "githubReviewThreadResolved";
@@ -941,55 +1037,72 @@ function recordHistory(
   const issue = source.kind === "githubIssueState";
   const issueComments = source.kind === "githubIssueComment";
   const reviewRequests = source.kind === "githubReviewRequest";
+  const actionsRun = source.kind === "githubActionsRun";
   const states = [saved, ...(before ? [before] : [])];
   if (
-    !reviewRequests &&
-    states.some((state) =>
-      reviewRequestMarked(state.definition, state.progress),
-    )
+    (!reviewRequests &&
+      states.some((state) =>
+        reviewRequestMarked(state.definition, state.progress),
+      )) ||
+    (!actionsRun &&
+      states.some((state) =>
+        actionsRunMarked(state.definition, state.progress),
+      ))
   )
     return;
   if (
-    (resolution || comments || issue || issueComments || reviewRequests) &&
+    (resolution ||
+      comments ||
+      issue ||
+      issueComments ||
+      reviewRequests ||
+      actionsRun) &&
     states.some(
       (state) =>
         "error" in
-        (reviewRequests
-          ? savedReviewRequestState(
+        (actionsRun
+          ? savedActionsRunState(
               state as Pick<
-                GithubReviewRequestWatchRecord,
-                "state" | "definition"
+                GithubActionsRunWatchRecord,
+                "sessionId" | "state" | "definition"
               > & { progress: unknown },
             )
-          : issueComments
-            ? savedIssueCommentState(
+          : reviewRequests
+            ? savedReviewRequestState(
                 state as Pick<
-                  GithubIssueCommentWatchRecord,
+                  GithubReviewRequestWatchRecord,
                   "state" | "definition"
                 > & { progress: unknown },
               )
-            : issue
-              ? savedIssueState(
+            : issueComments
+              ? savedIssueCommentState(
                   state as Pick<
-                    GithubIssueWatchRecord,
+                    GithubIssueCommentWatchRecord,
                     "state" | "definition"
-                  > & {
-                    progress: unknown;
-                  },
+                  > & { progress: unknown },
                 )
-              : resolution
-                ? savedThreadResolutionState(
+              : issue
+                ? savedIssueState(
                     state as Pick<
-                      GithubThreadResolutionWatchRecord,
+                      GithubIssueWatchRecord,
                       "state" | "definition"
-                    > & { progress: unknown },
+                    > & {
+                      progress: unknown;
+                    },
                   )
-                : savedPullRequestCommentState(
-                    state as Pick<
-                      GithubPullRequestCommentWatchRecord,
-                      "state" | "definition"
-                    > & { progress: unknown },
-                  )),
+                : resolution
+                  ? savedThreadResolutionState(
+                      state as Pick<
+                        GithubThreadResolutionWatchRecord,
+                        "state" | "definition"
+                      > & { progress: unknown },
+                    )
+                  : savedPullRequestCommentState(
+                      state as Pick<
+                        GithubPullRequestCommentWatchRecord,
+                        "state" | "definition"
+                      > & { progress: unknown },
+                    )),
     )
   )
     return;
@@ -1001,7 +1114,7 @@ function recordHistory(
           saved.definition as GithubThreadResolutionWatchDefinition,
           progress.delivery,
         )
-      : (comments || issue || issueComments || reviewRequests) &&
+      : (comments || issue || issueComments || reviewRequests || actionsRun) &&
           progress.delivery
         ? comments
           ? pullRequestCommentStatus(progress.delivery)
@@ -1016,7 +1129,8 @@ function recordHistory(
     source.kind === "githubPullRequestComment" ||
     source.kind === "githubIssueState" ||
     source.kind === "githubIssueComment" ||
-    reviewRequests
+    reviewRequests ||
+    actionsRun
   ) {
     // Before any lookup: a restored ID no check writes isn't even bindable.
     if (
@@ -1040,7 +1154,13 @@ function recordHistory(
                 ? !savedIssueBatch(saved.definition, batch, "pending")
                 : source.kind === "githubIssueComment"
                   ? !savedIssueCommentBatch(saved.definition, batch, "pending")
-                  : !savedReviewRequestBatch(saved.definition, batch, "pending")
+                  : reviewRequests
+                    ? !savedReviewRequestBatch(
+                        saved.definition,
+                        batch,
+                        "pending",
+                      )
+                    : !savedActionsRunBatch(saved.definition, batch, "pending")
     )
       return;
     if (batch.id === previous) {
@@ -1178,6 +1298,54 @@ export function reviewRequestsDamaged(row: WatchRecord): boolean {
 }
 
 /**
+ * The one rule for Actions run damage, as for review requests: an Actions
+ * run Watch (or a stand-in for one) whose saved state isn't exactly what its
+ * kind writes (`savedActionsRunState`), or any other record still carrying
+ * that kind's own pins or cursor marker ({@link actionsRunMarked}), whatever
+ * its value and whatever its kind says. Such evidence only ever refuses: the
+ * record is never polled, delivered, settled, edited or resumed, and its
+ * progress is never rewritten. It never makes the record an Actions run
+ * Watch.
+ */
+export function actionsRunDamaged(row: WatchRecord): boolean {
+  return isGithubActionsRunWatch(row)
+    ? "error" in
+        savedActionsRunState(
+          row as Pick<
+            GithubActionsRunWatchRecord,
+            "sessionId" | "state" | "definition"
+          > & {
+            progress: unknown;
+          },
+        )
+    : actionsRunMarked(row.definition, row.progress);
+}
+
+/**
+ * Whether an agent may take a record as a Watch of the session its row
+ * names. One without Actions run evidence (its kind, or that kind's pins or
+ * markers whatever its kind says, {@link actionsRunMarked}) may. One with
+ * any needs the session binding its create stamped, naming exactly that
+ * session: a missing, malformed or other session's binding is not
+ * ownership, and never names the session to use instead. Unlike
+ * {@link actionsRunDamaged}, other damage to its saved state doesn't matter
+ * here.
+ */
+export function actionsRunTargetAgrees(row: WatchRecord): boolean {
+  const progress = objectOf(row.progress);
+  if (
+    objectOf(objectOf(row.definition)?.source)?.kind !== "githubActionsRun" &&
+    !actionsRunMarked(row.definition, progress) &&
+    !actionsRunEvidence.has(row.definition)
+  )
+    return true;
+  const binding = progress?.actionsRunSessionId;
+  return (
+    typeof binding === "string" && binding !== "" && binding === row.sessionId
+  );
+}
+
+/**
  * A compare-and-swap of state and progress: a check, delivery or toggle that
  * crossed another write (pause/resume, an edit, expiry or removal) fails.
  */
@@ -1187,8 +1355,12 @@ function save(before: WatchRecord, after: WatchRecord): boolean {
   // with damaged issue comment evidence, whatever its kind: a pause,
   // deferral or expiry passes its own object, kept in SQL as stored, never
   // serialized again (a number past JSON's range would change, deep nesting
-  // would throw). Damaged review request evidence is kept the same way.
-  const damaged = issueCommentsDamaged(before) || reviewRequestsDamaged(before);
+  // would throw). Damaged review request or Actions run evidence is kept
+  // the same way.
+  const damaged =
+    issueCommentsDamaged(before) ||
+    reviewRequestsDamaged(before) ||
+    actionsRunDamaged(before);
   const kept =
     unreadable.has(after.progress) ||
     (damaged && after.progress === before.progress);
@@ -1295,7 +1467,8 @@ export function watchExpired(row: WatchRecord, now: number): boolean {
       isGithubPullRequestCommentWatch(row) ||
       isGithubIssueWatch(row) ||
       isGithubIssueCommentWatch(row) ||
-      isGithubReviewRequestWatch(row)) &&
+      isGithubReviewRequestWatch(row) ||
+      isGithubActionsRunWatch(row)) &&
     !savedMs(expiry)
   )
     return false;
@@ -1330,7 +1503,9 @@ export function hasPending(row: WatchRecord): boolean {
           ? issueCommentClaimsOwed(row.progress)
           : isGithubReviewRequestWatch(row)
             ? reviewRequestClaimsOwed(row.progress)
-            : watchHasPendingMatch(row.progress);
+            : isGithubActionsRunWatch(row)
+              ? actionsRunClaimsOwed(row.progress)
+              : watchHasPendingMatch(row.progress);
 }
 
 /**
@@ -1340,10 +1515,11 @@ export function hasPending(row: WatchRecord): boolean {
  * has none, so nothing schedules, delivers, settles or rewrites it, and so
  * does a pull request comment Watch (`savedPullRequestCommentState`). Other
  * kinds keep their own checks. Review request damage, whatever the
- * record's kind ({@link reviewRequestsDamaged}), leaves none either.
+ * record's kind ({@link reviewRequestsDamaged}), leaves none either, and
+ * so does Actions run damage ({@link actionsRunDamaged}).
  */
 export function usableProgress(row: WatchRecord): Progress | undefined {
-  if (reviewRequestsDamaged(row)) return undefined;
+  if (reviewRequestsDamaged(row) || actionsRunDamaged(row)) return undefined;
   if (isGithubThreadResolutionWatch(row))
     return "error" in savedThreadResolutionState(row)
       ? undefined
@@ -1459,6 +1635,12 @@ function publicMatch(
       batch,
       delivery === "keep" ? "history" : "pending",
     );
+  if (source.kind === "githubActionsRun")
+    return savedActionsRunBatch(
+      definition,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
   const { id, count, matchedAtMs } = batch;
   const facts =
     typeof id === "string" &&
@@ -1474,6 +1656,7 @@ function publicMatch(
     issue?: unknown;
     issueComments?: unknown;
     reviewRequests?: unknown;
+    actionsRun?: unknown;
   };
   if (
     foreign.reviews !== undefined ||
@@ -1482,7 +1665,8 @@ function publicMatch(
     foreign.prComments !== undefined ||
     foreign.issue !== undefined ||
     foreign.issueComments !== undefined ||
-    foreign.reviewRequests !== undefined
+    foreign.reviewRequests !== undefined ||
+    foreign.actionsRun !== undefined
   )
     return;
   const ref: unknown = batch.pullRequest;
@@ -1517,6 +1701,7 @@ function publicProgress(
   if (isGithubIssueWatch(row)) return publicIssueProgress(row);
   if (isGithubIssueCommentWatch(row)) return publicIssueCommentProgress(row);
   if (isGithubReviewRequestWatch(row)) return publicReviewRequestProgress(row);
+  if (isGithubActionsRunWatch(row)) return publicActionsRunProgress(row);
   const { definition, progress } = row;
   const lastMatch =
     progress.lastMatch && publicMatch(definition, progress.lastMatch, "drop");
@@ -1544,7 +1729,9 @@ function summaryOf(row: WatchRecord): WatchSummary {
     source.kind === "githubIssueComment" ||
     source.kind === "githubReviewRequest"
       ? publicThreadReplySettings(definition)
-      : definition;
+      : source.kind === "githubActionsRun"
+        ? publicActionsRunSettings(definition)
+        : definition;
   return {
     id,
     sessionId,
@@ -1583,12 +1770,15 @@ function summaryOf(row: WatchRecord): WatchSummary {
                       : source.kind === "githubReviewRequest"
                         ? // Its repository alone, never its recipient.
                           publicReviewRequestLocator(source)
-                        : // A pull request state or review Watch: its pull request.
-                          {
-                            kind: source.kind,
-                            repo: source.repo,
-                            number: source.number,
-                          },
+                        : source.kind === "githubActionsRun"
+                          ? // Its repository and run ID, never its pins.
+                            publicActionsRunSource(source)
+                          : // A pull request state or review Watch: its pull request.
+                            {
+                              kind: source.kind,
+                              repo: source.repo,
+                              number: source.number,
+                            },
     frequency,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     ...publicProgress(row),
@@ -1620,7 +1810,8 @@ function detail(id: string): WatchDetail | null {
     const stored =
       row.definition.source.kind === "githubIssueState" ||
       row.definition.source.kind === "githubIssueComment" ||
-      row.definition.source.kind === "githubReviewRequest"
+      row.definition.source.kind === "githubReviewRequest" ||
+      row.definition.source.kind === "githubActionsRun"
         ? parsed(entry.entry_json)
         : { value: JSON.parse(entry.entry_json) as unknown };
     const match =
@@ -1663,7 +1854,12 @@ function detail(id: string): WatchDetail | null {
                     ...publicThreadReplySettings(definition),
                     source: publicReviewRequestSource(definition.source),
                   }
-                : { ...definition, prompt: definition.reaction.prompt };
+                : definition.source.kind === "githubActionsRun"
+                  ? {
+                      ...publicActionsRunSettings(definition),
+                      source: publicActionsRunSource(definition.source),
+                    }
+                  : { ...definition, prompt: definition.reaction.prompt };
   return {
     id,
     version: row.version,

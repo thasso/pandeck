@@ -1843,6 +1843,145 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("states an Actions run completion only from a valid origin, linking the run page, else a neutral Watch row in every label and the expanded row", () => {
+    const actionsRun = {
+      kind: "githubActionsRun" as const,
+      repo: "acme/web",
+      runId: 51_288_089_270,
+      attempt: 2,
+      conclusion: "timed_out" as const,
+      current: true,
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Release build",
+      count: 1,
+      actionsRun,
+    };
+    const prompt = "Report the outcome.";
+    const open = (fields: Record<string, unknown>) => {
+      act(() => root.unmount());
+      ({ container, root } = mount());
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: prompt }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      const toggle = container.querySelector<HTMLElement>(
+        "[data-activity-toggle]",
+      )!;
+      const collapsed = {
+        label: toggle.getAttribute("aria-label"),
+        title: container.querySelector("span[title]")?.getAttribute("title"),
+      };
+      act(() => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      const panel = container.querySelector("div.border-l")!;
+      return {
+        ...collapsed,
+        heading: panel.querySelector("p")?.textContent,
+        text: panel.textContent,
+        links: [...panel.querySelectorAll("a[href]")].map((link) => [
+          link.getAttribute("href"),
+          link.textContent,
+        ]),
+      };
+    };
+    const badge = (fields: Record<string, unknown>) => {
+      act(() => root.unmount());
+      ({ container, root } = mount());
+      render({
+        id: "watch-reply",
+        role: "assistant",
+        blocks: [{ kind: "text", text: "Done." }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      return [...container.querySelectorAll("[title]")]
+        .map((node) => node.getAttribute("title"))
+        .filter((title) => title?.includes("Release build"));
+    };
+
+    const shown = open({});
+    expect(shown.label).toBe(
+      `GitHub Actions run Watch: Release build: ${prompt}`,
+    );
+    expect(shown.title).toBe("GitHub Actions run Watch: Release build");
+    expect(shown.heading).toBe("GitHub Actions run Watch: Release build");
+    expect(shown.text).toContain("Run finished");
+    expect(shown.text).toContain(prompt);
+    expect(shown.links).toEqual([
+      [
+        "https://github.com/acme/web/actions/runs/51288089270",
+        "acme/web run 51288089270 Timed out, attempt 2 (finished when the Watch started)",
+      ],
+    ]);
+    expect(
+      open({ actionsRun: { ...actionsRun, attempt: 1, current: false } }).links,
+    ).toEqual([
+      [
+        "https://github.com/acme/web/actions/runs/51288089270",
+        "acme/web run 51288089270 Timed out",
+      ],
+    ]);
+    expect(badge({})).toEqual(["GitHub Actions run Watch: Release build"]);
+
+    for (const fields of [
+      { count: 2 },
+      { count: 0 },
+      { count: "1" },
+      { count: undefined },
+      { actionsRun: null },
+      { actionsRun: [] },
+      { actionsRun: { ...actionsRun, attempt: 0 } },
+      { actionsRun: { ...actionsRun, conclusion: "in_progress" } },
+      { actionsRun: { ...actionsRun, runId: "51288089270" } },
+      { actionsRun: { ...actionsRun, repo: "https://untrusted.test/x" } },
+      { actionsRun: { ...actionsRun, url: "https://x.test" } },
+      { actionsRun: { ...actionsRun, current: undefined } },
+      { actionsRun: { ...actionsRun, kind: "githubIssueState" } },
+      {
+        issue: {
+          kind: "githubIssueState",
+          repo: "acme/web",
+          number: 26_242,
+          event: "closed",
+          current: false,
+        },
+      },
+      {
+        reviewRequests: {
+          kind: "githubReviewRequest",
+          repo: "acme/web",
+          recipient: "me",
+          numbers: [2],
+          current: false,
+        },
+      },
+      { issueComments: [] },
+      { replies: [] },
+    ]) {
+      const neutral = open(fields);
+      expect([fields, neutral.label, neutral.title, neutral.heading]).toEqual([
+        fields,
+        `Watch: Release build: ${prompt}`,
+        "Watch: Release build",
+        "Watch: Release build",
+      ]);
+      expect([fields, neutral.text]).toEqual([
+        fields,
+        `Watch: Release build${prompt}`,
+      ]);
+      expect([fields, neutral.links]).toEqual([fields, []]);
+      expect([fields, badge(fields)]).toEqual([
+        fields,
+        ["Watch: Release build"],
+      ]);
+    }
+  });
+
   it("labels a GitHub issue comment Watch turn with its count and links each comment on the issue page", () => {
     const ref = (commentId: number, createdAtMs: number) =>
       ({

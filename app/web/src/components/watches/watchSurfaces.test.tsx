@@ -287,6 +287,27 @@ const requestMatch = {
 };
 const pullHref = (n: number) => `https://github.com/acme/web/pull/${n}`;
 
+const runSource = {
+  kind: "githubActionsRun",
+  repo: "acme/web",
+  runId: 51288089270,
+} as const;
+const runRef = {
+  kind: "githubActionsRun",
+  repo: "acme/web",
+  runId: 51288089270,
+  attempt: 1,
+  conclusion: "failure",
+  current: false,
+} as const;
+const runMatch = {
+  id: "run-batch",
+  count: 1,
+  matchedAtMs: 42,
+  actionsRun: runRef,
+};
+const runHref = "https://github.com/acme/web/actions/runs/51288089270";
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -751,6 +772,65 @@ describe("the Watches page", () => {
         }),
       ]);
       expect(container.querySelector('a[href*="/pull/"]')).toBeNull();
+    }
+  });
+
+  it("identifies an Actions run Watch and links the run page with its conclusion, a rerun's attempt and an already finished run", () => {
+    renderPage([
+      summary({ id: "w1", source: runSource, lastMatch: runMatch }),
+      summary({
+        id: "w2",
+        source: runSource,
+        lastMatch: {
+          ...runMatch,
+          actionsRun: { ...runRef, attempt: 3, conclusion: "success" },
+        },
+      }),
+      summary({
+        id: "w3",
+        source: runSource,
+        lastMatch: {
+          ...runMatch,
+          actionsRun: { ...runRef, conclusion: "unavailable", current: true },
+        },
+      }),
+    ]);
+    expect(text()).toContain("Actions run 51288089270 in acme/web");
+    expect(
+      [...container.querySelectorAll(`a[href="${runHref}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toEqual([
+      "Failed",
+      "Succeeded, attempt 3",
+      "Finished with no conclusion (finished when the Watch started)",
+    ]);
+  });
+
+  it("drops a malformed, miscounted or mixed run match instead of linking it", () => {
+    for (const lastMatch of [
+      { ...runMatch, count: 2 },
+      { ...runMatch, actionsRun: { ...runRef, attempt: 0 } },
+      { ...runMatch, actionsRun: { ...runRef, conclusion: "in_progress" } },
+      { ...runMatch, actionsRun: { ...runRef, runId: "51288089270" } },
+      { ...runMatch, actionsRun: { ...runRef, repo: "acme" } },
+      {
+        ...runMatch,
+        actionsRun: { ...runRef, url: "https://untrusted.test" },
+      },
+      { ...runMatch, issue: issueRef },
+      { ...runMatch, reviewRequests: requestRef([2]) },
+      { ...runMatch, actionsRun: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: runSource,
+          lastMatch: lastMatch as unknown as typeof runMatch,
+        }),
+      ]);
+      expect(container.querySelector('a[href*="/actions/runs/"]')).toBeNull();
+      expect(text()).not.toContain("Failed");
     }
   });
 
@@ -1566,6 +1646,51 @@ describe("a Watch's detail", () => {
     expect(
       container.querySelector('a[href="https://github.com/acme/web"]'),
     ).toBeNull();
+  });
+
+  it("shows an Actions run Watch's run, outcome, start and rules with its history, offering Once only", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: runSource }),
+      detail: ready(
+        detailOf("w1", {
+          source: runSource,
+          history: [
+            {
+              ...runMatch,
+              actionsRun: { ...runRef, attempt: 2, current: true },
+            },
+          ],
+        }),
+      ),
+    });
+    expect(text()).toContain("Actions run");
+    expect(text()).toContain("Outcome");
+    expect(text()).toContain("Finished, whatever the conclusion");
+    expect(text()).toContain(
+      "Including a run already finished when the Watch was created",
+    );
+    expect(text()).toContain("The run and starting point");
+    expect(text()).toContain("latest attempt counts");
+    expect(
+      [...container.querySelectorAll(`a[href="${runHref}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toEqual([
+      "acme/web run 51288089270",
+      "Failed, attempt 2 (finished when the Watch started)",
+    ]);
+    const frequency = container.querySelector<HTMLSelectElement>(
+      'select[id$="-frequency"]',
+    );
+    expect(
+      frequency && [...frequency.options].map((option) => option.value),
+    ).toEqual(["once"]);
+    renderDetail({
+      watch: summary({ id: "w1", source: { ...runSource, runId: 0 } }),
+      detail: ready(detailOf("w1", { source: { ...runSource, runId: 0 } })),
+    });
+    expect(text()).toContain("Unreadable saved locator");
+    expect(container.querySelector('a[href*="/actions/runs/"]')).toBeNull();
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {

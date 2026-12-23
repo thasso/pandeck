@@ -519,6 +519,8 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
   ],
   ["branches.get", { method: "GET", path: `${repo}/branches/${BRANCH}` }],
   ["actions.run", { method: "GET", path: `${repo}/actions/runs/9002` }],
+  // The Watch's run read: the largest run ID it sends, twelve digits.
+  ["actions.run", { method: "GET", path: `${repo}/actions/runs/999999999999` }],
   ["actions.job", { method: "GET", path: `${repo}/actions/jobs/9003` }],
   [
     "actions.rerun",
@@ -1431,6 +1433,10 @@ const NEAR_MISSES: [string, Request][] = [
     { method: "POST", path: `${repo}/branches/main/rename`, body: {} },
   ],
   ["non-numeric run", { method: "GET", path: `${repo}/actions/runs/x` }],
+  [
+    "thirteen-digit run",
+    { method: "GET", path: `${repo}/actions/runs/1000000000000` },
+  ],
   [
     "run with a query",
     {

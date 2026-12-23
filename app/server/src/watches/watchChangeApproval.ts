@@ -16,6 +16,7 @@ import {
   isGithubIssueCommentWatch,
   isGithubIssueWatch,
   isGithubReviewRequestWatch,
+  isGithubActionsRunWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
   isGithubSourceWatch,
@@ -24,6 +25,8 @@ import {
   isJiraWatch,
   isSlackWatch,
   reviewRequestsDamaged,
+  actionsRunDamaged,
+  actionsRunTargetAgrees,
   usableProgress,
   watchStore,
   type WatchDefinition,
@@ -38,7 +41,11 @@ import {
 } from "../pendingApprovals.ts";
 import { SlackWatchError } from "../slackWatchRead.ts";
 import { publishWatchRowsNow } from "../stateTopics.ts";
-import { agentWatchTarget, watchAgentCaller } from "./watchAgentAuthority.ts";
+import {
+  agentWatchTarget,
+  assertAgentWatch,
+  watchAgentCaller,
+} from "./watchAgentAuthority.ts";
 import {
   changeWatch,
   editedWatchDefinition,
@@ -79,6 +86,11 @@ import {
   publicReviewRequestSource,
   savedReviewRequestState,
 } from "./watchGithubReviewRequests.ts";
+import {
+  publicActionsRunSettings,
+  publicActionsRunSource,
+  savedActionsRunState,
+} from "./watchGithubActionsRun.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -109,8 +121,8 @@ function snapshot(
   now = Date.now(),
 ): WatchChangeSnapshot {
   // A review discussion, discussion resolution, pull request comment, issue,
-  // issue comment or review request Watch's card shows only rebuilt
-  // scalars: a damaged restore never puts a
+  // issue comment, review request or Actions run Watch's card shows only
+  // rebuilt scalars: a damaged restore never puts a
   // stored object, pin or foreign key on it. A comment Watch's username is
   // the one entered, never the account ID it was resolved to.
   const { name, source, prompt, frequency, expiresAtMs } =
@@ -144,7 +156,12 @@ function snapshot(
                     ...publicThreadReplySettings(definition),
                     source: publicReviewRequestSource(definition.source),
                   }
-                : { ...definition, prompt: definition.reaction.prompt };
+                : definition.source.kind === "githubActionsRun"
+                  ? {
+                      ...publicActionsRunSettings(definition),
+                      source: publicActionsRunSource(definition.source),
+                    }
+                  : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
   // A damaged discussion resolution, pull request comment, issue or issue
   // comment Watch owes nothing it could deliver.
@@ -193,13 +210,7 @@ export async function proposeWatchChange(
   const row = operation === "create" ? undefined : liveWatch(input.id);
   const targetId =
     input.operation === "create" ? input.command.sessionId : row!.sessionId;
-  if (row) {
-    try {
-      agentWatchTarget(caller, row.sessionId);
-    } catch {
-      throw new Error("Watch not found.");
-    }
-  }
+  if (row) assertAgentWatch(caller, row);
   const target = targetSnapshot(
     agentWatchTarget(caller, targetId, prompts(operation)),
   );
@@ -238,7 +249,9 @@ export async function proposeWatchChange(
           isGithubIssueWatch(stored) ||
           isGithubIssueCommentWatch(stored) ||
           isGithubReviewRequestWatch(stored) ||
-          reviewRequestsDamaged(stored)))
+          reviewRequestsDamaged(stored) ||
+          isGithubActionsRunWatch(stored) ||
+          actionsRunDamaged(stored)))
     )
       assertUsableWatch(operation, stored);
     if (input.operation === "update") {
@@ -258,12 +271,13 @@ export async function proposeWatchChange(
     context = {
       generation: stored.generation,
       version: stored.version,
-      // A review request Watch's edit or resume card is bound to the whole
-      // definition it was proposed against, validated above and kept on the
-      // server: its source, pin, account and settings are never shown on the
-      // card. A pause or removal needs none of it, so a damaged definition is
-      // never copied into its approval.
-      ...(isGithubReviewRequestWatch(stored) &&
+      // A review request or Actions run Watch's edit or resume card is
+      // bound to the whole definition it was proposed against, validated
+      // above and kept on the server: its source, pins, account and settings
+      // are never shown on the card. A pause or removal needs none of it, so
+      // a damaged definition is never copied into its approval.
+      ...((isGithubReviewRequestWatch(stored) ||
+        isGithubActionsRunWatch(stored)) &&
       (operation === "update" || operation === "resume")
         ? { reviewedDefinition: stored.definition }
         : {}),
@@ -316,7 +330,9 @@ function assertTarget(
  * proves only the account: neither a username nor the issue is read again.
  * So is a review request Watch, whose resume reads no pull request or team,
  * and any record carrying review request evidence that isn't exactly what
- * that kind writes (`reviewRequestsDamaged`), whatever its kind.
+ * that kind writes (`reviewRequestsDamaged`), whatever its kind. An Actions
+ * run Watch is held the same way: its resume reads no run, and its evidence
+ * on any kind (`actionsRunDamaged`) refuses an edit or resume.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
@@ -342,8 +358,11 @@ function assertUsableWatch(
     (isGithubReviewRequestWatch(row) &&
       (operation === "update" || operation === "resume") &&
       "error" in savedReviewRequestState(row)) ||
+    (isGithubActionsRunWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedActionsRunState(row)) ||
     ((operation === "update" || operation === "resume") &&
-      reviewRequestsDamaged(row))
+      (reviewRequestsDamaged(row) || actionsRunDamaged(row)))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -354,6 +373,9 @@ function assertReviewedWatch(
 ) {
   if (!body.watchId) throw new Error("Missing reviewed Watch.");
   const row = liveWatch(body.watchId);
+  // An Actions run Watch whose binding stopped agreeing with its row is no
+  // longer one any agent may manage, whatever its card reviewed.
+  if (!actionsRunTargetAgrees(row)) throw new Error("Watch not found.");
   if (
     row.sessionId !== body.target.sessionId ||
     row.generation !== context.generation ||
@@ -368,12 +390,15 @@ function assertReviewedWatch(
     throw new Error(
       "This Watch changed after the proposal. Ask for the change again.",
     );
-  // A review request Watch's edit or resume needs the very definition its
-  // card was proposed against, however it got replaced: a missing binding
-  // never falls back to the stored one. A pause or removal stays safe.
+  // A review request or Actions run Watch's edit or resume needs the very
+  // definition its card was proposed against, however it got replaced: a
+  // missing binding never falls back to the stored one. A pause or removal
+  // stays safe.
   if (
     (isGithubReviewRequestWatch(row) ||
-      body.settings.source.kind === "githubReviewRequest") &&
+      isGithubActionsRunWatch(row) ||
+      body.settings.source.kind === "githubReviewRequest" ||
+      body.settings.source.kind === "githubActionsRun") &&
     (body.operation === "update" || body.operation === "resume") &&
     !isDeepStrictEqual(context.reviewedDefinition, row.definition)
   )
@@ -481,10 +506,17 @@ type AuthorizedRecord = {
   readonly context: Record<string, unknown>;
 };
 
+/** The sources whose changes run only the record as it was authorized. */
+const PINNED_SOURCES: ReadonlySet<string> = new Set([
+  "githubReviewRequest",
+  "githubActionsRun",
+]);
+
 /**
- * Whether any card in play, or the Watch it names, is a review request
- * one: the card handed to execution, the record as authorized, or the
- * stored Watch. A replaced card can't take its run out of the check.
+ * Whether any card in play, or the Watch it names, is a review request or
+ * Actions run one: the card handed to execution, the record as authorized,
+ * the live record, or the stored Watch. A replaced card can't take its run
+ * out of the check, whichever kind it now names.
  */
 function reviewRequestChange(cards: Array<ApprovalCard | undefined>): boolean {
   return cards.some((card) => {
@@ -492,9 +524,10 @@ function reviewRequestChange(cards: Array<ApprovalCard | undefined>): boolean {
     if (body?.kind !== "watchChange") return false;
     const row = body.watchId ? watchStore.get(body.watchId) : undefined;
     return (
-      body.settings.source.kind === "githubReviewRequest" ||
-      body.before?.source.kind === "githubReviewRequest" ||
-      (!!row && isGithubReviewRequestWatch(row))
+      PINNED_SOURCES.has(body.settings.source.kind) ||
+      (!!body.before && PINNED_SOURCES.has(body.before.source.kind)) ||
+      (!!row &&
+        (isGithubReviewRequestWatch(row) || isGithubActionsRunWatch(row)))
     );
   });
 }
@@ -536,21 +569,26 @@ async function executeWatchChange(
   // A review request change runs only the record as it was authorized,
   // before its executing card was broadcast: the card handed here, and the
   // stored record at every guard, must still be that one.
-  const pinned = reviewRequestChange([card, authorized?.card]);
+  const pinned = reviewRequestChange([
+    card,
+    authorized?.card,
+    approvalForId(card.id),
+  ]);
   const changed = () =>
     new Error("This Watch approval changed. Ask for the change again.");
   if (pinned && (!authorized || !sameExecution(authorized, card, context)))
     throw changed();
   const trusted = pinned ? authorized : undefined;
   const { operation, settings } = body;
-  // An issue, issue comment or review request Watch's resume, like a create,
-  // runs only while its card is still the executing one: rechecked at every
-  // send of its account proof too.
+  // An issue, issue comment, review request or Actions run Watch's resume,
+  // like a create, runs only while its card is still the executing one:
+  // rechecked at every send of its account proof too.
   const issueResume =
     operation === "resume" &&
     (settings.source.kind === "githubIssueState" ||
       settings.source.kind === "githubIssueComment" ||
-      settings.source.kind === "githubReviewRequest");
+      settings.source.kind === "githubReviewRequest" ||
+      settings.source.kind === "githubActionsRun");
   const assertAllowed = () => {
     assertAuthorized();
     if (
@@ -584,6 +622,9 @@ async function executeWatchChange(
         : !isDeepStrictEqual(binding.source, source))
     )
       throw new Error("Missing reviewed Watch connection.");
+    // An Actions run card names Once or nothing: never run it otherwise.
+    if (source.kind === "githubActionsRun" && settings.frequency !== "once")
+      throw new Error("Invalid Watch approval.");
     const common = {
       kind: "create" as const,
       sessionId: body.target.sessionId,
@@ -655,35 +696,45 @@ async function executeWatchChange(
                       event: source.event,
                       start: source.start.kind,
                     }
-                  : source.kind === "githubReviewRequest"
+                  : source.kind === "githubActionsRun"
                     ? {
                         ...common,
+                        // Always Once: the reviewed card says so, and the
+                        // create refuses anything else.
+                        frequency: "once" as const,
                         source: source.kind,
                         repo: source.repo,
-                        recipient: source.recipient,
-                        start: source.start.kind,
+                        runId: source.runId,
                       }
-                    : source.kind === "slackThreadReply"
+                    : source.kind === "githubReviewRequest"
                       ? {
                           ...common,
                           source: source.kind,
-                          channelId: source.channelId,
-                          threadTs: source.threadTs,
-                          ...(source.actorUserId
-                            ? { actorUserId: source.actorUserId }
-                            : {}),
+                          repo: source.repo,
+                          recipient: source.recipient,
                           start: source.start.kind,
                         }
-                      : {
-                          ...common,
-                          issueKey: source.issueKey,
-                          ...(source.authorAccountId
-                            ? { authorAccountId: source.authorAccountId }
-                            : {}),
-                          ...(source.start.kind === "afterComment"
-                            ? { afterCommentId: source.start.commentId }
-                            : {}),
-                        },
+                      : source.kind === "slackThreadReply"
+                        ? {
+                            ...common,
+                            source: source.kind,
+                            channelId: source.channelId,
+                            threadTs: source.threadTs,
+                            ...(source.actorUserId
+                              ? { actorUserId: source.actorUserId }
+                              : {}),
+                            start: source.start.kind,
+                          }
+                        : {
+                            ...common,
+                            issueKey: source.issueKey,
+                            ...(source.authorAccountId
+                              ? { authorAccountId: source.authorAccountId }
+                              : {}),
+                            ...(source.start.kind === "afterComment"
+                              ? { afterCommentId: source.start.commentId }
+                              : {}),
+                          },
       assertAllowed,
       binding,
     );

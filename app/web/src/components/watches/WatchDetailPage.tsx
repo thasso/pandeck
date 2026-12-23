@@ -1,6 +1,8 @@
 import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 import { Eye, Pause, Play, Trash2 } from "lucide-react";
 import {
+  githubActionsRunHref,
+  githubActionsRunLocator,
   githubCommitHref,
   githubIssueHref,
   githubPullRequestHref,
@@ -23,6 +25,7 @@ import {
 import { sessionPath } from "../../lib/sessionRoutes.ts";
 import {
   formatWatchTime,
+  GITHUB_ACTIONS_RUN_RULES,
   GITHUB_CI_EVENT_LABEL,
   GITHUB_COMMENT_AUTHORS_HELP,
   GITHUB_ISSUE_COMMENT_RULES,
@@ -215,6 +218,7 @@ export function WatchDetailPage({
   const issue = locator.kind === "githubIssueState";
   const issueComments = locator.kind === "githubIssueComment";
   const requests = locator.kind === "githubReviewRequest";
+  const run = locator.kind === "githubActionsRun";
   // A review request Watch names a repository, not one page to link; its
   // matches link each pull request.
   const sourceHref =
@@ -249,7 +253,9 @@ export function WatchDetailPage({
                   ? githubPullRequestHref(locator.repo, locator.number)
                   : locator.kind === "slackThreadReply"
                     ? slackThreadHref(locator.channelId, locator.threadTs)
-                    : jiraIssueHref(locator.site, locator.issueKey);
+                    : locator.kind === "githubActionsRun"
+                      ? githubActionsRunHref(locator.repo, locator.runId)
+                      : jiraIssueHref(locator.site, locator.issueKey);
   const sourceTitle =
     locator.kind === "githubReviewRequest"
       ? locator.repo || "Unreadable saved repository"
@@ -274,7 +280,11 @@ export function WatchDetailPage({
                   ? githubWatchLocator(locator)
                   : locator.kind === "slackThreadReply"
                     ? `${locator.channelId} / ${locator.threadTs}`
-                    : locator.issueKey;
+                    : locator.kind === "githubActionsRun"
+                      ? githubActionsRunLocator(locator)
+                        ? `${locator.repo} run ${locator.runId}`
+                        : "Unreadable saved locator"
+                      : locator.issueKey;
   // A comment Watch's filter and username come from its loaded detail only,
   // never from the summary.
   const actor =
@@ -298,10 +308,12 @@ export function WatchDetailPage({
                     : source?.kind === "slackThreadReply"
                       ? (source.actorUserId ??
                         "Anyone except the connected Slack account")
-                      : source
-                        ? (source.authorAccountId ??
-                          "Anyone except the connected Jira account")
-                        : "…";
+                      : source?.kind === "githubActionsRun"
+                        ? "Finished, whatever the conclusion"
+                        : source
+                          ? (source.authorAccountId ??
+                            "Anyone except the connected Jira account")
+                          : "…";
   const starts =
     source?.kind === "githubReviewRequest"
       ? "Including requests already pending when the Watch was created"
@@ -330,11 +342,13 @@ export function WatchDetailPage({
                       ? source.start.kind === "afterRoot"
                         ? "After the thread root, including existing replies"
                         : "With replies after it was created"
-                      : source
-                        ? source.start.kind === "afterComment"
-                          ? `After comment #${source.start.commentId}`
-                          : "With comments after it was created"
-                        : "…";
+                      : source?.kind === "githubActionsRun"
+                        ? "Including a run already finished when the Watch was created"
+                        : source
+                          ? source.start.kind === "afterComment"
+                            ? `After comment #${source.start.commentId}`
+                            : "With comments after it was created"
+                          : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -530,9 +544,11 @@ export function WatchDetailPage({
                       <NativeSelectOption value="once">
                         {WATCH_FREQUENCY_LABEL.once}
                       </NativeSelectOption>
-                      <NativeSelectOption value="continuous">
-                        {WATCH_FREQUENCY_LABEL.continuous}
-                      </NativeSelectOption>
+                      {run ? null : (
+                        <NativeSelectOption value="continuous">
+                          {WATCH_FREQUENCY_LABEL.continuous}
+                        </NativeSelectOption>
+                      )}
                     </NativeSelect>
                   </Field>
                   <Field className="min-w-0">
@@ -634,7 +650,9 @@ export function WatchDetailPage({
                             ? "Pull request"
                             : slack
                               ? "Slack thread"
-                              : "Jira issue"}
+                              : run
+                                ? "Actions run"
+                                : "Jira issue"}
                 </dt>
                 <dd className={ci ? "break-all font-mono" : "break-words"}>
                   {sourceHref ? (
@@ -667,7 +685,9 @@ export function WatchDetailPage({
                               ? "Event"
                               : slack
                                 ? "Slack user"
-                                : "Author"}
+                                : run
+                                  ? "Outcome"
+                                  : "Author"}
                 </dt>
                 <dd className="break-all">{actor}</dd>
               </div>
@@ -693,7 +713,9 @@ export function WatchDetailPage({
                             ? "The pull request, event and starting point"
                             : slack
                               ? "The thread, user filter and starting point"
-                              : "The issue, author and starting point"}{" "}
+                              : run
+                                ? "The run and starting point"
+                                : "The issue, author and starting point"}{" "}
               can&apos;t be changed. To watch something else, add a new Watch
               from the session.
             </p>
@@ -751,6 +773,10 @@ export function WatchDetailPage({
                   ? `${GITHUB_COMMENT_AUTHORS_HELP[source.authors]} `
                   : ""}
                 {GITHUB_PULL_REQUEST_COMMENT_RULES}
+              </p>
+            ) : run ? (
+              <p className="text-xs text-muted-foreground">
+                {GITHUB_ACTIONS_RUN_RULES}
               </p>
             ) : ci ? (
               <p className="text-xs text-muted-foreground">

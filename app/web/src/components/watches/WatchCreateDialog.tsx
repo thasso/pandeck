@@ -31,6 +31,7 @@ import {
   GITHUB_REVIEW_REQUEST_RECIPIENT_HELP,
   GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL,
   GITHUB_REVIEW_REQUEST_RULES,
+  GITHUB_ACTIONS_RUN_RULES,
   GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
@@ -38,6 +39,7 @@ import {
   githubIssueWatchFields,
   githubPullRequestCommentWatchFields,
   githubReviewRequestWatchFields,
+  githubActionsRunWatchFields,
   githubReviewWatchFields,
   GITHUB_THREAD_REPLY_RULES,
   GITHUB_THREAD_RESOLUTION_RULES,
@@ -54,6 +56,7 @@ import {
   type GithubIssueWatchDraft,
   type GithubPullRequestCommentWatchDraft,
   type GithubReviewRequestWatchDraft,
+  type GithubActionsRunWatchDraft,
   type GithubReviewWatchDraft,
   type GithubThreadReplyWatchDraft,
   type GithubThreadResolutionWatchDraft,
@@ -108,7 +111,8 @@ type SourceKind =
   | "comments"
   | "issue"
   | "issueComments"
-  | "requests";
+  | "requests"
+  | "run";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
@@ -116,6 +120,7 @@ type ReviewField = "repo" | "number";
 type CommentField = "repo" | "number" | "authors" | "authorLogin";
 type IssueField = "repo" | "number" | "start";
 type RequestField = "repo" | "recipient";
+type RunField = "url" | "repo" | "runId";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
@@ -134,6 +139,7 @@ const SOURCE_FIELDS = {
   issue: [],
   issueComments: [],
   requests: [],
+  run: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -324,6 +330,21 @@ export function WatchCreateDialog({
     setRequests((draft) => ({ ...draft, ...change }));
     setRequestsError(undefined);
   };
+  // The run's link by default: the page GitHub shows is what users have.
+  const [run, setRun] = useState<GithubActionsRunWatchDraft>({
+    mode: "url",
+    url: "",
+    repo: "",
+    runId: "",
+  });
+  const [runError, setRunError] = useState<{
+    field: RunField;
+    error: string;
+  }>();
+  const editRun = (change: Partial<GithubActionsRunWatchDraft>) => {
+    setRun((draft) => ({ ...draft, ...change }));
+    setRunError(undefined);
+  };
   const editIssue = (change: Partial<GithubIssueWatchDraft>) => {
     setIssue((draft) => ({ ...draft, ...change }));
     setIssueError(undefined);
@@ -381,6 +402,18 @@ export function WatchCreateDialog({
       setRequestsError(undefined);
       setSentFor("requests");
       onCreate({ ...settings, ...fieldsRequests });
+      return;
+    }
+    if (source === "run") {
+      const fieldsRun = githubActionsRunWatchFields(run);
+      if ("error" in fieldsRun) {
+        setRunError(fieldsRun);
+        return;
+      }
+      setRunError(undefined);
+      setSentFor("run");
+      // Always Once, whatever the hidden Run field last held.
+      onCreate({ ...settings, ...fieldsRun });
       return;
     }
     if (source === "issueComments") {
@@ -595,6 +628,21 @@ export function WatchCreateDialog({
         {requestsError.error}
       </FieldError>
     ) : null;
+  const runInvalid = (name: RunField, help?: string) =>
+    runError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-run-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const runFieldError = (name: RunField) =>
+    runError?.field === name ? (
+      <FieldError id={`${id}-run-${name}-error`}>{runError.error}</FieldError>
+    ) : null;
   const issueInvalid = (name: IssueField, help?: string) =>
     issueError?.field === name
       ? {
@@ -678,7 +726,8 @@ export function WatchCreateDialog({
                         next === "comments" ||
                         next === "issue" ||
                         next === "issueComments" ||
-                        next === "requests"
+                        next === "requests" ||
+                        next === "run"
                         ? next
                         : "jira",
                     );
@@ -693,6 +742,7 @@ export function WatchCreateDialog({
                     setIssueError(undefined);
                     setIssueCommentsError(undefined);
                     setRequestsError(undefined);
+                    setRunError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -728,6 +778,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="requests">
                     GitHub review requests
+                  </NativeSelectOption>
+                  <NativeSelectOption value="run">
+                    GitHub Actions run finished
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -1097,6 +1150,89 @@ export function WatchCreateDialog({
                   </FieldDescription>
                   {requestsFieldError("recipient")}
                 </Field>
+              </Fragment>
+            ) : source === "run" ? (
+              <Fragment key="run">
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-run-mode`}>
+                    Name the run
+                  </FieldLabel>
+                  <NativeSelect
+                    id={`${id}-run-mode`}
+                    value={run.mode}
+                    onChange={(event) =>
+                      editRun({
+                        mode: event.target.value === "id" ? "id" : "url",
+                      })
+                    }
+                  >
+                    <NativeSelectOption value="url">
+                      By its link
+                    </NativeSelectOption>
+                    <NativeSelectOption value="id">
+                      By repository and run ID
+                    </NativeSelectOption>
+                  </NativeSelect>
+                </Field>
+                {/* No maxLength on the run fields: the browser would cut a
+                    paste to a valid prefix before validation sees all of it. */}
+                {run.mode === "url" ? (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-run-url`}>Run link</FieldLabel>
+                    <Input
+                      id={`${id}-run-url`}
+                      value={run.url}
+                      onChange={(event) => editRun({ url: event.target.value })}
+                      placeholder="https://github.com/octo-org/web/actions/runs/123456789"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...runInvalid("url", `${id}-run-help`)}
+                    />
+                    {runFieldError("url")}
+                  </Field>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field className="min-w-0">
+                      <FieldLabel htmlFor={`${id}-run-repo`}>
+                        Repository
+                      </FieldLabel>
+                      <Input
+                        id={`${id}-run-repo`}
+                        value={run.repo}
+                        onChange={(event) =>
+                          editRun({ repo: event.target.value })
+                        }
+                        placeholder="octo-org/web"
+                        required
+                        autoComplete="off"
+                        spellCheck={false}
+                        {...runInvalid("repo", `${id}-run-help`)}
+                      />
+                      {runFieldError("repo")}
+                    </Field>
+                    <Field className="min-w-0">
+                      <FieldLabel htmlFor={`${id}-run-id`}>Run ID</FieldLabel>
+                      <Input
+                        id={`${id}-run-id`}
+                        value={run.runId}
+                        onChange={(event) =>
+                          editRun({ runId: event.target.value })
+                        }
+                        placeholder="123456789"
+                        inputMode="numeric"
+                        required
+                        autoComplete="off"
+                        spellCheck={false}
+                        {...runInvalid("runId", `${id}-run-help`)}
+                      />
+                      {runFieldError("runId")}
+                    </Field>
+                  </div>
+                )}
+                <FieldDescription id={`${id}-run-help`}>
+                  One workflow run on GitHub.com. {GITHUB_ACTIONS_RUN_RULES}
+                </FieldDescription>
               </Fragment>
             ) : source === "issueComments" ? (
               <Fragment key="issueComments">
@@ -1659,6 +1795,9 @@ export function WatchCreateDialog({
             <Field className="min-w-0">
               <FieldLabel htmlFor={`${id}-frequency`}>Run</FieldLabel>
               <NativeSelect
+                // A run Watch offers Once only; remounting drops a
+                // Continuous choice made for another source.
+                key={source === "run" ? "run" : "any"}
                 id={`${id}-frequency`}
                 name="frequency"
                 defaultValue="once"
@@ -1666,11 +1805,17 @@ export function WatchCreateDialog({
                 <NativeSelectOption value="once">
                   {WATCH_FREQUENCY_LABEL.once}
                 </NativeSelectOption>
-                <NativeSelectOption value="continuous">
-                  {WATCH_FREQUENCY_LABEL.continuous}
-                </NativeSelectOption>
+                {source === "run" ? null : (
+                  <NativeSelectOption value="continuous">
+                    {WATCH_FREQUENCY_LABEL.continuous}
+                  </NativeSelectOption>
+                )}
               </NativeSelect>
-              {source === "review" ? (
+              {source === "run" ? (
+                <FieldDescription>
+                  Prompts once, when a check sees the run finished, then ends.
+                </FieldDescription>
+              ) : source === "review" ? (
                 <FieldDescription>
                   On the first match prompts once, for the earliest new review.
                   On new matches prompts once per check with every new review it

@@ -61,6 +61,10 @@ import {
   GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL,
   GITHUB_REVIEW_REQUEST_RULES,
   githubReviewRequestWatchFields,
+  GITHUB_ACTIONS_RUN_CONCLUSION_LABEL,
+  GITHUB_ACTIONS_RUN_RULES,
+  githubActionsRunConclusionLabel,
+  githubActionsRunWatchFields,
 } from "./watches.ts";
 
 function summary(
@@ -1131,6 +1135,182 @@ describe("githubReviewRequestWatchFields", () => {
         count: 1,
         threadResolution: {},
         reviewRequests,
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe("githubActionsRunWatchFields", () => {
+  const draft = {
+    mode: "url" as const,
+    url: "",
+    repo: "",
+    runId: "",
+  };
+
+  it("sends the trimmed link in link mode, or the trimmed repository and numeric run ID, always Once", () => {
+    expect(
+      githubActionsRunWatchFields({
+        ...draft,
+        url: " https://github.com/acme/web/actions/runs/51288089270 ",
+        repo: "ignored/repo",
+        runId: "1",
+      }),
+    ).toEqual({
+      source: "githubActionsRun",
+      frequency: "once",
+      url: "https://github.com/acme/web/actions/runs/51288089270",
+    });
+    expect(
+      githubActionsRunWatchFields({
+        ...draft,
+        mode: "id",
+        url: "https://github.com/ignored/repo/actions/runs/1",
+        repo: " acme/web ",
+        runId: " 51288089270 ",
+      }),
+    ).toEqual({
+      source: "githubActionsRun",
+      frequency: "once",
+      repo: "acme/web",
+      runId: 51288089270,
+    });
+  });
+
+  it("refuses each bad field in place", () => {
+    for (const url of [
+      "",
+      "https://github.com/acme/web/actions/runs/1/attempts/2",
+      "https://github.com/acme/web/actions/runs/1/job/2",
+      "https://github.com/acme/web/actions/runs/01",
+      "https://github.com/acme/web/actions/runs/1?x=1",
+      "http://github.com/acme/web/actions/runs/1",
+      "https://github.com/acme/web/pull/1",
+    ])
+      expect([url, githubActionsRunWatchFields({ ...draft, url })]).toEqual([
+        url,
+        { field: "url", error: expect.stringContaining("run link") },
+      ]);
+    for (const repo of ["", "acme", "https://github.com/acme/web"])
+      expect(
+        githubActionsRunWatchFields({ ...draft, mode: "id", repo, runId: "1" }),
+      ).toEqual({
+        field: "repo",
+        error: expect.stringContaining("owner/repo"),
+      });
+    for (const runId of ["", "0", "01", "1.5", "-1", "1000000000000", "abc"])
+      expect(
+        githubActionsRunWatchFields({
+          ...draft,
+          mode: "id",
+          repo: "acme/web",
+          runId,
+        }),
+      ).toEqual({ field: "runId", error: expect.stringContaining("digits") });
+  });
+
+  it("labels the source, every conclusion and the once-only rules with the immediate wake", () => {
+    const source = {
+      kind: "githubActionsRun",
+      repo: "acme/web",
+      runId: 51288089270,
+    } as const;
+    expect(watchSourceLabel(source)).toBe(
+      "Actions run 51288089270 in acme/web",
+    );
+    expect(watchSourceLabel({ ...source, repo: "", runId: 0 })).toBe(
+      "Actions run with an unreadable saved locator",
+    );
+    expect(GITHUB_ACTIONS_RUN_CONCLUSION_LABEL).toEqual({
+      success: "Succeeded",
+      failure: "Failed",
+      cancelled: "Cancelled",
+      timed_out: "Timed out",
+      action_required: "Action required",
+      neutral: "Neutral",
+      skipped: "Skipped",
+      stale: "Stale",
+      startup_failure: "Startup failure",
+      other: "Finished with another conclusion",
+      unavailable: "Finished with no conclusion",
+    });
+    expect(githubActionsRunConclusionLabel("failure")).toBe("Failed");
+    for (const value of ["SUCCESS", "in_progress", null, 1, "toString"])
+      expect(githubActionsRunConclusionLabel(value)).toBeUndefined();
+    for (const rule of [
+      "Prompts once",
+      "whatever its conclusion",
+      "already finished when the Watch is created wakes the session right away",
+      "five minutes",
+      "latest attempt counts",
+    ])
+      expect(GITHUB_ACTIONS_RUN_RULES).toContain(rule);
+  });
+
+  it("every sibling refuses a match carrying a run ref", () => {
+    const actionsRun = {
+      kind: "githubActionsRun",
+      repo: "acme/web",
+      runId: 51288089270,
+      attempt: 1,
+      conclusion: "failure",
+      current: false,
+    } as const;
+    const commentRef = {
+      kind: "githubIssueComment",
+      repo: "acme/web",
+      number: 7,
+      commentId: 9,
+      createdAtMs: 1_000,
+    } as const;
+    expect(
+      githubIssueCommentMatchRefs({
+        count: 1,
+        issueComments: [commentRef],
+        actionsRun,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubPullRequestCommentMatchRefs({
+        count: 1,
+        prComments: [{ ...commentRef, kind: "githubPullRequestComment" }],
+        actionsRun,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubIssueMatchRef({
+        count: 1,
+        issue: {
+          kind: "githubIssueState",
+          repo: "acme/web",
+          number: 7,
+          event: "closed",
+          current: false,
+        },
+        actionsRun,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({ count: 1, threadReplies: [], actionsRun }),
+    ).toBeUndefined();
+    expect(
+      githubThreadResolutionMatchRef({
+        count: 1,
+        threadResolution: {},
+        actionsRun,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubReviewRequestMatchRef({
+        count: 1,
+        reviewRequests: {
+          kind: "githubReviewRequest",
+          repo: "acme/web",
+          recipient: "me",
+          numbers: [2],
+          current: false,
+        },
+        actionsRun,
       }),
     ).toBeUndefined();
   });
