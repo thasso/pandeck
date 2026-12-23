@@ -281,13 +281,15 @@ gateway values or overrides. It holds what this box would use in local mode.
   mirror, which can still be empty.
 
 **The attempt.** A copy is eligible when the edge is supported, the copy is
-current, its user is the connected user and it has no `@profile`. Each mirror
-notification queues one attempt for an eligible identity that has none yet. When
-the attempt runs it checks again that the identity is unchanged and still
-eligible. If not, it is abandoned and sends nothing. Otherwise it sends
-`settings.write {mode: "initialize"}` with the seed (zero entries allowed),
-**fenced** to the identity: the link sends only while `writeFence()` names the
-same generation, namespace and user, and refuses as offline otherwise.
+current, its user is the connected user, it has no `@profile` and the box's
+first run is not `pending` ("First run" below). Each mirror notification, and
+first run leaving `pending`, queues one attempt for an eligible identity that
+has none yet. When the attempt runs it checks again that the identity is
+unchanged and still eligible. If not, it is abandoned and sends nothing.
+Otherwise it sends `settings.write {mode: "initialize"}` with the seed (zero
+entries allowed), **fenced** to the identity: the link sends only while
+`writeFence()` names the same generation, namespace and user, and refuses as
+offline otherwise.
 
 **Unreadable files (C10).** A box whose settings files can't be read does not
 initialize and shows nothing. It logs one line per identity, naming the file and
@@ -546,10 +548,17 @@ gateway-client version change.
 
 ### First run
 
-A gateway client starts with onboarding `complete` (`onboarding.md`), so this
-matters only for a box still in first run when it became one. Onboarding's
-first-run writers do nothing while active: naming the assistant, the memory
-opt-out, and pinning the assistant's model when its saved slot cannot run. The
+A fresh gateway client goes through first run like any fresh install
+(`onboarding.md`). Onboarding's first-run writers do nothing while active:
+naming the assistant, the memory opt-out, pinning the assistant's model when its
+saved slot cannot run, and turning the Claude SDK on for a signed-in gateway
+Claude account. Before activation (a fresh box's boot window, an uninitialized
+profile, an older edge) they write `app.json` as in local mode, which an
+initialized profile then outranks and an uninitialized one is seeded from. A box
+whose first run is `pending` does not initialize the profile: the seed waits
+until setup begins, so it carries the model, name and switches first run chose
+on the first account. Seeded at the first connect, the profile would become
+active without them and the writers above could no longer add them. The
 profile's values are the user's choice, and one box must not rewrite a shared
 slot for every box or create an override on its own. The pin skip is silent.
 When the gateway's assistant slot cannot run on this box, starting a fresh

@@ -5,9 +5,14 @@
  * is who its certificate names; every method acts on that client's leases and
  * its user's accounts only.
  *
- * - `client.hello {}` answers `{clientId, userId, forgejoInstance}`. From
- *   1.15 the instance is the canonical pinned HTTPS base URL, or null when
- *   the edge serves no Forgejo instance. Older edges omit it.
+ * - `client.hello {}` answers `{clientId, userId, forgejoInstance,
+ *   pageOrigin?}`. From 1.15 the instance is the canonical pinned HTTPS base
+ *   URL, or null when the edge serves no Forgejo instance. Older edges omit
+ *   it. `pageOrigin` is the gateway page's origin, where the user connects
+ *   their accounts and integrations, and `pageOffers` the integrations that
+ *   page offers ({@link PAGE_OFFERS}; unknown names are dropped): both absent
+ *   when the edge serves no page, and from an edge older than them. Optional
+ *   both ways, so they need no minor.
  * - `accounts.list {}` answers `{accounts}`: the user's Claude and Codex
  *   accounts, `{id, provider, name, enabled, needsLogin}`. From 1.17 they
  *   also carry `loginRunning`, including in `accounts.changed`.
@@ -765,9 +770,34 @@ export interface CompatSave {
   models?: { forRevision: number; list: CompatModel[] };
 }
 
+/**
+ * The integrations a gateway page can offer its users, as `client.hello`'s
+ * `pageOffers` names them: non-secret deployment switches, never a
+ * credential's state.
+ */
+export const PAGE_OFFERS = [
+  "github",
+  "jira",
+  "tempo",
+  "google",
+  "slack",
+  "forgejo",
+  "brave",
+  "context7",
+] as const;
+
+export type PageOffer = (typeof PAGE_OFFERS)[number];
+
 export interface ClientIdentity {
   clientId: string;
   userId: string;
+  /** The gateway page's origin; only an `http(s)` origin is kept. */
+  pageOrigin?: string;
+  /**
+   * What the gateway's page offers, known names only; absent from an edge
+   * that serves no page or predates the field.
+   */
+  pageOffers?: readonly PageOffer[];
 }
 
 export interface ClientGrant {
@@ -792,6 +822,23 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 export function encodeClientMessage(value: object): Payload {
   return { json: { ...value } };
+}
+
+/**
+ * An `http(s)` origin, or undefined: the page link is shown to the user, so
+ * anything else (another scheme, a path, credentials) is dropped, never an
+ * error, and an edge without one still connects.
+ */
+function webOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 512) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+    if (url.username || url.password) return undefined;
+    return url.origin === value ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function coderJsonOnly(payload: Payload): Record<string, unknown> | undefined {
@@ -1061,7 +1108,18 @@ export function decodeClientIdentity(payload: Payload): ClientIdentity {
     typeof answer.userId !== "string"
   )
     malformed("hello answer");
-  return { clientId: answer.clientId, userId: answer.userId };
+  const pageOrigin = webOrigin(answer.pageOrigin);
+  const pageOffers = Array.isArray(answer.pageOffers)
+    ? PAGE_OFFERS.filter((offer) =>
+        (answer.pageOffers as unknown[]).includes(offer),
+      )
+    : undefined;
+  return {
+    clientId: answer.clientId,
+    userId: answer.userId,
+    ...(pageOrigin ? { pageOrigin } : {}),
+    ...(pageOffers ? { pageOffers } : {}),
+  };
 }
 
 /** A named instance, explicitly no instance, or an absent/malformed hello field. */

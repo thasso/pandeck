@@ -8,6 +8,12 @@ import {
   GITHUB_CLASSIC_PAT_SCOPES,
   GITHUB_CLASSIC_PAT_URL,
 } from "@assistant/shared/settingsRegistry";
+import { setGatewayClientMode } from "../../gatewayStatus.ts";
+import {
+  installRemoteGatewayStatusPort,
+  type RemoteGatewayStatusPort,
+} from "../../remoteIntegrations.ts";
+import { GATEWAY_STATUS_WAIT_MS } from "./gatewaySetupStatus.ts";
 import { GitCommandError, type GitResult } from "../../gitExec.ts";
 import { developerSetupTools } from "./developerSetupTools.ts";
 
@@ -255,5 +261,89 @@ describe("github_pat_setup_link", () => {
       await assert.rejects(link(bad), /not a GitHub username/, String(bad));
     await link("a".repeat(39));
     await link("o");
+  });
+
+  test("without a username asks for one", async () => {
+    const result = await link(undefined);
+    assert.equal((result.details as { gateway: boolean }).gateway, false);
+  });
+
+  test("on a gateway client points to the gateway's page, never a token", async () => {
+    let origin: string | undefined;
+    setGatewayClientMode(() => origin);
+    const unknown = (await link(undefined)).details as {
+      gateway: boolean;
+      page: string | null;
+      gatewayPat: unknown;
+      note: string;
+    };
+    assert.equal(unknown.gateway, true);
+    assert.equal(unknown.page, null);
+    assert.match(unknown.note, /does not know/);
+    // No status port: the gateway's state is unavailable, never guessed.
+    assert.deepEqual(unknown.gatewayPat, {
+      state: "unavailable",
+      reason: "gateway_unavailable",
+    });
+    origin = "https://gateway.example";
+    const checks: boolean[] = [];
+    const uninstall = installRemoteGatewayStatusPort({
+      githubPat: (check) => {
+        checks.push(check);
+        return Promise.resolve({ state: "connected", login: "octo" });
+      },
+    } as RemoteGatewayStatusPort);
+    try {
+      const named = (await link("octo")).details as typeof unknown;
+      assert.equal(named.page, "https://gateway.example");
+      // The tool returns the gateway's own answer: the settings test cannot.
+      assert.deepEqual(named.gatewayPat, { state: "connected", login: "octo" });
+      assert.deepEqual(checks, [true]);
+      assert.match(named.note, /do not request github\.token/);
+      assert.match(named.note, /cannot confirm the gateway/);
+      assert.match(named.note, /github\.gatewayCoverage/);
+      assert.equal("url" in named, false);
+    } finally {
+      uninstall();
+    }
+  });
+
+  test("a gateway that offers no GitHub says so instead of a page link", async () => {
+    setGatewayClientMode(
+      () => "https://gateway.example",
+      () => ["jira"],
+    );
+    const answer = (await link(undefined)).details as {
+      offered: boolean;
+      note: string;
+    };
+    assert.equal(answer.offered, false);
+    assert.match(answer.note, /offers no GitHub/);
+    setGatewayClientMode(
+      () => "https://gateway.example",
+      () => ["github"],
+    );
+    const offered = (await link(undefined)).details as { page: string };
+    assert.equal(offered.page, "https://gateway.example");
+  });
+
+  test("a gateway that does not answer is unavailable, not a wait", async () => {
+    vi.useFakeTimers();
+    setGatewayClientMode(() => undefined);
+    const uninstall = installRemoteGatewayStatusPort({
+      githubPat: () => new Promise(() => {}),
+    } as unknown as RemoteGatewayStatusPort);
+    try {
+      const pending = link(undefined);
+      await vi.advanceTimersByTimeAsync(GATEWAY_STATUS_WAIT_MS);
+      const answer = (await pending).details as { gatewayPat: unknown };
+      assert.deepEqual(answer.gatewayPat, {
+        state: "unavailable",
+        reason: "gateway_unavailable",
+      });
+    } finally {
+      uninstall();
+      vi.useRealTimers();
+    }
   });
 });

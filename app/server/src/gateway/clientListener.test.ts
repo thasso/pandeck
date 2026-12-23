@@ -76,6 +76,7 @@ import {
   encodeSettingsWriteRequest,
   type ClientCompatAccount,
   type ClientLoginAccount,
+  type PageOffer,
 } from "./clientMethods.ts";
 import { encodeAtlassianCredential } from "../gatewayTools/atlassian.ts";
 import { createEdgeTools } from "../gatewayTools/index.ts";
@@ -209,7 +210,12 @@ afterAll(() => upstreams.close());
 async function gatewayWithClients(
   loginDrivers?: LoginDrivers,
   logs?: string[],
-  extra: { modelDeadlines?: ModelDeadlines; upstreams?: FakeUpstreams } = {},
+  extra: {
+    modelDeadlines?: ModelDeadlines;
+    upstreams?: FakeUpstreams;
+    approvalOrigin?: string;
+    pageOffers?: readonly PageOffer[];
+  } = {},
 ): Promise<RunningGateway> {
   const stateDir = await mkdtemp(join(DATA_DIR, "client-listener-"));
   const gateway = await startGateway({
@@ -219,7 +225,12 @@ async function gatewayWithClients(
     upstreams: (extra.upstreams ?? upstreams).overrides,
     now: () => clock,
     log: (line) => logs?.push(line),
-    clients: {},
+    clients: extra.approvalOrigin
+      ? {
+          approvalOrigin: extra.approvalOrigin,
+          ...(extra.pageOffers ? { pageOffers: extra.pageOffers } : {}),
+        }
+      : {},
   });
   open.push(gateway);
   stateDirs.set(gateway, stateDir);
@@ -406,6 +417,36 @@ function shortenHandshake(port: "model" | "client"): void {
     ),
   );
 }
+
+test("hello names the client, its user and, with a page, the page's origin", async () => {
+  const plain = await gatewayWithClients();
+  const bare = await dialClient(plain, await enroll(plain));
+  const answer = await bare.request(
+    CLIENT_METHODS.hello,
+    encodeClientMessage({}),
+  );
+  assert.deepEqual(Object.keys(answer.json as object).sort(), [
+    "clientId",
+    "forgejoInstance",
+    "userId",
+  ]);
+  const paged = await gatewayWithClients(undefined, undefined, {
+    approvalOrigin: "https://gateway.example/",
+    pageOffers: ["jira", "tempo"],
+  });
+  const identity = await enroll(paged);
+  const client = await dialClient(paged, identity);
+  assert.deepEqual(
+    (await client.request(CLIENT_METHODS.hello, encodeClientMessage({}))).json,
+    {
+      clientId: identity.clientId,
+      userId: "u1",
+      forgejoInstance: null,
+      pageOrigin: "https://gateway.example",
+      pageOffers: ["jira", "tempo"],
+    },
+  );
+});
 
 test("an enrollment code is used once, expires, and yields a certificate of the CA", async () => {
   const gateway = await gatewayWithClients();

@@ -223,6 +223,15 @@ const finishButton = () =>
   [...container!.querySelectorAll("button")].find(
     (button) => button.textContent === "Finish setup",
   );
+/** Finish setup, then its confirmation ("Skip the rest of setup?"). */
+const confirmFinish = async () => {
+  await act(async () => finishButton()!.click());
+  const buttons = [...document.querySelectorAll("button")].filter(
+    (button) => button.textContent === "Finish setup",
+  );
+  // The dialog's own confirm, after the header's button.
+  await act(async () => buttons.at(-1)!.click());
+};
 const topBar = () => container!.querySelector('[aria-label="Toggle theme"]');
 
 describe("guided setup", () => {
@@ -269,7 +278,7 @@ describe("guided setup", () => {
     const socket = await boot("/assistant", "setup");
     await act(async () => socket.receive(assistantSnapshot(["Done."])));
     await settle();
-    await act(async () => finishButton()!.click());
+    await confirmFinish();
     await settle();
     expect(finishRequests).toBe(1);
     // The broadcast, not the answer, ends setup on every client.
@@ -346,7 +355,7 @@ describe("guided setup", () => {
     expect(opens(socket)).toBe(before + 1);
   });
 
-  it("a failed finish says so on the header and keeps setup", async () => {
+  it("a failed finish says so in its dialog and keeps setup", async () => {
     finishAnswer = {
       status: 500,
       body: { error: "Setup could not finish: disk full" },
@@ -354,9 +363,9 @@ describe("guided setup", () => {
     const socket = await boot("/assistant", "setup");
     await act(async () => socket.receive(assistantSnapshot([])));
     await settle();
-    await act(async () => finishButton()!.click());
+    await confirmFinish();
     await settle();
-    expect(container!.textContent).toContain(
+    expect(document.body.textContent).toContain(
       "Setup could not finish: disk full",
     );
     expect(finishButton()).toBeDefined();

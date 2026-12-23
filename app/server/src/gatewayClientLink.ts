@@ -117,6 +117,7 @@ import {
   decodeAccounts,
   decodeClientIdentity,
   decodeCoderClientAnswer,
+  type PageOffer,
   decodeCompatSaved,
   decodeFileAnswer,
   decodeForgejoApiAnswer,
@@ -373,6 +374,27 @@ function failure(err: unknown): string {
 
 function loginUnavailable(): Error {
   return new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
+}
+
+let pageOrigin: string | undefined;
+let pageOffers: readonly PageOffer[] | undefined;
+
+/**
+ * The gateway page's origin its last hello named (`docs/onboarding.md`), where
+ * the user connects accounts and integrations. Undefined before the first
+ * connect, and from an edge that serves no page or predates the field.
+ */
+export function gatewayPageOrigin(): string | undefined {
+  return pageOrigin;
+}
+
+/**
+ * What the gateway's page offers, as its last hello named it. Undefined
+ * before the first connect, and from an edge that serves no page or predates
+ * the field: then setup cannot tell what the gateway offers.
+ */
+export function gatewayPageOffers(): readonly PageOffer[] | undefined {
+  return pageOffers;
 }
 
 /** The relay's status survives exit, even if Pandeck did not have a dial open. */
@@ -767,7 +789,7 @@ export function startGatewayClientLink(
         CLIENT_METHODS.hello,
         encodeClientMessage({}),
       );
-      const { clientId, userId } = decodeClientIdentity(hello);
+      const identity = decodeClientIdentity(hello);
       await listAndMirrorAccounts(opened);
       if (!reconciled) {
         // This boot holds no lease yet: an earlier boot's engines died with it.
@@ -806,18 +828,20 @@ export function startGatewayClientLink(
       } catch {
         log("could not update the remembered Forgejo instance");
       }
+      pageOrigin = identity.pageOrigin;
+      pageOffers = identity.pageOffers;
       connection = opened;
       publishScheduleWakeConnection(opened);
       stateChanged();
       log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);
-      log(`ready as client ${clientId} of user ${userId}`);
+      log(`ready as client ${identity.clientId} of user ${identity.userId}`);
       if (changedWhileConnecting.has(opened)) relist();
       remoteLoginsReconnected();
       resolveReady(true);
       // Never awaited: the settings catch-up starts after publication (AC11).
       settingsMirror.connected(
         opened,
-        userId,
+        identity.userId,
         gatewayClientSpeaks(opened.peerVersion, SETTINGS_MINOR),
       );
       void readIntegrationStatus(opened);

@@ -5,6 +5,7 @@ import {
   firstRunAssistantName,
   setupGreeting,
   welcomeGreeting,
+  assistantIntro,
 } from "./firstRun.ts";
 
 function account(
@@ -87,6 +88,20 @@ describe("welcomeGreeting", () => {
       "I’m \\*\\*Ada\\*\\* \\[x\\]\\(y\\),",
     );
   });
+
+  it("on a gateway client points to its page, or to this screen without one", () => {
+    expect(welcomeGreeting("Larry", "page")).toContain(
+      "open your gateway’s page below",
+    );
+    expect(welcomeGreeting("Larry", "here")).toContain(
+      "connect one below, and it is kept on your gateway",
+    );
+    const connecting = welcomeGreeting("Larry", "connecting");
+    expect(connecting).toContain("I have to reach it first");
+    // The card under it has nothing to connect yet.
+    expect(connecting).not.toContain("below");
+    expect(welcomeGreeting("Larry")).not.toContain("gateway");
+  });
 });
 
 describe("setupGreeting", () => {
@@ -105,5 +120,16 @@ describe("first-run naming", () => {
     expect(firstRunAssistantName("")).toBe("Larry");
     expect(firstRunAssistantName("Personal Assistant")).toBe("Larry");
     expect(firstRunAssistantName(" Ada ")).toBe("Ada");
+  });
+});
+
+describe("assistantIntro", () => {
+  it("keeps the saved name, and an established install's default", () => {
+    expect(assistantIntro("Larry")).toContain("I’m Larry,");
+    expect(assistantIntro("Personal Assistant")).toContain(
+      "I’m Personal Assistant,",
+    );
+    expect(assistantIntro("  ")).toContain("I’m Personal Assistant,");
+    expect(assistantIntro("**Ada**")).toContain("I’m \\*\\*Ada\\*\\*,");
   });
 });

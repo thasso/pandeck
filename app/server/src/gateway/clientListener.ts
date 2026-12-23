@@ -97,6 +97,7 @@ import { createPrivateJsonFile } from "../privateJsonFile.ts";
 import {
   ACCOUNT_ROUTING_MINOR,
   CLIENT_METHODS,
+  type PageOffer,
   CLIENT_REVOKED,
   CODER_API_MINOR,
   COMPAT_ACCOUNTS_MINOR,
@@ -354,6 +355,12 @@ export interface ClientListenerOptions {
    * points there; without it both are unknown paths.
    */
   approvalOrigin?: string;
+  /**
+   * What the gateway page offers (`PAGE_OFFERS`), named in `client.hello`
+   * beside `pageOrigin` so first-run setup offers only those. Set only with
+   * a page.
+   */
+  pageOffers?: readonly PageOffer[];
   /**
    * The gateway page offers "Sign in with Atlassian" (Task-1411 D2): on page
    * and client alike, a new API token is refused
@@ -1406,12 +1413,19 @@ export async function startClientListener(
     limits: deps.forgejoApiLimits,
   });
 
+  const pageOrigin = options.approvalOrigin?.replace(/\/+$/, "");
   const methods: Record<string, ClientMethod> = {
+    // `pageOrigin` is where the client sends its user to connect accounts
+    // and integrations; absent without a page.
     [CLIENT_METHODS.hello]: (_payload, client) =>
       encodeClientMessage({
         clientId: client.id,
         userId: client.userId,
         forgejoInstance: forgejoBaseUrl ?? null,
+        ...(pageOrigin ? { pageOrigin } : {}),
+        ...(pageOrigin && options.pageOffers
+          ? { pageOffers: [...options.pageOffers] }
+          : {}),
       }),
     [CLIENT_METHODS.listAccounts]: (
       _payload,

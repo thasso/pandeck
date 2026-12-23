@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { test } from "vitest";
-import { parseEdgeArgs } from "./gatewayEdge.ts";
+import { pageOffersFor, parseEdgeArgs } from "./gatewayEdge.ts";
+import type { GatewayWebConfig } from "./gatewayWeb/config.ts";
 
 /** The IDB edge unit's flags, as its ExecStart runs them (2026-11-12). */
 const LIVE = [
@@ -122,4 +123,37 @@ test("--machine-paths: strict or permissive; absent is permissive, anything else
       undefined,
       value,
     );
+});
+
+test("the page's offers follow its deployment switches, never a credential", () => {
+  const page = (extra: Partial<GatewayWebConfig>) =>
+    pageOffersFor({ ...extra } as GatewayWebConfig);
+  // A bare page: Jira only (sign-in or token), nothing else switched on.
+  assert.deepEqual(page({}), ["jira"]);
+  assert.deepEqual(
+    page({
+      github: { clientId: "gh" },
+      tempo: true,
+      google: { clientId: "g", scopes: [] },
+      slack: { userTokens: true, userScopes: [] },
+      forgejo: { baseUrl: "https://git.example" },
+      braveSearch: true,
+      context7: true,
+    }),
+    [
+      "github",
+      "jira",
+      "tempo",
+      "google",
+      "slack",
+      "forgejo",
+      "brave",
+      "context7",
+    ],
+  );
+  // GitHub by personal access token alone; Google without its sign-in client.
+  assert.deepEqual(
+    page({ githubPersonalTokens: true, google: { scopes: [] }, tempo: false }),
+    ["github", "jira"],
+  );
 });

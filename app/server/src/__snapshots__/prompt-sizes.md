@@ -17,8 +17,8 @@ sizes only.
 | --- | --- | ---: | ---: | ---: |
 | assistant | pi | 6,208 | 10,697 | 16,905 |
 | assistant | claude | 6,188 | 9,994 | 16,182 |
-| personal-assistant | pi | 8,186 | 18,957 | 27,143 |
-| personal-assistant | claude | 8,166 | 10,284 | 18,450 |
+| personal-assistant | pi | 8,181 | 18,957 | 27,138 |
+| personal-assistant | claude | 8,161 | 10,284 | 18,445 |
 | workshop | pi | 12,656 | 20,594 | 33,250 |
 | workshop | claude | 6,892 | 11,957 | 18,849 |
 | workflow-coordinator | pi | 3,386 | 2,232 | 5,618 |
@@ -87,7 +87,7 @@ sizes only.
 | `pi-guidelines:app-eager` | prompt | yes | 0 |
 | `persona:personal-assistant` | prompt | yes | 1,288 |
 | `integration:tempo` | prompt | yes | 224 |
-| `onboarding:setup` | prompt | yes | 2,642 |
+| `onboarding:setup` | prompt | yes | 2,637 |
 | `project-registry` | prompt | yes | 413 |
 | `chat-files` | prompt | yes | 860 |
 | `chat-math` | prompt | yes | 234 |
@@ -100,7 +100,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 5,399 |
 | `tools:eager:schemas` | tools | yes | 9,716 |
 | `tools:eager:harness-builtin` | tools | yes | 3,702 |
-| `tools:deferred:universe` | tools | no | 206,659 |
+| `tools:deferred:universe` | tools | no | 207,485 |
 
 ## personal-assistant — claude
 
@@ -109,7 +109,7 @@ sizes only.
 | `harness-base` | prompt | no | 0 |
 | `persona:personal-assistant` | prompt | yes | 1,288 |
 | `integration:tempo` | prompt | yes | 224 |
-| `onboarding:setup` | prompt | yes | 2,642 |
+| `onboarding:setup` | prompt | yes | 2,637 |
 | `project-registry` | prompt | yes | 413 |
 | `chat-files` | prompt | yes | 860 |
 | `chat-math` | prompt | yes | 234 |
@@ -122,7 +122,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 1,905 |
 | `tools:eager:schemas` | tools | yes | 8,179 |
 | `tools:eager:harness-builtin` | tools | no | 0 |
-| `tools:deferred:universe` | tools | no | 207,811 |
+| `tools:deferred:universe` | tools | no | 208,637 |
 
 ## workshop — pi
 

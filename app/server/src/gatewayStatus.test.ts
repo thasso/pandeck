@@ -9,6 +9,7 @@ import {
 import {
   followGatewayStatus,
   sendGatewayStatusTo,
+  setGatewayClientMode,
   setGatewayStatusBroadcaster,
 } from "./gatewayStatus.ts";
 
@@ -74,4 +75,30 @@ test("gateway failures are broadcast once per change and replayed on connect", (
     { type: "gatewayStatus", state: "revoked" },
   ]);
   assert.deepEqual(sent(), [{ type: "gatewayStatus", state: "revoked" }]);
+});
+
+test("a gateway client's status says whether it is connected and names the page", () => {
+  const broadcasts: ServerMessage[] = [];
+  setGatewayStatusBroadcaster((message) => broadcasts.push(message));
+  let origin: string | undefined;
+  setGatewayClientMode(() => origin);
+  const fake = fakeLink();
+  uninstall = installGatewayLink(fake.link);
+  followGatewayStatus();
+  assert.deepEqual(sent(), [
+    { type: "gatewayStatus", state: "ok", client: { connected: false } },
+  ]);
+  origin = "https://gateway.example";
+  fake.move("connected");
+  fake.move("connected");
+  const connected = {
+    type: "gatewayStatus",
+    state: "ok",
+    client: { connected: true, pageOrigin: "https://gateway.example" },
+  };
+  assert.deepEqual(sent(), [connected]);
+  assert.deepEqual(broadcasts, [
+    { type: "gatewayStatus", state: "ok", client: { connected: false } },
+    connected,
+  ]);
 });
