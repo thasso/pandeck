@@ -2,8 +2,8 @@
  * Open Pandeck on the gateway page (AISYS-18), shown only where the gateway
  * offers it (`GatewayUiMe.pandeck`). One click asks the gateway to find,
  * start or create the user's own Pandeck workspace in Coder; while it answers
- * `preparing` the card says so and asks again every `POLL_MS`; the first
- * non-ready poll past `MAX_WAIT_MS` ends the wait. Only a `ready` answer
+ * `preparing` the card says so and polls every `POLL_MS` (a poll only reads);
+ * the first non-ready poll past `MAX_WAIT_MS` ends the wait. Only a `ready` answer
  * shows the link, which opens in a new tab.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -18,7 +18,8 @@ import { Button } from "../components/ui/button.tsx";
 import { GatewayApiError } from "./gatewayApi.ts";
 
 export interface GatewayPandeckProps {
-  open: () => Promise<GatewayUiPandeck>;
+  /** `poll`: a later step of the same click, which must not start or create. */
+  open: (poll: boolean) => Promise<GatewayUiPandeck>;
 }
 
 export const POLL_MS = 5_000;
@@ -41,9 +42,15 @@ const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
   pandeck_ambiguous:
     "You have more than one Pandeck workspace, so the gateway does not pick one. Ask the gateway's operator.",
   pandeck_name_taken:
-    "A workspace named for Pandeck already exists from another template. Ask the gateway's operator.",
+    "The name for your Pandeck workspace is still taken: the old one is being deleted, or another template uses it. Try again in a minute, or ask the gateway's operator.",
   pandeck_failed:
     "The devbox service could not create or start your workspace. Try again, or ask the gateway's operator.",
+  pandeck_not_startable:
+    "Your Pandeck workspace cannot be started from here: it is dormant, or a start would update it. Ask the gateway's operator.",
+  pandeck_needs_stop:
+    "The last build of your Pandeck workspace was canceled. Stop the workspace in Coder, then try again.",
+  pandeck_stopped:
+    "Your Pandeck workspace was stopped or deleted before it was ready. Try again to start it.",
   pandeck_build_failed:
     "Your Pandeck workspace build failed. Ask the gateway's operator to check the build.",
   pandeck_app_missing:
@@ -85,7 +92,7 @@ export function GatewayPandeck({ open }: GatewayPandeckProps) {
     const startedAt = Date.now();
     let waiting = false;
     const step = (): void => {
-      open().then(
+      open(waiting).then(
         (answer) => {
           if (!mounted.current) return;
           if (answer.state === "ready") {

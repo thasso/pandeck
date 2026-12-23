@@ -969,6 +969,7 @@ export async function startGatewayWeb(
   const openPandeck = async (
     req: IncomingMessage,
     userId: string,
+    poll: boolean,
     res: ServerResponse,
   ): Promise<void> => {
     let email: string | undefined;
@@ -984,7 +985,7 @@ export async function startGatewayWeb(
     }
     req.socket.setTimeout(integrationIdleMs);
     try {
-      const answer = await pandeck!.open(email);
+      const answer = await pandeck!.open(email, poll);
       log(`ui pandeck: ${answer.state} user=${userId}`);
       return json(res, 200, answer);
     } catch (err) {
@@ -2068,7 +2069,7 @@ export async function startGatewayWeb(
       // Another tab can change the session between the click and a poll.
       if (request.userId !== session.userId)
         return json(res, 409, { error: "session_changed" });
-      return openPandeck(req, session.userId, res);
+      return openPandeck(req, session.userId, request.poll, res);
     }
     if (path.startsWith("/api/enrollments/")) {
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));

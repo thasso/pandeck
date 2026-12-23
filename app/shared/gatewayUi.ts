@@ -70,22 +70,32 @@ export interface GatewayUiError {
 /**
  * Why Open Pandeck did not answer a workspace: no Coder user has the signed-in
  * email, two of the user's workspaces match, a workspace of the configured name
- * is not one of them, a create or start was refused, its build failed, the
- * app is missing, Coder refused the gateway, or Coder did not answer.
+ * is not one of them, a create or start was refused, the workspace may not be
+ * started here (dormant, an update it would force), a canceled build needs a
+ * stop first, a poll found it stopped or deleted, its build failed, the app is
+ * missing, Coder refused the gateway, or Coder did not answer.
  */
 export type GatewayUiPandeckRefusal =
   | "pandeck_no_account"
   | "pandeck_ambiguous"
   | "pandeck_name_taken"
   | "pandeck_failed"
+  | "pandeck_not_startable"
+  | "pandeck_needs_stop"
+  | "pandeck_stopped"
   | "pandeck_build_failed"
   | "pandeck_app_missing"
   | "pandeck_denied"
   | "pandeck_unreachable";
 
-/** The user shown on the page. The gateway only compares this to the session. */
+/**
+ * The user shown on the page, which the gateway only compares to the session,
+ * and whether this is a poll after the click's answer: a poll only reads and
+ * never starts or creates a workspace.
+ */
 export interface GatewayUiPandeckOpenRequest {
   userId: string;
+  poll: boolean;
 }
 
 /**
@@ -1189,10 +1199,13 @@ export function decodeGatewayUiMe(value: unknown): GatewayUiMe | undefined {
 export function decodeGatewayUiPandeckOpenRequest(
   value: unknown,
 ): GatewayUiPandeckOpenRequest | undefined {
-  if (!isRecord(value) || Object.keys(value).length !== 1) return undefined;
-  const { userId } = value;
-  return typeof userId === "string" && userId.length > 0 && userId.length <= 256
-    ? { userId }
+  if (!isRecord(value) || Object.keys(value).length !== 2) return undefined;
+  const { userId, poll } = value;
+  return typeof userId === "string" &&
+    userId.length > 0 &&
+    userId.length <= 256 &&
+    typeof poll === "boolean"
+    ? { userId, poll }
     : undefined;
 }
 

@@ -128,12 +128,20 @@ async function signIn(port: number, sub = "subject-1"): Promise<string> {
 }
 
 const MUTATION = { origin: PUBLIC_ORIGIN, "x-gateway-ui": "1" };
-const openPandeck = (port: number, session: string, userId = "u1") =>
+const openPandeck = (
+  port: number,
+  session: string,
+  userId = "u1",
+  poll = false,
+) =>
   request(port, OPEN, {
     method: "POST",
     headers: { ...MUTATION, cookie: session },
-    body: { userId },
+    body: { userId, poll },
   });
+/** A later step of the click: it only reads. */
+const pollPandeck = (port: number, session: string, userId = "u1") =>
+  openPandeck(port, session, userId, true);
 
 interface App {
   slug: string;
@@ -147,11 +155,18 @@ interface FakeWorkspace {
   owner_id: string;
   owner_name: string;
   template_id: string;
+  dormant_at: string | null;
+  outdated: boolean;
+  automatic_updates: string;
+  template_require_active_version: boolean;
   latest_build: {
     status: string;
+    template_version_id: string;
     resources: { agents: { status: string; apps: App[] }[] }[];
   };
 }
+
+const VERSION = "aaaaaaaa-2222-4333-8444-555555555555";
 
 const pandeckApp = (
   ws: { name: string; owner_name: string },
@@ -209,6 +224,8 @@ function fakeCoder(
   let startFailure: number | undefined;
   /** Each create's status, in the order Coder answered. */
   const createAnswers: number[] = [];
+  /** Each start build's body, in the order Coder got them. */
+  const starts: unknown[] = [];
   const answered = (status: number) => {
     createAnswers.push(status);
     return reply(status, { message: status === 409 ? "exists" : "failed" });
@@ -231,8 +248,13 @@ function fakeCoder(
       owner_id: owner.id,
       owner_name: owner.username,
       template_id: options.template ?? TEMPLATE,
+      dormant_at: null,
+      outdated: false,
+      automatic_updates: "never",
+      template_require_active_version: false,
       latest_build: {
         status: options.status ?? "running",
+        template_version_id: VERSION,
         resources: [
           {
             agents: [
@@ -323,10 +345,9 @@ function fakeCoder(
     );
     if (method === "POST" && build) {
       const ws = workspaces.find((w) => w.id === build[1])!;
-      const { transition } = JSON.parse(String(init?.body)) as {
-        transition?: string;
-      };
-      if (transition !== "start") return reply(400, { message: "bad" });
+      const body = JSON.parse(String(init?.body)) as { transition?: string };
+      starts.push(body);
+      if (body.transition !== "start") return reply(400, { message: "bad" });
       if (startFailure) return reply(startFailure, { message: "failed" });
       ws.latest_build.status = "starting";
       return reply(201, {});
@@ -349,6 +370,7 @@ function fakeCoder(
     settle,
     creates,
     createAnswers,
+    starts,
     fetchImpl,
     refuse: (status: number | undefined) => (refuseWith = status),
     setDown: (value: boolean) => (down = value),
@@ -536,7 +558,7 @@ test("a poll from Alice's page stops before Coder if Bob signed in", async () =>
   assert.equal(first.state, "preparing");
   const calls = coder.calls.length;
   const bob = await signIn(port, "subject-2");
-  const stale = await openPandeck(port, bob, "u1");
+  const stale = await pollPandeck(port, bob, "u1");
   assert.equal(stale.status, 409);
   assert.deepEqual(bodyOf(stale), { error: "session_changed" });
   assert.equal(reads.uniqueEmail, 1);
@@ -575,13 +597,13 @@ test("first visit: one workspace from the configured template, waiting until the
   assert.equal(created.owner_id, "c-alice");
   assert.equal(created.template_id, TEMPLATE);
   // Still building: the same workspace, still waiting, no second create.
-  assert.deepEqual(bodyOf(await openPandeck(port, session)), first);
+  assert.deepEqual(bodyOf(await pollPandeck(port, session)), first);
   // A cold app can miss health checks after the workspace starts.
   created.latest_build.status = "running";
   created.latest_build.resources[0]!.agents[0]!.apps[0]!.health = "unhealthy";
-  assert.deepEqual(bodyOf(await openPandeck(port, session)), first);
+  assert.deepEqual(bodyOf(await pollPandeck(port, session)), first);
   coder.settle(created);
-  const ready = bodyOf(await openPandeck(port, session));
+  const ready = bodyOf(await pollPandeck(port, session));
   assert.equal(ready.state, "ready");
   assert.equal(ready.workspaceId, created.id);
   assert.equal(coder.creates(), 1);
@@ -604,10 +626,116 @@ test("stopped workspace: started under the same id, never a fresh copy", async (
         c.method === "POST" && c.path === `/api/v2/workspaces/${ws.id}/builds`,
     ),
   );
+  // At the latest build's version, as the gateway's own Coder start sends it.
+  assert.deepEqual(coder.starts, [
+    { transition: "start", template_version_id: VERSION },
+  ]);
   coder.settle(ws);
-  assert.equal(bodyOf(await openPandeck(port, session)).workspaceId, ws.id);
+  assert.equal(bodyOf(await pollPandeck(port, session)).workspaceId, ws.id);
   assert.equal(coder.creates(), 0);
   assert.equal(coder.workspaces.length, 1);
+});
+
+test("a poll never starts or creates: a workspace stopped, canceled, deleting or deleted during the wait ends it", async () => {
+  for (const change of ["stopped", "canceled", "deleting", "deleted"]) {
+    const coder = fakeCoder();
+    const ws = coder.add(coder.users[0]!, { status: "stopped" });
+    const port = await startUi(coder);
+    const session = await signIn(port);
+    assert.equal(bodyOf(await openPandeck(port, session)).state, "preparing");
+    assert.equal(coder.starts.length, 1, change);
+    // The user stops or deletes it elsewhere; a busy build still waits.
+    ws.latest_build.status = "stopping";
+    assert.equal(bodyOf(await pollPandeck(port, session)).state, "preparing");
+    if (change === "deleted") coder.workspaces.length = 0;
+    else ws.latest_build.status = change;
+    const ended = await pollPandeck(port, session);
+    assert.equal(ended.status, 409, change);
+    assert.deepEqual(bodyOf(ended), { error: "pandeck_stopped" }, change);
+    assert.equal(coder.starts.length, 1, change);
+    assert.equal(coder.creates(), 0, change);
+    // Try again is a click: it may start or create once more.
+    if (change === "stopped") {
+      assert.equal(bodyOf(await openPandeck(port, session)).state, "preparing");
+      assert.equal(coder.starts.length, 2);
+    }
+  }
+});
+
+test("start rules: dormant, an update Coder would force or a canceled build is refused before any write", async () => {
+  const cases: [string, Partial<FakeWorkspace>, string | undefined][] = [
+    [
+      "dormant",
+      { dormant_at: "2026-03-01T04:05:06Z" },
+      "pandeck_not_startable",
+    ],
+    [
+      "outdated, auto-update",
+      { outdated: true, automatic_updates: "always" },
+      "pandeck_not_startable",
+    ],
+    [
+      "outdated, active version required",
+      { outdated: true, template_require_active_version: true },
+      "pandeck_not_startable",
+    ],
+    ["outdated, may stay", { outdated: true }, undefined],
+    [
+      "undecodable",
+      { outdated: "no" as unknown as boolean },
+      "pandeck_unreachable",
+    ],
+  ];
+  for (const [label, row, error] of cases) {
+    const coder = fakeCoder();
+    Object.assign(coder.add(coder.users[0]!, { status: "stopped" }), row);
+    const port = await startUi(coder);
+    const body = bodyOf(await openPandeck(port, await signIn(port)));
+    if (error) {
+      assert.deepEqual(body, { error }, label);
+      assert.deepEqual(coder.starts, [], label);
+    } else {
+      assert.equal(body.state, "preparing", label);
+      assert.deepEqual(coder.starts, [
+        { transition: "start", template_version_id: VERSION },
+      ]);
+    }
+  }
+  const canceled = fakeCoder();
+  canceled.add(canceled.users[0]!, { status: "canceled" });
+  const port = await startUi(canceled);
+  assert.deepEqual(bodyOf(await openPandeck(port, await signIn(port))), {
+    error: "pandeck_needs_stop",
+  });
+  assert.deepEqual(canceled.starts, []);
+});
+
+test("a click while a poll of the same user runs still starts: it never shares the poll's answer", async () => {
+  const coder = fakeCoder();
+  coder.add(coder.users[0]!, { status: "stopped" });
+  const raw = coder.fetchImpl;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let lists = 0;
+  coder.fetchImpl = async (input, init) => {
+    if (
+      new URL(String(input)).pathname === "/api/v2/workspaces" &&
+      ++lists === 1
+    )
+      await held;
+    return raw(input, init);
+  };
+  const port = await startUi(coder);
+  const session = await signIn(port);
+  const poll = pollPandeck(port, session);
+  await until(() => lists === 1);
+  const click = await openPandeck(port, session);
+  release();
+  assert.equal(bodyOf(click).state, "preparing");
+  assert.equal(coder.starts.length, 1);
+  // The poll read after the start: it waits, and wrote nothing.
+  assert.equal(bodyOf(await poll).state, "preparing");
+  assert.equal(coder.starts.length, 1);
 });
 
 test.each([409, 400])(

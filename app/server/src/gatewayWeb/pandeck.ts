@@ -2,16 +2,18 @@
  * Open Pandeck (AISYS-18): the signed-in user's Pandeck workspace in Coder,
  * reused, started or created, and its app link once Coder reports the app
  * healthy. One call does one step and answers where the workspace is; the
- * page calls again until it is `ready`. Everything comes from Coder's own
- * answers: the user by the signed-in email, the workspace by owner and
+ * page calls again until it is `ready`. Only the click starts or creates; a
+ * poll only reads, so a workspace stopped or deleted meanwhile ends the wait
+ * rather than being started or created again. Everything comes from Coder's
+ * own answers: the user by the signed-in email, the workspace by owner and
  * template, the link from the app's `subdomain_name` and the deployment's
  * app host. Nothing is guessed from the email or a URL pattern.
  *
- * Duplicates: calls for one user while one runs share its answer, and the
- * fixed name `WORKSPACE_NAME` makes Coder refuse a second create (a retry
- * after a lost answer, another gateway process): with a 409, or a 500 when
- * both passed its name check and the second insert lost. Either re-reads and
- * reuses. One step's Coder calls share one deadline below the socket's.
+ * Duplicates: clicks (or polls) for one user while one runs share its answer,
+ * and the fixed name `WORKSPACE_NAME` makes Coder refuse a second create (a
+ * retry after a lost answer, another gateway process): with a 409, or a 500
+ * when both passed its name check and the second insert lost. Either re-reads
+ * and reuses. One step's Coder calls share one deadline below the socket's.
  */
 import type {
   GatewayUiPandeck,
@@ -26,8 +28,11 @@ export class PandeckRefusal extends Error {
 }
 
 export interface PandeckLauncher {
-  /** One step for the user with this (registry, sign-in verified) email. */
-  open(email: string): Promise<GatewayUiPandeck>;
+  /**
+   * One step for the user with this (registry, sign-in verified) email; a
+   * `poll` never writes to Coder.
+   */
+  open(email: string, poll: boolean): Promise<GatewayUiPandeck>;
 }
 
 /** Under the 30 s socket bound the route holds while a step runs. */
@@ -66,6 +71,8 @@ interface Workspace {
   name: string;
   status: string;
   agents: Json[];
+  /** Coder's row, read only to decide a start. */
+  row: Json;
 }
 
 /**
@@ -93,7 +100,38 @@ function workspaceOf(value: unknown): Workspace | undefined {
     name: ws.name,
     status: build.status,
     agents: list(build.resources).flatMap((r) => list(r.agents)),
+    row: ws,
   };
+}
+
+/**
+ * The start build for a stopped workspace, under the rules of the gateway's
+ * own Coder start (`startWorkspace`, gateway/coderActions.ts, which this
+ * module may not import): never a dormant workspace or one Coder would update
+ * on start, and always at the latest build's version.
+ */
+function startBuild(ws: Workspace) {
+  // A canceled build: the gateway's start asks for a stop first.
+  if (ws.status !== "stopped") throw new PandeckRefusal("pandeck_needs_stop");
+  const { row } = ws;
+  const version = record(row.latest_build)?.template_version_id;
+  if (
+    typeof version !== "string" ||
+    !version ||
+    (row.dormant_at !== null && typeof row.dormant_at !== "string") ||
+    typeof row.outdated !== "boolean" ||
+    (row.automatic_updates !== "always" && row.automatic_updates !== "never") ||
+    typeof row.template_require_active_version !== "boolean"
+  )
+    throw new PandeckRefusal("pandeck_unreachable");
+  if (
+    row.dormant_at !== null ||
+    (row.outdated &&
+      (row.automatic_updates === "always" ||
+        row.template_require_active_version))
+  )
+    throw new PandeckRefusal("pandeck_not_startable");
+  return { transition: "start", template_version_id: version };
 }
 
 export function createPandeckLauncher(
@@ -279,21 +317,26 @@ export function createPandeckLauncher(
     throw new PandeckRefusal("pandeck_app_missing");
   };
 
-  /** One step: start a stopped workspace, wait on a busy one, link a running one. */
+  /**
+   * One step: start a stopped workspace (the click only; a poll's wait ends),
+   * wait on a busy one, link a running one.
+   */
   const advance = async (
     signal: AbortSignal,
     ws: Workspace,
+    poll: boolean,
   ): Promise<GatewayUiPandeck> => {
     switch (ws.status) {
       case "running":
         return app(signal, ws);
       case "stopped":
       case "canceled": {
+        if (poll) throw new PandeckRefusal("pandeck_stopped");
         const started = await coder(
           signal,
           "POST",
           `/api/v2/workspaces/${encodeURIComponent(ws.id)}/builds`,
-          { transition: "start" },
+          startBuild(ws),
         );
         // 409: another build is already running for it. Any other refusal
         // (a 400 for a missing template parameter among them) is a failure.
@@ -313,11 +356,15 @@ export function createPandeckLauncher(
     }
   };
 
-  const launch = async (email: string): Promise<GatewayUiPandeck> => {
+  const launch = async (
+    email: string,
+    poll: boolean,
+  ): Promise<GatewayUiPandeck> => {
     const signal = AbortSignal.timeout(STEP_DEADLINE_MS);
     const user = await coderUser(signal, email);
     const existing = await eligible(signal, user);
-    if (existing) return advance(signal, existing);
+    if (existing) return advance(signal, existing, poll);
+    if (poll) throw new PandeckRefusal("pandeck_stopped");
     let created;
     try {
       created = await coder(
@@ -336,7 +383,7 @@ export function createPandeckLauncher(
         throw error;
       const landed = await eligible(signal, user).catch(() => undefined);
       if (!landed) throw error;
-      return advance(signal, landed);
+      return advance(signal, landed, false);
     }
     if (ok(created)) {
       const ws = workspaceOf(created.value);
@@ -348,15 +395,16 @@ export function createPandeckLauncher(
     if (created.status !== 409) throw new PandeckRefusal("pandeck_failed");
     const again = await eligible(signal, user);
     if (!again) throw new PandeckRefusal("pandeck_name_taken");
-    return advance(signal, again);
+    return advance(signal, again, false);
   };
 
   return {
-    open(email) {
-      const key = email.toLowerCase();
+    open(email, poll) {
+      // A click never shares a poll's answer, which would drop its write.
+      const key = `${poll ? "poll" : "click"} ${email.toLowerCase()}`;
       const running = inFlight.get(key);
       if (running) return running;
-      const step = launch(email).finally(() => inFlight.delete(key));
+      const step = launch(email, poll).finally(() => inFlight.delete(key));
       inFlight.set(key, step);
       return step;
     },

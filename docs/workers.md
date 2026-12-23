@@ -6989,11 +6989,12 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     `/api/me` then carries `pandeck: true` and the page shows its Pandeck card
     first; without it `POST /api/pandeck/open` answers a signed-in page `404`
     and Coder is never called. On every click, retry and poll the page sends
-    `{userId}` from the displayed `/api/me` result. The gateway only compares it
-    to the session user. A malformed body returns `400 bad_request`. If another
-    tab signed in as a different user, the gateway returns `409 session_changed`
-    before calling Coder. The card stops polling and asks the user to reload and
-    check the account.
+    `{userId, poll}`: `userId` from the displayed `/api/me` result, which the
+    gateway only compares to the session user, and `poll` false on a click or
+    Try again, true on every later step of it. A malformed body returns
+    `400 bad_request`. If another tab signed in as a different user, the gateway
+    returns `409 session_changed` before calling Coder. The card stops polling
+    and asks the user to reload and check the account.
 
     Only the session selects the user. The gateway finds that user in Coder by
     the registry's email (from the validated sign-in) with
@@ -7018,37 +7019,45 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     entry that does not decode (an empty `owner_id` or `template_id`, or a user
     of that email without its `id` or `username`, included) is
     `503 pandeck_unreachable`, so nothing is created past a workspace Coder did
-    not show. None: one is created as `pandeck` from the template (`preparing`);
-    Coder's `409` for that name re-reads the list and reuses ours, or is
-    `409 pandeck_name_taken`; a 5xx or no answer (two creates that both passed
-    Coder's name check, the loser's insert failing) re-reads it once too and
-    reuses ours, else stays `503 pandeck_unreachable`. `stopped` or `canceled`:
-    a start build for the same workspace (`preparing`). `pending`, `starting`,
-    `stopping` or `canceling`: `preparing`. `running`: `ready` only when the
-    configured app is `healthy` on a connected agent, with `url` the
-    deployment's app host (`GET /api/v2/applications/host`) whose `*` is the
-    app's own `subdomain_name`, its port kept (a host name over 253 characters
-    or a label over 63, which never resolves, is `409 pandeck_app_missing`);
-    `initializing` or `unhealthy` during startup and a disconnected agent each
-    give `preparing`. No such app, a path-based one, one without a health check
+    not show. Only a click (`poll: false`) starts or creates; a poll only reads,
+    so a workspace stopped, canceled, deleting or deleted while the page waits
+    is `409 pandeck_stopped`, never started or created again. None: one is
+    created as `pandeck` from the template (`preparing`); Coder's `409` for that
+    name re-reads the list and reuses ours, or is `409 pandeck_name_taken` (ours
+    still deleting, or a workspace of another template); a 5xx or no answer (two
+    creates that both passed Coder's name check, the loser's insert failing)
+    re-reads it once too and reuses ours, else stays `503 pandeck_unreachable`.
+    `stopped`: a start build for the same workspace at its latest build's
+    `template_version_id` (`preparing`), under the gateway's own Coder start
+    rules: a dormant workspace, or an outdated one whose template forces the
+    active version or that updates automatically, is `409 pandeck_not_startable`
+    before any write. `canceled`: `409 pandeck_needs_stop`, also before any
+    write. `pending`, `starting`, `stopping` or `canceling`: `preparing`.
+    `running`: `ready` only when the configured app is `healthy` on a connected
+    agent, with `url` the deployment's app host
+    (`GET /api/v2/applications/host`) whose `*` is the app's own
+    `subdomain_name`, its port kept (a host name over 253 characters or a label
+    over 63, which never resolves, is `409 pandeck_app_missing`); `initializing`
+    or `unhealthy` during startup and a disconnected agent each give
+    `preparing`. No such app, a path-based one, one without a health check
     (`disabled`), or a workspace named 32 hex characters other than its id
     (Coder's app link reads it as an id) is `409 pandeck_app_missing`. A
     `failed` build gives `409 pandeck_build_failed` and needs operator
     attention. A refused create or start (for example a missing parameter) gives
     `409 pandeck_failed`. Coder's 401/403 `403 pandeck_denied`; no answer in
     time, a 5xx or an answer that does not decode `503 pandeck_unreachable`.
-    Calls for one user while one runs share its answer; the fixed name keeps a
+    Clicks for one user while one runs share its answer, as do polls; a click
+    never shares a poll's, which would drop its write. The fixed name keeps a
     second gateway process, or a retry after a lost answer, from creating a
     second workspace. Log lines are
     `ui pandeck: preparing|ready|refused (<code>) user=<id>`; no email, token or
     link. The page loads the card only when offered. Open Pandeck stays busy
     during startup. After `preparing`, the card names the workspace and polls
-    every 5 s. Each poll runs the full open step, so it can start the workspace
-    again after a stop or cancellation, or create a new one after deletion.
-    Polling continues through `pandeck_unreachable` until the first such error
-    or `preparing` answer after 15 minutes. A late `ready` still shows "Open
-    your Pandeck" in a new tab. Refusals show fixed text with Try again except
-    when signed out, the account changed or the workspace build failed.
+    every 5 s. Polling continues through `pandeck_unreachable` until the first
+    such error or `preparing` answer after 15 minutes. A late `ready` still
+    shows "Open your Pandeck" in a new tab. Refusals show fixed text with Try
+    again except when signed out, the account changed or the workspace build
+    failed.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.

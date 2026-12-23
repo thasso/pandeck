@@ -543,7 +543,9 @@ export function GatewayApp({
         accounts={{ accounts, login, remove, saveCompat, discoverCompat }}
         pandeck={
           page.kind === "signedIn"
-            ? { open: () => openPandeck({ userId: page.me.userId }) }
+            ? {
+                open: (poll) => openPandeck({ userId: page.me.userId, poll }),
+              }
             : undefined
         }
         atlassian={{
