@@ -21,6 +21,7 @@
  * line logged.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -31,6 +32,7 @@ import {
 } from "node:fs";
 import http from "node:http";
 import { join, relative } from "node:path";
+import tls from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -103,8 +105,11 @@ import {
   startGoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
 import { makeShortSocketDir } from "../test/shortSocketDir.ts";
+import { stubJiraFetch } from "../test/jiraEdgeFetch.ts";
+import { fakeJiraAnswer } from "../test/jiraMutateFetch.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
+import { TRANSFER_TEXT } from "./mcpTransfers.ts";
 
 const realFetch = globalThis.fetch;
 const relayRoot = makeShortSocketDir();
@@ -185,6 +190,8 @@ interface Edge {
     clientId: string;
     relay: RunningRelay;
     url: string;
+    /** The relay's state directory, its client identity files in it. */
+    dir: string;
   }>;
 }
 
@@ -198,7 +205,9 @@ async function edgeWith({
   githubPersonalTokens = false,
   githubApiEndpoint,
   githubPatFixture,
+  approvalOrigin,
 }: {
+  approvalOrigin?: string;
   deadlineMs?: number;
   vault?: RemoteVaultOptions;
   githubPersonalTokens?: boolean;
@@ -248,7 +257,10 @@ async function edgeWith({
   const gateway = await startGateway({
     stateDir,
     log,
-    clients: { githubPersonalTokens },
+    clients: {
+      githubPersonalTokens,
+      ...(approvalOrigin ? { approvalOrigin } : {}),
+    },
     tools,
     ...(vault ? { vault } : {}),
     ...(githubApiEndpoint ? { githubApiEndpoint } : {}),
@@ -277,7 +289,7 @@ async function edgeWith({
         log,
       });
       open.push(relay);
-      return { clientId, relay, url: `${relay.url}/mcp` };
+      return { clientId, relay, url: `${relay.url}/mcp`, dir };
     },
   };
 }
@@ -426,8 +438,9 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   // Task-1566 github_download_file, Task-1576 google_drive_download,
   // Task-1704 jira_download_attachment); Google's five reads (Task-1574) and
   // the Gmail archive (Task-1576); GitHub's notifications and /mcp-only ref
-  // checks (Task-1551 B1).
-  assert.equal(tools.length, 35);
+  // checks (Task-1551 B1); the upload issuer, read-only, while an upload
+  // consumer is listed (Task-1470 AC8, D5).
+  assert.equal(tools.length, 36);
   // Every tool but the write tools (Task-1463, Task-1576) is read-only.
   const writes = new Set([
     "jira_mutate_issue",
@@ -526,6 +539,7 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "jira_mutate_issue",
       "confluence_mutate_page",
       "google_gmail_archive",
+      "gateway_upload_begin",
     ],
   );
   assert.deepEqual(listed.tools[0]!.inputSchema.required, ["issue"]);
@@ -1878,4 +1892,347 @@ test("a Google record connected in a vault process reaches Google's Drive API th
     "auth/drive.readonly",
   ])
     assert.ok(!seen.includes(secret), secret);
+});
+
+// --- Task-1470 PR1: `/mcp` upload addresses on the real listeners ---------
+
+const sha256Hex = (bytes: Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+const binary = (size: number, seed = 0) =>
+  Buffer.from(Uint8Array.from({ length: size }, (_, i) => (i + seed) % 251));
+
+interface Address {
+  sourceUploadRef: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  url: string;
+  secret: string;
+  id: string;
+}
+
+/** A begin answer's files, each with its address's secret and id. */
+function addressesOf(text: string): Address[] {
+  const answer = JSON.parse(text) as {
+    files: (Omit<Address, "url" | "secret" | "id"> & {
+      put: { url: string; command: string };
+    })[];
+  };
+  return answer.files.map(({ put, ...file }) => ({
+    ...file,
+    url: put.url,
+    secret: /'(pgt_[^']+)'/.exec(put.command)![1]!,
+    id: new URL(put.url).pathname.split("/").pop()!,
+  }));
+}
+
+const beginCall = (files: { fileName: string; bytes: Buffer }[]) =>
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: "gateway_upload_begin",
+      arguments: {
+        files: files.map((file) => ({
+          fileName: file.fileName,
+          size: file.bytes.byteLength,
+          sha256: sha256Hex(file.bytes),
+        })),
+      },
+    },
+  });
+
+/** A raw `tools/call` answer's first text. */
+const rpcText = (answer: { status: number; text: string }) => {
+  assert.equal(answer.status, 200, answer.text);
+  const json = JSON.parse(answer.text) as {
+    result: { content: { text: string }[]; isError?: boolean };
+  };
+  assert.notEqual(json.result.isError, true, json.result.content[0]!.text);
+  return json.result.content[0]!.text;
+};
+
+/** The address's PUT, as its command sends it. */
+function putTo(
+  url: string,
+  secret: string,
+  body: Buffer,
+): Promise<{
+  status: number;
+  text: string;
+  headers: http.IncomingHttpHeaders;
+}> {
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      url,
+      {
+        method: "PUT",
+        agent: false,
+        headers: {
+          authorization: `Bearer ${secret}`,
+          "content-length": String(body.byteLength),
+        },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
+            headers: response.headers,
+          }),
+        );
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+/** Every file under `dir`. */
+const filesUnder = (dir: string): string[] =>
+  readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    return statSync(path).isDirectory() ? filesUnder(path) : [path];
+  });
+
+test("Task-1470: an upload through the relay seals at the edge and reaches Jira whole; no line, record or file holds its secret or id", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const client = await mcpClient(a1.url, tokens.a1);
+  const files = [
+    { fileName: "notes.txt", bytes: Buffer.from("hello gateway\n".repeat(20)) },
+    { fileName: "blob.bin", bytes: binary(70_000, 3) },
+  ];
+  const begun = await client.callTool({
+    name: "gateway_upload_begin",
+    arguments: {
+      files: files.map((file) => ({
+        fileName: file.fileName,
+        size: file.bytes.byteLength,
+        sha256: sha256Hex(file.bytes),
+      })),
+    },
+  });
+  assert.notEqual(begun.isError, true, textOf(begun));
+  const addresses = addressesOf(textOf(begun));
+  // The relay named its own port on `/mcp`: the addresses are its.
+  for (const address of addresses)
+    assert.ok(
+      address.url.startsWith(`${a1.relay.url}/mcp-transfer/`),
+      address.url,
+    );
+  // A wrong secret is refused at the edge and keeps the address.
+  const first = addresses[0]!;
+  const wrong = await putTo(
+    first.url,
+    `${first.secret.slice(0, -1)}${first.secret.endsWith("A") ? "B" : "A"}`,
+    files[0]!.bytes,
+  );
+  assert.equal(wrong.status, 404);
+  for (const [i, address] of addresses.entries()) {
+    const put = await putTo(address.url, address.secret, files[i]!.bytes);
+    assert.equal(put.status, 200, put.text);
+    assert.equal(put.text, TRANSFER_TEXT.received);
+    assert.equal(put.headers.connection, "close");
+  }
+  const seen = stubJiraFetch((request) => fakeJiraAnswer(request));
+  const written = await client.callTool({
+    name: "jira_mutate_issue",
+    arguments: {
+      items: addresses.map((address) => ({
+        operation: "uploadAttachment",
+        issue: "TW-1",
+        sourceUploadRef: address.sourceUploadRef,
+        fileName: address.fileName,
+        size: address.size,
+        sha256: address.sha256,
+      })),
+    },
+  });
+  assert.notEqual(written.isError, true, textOf(written));
+  const uploads = seen.filter((request) => request.upload);
+  assert.deepEqual(
+    uploads.map((request) => [
+      request.path,
+      request.upload!.fileName,
+      request.upload!.bytes.byteLength,
+      sha256Hex(request.upload!.bytes),
+    ]),
+    files.map((file) => [
+      "/rest/api/3/issue/TW-1/attachments",
+      file.fileName,
+      file.bytes.byteLength,
+      sha256Hex(file.bytes),
+    ]),
+  );
+  for (const request of uploads)
+    assert.equal(request.auth, basic("a@x.test", A_TOKEN));
+  const projected = (
+    JSON.parse(textOf(written)) as { items: Record<string, unknown>[] }
+  ).items.map(({ fileName, size, sha256 }) => ({ fileName, size, sha256 }));
+  assert.deepEqual(
+    projected,
+    files.map((file) => ({
+      fileName: file.fileName,
+      size: file.bytes.byteLength,
+      sha256: sha256Hex(file.bytes),
+    })),
+  );
+
+  // Every record shows only the fixed path; nothing anywhere holds a secret
+  // or an id.
+  const records = e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  const transfers = records.filter((record) =>
+    record.path.startsWith("/mcp-transfer"),
+  );
+  assert.equal(transfers.length, 3);
+  for (const record of transfers) assert.equal(record.path, "/mcp-transfer");
+  const sentinels = addresses.flatMap((address) => [
+    address.secret,
+    address.id,
+  ]);
+  const all = [...e.lines, JSON.stringify(records)].join("\n");
+  for (const sentinel of sentinels)
+    assert.ok(!all.includes(sentinel), `a line or record holds ${sentinel}`);
+  for (const file of [...filesUnder(e.stateDir), ...filesUnder(a1.dir)]) {
+    if (file.endsWith(".sock")) continue;
+    const text = readFileSync(file, "latin1");
+    for (const sentinel of sentinels)
+      assert.ok(!text.includes(sentinel), `${file} holds ${sentinel}`);
+  }
+});
+
+test("Task-1470 AC4: on the model port, a request pipelined after an upload is not dispatched; closed with the transfer", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const [address] = addressesOf(
+    rpcText(
+      await raw(a1.url, {
+        headers: {
+          authorization: `Bearer ${tokens.a1}`,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: beginCall([{ fileName: "f.bin", bytes }]),
+      }),
+    ),
+  );
+  const mcpCalls = e.seams.githubPorts.length;
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: e.gateway.clients!.modelPort,
+    key: readFileSync(join(a1.dir, "client-key.pem")),
+    cert: readFileSync(join(a1.dir, "client-cert.pem")),
+    ca: e.gateway.clients!.caPem,
+    checkServerIdentity: () => undefined,
+  });
+  open.push({ close: () => socket.destroy() });
+  await new Promise<void>((resolve, reject) => {
+    socket.once("secureConnect", resolve);
+    socket.once("error", reject);
+  });
+  let received = "";
+  socket.on("data", (chunk: Buffer) => (received += chunk.toString("latin1")));
+  socket.on("error", () => {});
+  const closed = new Promise<void>((resolve) => socket.once("close", resolve));
+  const head = (lines: string[]) => `${lines.join("\r\n")}\r\n\r\n`;
+  // One write: the upload, then `/mcp` with its token, asking for 100.
+  socket.write(
+    Buffer.concat([
+      Buffer.from(
+        head([
+          `PUT ${new URL(address!.url).pathname} HTTP/1.1`,
+          "Host: edge",
+          `Authorization: Bearer ${address!.secret}`,
+          `Content-Length: ${bytes.byteLength}`,
+        ]),
+      ),
+      bytes,
+      Buffer.from(
+        head([
+          "POST /mcp HTTP/1.1",
+          "Host: edge",
+          `Authorization: Bearer ${tokens.a1}`,
+          "Content-Type: application/json",
+          "Accept: application/json, text/event-stream",
+          "Expect: 100-continue",
+          `Content-Length: ${Buffer.byteLength(INIT)}`,
+        ]),
+      ),
+    ]),
+  );
+  await closed;
+  assert.deepEqual(received.match(/^HTTP\/1\.1 \d{3}/gm), ["HTTP/1.1 200"]);
+  assert.doesNotMatch(received, /100 Continue/);
+  assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+});
+
+/** An edge with one direct grant, behind a stand-in for the page's dispatch. */
+async function directGrant() {
+  const e = await edgeWith({ approvalOrigin: "https://gateway.test" });
+  const listener = e.gateway.clients!;
+  const minted = listener.mcpGrants.create({
+    userId: "A",
+    clientId: "harness",
+    clientName: "Harness",
+    scopes: ["jira:write"],
+  });
+  assert.notEqual(minted, "limit_reached");
+  const grantId = (minted as Exclude<typeof minted, "limit_reached">).grant.id;
+  // `/mcp` and its addresses go to the listener, as `gatewayEdge.ts` routes
+  // the page's.
+  const server = http.createServer((req, res) => {
+    if (listener.heldByTransfer(req)) return;
+    if (req.url?.startsWith("/mcp-transfer/"))
+      return listener.handleGrantTransfer(req, res, { admitLongBody() {} });
+    listener.handleGrantMcp(req, res, { userId: "A", grantId });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  open.push({
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const bytes = binary(1000);
+  const [address] = addressesOf(
+    rpcText(
+      await raw(`${origin}/mcp`, {
+        headers: { "mcp-protocol-version": "2025-06-18" },
+        body: beginCall([{ fileName: "f.bin", bytes }]),
+      }),
+    ),
+  );
+  // Direct addresses live at the page's public origin.
+  assert.ok(address!.url.startsWith("https://gateway.test/mcp-transfer/"));
+  const local = `${origin}${new URL(address!.url).pathname}`;
+  return {
+    listener,
+    grantId,
+    put: () => putTo(local, address!.secret, bytes),
+  };
+}
+
+test("Task-1470 D3: a direct address is admitted only while its grant's scopes and the user's switch offer an upload tool, read at the PUT", async () => {
+  const { listener, grantId, put } = await directGrant();
+  // The grant's scope narrowed after begin: refused, the address kept.
+  assert.ok(listener.mcpGrants.setScopes("A", grantId, ["jira:read"]));
+  assert.equal((await put()).status, 403);
+  assert.ok(listener.mcpGrants.setScopes("A", grantId, ["jira:write"]));
+  // The user's `/mcp` switch off for the one upload tool the grant allows.
+  listener.toolExposure.set("A", "jira_mutate_issue", "mcp", false);
+  assert.equal((await put()).status, 403);
+  listener.toolExposure.set("A", "jira_mutate_issue", "mcp", true);
+  const admitted = await put();
+  assert.equal(admitted.status, 200, admitted.text);
+});
+
+test("Task-1470 D3: a direct address whose grant was revoked after begin is refused", async () => {
+  const { listener, grantId, put } = await directGrant();
+  assert.ok(listener.mcpGrants.revoke("A", grantId));
+  assert.equal((await put()).status, 403);
 });

@@ -342,6 +342,8 @@ test("a write while the gateway runs another for the user: integration_busy reac
   // Fake Atlassian tools whose checks the test releases.
   const releases: (() => void)[] = [];
   const tools: EdgeTools = {
+    handleTransfer: () => {},
+    heldByTransfer: () => false,
     handleMcp: (_req, res) => {
       res.writeHead(404);
       res.end();

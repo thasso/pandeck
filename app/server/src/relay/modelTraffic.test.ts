@@ -1,6 +1,7 @@
 /** PR2b-facing module contracts, without enabling interception in the relay. */
 import assert from "node:assert/strict";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import { afterEach, test } from "vitest";
 import {
@@ -8,6 +9,7 @@ import {
   observationPath,
   withRequestFraming,
 } from "./modelTraffic.ts";
+import { selfSignedIdentity } from "../gateway/x509.ts";
 import { createObservations, type Delivery } from "./observations.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -301,4 +303,145 @@ test("F001 (m2): withRequestFraming puts back the framing a filter took", () => 
     "Host",
     "h",
   ]);
+});
+
+/** A TLS edge recording each request's path and raw headers. */
+async function recordingEdge() {
+  const identity = selfSignedIdentity("edge.test", "server", ["127.0.0.1"]);
+  const seen: { path: string; headers: string[] }[] = [];
+  const server = https.createServer(
+    { key: identity.keyPem, cert: identity.certPem },
+    (req, res) => {
+      seen.push({ path: req.url ?? "", headers: req.rawHeaders });
+      req.resume();
+      req.on("end", () => res.end("ok"));
+    },
+  );
+  const port = await listen(server);
+  return { seen, edge: { host: "127.0.0.1", port, ca: identity.certPem } };
+}
+
+test("Task-1470 D4: the relay names its bound port only on exactly /mcp, read per request, and strips a caller's copy", async () => {
+  const r = reporting();
+  const { seen, edge } = await recordingEdge();
+  let bound = 0;
+  const traffic = createModelTraffic({
+    ...r,
+    edge: { ...edge, agent: false },
+    edgeHost: "localhost",
+    log: (line) => r.logs.push(line),
+    localPort: () => bound,
+  });
+  const server = http.createServer((req, res) =>
+    traffic.forward(req, res, {
+      host: "localhost",
+      path: req.url!,
+      edgePath: req.url!,
+    }),
+  );
+  const port = await listen(server);
+  const send = (path: string) =>
+    new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        `http://127.0.0.1:${port}${path}`,
+        {
+          method: "POST",
+          headers: {
+            "X-Pandeck-Relay-Port": "1",
+            "x-pandeck-other": "forged",
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", resolve);
+        },
+      );
+      req.on("error", reject);
+      req.end("{}");
+    });
+  // Before the port is known nothing is added; afterwards it is, per request.
+  await send("/mcp");
+  bound = 4321;
+  await send("/mcp");
+  await send("/mcp?x=1");
+  await send("/mcp/");
+  await send("/mcpx");
+  await send("/mcp-transfer/0123456789abcdef0123456789abcdef");
+  const portsOf = (headers: string[]) =>
+    headers.filter(
+      (_, i) =>
+        i % 2 === 1 && headers[i - 1]!.toLowerCase() === "x-pandeck-relay-port",
+    );
+  assert.deepEqual(
+    seen.map(({ path, headers }) => [path, portsOf(headers)]),
+    [
+      ["/mcp", []],
+      ["/mcp", ["4321"]],
+      ["/mcp?x=1", ["4321"]],
+      ["/mcp/", []],
+      ["/mcpx", []],
+      ["/mcp-transfer/0123456789abcdef0123456789abcdef", []],
+    ],
+  );
+  for (const { headers } of seen)
+    assert.ok(!headers.some((value) => value === "forged" || value === "1"));
+  traffic.beginClose();
+  await traffic.drain(100);
+  await r.observations.close(100);
+});
+
+test("Task-1470 AC11: a transfer forward the edge refuses is observed as /mcp-transfer, never with its id", async () => {
+  const r = reporting();
+  const unused = net.createServer();
+  await new Promise<void>((resolve) => unused.listen(0, "127.0.0.1", resolve));
+  const closedPort = (unused.address() as { port: number }).port;
+  await new Promise<void>((resolve) => unused.close(() => resolve()));
+  const traffic = createModelTraffic({
+    ...r,
+    edge: { host: "127.0.0.1", port: closedPort, agent: false },
+    edgeHost: "localhost",
+    log: (line) => r.logs.push(line),
+    localPort: () => 4321,
+  });
+  const server = http.createServer((req, res) =>
+    traffic.forward(req, res, {
+      host: "localhost",
+      path: req.url!,
+      edgePath: req.url!,
+    }),
+  );
+  const port = await listen(server);
+  const id = "0123456789abcdef0123456789abcdef";
+  await new Promise<void>((resolve, reject) => {
+    const req = http.request(
+      `http://127.0.0.1:${port}/mcp-transfer/${id}`,
+      { method: "PUT" },
+      (res) => {
+        assert.equal(res.statusCode, 502);
+        res.resume();
+        res.on("end", resolve);
+      },
+    );
+    req.on("error", reject);
+    req.end("x");
+  });
+  traffic.beginClose();
+  await traffic.drain(100);
+  await r.observations.close(100);
+  const record = r.records.find((entry) => "rid" in entry);
+  assert.ok(record && "rid" in record);
+  assert.equal(record.path, "/mcp-transfer");
+  assert.ok(!JSON.stringify(r.records).includes(id));
+  assert.ok(!r.logs.join("\n").includes(id));
+});
+
+test("Task-1470 AC11: observationPath masks a transfer address's id", () => {
+  for (const [raw, expected] of [
+    ["/mcp-transfer/0123456789abcdef0123456789abcdef", "/mcp-transfer"],
+    ["/mcp-transfer/x?q=1", "/mcp-transfer"],
+    ["/mcp-transfer/", "/mcp-transfer"],
+    ["/mcp-transfer", "/mcp-transfer"],
+    ["/mcp", "/mcp"],
+  ])
+    assert.equal(observationPath(raw!), expected, raw);
 });

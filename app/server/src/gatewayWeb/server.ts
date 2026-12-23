@@ -139,6 +139,8 @@ import {
   createMcpOAuth,
   MCP_API_BODY_BYTES,
   type GatewayWebMcp,
+  isTransferTarget,
+  type TransferTiming,
 } from "./mcpOAuth.ts";
 import { admittedEmail, type GatewayWebConfig } from "./config.ts";
 import {
@@ -229,6 +231,12 @@ const LOGGED_ACCOUNT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SWEEP_MS = 60_000;
 /** An idle socket is destroyed after this. */
 const IDLE_MS = 10_000;
+/** A request's headers must arrive within this (U8). */
+const HEADERS_MS = 5_000;
+/** Then its body, from the `request` event, per message (U8, D11). */
+const BODY_MS = 5_000;
+/** The finite backstop only an admitted `/mcp` upload reaches (D11). */
+const REQUEST_MS = 300_000;
 /** Allow a set's 15 s check and 10 s remote write, with room to answer. */
 const INTEGRATION_WAIT_MS = 27_000;
 const INTEGRATION_IDLE_MS = 30_000;
@@ -403,6 +411,16 @@ export interface GatewayWebOptions {
     wait?: number;
     discover?: number;
   };
+  /**
+   * Tests only, as `oidcTestOptions`: shorter request bounds (U8, D11) and
+   * how often the runtime checks the header and request ones.
+   */
+  testRequestMs?: {
+    headers: number;
+    body: number;
+    request: number;
+    check: number;
+  };
 }
 
 export interface RunningGatewayWeb {
@@ -482,6 +500,59 @@ function readBody(
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", () => resolve(undefined));
   });
+}
+
+/** What `handle` gets of a request's body bound (D11). */
+interface BodyBound extends TransferTiming {
+  /** The route closes the socket itself after an early reply, with grace. */
+  keepGrace(): void;
+}
+
+/**
+ * The page's per-message body bound (U8, D11), armed at the `request`
+ * event: the socket is destroyed unless the request completes within
+ * `bodyMs`. Only completion, the socket's close or an admitted upload
+ * (`admitLongBody`) clears it. A reply written while the body is still
+ * arriving says `connection: close` before its headers are committed, and
+ * the socket goes at `finish` unless the request completed meanwhile or
+ * the route keeps its own grace (direct `/mcp`'s 413, upload refusals).
+ */
+function boundBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  bodyMs: number,
+): BodyBound {
+  const socket = req.socket;
+  let grace = false;
+  const timer = setTimeout(() => socket.destroy(), bodyMs);
+  const clear = (): void => {
+    clearTimeout(timer);
+    socket.off("close", clear);
+  };
+  const settle = (): void => {
+    if (req.complete) clear();
+  };
+  socket.once("close", clear);
+  req.once("end", settle);
+  req.once("close", settle);
+  // A body-less message completes in the same parse that emitted
+  // `request`, and an unread one never emits `end`: look once it is done.
+  setImmediate(settle);
+  const writeHead = res.writeHead;
+  res.writeHead = ((...args: unknown[]) => {
+    if (!req.complete && !res.headersSent) res.setHeader("connection", "close");
+    return Reflect.apply(writeHead, res, args) as ServerResponse;
+  }) as ServerResponse["writeHead"];
+  res.once("finish", () => {
+    if (req.complete) clear();
+    else if (!grace) socket.destroy();
+  });
+  return {
+    admitLongBody: clear,
+    keepGrace: () => {
+      grace = true;
+    },
+  };
 }
 
 export async function startGatewayWeb(
@@ -1866,14 +1937,18 @@ export async function startGatewayWeb(
   const handle = async (
     req: IncomingMessage,
     res: ServerResponse,
+    bound: BodyBound,
   ): Promise<void> => {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", config.publicOrigin);
     const path = url.pathname;
     const read = method === "GET" || method === "HEAD";
     // Called by harnesses, not the page: outside its session and mutation
-    // gate, each with its own checks (`mcpOAuth.ts`).
-    if (mcpOAuth && (await mcpOAuth.publicRoute(req, res, url))) return;
+    // gate, each with its own checks (`mcpOAuth.ts`). Their early refusals
+    // close the socket themselves, after a grace the client reads in.
+    if (mcpOAuth && (path === "/mcp" || isTransferTarget(req.url ?? "")))
+      bound.keepGrace();
+    if (mcpOAuth && (await mcpOAuth.publicRoute(req, res, url, bound))) return;
     // Switched off, the harness routes are unknown paths, not CSRF refusals.
     if (
       !mcpOAuth &&
@@ -2022,23 +2097,42 @@ export async function startGatewayWeb(
     );
   };
 
+  const bodyMs = options.testRequestMs?.body ?? BODY_MS;
+  /**
+   * Every request, and every `checkContinue`, starts here (AC4): one on a
+   * socket an upload used is not dispatched; closed with the transfer. That
+   * check comes before any await or timer, so a parked request arms no
+   * bound and never keeps its socket. With `expect`, only an admitted upload
+   * sends 100 (the edge does, once admitted); every other request gets it
+   * at once, as without the listener.
+   */
+  const dispatch = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    expectsContinue: boolean,
+  ): void => {
+    if (mcp?.heldByTransfer(req)) return;
+    req.on("error", () => {});
+    const bound = boundBody(req, res, bodyMs);
+    if (expectsContinue && !(mcp && isTransferTarget(req.url ?? "")))
+      res.writeContinue();
+    handle(req, res, bound).catch(() => {
+      if (!res.headersSent) text(res, 500, "internal error");
+      else res.destroy();
+    });
+  };
   const server = https.createServer(
     {
       key: config.keyPem,
       cert: config.certPem,
       handshakeTimeout: 10_000,
-      headersTimeout: 5_000,
-      requestTimeout: 10_000,
-      connectionsCheckingInterval: 1_000,
+      headersTimeout: options.testRequestMs?.headers ?? HEADERS_MS,
+      requestTimeout: options.testRequestMs?.request ?? REQUEST_MS,
+      connectionsCheckingInterval: options.testRequestMs?.check ?? 1_000,
     },
-    (req, res) => {
-      req.on("error", () => {});
-      handle(req, res).catch(() => {
-        if (!res.headersSent) text(res, 500, "internal error");
-        else res.destroy();
-      });
-    },
+    (req, res) => dispatch(req, res, false),
   );
+  server.on("checkContinue", (req, res) => dispatch(req, res, true));
   server.maxConnections = MAX_CONNECTIONS;
   server.setTimeout(idleMs, (socket) => socket.destroy());
 

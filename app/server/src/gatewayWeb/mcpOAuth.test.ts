@@ -112,6 +112,8 @@ function fakeTools(): EdgeTools {
   };
   return {
     handleMcp,
+    handleTransfer: () => {},
+    heldByTransfer: () => false,
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
       keyedApi: () => Promise.reject(new Error("unused")),

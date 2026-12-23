@@ -16,7 +16,7 @@ import {
   MCP_TRANSFER_PREFIX,
   TRANSFER_TEXT,
   createMcpTransfers,
-  isTransferSocket,
+  heldByTransfer,
   type TransferRoute,
 } from "./mcpTransfers.ts";
 import { createUploadStore, type TransferOwner } from "./uploads.ts";
@@ -63,11 +63,11 @@ async function setup(
     exposed: options.exposed ?? (() => () => true),
   };
   const dispatch = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    // Milestone 2's rule: nothing more is dispatched on a socket a transfer
-    // used. It is left unanswered, never destroyed here: a pipelined request
-    // arrives while the transfer may still run, and the transfer's own
-    // `connection: close` ends the socket after its reply.
-    if (isTransferSocket(req.socket)) return;
+    // The listeners' rule (AC4, requester ruling M1): nothing more is
+    // dispatched on a socket a transfer used. While the transfer is active a
+    // pipelined request is not dispatched; closed with the transfer. Once it
+    // is done, the socket is destroyed at once.
+    if (heldByTransfer(req)) return;
     if (req.url?.startsWith(MCP_TRANSFER_PREFIX))
       return transfers.handle(req, res, route, {
         admitLongBody: () => admitted.push(1),
@@ -308,6 +308,37 @@ describe("an admitted PUT", () => {
     expect(text.match(/HTTP\/1\.1 /g)).toHaveLength(1);
     expect(s.others).toEqual([]);
     expect(s.claimAll([file!]).ok).toBe(true);
+  });
+
+  test("a request parsed after a refused transfer's reply finds the socket done and is destroyed at once", async () => {
+    const s = await setup();
+    const bytes = fixture(100);
+    const [file] = s.begin([bytes]);
+    const started = performance.now();
+    // A wrong secret: refused unread; Node then dumps the body and parses the
+    // pipelined GET after the reply finished, on a done socket.
+    const text = await raw(s.port, [
+      Buffer.concat([
+        Buffer.from(
+          head(file!.path, "pgt_" + "B".repeat(43), bytes.byteLength),
+        ),
+        Buffer.from(bytes),
+        Buffer.from("GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+      ]),
+    ]);
+    expect(text.startsWith("HTTP/1.1 404")).toBe(true);
+    expect(text.match(/HTTP\/1\.1 /g)).toHaveLength(1);
+    expect(s.others).toEqual([]);
+    // Closed by the done rule, before the refusal's 1 s grace ran out.
+    expect(performance.now() - started).toBeLessThan(900);
+    // The address was not burned by the refusal.
+    expect(
+      (
+        await put(s.port, file!.path, bytes, {
+          authorization: `Bearer ${file!.secret}`,
+        })
+      ).status,
+    ).toBe(200);
   });
 
   test("Expect: 100-continue gets its continue only after admission", async () => {

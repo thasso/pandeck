@@ -108,6 +108,8 @@ export const RESERVED_PATH = {
 export function observationPath(raw: string): string {
   const path = raw.split(/[?#]/, 1)[0] ?? "/";
   if (!path.startsWith("/")) return "/";
+  // A transfer address's id is never recorded (Task-1470 AC11).
+  if (path.startsWith(MCP_TRANSFER_PREFIX)) return "/mcp-transfer";
   let out = "";
   for (const byte of Buffer.from(path)) {
     const next =
@@ -119,6 +121,17 @@ export function observationPath(raw: string): string {
   }
   return out;
 }
+
+/** The edge's `/mcp` transfer route; only its prefix is ever recorded. */
+const MCP_TRANSFER_PREFIX = "/mcp-transfer/";
+
+/**
+ * The header naming the relay's bound loopback port on an `/mcp` request
+ * (Task-1470 D4): the edge builds `gateway_upload_begin`'s relay addresses
+ * from it. Only the relay sets it; a caller's copy is stripped with every
+ * other `x-pandeck-*` field.
+ */
+const RELAY_PORT_HEADER = "x-pandeck-relay-port";
 
 interface RequestIdentity {
   host: string;
@@ -267,6 +280,8 @@ export function createModelTraffic(options: {
   edgeHost: string;
   log(line: string): void;
   onEdgeForbidden?(): void;
+  /** The bound model port, read per request: known only after listen. */
+  localPort?(): number;
 }) {
   const { observations, log } = options;
   let n = 0;
@@ -408,6 +423,10 @@ export function createModelTraffic(options: {
     if (!admission) return;
     const { base, slot, record, durationMs } = admission;
     headers.push("x-pandeck-relay-id", base.rid);
+    // Only on exactly `/mcp`, the route whose tool host builds addresses.
+    const port = options.localPort?.() ?? 0;
+    if (target.edgePath.split("?", 1)[0] === "/mcp" && port > 0)
+      headers.push(RELAY_PORT_HEADER, String(port));
     if (
       !headers.some((name, i) => i % 2 === 0 && name.toLowerCase() === "host")
     )

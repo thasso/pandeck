@@ -760,6 +760,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     edgeHost,
     log,
     onEdgeForbidden: checkRevocation,
+    // Assigned after listen, before any decrypted request is read.
+    localPort: () => port,
   });
   const summary = setInterval(() => traffic.summary(), 10 * 60_000);
   summary.unref();

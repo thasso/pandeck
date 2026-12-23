@@ -24,12 +24,18 @@
  * - **Body.** Only an admitted transfer calls `timing.admitLongBody()`. The
  *   body is copied into the store in chunks of at most 1 MiB as it arrives;
  *   its end seals the stream (`finish`, size and digest), and a body that
- *   fails discards the upload. The socket is marked as a transfer's before
- *   any await (`isTransferSocket`), every reply says `connection: close`,
- *   and a refused request's body is never read.
+ *   fails discards the upload. Every reply says `connection: close`, and a
+ *   refused request's body is never read.
+ * - **The socket (AC4, requester ruling M1).** `handle` marks it before any
+ *   await: `active` until the transfer's reply finishes or the response
+ *   closes, then `done`. Both listeners read `transferSocketState` before
+ *   any other dispatch, `checkContinue` included: a later request on an
+ *   active socket is not dispatched; closed with the transfer, and it starts
+ *   no timer and gets no 100 Continue. One on a done socket is destroyed at
+ *   once.
  *
  * Neither the secret nor the address id is logged or echoed; the listeners
- * mask the path (milestone 2). Nothing here names a product: the store's
+ * mask the path to `/mcp-transfer` in every trace and record. Nothing here names a product: the store's
  * claim, by the consumer tools' `uploadRefs`, decides what is written.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -76,7 +82,7 @@ export const TRANSFER_TEXT = {
     "Send the file with the command gateway_upload_begin answered, unchanged except for the local file path; nothing was received.\n",
   method: "This upload address only accepts PUT; nothing was received.\n",
   length:
-    "The file's length does not match the size declared at gateway_upload_begin; nothing was received.\n",
+    "The file's length does not match the size declared at gateway_upload_begin, or it was not sent with that length; nothing was received. The address still works: fix the file path and run the same command again, on its own, within 120 seconds of gateway_upload_begin.\n",
   off: "Uploading is turned off for /mcp on the gateway page; nothing was received.\n",
   mismatch: `${UPLOAD_MISMATCH} The gateway discarded the upload; start again with gateway_upload_begin.\n`,
   failed:
@@ -259,12 +265,22 @@ interface McpTransfersOptions {
   now?: () => number;
 }
 
-/** Sockets that carried a transfer: the listeners dispatch nothing more. */
-const transferSockets = new WeakSet<Socket>();
+/**
+ * Sockets that carried a `/mcp-transfer/` request (AC4): `active` until that
+ * request's reply finished or its response closed, then `done`.
+ */
+const transferSockets = new WeakMap<Socket, "active" | "done">();
 
-/** Whether `socket` carried a `/mcp-transfer/` request (AC4). */
-export function isTransferSocket(socket: Socket): boolean {
-  return transferSockets.has(socket);
+/**
+ * A listener's first step for every request and `checkContinue` (AC4): true
+ * when the request must not be dispatched. On an active transfer socket it
+ * is left alone, not dispatched; closed with the transfer. On a done one the
+ * socket is destroyed now.
+ */
+export function heldByTransfer(req: http.IncomingMessage): boolean {
+  const state = transferSockets.get(req.socket);
+  if (state === "done") req.socket.destroy();
+  return state !== undefined;
 }
 
 const sameBinding = (a: TransferBinding, b: TransferBinding): boolean =>
@@ -390,16 +406,24 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
     handle(req, res, route, timing) {
       // Before anything can await: the listener dispatches nothing more on
       // this socket (AC4, A6's ordering note).
-      transferSockets.add(req.socket);
+      const socket = req.socket;
+      transferSockets.set(socket, "active");
+      const done = () => transferSockets.set(socket, "done");
+      res.once("finish", done);
+      res.once("close", done);
       const outcome = (word: string) =>
         log(`mcp-transfer ${route.listener.path} ${word}`);
       const refuse = (status: number, text: string, word: string): void => {
         outcome(word);
-        // The body is never read; the socket goes shortly after the reply.
+        // The body is never read; the socket goes shortly after the reply,
+        // which the client reads in that grace. `close` follows `finish` at
+        // once, so only an unfinished reply ends the socket there.
         res.once("finish", () =>
           setTimeout(() => req.socket.destroy(), REFUSED_GRACE_MS).unref(),
         );
-        res.once("close", () => req.socket.destroy());
+        res.once("close", () => {
+          if (!res.writableFinished) req.socket.destroy();
+        });
         reply(res, status, text);
       };
 

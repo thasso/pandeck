@@ -197,14 +197,21 @@ import {
   type GitPushTimers,
 } from "./gitPushRoute.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
-import type { CredentialOutcome, EdgeTools, UploadScope } from "./edgeTools.ts";
 import type {
-  AdmittedClient,
-  ConnectRefusal,
-  LocalAnswer,
-  RawObservation,
-  TraceRequest,
-  MachineAccess,
+  CredentialOutcome,
+  EdgeTools,
+  TransferTiming,
+  UploadScope,
+} from "./edgeTools.ts";
+import {
+  isTransferTarget,
+  TRANSFER_SHOWN_PATH,
+  type AdmittedClient,
+  type ConnectRefusal,
+  type LocalAnswer,
+  type RawObservation,
+  type TraceRequest,
+  type MachineAccess,
 } from "./forward.ts";
 import { createRelayDedup, RELAY_RID } from "./relayDedup.ts";
 import {
@@ -578,6 +585,19 @@ export interface RunningClientListener {
     res: http.ServerResponse,
     grant: { userId: string; grantId: string },
   ): void;
+  /**
+   * `/mcp-transfer/<id>` on the page (Task-1470 D2): admitted only for a
+   * direct address whose grant is still live and its user's, while the
+   * user's `/mcp` switches and the grant's scopes still offer an upload
+   * tool. `timing` lifts the page's body bound once admitted.
+   */
+  handleGrantTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    timing: TransferTiming,
+  ): void;
+  /** Whether an upload used `req`'s socket (AC4), for the page. */
+  heldByTransfer(req: http.IncomingMessage): boolean;
   close(): Promise<void>;
 }
 
@@ -1267,6 +1287,20 @@ export async function startClientListener(
         }
       : {}),
   });
+  /**
+   * A direct grant's `/mcp` exposure: the user's `/mcp` switch
+   * and the grant's scopes, both read per call.
+   */
+  const grantExposed =
+    (userId: string, grantId: string) =>
+    (name: string): boolean => {
+      const scope = mcpScopeOf.get(name);
+      return (
+        scope !== undefined &&
+        toolExposure.allows(userId, "mcp", name) &&
+        (mcpGrants.scopesOf(grantId)?.includes(scope) ?? false)
+      );
+    };
   /** The edge's tool host, or the fixed refusal. */
   const toolHost = (): EdgeTools["host"] =>
     deps.tools?.host ?? integrationFailure("tools_unavailable");
@@ -2122,12 +2156,61 @@ export async function startClientListener(
         "www-authenticate": "Bearer",
       });
     }
+    // The relay names its loopback port on `/mcp` alone (Task-1470 D4); a
+    // relay too old to send it, or a malformed value, leaves no origin.
+    const port = req.headers["x-pandeck-relay-port"];
+    const origin =
+      typeof port === "string" &&
+      /^[1-9][0-9]{0,4}$/.test(port) &&
+      Number(port) <= 65535
+        ? `http://127.0.0.1:${port}`
+        : undefined;
     tools.handleMcp(req, res, {
       clientId: client.id,
+      transferCaller: {
+        userId: client.userId,
+        binding: { path: "relay", clientId: client.id },
+        ...(origin ? { origin } : {}),
+      },
       exposed: exposedFor(client, "mcp"),
       ...toolCredentials(client.userId),
     });
   };
+
+  /**
+   * `/mcp-transfer/<id>` from a relay (Task-1470 D2): bound to the verified
+   * mTLS client and its user, and admitted only while that client is still
+   * active and its `/mcp` exposure still offers an upload tool. The model
+   * connection's 300 s request deadline already bounds the body.
+   */
+  const transferGate = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    client: GatewayClient,
+    tools: EdgeTools,
+  ): void =>
+    tools.handleTransfer(
+      req,
+      res,
+      {
+        listener: { path: "relay", userId: client.userId, clientId: client.id },
+        exposed: (owner) => {
+          let current: GatewayClient | undefined;
+          try {
+            current = activeClient(req.socket);
+          } catch {
+            return undefined;
+          }
+          return current?.id === client.id &&
+            current.userId === owner.userId &&
+            owner.binding.path === "relay" &&
+            owner.binding.clientId === client.id
+            ? exposedFor(current, "mcp")
+            : undefined;
+        },
+      },
+      { admitLongBody: () => {} },
+    );
 
   const forwarder = deps.forwarder(
     {
@@ -2213,15 +2296,34 @@ export async function startClientListener(
     );
   };
   // Never listened: only admitted sockets reach it, through `connection`.
-  const modelHttp = http.createServer((req, res) => {
+  /**
+   * Every model request, and every `checkContinue`, starts here (AC4): a
+   * request on a socket an upload used is not dispatched; closed with the
+   * transfer. Checked before any await or timer, so a parked request
+   * starts no deadline and never keeps its socket. With `expect`, only an
+   * admitted transfer sends 100 (from its handler); every other request
+   * gets it at once, as without the listener.
+   */
+  const dispatchModel = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    expectsContinue: boolean,
+  ): void => {
     const connection = modelConnections.get(req.socket);
     if (!connection) {
       req.socket.destroy();
       return;
     }
+    if (deps.tools?.heldByTransfer(req)) return;
     connection.request(req, res);
+    if (expectsContinue && !(deps.tools && isTransferTarget(req.url ?? "")))
+      res.writeContinue();
     serveModel(req, res);
-  });
+  };
+  const modelHttp = http.createServer((req, res) =>
+    dispatchModel(req, res, false),
+  );
+  modelHttp.on("checkContinue", (req, res) => dispatchModel(req, res, true));
   // Its own timeouts are off, so the socket's timeout is ours alone. Set as
   // properties: Bun 1.4.2 ignores `keepAliveTimeout` as an option.
   modelHttp.keepAliveTimeout = 0;
@@ -2270,8 +2372,11 @@ export async function startClientListener(
     const { client, admitted, registryUnavailable } = modelAdmission(
       req.socket,
     );
-    // A push target shows only its fixed path, on every exit below.
+    // A push target shows only its fixed path, on every exit below; an
+    // upload address only `/mcp-transfer` (the trace masks it anyway).
     const shown = gitPushShownPath(req.url ?? "");
+    const transfer = deps.tools && isTransferTarget(req.url ?? "");
+    const traced = shown ?? (transfer ? TRANSFER_SHOWN_PATH : undefined);
     // Only an active client may ingest. The path is not parsed, so a
     // malformed target cannot throw here.
     if (
@@ -2296,12 +2401,12 @@ export async function startClientListener(
     }
     if (registryUnavailable) {
       forwarder
-        .observeLocal(req, res, admitted, shown)
+        .observeLocal(req, res, admitted, traced)
         .refuse("registry-unavailable");
       return json(res, 503, { error: "client registry unavailable" });
     }
     if (!client || !admitted) {
-      forwarder.observeLocal(req, res, admitted, shown).refuse("forbidden");
+      forwarder.observeLocal(req, res, admitted, traced).refuse("forbidden");
       const { status, body } = refusalResponse({ case: "forbidden" }, "claude");
       res.writeHead(status, {
         "content-type": "application/json",
@@ -2310,6 +2415,10 @@ export async function startClientListener(
       });
       res.end(body);
       return;
+    }
+    if (deps.tools && transfer) {
+      forwarder.observeLocal(req, res, admitted, TRANSFER_SHOWN_PATH);
+      return transferGate(req, res, client, deps.tools);
     }
     // Without tools `/mcp` is an unknown path to the forwarder, as before.
     if (deps.tools && (req.url ?? "").split("?")[0] === "/mcp")
@@ -2776,20 +2885,43 @@ export async function startClientListener(
         res.end(JSON.stringify({ error: "not found" }));
         return;
       }
-      // The user's `/mcp` switch and the grant's scopes, both read per call.
       deps.tools.handleMcp(req, res, {
         clientId: `grant ${grant.grantId}`,
-        exposed: (name) => {
-          const scope = mcpScopeOf.get(name);
-          return (
-            scope !== undefined &&
-            toolExposure.allows(grant.userId, "mcp", name) &&
-            (mcpGrants.scopesOf(grant.grantId)?.includes(scope) ?? false)
-          );
+        transferCaller: {
+          userId: grant.userId,
+          binding: { path: "direct", grantId: grant.grantId },
+          // The page's public origin: direct grants exist only with the page.
+          ...(approvalOrigin === undefined ? {} : { origin: approvalOrigin }),
         },
+        exposed: grantExposed(grant.userId, grant.grantId),
         ...toolCredentials(grant.userId),
       });
     },
+    handleGrantTransfer(req, res, timing) {
+      if (!deps.tools) {
+        res.writeHead(404, {
+          "content-type": "application/json",
+          connection: "close",
+        });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      deps.tools.handleTransfer(
+        req,
+        res,
+        {
+          listener: { path: "direct" },
+          // The grant re-read now: live, still the owner's, and its scopes.
+          exposed: ({ userId, binding }) =>
+            binding.path === "direct" &&
+            mcpGrants.list(userId).some((grant) => grant.id === binding.grantId)
+              ? grantExposed(userId, binding.grantId)
+              : undefined,
+        },
+        timing,
+      );
+    },
+    heldByTransfer: (req) => deps.tools?.heldByTransfer(req) ?? false,
     async close() {
       clearInterval(revocations);
       scheduleWakes.close();

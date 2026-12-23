@@ -67,6 +67,8 @@ afterAll(() => upstreams.close());
 
 /** `/mcp` answers which client reached it. */
 const tools: EdgeTools = {
+  handleTransfer: () => {},
+  heldByTransfer: () => false,
   handleMcp: (_req, res, caller) => {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`mcp ${caller.clientId}`);
