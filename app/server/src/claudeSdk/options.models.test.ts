@@ -54,7 +54,7 @@ test("fable and mythos carry ordered candidates; mythos is offered only where li
     "claude-mythos-5-2",
     "claude-mythos-5-1",
   ]);
-  assert.equal(mythos?.name, "Claude Mythos");
+  assert.equal(mythos?.name, "Mythos");
   assert.equal(mythos?.offeredWhenUnknown, false);
   assert.equal(mythos?.contextWindow, 1_000_000);
   assert.deepEqual(mythos?.supportedThinkingLevels, [

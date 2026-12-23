@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import { Brain, Check, ChevronDown, Gauge } from "lucide-react";
 import {
   type AccountModelOption,
@@ -10,6 +10,7 @@ import {
 } from "@assistant/shared";
 import { Button } from "../ui/button.tsx";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover.tsx";
+import { defaultFilter } from "cmdk";
 import {
   Command,
   CommandEmpty,
@@ -80,18 +81,21 @@ function groupModels<M extends ModelOption>(models: M[]): ModelGroup<M>[] {
   for (const m of models) {
     const account = accountOf(m);
     const automatic = isAutomatic(m);
-    const key = automatic
+    const base = automatic
       ? "automatic"
       : account
         ? `account:${account.credentialProfileId}`
         : `provider:${m.provider}`;
+    // Exact versions list apart from the aliases that follow them.
+    const key = m.versionOf ? `${base}:versions` : base;
+    const baseLabel = automatic
+      ? "Automatic"
+      : account
+        ? `${account.accountName}${account.accountDisabled ? " · disabled" : ""}`
+        : providerLabel(m.provider, m.providerName);
     const group = groups.get(key) ?? {
       key,
-      label: automatic
-        ? "Automatic"
-        : account
-          ? `${account.accountName}${account.accountDisabled ? " · disabled" : ""}`
-          : providerLabel(m.provider, m.providerName),
+      label: m.versionOf ? `${baseLabel} · exact versions` : baseLabel,
       provider: m.provider,
       models: [],
     };
@@ -121,6 +125,33 @@ function sameModel(a: ModelRef, b: ModelRef): boolean {
   return !selected || !offered || selected === offered;
 }
 type SelectVariant = "pill" | "field";
+
+/**
+ * The picker's search: fuzzy over names and group labels, except that a term
+ * holding a digit is a version and must appear as typed in the model's name
+ * or id, so `opus-5.5` never matches Opus-5.6 and a highlighted row is the
+ * version asked for. Keywords are `[name, group label, id]`.
+ */
+export function modelSearchFilter(
+  value: string,
+  search: string,
+  keywords?: string[],
+): number {
+  const name = keywords?.[0]?.toLowerCase() ?? "";
+  const id = keywords?.[2]?.toLowerCase() ?? "";
+  const versionTerms = search
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((term) => /\d/.test(term));
+  if (versionTerms.some((term) => !name.includes(term) && !id.includes(term)))
+    return 0;
+  return defaultFilter(value, search, keywords);
+}
+
+/** The command value of a picker row, unique across groups. */
+function rowValue(groupKey: string, m: ModelOption): string {
+  return `${groupKey}/${m.provider}/${m.id}`;
+}
 export interface ModelSelectProps<M extends ModelOption = ModelOption> {
   models: M[];
   value: ModelRef;
@@ -135,6 +166,10 @@ export interface ModelSelectProps<M extends ModelOption = ModelOption> {
   emptyLabel?: ReactNode;
   /** Shown but not changeable (a decision in flight). */
   disabled?: boolean | undefined;
+  /** A fixed trigger text instead of the selected model's name. */
+  triggerLabel?: ReactNode;
+  /** The trigger's accessible name, where the field's label is elsewhere. */
+  ariaLabel?: string | undefined;
 }
 export function ModelSelect<M extends ModelOption>({
   models,
@@ -148,11 +183,27 @@ export function ModelSelect<M extends ModelOption>({
   title,
   emptyLabel = "No models available",
   disabled = false,
+  triggerLabel,
+  ariaLabel,
 }: ModelSelectProps<M>) {
   const [open, setOpen] = useState(false);
   const selected =
     value && "name" in value ? value : models.find((m) => sameModel(value, m));
   const account = selected ? accountOf(selected) : undefined;
+  const groups = groupModels(models);
+  // Open on the checked row, scrolled into view, not the list's first row.
+  const checkedGroup = groups.find((group) =>
+    group.models.some((m) => sameModel(value, m)),
+  );
+  const checked = checkedGroup?.models.find((m) => sameModel(value, m));
+  const showChecked = useCallback((list: HTMLDivElement | null) => {
+    if (!list) return;
+    requestAnimationFrame(() =>
+      list
+        .querySelector("[data-checked]")
+        ?.scrollIntoView?.({ block: "nearest" }),
+    );
+  }, []);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -167,17 +218,22 @@ export function ModelSelect<M extends ModelOption>({
           />
         }
         title={title ?? "Model"}
+        aria-label={ariaLabel}
       >
-        {selected ? (
+        {selected && triggerLabel === undefined ? (
           <ProviderIcon provider={selected.provider} size={15} />
         ) : null}
         <span className="min-w-0 flex-1 truncate">
-          {selected?.name ?? placeholder}
-          {account
-            ? ` · ${account.accountName}`
-            : selected && isAutomatic(selected)
-              ? " · Automatic"
-              : ""}
+          {triggerLabel ?? (
+            <>
+              {selected?.name ?? placeholder}
+              {account
+                ? ` · ${account.accountName}`
+                : selected && isAutomatic(selected)
+                  ? " · Automatic"
+                  : ""}
+            </>
+          )}
         </span>
         <ChevronDown />
       </PopoverTrigger>
@@ -185,18 +241,29 @@ export function ModelSelect<M extends ModelOption>({
         side={placement === "auto" ? "bottom" : placement}
         align="start"
         initialFocus={false}
+        className="w-80"
       >
-        <Command>
+        <Command
+          filter={modelSearchFilter}
+          {...(checkedGroup && checked
+            ? { defaultValue: rowValue(checkedGroup.key, checked) }
+            : {})}
+        >
           <CommandInput placeholder="Search models…" />
-          <CommandList>
+          <CommandList ref={showChecked} className="max-h-96">
             <CommandEmpty>{emptyLabel}</CommandEmpty>
-            {groupModels(models).map((group) => (
-              <CommandGroup key={group.key} heading={group.label}>
+            {groups.map((group) => (
+              // Headings stay in view, so a version keeps its account.
+              <CommandGroup
+                key={group.key}
+                heading={group.label}
+                className="overflow-visible **:[[cmdk-group-heading]]:sticky **:[[cmdk-group-heading]]:top-0 **:[[cmdk-group-heading]]:z-10 **:[[cmdk-group-heading]]:bg-popover"
+              >
                 {group.models.map((m) => (
                   <CommandItem
-                    key={`${group.key}/${m.provider}/${m.id}`}
-                    value={`${group.key}/${m.provider}/${m.id}`}
-                    keywords={[m.name, group.label]}
+                    key={rowValue(group.key, m)}
+                    value={rowValue(group.key, m)}
+                    keywords={[m.name, group.label, m.id]}
                     disabled={Boolean(isModelDisabled?.(m))}
                     aria-current={sameModel(value, m) ? "true" : undefined}
                     data-checked={sameModel(value, m) || undefined}
@@ -208,7 +275,14 @@ export function ModelSelect<M extends ModelOption>({
                     <ProviderIcon provider={m.provider} size={15} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate">{m.name}</span>
-                      <span className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <span className="flex items-center gap-1 whitespace-nowrap text-xs text-muted-foreground">
+                        {m.follows ? (
+                          <span>
+                            {m.follows.name}
+                            {m.follows.latest ? " · latest" : " · fixed"}
+                            {" ·"}
+                          </span>
+                        ) : null}
                         {formatContextTokens(m.contextWindow)} context{" "}
                         {m.reasoning ? (
                           <Gauge size={11} aria-label="reasoning" />

@@ -6,6 +6,7 @@
  */
 import {
   harnessForModelProvider,
+  isClaudeExactVersion,
   type Harness,
   type ModelOption,
 } from "@assistant/shared";
@@ -14,6 +15,7 @@ import {
   CLAUDE_SDK_MODELS,
   claudeSdkModelAlias,
   claudeSdkModelOption,
+  claudeSessionModelId,
   knownClaudeSdkModelAlias,
 } from "../claudeSdk/modelSettings.ts";
 
@@ -27,15 +29,17 @@ export function curatedModelOption(
   modelId: string,
 ): ModelOption | undefined {
   if (harness !== "claude-sdk") return undefined;
-  const alias = knownClaudeSdkModelAlias(modelId);
-  return alias ? claudeSdkModelOption(alias) : undefined;
+  return knownClaudeSdkModelAlias(modelId)
+    ? claudeSdkModelOption(modelId)
+    : undefined;
 }
 
-/** The Claude SDK alias a model id runs as; an unknown id runs as the default. */
-export function claudeModelAlias(
-  id: string | undefined,
-): ReturnType<typeof claudeSdkModelAlias> {
-  return claudeSdkModelAlias(id);
+/**
+ * The model id a Claude session runs as: an exact version as given, else its
+ * alias; an unknown id runs as the default.
+ */
+export function claudeSessionModel(id: string | undefined): string {
+  return claudeSessionModelId(id);
 }
 
 /** Every model id the Claude SDK's curated list offers. */
@@ -58,8 +62,10 @@ export function sessionClaudePin(
 ): { pinnedModelId?: string; persistedPinnedModelId?: string } {
   if (harnessForModelProvider(provider) !== "claude-sdk") return {};
   const agent = sessionAgent(sessionId);
+  // An exact version pins itself (`claudeSdk/modelResolution.ts`).
   if (
     !agent?.pinnedModel ||
+    isClaudeExactVersion(modelId) ||
     claudeSdkModelAlias(modelId) !== claudeSdkModelAlias(agent.model)
   )
     return {};

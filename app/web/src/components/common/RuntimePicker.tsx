@@ -9,7 +9,7 @@ import type { UsageIndicator } from "@assistant/shared/usage";
 import { Sparkles } from "lucide-react";
 import { ProviderIcon } from "./ProviderIcon.tsx";
 import { UsageCycleMeters } from "./UsageCycleMeters.tsx";
-import { THINKING_LABELS } from "./ModelThinkingSelect.tsx";
+import { ModelSelect, THINKING_LABELS } from "./ModelThinkingSelect.tsx";
 import { Slider } from "../ui/slider.tsx";
 import { Toggle } from "../ui/toggle.tsx";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group.tsx";
@@ -158,7 +158,12 @@ export function ProviderAccountRow({
   );
 }
 
-/** The model row: one pill per offered model, provider icon included. */
+/**
+ * The model row: one pill per offered model, provider icon included. Exact
+ * Claude versions (`versionOf`) get no pill of their own, unless selected: an
+ * alias pill names the version it runs, and the trailing Versions picker
+ * offers every model, the exact versions grouped apart.
+ */
 export function ModelQuickRow<M extends ModelOption>({
   models,
   selected,
@@ -172,6 +177,17 @@ export function ModelQuickRow<M extends ModelOption>({
   label?: string;
   disabled?: boolean;
 }) {
+  const isSelectedModel = (model: M) =>
+    model.provider === selected?.provider && model.id === selected?.id;
+  // A selected exact version sits right after its alias.
+  const pills = models
+    .filter((model) => !model.versionOf)
+    .flatMap((model) =>
+      selected?.versionOf === model.id && selected.provider === model.provider
+        ? [model, ...models.filter(isSelectedModel)]
+        : [model],
+    );
+  const hasVersions = models.some((model) => model.versionOf);
   return (
     <QuickRow
       label={label}
@@ -188,9 +204,8 @@ export function ModelQuickRow<M extends ModelOption>({
         variant="outline"
         disabled={disabled}
       >
-        {models.map((model) => {
-          const isSelected =
-            model.provider === selected?.provider && model.id === selected?.id;
+        {pills.map((model) => {
+          const isSelected = isSelectedModel(model);
           return (
             <ToggleGroupItem
               key={`${model.provider}:${model.id}`}
@@ -198,7 +213,11 @@ export function ModelQuickRow<M extends ModelOption>({
               role="option"
               aria-selected={isSelected}
               data-quick-selected={isSelected || undefined}
-              title={`Use ${model.name}`}
+              title={
+                model.follows
+                  ? `Use ${model.name} (runs ${model.follows.name})`
+                  : `Use ${model.name}`
+              }
             >
               <ProviderIcon
                 provider={model.provider}
@@ -210,12 +229,33 @@ export function ModelQuickRow<M extends ModelOption>({
                 }
               />
               <span className="min-w-0 truncate">{model.name}</span>
+              {model.follows ? (
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {versionNumber(model.follows.name)}
+                </span>
+              ) : null}
             </ToggleGroupItem>
           );
         })}
       </ToggleGroup>
+      {hasVersions ? (
+        <ModelSelect
+          models={[...models]}
+          value={selected}
+          onChange={onSelect}
+          disabled={disabled}
+          triggerLabel="Versions"
+          title="Pick an exact version or any other model"
+          className="h-8 shrink-0 snap-start text-sm"
+        />
+      ) : null}
     </QuickRow>
   );
+}
+
+/** The number of a version name: `Opus-5.6` is `5.6`. */
+function versionNumber(name: string): string {
+  return name.slice(name.lastIndexOf("-") + 1);
 }
 
 /**

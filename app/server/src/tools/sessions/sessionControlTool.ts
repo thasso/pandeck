@@ -443,7 +443,7 @@ function resolveAccountName(value: unknown): { id: string; name: string } {
   return { id: match.id, name: match.name };
 }
 
-/** "Claude Opus, high effort · Work", for results and cards. */
+/** "Opus, high effort · Work", for results and cards. */
 function runtimeText(
   model: { provider: string; id: string } | undefined,
   effort: string | undefined,

@@ -105,7 +105,9 @@ async function listings(
 }
 
 const claudeIds = (models: ModelOption[]): string[] =>
-  models.filter((m) => m.provider === "claude-sdk").map((m) => m.id);
+  models
+    .filter((m) => m.provider === "claude-sdk" && !m.versionOf)
+    .map((m) => m.id);
 
 const piModel: ModelOption = {
   provider: "github-copilot",
@@ -304,22 +306,22 @@ test("a Claude account offers the curated models its listing names; unknown keep
   );
 });
 
-test("entitlement judges the model a Claude run executes: case, older concrete ids and unknown input", async () => {
-  // Claude normalizes any accepted id to a curated alias at execution
-  // (`claudeSdkModelAlias`): another spelling or an older concrete id of a
-  // model runs that model, and an unknown id runs Sonnet.
+test("entitlement judges the model a Claude run executes: case, snapshots, exact versions and unknown input", async () => {
+  // Claude normalizes another spelling or a dated snapshot of a model to its
+  // curated alias at execution, and an unknown id runs Sonnet. An exact
+  // version (`claude-opus-4-1`) runs as itself: only where it is listed, or
+  // on an unknown account while it is a curated candidate.
   await listings({ c2: NO_HAIKU, c4: ["claude-opus-5-5"] });
   for (const modelId of [
     "HAIKU",
     "Haiku",
-    "claude-haiku-4-5",
     "claude-3-5-haiku-20241022",
     "CLAUDE-HAIKU-5-5",
   ]) {
     assert.equal(
       await accountLacksModel("c2", "claude-sdk", modelId),
       true,
-      `${modelId} runs Claude Haiku, which c2 does not list`,
+      `${modelId} runs Haiku, which c2 does not list`,
     );
     assert.equal(
       await accountLacksModel("c3", "claude-sdk", modelId),
@@ -329,14 +331,32 @@ test("entitlement judges the model a Claude run executes: case, older concrete i
   }
   assert.equal(await accountLacksModel("c2", "claude-sdk", "OPUS"), false);
   assert.equal(
-    await accountLacksModel("c2", "claude-sdk", "claude-opus-4-1"),
+    await accountLacksModel("c2", "claude-sdk", "claude-opus-5-5"),
     false,
+    "a listed exact version runs",
+  );
+  for (const modelId of ["claude-opus-4-1", "claude-haiku-4-5"]) {
+    assert.equal(
+      await accountLacksModel("c2", "claude-sdk", modelId),
+      true,
+      `${modelId} is an exact version c2 does not list`,
+    );
+    assert.equal(
+      await accountLacksModel("c3", "claude-sdk", modelId),
+      true,
+      `${modelId} is no curated candidate an unknown account runs`,
+    );
+  }
+  assert.equal(
+    await accountLacksModel("c3", "claude-sdk", "claude-opus-5-5"),
+    false,
+    "an unknown account runs a curated candidate",
   );
   for (const modelId of ["not-curated", "gpt-x", "sonnet", "claude-sonnet-4"])
     assert.equal(
       await accountLacksModel("c4", "claude-sdk", modelId),
       true,
-      `${modelId} runs Claude Sonnet, which c4 does not list`,
+      `${modelId} runs Sonnet, which c4 does not list`,
     );
   assert.equal(await accountLacksModel("c4", "claude-sdk", "opus"), false);
 });
@@ -559,9 +579,14 @@ test("a known listing naming a session's exact legacy pin offers it, though not 
     }),
     false,
   );
-  // Only a curated alias of that provider, and only with the integration on.
+  // An alias or an exact version of that provider, and only with the
+  // integration on: the listed version is offered as itself.
   assert.equal(
-    await accountOffersModel("legacy", "claude-sdk", "claude-opus-5", stored),
+    await accountOffersModel("legacy", "claude-sdk", "claude-opus-5"),
+    true,
+  );
+  assert.equal(
+    await accountOffersModel("legacy", "claude-sdk", "not-a-model", stored),
     false,
   );
   claudeEnabled = false;
@@ -731,6 +756,59 @@ test("D-2: marks survive the background refreshes and clear on the user's Refres
   assert.equal(modelMarkedUnavailable("o1", "openai-codex", "gpt-4o"), false);
   assert.equal(
     modelMarkedUnavailable("c1", "claude-sdk", "claude-mythos-5-2"),
+    false,
+  );
+});
+
+test("each alias names the version it runs, and the pickers offer its newest exact versions", async () => {
+  const opus = ["claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-7"];
+  // A plausible listing names at least one curated id.
+  const extra = ["claude-opus-5-8", "claude-sonnet-5-6"];
+  profiles = [claudeAccount("c1"), claudeAccount("c2")];
+  await listings({ c1: [...opus, "claude-sonnet-5-5"], c2: extra });
+  const settings = { claudeSdk: { enabled: true } } as AppSettings;
+  const claude = pickerModels(settings).filter(
+    (model) => model.provider === "claude-sdk",
+  );
+  const alias = claude.find((model) => model.id === "opus");
+  assert.deepEqual(alias?.follows, {
+    id: "claude-opus-5-8",
+    name: "Opus-5.8",
+    latest: true,
+  });
+  // The newest three over all accounts, each a version of its alias.
+  assert.deepEqual(
+    claude
+      .filter((model) => model.versionOf === "opus")
+      .map((model) => [model.id, model.name]),
+    [
+      ["claude-opus-5-8", "Opus-5.8"],
+      ["claude-opus-5-7", "Opus-5.7"],
+      ["claude-opus-5-6", "Opus-5.6"],
+    ],
+  );
+  // One account names only what it runs.
+  const c1 = await modelsForAccount({ id: "c1", provider: "claude" });
+  assert.equal(
+    c1.find((model) => model.id === "opus")?.follows?.id,
+    "claude-opus-5-7",
+  );
+
+  // A version fixed in Settings is what the alias follows where it runs.
+  const fixed = {
+    claudeSdk: { enabled: true, aliasVersions: { opus: "claude-opus-5-5" } },
+  } as unknown as AppSettings;
+  assert.deepEqual(
+    pickerModels(fixed).find((model) => model.id === "opus")?.follows,
+    { id: "claude-opus-5-5", name: "Opus-5.5", latest: false },
+  );
+  // Exact versions are model ids a session can run.
+  assert.equal(
+    await accountOffersModel("c1", "claude-sdk", "claude-opus-5-5"),
+    true,
+  );
+  assert.equal(
+    await accountOffersModel("c2", "claude-sdk", "claude-opus-5-5"),
     false,
   );
 });

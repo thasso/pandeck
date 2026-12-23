@@ -172,7 +172,11 @@ describe("applySettingsWrite (Task-1657)", () => {
   };
 
   it("allows the entry form only on the map and row settings", () => {
-    expect(SETTING_MAP_PATHS).toEqual([WINDOWS, "skills"]);
+    expect(SETTING_MAP_PATHS).toEqual([
+      WINDOWS,
+      "claudeSdk.aliasVersions",
+      "skills",
+    ]);
     expect(SETTING_ROW_PATHS).toEqual(["peerSpawnRuntimes"]);
     expect(() =>
       applySettingsWrite({}, current, {

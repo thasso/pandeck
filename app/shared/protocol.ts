@@ -357,6 +357,17 @@ export interface ModelOption {
    * of the app's OpenAI-compatible endpoint.
    */
   providerName?: string;
+  /**
+   * A Claude alias (`opus`): the exact version it runs now, and whether that
+   * is the newest version an account lists (`latest`) or one the user chose
+   * in Settings.
+   */
+  follows?: { id: string; name: string; latest: boolean };
+  /**
+   * An exact Claude version (`claude-opus-5-5`): the alias it belongs to. A
+   * session on a version stays on it; one on the alias follows the alias.
+   */
+  versionOf?: string;
 }
 
 /**
@@ -629,7 +640,7 @@ export const CLAUDE_SDK_MODELS: ModelOption[] = [
   {
     provider: CLAUDE_SDK_PROVIDER,
     id: "opus",
-    name: "Claude Opus",
+    name: "Opus",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"],
     // The `opus` alias runs with a 1M window; sessions report 1M.
@@ -638,7 +649,7 @@ export const CLAUDE_SDK_MODELS: ModelOption[] = [
   {
     provider: CLAUDE_SDK_PROVIDER,
     id: "sonnet",
-    name: "Claude Sonnet",
+    name: "Sonnet",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"],
     contextWindow: 200_000,
@@ -646,7 +657,7 @@ export const CLAUDE_SDK_MODELS: ModelOption[] = [
   {
     provider: CLAUDE_SDK_PROVIDER,
     id: "haiku",
-    name: "Claude Haiku",
+    name: "Haiku",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high", "xhigh"],
     contextWindow: 200_000,
@@ -657,7 +668,7 @@ export const CLAUDE_SDK_MODELS: ModelOption[] = [
   {
     provider: CLAUDE_SDK_PROVIDER,
     id: "fable",
-    name: "Claude Fable",
+    name: "Fable",
     reasoning: true,
     supportedThinkingLevels: ["low", "medium", "high", "xhigh"],
     contextWindow: 1_000_000,
@@ -667,7 +678,7 @@ export const CLAUDE_SDK_MODELS: ModelOption[] = [
   {
     provider: CLAUDE_SDK_PROVIDER,
     id: "mythos",
-    name: "Claude Mythos",
+    name: "Mythos",
     reasoning: true,
     supportedThinkingLevels: ["low", "medium", "high", "xhigh"],
     contextWindow: 1_000_000,
@@ -692,9 +703,56 @@ export function providerLabel(provider: string, providerName?: string): string {
   return provider;
 }
 
+/** A concrete Claude version id (`claude-opus-5-6`), parsed. */
+export interface ClaudeVersion {
+  id: string;
+  family: string;
+  major: number;
+  minor: number;
+}
+
+/** `claude-<family>-<major>[-<minor>]`; dated snapshots are not versions. */
+const CLAUDE_VERSION_ID = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/;
+
+/** The version a concrete Claude id names, or undefined for anything else. */
+export function parseClaudeVersion(
+  id: string | undefined,
+): ClaudeVersion | undefined {
+  const match = id ? CLAUDE_VERSION_ID.exec(id) : null;
+  if (!match) return undefined;
+  return {
+    id: id!,
+    family: match[1]!,
+    major: Number(match[2]),
+    minor: match[3] === undefined ? 0 : Number(match[3]),
+  };
+}
+
+/** Whether `id` names one exact Claude version rather than an alias. */
+export function isClaudeExactVersion(id: string | undefined): boolean {
+  return parseClaudeVersion(id) !== undefined;
+}
+
+function capitalized(word: string): string {
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
 /**
- * Picker model for the in-process Claude SDK provider, by alias, so the
- * `claude-sdk` provider is preserved on the synthetic optimistic session.
+ * A Claude model's display name: an alias by its family (`opus` is `Opus`),
+ * an exact version with its number (`claude-opus-5-6` is `Opus-5.6`).
+ */
+export function claudeVersionName(id: string): string {
+  const match = CLAUDE_VERSION_ID.exec(id);
+  if (!match) return capitalized(id);
+  const [, family = "", major, minor] = match;
+  return `${capitalized(family)}-${minor === undefined ? major : `${major}.${minor}`}`;
+}
+
+/**
+ * Picker model for the in-process Claude SDK provider, by alias or exact
+ * version, so the `claude-sdk` provider is preserved on the synthetic
+ * optimistic session. An exact version is its alias's model under its own id
+ * and name.
  */
 export function claudeSdkModelOption(
   id: string | undefined,
@@ -703,9 +761,13 @@ export function claudeSdkModelOption(
   const alias = claudeModelAlias(id);
   const base = CLAUDE_SDK_MODELS.find((model) => model.id === alias);
   if (!base) return undefined;
+  const option: ModelOption =
+    id && isClaudeExactVersion(id)
+      ? { ...base, id, name: claudeVersionName(id), versionOf: base.id }
+      : base;
   // Keep the model's own context window (e.g. 1M for Fable) unless the caller
   // supplies a learned value to override it.
-  return contextWindow ? { ...base, contextWindow } : base;
+  return contextWindow ? { ...option, contextWindow } : option;
 }
 
 export function claudeModelAlias(id: string | undefined): string {
@@ -1431,6 +1493,11 @@ export interface ForgejoConnectionStatus {
  */
 export interface ClaudeSdkSettings {
   enabled: boolean;
+  /**
+   * The exact version each alias runs, by alias id (`opus` →
+   * `claude-opus-5-5`). An alias without an entry runs the newest version.
+   */
+  aliasVersions?: Record<string, string>;
 }
 
 /** Request body for the prompt-refinement HTTP endpoint. */
@@ -4472,7 +4539,7 @@ export interface SessionRuntimeApprovalBody {
   targetTitle?: string;
   /** The definition the child was spawned as, when it was. */
   agentName?: string;
-  /** What the child runs on now, as display text ("Claude Opus · Work"). */
+  /** What the child runs on now, as display text ("Opus · Work"). */
   current: string;
   model: { provider: string; id: string; name: string };
   thinkingLevel?: ThinkingLevel;

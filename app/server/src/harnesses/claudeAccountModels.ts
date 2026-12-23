@@ -24,7 +24,10 @@ import {
   ClaudeModelGrants,
   type ClaudeAccountModelEvidence,
 } from "../claudeSdk/modelResolution.ts";
-import { CLAUDE_SDK_MODELS } from "../claudeSdk/modelSettings.ts";
+import {
+  CLAUDE_SDK_MODELS,
+  noteClaudeModelIds,
+} from "../claudeSdk/modelSettings.ts";
 import { fetchClaudeModelIdsViaGateway } from "../claudeSdk/modelsViaGateway.ts";
 import {
   CLAUDE_CLI_SIGNED_OUT,
@@ -216,6 +219,9 @@ export function createClaudeAccountModelCache(
             listed,
             readStartedAt,
           );
+        // A full listing teaches the families it names (a new one becomes an
+        // alias); CLI grants may come from a cached catalog and never do.
+        if (listing) noteClaudeModelIds(listed);
         const next = listing ? listed : new ClaudeModelGrants(listed);
         if (sameIds(entry.ids, next)) return;
         entry.ids = next;

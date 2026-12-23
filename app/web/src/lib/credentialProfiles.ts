@@ -109,7 +109,8 @@ export function pickerCredentialProfiles(
  * One option per provider+model, in first-offer order. Automatic may run any
  * contributing account, so the option offers every thinking level at least one
  * of them accepts — the first account's catalog alone could hide an effort
- * another account can run.
+ * another account can run — and names the version a Claude alias runs only
+ * when all of them run the same one.
  */
 function mergeModelOffers<M extends ModelOption>(offers: readonly M[]): M[] {
   const merged = new Map<string, { model: M; levels: Set<ThinkingLevel> }>();
@@ -120,6 +121,16 @@ function mergeModelOffers<M extends ModelOption>(offers: readonly M[]): M[] {
       entry.levels.add(level);
     if (offer.reasoning && !entry.model.reasoning)
       entry.model = { ...entry.model, reasoning: true };
+    // An alias names the version it runs only while every account agrees.
+    if (
+      entry.model.follows &&
+      offer !== entry.model &&
+      (offer.follows?.id !== entry.model.follows.id ||
+        offer.follows.latest !== entry.model.follows.latest)
+    ) {
+      const { follows: _varies, ...model } = entry.model;
+      entry.model = model as M;
+    }
     merged.set(key, entry);
   }
   return [...merged.values()].map(({ model, levels }) => ({

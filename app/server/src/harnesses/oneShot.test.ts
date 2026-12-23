@@ -337,7 +337,7 @@ test("a pinned Claude one-shot on an account whose listing lacks the model never
       assert.equal(err.name, "ModelUnavailableOnAccountError");
       assert.equal(
         err.message,
-        "Private can't run Claude Haiku. Refresh the model list or sign in again to retry.",
+        "Private can't run Haiku. Refresh the model list or sign in again to retry.",
       );
       return true;
     });
@@ -415,7 +415,7 @@ test.each(MYTHOS_LESS_READS)(
           assert.equal(err.name, "ModelUnavailableOnAccountError");
           assert.equal(
             err.message,
-            "Private can't run Claude Mythos. Refresh the model list or sign in again to retry.",
+            "Private can't run Mythos. Refresh the model list or sign in again to retry.",
           );
           return true;
         },

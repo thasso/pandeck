@@ -86,6 +86,9 @@ async function connectedModels(
   for (const profile of profiles) {
     const models = await modelsForAccount(profile).catch(() => []);
     for (const model of models) {
+      // A definition pins an exact Claude version through its alias's
+      // `pinnedIds`, so the version rows would only make a spec ambiguous.
+      if (model.versionOf) continue;
       const key = `${model.provider}:${model.id}`;
       if (!profile.enabled && byKey.has(key)) continue;
       byKey.set(key, model);

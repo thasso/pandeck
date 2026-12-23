@@ -9,6 +9,7 @@ import {
   chatWorktrees,
   noop,
 } from "../../fixtures/chat.ts";
+import { claudeVersionModels } from "../../fixtures/claudeModels.ts";
 import { settingsAgents } from "../../fixtures/settings.ts";
 import {
   failed,
@@ -22,6 +23,7 @@ function QuickStartPreview({
   initialAccount = null,
   initialRequiresEnterprise = false,
   accounts = chatAccounts,
+  models = chatModels,
 }: {
   state:
     | "default"
@@ -37,6 +39,8 @@ function QuickStartPreview({
   initialAccount?: string | null;
   initialRequiresEnterprise?: boolean;
   accounts?: typeof chatAccounts;
+  /** The picker's models: Claude's exact versions, in `ClaudeVersions`. */
+  models?: typeof chatModels;
 }) {
   const [agent, setAgent] = useState<AgentType>("developer");
   const [project, setProject] = useState<string | null>("pandeck");
@@ -46,7 +50,7 @@ function QuickStartPreview({
   const [requiresEnterprise, setRequiresEnterprise] = useState(
     initialRequiresEnterprise,
   );
-  const [model, setModel] = useState(chatModels[0]);
+  const [model, setModel] = useState(models[0]);
   const [thinking, setThinking] = useState<ThinkingLevel>("high");
   const [stagedAgent, setStagedAgent] = useState<string | null>(
     state === "agents" ? "test-reviewer" : null,
@@ -82,7 +86,7 @@ function QuickStartPreview({
         onSelectWorktree={setWorktree}
         newWorktreeStaged={newWorktree}
         onSelectNewWorktree={setNewWorktree}
-        models={chatModels}
+        models={models}
         selectedModel={model}
         onSelectModel={setModel}
         thinkingLevel={thinking}
@@ -146,5 +150,13 @@ export const AgentDefinitionsError = {
 } satisfies Story;
 export const Phone = {
   args: { state: "worktrees", frameWidth: 390 },
+  globals: { viewport: { value: "paPhone", isRotated: false } },
+} satisfies Story;
+/** Claude aliases name their version; exact versions sit behind Versions. */
+export const ClaudeVersions = {
+  args: { models: claudeVersionModels },
+} satisfies Story;
+export const ClaudeVersionsPhone = {
+  args: { models: claudeVersionModels, frameWidth: 390 },
   globals: { viewport: { value: "paPhone", isRotated: false } },
 } satisfies Story;

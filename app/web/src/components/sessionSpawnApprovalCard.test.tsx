@@ -25,7 +25,7 @@ const models: AccountModelOption[] = [
   {
     provider: "claude-sdk",
     id: "sonnet",
-    name: "Claude Sonnet",
+    name: "Sonnet",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high"],
     contextWindow: 200_000,
@@ -53,7 +53,7 @@ const card = (patch: Partial<ApprovalCardData> = {}): ApprovalCardData => ({
         responseRequested: true,
         provider: "claude-sdk",
         modelId: "sonnet",
-        modelName: "Claude Sonnet",
+        modelName: "Sonnet",
         credentialProfileId: "claude-default",
         accountName: "Work",
         thinkingLevel: "medium",
@@ -143,7 +143,7 @@ test("the read-only window recomputes after a smaller model re-pick and approval
   );
   await act(async () => modelButton?.click());
   const option = [...document.querySelectorAll('[role="option"]')].find(
-    (element) => element.textContent?.includes("Claude Sonnet"),
+    (element) => element.textContent?.includes("Sonnet"),
   );
   expect(option).toBeDefined();
   await act(async () => (option as HTMLElement).click());

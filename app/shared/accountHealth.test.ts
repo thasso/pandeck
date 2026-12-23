@@ -10,7 +10,7 @@ import {
 
 it.each([
   ["Mythos", "claude-mythos-1", true],
-  ["Claude Mythos", "claude-mythos-1", true],
+  ["Mythos", "claude-mythos-1", true],
   ["Opus", "claude-opus-5-5", true],
   ["Codex Spark", "gpt-5-3-codex-spark", true],
   ["mythos-1", "claude-mythos-2", false],

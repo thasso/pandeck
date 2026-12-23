@@ -4,6 +4,7 @@ import {
   ThinkingSelect,
 } from "../../../src/components/common/ModelThinkingSelect.tsx";
 import type { ModelOption } from "@assistant/shared";
+import { claudeVersionModels } from "../../fixtures/claudeModels.ts";
 const models: ModelOption[] = [
   {
     provider: "anthropic",
@@ -28,6 +29,19 @@ function ModelThinkingStory() {
     </div>
   );
 }
+export function ClaudeVersionsStory({ selected }: { selected: string }) {
+  const value = claudeVersionModels.find((m) => m.id === selected);
+  return (
+    <div className="flex flex-wrap items-center gap-3 p-8">
+      <ModelSelect
+        models={claudeVersionModels}
+        value={value}
+        onChange={() => {}}
+      />
+      <ThinkingSelect model={value} value="high" onChange={() => {}} />
+    </div>
+  );
+}
 const meta = {
   title: "Common/ModelThinkingSelect",
   component: ModelThinkingStory,
@@ -35,3 +49,9 @@ const meta = {
 } satisfies Meta<typeof ModelThinkingStory>;
 export default meta;
 export const ModelAndThinking = {} satisfies StoryObj<typeof meta>;
+export const ClaudeAliasSelected = {
+  render: () => <ClaudeVersionsStory selected="opus" />,
+} satisfies StoryObj<typeof meta>;
+export const ClaudeVersionSelected = {
+  render: () => <ClaudeVersionsStory selected="claude-opus-5-5" />,
+} satisfies StoryObj<typeof meta>;

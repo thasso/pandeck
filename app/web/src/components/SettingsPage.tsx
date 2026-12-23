@@ -5134,6 +5134,7 @@ function SecretField({
 
 const MODEL_LIST_PATHS = ["models.hidden", "models.order"];
 const MODEL_WINDOW_PATHS = ["models.compactionWindows"];
+const MODEL_VERSION_PATHS = ["claudeSdk.aliasVersions"];
 
 export function ModelsSection({
   models,
@@ -5148,9 +5149,16 @@ export function ModelsSection({
   onRefresh: () => void;
   refreshing: boolean;
 }) {
-  const visible = visibleModels(models, settings);
+  // An exact Claude version is not its own row: its alias row chooses it.
+  const versionsOf = (alias: ModelOption) =>
+    models.filter(
+      (m) => m.versionOf === alias.id && m.provider === alias.provider,
+    );
+  const listed = models.filter((m) => !m.versionOf);
+  const visible = visibleModels(listed, settings);
   const hiddenSet = new Set(settings.models.hidden);
-  const hidden = models.filter((m) => hiddenSet.has(modelKey(m)));
+  const hidden = listed.filter((m) => hiddenSet.has(modelKey(m)));
+  const liveModels = new Map(listed.map((m) => [modelKey(m), m]));
 
   // Local working copy so the list reorders live while dragging. It's resynced
   // whenever the persisted order changes — including a failed save, which leaves
@@ -5245,6 +5253,15 @@ export function ModelsSection({
         <SettingSourceAdornment paths={MODEL_LIST_PATHS} />
       </div>
       <p className="mt-2 text-sm text-muted-foreground">
+        A Claude alias runs the newest version an account lists, or the version
+        chosen here: sessions on Opus follow it, sessions on Opus-5.5 stay on
+        that version.
+      </p>
+      {/* The Claude alias versions are their own setting too. */}
+      <div className="mt-3">
+        <SettingSourceAdornment paths={MODEL_VERSION_PATHS} />
+      </div>
+      <p className="mt-2 text-sm text-muted-foreground">
         A model's compaction window is the context size at which its sessions
         compact. New sessions on the model start with the value set here;
         existing sessions keep theirs, and each session can change its own in
@@ -5269,9 +5286,13 @@ export function ModelsSection({
           <p aria-live="polite" className="sr-only">
             {moveAnnouncement}
           </p>
-          <ul ref={listRef} className="flex flex-col gap-1">
-            {items.map((m, i) => {
-              const key = modelKey(m);
+          <ul ref={listRef} className="@container flex flex-col gap-1">
+            {items.map((item, i) => {
+              const key = modelKey(item);
+              // The working copy holds the order only: a row renders the live
+              // model, so a changed version shows without a reorder.
+              const m = liveModels.get(key) ?? item;
+              const hasWindow = "range" in modelCompactionWindowRange(m);
               return (
                 <Item
                   key={key}
@@ -5301,13 +5322,59 @@ export function ModelsSection({
                     </div>
                     <div className="text-xs text-muted-foreground">
                       {m.provider}
+                      {m.follows
+                        ? ` · runs ${m.follows.name} (${m.follows.latest ? "latest" : "fixed"})`
+                        : ""}
                     </div>
                   </div>
-                  <ModelWindowControl
-                    model={m}
-                    tokens={settings.models.compactionWindows[key]}
-                    onSave={(tokens) => saveWindow(key, tokens)}
-                  />
+                  {/*
+                    Narrow rows put the controls on their own labelled line,
+                    full width with touch-sized targets; wide rows keep them
+                    inline.
+                  */}
+                  {(m.follows || hasWindow) && (
+                    <div className="order-last flex w-full min-w-0 gap-2 @xl:order-none @xl:w-auto">
+                      {m.follows && (
+                        <div className="flex min-w-0 flex-1 flex-col gap-1 @xl:w-40 @xl:flex-none">
+                          <span
+                            aria-hidden
+                            className="text-xs text-muted-foreground @xl:hidden"
+                          >
+                            Version
+                          </span>
+                          <AliasVersionControl
+                            alias={m}
+                            versions={versionsOf(m)}
+                            chosen={settings.claudeSdk.aliasVersions?.[m.id]}
+                            onSave={(version) =>
+                              onWrite([
+                                {
+                                  path: "claudeSdk.aliasVersions",
+                                  key: m.id,
+                                  value: version,
+                                },
+                              ])
+                            }
+                          />
+                        </div>
+                      )}
+                      {hasWindow && (
+                        <div className="flex min-w-0 flex-1 flex-col gap-1 @xl:w-36 @xl:flex-none">
+                          <span
+                            aria-hidden
+                            className="text-xs text-muted-foreground @xl:hidden"
+                          >
+                            Compaction
+                          </span>
+                          <ModelWindowControl
+                            model={m}
+                            tokens={settings.models.compactionWindows[key]}
+                            onSave={(tokens) => saveWindow(key, tokens)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <IconButton
                     label="Hide model"
                     onClick={() => hide(key)}
@@ -5355,6 +5422,40 @@ export function ModelsSection({
 }
 
 /**
+ * The version a Claude alias runs: the newest one an account lists, or one the
+ * user fixed. `null` returns the alias to the newest.
+ */
+function AliasVersionControl({
+  alias,
+  versions,
+  chosen,
+  onSave,
+}: {
+  alias: ModelOption;
+  versions: ModelOption[];
+  chosen: string | undefined;
+  onSave: (version: string | null) => void;
+}) {
+  return (
+    <NativeSelect
+      size="sm"
+      value={chosen ?? ""}
+      aria-label={`Version ${alias.name} runs`}
+      title={`Version ${alias.name} runs`}
+      onChange={(e) => onSave(e.target.value || null)}
+      className="w-full [&_select]:h-10 @xl:[&_select]:h-8"
+    >
+      <option value="">Latest</option>
+      {versions.map((v) => (
+        <option key={v.id} value={v.id}>
+          {v.name}
+        </option>
+      ))}
+    </NativeSelect>
+  );
+}
+
+/**
  * A Settings model row's default compaction window: the shared editor over
  * the model's range, or nothing when the model has none to pick within.
  */
@@ -5370,7 +5471,7 @@ function ModelWindowControl({
   const available = modelCompactionWindowRange(model);
   if (!("range" in available)) return null;
   return (
-    <div className="w-36 shrink-0">
+    <div className="w-full [&_button]:h-10 @xl:[&_button]:h-8">
       <CompactionWindowEditor
         range={available.range}
         tokens={tokens}

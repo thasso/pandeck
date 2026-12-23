@@ -16,13 +16,19 @@ import type {
 } from "@assistant/shared";
 import {
   CLAUDE_SDK_PROVIDER,
+  claudeVersionName,
   harnessForModelProvider,
+  isClaudeExactVersion,
 } from "@assistant/shared";
 import {
-  CLAUDE_SDK_MODELS,
+  claudeAliasModels,
+  claudeSdkModelOption,
+  newestClaudeVersionsFirst,
   type CuratedClaudeModel,
 } from "../claudeSdk/modelSettings.ts";
 import {
+  ClaudeModelGrants,
+  claudeAliasCandidates,
   resolveClaudeSdkModel,
   type ClaudeAccountModelEvidence,
 } from "../claudeSdk/modelResolution.ts";
@@ -39,7 +45,7 @@ import {
   subscribeClaudeAccountModelsChanged,
 } from "./claudeAccountModels.ts";
 import type { ClaudeModelPin } from "./claudeModelResolution.ts";
-import { claudeModelAlias, curatedModelOption } from "./curatedModels.ts";
+import { claudeSessionModel, curatedModelOption } from "./curatedModels.ts";
 import {
   clearAll as clearModelUnavailability,
   modelMarkedUnavailable,
@@ -66,6 +72,9 @@ function claudeOption({
   return model;
 }
 
+/** How many exact versions of each alias the pickers offer, newest first. */
+const OFFERED_VERSIONS_PER_ALIAS = 3;
+
 /**
  * What the resolution knows of one Claude account: its listing (undefined
  * while unknown) and the ids the provider refused to run on it.
@@ -82,37 +91,91 @@ function claudeAccountView(profileId: string): ClaudeAccountView {
   };
 }
 
-/**
- * Whether a Claude account offers a curated model: the per-account resolution
- * (`claudeSdk/modelResolution.ts`) finds an id for it. A known account offers
- * what its listing names a candidate of; an unknown one every alias but the
- * entitlement-gated ones; neither an alias whose every candidate it refused.
- */
-function listedOn(
-  model: CuratedClaudeModel,
+/** The ids the view's account runs `aliasOrId` as; undefined when it can't. */
+function resolveOn(
+  aliasOrId: string,
   account: ClaudeAccountView | undefined,
-): boolean {
-  return (
-    resolveClaudeSdkModel(
-      model.id,
-      account?.listed,
-      undefined,
-      undefined,
-      account?.refused,
-    ) !== undefined
+  preferred?: string,
+): string | undefined {
+  return resolveClaudeSdkModel(
+    aliasOrId,
+    account?.listed,
+    undefined,
+    undefined,
+    account?.refused,
+    preferred,
   );
 }
 
-/** The curated models one Claude account offers right now, without waiting. */
+/**
+ * The exact versions of an alias the accounts can run, newest first: every
+ * candidate (`claudeAliasCandidates`) one of them runs as a pin.
+ */
+function aliasVersionsOn(
+  model: CuratedClaudeModel,
+  accounts: readonly (ClaudeAccountView | undefined)[],
+): string[] {
+  const ids = new Set<string>();
+  for (const account of accounts) {
+    const listed = account?.listed;
+    const evidence = listed instanceof ClaudeModelGrants ? listed.ids : listed;
+    for (const id of claudeAliasCandidates(
+      model,
+      listed instanceof ClaudeModelGrants && model.offeredWhenUnknown
+        ? undefined
+        : evidence,
+    ))
+      if (resolveOn(id, account) !== undefined) ids.add(id);
+  }
+  return newestClaudeVersionsFirst(ids);
+}
+
+/**
+ * The options the accounts (`undefined`: an unknown account) offer, alias by
+ * alias: the alias, carrying the version it runs (the one fixed in
+ * `claudeSdk.aliasVersions` where an account runs it, else the newest any
+ * account runs), then its newest exact versions.
+ */
+function claudeOptionsOn(
+  settings: AppSettings,
+  accounts: readonly (ClaudeAccountView | undefined)[],
+): ModelOption[] {
+  if (!settings.claudeSdk.enabled) return [];
+  return claudeAliasModels().flatMap((model) => {
+    const preferred = settings.claudeSdk.aliasVersions?.[model.id];
+    const runs = new Set(
+      accounts
+        .map((account) => resolveOn(model.id, account, preferred))
+        .filter((id) => id !== undefined),
+    );
+    if (!runs.size) return [];
+    const fixed = preferred !== undefined && runs.has(preferred);
+    const follows = fixed ? preferred : newestClaudeVersionsFirst(runs)[0];
+    const alias: ModelOption = {
+      ...claudeOption(model),
+      ...(follows !== undefined && {
+        follows: {
+          id: follows,
+          name: claudeVersionName(follows),
+          latest: !fixed,
+        },
+      }),
+    };
+    return [
+      alias,
+      ...aliasVersionsOn(model, accounts)
+        .slice(0, OFFERED_VERSIONS_PER_ALIAS)
+        .map((id) => claudeSdkModelOption(id)),
+    ];
+  });
+}
+
+/** The Claude options one account offers right now, without waiting. */
 function claudeModelsFor(
   settings: AppSettings,
   profileId: string,
 ): ModelOption[] {
-  if (!settings.claudeSdk.enabled) return [];
-  const account = claudeAccountView(profileId);
-  return CLAUDE_SDK_MODELS.filter((model) => listedOn(model, account)).map(
-    claudeOption,
-  );
+  return claudeOptionsOn(settings, [claudeAccountView(profileId)]);
 }
 
 /**
@@ -120,17 +183,15 @@ function claudeModelsFor(
  * Claude account is enabled, what an unknown account offers.
  */
 function claudePickerModels(settings: AppSettings): ModelOption[] {
-  if (!settings.claudeSdk.enabled) return [];
   const accounts = listCredentialProfiles().filter(
     (profile) => profile.provider === "claude" && profile.enabled,
   );
-  return CLAUDE_SDK_MODELS.filter((model) =>
+  return claudeOptionsOn(
+    settings,
     accounts.length === 0
-      ? listedOn(model, undefined)
-      : accounts.some((account) =>
-          listedOn(model, claudeAccountView(account.id)),
-        ),
-  ).map(claudeOption);
+      ? [undefined]
+      : accounts.map((account) => claudeAccountView(account.id)),
+  );
 }
 
 /** Every model the pickers offer, across both harnesses. */
@@ -142,9 +203,9 @@ export function pickerModels(
 
 /**
  * The concrete versions the accounts can pin per alias model, over all of
- * them and in candidate order (newest first), whatever the accounts' order.
- * One account pins the candidates its listing names, or, while it is unknown,
- * every candidate of an alias an unknown account runs
+ * them, newest first, whatever the accounts' order. One account pins the
+ * versions of the alias its listing names, or, while it is unknown, every
+ * curated candidate of an alias an unknown account runs
  * (`claudeSdk/modelResolution.ts`). An alias follows new versions; a concrete
  * id names exactly one, so a pinned id is accepted only while it is one of
  * these.
@@ -158,14 +219,8 @@ export function pinnedModelIdsFor(
   const views = accounts
     .filter((account) => account.provider === "claude")
     .map((account) => claudeAccountView(account.id));
-  for (const model of CLAUDE_SDK_MODELS) {
-    const ids = model.sdkModelIds.filter((id) =>
-      views.some(
-        ({ listed, refused }) =>
-          resolveClaudeSdkModel(model.id, listed, id, undefined, refused) !==
-          undefined,
-      ),
-    );
+  for (const model of claudeAliasModels()) {
+    const ids = aliasVersionsOn(model, views);
     if (ids.length) pins.set(`${model.provider}:${model.id}`, ids);
   }
   return pins;
@@ -220,14 +275,9 @@ export async function accountOffersModel(
   if (harnessForModelProvider(provider) === "claude-sdk") {
     if (pin.pinnedModelId !== undefined)
       return !!(await pinnedModelOption(profileId, provider, modelId, pin));
-    await ensureClaudeAccountModels(profileId);
-    const settings = getSettings();
-    if (
-      !claudeModelsFor(settings, profileId).some(
-        (model) => model.provider === provider && model.id === modelId,
-      )
-    )
+    if (!getSettings().claudeSdk.enabled || !isClaudeModelId(modelId))
       return false;
+    await ensureClaudeAccountModels(profileId);
     return claudeModelRuns(profileId, modelId, pin);
   }
   if (modelMarkedUnavailable(profileId, provider, modelId)) return false;
@@ -247,15 +297,24 @@ export async function pinnedModelOption(
   modelId: string,
   pin: ClaudeModelPin,
 ): Promise<ModelOption | undefined> {
-  if (!getSettings().claudeSdk.enabled) return undefined;
-  const model = CLAUDE_SDK_MODELS.find(
-    (option) => option.provider === provider && option.id === modelId,
-  );
-  if (!model) return undefined;
+  if (
+    !getSettings().claudeSdk.enabled ||
+    provider !== CLAUDE_SDK_PROVIDER ||
+    !isClaudeModelId(modelId)
+  )
+    return undefined;
   await ensureClaudeAccountModels(profileId);
   return claudeModelRuns(profileId, modelId, pin)
-    ? claudeOption(model)
+    ? claudeSdkModelOption(modelId)
     : undefined;
+}
+
+/** An id a Claude session can name: an alias, or one exact version. */
+function isClaudeModelId(modelId: string): boolean {
+  return (
+    isClaudeExactVersion(modelId) ||
+    claudeAliasModels().some((model) => model.id === modelId)
+  );
 }
 
 /** Whether the Claude account's resolution finds an id for the model. */
@@ -267,7 +326,7 @@ function claudeModelRuns(
   const { listed, refused } = claudeAccountView(profileId);
   return (
     resolveClaudeSdkModel(
-      claudeModelAlias(modelId),
+      claudeSessionModel(modelId),
       listed,
       pin.pinnedModelId,
       pin.persistedPinnedModelId,
@@ -282,7 +341,7 @@ function claudeModelRuns(
  * account lacks what its listing names no candidate of, or a pin it does not
  * list; an unknown account lacks an entitlement-gated model (mythos) and a pin
  * outside what D1 allows. Claude normalizes every id it accepts
- * (`claudeModelAlias`): another spelling runs that curated model and an
+ * (`claudeSessionModel`): another spelling runs that curated model and an
  * unknown id the default, so that is the model judged. A candidate the
  * provider refused on the account never resolves. Any other provider lacks
  * exactly the (provider, id) it refused on the account

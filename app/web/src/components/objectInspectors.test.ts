@@ -422,7 +422,7 @@ describe("worktreeRelationGroups", () => {
           model: {
             provider: "claude-sdk",
             id: "sonnet",
-            name: "Claude Sonnet",
+            name: "Sonnet",
           },
           thinkingLevel: "medium",
         }),
@@ -446,7 +446,7 @@ describe("worktreeRelationGroups", () => {
         kind: "session",
         id: "older",
         title: "Older",
-        subtitle: "Claude SDK · Claude Sonnet · Medium",
+        subtitle: "Claude SDK · Sonnet · Medium",
         running: false,
       },
     ]);

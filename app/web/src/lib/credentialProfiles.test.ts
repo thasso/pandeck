@@ -39,11 +39,11 @@ describe("Automatic model choices", () => {
   const sonnet = {
     provider: "claude-sdk",
     id: "sonnet",
-    name: "Claude Sonnet",
+    name: "Sonnet",
     reasoning: true,
     contextWindow: 200_000,
   } satisfies ModelOption;
-  const opus = { ...sonnet, id: "opus", name: "Claude Opus" };
+  const opus = { ...sonnet, id: "opus", name: "Opus" };
   const gpt = {
     ...sonnet,
     provider: "openai-codex",
@@ -120,6 +120,24 @@ describe("Automatic model choices", () => {
     expect(automatic.map((model) => model.id)).toEqual(["sonnet"]);
     expect(automatic[0]).not.toHaveProperty("credentialProfileId");
     expect(options.slice(automatic.length)).toEqual(accountModels);
+  });
+
+  it("names the version an Automatic alias runs only while its accounts agree", () => {
+    const runs = (id: string, account: string): AccountModelOption => ({
+      ...opus,
+      follows: { id, name: id, latest: true },
+      credentialProfileId: account,
+      accountName: account,
+    });
+    const automaticOpus = (models: AccountModelOption[]) =>
+      slotModelOptions(models).filter(isAutomaticModelOption)[0];
+    expect(
+      automaticOpus([runs("Opus-5.6", "a"), runs("Opus-5.6", "b")])?.follows
+        ?.name,
+    ).toBe("Opus-5.6");
+    expect(
+      automaticOpus([runs("Opus-5.6", "a"), runs("Opus-5.5", "b")]),
+    ).not.toHaveProperty("follows");
   });
 });
 
@@ -209,7 +227,7 @@ describe("Automatic effort levels", () => {
   const lowOnly: ModelOption = {
     provider: "claude-sdk",
     id: "sonnet",
-    name: "Claude Sonnet",
+    name: "Sonnet",
     reasoning: true,
     supportedThinkingLevels: ["off", "low"],
     contextWindow: 200_000,

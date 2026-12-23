@@ -31,10 +31,7 @@ function model(
   };
 }
 
-const models = [
-  model(),
-  model({ id: "claude-haiku-4-5", name: "Claude Haiku" }),
-];
+const models = [model(), model({ id: "claude-haiku-4-5", name: "Haiku" })];
 
 const state = (index = 0) => ({
   model: models[index],

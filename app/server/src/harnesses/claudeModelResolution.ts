@@ -10,7 +10,10 @@ import {
   CLAUDE_SDK_PROVIDER,
   harnessForModelProvider,
 } from "@assistant/shared";
-import { claudeSdkModelOption } from "../claudeSdk/modelSettings.ts";
+import {
+  claudeSdkModelOption,
+  knownClaudeSdkModelAlias,
+} from "../claudeSdk/modelSettings.ts";
 import { resolveClaudeSdkModel } from "../claudeSdk/modelResolution.ts";
 import { credentialProfileById } from "../credentialProfiles.ts";
 import { getSettings } from "../settings.ts";
@@ -53,7 +56,9 @@ export function engineDisabledRefusal(provider: string): string | undefined {
 
 /**
  * The id `aliasOrId` runs on the account, after waiting (bounded) for the
- * account's first listing; an undefined account is unknown. Throws
+ * account's first listing; an undefined account is unknown. An alias runs the
+ * version fixed for it in `claudeSdk.aliasVersions` where the account runs
+ * that, else its newest. Throws
  * {@link ModelUnavailableOnAccountError} ("<account> can't run <model>.") when
  * the account does not offer it, a refused candidate skipped
  * (`modelUnavailability.ts`). With the Claude SDK disabled in settings
@@ -68,9 +73,11 @@ export async function resolveClaudeAccountModel(
   aliasOrId: string,
   pin: ClaudeModelPin = {},
 ): Promise<string> {
-  if (!getSettings().claudeSdk.enabled)
+  const settings = getSettings().claudeSdk;
+  if (!settings.enabled)
     throw new ModelUnavailableOnAccountError(CLAUDE_SDK_DISABLED_MESSAGE);
   if (profileId !== undefined) await ensureClaudeAccountModels(profileId);
+  const alias = knownClaudeSdkModelAlias(aliasOrId);
   const id = resolveClaudeSdkModel(
     aliasOrId,
     profileId !== undefined ? claudeAccountModelIds(profileId) : undefined,
@@ -79,6 +86,7 @@ export async function resolveClaudeAccountModel(
     profileId !== undefined
       ? unavailableModelIds(profileId, CLAUDE_SDK_PROVIDER)
       : undefined,
+    alias !== undefined ? settings.aliasVersions?.[alias] : undefined,
   );
   if (id !== undefined) return id;
   const account =

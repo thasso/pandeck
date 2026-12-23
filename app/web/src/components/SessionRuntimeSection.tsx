@@ -28,8 +28,7 @@ import {
   SelectValue,
 } from "./ui/select.tsx";
 import { Button } from "./ui/button.tsx";
-import { THINKING_LABELS } from "./common/ModelThinkingSelect.tsx";
-import { ProviderIcon } from "./common/ProviderIcon.tsx";
+import { ModelSelect, THINKING_LABELS } from "./common/ModelThinkingSelect.tsx";
 import {
   PROPERTY_TRIGGER,
   PropertyLabel,
@@ -93,7 +92,7 @@ const AUTOMATIC = "automatic";
 const modelKey = (model: { provider: string; id: string }) =>
   `${model.provider}\u0000${model.id}`;
 
-/** "Claude Opus · High · Work": the target, for the chip and the section. */
+/** "Opus · High · Work": the target, for the chip and the section. */
 export function runtimeTargetLabel(
   pending: SessionPendingRuntime,
   models: readonly ModelOption[],
@@ -152,48 +151,33 @@ export function SessionRuntimeSection({
   return (
     <PropertyList>
       <PropertyLabel>Model</PropertyLabel>
-      <Select
-        value={targetModel ? modelKey(targetModel) : ""}
-        onValueChange={(value) => {
-          const option = models.find((model) => modelKey(model) === value);
-          if (option)
-            control.onChange({
-              model: { provider: option.provider, id: option.id },
-            });
-        }}
-      >
-        <SelectTrigger
-          size="sm"
-          aria-label="Next turn's model"
-          className={PROPERTY_TRIGGER}
-        >
-          <SelectValue>
-            {targetModel ? (
-              <span className="flex min-w-0 items-center gap-2">
-                <ProviderIcon provider={targetModel.provider} size={14} />
-                <span className="min-w-0 truncate">
-                  {targetOption?.name ??
-                    (current.model &&
-                    modelKey(current.model) === modelKey(targetModel)
-                      ? current.model.name
-                      : undefined) ??
-                    targetModel.id}
-                </span>
-              </span>
-            ) : (
-              "No model"
-            )}
-          </SelectValue>
-        </SelectTrigger>
-        <SelectContent align="start" className="w-72">
-          {models.map((model) => (
-            <SelectItem key={modelKey(model)} value={modelKey(model)}>
-              <ProviderIcon provider={model.provider} size={14} />
-              <span className="min-w-0 truncate">{model.name}</span>
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      {/* The shared grouped picker: Claude's exact versions list apart. */}
+      <ModelSelect
+        models={models}
+        value={
+          targetOption ??
+          (targetModel
+            ? {
+                ...targetModel,
+                name:
+                  (current.model &&
+                  modelKey(current.model) === modelKey(targetModel)
+                    ? current.model.name
+                    : undefined) ?? targetModel.id,
+              }
+            : undefined)
+        }
+        onChange={(option) =>
+          control.onChange({
+            model: { provider: option.provider, id: option.id },
+          })
+        }
+        variant="field"
+        placeholder="No model"
+        title="Next turn's model"
+        ariaLabel="Next turn's model"
+        className={PROPERTY_TRIGGER}
+      />
 
       {levels.length > 0 ? (
         <>

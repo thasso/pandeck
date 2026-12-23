@@ -59,7 +59,7 @@ const models: AccountModelOption[] = [
   {
     provider: "claude-sdk",
     id: "sonnet",
-    name: "Claude Sonnet",
+    name: "Sonnet",
     reasoning: true,
     supportedThinkingLevels: ["off", "low", "medium", "high"],
     contextWindow: 200_000,
@@ -112,7 +112,7 @@ function newSessionUpdate(
         value: {
           provider: "claude-sdk",
           modelId: "sonnet",
-          modelName: "Claude Sonnet",
+          modelName: "Sonnet",
         },
         source: "definition",
       },
@@ -276,7 +276,7 @@ describe("a row reads as the Schedule it changes", () => {
     const thinking = region.querySelector(
       '[role="group"][aria-label="Thinking level"]',
     );
-    expect(model?.textContent).toContain("Agent default (Claude Sonnet)");
+    expect(model?.textContent).toContain("Agent default (Sonnet)");
     expect(model?.textContent).toContain("from roadmap-agent");
     expect(thinking?.textContent).toContain("set here");
     expect(region.textContent).toContain("Automatic");
@@ -539,7 +539,7 @@ describe("the runtime reads the definition from the agent library", () => {
     {
       ...models[0]!,
       id: "opus",
-      name: "Claude Opus",
+      name: "Opus",
     },
   ];
   const listedModel = (modelId: string) => ({
@@ -548,7 +548,7 @@ describe("the runtime reads the definition from the agent library", () => {
     modelId,
     thinkingLevel: "high" as const,
   });
-  /** roadmap-agent runs Claude Opus by default and lists only Opus. */
+  /** roadmap-agent runs Opus by default and lists only Opus. */
   const agentLibrary: EntryLibraryList = {
     libraryPath: "/disposable/agents",
     entries: [{ name: "roadmap-agent", description: "", path: "roadmap.md" }],
@@ -584,7 +584,7 @@ describe("the runtime reads the definition from the agent library", () => {
           value: {
             provider: "claude-sdk",
             modelId: "sonnet",
-            modelName: "Claude Sonnet",
+            modelName: "Sonnet",
           },
           source: "explicit",
           outsideDefinition: true,
@@ -608,7 +608,7 @@ describe("the runtime reads the definition from the agent library", () => {
       )!;
     expect(model().textContent).toContain("not in roadmap-agent's models");
     act(() => buttonIn(model(), "Use agent default").click());
-    expect(model().textContent).toContain("Agent default (Claude Opus)");
+    expect(model().textContent).toContain("Agent default (Opus)");
     expect(model().textContent).toContain("from roadmap-agent");
     expect(model().textContent).not.toContain("not in roadmap-agent's models");
     expect(approve(onResolve)).toEqual({
@@ -627,7 +627,7 @@ describe("the runtime reads the definition from the agent library", () => {
               value: {
                 provider: "claude-sdk",
                 modelId: "opus",
-                modelName: "Claude Opus",
+                modelName: "Opus",
               },
               source: "definition",
             },
@@ -646,12 +646,12 @@ describe("the runtime reads the definition from the agent library", () => {
       row("Roadmap update").querySelector<HTMLElement>(
         '[role="group"][aria-label="Model"]',
       )!;
-    expect(model().textContent).toContain("Agent default (Claude Opus)");
+    expect(model().textContent).toContain("Agent default (Opus)");
     await act(async () => buttonIn(model(), "Model").click());
     // Automatic leads; its Sonnet entry is the first one.
     const sonnet = [
       ...document.querySelectorAll<HTMLElement>('[role="option"]'),
-    ].find((element) => element.textContent?.includes("Claude Sonnet"));
+    ].find((element) => element.textContent?.includes("Sonnet"));
     await act(async () => sonnet!.click());
     expect(model().textContent).toContain("set here");
     expect(model().textContent).toContain("not in roadmap-agent's models");
@@ -725,7 +725,7 @@ function runtimeOnlyUpdate(): ScheduleChangeApprovalItem {
         value: {
           provider: "claude-sdk",
           modelId: "opus",
-          modelName: "Claude Opus",
+          modelName: "Opus",
         },
         source: "explicit",
       },
@@ -739,13 +739,9 @@ describe("an update's runtime reads before and after", () => {
     renderCard(card([runtimeOnlyUpdate()]));
     const region = row("Roadmap update");
     const runtime = runtimeSection(region);
-    expect(runtime.querySelector("del")?.textContent ?? "").toContain(
-      "Claude Sonnet",
-    );
+    expect(runtime.querySelector("del")?.textContent ?? "").toContain("Sonnet");
     expect(runtime.querySelector("del")?.textContent ?? "").toContain("Low");
-    expect(runtime.querySelector("ins")?.textContent ?? "").toContain(
-      "Claude Opus",
-    );
+    expect(runtime.querySelector("ins")?.textContent ?? "").toContain("Opus");
     expect(runtime.querySelector("ins")?.textContent ?? "").toContain("High");
     // The D8 target line stays one line: it carries no runtime.
     expect(region.querySelectorAll("del")).toHaveLength(1);
@@ -772,7 +768,7 @@ describe("an update's runtime reads before and after", () => {
     const runtime = runtimeSection(row("Roadmap update"));
     expect(runtime.querySelector("del")).toBeNull();
     expect(runtime.querySelector("ins")).toBeNull();
-    expect(runtime.textContent).toContain("Claude Sonnet");
+    expect(runtime.textContent).toContain("Sonnet");
   });
 });
 
@@ -932,9 +928,7 @@ describe("a decision in flight locks the editors; a resolved card shows the serv
       expect(region.textContent).not.toContain("Draft prompt");
       expect(region.textContent).not.toContain("07:15");
       const runtime = runtimeSection(region);
-      expect(runtime.querySelector("ins")?.textContent ?? "").toContain(
-        "Claude Opus",
-      );
+      expect(runtime.querySelector("ins")?.textContent ?? "").toContain("Opus");
       expect(runtime.querySelector("ins")?.textContent ?? "").toContain("High");
     });
   }
