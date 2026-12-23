@@ -99,6 +99,67 @@ test("harness account pins must be strings when supplied", () => {
     assert.equal(result.reason, "credentialProfileId must be a string");
 });
 
+test("well-shaped unavailable harness ids refuse without becoming session messages", () => {
+  const send = {
+    type: "harnessSend",
+    id: "draft",
+    harness: "antigravity",
+    agentType: "assistant",
+    text: "hello",
+  };
+  for (const msg of [
+    send,
+    { type: "newSession", agentType: "assistant", harness: "antigravity" },
+    {
+      type: "attachComments",
+      threadIds: ["t"],
+      session: { kind: "new", harness: "antigravity" },
+    },
+  ])
+    assert.deepEqual(validateClientMessage(msg), {
+      ok: false,
+      type: msg.type,
+      reason: "Antigravity is not available in Pandeck yet.",
+    });
+  assert.deepEqual(validateClientMessage({ ...send, harness: "__proto__" }), {
+    ok: false,
+    type: "harnessSend",
+    reason: "harness is not a known harness",
+  });
+  assert.equal(validateClientMessage({ ...send, text: 7 }).ok, false);
+});
+
+test("provider-only refusals can still use their command's answer channel", () => {
+  const model = { provider: "antigravity", id: "gemini-fixture" };
+  for (const msg of [
+    {
+      type: "harnessSend",
+      id: "draft",
+      harness: "claude-sdk",
+      agentType: "assistant",
+      text: "hello",
+      modelProvider: model.provider,
+      clientRequestId: "r1",
+    },
+    { type: "newSession", agentType: "assistant", model },
+    {
+      type: "attachComments",
+      threadIds: ["t"],
+      session: { kind: "new", harness: "pi", modelProvider: model.provider },
+    },
+    { type: "setModel", ...model },
+    { type: "setPendingRuntime", sessionId: "s", requestId: "r2", model },
+    {
+      type: "continueOnModel",
+      sessionId: "s",
+      requestId: "r3",
+      failureAt: 123,
+      model,
+    },
+  ])
+    assert.deepEqual(validateClientMessage(msg), { ok: true, msg });
+});
+
 const correlatedMessages = [
   { type: "deleteSession", id: "s" },
   { type: "archiveSession", id: "s" },

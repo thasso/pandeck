@@ -7,18 +7,57 @@ import {
   backgroundWorkBackendsForHarness,
   CLAUDE_SDK_PROVIDER,
   HARNESSES,
+  REGISTERED_HARNESSES,
+  executableHarnessForModelProvider,
   harnessForModelProvider,
   harnessSupportsBackgroundWorkBackend,
+  isHarness,
+  registeredHarness,
+  unavailableHarnessReason,
   type Harness,
 } from "./harnesses.ts";
 
 const HARNESS_IDS: Harness[] = ["pi", "claude-sdk"];
 
-test("every descriptor is keyed by its own id", () => {
-  for (const id of HARNESS_IDS) expect(HARNESSES[id].id).toBe(id);
+test("exactly two executable harnesses and one unavailable registration", () => {
+  expect(Object.keys(HARNESSES)).toEqual(HARNESS_IDS);
+  expect(Object.keys(REGISTERED_HARNESSES)).toEqual([
+    ...HARNESS_IDS,
+    "antigravity",
+  ]);
+  for (const id of HARNESS_IDS) {
+    expect(isHarness(id)).toBe(true);
+    expect(registeredHarness(id)).toMatchObject({
+      id,
+      availability: "executable",
+    });
+  }
+  expect(registeredHarness("antigravity")).toEqual({
+    id: "antigravity",
+    modelProvider: "antigravity",
+    availability: "unavailable",
+    label: "Antigravity",
+    reason: "Antigravity is not available in Pandeck yet.",
+  });
+  expect(isHarness("antigravity")).toBe(false);
+  for (const unknown of [
+    "google-antigravity",
+    "Antigravity",
+    "__proto__",
+    undefined,
+  ])
+    expect(registeredHarness(unknown)).toBeUndefined();
+  expect(harnessForModelProvider("antigravity")).toBe("antigravity");
+  expect(executableHarnessForModelProvider("antigravity")).toBeUndefined();
+  expect(unavailableHarnessReason("pi", "antigravity")).toBe(
+    "Antigravity is not available in Pandeck yet.",
+  );
+  expect(unavailableHarnessReason("antigravity", CLAUDE_SDK_PROVIDER)).toBe(
+    "Antigravity is not available in Pandeck yet.",
+  );
 });
 
-test("a Claude SDK model runs on the Claude harness; any other on pi", () => {
+test("Claude owns its picker provider; unreserved upstream providers belong to pi", () => {
   expect(harnessForModelProvider(CLAUDE_SDK_PROVIDER)).toBe("claude-sdk");
   for (const upstream of [
     "github-copilot",
@@ -26,6 +65,9 @@ test("a Claude SDK model runs on the Claude harness; any other on pi", () => {
     "openai-compatible-0123456789ab",
     "claude",
     "Claude-sdk",
+    "google-antigravity",
+    "Antigravity",
+    "antigravity-preview",
     "",
     "__proto__",
     "constructor",
@@ -45,7 +87,7 @@ test("only a harness with one picker provider names it", () => {
   }
 });
 
-test("every harness owns at least one background-work backend", () => {
+test("only executable harnesses own background-work backends", () => {
   for (const id of HARNESS_IDS) {
     expect(backgroundWorkBackendsForHarness(id).length).toBeGreaterThan(0);
   }
@@ -61,4 +103,8 @@ test("every harness owns at least one background-work backend", () => {
   ]);
   for (const id of HARNESS_IDS)
     expect(harnessSupportsBackgroundWorkBackend(id, "server-task")).toBe(true);
+  expect(backgroundWorkBackendsForHarness("antigravity")).toEqual([]);
+  expect(
+    harnessSupportsBackgroundWorkBackend("antigravity", "server-task"),
+  ).toBe(false);
 });

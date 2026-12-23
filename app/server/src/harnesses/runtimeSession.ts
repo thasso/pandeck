@@ -5,7 +5,13 @@
  * can fall back to a helper model on the chosen account.
  */
 import { randomUUID } from "node:crypto";
-import { harnessForModelProvider, type Harness } from "@assistant/shared";
+import {
+  harnessForModelProvider,
+  isHarness,
+  unavailableHarnessReason,
+  type Harness,
+  type RegisteredHarness,
+} from "@assistant/shared";
 import { getSettings } from "../settings.ts";
 import type { NewSession, PiModel, SessionStart } from "./create.ts";
 import { claudeSessionModel } from "./curatedModels.ts";
@@ -107,17 +113,29 @@ const engines: Record<Harness, RuntimeSessionEngine> = {
   },
 };
 
+function runtimeEngine(
+  harness: RegisteredHarness,
+  provider: string,
+): RuntimeSessionEngine {
+  const unavailable = unavailableHarnessReason(harness, provider);
+  if (unavailable) throw new Error(unavailable);
+  if (!isHarness(harness)) throw new Error("Unknown session harness.");
+  return engines[harness];
+}
+
 /** Exact peer/workflow selection with a caller-named ID where the engine takes one. */
 export function prepareNamedRuntime(
   start: SessionStart,
   selection: ModelSelection,
   deps: NamedRuntimeDeps,
 ): Preparation {
-  return engines[harnessForModelProvider(selection.provider)](
-    start,
-    selection,
-    { kind: "named", deps },
-  );
+  return runtimeEngine(
+    harnessForModelProvider(selection.provider),
+    selection.provider,
+  )(start, selection, {
+    kind: "named",
+    deps,
+  });
 }
 
 /** The PA's configured slot, on the account already chosen by accountForSlot. */
@@ -126,10 +144,14 @@ export function prepareAssistantRuntime(
   slot: ModelSelection,
   profileInstructions: string,
 ): Preparation {
-  return engines[harnessForModelProvider(slot.provider)](start, slot, {
-    kind: "assistant",
-    profileInstructions,
-  });
+  return runtimeEngine(harnessForModelProvider(slot.provider), slot.provider)(
+    start,
+    slot,
+    {
+      kind: "assistant",
+      profileInstructions,
+    },
+  );
 }
 
 /** The merge agent's exact model, refusing when its selected integration is disabled. */
@@ -137,11 +159,10 @@ export function prepareMergeRuntime(
   start: SessionStart,
   selection: ModelSelection,
 ): Preparation {
-  return engines[harnessForModelProvider(selection.provider)](
-    start,
-    selection,
-    { kind: "merge" },
-  );
+  return runtimeEngine(
+    harnessForModelProvider(selection.provider),
+    selection.provider,
+  )(start, selection, { kind: "merge" });
 }
 
 /** A schedule's frozen harness and model, with the same exact named preparation. */
@@ -149,10 +170,14 @@ export async function runtimeSessionSpec(
   start: SessionStart,
   runtime: ModelSelection & { readonly harness: Harness },
 ): Promise<NewSession | undefined> {
-  const preparation = engines[runtime.harness](start, runtime, {
-    kind: "named",
-    deps: { findPiModel: piModelForAccount, newSessionId: randomUUID },
-  });
+  const preparation = runtimeEngine(runtime.harness, runtime.provider)(
+    start,
+    runtime,
+    {
+      kind: "named",
+      deps: { findPiModel: piModelForAccount, newSessionId: randomUUID },
+    },
+  );
   const prepared =
     preparation instanceof Promise ? await preparation : preparation;
   return prepared?.spec;

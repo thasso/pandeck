@@ -455,6 +455,47 @@ test("the coordinator is a constrained Task-context session in the run worktree"
   assert.match(prompts[0]!.text, /verification report is a CLAIM/);
 });
 
+test("a frozen unavailable workflow role does not acquire a reusable session or create a substitute", async () => {
+  const { run } = createRun({
+    role: {
+      provider: "antigravity",
+      modelId: "gemini-fixture",
+      thinkingLevel: "medium",
+      credentialProfileId: "pi-profile",
+      family: "gemini",
+    },
+  });
+  const step = appendAgent(run.id, {
+    role: "coordinator",
+    objective: "review-decision",
+    resultContract: contracts.REVIEW_DECISION_CONTRACT_ID,
+  });
+  const priorId = `seed-coordinator-${run.id}`;
+  sessionStore.upsert({
+    id: priorId,
+    harness: "pi",
+    agentType: "workflow-coordinator",
+  });
+  const fallback = deps();
+  const acquireById = vi.fn(async () => driver(priorId));
+  const create = vi.fn(fallback.create);
+  const prompt = vi.fn(fallback.prompt);
+  const executor = agentExecutor.createWorkflowAgentExecutor({
+    ...fallback,
+    acquireById,
+    create,
+    prompt,
+  });
+  await assert.rejects(
+    executor.dispatch({ run, step, actor: ACTOR }),
+    /Antigravity is not available in Pandeck yet/,
+  );
+  assert.equal(acquireById.mock.calls.length, 0);
+  assert.equal(create.mock.calls.length, 0);
+  assert.equal(prompt.mock.calls.length, 0);
+  assert.equal(store.getStep(step.id)?.status, "pending");
+});
+
 test("the review decision reuses the coordinator's session and carries the evidence", async () => {
   const { run } = createRun();
   const executor = agentExecutor.createWorkflowAgentExecutor(deps());

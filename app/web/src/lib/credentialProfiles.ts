@@ -18,6 +18,7 @@ import {
   isSubscriptionAccountKind,
   supportedThinkingLevelsForModel,
   THINKING_LEVELS,
+  unavailableHarnessReason,
 } from "@assistant/shared";
 import { authHeaders, serverHttpOrigin } from "./serverOrigin.ts";
 
@@ -35,12 +36,14 @@ export function accountModelOptions(
   return orderCredentialProfilesByProvider(profiles)
     .filter((profile) => profile.enabled || profile.id === pinnedProfileId)
     .flatMap((profile) =>
-      (modelsByProfile[profile.id] ?? []).map((model) => ({
-        ...model,
-        credentialProfileId: profile.id,
-        accountName: profile.name,
-        ...(profile.enabled ? {} : { accountDisabled: true }),
-      })),
+      (modelsByProfile[profile.id] ?? [])
+        .filter((model) => !unavailableHarnessReason(undefined, model.provider))
+        .map((model) => ({
+          ...model,
+          credentialProfileId: profile.id,
+          accountName: profile.name,
+          ...(profile.enabled ? {} : { accountDisabled: true }),
+        })),
     );
 }
 
@@ -97,11 +100,13 @@ export function pickerCredentialProfiles(
   modelsByProfile: Record<string, ModelOption[]>,
   selectedId: string | null,
 ): CredentialProfileSummary[] {
-  const offers = (profile: CredentialProfileSummary) =>
-    modelsByProfile[profile.id] ?? [];
-  if (!profiles.some((profile) => offers(profile).length > 0)) return profiles;
+  const offersModel = (profile: CredentialProfileSummary) =>
+    modelsByProfile[profile.id]?.some(
+      (model) => !unavailableHarnessReason(undefined, model.provider),
+    );
+  if (!profiles.some(offersModel)) return profiles;
   return profiles.filter(
-    (profile) => profile.id === selectedId || offers(profile).length > 0,
+    (profile) => profile.id === selectedId || offersModel(profile),
   );
 }
 
@@ -115,6 +120,7 @@ export function pickerCredentialProfiles(
 function mergeModelOffers<M extends ModelOption>(offers: readonly M[]): M[] {
   const merged = new Map<string, { model: M; levels: Set<ThinkingLevel> }>();
   for (const offer of offers) {
+    if (unavailableHarnessReason(undefined, offer.provider)) continue;
     const key = `${offer.provider}:${offer.id}`;
     const entry = merged.get(key) ?? { model: offer, levels: new Set() };
     for (const level of supportedThinkingLevelsForModel(offer))
@@ -148,8 +154,11 @@ function mergeModelOffers<M extends ModelOption>(offers: readonly M[]): M[] {
 export function slotModelOptions(
   accountModels: AccountModelOption[],
 ): SlotModelOption[] {
+  const executable = accountModels.filter(
+    (model) => !unavailableHarnessReason(undefined, model.provider),
+  );
   const automatic = mergeModelOffers(
-    accountModels
+    executable
       .filter((option) => !option.accountDisabled)
       .map(
         ({
@@ -160,7 +169,7 @@ export function slotModelOptions(
         }): ModelOption => model,
       ),
   ).map((model): AutomaticModelOption => ({ ...model, automatic: true }));
-  return [...automatic, ...accountModels];
+  return [...automatic, ...executable];
 }
 
 /**
@@ -173,6 +182,8 @@ export function accountPinWarning(
   profiles: CredentialProfileSummary[],
   slot: { credentialProfileId?: string; provider?: string },
 ): string | undefined {
+  const unavailable = unavailableHarnessReason(undefined, slot.provider);
+  if (unavailable) return unavailable;
   const pinned = slot.credentialProfileId;
   if (!pinned) return undefined;
   const profile = profiles.find((item) => item.id === pinned);
@@ -300,8 +311,12 @@ export function automaticPreviewHint(
   profiles: CredentialProfileSummary[],
   modelProvider: string,
 ): { text: string; warning: boolean } | undefined {
-  const provider =
-    ACCOUNT_KINDS[accountKindForModelProvider(modelProvider)].label;
+  const kind = accountKindForModelProvider(modelProvider);
+  if (!kind) {
+    const reason = unavailableHarnessReason(undefined, modelProvider);
+    return reason ? { text: reason, warning: true } : undefined;
+  }
+  const provider = ACCOUNT_KINDS[kind].label;
   const name = profiles.find(
     (profile) => profile.id === preview.profileId,
   )?.name;

@@ -11,7 +11,7 @@
  */
 import {
   CLAUDE_SDK_PROVIDER,
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
   type Harness,
 } from "./harnesses.ts";
 import type { CredentialProfileProvider } from "./protocol.ts";
@@ -146,7 +146,7 @@ export function accountServesModel(
   if (account.provider === "openai-compatible") return false;
   return (
     ACCOUNT_KINDS[account.provider].harness ===
-    harnessForModelProvider(modelProvider)
+    executableHarnessForModelProvider(modelProvider)
   );
 }
 
@@ -165,10 +165,11 @@ const DEFAULT_ACCOUNT_KIND: Readonly<
  */
 export function accountKindForModelProvider(
   modelProvider: string,
-): CredentialProfileProvider {
+): CredentialProfileProvider | undefined {
   if (isOpenAiCompatibleModelProvider(modelProvider))
     return OPENAI_COMPATIBLE_PROVIDER_ID;
-  return DEFAULT_ACCOUNT_KIND[harnessForModelProvider(modelProvider)];
+  const harness = executableHarnessForModelProvider(modelProvider);
+  return harness === undefined ? undefined : DEFAULT_ACCOUNT_KIND[harness];
 }
 
 /**

@@ -11,6 +11,7 @@
 import {
   accountServesModel,
   harnessForModelProvider,
+  isHarness,
   type AgentType,
   type CredentialProfileProvider,
   type Harness,
@@ -56,8 +57,10 @@ export function startedModelDisabled(
   },
   model: Pick<ModelOption, "provider" | "id">,
 ): boolean {
+  const harness = harnessForModelProvider(model.provider);
+  if (!isHarness(harness)) return true;
   if (!session.started) return false;
-  if (session.harness !== harnessForModelProvider(model.provider)) return true;
+  if (session.harness !== harness) return true;
   switch (session.harness) {
     case "claude-sdk":
       return (

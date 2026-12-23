@@ -672,6 +672,27 @@ describe("persona checks", () => {
   });
 });
 
+test("an unavailable schedule model refuses even if a catalog claims to offer it", async () => {
+  const unavailable = model("antigravity", "gemini-fixture", ["low"]);
+  codex.models.push(unavailable);
+  for (const target of [
+    persona(unavailable.provider, unavailable.id, "low", {
+      credentialProfileId: codex.id,
+    }),
+    definition({ provider: unavailable.provider, modelId: unavailable.id }),
+  ])
+    await expect(resolveScheduledRuntime(target, automatic)).rejects.toThrow(
+      "Antigravity is not available in Pandeck yet.",
+    );
+  await expect(
+    resolveScheduleHints(
+      { model: { provider: unavailable.provider, modelId: unavailable.id } },
+      { kind: "definition" },
+    ),
+  ).rejects.toThrow("Antigravity is not available in Pandeck yet.");
+  expect(routed).toEqual([]);
+});
+
 describe("persona target: the frozen triple", () => {
   test("Automatic runs exactly the triple on a non-degraded account", async () => {
     const runtime = await resolveScheduledRuntime(

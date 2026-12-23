@@ -36,7 +36,9 @@
  */
 import { randomUUID } from "node:crypto";
 import {
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
+  unavailableHarnessReason,
+  type Harness,
   type PromptAttachment,
   type PullRequestInventoryItem,
   type PullRequestReviewSettings,
@@ -380,8 +382,15 @@ function summary(job: ReviewJobRecord) {
 
 /** The saved defaults, as the runtime a new job pins. */
 function selectionOf(settings: PullRequestReviewSettings): ReviewJobSelection {
+  const harness = executableHarnessForModelProvider(settings.provider);
+  if (!harness)
+    throw new PullRequestViewMergeError(
+      unavailableHarnessReason(undefined, settings.provider) ??
+        "No executable harness serves this model.",
+      409,
+    );
   return {
-    harness: harnessForModelProvider(settings.provider),
+    harness,
     provider: settings.provider,
     modelId: settings.modelId,
     thinkingLevel: settings.thinkingLevel,
@@ -510,6 +519,9 @@ async function runJob(id: string): Promise<void> {
 async function advance(queued: ReviewJobRecord): Promise<void> {
   // The runtime pinned at the press, never the defaults as they stand now.
   const selection = queued.selection;
+  const harness = selection.harness;
+  const unavailable = unavailableHarnessReason(harness, selection.provider);
+  if (unavailable) throw new JobEnded("refused", unavailable, false, true);
   let job = queued;
   // A session that already exists (a retry after a failed prompt, or after a
   // creation whose later step failed) is resumed in its own worktree; only a
@@ -575,7 +587,7 @@ async function advance(queued: ReviewJobRecord): Promise<void> {
     await promptExisting(job, existing, text);
     return;
   }
-  await startSession(job, text, checkoutTaskIds);
+  await startSession(job, harness, text, checkoutTaskIds);
 }
 
 /** The Review checkout, then proof that it stands at the head this job reviews. */
@@ -646,12 +658,12 @@ export function reviewJobTask(
 /** A new session through the first-send flow, its id recorded first. */
 async function startSession(
   job: ReviewJobRecord,
+  harness: Harness,
   text: string,
   checkoutTaskIds: readonly string[],
 ): Promise<void> {
   if (!job.worktreeId) throw new Error("The job has no verified checkout.");
   const selection = job.selection;
-  const harness = selection.harness;
   const identity = identityOf(job);
   const taskId = reviewJobTask(
     [

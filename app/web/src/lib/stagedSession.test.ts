@@ -249,6 +249,22 @@ describe("staging an agent definition", () => {
     expect(agentDraft(list, "nobody", accounts, "claude-1")).toBeUndefined();
   });
 
+  it("does not stage an unavailable model from a stale library projection", () => {
+    const stale = {
+      ...list,
+      agentRuntimes: {
+        stale: {
+          persona: "assistant",
+          provider: "antigravity",
+          modelId: "gemini-fixture",
+          thinkingLevel: "off",
+          models: [],
+        },
+      },
+    } satisfies EntryLibraryList;
+    expect(agentDraft(stale, "stale", accounts, "openai-1")).toBeUndefined();
+  });
+
   it("follows the library: keep its role whatever runs it, drop when gone", () => {
     const record = stagedSessionRecord({
       id: "draft",

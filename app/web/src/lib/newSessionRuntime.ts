@@ -3,6 +3,8 @@ import {
   clampThinkingLevelForModel,
   type Harness,
   harnessForModelProvider,
+  isHarness,
+  unavailableHarnessReason,
   type ModelOption,
   type PromptAttachment,
   type SessionMode,
@@ -12,8 +14,8 @@ import {
 
 export interface NewSessionRuntimeDefaults {
   harness: Harness;
-  provider?: string;
-  modelId?: string;
+  provider?: string | undefined;
+  modelId?: string | undefined;
   thinkingLevel: ThinkingLevel;
   /**
    * Build/Plan. REQUIRED (though it may be undefined = Build): a staged runtime
@@ -163,8 +165,12 @@ export function newSessionRuntimeDefaults(
   model: ModelOption | undefined,
   thinkingLevel: ThinkingLevel,
 ): NewSessionRuntimeDefaults {
+  const harness = harnessForModelProvider(model?.provider);
+  // These are remembered defaults, not an explicit selection to run.
+  if (!isHarness(harness))
+    return newSessionRuntimeDefaults(undefined, thinkingLevel);
   return {
-    harness: harnessForModelProvider(model?.provider),
+    harness,
     ...(model?.provider !== undefined ? { provider: model?.provider } : {}),
     ...(model?.id !== undefined ? { modelId: model?.id } : {}),
     thinkingLevel: clampThinkingLevelForModel(model, thinkingLevel),
@@ -240,9 +246,18 @@ export function reviewHandoffSessionTarget(input: {
 export function firstPromptRuntimeSelection(
   session:
     Pick<SessionState, "model" | "thinkingLevel" | "mode"> | null | undefined,
-): NewSessionRuntimeDefaults {
+  staged?: { harness: Harness; provider?: string | undefined } | null,
+): NewSessionRuntimeDefaults | { refused: string } {
+  const harness = harnessForModelProvider(session?.model?.provider);
+  const unavailable =
+    unavailableHarnessReason(staged?.harness, staged?.provider) ??
+    unavailableHarnessReason(harness);
+  if (!isHarness(harness) || unavailable)
+    return {
+      refused: unavailable ?? "No executable harness serves this model.",
+    };
   return {
-    harness: harnessForModelProvider(session?.model?.provider),
+    harness,
     ...(session?.model?.provider !== undefined
       ? { provider: session?.model?.provider }
       : {}),

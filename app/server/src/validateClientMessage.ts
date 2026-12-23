@@ -23,7 +23,8 @@
 import {
   BROADCAST_TOPICS,
   INITIATIVE_LAYOUT_COLLAPSE_LIMIT,
-  isHarness,
+  registeredHarness,
+  unavailableHarnessReason,
   isSessionPeerTurnCap,
   isPeerRuntimeRelativeCost,
   isThinkingLevel,
@@ -1365,13 +1366,14 @@ const validateQueuePrompt: Validator = (msg) => {
 const validateHarnessSend: Validator = (msg) => {
   if (!isString(msg.id)) return "id is required and must be a string";
   if (!isString(msg.harness)) return "harness is required and must be a string";
-  if (!isHarness(msg.harness)) return "harness is not a known harness";
+  const entry = registeredHarness(msg.harness);
+  if (!entry) return "harness is not a known harness";
   if (!isString(msg.agentType))
     return "agentType is required and must be a string";
   if (!isString(msg.text)) return "text is required and must be a string";
   const attachments = checkAttachments(msg);
   if (attachments) return attachments;
-  return null;
+  return entry.availability === "unavailable" ? entry.reason : null;
 };
 
 const validateNewSession: Validator = (msg) => {
@@ -1381,7 +1383,8 @@ const validateNewSession: Validator = (msg) => {
     if (!isString(model.provider)) return "model.provider must be a string";
     if (!isString(model.id)) return "model.id must be a string";
   }
-  return null;
+  const harness = msg.harness;
+  return isString(harness) ? (unavailableHarnessReason(harness) ?? null) : null;
 };
 
 const validateAssignTaskProjects: Validator = (msg) => {
@@ -1601,7 +1604,7 @@ const validateAttachComments: Validator = (msg) => {
     return "threadIds is required and must be a string array";
   if (msg.threadIds.length < 1 || msg.threadIds.length > 20)
     return "threadIds must contain between 1 and 20 ids";
-  if (isString(msg.sessionId)) return null;
+  if (isString(msg.sessionId) && msg.session === undefined) return null;
   const session = msg.session;
   if (!isPlainObject(session)) return "sessionId or session is required";
   if (session.kind === "existing") {
@@ -1610,8 +1613,11 @@ const validateAttachComments: Validator = (msg) => {
     return checkOptionalFields(session, { additionalPrompt: STRING });
   }
   if (session.kind === "new") {
-    if (!isString(session.harness) || !isHarness(session.harness))
+    const harness = session.harness;
+    if (!isString(harness))
       return "session.harness must be 'pi' or 'claude-sdk'";
+    const entry = registeredHarness(harness);
+    if (!entry) return "session.harness must be 'pi' or 'claude-sdk'";
     const optional = checkOptionalFields(session, {
       agentType: STRING,
       modelProvider: STRING,
@@ -1623,7 +1629,10 @@ const validateAttachComments: Validator = (msg) => {
       additionalPrompt: STRING,
     });
     if (optional) return optional;
-    return checkAttachments(session);
+    return (
+      checkAttachments(session) ??
+      (entry.availability === "unavailable" ? entry.reason : null)
+    );
   }
   return "session.kind must be 'existing' or 'new'";
 };

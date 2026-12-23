@@ -21,7 +21,8 @@
 import {
   accountPinForModel,
   clampThinkingLevelForModel,
-  harnessForModelProvider,
+  executableHarnessForModelProvider,
+  unavailableHarnessReason,
   peerRuntimeUnavailableReason,
   supportedThinkingLevelsForModel,
   type AccountModelOption,
@@ -137,6 +138,11 @@ export async function resolveScheduledRuntime(
   try {
     const shape = scheduleTargetShapeError(target);
     if (shape !== null) throw new ScheduledRuntimeRefusedError(shape);
+    const unavailable = unavailableHarnessReason(
+      undefined,
+      target.runtime.provider,
+    );
+    if (unavailable) throw new ScheduledRuntimeRefusedError(unavailable);
     if (target.agent === undefined) {
       assertPersonaAvailable(target.agentType);
       return await personaRuntime(target, requiresEnterprise);
@@ -209,7 +215,7 @@ async function definitionRuntime(
       });
     return {
       agentType: target.agentType,
-      harness: harnessForModelProvider(spawn.provider),
+      harness: scheduledHarness(spawn.provider),
       provider: spawn.provider,
       modelId: spawn.modelId,
       ...(spawn.modelName ? { modelName: spawn.modelName } : {}),
@@ -273,7 +279,7 @@ async function definitionRuntime(
   );
   return {
     agentType: target.agentType,
-    harness: harnessForModelProvider(runtime.provider),
+    harness: scheduledHarness(runtime.provider),
     ...runtime,
     ...(model.name ? { modelName: model.name } : {}),
     credentialProfileId: profileId,
@@ -335,7 +341,7 @@ async function personaRuntime(
   );
   return {
     agentType: target.agentType,
-    harness: harnessForModelProvider(provider),
+    harness: scheduledHarness(provider),
     ...runtime,
     ...(model.name ? { modelName: model.name } : {}),
     credentialProfileId: profileId,
@@ -346,6 +352,15 @@ async function personaRuntime(
       account: pin !== undefined ? "pinned" : "automatic",
     },
   };
+}
+
+function scheduledHarness(provider: string): Harness {
+  const harness = executableHarnessForModelProvider(provider);
+  if (!harness)
+    throw new ScheduledRuntimeRefusedError(
+      unavailableHarnessReason(undefined, provider),
+    );
+  return harness;
 }
 
 /** The refusal of a personal account where an enterprise one is required. */
@@ -399,6 +414,8 @@ async function connectedModel(
   provider: string,
   modelId: string,
 ): Promise<AccountModelOption> {
+  const unavailable = unavailableHarnessReason(undefined, provider);
+  if (unavailable) throw new ScheduledRuntimeRefusedError(unavailable);
   const byKey = new Map<string, AccountModelOption>();
   for (const option of await sources.accountOptions())
     if (!option.accountDisabled)

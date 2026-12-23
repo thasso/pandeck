@@ -1,4 +1,7 @@
-import type { DisplayMessage } from "@assistant/shared";
+import {
+  unavailableHarnessReason,
+  type DisplayMessage,
+} from "@assistant/shared";
 import {
   permanentAssistantStore,
   type PermanentAssistantQueueItem,
@@ -248,6 +251,11 @@ function acquirePermanentAssistant(): Promise<PermanentAssistantDriver> {
   return promise;
 }
 
+function assertAssistantModelAvailable(provider: string): void {
+  const unavailable = unavailableHarnessReason(undefined, provider);
+  if (unavailable) throw new Error(unavailable);
+}
+
 async function acquireOrCreatePermanentAssistant(
   mine: number,
 ): Promise<PermanentAssistantDriver> {
@@ -256,6 +264,9 @@ async function acquireOrCreatePermanentAssistant(
   // created here stays behind as empty history.
   const rotated = () => mine !== generation;
   const profile = getSettings().permanentAssistant;
+  // The saved profile can outlive an interrupted rotation. An existing
+  // binding is not permission to run on a different profile.
+  assertAssistantModelAvailable(profile.provider);
   const { cwd, notice } = resolveAssistantWorkingDirectory(
     profile.workingDirectory,
   );
@@ -348,6 +359,10 @@ async function drainPermanentAssistantQueue(): Promise<void> {
           item.source === "slack"
             ? await permanentAssistantReadBoundary()
             : { updatedAt: 0, unread: false };
+        // Acquisition and the Slack read boundary may yield to a settings save.
+        assertAssistantModelAvailable(
+          getSettings().permanentAssistant.provider,
+        );
         const beforeIds = new Set(
           driver.snapshot().map((message) => message.id),
         );

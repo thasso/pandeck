@@ -254,6 +254,13 @@ export async function pickAccount(
   request: AccountPickRequest,
 ): Promise<AccountPickResult> {
   const kind = accountKindForModelProvider(request.model.provider);
+  if (!kind)
+    return {
+      profileId: null,
+      degraded: request.requiresEnterprise
+        ? "no-enterprise-account"
+        : "no-enabled-account",
+    };
   const profiles = listCredentialProfiles().filter(
     (profile) =>
       accountServesModel(profile, request.model.provider) &&

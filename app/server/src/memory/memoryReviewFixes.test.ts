@@ -8,7 +8,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, test } from "vitest";
+import { afterAll, beforeEach, test, vi } from "vitest";
+import type { ServerMessage } from "@assistant/shared";
+import type { WebSocket } from "ws";
 import type { MemoryProcessorRunner } from "./memoryProcessor.ts";
 import type {
   HostCompactionOutcome,
@@ -662,6 +664,121 @@ test("unconfigured processor defers (releases) observations instead of burning r
         thinkingLevel: "off",
       },
     },
+  });
+});
+
+const unavailableProcessorMessage =
+  "Antigravity is not available in Pandeck yet.";
+
+async function withUnavailableProcessor(
+  check: () => Promise<void>,
+): Promise<void> {
+  const { getSettings, updateSettings } = await import("../settings.ts");
+  const before = getSettings().memory;
+  updateSettings({
+    memory: {
+      ...before,
+      learningMode: "adaptive",
+      processor: {
+        provider: "antigravity",
+        modelId: "gemini-fixture",
+        thinkingLevel: "off",
+      },
+    },
+  });
+  const slots = await import("../settingsModelSlots.ts");
+  const oneShot = await import("../harnesses/oneShot.ts");
+  const { memoryProcessorStore } =
+    await import("../db/memoryProcessorStore.ts");
+  const account = vi.spyOn(slots, "accountForSlot");
+  const run = vi
+    .spyOn(oneShot, "runOneShot")
+    .mockRejectedValue(new Error("Unexpected memory model call"));
+  try {
+    await check();
+    assert.equal(account.mock.calls.length, 0, "account resolution");
+    assert.equal(run.mock.calls.length, 0, "model calls");
+    assert.deepEqual(memoryProcessorStore.recent(), [], "no call reservation");
+  } finally {
+    account.mockRestore();
+    run.mockRestore();
+    updateSettings({ memory: before });
+  }
+}
+
+test("the scheduler releases observations claimed for an unavailable saved processor", async () => {
+  await withUnavailableProcessor(async () => {
+    const observation = memoryObservationStore.enqueue({
+      sessionId: "s1",
+      userTurnId: "reserved-processor",
+      persona: "personal-assistant",
+      humanText: "Synthetic preference to process later",
+      sourceTimestampMs: nowMs,
+      timezone: "UTC",
+      createdAt: nowMs,
+    });
+    // Keep the real runner installed so the scheduler goes through config admission.
+    await sched.memoryScheduler.flushSession("s1", "fixture");
+    const released = memoryObservationStore.get(observation.id);
+    assert.equal(released?.state, "pending");
+    assert.equal(released?.attempts, 1, "claimed exactly once");
+    assert.equal(released?.claimedAtMs, undefined, "claim cleared");
+    assert.equal(released?.humanText, observation.humanText);
+  });
+});
+
+test("consolidation defers an unavailable saved processor without changing cards", async () => {
+  await withUnavailableProcessor(async () => {
+    svc.createMemory({
+      text: "One fixture fact",
+      kind: "fact",
+      provenance: prov,
+    });
+    svc.createMemory({
+      text: "Another fixture fact",
+      kind: "fact",
+      provenance: prov,
+    });
+    const before = memoryStore.activeCards();
+    assert.equal(before.length, 2);
+    assert.deepEqual(await proc.runConsolidation(), {
+      ran: false,
+      reason: "unconfigured",
+      operationsApplied: 0,
+      operations: [],
+    });
+    assert.deepEqual(memoryStore.activeCards(), before);
+  });
+});
+
+test("the unavailable saved processor answers the correlated memory status request", async () => {
+  await withUnavailableProcessor(async () => {
+    const { Connection } = await import("../connection.ts");
+    const sent: ServerMessage[] = [];
+    const conn = new Connection({
+      OPEN: 1,
+      readyState: 1,
+      send: (frame: string) => sent.push(JSON.parse(frame)),
+    } as unknown as WebSocket);
+    try {
+      await conn.handle({ type: "memoryStatus", requestId: "fixture-status" });
+      assert.deepEqual(sent, [
+        {
+          type: "memoryStatusResult",
+          requestId: "fixture-status",
+          processor: {
+            configured: false,
+            message: unavailableProcessorMessage,
+          },
+        },
+        {
+          type: "mutationSettled",
+          requestId: "fixture-status",
+        },
+      ]);
+    } finally {
+      conn.dispose();
+    }
   });
 });
 

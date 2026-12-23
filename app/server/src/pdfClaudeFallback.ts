@@ -6,7 +6,10 @@
  * DATA_DIR (the routed one unless one is named). Registered once at startup.
  */
 import { Buffer } from "node:buffer";
-import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
+import {
+  CLAUDE_SDK_PROVIDER,
+  unavailableHarnessReason,
+} from "@assistant/shared";
 import { CLAUDE_SDK_DISABLED_MESSAGE } from "./harnesses/claudeModelResolution.ts";
 import { EmptyAnswerError, runOneShot } from "./harnesses/oneShot.ts";
 import { PDF_MIME, setPdfClaudeFallback } from "./documentConversion.ts";
@@ -37,6 +40,8 @@ export function registerPdfClaudeFallback(): void {
     const appSettings = getSettings();
     const settings = appSettings.pdfConversion;
     if (!settings.fallbackEnabled) return null;
+    const unavailable = unavailableHarnessReason(undefined, settings.provider);
+    if (unavailable) return { unavailable };
     if (!appSettings.claudeSdk.enabled)
       return { unavailable: CLAUDE_SDK_DISABLED_MESSAGE };
     if (

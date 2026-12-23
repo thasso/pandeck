@@ -6,6 +6,8 @@ import {
   DEFAULT_HELPER_MODEL,
   HARNESSES,
   harnessForModelProvider,
+  unavailableHarnessReason,
+  isHarness,
   isSubscriptionAccountKind,
   type CredentialProfileProvider,
   type Harness,
@@ -22,6 +24,7 @@ import { accountLacksModel } from "./harnesses/models.ts";
 import {
   assertAccountCanRunModel,
   noAccountCanRunModelError,
+  NoEnabledAccountError,
 } from "./settingsModelSlots.ts";
 
 /** How an engine's `switchAccount` moves a session. */
@@ -127,6 +130,12 @@ export async function resolveSessionAccount(
   },
   options: { inheritedPin?: boolean } = {},
 ): Promise<string> {
+  const unavailable = unavailableHarnessReason(
+    harness,
+    selection.modelProvider,
+  );
+  if (unavailable) throw new Error(unavailable);
+  if (!isHarness(harness)) throw new Error("Unknown session harness.");
   // The harness supplies only the default model when the selection names none.
   const defaultModel = HARNESSES[harness].defaultModel ?? DEFAULT_HELPER_MODEL;
   const model = {
@@ -134,6 +143,7 @@ export async function resolveSessionAccount(
     modelId: selection.modelId ?? defaultModel.modelId,
   };
   const kind = accountKindForModelProvider(model.provider);
+  if (!kind) throw new NoEnabledAccountError(model.provider);
   const label = ACCOUNT_KINDS[kind].label;
   if (harnessForModelProvider(model.provider) !== harness)
     throw new Error(`Select an enabled ${label} credential profile.`);

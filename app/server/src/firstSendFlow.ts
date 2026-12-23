@@ -14,6 +14,7 @@
  */
 import {
   isOrdinarilyCreatableAgentType,
+  unavailableHarnessReason,
   type AgentType,
   type PromptAttachment,
   type TaskSessionRef,
@@ -207,6 +208,11 @@ export async function runFirstSend(
 ): Promise<LiveSession | undefined> {
   // The engine the send asks for: a wire ref, not a stored session's.
   const harness = msg.harness;
+  const unavailable = unavailableHarnessReason(harness, msg.modelProvider);
+  if (unavailable) {
+    host.refuse({ message: unavailable, onSession: true });
+    return undefined;
+  }
   const engine = firstSendEngine(harness);
   if (engine.disabled()) {
     host.refuse({ message: `The ${harness} engine is switched off.` });
