@@ -28,7 +28,7 @@
  *   refused request's body is never read.
  * - **The socket (AC4, requester ruling M1).** `handle` marks it before any
  *   await: `active` until the transfer's reply finishes or the response
- *   closes, then `done`. Both listeners call `heldByTransfer` before any
+ *   closes (a winning GET: until its output hold settles), then `done`. Both listeners call `heldByTransfer` before any
  *   other dispatch, `checkContinue` and the model port's CONNECT included: a
  *   later request on an active socket is not dispatched; closed with the
  *   transfer, and it starts no timer and gets no 100 Continue. One on a done
@@ -44,8 +44,9 @@
  *   wins. The same redemption serves `GET /mcp-transfer/<id>`, by kind: a
  *   download needs the binding's caller to still expose its origin tool and
  *   no request body; then the take, and the raw bytes under
- *   `MCP_FILE_OUTPUT_MS` with the shared body writer. Its one terminal step
- *   (start-window expiry from issue, an unflushed answer, or the GET's
+ *   `MCP_FILE_OUTPUT_MS` with the shared body writer, which owns the socket
+ *   exclusively and succeeds only once its queue is empty. Its one terminal
+ *   step (start-window expiry from issue, an unflushed answer, or the GET's
  *   writer exit together with the response's `finish` or `close`) deletes
  *   the address, drops the bytes and releases the hold once. A loser, a
  *   GET on a `pending` address and a method that does not match the kind
@@ -386,16 +387,24 @@ export function heldByTransfer(req: http.IncomingMessage): boolean {
   return state !== undefined;
 }
 
-/** Marks `req`'s socket `active` until `res` finishes or closes. */
+/**
+ * Marks `req`'s socket `active` until `res` finishes or closes. The answer
+ * detaches both listeners: a winning GET moves the socket to `done` itself,
+ * once its writer has exited (fix1 step 7).
+ */
 function markTransferSocket(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-): void {
+): () => void {
   const socket = req.socket;
   transferSockets.set(socket, "active");
   const done = () => transferSockets.set(socket, "done");
   res.once("finish", done);
   res.once("close", done);
+  return () => {
+    res.off("finish", done);
+    res.off("close", done);
+  };
 }
 
 /**
@@ -616,7 +625,7 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
     handle(req, res, route, timing) {
       // Before anything can await: the listener dispatches nothing more on
       // this socket (AC4, A6's ordering note).
-      markTransferSocket(req, res);
+      const unmark = markTransferSocket(req, res);
       const outcome = (word: string) =>
         log(`mcp-transfer ${route.listener.path} ${word}`);
       const refuse = (
@@ -651,8 +660,16 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
         address.timer = undefined;
         const bytes = address.bytes!;
         let word = "interrupted";
+        // The socket stays `active` until the writer has exited and the
+        // response has ended, not at `finish` (fix1 step 7): a response may
+        // finish while its socket still holds the bytes.
+        unmark();
+        const socket = req.socket;
         const hold = createOutputHold(res);
-        hold.onSettled(() => endDownload(key, address, word));
+        hold.onSettled(() => {
+          transferSockets.set(socket, "done");
+          endDownload(key, address, word);
+        });
         const exited = hold.writerStarted();
         void writeFileBody(
           res,
@@ -670,7 +687,15 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
             },
             bytes,
           },
-          options.outputMs === undefined ? {} : { outputMs: options.outputMs },
+          {
+            // No other response can use this socket (AC4): it is drained
+            // and owned to the end (fix1 F001).
+            ownership: "exclusive",
+            socket,
+            ...(options.outputMs === undefined
+              ? {}
+              : { outputMs: options.outputMs }),
+          },
         )
           // It never rejects; were it to, the bytes stop and the hold ends.
           .catch((): "stopped" => {

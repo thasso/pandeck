@@ -2,7 +2,10 @@
  * `PUT /mcp-transfer/<id>` (Task-1470 PR1 D3, AC3/AC4) on a real HTTP
  * server: every redemption refusal, the body's end seal, the single winner,
  * the done socket, a connection that dies before the body ends, and log
- * hygiene. The listener here is a minimal stand-in for milestone 2's: it
+ * hygiene; and `GET /mcp-transfer/<id>` for a download address (Task-1714
+ * AC4-AC7): the redemption matrix, a 20 MiB GET, the single winner, a client
+ * gone mid-body, the output bound and the done socket. The listener here is
+ * a minimal stand-in for milestone 2's: it
  * dispatches the prefix (and `checkContinue`) to the handler and dispatches
  * nothing more on a socket a transfer used; `handedTls` gives it the model
  * port's shape. Every value is fake; digests are computed from the `i % 251`
@@ -17,6 +20,7 @@ import { edgeTlsFor } from "../gateway/x509.ts";
 import type { TransferCaller } from "./descriptor.ts";
 import { createFileBudget } from "./host.ts";
 import {
+  DOWNLOAD_TEXT,
   MCP_TRANSFER_PREFIX,
   TRANSFER_TEXT,
   createMcpTransfers,
@@ -60,6 +64,8 @@ async function setup(
     handedTls?: boolean;
     /** Runs on each transfer request before the handler, as a deadline would. */
     onTransfer?: (req: http.IncomingMessage) => void;
+    /** A download GET's body bound (Task-1714); the default is 120 s. */
+    outputMs?: number;
   } = {},
 ) {
   const fileBudget = createFileBudget();
@@ -73,7 +79,12 @@ async function setup(
     admits: options.admits ?? (() => true),
     log: (line) => lines.push(line),
     now: () => clock,
+    ...(options.outputMs === undefined ? {} : { outputMs: options.outputMs }),
   });
+  const responses: http.ServerResponse[] = [];
+  /** Each transfer request's own socket, and whether its response was attached to it. */
+  const requestSockets: net.Socket[] = [];
+  const attachedAtDispatch: boolean[] = [];
   const route: TransferRoute = {
     listener: options.listener ?? RELAY_ROUTE,
     exposed: options.exposed ?? (() => () => true),
@@ -86,6 +97,9 @@ async function setup(
     if (heldByTransfer(req)) return;
     if (req.url?.startsWith(MCP_TRANSFER_PREFIX)) {
       options.onTransfer?.(req);
+      responses.push(res);
+      requestSockets.push(req.socket);
+      attachedAtDispatch.push(res.socket === req.socket);
       return transfers.handle(req, res, route, {
         admitLongBody: () => admitted.push(1),
       });
@@ -171,6 +185,10 @@ async function setup(
     others,
     begin,
     claimAll,
+    responses,
+    requestSockets,
+    attachedAtDispatch,
+    caller,
     advance: (ms: number) => {
       clock += ms;
     },
@@ -828,3 +846,537 @@ describe("refusals before the take: nothing read, nothing consumed", () => {
 
 let s0: Awaited<ReturnType<typeof setup>>;
 const auth = (secret: string) => ({ authorization: `Bearer ${secret}` });
+
+/** The tool a download address names; the route checks its exposure. */
+const ORIGIN_TOOL = "confluence_download_attachment";
+
+/**
+ * A download address over `bytes` (Task-1714 DL2), issued as the host does:
+ * under a real permit reservation whose address hold the test counts.
+ * Delivered (`ready`) unless `deliver` is false.
+ */
+function offered(
+  s: Awaited<ReturnType<typeof setup>>,
+  bytes: Uint8Array,
+  deliver = true,
+) {
+  const reserve = s.fileBudget.reserve(2 * bytes.byteLength + 2 * MIB);
+  if (!reserve) throw new Error("the permit is busy");
+  let releases = 0;
+  const offer = s.transfers.offerDownload({
+    caller: { ...s.caller, origin: s.caller.origin! },
+    originTool: ORIGIN_TOOL,
+    bytes,
+    release: () => {
+      releases += 1;
+      reserve();
+    },
+  });
+  if (deliver) offer.delivered(true);
+  const { url, command } = offer.answer.download;
+  return {
+    offer,
+    url,
+    path: new URL(url).pathname,
+    secret: /'(pgt_[^']+)'/.exec(command)![1]!,
+    releases: () => releases,
+  };
+}
+
+const getHead = (path: string, secret: string, extra: string[] = []) =>
+  [
+    `GET ${path} HTTP/1.1`,
+    "Host: 127.0.0.1",
+    `Authorization: Bearer ${secret}`,
+    ...extra,
+    "",
+    "",
+  ].join("\r\n");
+
+interface Got {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+}
+
+/** One HTTP/1.1 reply as received on a raw socket. */
+function parsed(text: string): Got {
+  const end = text.indexOf("\r\n\r\n");
+  const lines = text.slice(0, end).split("\r\n");
+  return {
+    status: Number(lines[0]!.slice(9, 12)),
+    headers: Object.fromEntries(
+      lines.slice(1).map((line) => {
+        const colon = line.indexOf(":");
+        return [
+          line.slice(0, colon).toLowerCase(),
+          line.slice(colon + 1).trim(),
+        ];
+      }),
+    ),
+    body: Buffer.from(text.slice(end + 4), "latin1"),
+  };
+}
+
+/**
+ * Whether `text` holds one whole reply: its head and `content-length` body
+ * bytes. Every transfer reply carries a length.
+ */
+function whole(text: string): boolean {
+  const end = text.indexOf("\r\n\r\n");
+  if (end < 0) return false;
+  const length = /\r\ncontent-length: *(\d+)/i.exec(text.slice(0, end));
+  return length !== null && text.length - end - 4 >= Number(length[1]);
+}
+
+/**
+ * Reads `conn` as curl does: until the reply is whole (or the server closes
+ * it), then closes it. Bun 1.4.2 leaves a handed model-port socket open after
+ * a `connection: close` reply that finished; curl closes it itself.
+ */
+async function received(conn: Awaited<ReturnType<typeof dial>>): Promise<Got> {
+  let closed = false;
+  void conn.closed.then(() => (closed = true));
+  await vi.waitFor(() => expect(closed || whole(conn.text())).toBe(true), {
+    timeout: 10_000,
+    interval: 5,
+  });
+  conn.socket.destroy();
+  await conn.closed;
+  return parsed(conn.text());
+}
+
+/** One request head (and optional raw tail) on its own connection. */
+async function send(
+  s: Awaited<ReturnType<typeof setup>>,
+  head: string,
+  tail: Uint8Array = new Uint8Array(0),
+): Promise<Got> {
+  const conn = await dial(s);
+  conn.socket.write(Buffer.concat([Buffer.from(head), tail]));
+  return received(conn);
+}
+
+const DOWNLOAD_HEADERS = (size: number) => ({
+  "content-type": "application/octet-stream",
+  "content-length": String(size),
+  "content-disposition": "attachment",
+  "x-content-type-options": "nosniff",
+  "cache-control": "no-store",
+  connection: "close",
+  "x-accel-buffering": "no",
+});
+
+/** No line names the address: neither its secret nor its id (AC7). */
+function expectQuietLogs(
+  s: Awaited<ReturnType<typeof setup>>,
+  d: { path: string; secret: string },
+) {
+  const id = d.path.slice(MCP_TRANSFER_PREFIX.length);
+  expect(id).toMatch(/^[0-9a-f]{32}$/);
+  for (const line of s.lines) {
+    expect(line).not.toContain("pgt_");
+    expect(line).not.toContain(d.secret);
+    expect(line).not.toContain(id);
+  }
+}
+
+/** The first transfer's queued output: its response's and its socket's. */
+function queuedOf(s: Awaited<ReturnType<typeof setup>>) {
+  return {
+    response: s.responses[0]?.writableLength ?? 0,
+    socket: s.requestSockets[0]?.writableLength ?? 0,
+  };
+}
+
+/**
+ * A GET whose reader is paused before any byte: once its output is
+ * backpressured, the transfer is certainly mid-body (loopback would
+ * otherwise finish 20 MiB before a test could react). The writer paces on
+ * the response and the socket (fix1 F001): Bun's handed TLS response
+ * drains at once while the socket holds the piece, so either queue counts.
+ */
+async function stalledGet(
+  s: Awaited<ReturnType<typeof setup>>,
+  d: { path: string; secret: string },
+) {
+  const conn = await dial(s);
+  conn.socket.pause();
+  conn.socket.write(getHead(d.path, d.secret));
+  await vi.waitFor(
+    () => {
+      const queued = queuedOf(s);
+      expect(queued.response + queued.socket).toBeGreaterThan(0);
+    },
+    { timeout: 2_000, interval: 5 },
+  );
+  return conn;
+}
+
+describe.each([
+  ["a listening server", false],
+  ["a handed-TLS server, the model port's shape", true],
+])("a download GET on %s (Task-1714)", (_, handedTls) => {
+  test("20 MiB: exact bytes and headers, no body-timer extension, the hold ended once; a replay changes nothing", async () => {
+    const s = await setup({ handedTls });
+    const SIZE = 20 * MIB;
+    const d = offered(s, fixture(SIZE, 3));
+    expect(s.fileBudget.reserved).toBe(2 * SIZE + 2 * MIB);
+    const got = await send(s, getHead(d.path, d.secret));
+    expect(got.status).toBe(200);
+    expect(got.headers).toMatchObject(DOWNLOAD_HEADERS(SIZE));
+    expect(got.body.byteLength).toBe(SIZE);
+    // The oracle: a digest of an independently built fixture.
+    const expected = createHash("sha256");
+    for (let i = 0; i < SIZE; i += MIB)
+      expected.update(
+        Uint8Array.from({ length: Math.min(MIB, SIZE - i) }, (_, j) => {
+          return (i + j + 3) % 251;
+        }),
+      );
+    expect(sha(got.body)).toBe(expected.digest("hex"));
+    await vi.waitFor(() => expect(d.releases()).toBe(1), { timeout: 1_000 });
+    expect(s.fileBudget.reserved).toBe(0);
+    expect(s.transfers.addresses).toBe(0);
+    // A GET is complete at arrival: it never extends a body timer (DL6).
+    expect(s.admitted).toEqual([]);
+    expect(s.lines).toEqual(["mcp-transfer relay served"]);
+    const replay = await send(s, getHead(d.path, d.secret));
+    expect(replay.status).toBe(404);
+    expect(replay.body.toString()).toBe(DOWNLOAD_TEXT.invalid);
+    expect(d.releases()).toBe(1);
+    expectQuietLogs(s, d);
+  });
+
+  test("a GET before the answer's flush is refused unchanged; once delivered, it is served", async () => {
+    const s = await setup({ handedTls });
+    const bytes = fixture(1000);
+    const d = offered(s, bytes, false);
+    const early = await send(s, getHead(d.path, d.secret));
+    expect(early.status).toBe(404);
+    expect(early.body.toString()).toBe(DOWNLOAD_TEXT.invalid);
+    expect(s.transfers.addresses).toBe(1);
+    expect(d.releases()).toBe(0);
+    d.offer.delivered(true);
+    const got = await send(s, getHead(d.path, d.secret));
+    expect(got.status).toBe(200);
+    expect(sha(got.body)).toBe(sha(bytes));
+    expect(s.lines).toEqual([
+      "mcp-transfer relay pending",
+      "mcp-transfer relay served",
+    ]);
+  });
+
+  test("a replay during an active GET is refused; the winner and its hold are untouched and it completes", async () => {
+    const s = await setup({ handedTls });
+    const SIZE = 12 * MIB;
+    const bytes = fixture(SIZE, 1);
+    const d = offered(s, bytes);
+    const winner = await stalledGet(s, d);
+    const loser = await send(s, getHead(d.path, d.secret));
+    expect(loser.status).toBe(404);
+    expect(loser.body.toString()).toBe(DOWNLOAD_TEXT.invalid);
+    expect(d.releases()).toBe(0);
+    expect(s.fileBudget.reserved).toBe(2 * SIZE + 2 * MIB);
+    expect(s.transfers.addresses).toBe(1);
+    winner.socket.resume();
+    const got = await received(winner);
+    expect(got.status).toBe(200);
+    expect(sha(got.body)).toBe(sha(bytes));
+    await vi.waitFor(() => expect(d.releases()).toBe(1), { timeout: 1_000 });
+    expect(s.lines).toEqual([
+      "mcp-transfer relay taken",
+      "mcp-transfer relay served",
+    ]);
+  });
+
+  test("the GET's response is attached to the request's own socket, which then paces it (fix1)", async () => {
+    const s = await setup({ handedTls });
+    const bytes = fixture(4 * MIB, 4);
+    const d = offered(s, bytes);
+    const got = await send(s, getHead(d.path, d.secret));
+    expect(sha(got.body)).toBe(sha(bytes));
+    expect(s.attachedAtDispatch).toEqual([true]);
+    await vi.waitFor(() => expect(d.releases()).toBe(1), { timeout: 1_000 });
+    expect(s.lines).toEqual(["mcp-transfer relay served"]);
+  });
+
+  test("two GETs at once: one winner with intact bytes, the other refused", async () => {
+    const s = await setup({ handedTls });
+    const bytes = fixture(4 * MIB, 2);
+    const d = offered(s, bytes);
+    const [a, b] = await Promise.all([dial(s), dial(s)]);
+    a!.socket.write(getHead(d.path, d.secret));
+    b!.socket.write(getHead(d.path, d.secret));
+    const replies = await Promise.all([received(a!), received(b!)]);
+    const won = replies.filter((reply) => reply.status === 200);
+    expect(won).toHaveLength(1);
+    expect(sha(won[0]!.body)).toBe(sha(bytes));
+    expect(replies.filter((reply) => reply.status === 404)).toHaveLength(1);
+    await vi.waitFor(() => expect(d.releases()).toBe(1), { timeout: 1_000 });
+    expect(s.fileBudget.reserved).toBe(0);
+  });
+
+  test.each([
+    ["destroy", (c: Awaited<ReturnType<typeof dial>>) => c.socket.destroy()],
+    ["reset", (c: Awaited<ReturnType<typeof dial>>) => c.tcp.resetAndDestroy()],
+  ])(
+    "a client %s mid-body ends the address and its hold at once; a later GET is refused",
+    async (_name, die) => {
+      const s = await setup({ handedTls });
+      const SIZE = 20 * MIB;
+      const d = offered(s, fixture(SIZE));
+      const conn = await stalledGet(s, d);
+      expect(d.releases()).toBe(0);
+      const started = performance.now();
+      die(conn);
+      await vi.waitFor(() => expect(d.releases()).toBe(1), {
+        timeout: 1_000,
+        interval: 10,
+      });
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(s.fileBudget.reserved).toBe(0);
+      expect(s.transfers.addresses).toBe(0);
+      expect(s.lines).toEqual(["mcp-transfer relay interrupted"]);
+      expect((await send(s, getHead(d.path, d.secret))).status).toBe(404);
+      expect(d.releases()).toBe(1);
+    },
+  );
+
+  test("a stalled reader is cut at the output bound and the hold ended", async () => {
+    const s = await setup({ handedTls, outputMs: 300 });
+    const d = offered(s, fixture(20 * MIB));
+    const conn = await dial(s);
+    conn.socket.pause();
+    const started = performance.now();
+    conn.socket.write(getHead(d.path, d.secret));
+    await vi.waitFor(() => expect(d.releases()).toBe(1), {
+      timeout: 2_000,
+      interval: 10,
+    });
+    expect(performance.now() - started).toBeLessThan(1_500);
+    expect(s.lines).toEqual(["mcp-transfer relay timeout"]);
+    expect(s.transfers.addresses).toBe(0);
+    expect(s.fileBudget.reserved).toBe(0);
+    conn.socket.destroy();
+  });
+
+  test("a paused reader keeps the queued output bounded, then gets every byte", async () => {
+    const s = await setup({ handedTls });
+    const SIZE = 20 * MIB;
+    const bytes = fixture(SIZE, 5);
+    const d = offered(s, bytes);
+    const conn = await stalledGet(s, d);
+    let queued = 0;
+    let socketQueued = 0;
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      queued = Math.max(queued, s.responses[0]!.writableLength);
+      socketQueued = Math.max(socketQueued, queuedOf(s).socket);
+    }
+    // At most one 3 MiB piece past the stream's own buffer (AC5), in the
+    // response and in the socket (fix1 F001).
+    expect(queued).toBeLessThanOrEqual(4 * MIB);
+    expect(socketQueued).toBeLessThanOrEqual(4 * MIB);
+    expect(d.releases()).toBe(0);
+    conn.socket.resume();
+    const got = await received(conn);
+    expect(got.body.byteLength).toBe(SIZE);
+    expect(sha(got.body)).toBe(sha(bytes));
+    await vi.waitFor(() => expect(d.releases()).toBe(1), { timeout: 1_000 });
+  });
+
+  test("a request pipelined after the GET is never dispatched", async () => {
+    const s = await setup({ handedTls });
+    const bytes = fixture(1000);
+    const d = offered(s, bytes);
+    const conn = await dial(s);
+    conn.socket.write(
+      getHead(d.path, d.secret) +
+        "GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    const got = await received(conn);
+    // Give a dispatch of the pipelined request time to show.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(s.others).toEqual([]);
+    expect(conn.text().match(/HTTP\/1\.1 \d{3}/g)).toEqual(["HTTP/1.1 200"]);
+    expect(sha(got.body)).toBe(sha(bytes));
+    await vi.waitFor(() => expect(d.releases()).toBe(1), { timeout: 1_000 });
+  });
+});
+
+describe("download refusals before the take (Task-1714 AC4): nothing consumed", () => {
+  const secretOf = (d: { secret: string }) => d.secret;
+  test.each([
+    [
+      "a query",
+      (d: Offered) => getHead(`${d.path}?x=1`, secretOf(d)),
+      400,
+      DOWNLOAD_TEXT.request,
+      "query",
+    ],
+    [
+      "an Origin",
+      (d: Offered) => getHead(d.path, d.secret, ["Origin: https://x.test"]),
+      403,
+      DOWNLOAD_TEXT.request,
+      "origin",
+    ],
+    [
+      "no Authorization",
+      (d: Offered) => `GET ${d.path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`,
+      401,
+      DOWNLOAD_TEXT.request,
+      "authorization",
+    ],
+    [
+      "a Basic Authorization",
+      (d: Offered) =>
+        `GET ${d.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic ${d.secret}\r\n\r\n`,
+      401,
+      DOWNLOAD_TEXT.request,
+      "authorization",
+    ],
+    [
+      "two Authorization headers",
+      (d: Offered) =>
+        getHead(d.path, d.secret, [`Authorization: Bearer ${d.secret}`]),
+      401,
+      DOWNLOAD_TEXT.request,
+      "authorization",
+    ],
+    [
+      "an unknown id",
+      (d: Offered) =>
+        getHead(`${MCP_TRANSFER_PREFIX}${"0".repeat(32)}`, d.secret),
+      404,
+      DOWNLOAD_TEXT.invalid,
+      "unknown",
+    ],
+    [
+      "a wrong secret",
+      (d: Offered) => getHead(d.path, `pgt_${"B".repeat(43)}`),
+      404,
+      DOWNLOAD_TEXT.invalid,
+      "secret",
+    ],
+    [
+      "a PUT on the download",
+      (d: Offered) => head(d.path, d.secret, 0),
+      405,
+      DOWNLOAD_TEXT.method,
+      "method",
+    ],
+    [
+      "a GET with a body",
+      (d: Offered) => getHead(d.path, d.secret, ["Content-Length: 1"]) + "x",
+      400,
+      DOWNLOAD_TEXT.request,
+      "length",
+    ],
+    [
+      "a chunked GET",
+      (d: Offered) =>
+        getHead(d.path, d.secret, ["Transfer-Encoding: chunked"]) +
+        "1\r\nx\r\n0\r\n\r\n",
+      400,
+      DOWNLOAD_TEXT.request,
+      "length",
+    ],
+  ])("%s", async (_label, request, status, text, word) => {
+    const s = await setup();
+    const bytes = fixture(1000, 7);
+    const d = offered(s, bytes);
+    const reply = await send(s, request(d));
+    expect(reply.status).toBe(status);
+    expect(reply.body.toString()).toBe(text);
+    expect(reply.headers.connection).toBe("close");
+    if (word === "method") expect(reply.headers.allow).toBe("GET");
+    expect(s.lines).toEqual([`mcp-transfer relay ${word}`]);
+    expect(s.admitted).toEqual([]);
+    expect(d.releases()).toBe(0);
+    expect(s.transfers.addresses).toBe(1);
+    // The address still stands: the right GET then gets the bytes.
+    const got = await send(s, getHead(d.path, d.secret));
+    expect(got.status).toBe(200);
+    expect(sha(got.body)).toBe(sha(bytes));
+    expectQuietLogs(s, d);
+  });
+
+  test("a GET on an upload address is 405 allowing PUT; the upload still works", async () => {
+    const s = await setup();
+    const bytes = fixture(10);
+    const [file] = s.begin([bytes]);
+    const reply = await send(s, getHead(file!.path, file!.secret));
+    expect(reply.status).toBe(405);
+    expect(reply.headers.allow).toBe("PUT");
+    expect(reply.body.toString()).toBe(TRANSFER_TEXT.method);
+    expect(
+      (await put(s.port, file!.path, bytes, auth(file!.secret))).status,
+    ).toBe(200);
+  });
+
+  test.each([
+    [
+      "another relay client",
+      { path: "relay", userId: "user-1", clientId: "client-2" } as const,
+    ],
+    [
+      "another user on the same client id",
+      { path: "relay", userId: "user-2", clientId: "client-1" } as const,
+    ],
+    ["the page, for a relay address", { path: "direct" } as const],
+  ])(
+    "%s is refused as a binding mismatch, the address held",
+    async (_label, listener) => {
+      const s = await setup({ listener });
+      const d = offered(s, fixture(10));
+      const reply = await send(s, getHead(d.path, d.secret));
+      expect(reply.status).toBe(404);
+      expect(reply.body.toString()).toBe(DOWNLOAD_TEXT.invalid);
+      expect(s.lines).toEqual([`mcp-transfer ${listener.path} binding`]);
+      expect(s.transfers.addresses).toBe(1);
+      expect(d.releases()).toBe(0);
+    },
+  );
+
+  test("the origin tool switched off, or its caller gone, is refused as off; switched back on, it is served", async () => {
+    let on = false;
+    const seen: TransferOwner[] = [];
+    const s = await setup({
+      exposed: (owner) => {
+        seen.push(owner);
+        return (name) => on && name === ORIGIN_TOOL;
+      },
+    });
+    const bytes = fixture(100);
+    const d = offered(s, bytes);
+    const off = await send(s, getHead(d.path, d.secret));
+    expect(off.status).toBe(403);
+    expect(off.body.toString()).toBe(DOWNLOAD_TEXT.off);
+    expect(s.transfers.addresses).toBe(1);
+    on = true;
+    expect((await send(s, getHead(d.path, d.secret))).status).toBe(200);
+    // The owner comes from the address record, not the request.
+    expect(seen).toEqual([
+      { userId: "user-1", binding: { path: "relay", clientId: "client-1" } },
+      { userId: "user-1", binding: { path: "relay", clientId: "client-1" } },
+    ]);
+    const gone = await setup({ exposed: () => undefined });
+    const g = offered(gone, fixture(10));
+    expect((await send(gone, getHead(g.path, g.secret))).status).toBe(403);
+    expect(gone.lines).toEqual(["mcp-transfer relay off"]);
+  });
+
+  test("an address past its 120 s window is refused", async () => {
+    const s = await setup();
+    const d = offered(s, fixture(10));
+    s.advance(120_001);
+    const reply = await send(s, getHead(d.path, d.secret));
+    expect(reply.status).toBe(404);
+    expect(reply.body.toString()).toBe(DOWNLOAD_TEXT.invalid);
+    expect(s.lines).toEqual(["mcp-transfer relay unknown"]);
+  });
+});
+
+type Offered = ReturnType<typeof offered>;

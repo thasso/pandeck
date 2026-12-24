@@ -4795,13 +4795,20 @@ use the typed `coder.api` client method below.
     `application/octet-stream` with `content-length`,
     `content-disposition: attachment`, `x-content-type-options: nosniff`,
     `cache-control: no-store`, `connection: close` and `x-accel-buffering: no`;
-    the raw bytes go in views of at most 3 MiB, waiting for `drain`, under the
-    shared writer's 120 s bound (`MCP_FILE_OUTPUT_MS`), which also stops at a
-    response `error` or an early `close`. A GET never extends the request's body
+    the raw bytes go in views of at most 3 MiB under the shared writer's 120 s
+    bound (`MCP_FILE_OUTPUT_MS`). The writer owns the request's socket
+    exclusively: after each piece it waits for any owed `drain`, then for the
+    socket's queue to be empty, and it succeeds only at the response's `finish`
+    with that queue seen empty while the socket is live, so a response that
+    finishes early (Bun's handed TLS sockets) does not end the GET. It stops at
+    the bound, a response or socket `error`, the socket's or an unfinished
+    response's `close`; then it destroys the response and the socket and waits
+    for the socket's actual `close`. A GET never extends the request's body
     timer. Once the writer has exited and the response has emitted `finish` or
-    `close`, in either order, the address is deleted, its bytes dropped and the
-    permit hold ended, exactly once. Log words add `pending`, `served`,
-    `interrupted`, `timeout`, `expired` and `unflushed`.
+    `close`, in either order, the socket becomes done, then the address is
+    deleted, its bytes dropped and the permit hold ended, exactly once; until
+    then a later request on the socket is held, not dispatched. Log words add
+    `pending`, `served`, `interrupted`, `timeout`, `expired` and `unflushed`.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.
@@ -5354,19 +5361,26 @@ use the typed `coder.api` client method below.
     64-character placeholder. The serialized body must hold it exactly once, or
     the answer is a fixed 500 "Internal error." with no file byte. The body is
     then written as its prefix, the file's base64 in pieces of at most 3 MiB of
-    input, and its suffix, with an exact `content-length`. The next piece is
-    written at once unless the previous `write()` returned false; only then does
-    the writer wait for `drain`. The exchange's bound ends when the SDK answers;
-    writing the body has its own 120 s bound (`MCP_FILE_OUTPUT_MS`), after
-    which, or when the reader goes away, the response is destroyed.
+    input, and its suffix, with an exact `content-length`. After each write the
+    writer waits for `drain` if `write()` returned false, then for the request's
+    socket to have an empty queue, so at most one piece is queued. The suffix is
+    its own write: its callback, any owed `drain` and freshly empty response and
+    socket queues must all be seen before the empty `end()`. The response's
+    `finish` then hands the keep-alive connection on at once: nothing of this
+    writer touches it again, whatever a later response queues. The exchange's
+    bound ends when the SDK answers; writing the body has its own 120 s bound
+    (`MCP_FILE_OUTPUT_MS`), after which, or when the reader goes away, the
+    unfinished response is destroyed (its socket too while attached to it) and
+    the writer waits for the socket's `close`.
   - **Permit.** The download's permit is released once its holds have settled:
-    the execution, the response's `finish` or `close` with the writer stopped,
-    and, for an address answer, the address's end (expiry, burn, or its GET's
-    writer exit together with that response's `finish` or `close`). A plain or
-    failure answer, the exchange's 504 and an early close settle the output hold
-    the same way. A `/mcp` download shares the one budget, so it answers the
-    busy text above while a client download or upload holds it, and holds it
-    against them.
+    the execution, the response's `finish` or `close` with the writer stopped
+    (so not before its last bytes have left the socket's queue, or a discarded
+    socket has closed), and, for an address answer, the address's end (expiry,
+    burn, or its GET's writer exit together with that response's `finish` or
+    `close`). A plain or failure answer, the exchange's 504 and an early close
+    settle the output hold the same way. A `/mcp` download shares the one
+    budget, so it answers the busy text above while a client download or upload
+    holds it, and holds it against them.
 
 - **Client-mode uploads** (`gateway-client/1.3`, Task-1441 P8a;
   `gatewayTools/uploads.ts`, decoded in `gateway/clientMethods.ts`). Pandeck

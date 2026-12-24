@@ -466,6 +466,8 @@ export function createMcpHandler(
           },
           {
             signal: controller.signal,
+            // The request's own socket paces the splice (fix1 F001).
+            socket: req.socket,
             ...(options.fileOutputMs !== undefined
               ? { outputMs: options.fileOutputMs }
               : {}),
@@ -488,7 +490,8 @@ export function createMcpHandler(
       log(`mcp request of client ${caller.clientId} failed`);
       if (!res.headersSent)
         rpcError(res, 500, -32603, "The gateway could not serve the request.");
-      else res.destroy();
+      // A finished response has handed its connection on (fix1 F002).
+      else if (!res.writableFinished) res.destroy();
     });
   };
 }

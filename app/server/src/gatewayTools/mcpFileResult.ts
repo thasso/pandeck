@@ -11,12 +11,15 @@
  * - **The splice** (AC5, v03 Y2): an image or blob part carries a per-call
  *   placeholder through the SDK. The serialized body must hold it exactly
  *   once; the writer then sends the prefix, the file's base64 in pieces of at
- *   most 3 MiB input, waiting for `drain` whenever a write is refused, and
- *   the suffix, under an exact `content-length`.
+ *   most 3 MiB input, each paced by the response's `drain` and the socket's
+ *   empty queue, and the suffix, under an exact `content-length`. The
+ *   suffix's write callback and empty queues are seen before an empty end,
+ *   whose `finish` hands the keep-alive connection on (fix1 F002).
  * - **Stopping** (v03 Y1): the shared body writer (`fileBodyWriter.ts`,
- *   also the `/mcp-transfer/` GET's): the output timer, a response `error`,
- *   a `close` before `finish` or the call's abort stop the writer: no
- *   further piece, `destroy()` at once, then the loop exits and drops the
+ *   also the `/mcp-transfer/` GET's): the output timer, a response or
+ *   socket `error`, a `close` before `finish` or the call's abort stop the
+ *   writer: no further piece, the unfinished response destroyed at once
+ *   (its socket too while attached), then the loop exits and drops the
  *   bytes. The output hold (`createOutputHold`) settles only once the loop
  *   has exited and the response has emitted `finish` or `close`.
  */
@@ -24,6 +27,8 @@ import { randomBytes } from "node:crypto";
 import {
   FILE_PIECE_BYTES,
   writeFileBody,
+  type BodyResponse,
+  type BodySocket,
   type WriterEvent,
 } from "./fileBodyWriter.ts";
 
@@ -281,15 +286,7 @@ export function encodePiece(
 }
 
 /** What the spliced writer needs of an `http.ServerResponse`; a fake in tests. */
-export interface SplicedResponse {
-  readonly destroyed: boolean;
-  writeHead(status: number, headers: Record<string, string | number>): unknown;
-  write(chunk: string): boolean;
-  end(chunk: string): unknown;
-  destroy(): unknown;
-  on(event: string, listener: () => void): unknown;
-  off(event: string, listener: () => void): unknown;
-}
+export type SplicedResponse = BodyResponse;
 
 export interface SplicedBody {
   status: number;
@@ -301,14 +298,20 @@ export interface SplicedBody {
 export interface WriterOptions {
   /** The call's abort: the response closing early or the exchange ending. */
   signal: AbortSignal;
+  /**
+   * The request's socket (`req.socket`): it paces the output and, while the
+   * response is attached to it, is torn down with an unfinished answer.
+   */
+  socket?: BodySocket;
   outputMs?: number;
   probe?: (event: WriterEvent) => void;
 }
 
 /**
  * Writes `prefix`, the file's base64 and `suffix` (Y1) through the shared
- * body writer (`fileBodyWriter.ts`). Settles when the writer has stopped:
- * after `finish`, or after an abort, once its pending wait has ended. It
+ * body writer (`fileBodyWriter.ts`), as a reusable writer. Settles when the
+ * writer has stopped: at the handoff `finish`, or after an abort, once its
+ * pending wait has ended (and, with a socket, the socket has closed). It
  * never rejects.
  */
 export async function writeSplicedFile(
@@ -333,6 +336,7 @@ export async function writeSplicedFile(
       prefix,
       suffix,
     },
-    options,
+    // A splice shares its connection with later responses (fix1 F002).
+    { ...options, ownership: "reusable" },
   );
 }

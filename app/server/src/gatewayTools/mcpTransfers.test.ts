@@ -20,6 +20,7 @@ import {
   canonicalFileName,
   createMcpTransfers,
   downloadCommand,
+  heldByTransfer,
   transferCommand,
   type TransferRoute,
 } from "./mcpTransfers.ts";
@@ -714,14 +715,29 @@ describe("claim", () => {
 
 // --- Download addresses (Task-1714 DL2-DL8), on fake request events ---------
 
+/**
+ * A socket with an empty queue (unless a test fills it) whose `destroy`
+ * closes it on a later turn, as Node's does.
+ */
+class FakeSocket extends EventEmitter {
+  destroyed = false;
+  closed = false;
+  writableLength = 0;
+  destroys = 0;
+  destroy() {
+    this.destroys += 1;
+    if (this.destroyed) return;
+    this.destroyed = true;
+    process.nextTick(() => {
+      this.closed = true;
+      this.emit("close");
+    });
+  }
+}
+
 /** A request as `handle` reads it: url, method, headers and its socket. */
 class FakeRequest extends EventEmitter {
-  readonly socket = Object.assign(new EventEmitter(), {
-    destroyed: false,
-    destroy() {
-      this.destroyed = true;
-    },
-  });
+  readonly socket = new FakeSocket();
   complete = true;
   readonly headers: Record<string, string>;
   readonly rawHeaders: string[];
@@ -800,6 +816,7 @@ function downloads(options: { outputMs?: number; exposes?: boolean } = {}) {
     const secret = /'(pgt_[A-Za-z0-9_-]{43})'/.exec(command)![1]!;
     return { ...offered, url, secret, path: new URL(url).pathname, bytes };
   };
+  const requests: FakeRequest[] = [];
   /** One request through `handle`, its response returned. */
   const request = (
     method: string,
@@ -807,8 +824,10 @@ function downloads(options: { outputMs?: number; exposes?: boolean } = {}) {
     headers: Record<string, string>,
     res = new FakeResponse(),
   ) => {
+    const req = new FakeRequest(method, path, headers);
+    requests.push(req);
     transfers.handle(
-      new FakeRequest(method, path, headers) as unknown as http.IncomingMessage,
+      req as unknown as http.IncomingMessage,
       res as unknown as http.ServerResponse,
       route,
       { admitLongBody: () => expect.unreachable("a GET never extends") },
@@ -834,6 +853,13 @@ function downloads(options: { outputMs?: number; exposes?: boolean } = {}) {
     get,
     releases: () => releases,
     turnOff: () => (exposes = false),
+    /** The last request's socket. */
+    socket: () => requests.at(-1)!.socket,
+    /** `heldByTransfer` for a later request on the last request's socket. */
+    held: () =>
+      heldByTransfer({
+        socket: requests.at(-1)!.socket,
+      } as unknown as http.IncomingMessage),
   };
 }
 
@@ -1112,6 +1138,94 @@ describe("download addresses", () => {
     expect(d.get(offered).status).toBe(404);
     expect(d.releases()).toBe(1);
     expect(d.lines[0]).toBe("mcp-transfer relay interrupted");
+  });
+
+  test("F001: a GET whose response finishes with the socket still queued keeps the permit, the address and an active socket until the queue is empty; then served, done", async () => {
+    vi.useFakeTimers();
+    const d = downloads({ outputMs: 300 });
+    const offered = d.offer();
+    offered.delivered(true);
+    const res = d.get(offered);
+    const socket = d.socket();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sha(Buffer.concat(res.chunks))).toBe(sha(offered.bytes));
+    // Bun's handed TLS: the response finishes and closes, bytes still queued.
+    socket.writableLength = 3 * MIB;
+    res.finish();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(d.releases()).toBe(0);
+    expect(d.transfers.addresses).toBe(1);
+    // A later request on the socket is held, the active GET untouched.
+    expect(d.held()).toBe(true);
+    expect(socket.destroys).toBe(0);
+    socket.writableLength = 0;
+    socket.emit("drain");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(d.releases()).toBe(1);
+    expect(d.transfers.addresses).toBe(0);
+    expect(d.lines).toEqual(["mcp-transfer relay served"]);
+    // Done: a later request now destroys the socket.
+    expect(d.held()).toBe(true);
+    expect(socket.destroys).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test.each([
+    [300, "the injected 300 ms bound"],
+    [MCP_FILE_OUTPUT_MS, "MCP_FILE_OUTPUT_MS"],
+  ])(
+    "F001: a queue stalled after finish is cut at %s ms (%s), not 1 ms before; the release joins the socket's close; then timeout, done",
+    async (bound) => {
+      vi.useFakeTimers();
+      const d = downloads(bound === 300 ? { outputMs: 300 } : {});
+      const offered = d.offer();
+      offered.delivered(true);
+      const res = d.get(offered);
+      const socket = d.socket();
+      await vi.advanceTimersByTimeAsync(0);
+      socket.writableLength = 4096;
+      res.finish();
+      await vi.advanceTimersByTimeAsync(bound - 1);
+      expect(socket.destroys).toBe(0);
+      expect(d.releases()).toBe(0);
+      expect(d.held()).toBe(true);
+      expect(socket.destroys).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(socket.destroys).toBe(1);
+      expect(res.destroyed).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(d.releases()).toBe(1);
+      expect(d.transfers.addresses).toBe(0);
+      expect(d.lines).toEqual(["mcp-transfer relay timeout"]);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  test("F001: a socket that never closes after the cut keeps the permit: the release waits for the actual close", async () => {
+    vi.useFakeTimers();
+    const d = downloads({ outputMs: 300 });
+    const offered = d.offer();
+    offered.delivered(true);
+    const res = new FakeResponse();
+    res.blocked = true;
+    d.get(offered, {}, res);
+    const socket = d.socket();
+    // The test closes it, not destroy().
+    socket.destroy = function destroy() {
+      this.destroys += 1;
+      this.destroyed = true;
+    };
+    await vi.advanceTimersByTimeAsync(300);
+    expect(socket.destroys).toBe(1);
+    res.emit("close");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(d.releases()).toBe(0);
+    expect(d.transfers.addresses).toBe(1);
+    socket.closed = true;
+    socket.emit("close");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(d.releases()).toBe(1);
+    expect(d.lines).toEqual(["mcp-transfer relay timeout"]);
   });
 
   test("no log line holds a secret or an address id", async () => {
