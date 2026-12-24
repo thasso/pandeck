@@ -333,6 +333,8 @@ const MCP_TOOL_OFF = "This tool is turned off for /mcp on the gateway page.";
 const PREPARE_TIMEOUT =
   "Preparing the changes took too long; nothing was written. Send fewer items.";
 const PREPARE_CANCELLED = "The call was cancelled; nothing was written.";
+/** A write with no upload predicate: none of its items uploads. */
+const noUploadItem = (): boolean => false;
 const prepareFailed = (tool: ToolDescriptor) =>
   `${tool.name} could not prepare the changes; nothing was written.`;
 
@@ -1266,6 +1268,7 @@ export function createToolHost(
    * registered at once either way.
    */
   const consumeUpload = (
+    tool: TwoPhaseDescriptor,
     applyOptions: ApplyOptions | undefined,
     request: ApplyRequest,
     caller: ToolCaller,
@@ -1281,7 +1284,13 @@ export function createToolHost(
       },
     });
     if (!caller.onSettled) return refused(ITEMS_INVALID);
-    const consumed = named.scope.consume(named.id, request.items);
+    // The write's own predicate picks its upload items (Task-1713); a tool
+    // without one uploads nothing, so its upload is refused and discarded.
+    const consumed = named.scope.consume(
+      named.id,
+      request.items,
+      tool.uploadItem ?? noUploadItem,
+    );
     caller.onSettled(consumed.outputSettled);
     return consumed.ok
       ? { upload: consumed.upload }
@@ -1487,7 +1496,9 @@ export function createToolHost(
         loggedOff(tool, " apply", caller, started);
         return { ...offAnswer("client"), effects: "none" };
       }
-      const consumed = tool ? consumeUpload(applyOptions, request, caller) : {};
+      const consumed = tool
+        ? consumeUpload(tool, applyOptions, request, caller)
+        : {};
       const ran: ApplyAnswer = !tool
         ? {
             ok: false,

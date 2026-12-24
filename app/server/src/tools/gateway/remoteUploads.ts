@@ -1,7 +1,9 @@
 /**
  * Client-mode uploads on Pandeck: freeze before `tools.prepare`, bind the
  * prepared rows to the frozen sources, then read the card's sources for apply.
- * Confluence and Jira have different target-name and media-type rules.
+ * Each write brings its own {@link UploadRule} (Task-1713): which of its items
+ * upload, and its target-name and media-type rule. Confluence and Jira upload
+ * their `uploadAttachment` items; every Google Drive upload item uploads.
  *
  * Proposal (v02 AC1, v03 K4):
  * 1. A stat pre-check of every upload item reads and copies nothing: the
@@ -27,7 +29,12 @@
  * staged id, the items sharing one must agree, and W at most 100 MiB.
  */
 import { randomBytes } from "node:crypto";
+import type { ApprovalBody, ApprovalKind } from "@assistant/shared";
 import type { FrozenUpload } from "../../confluenceAttachmentChange.ts";
+import { isConfluenceUploadItem } from "../../confluenceMutationCheck.ts";
+import { isDriveUploadItem } from "../../googleDriveUpload.ts";
+import { driveAttachmentOf } from "../../googleDriveWrite.ts";
+import { isJiraUploadItem } from "../../jiraMutationCheck.ts";
 import { approvalsForSession } from "../../pendingApprovals.ts";
 import type {
   RemoteUploadSource,
@@ -89,13 +96,78 @@ export interface FrozenSources {
   stageIds: string[];
 }
 
-const isUpload = (item: unknown): item is UploadRequestItem =>
-  typeof item === "object" &&
-  item !== null &&
-  (item as UploadRequestItem).operation === "uploadAttachment";
+type UploadAttachment = NonNullable<UploadRow["attachment"]>;
+
+/**
+ * One write's uploads (Task-1713), from its `WRITES` row: never a product
+ * union or an `operation === "uploadAttachment"` test in the shared code.
+ */
+export interface UploadRule {
+  /** Whether an item, as requested or as prepared, uploads a file. */
+  uploadItem(item: unknown): boolean;
+  /**
+   * Whether a prepared upload row's target name, media type and kind follow
+   * the write's local rule for `source`, which it carries exactly (the
+   * shared check, {@link bindsFrozenUploads}, compared the rest).
+   */
+  bindUpload(
+    request: UploadRequestItem,
+    source: FrozenUpload,
+    attachment: UploadAttachment,
+    row: UploadRow,
+  ): boolean;
+}
 
 const text = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
+
+/** The source's own name, or the name the request gave instead. */
+const requestedName = (request: UploadRequestItem): string =>
+  text(request.fileName)?.trim() ?? "";
+
+/** Jira: a new attachment, named as asked or as its source. */
+export const JIRA_UPLOADS: UploadRule = {
+  uploadItem: isJiraUploadItem,
+  bindUpload: (request, source, attachment) =>
+    attachment.mediaType === (source.mimeType || null) &&
+    !("attachmentId" in request) &&
+    attachment.fileName === (requestedName(request) || source.name),
+};
+
+/** Confluence: a new attachment, or a new version under the site's title. */
+export const CONFLUENCE_UPLOADS: UploadRule = {
+  uploadItem: isConfluenceUploadItem,
+  bindUpload(request, source, attachment) {
+    if (attachment.mediaType !== source.mimeType) return false;
+    const named = requestedName(request);
+    if (text(request.attachmentId)?.trim())
+      // The site's title, which the card shows; the edge refused any other
+      // name the request gave.
+      return (
+        attachment.fileName.length > 0 &&
+        attachment.fileName.length <= NAME_MAX &&
+        (named === "" || attachment.fileName === named)
+      );
+    return attachment.fileName === (named || source.name);
+  },
+};
+
+/**
+ * Google Drive: the card's record is exactly what the shared core builds
+ * from the frozen source (its name cleaned, its declared type), and the row
+ * keeps the requested operation.
+ */
+export const DRIVE_UPLOADS: UploadRule = {
+  uploadItem: isDriveUploadItem,
+  bindUpload(request, source, attachment, row) {
+    const expected = driveAttachmentOf(source);
+    return (
+      row.operation === request.operation &&
+      attachment.fileName === expected.fileName &&
+      attachment.mediaType === expected.mediaType
+    );
+  },
+};
 
 const sourceOf = (item: UploadRequestItem) => ({
   ...(text(item.sourceAttachmentId) !== undefined
@@ -130,7 +202,10 @@ export async function freezeRemoteUploads(
   sessionId: string,
   items: readonly unknown[],
   fence: () => void,
+  uploadItem: (item: unknown) => boolean,
 ): Promise<FrozenSources | undefined> {
+  const isUpload = (item: unknown): item is UploadRequestItem =>
+    uploadItem(item);
   if (!items.some(isUpload)) return undefined;
   // Step 1: sizes only, nothing read or copied.
   let total = 0;
@@ -229,21 +304,40 @@ function discardStaged(sessionId: string, stageIds: readonly string[]): void {
   }
 }
 
-/** A notification can throw after insertion. Only discard on known absence. */
+/** The staged ids an upload card's items name; none for another kind. */
+function stagedIdsOf(body: ApprovalBody): string[] {
+  let items: readonly { attachment?: { stagedAttachmentId?: string } }[];
+  switch (body.kind) {
+    case "jiraIssue":
+    case "confluencePage":
+    case "googleDriveUpload":
+      items = body.items;
+      break;
+    default:
+      return [];
+  }
+  return items.flatMap(({ attachment }) =>
+    attachment?.stagedAttachmentId !== undefined
+      ? [attachment.stagedAttachmentId]
+      : [],
+  );
+}
+
+/**
+ * A notification can throw after insertion. Only discard on known absence:
+ * no card of the call's `kind` names one of its copies.
+ */
 export function discardUnlessCommitted(
   sessionId: string,
   stageIds: readonly string[],
+  kind: ApprovalKind,
 ): void {
   if (stageIds.length === 0) return;
   try {
     const committed = approvalsForSession(sessionId).some(
       ({ body }) =>
-        (body.kind === "jiraIssue" || body.kind === "confluencePage") &&
-        body.items.some(
-          ({ attachment }) =>
-            attachment?.stagedAttachmentId !== undefined &&
-            stageIds.includes(attachment.stagedAttachmentId),
-        ),
+        body.kind === kind &&
+        stagedIdsOf(body).some((id) => stageIds.includes(id)),
     );
     if (committed) return;
   } catch {
@@ -255,22 +349,21 @@ export function discardUnlessCommitted(
 
 /**
  * Whether the prepared rows are bound to what this call froze (v03 K2):
- * every upload row at an index whose request froze a source, carrying that
- * source exactly and a target name by the local rule; no other upload row.
+ * every upload row (by the write's `rule`) at an index whose request froze a
+ * source, carrying that source exactly and a target name and media type by
+ * the write's local rule; no other upload row.
  */
 export function bindsFrozenUploads(
   requested: readonly unknown[],
   frozen: FrozenSources | undefined,
   prepared: readonly UploadRow[],
-  product: "confluence" | "jira",
+  rule: UploadRule,
 ): boolean {
-  if (!frozen)
-    return !prepared.some((row) => row.operation === "uploadAttachment");
+  if (!frozen) return !prepared.some((row) => rule.uploadItem(row));
   if (prepared.length !== requested.length) return false;
   for (const [index, row] of prepared.entries()) {
     const source = frozen.byIndex[index];
-    if ((row.operation === "uploadAttachment") !== (source !== undefined))
-      return false;
+    if (rule.uploadItem(row) !== (source !== undefined)) return false;
     if (!source) continue;
     const attachment = row.attachment;
     if (
@@ -278,25 +371,17 @@ export function bindsFrozenUploads(
       attachment.stagedAttachmentId !== source.stagedAttachmentId ||
       attachment.sha256 !== source.sha256 ||
       attachment.size !== source.size ||
-      attachment.source !== source.source ||
-      attachment.mediaType !==
-        (product === "jira" ? source.mimeType || null : source.mimeType)
+      attachment.source !== source.source
     )
       return false;
     const request = requested[index];
-    if (!isUpload(request)) return false;
-    const named = text(request.fileName)?.trim() ?? "";
-    if (product === "jira" && "attachmentId" in request) return false;
-    if (product === "confluence" && text(request.attachmentId)?.trim()) {
-      // The site's title, which the card shows; the edge refused any other
-      // name the request gave.
-      if (
-        attachment.fileName.length === 0 ||
-        attachment.fileName.length > NAME_MAX ||
-        (named !== "" && attachment.fileName !== named)
-      )
-        return false;
-    } else if (attachment.fileName !== (named || source.name)) return false;
+    if (
+      typeof request !== "object" ||
+      request === null ||
+      !rule.uploadItem(request) ||
+      !rule.bindUpload(request as UploadRequestItem, source, attachment, row)
+    )
+      return false;
   }
   return true;
 }
@@ -316,11 +401,12 @@ export interface CardUploads {
  */
 export function cardUploads(
   items: readonly UploadRow[],
+  uploadItem: (item: unknown) => boolean,
 ): CardUploads | undefined {
   const streams = new Map<string, RemoteUploadStream>();
   let work = 0;
   for (const item of items) {
-    if (item.operation !== "uploadAttachment") continue;
+    if (!uploadItem(item)) continue;
     const { stagedAttachmentId, size, sha256 } = item.attachment ?? {};
     if (
       typeof stagedAttachmentId !== "string" ||

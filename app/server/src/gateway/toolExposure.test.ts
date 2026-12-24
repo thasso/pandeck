@@ -78,7 +78,7 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
   );
   for (const tool of edge) {
     // Every edge tool on for Pandeck; on /mcp every read it lists and the
-    // three writes.
+    // three grandfathered writes.
     assert.equal(store.allows("u1", "pandeck", tool.name), true, tool.name);
     assert.equal(
       store.allows("u1", "mcp", tool.name),
@@ -87,14 +87,17 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
       tool.name,
     );
   }
-  // Today's edge writes are exactly the grandfathered ones.
+  // The edge's writes are the grandfathered ones plus the Drive upload, which
+  // is new and so defaults off on /mcp, on for Pandeck (Task-1713).
   assert.deepEqual(
     edge
       .filter((tool) => tool.effect === "write")
       .map((tool) => tool.name)
       .sort(),
-    GRANDFATHERED,
+    [...GRANDFATHERED, "google_drive_upload"].sort(),
   );
+  assert.equal(store.allows("u1", "pandeck", "google_drive_upload"), true);
+  assert.equal(store.allows("u1", "mcp", "google_drive_upload"), false);
   // All GitHub writes default off on /mcp, including the eleven available writes.
   for (const tool of PANDECK_HOSTED_TOOLS) {
     assert.equal(store.allows("u1", "pandeck", tool.name), true);

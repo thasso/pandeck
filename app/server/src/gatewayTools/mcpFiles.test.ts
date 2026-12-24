@@ -341,6 +341,7 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "jira_mutate_issue",
       "confluence_mutate_page",
       "google_gmail_archive",
+      "google_drive_upload",
       // Task-1470 AC8: listed while an upload consumer is.
       "gateway_upload_begin",
     ],

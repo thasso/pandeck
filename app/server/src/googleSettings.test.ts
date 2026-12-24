@@ -39,11 +39,49 @@ test("requests Gmail archive access and fails legacy grants closed", () => {
   expect(settings.gmailArchiveAuthorized).toBe(false);
 });
 
+test("requests full Drive access for uploads and fails legacy grants closed (Task-1713 AC1, AC2)", () => {
+  const settings = getGoogleSettings();
+  expect(settings.scopes).toContain("https://www.googleapis.com/auth/drive");
+  expect(settings.scopes).not.toContain(
+    "https://www.googleapis.com/auth/drive.readonly",
+  );
+  // A grant stored before uploads (no grantedScopes, or drive.readonly) must
+  // reconnect before a Drive upload is offered as authorized.
+  expect(settings.driveUploadAuthorized).toBe(false);
+});
+
+test("only an exact auth/drive grant authorizes Drive uploads; drive.readonly does not", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { DATA_DIR } = await import("./config.ts");
+  const store = (grantedScopes: string[]) => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(
+      join(DATA_DIR, "settings", "google.json"),
+      JSON.stringify({ enabled: true, refreshToken: "rt", grantedScopes }),
+    );
+  };
+  const auth = (scope: string) => `https://www.googleapis.com/auth/${scope}`;
+  store([auth("gmail.modify"), auth("drive.readonly")]);
+  expect(getGoogleSettings()).toMatchObject({
+    gmailArchiveAuthorized: true,
+    driveUploadAuthorized: false,
+  });
+  store([auth("drivex"), auth("drive.file")]);
+  expect(getGoogleSettings().driveUploadAuthorized).toBe(false);
+  store([auth("drive")]);
+  expect(getGoogleSettings()).toMatchObject({
+    gmailArchiveAuthorized: false,
+    driveUploadAuthorized: true,
+  });
+});
+
 test("browser settings expose only end-user connection flags", () => {
   seedStaleGoogleCredential();
   assert.deepEqual(Object.keys(getGoogleSettings()).sort(), [
     "accountEmail",
     "credentialStore",
+    "driveUploadAuthorized",
     "enabled",
     "gmailArchiveAuthorized",
     "oauthClientConfigured",

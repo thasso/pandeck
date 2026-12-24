@@ -37,16 +37,21 @@ export function declaredSource(
   return uploads.get(request.sourceAttachmentId);
 }
 
-/** Check the entire declaration before the credential is read. */
+/**
+ * Check the entire declaration before the credential is read: every item
+ * the write's own predicate counts as an upload names a declared source, and
+ * every declared source is named.
+ */
 export function checkDeclaredSources(
   items:
     readonly (SourceRequest & { operation?: string | undefined })[] | undefined,
   uploads: ReadonlyMap<string, UploadEntry>,
+  uploadItem: (item: unknown) => boolean,
 ): void {
   const named = new Set<string>();
   let work = 0;
   for (const item of items ?? []) {
-    if (item.operation !== "uploadAttachment") continue;
+    if (!uploadItem(item)) continue;
     const entry = declaredSource(uploads, item);
     if (!entry) throw new ToolError(UPLOAD_SOURCE_MISSING);
     named.add(entry.stagedAttachmentId);
@@ -172,6 +177,10 @@ export function transferSources<
     };
   });
   if (uploads.size === 0) return { items: converted };
-  checkDeclaredSources(converted, uploads);
+  checkDeclaredSources(
+    converted,
+    uploads,
+    (item) => (item as Item).operation === operation,
+  );
   return { items: converted, uploads };
 }

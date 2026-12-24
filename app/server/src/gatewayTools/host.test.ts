@@ -115,6 +115,7 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
       ["google_gmail_archive", "write", "google:write"],
+      ["google_drive_upload", "write", "google:write"],
     ],
   );
   const [listed] = host.list(() => true);
@@ -709,11 +710,12 @@ test("the two enriched Google reads extend /mcp's bound; other Google reads stay
 });
 
 test("the /mcp bound counts only the tools /mcp lists: a file tool without file.mcp is left out (P7b N2a)", () => {
-  // The upload consumers raise the bound on their own (Task-1470 AC12).
+  // The upload consumers raise the bound on their own (Task-1470 AC12),
+  // Drive's upload among them (Task-1713 M3).
   const uploads = EDGE_TOOLS.filter((tool) => tool.uploadRefs);
   assert.deepEqual(
     uploads.map((tool) => tool.name),
-    ["jira_mutate_issue", "confluence_mutate_page"],
+    ["jira_mutate_issue", "confluence_mutate_page", "google_drive_upload"],
   );
   assert.equal(mcpDeadlineMs(uploads), 145_000);
   const writes = EDGE_TOOLS.filter((tool) => !tool.file && !tool.uploadRefs);

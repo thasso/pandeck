@@ -90,6 +90,20 @@ const confluenceItem = closed<ConfluencePageMutationItemDisplay>(
   CONFLUENCE_ITEM_RULES,
 );
 
+/**
+ * Whether a `confluence_mutate_page` item, as requested or as prepared,
+ * uploads a file (Task-1713: each write names its own upload items for the
+ * client's freeze and binding and the edge's declared sources and upload
+ * store).
+ */
+export function isConfluenceUploadItem(item: unknown): boolean {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    (item as { operation?: unknown }).operation === "uploadAttachment"
+  );
+}
+
 /** Whether `value` is a `confluence_mutate_page` proposal (1 to 10 items). */
 export function checkConfluencePageItems(
   value: unknown,

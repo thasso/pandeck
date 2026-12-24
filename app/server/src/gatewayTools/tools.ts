@@ -20,6 +20,7 @@ import { githubGetRefChecksEdge } from "./githubRefChecks.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
 import { githubRerunActionsRunEdge } from "./githubRerunActionsRun.ts";
 import { googleDriveDownload } from "./googleDriveDownload.ts";
+import { googleDriveUpload } from "./googleDriveUpload.ts";
 import { GOOGLE_EDGE_READS } from "./googleReads.ts";
 import {
   googleDrivePreview,
@@ -80,6 +81,7 @@ export function edgeTools(
       options.confluenceDeletes ?? confluenceDeleteSwitchFor(undefined),
     ),
     googleGmailArchive,
+    googleDriveUpload,
     ...(options.transfers ? [gatewayUploadBegin(options.transfers)] : []),
   ];
 }

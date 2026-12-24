@@ -371,6 +371,12 @@ All eleven GitHub writes, including the pull-request ones such as
 are off on `/mcp` until you switch them on. Switching one on for `/mcp` does not
 change its Pandeck switch.
 
+`google_drive_upload` is off on `/mcp` by default too. Switched on, it uploads
+one file from the harness's machine to Google Drive
+([below](#upload-files-from-your-machine)). A direct connection needs no new
+scope for it: the Google write scope (`google:write`, the one the Gmail archive
+uses) covers it.
+
 **Writes on `/mcp` apply immediately.** No approval card appears in Pandeck or
 on the gateway page. The harness's own permission prompt is the only check, so
 keep it on for these tools. A call that the harness cancels may still have
@@ -382,9 +388,9 @@ enrolled machine runs as you and can reach both channels.
 ## Upload files from your machine
 
 `jira_mutate_issue` and `confluence_mutate_page` can attach files that are on
-the harness's machine, over either way of connecting. The gateway never reads
-your disk: the harness sends each file to a one-time upload address first, then
-names it in the write.
+the harness's machine, and `google_drive_upload` can upload one to Google Drive,
+over either way of connecting. The gateway never reads your disk: the harness
+sends each file to a one-time upload address first, then names it in the write.
 
 1. The agent calls `gateway_upload_begin` with each file's destination
    `fileName`, `size` in bytes and lowercase hex `sha256`: 1 to 10 files, at
@@ -399,10 +405,20 @@ names it in the write.
    on its own, within 120 seconds of the begin. Each address takes one file
    once, with exactly the declared size, and answers "Received."
 
-3. The agent calls the write tool once, with an `uploadAttachment` item per file
-   that names its `sourceUploadRef` and repeats its `fileName`, `size` and
-   `sha256`. The gateway checks the received bytes against them and writes
+3. The agent calls the write tool once, with an item per file that names its
+   `sourceUploadRef` and repeats its `fileName`, `size` and `sha256`: an
+   `uploadAttachment` item for Jira or Confluence, one `create` or `replace`
+   item for Drive. The gateway checks the received bytes against them and writes
    nothing on a mismatch. Unused uploads expire.
+
+For Drive, `fileName` means what the operation says. A `create` names the new
+file `fileName`, without its extension when `convertTo` converts it into a
+Google Doc, Sheet or Slides file; to choose another name, declare it at begin. A
+`replace` uploads a new version of the file named by `fileId`, which keeps its
+name, folder and id; `fileName` only names the uploaded source, and nothing is
+renamed. The answer repeats the file Drive reports and what `fileName` meant.
+Once the write has claimed the upload, any refusal uses it up: begin and send
+the file again before retrying.
 
 `gateway_upload_begin` appears only while one of these write tools is on for
 `/mcp` (and, for a direct connection, ticked under **Connected apps**). The

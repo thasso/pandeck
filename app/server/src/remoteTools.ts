@@ -97,9 +97,9 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
     "github_get_actions_run",
     "github_get_actions_job_log",
   ]),
-  // The five reads (Task-1575). The Gmail archive is a write
-  // ({@link WRITE_TOOLS}) and the Drive download a file tool
-  // ({@link FILE_TOOLS}, Task-1576), both decided before this list.
+  // The five reads (Task-1575). The Gmail archive and the Drive upload
+  // (Task-1713) are writes ({@link WRITE_TOOLS}) and the Drive download a
+  // file tool ({@link FILE_TOOLS}, Task-1576), all decided before this list.
   google: new Set([
     "google_calendar_list_events",
     "google_drive_search_files",
@@ -119,11 +119,12 @@ const WRITE_TOOLS = {
   jira_mutate_issue: { product: "jira", kind: "jiraIssue" },
   confluence_mutate_page: { product: "confluence", kind: "confluencePage" },
   google_gmail_archive: { product: "google", kind: "gmailArchive" },
+  google_drive_upload: { product: "google", kind: "googleDriveUpload" },
 } as const satisfies Record<
   string,
   {
     product: RemoteProduct;
-    kind: "jiraIssue" | "confluencePage" | "gmailArchive";
+    kind: "jiraIssue" | "confluencePage" | "gmailArchive" | "googleDriveUpload";
   }
 >;
 

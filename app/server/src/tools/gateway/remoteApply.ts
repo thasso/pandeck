@@ -1,7 +1,7 @@
 /**
  * Applying a gateway-prepared card (Task-1463 P6b): what the `jiraIssue`,
- * `confluencePage` and `gmailArchive` (Task-1576) executors run for a card
- * whose context says `via: "gateway"`. The card's items go to the gateway's `tools.apply` and
+ * `confluencePage`, `gmailArchive` (Task-1576) and `googleDriveUpload`
+ * (Task-1713) executors run for a card whose context says `via: "gateway"`. The card's items go to the gateway's `tools.apply` and
  * never to local credentials, whatever happens.
  *
  * Before the send, in order (P6-O4): the body's kind, client mode, the
@@ -30,7 +30,13 @@
  * are exactly `{messageId, effects}` and merge nothing, and its
  * {@link MAY_HAVE_WRITTEN} is {@link MAY_HAVE_ARCHIVED} (D-TEXT).
  *
- * A Confluence or Jira upload first sends its approved bytes. After the
+ * A Google Drive card binds its account the same way. Its one item always
+ * uploads; its record (`checkDriveUploadRecord`) becomes the item's
+ * `result`, and its result link is kept only on Drive or Docs
+ * (`isDriveResultLink`), never by the `https://<site>/` rule, since its site
+ * is an account id. Its uncertainty text is {@link MAY_HAVE_UPLOADED_DRIVE}.
+ *
+ * A Confluence, Jira or Drive upload first sends its approved bytes. After the
  * bounded wait, the route is checked so an unavailable route reads no file.
  * Then `uploads.open`
  * reserves the edge's one transfer for the card's sources and W, and each
@@ -38,7 +44,7 @@
  * outstanding at a time. Each source must end with its approved length and
  * digest, `streamComplete`, and `sealed` only after the last. The fence
  * above follows, then `tools.apply` names the sealed upload. Up to that
- * attempt nothing reached Atlassian: a failure releases only an upload
+ * attempt nothing reached the product: a failure releases only an upload
  * it opened and says nothing was written. A refused open shows the edge's
  * own text (P8A-V10-O1). From the attempt on, Pandeck releases nothing, and
  * every row above that says {@link MAY_HAVE_WRITTEN} uses the product's
@@ -51,10 +57,23 @@ import type {
   ApprovalCard,
   ConfluencePageMutationItemDisplay,
   GmailArchiveApprovalItem,
+  GoogleDriveUploadApprovalItem,
   JiraIssueMutationItemDisplay,
 } from "@assistant/shared";
 import { summarizeConfluenceApplication } from "../../confluenceMutateApply.ts";
-import { checkConfluencePageItems } from "../../confluenceMutationCheck.ts";
+import {
+  checkConfluencePageItems,
+  isConfluenceUploadItem,
+} from "../../confluenceMutationCheck.ts";
+import {
+  checkDriveUploadItems,
+  checkDriveUploadRecord,
+  driveUploadResultOf,
+  isDriveResultLink,
+  isDriveUploadItem,
+  summarizeDriveUpload,
+  type DriveUploadRecord,
+} from "../../googleDriveUpload.ts";
 import {
   checkConfluenceResult,
   confluenceProposalOf,
@@ -69,7 +88,10 @@ import {
   type GmailArchiveRecord,
 } from "../../gmailArchive.ts";
 import { summarizeJiraApplication } from "../../jiraMutateApply.ts";
-import { checkJiraIssueItems } from "../../jiraMutationCheck.ts";
+import {
+  checkJiraIssueItems,
+  isJiraUploadItem,
+} from "../../jiraMutationCheck.ts";
 import {
   checkJiraResult,
   jiraProposalOf,
@@ -108,7 +130,7 @@ import {
 /** How long an approval waits for the link's first listing after a boot. */
 const READY_WAIT_MS = 15_000;
 
-const NOT_CLIENT_MODE =
+export const NOT_CLIENT_MODE =
   "This change was prepared on the credential gateway, which this server no longer uses. Nothing was written; ask for it again.";
 const UNREACHABLE =
   "The credential gateway is unreachable. Nothing was written; ask for the change again.";
@@ -126,6 +148,12 @@ const MAY_HAVE_ARCHIVED =
  */
 const MAY_HAVE_WRITTEN_UPLOAD =
   "The gateway did not confirm the result. Changes may have been written, and an upload already sent can still finish within about three minutes. Wait three minutes, then check the page; ask again only for what is missing. Don't approve the same upload again unchecked.";
+/**
+ * {@link MAY_HAVE_WRITTEN_UPLOAD} for a Google Drive card: the same
+ * three-minute wait, then Drive.
+ */
+const MAY_HAVE_UPLOADED_DRIVE =
+  "The gateway did not confirm the upload. The file may already be in Google Drive, and an upload already sent can still finish within about three minutes. Wait three minutes, then check Google Drive; ask again only if the file is missing. Don't approve the same upload again unchecked.";
 const MAY_HAVE_WRITTEN_UPLOAD_ISSUE =
   "The gateway did not confirm the result. Changes may have been written, and an upload already sent can still finish within about three minutes. Wait three minutes, then check the issue; ask again only for what is missing. Don't approve the same upload again unchecked.";
 /** A confirmed answer in which a failed item may have written first. */
@@ -163,6 +191,11 @@ interface GatewayKind<Item, Rec extends object> {
   /** Upload sources and uncertainty text for products that support uploads. */
   uploads?(items: Item[]): CardUploads | undefined;
   uncertainUpload?: string;
+  /**
+   * Whether the summary's result link may be kept; absent, only a link on
+   * `https://<site>/`.
+   */
+  resultUrlOk?(url: string, site: string): boolean;
 }
 
 const JIRA: GatewayKind<JiraIssueMutationItemDisplay, JiraResultRecord> = {
@@ -184,7 +217,7 @@ const JIRA: GatewayKind<JiraIssueMutationItemDisplay, JiraResultRecord> = {
   checkResult: checkJiraResult,
   merge: mergeJiraResult,
   summarize: summarizeJiraApplication,
-  uploads: cardUploads,
+  uploads: (items) => cardUploads(items, isJiraUploadItem),
   uncertainUpload: MAY_HAVE_WRITTEN_UPLOAD_ISSUE,
 };
 
@@ -210,7 +243,7 @@ const CONFLUENCE: GatewayKind<
   checkResult: checkConfluenceResult,
   merge: (card, record) => mergeConfluenceResult(card, record),
   summarize: summarizeConfluenceApplication,
-  uploads: cardUploads,
+  uploads: (items) => cardUploads(items, isConfluenceUploadItem),
 };
 
 const GMAIL: GatewayKind<GmailArchiveApprovalItem, GmailArchiveRecord> = {
@@ -238,13 +271,49 @@ const GMAIL: GatewayKind<GmailArchiveApprovalItem, GmailArchiveRecord> = {
   }),
 };
 
+const DRIVE: GatewayKind<GoogleDriveUploadApprovalItem, DriveUploadRecord> = {
+  name: "google_drive_upload",
+  product: "google",
+  siteOk: (site) => GOOGLE_SUBJECT_RE.test(site),
+  uncertain: MAY_HAVE_UPLOADED_DRIVE,
+  body: (card, context) =>
+    card.body.kind === "googleDriveUpload"
+      ? {
+          ...(typeof context.googleSubject === "string"
+            ? { site: context.googleSubject }
+            : {}),
+          items: card.body.items,
+        }
+      : undefined,
+  proposalOf: ({ result: _result, error: _error, ...item }) => item,
+  checkProposal: (items): items is GoogleDriveUploadApprovalItem[] =>
+    checkDriveUploadItems(items),
+  checkResult: (record, sent): record is DriveUploadRecord =>
+    checkDriveUploadRecord(record, sent),
+  merge: (card, record) => {
+    card.result = driveUploadResultOf(record);
+  },
+  summarize: ([item]) => {
+    const result = item?.result;
+    // A record was merged before this runs; without one nothing confirmed.
+    if (!item || !result) throw new Error(MAY_HAVE_UPLOADED_DRIVE);
+    return {
+      resultSummary: summarizeDriveUpload(item, result),
+      ...(result.webViewLink ? { resultUrl: result.webViewLink } : {}),
+    };
+  },
+  uploads: (items) => cardUploads(items, isDriveUploadItem),
+  uncertainUpload: MAY_HAVE_UPLOADED_DRIVE,
+  resultUrlOk: (url) => isDriveResultLink(url),
+};
+
 /**
  * Applies a gateway-prepared card of `kind` through the gateway; the card's
  * items get the per-item results. Throws the card's error text.
  */
 export function applyOnGateway(
   card: ApprovalCard,
-  kind: "jiraIssue" | "confluencePage" | "gmailArchive",
+  kind: "jiraIssue" | "confluencePage" | "gmailArchive" | "googleDriveUpload",
   context: Record<string, unknown> = {},
 ): Promise<Applied> {
   switch (kind) {
@@ -254,6 +323,8 @@ export function applyOnGateway(
       return applyWith(CONFLUENCE, card, context);
     case "gmailArchive":
       return applyWith(GMAIL, card, context);
+    case "googleDriveUpload":
+      return applyWith(DRIVE, card, context);
   }
 }
 
@@ -489,9 +560,14 @@ function answered<Item, Rec extends object>(
   const partial = results.some(
     (record) => mayHaveWritten(record) && failed(record),
   );
-  const resultUrl = summary.resultUrl?.startsWith(`https://${site}/`)
-    ? summary.resultUrl
-    : undefined;
+  const { resultUrl: url } = summary;
+  const resultUrl =
+    url !== undefined &&
+    (kind.resultUrlOk
+      ? kind.resultUrlOk(url, site)
+      : url.startsWith(`https://${site}/`))
+      ? url
+      : undefined;
   return {
     resultSummary: [
       summary.resultSummary,

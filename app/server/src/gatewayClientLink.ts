@@ -321,9 +321,9 @@ const SETTINGS_ECHO_WAIT_MS = 5_000;
 /**
  * Bounds an apply that consumes an upload of `work` bytes (Task-1441 P8a,
  * v09 P3): the edge's own upload deadline, 45 s plus 1 s per started MiB
- * and at most 145 s (`uploadApplyDeadlineMs` in `gatewayTools/uploads.ts`,
- * which this server may not import), plus 10 s, at most 155 s. A table test
- * pins both copies.
+ * and at most 145 s (`uploadApplyDeadlineMs` in `uploadApplyDeadline.ts`,
+ * re-exported by `gatewayTools/uploads.ts`, which this server may not import),
+ * plus 10 s, at most 155 s. A table test pins both copies.
  */
 export function uploadApplyCallMs(work: number): number {
   const edge = Math.min(145_000, 45_000 + 1_000 * Math.ceil(work / MIB));

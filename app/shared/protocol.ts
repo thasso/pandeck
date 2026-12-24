@@ -1721,6 +1721,8 @@ export interface GoogleSettings {
   refreshTokenConfigured: boolean;
   /** Whether the connected grant includes the Gmail permission needed to archive. */
   gmailArchiveAuthorized: boolean;
+  /** Whether the connected grant includes the full Drive permission uploads need. */
+  driveUploadAuthorized: boolean;
   /**
    * Where Google's agent tools get the user's Google connection: this server,
    * or the credential gateway in client mode.
@@ -4035,6 +4037,7 @@ export type ApprovalKind =
   | "tempoWorklog"
   | "coderWorkspace"
   | "gmailArchive"
+  | "googleDriveUpload"
   | "commit"
   | "sessionSpawn"
   | "managedPullRequestMerge"
@@ -4325,6 +4328,74 @@ export interface GmailArchiveApprovalItem {
 export interface GmailArchiveApprovalBody {
   kind: "gmailArchive";
   items: GmailArchiveApprovalItem[];
+}
+
+/** The frozen source of a Google Drive upload, under the key Jira and Confluence uploads use. */
+export interface GoogleDriveUploadAttachment {
+  /** The source's own file name. */
+  fileName: string;
+  /** The type the upload declares to Drive. */
+  mediaType: string;
+  size: number;
+  /** Where the bytes came from: a host path or a session attachment name. */
+  source: string;
+  /** The session attachment holding the exact approved bytes. */
+  stagedAttachmentId: string;
+  sha256: string;
+}
+
+/** The file Drive reported after an approved upload. */
+export interface GoogleDriveUploadResult {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  /** Only a `drive.google.com` or `docs.google.com` link. */
+  webViewLink?: string;
+}
+
+/**
+ * One Google Drive upload (Task-1713): a new file in `folder` (optionally
+ * converted into the Google type `convertTo`), or a new version of the stored
+ * file `target`, which keeps its id, name and folder. `headRevisionId` is the
+ * target's revision when proposed; apply refuses when it moved.
+ */
+export type GoogleDriveUploadApprovalItem =
+  | {
+      operation: "create";
+      attachment: GoogleDriveUploadAttachment;
+      name: string;
+      folder: {
+        id: string;
+        name: string;
+        /** My Drive's root, which has no link of its own. */
+        myDrive: boolean;
+        webViewLink?: string;
+      };
+      convertTo?:
+        | "application/vnd.google-apps.document"
+        | "application/vnd.google-apps.spreadsheet"
+        | "application/vnd.google-apps.presentation";
+      result?: GoogleDriveUploadResult;
+      error?: string;
+    }
+  | {
+      operation: "replace";
+      attachment: GoogleDriveUploadAttachment;
+      target: {
+        id: string;
+        name: string;
+        mimeType: string;
+        headRevisionId: string;
+        webViewLink?: string;
+      };
+      result?: GoogleDriveUploadResult;
+      error?: string;
+    };
+
+/** A one-file Google Drive upload proposal; the bytes are frozen before the card. */
+export interface GoogleDriveUploadApprovalBody {
+  kind: "googleDriveUpload";
+  items: GoogleDriveUploadApprovalItem[];
 }
 
 /**
@@ -4693,6 +4764,7 @@ export type ApprovalBody =
   | TempoWorklogApprovalBody
   | CoderWorkspaceApprovalBody
   | GmailArchiveApprovalBody
+  | GoogleDriveUploadApprovalBody
   | CommitApprovalBody
   | SessionSpawnApprovalBody
   | ManagedPullRequestMergeApprovalBody

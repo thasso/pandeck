@@ -771,7 +771,8 @@ test("only tests and the probe set the gateway's Claude token endpoint", () => {
  * so no load order can meet a cycle. The Drive download's client staging
  * and the local tool share only the core `googleDriveDownload.ts`
  * (Task-1576 D-CORE); the Slack file read's, only `slackFileRead.ts`
- * (Task-1614).
+ * (Task-1614). The Drive upload core and its card leaf (Task-1713) reach
+ * no local tool either, so the gateway can share them (M2).
  */
 test("the gateway write and file tools and the card leaves reach no catalog, tool group or local tool module", () => {
   const FORBIDDEN = [
@@ -781,6 +782,7 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/confluence/confluenceTools.ts",
     "tools/google/googleGmailArchiveTools.ts",
     "tools/google/googleDriveTools.ts",
+    "tools/google/googleDriveUploadTools.ts",
     "tools/slack/slackTools.ts",
   ];
   for (const entry of [
@@ -791,6 +793,7 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/confluence/confluenceProposalCard.ts",
     "gmailArchive.ts",
     "googleDriveDownload.ts",
+    "googleDriveWrite.ts",
   ]) {
     const reach = staticReach(entry);
     assert.ok(reach.modules.length > 1, `the walk from ${entry} imports`);
@@ -810,6 +813,14 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
   assert.deepEqual(staticReach("gmailArchive.ts").modules.toSorted(), [
     "gmailArchive.ts",
     "mutationCheckRules.ts",
+  ]);
+  // So do the Drive upload leaf (Task-1713) and its verified body.
+  assert.deepEqual(staticReach("googleDriveUpload.ts").modules.toSorted(), [
+    "googleDriveUpload.ts",
+    "mutationCheckRules.ts",
+  ]);
+  assert.deepEqual(staticReach("verifiedUploadBody.ts").modules, [
+    "verifiedUploadBody.ts",
   ]);
   // The texts both share load nothing at all.
   assert.deepEqual(staticReach("tools/gateway/remoteWriteRules.ts").modules, [

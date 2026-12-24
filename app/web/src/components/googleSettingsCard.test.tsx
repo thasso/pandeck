@@ -304,3 +304,38 @@ it("client mode lifecycle: refreshing keeps the email; a failed re-check keeps i
   await act(async () => again.click());
   expect(onTest).toHaveBeenCalledWith({ gatewayCheck: true });
 });
+
+it("locally connected: the permission note names whichever write permission is missing (Task-1713)", () => {
+  const connected = {
+    credentialStore: "local" as const,
+    refreshTokenConfigured: true,
+    accountEmail: "alex@example.com",
+  };
+  for (const [gmailArchiveAuthorized, driveUploadAuthorized, note] of [
+    [
+      true,
+      false,
+      "Drive uploads need updated Google permission. Reauthorize once to enable them.",
+    ],
+    [
+      false,
+      true,
+      "Email archiving needs updated Google permission. Reauthorize once to enable it.",
+    ],
+    [
+      false,
+      false,
+      "Email archiving and Drive uploads need updated Google permission. Reauthorize once to enable them.",
+    ],
+    [true, true, null],
+  ] as const) {
+    const shown = renderGoogle({
+      ...connected,
+      gmailArchiveAuthorized,
+      driveUploadAuthorized,
+    });
+    if (note) expect(shown).toContain(note);
+    else expect(shown).not.toContain("need updated Google permission");
+    expect(shown).not.toContain("auth/drive");
+  }
+});

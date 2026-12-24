@@ -1005,6 +1005,11 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Gmail archiving authorized",
   ),
   readonly(
+    "google.driveUploadAuthorized",
+    "google",
+    "Drive uploads authorized",
+  ),
+  readonly(
     "google.credentialStore",
     "google",
     "Credential store",

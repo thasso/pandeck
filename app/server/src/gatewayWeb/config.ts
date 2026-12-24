@@ -240,15 +240,17 @@ export interface GooglePreset {
 
 /**
  * Asked for when the file names no `google.scopes` (Task-1573, D-S1): the
- * account's identity, and what Pandeck's Google tools read (Calendar, Drive,
- * Meet) plus Gmail's read and archive. No Docs scope.
+ * account's identity, and what Pandeck's Google tools read (Calendar, Meet)
+ * plus Gmail's read and archive and Drive's read and upload (Task-1713: the
+ * full `drive` scope, which `drive.readonly` cannot upload with). No Docs
+ * scope.
  */
 const DEFAULT_GOOGLE_SCOPES: readonly string[] = [
   "openid",
   "email",
   "profile",
   "https://www.googleapis.com/auth/calendar.readonly",
-  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/drive",
   "https://www.googleapis.com/auth/gmail.modify",
   "https://www.googleapis.com/auth/meetings.space.readonly",
 ];

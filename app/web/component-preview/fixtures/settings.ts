@@ -133,6 +133,7 @@ export const settingsFixture: AppSettings = {
     oauthClientConfigured: true,
     refreshTokenConfigured: true,
     gmailArchiveAuthorized: true,
+    driveUploadAuthorized: true,
     credentialStore: "local",
   },
   slack: {

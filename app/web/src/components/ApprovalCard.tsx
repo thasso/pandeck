@@ -37,6 +37,7 @@ import {
   Sparkles,
   Tag,
   Trash2,
+  Upload,
   UserPlus,
   type LucideIcon,
 } from "lucide-react";
@@ -78,6 +79,7 @@ import {
   commitWarningItems,
 } from "./CommitCard.tsx";
 import { ConfluencePageApprovalBody } from "./ConfluencePageApprovalBody.tsx";
+import { GoogleDriveUploadApprovalBody } from "./GoogleDriveUploadApprovalBody.tsx";
 import { JiraIssueApprovalBody } from "./JiraIssueApprovalBody.tsx";
 import {
   ScheduleChangeApprovalBody,
@@ -208,6 +210,8 @@ function approvalHasWarnings(approval: ApprovalCardData): boolean {
     return approval.body.items.some((item) => Boolean(item.error));
   if (approval.body.kind === "githubBranchDelete")
     return approval.body.items.some((item) => Boolean(item.error));
+  if (approval.body.kind === "googleDriveUpload")
+    return approval.body.items.some((item) => Boolean(item.error));
   return false;
 }
 
@@ -222,6 +226,7 @@ const KIND_ICON: Partial<Record<ApprovalCardData["body"]["kind"], LucideIcon>> =
     gitTag: Tag,
     confluencePage: FileText,
     gmailArchive: Archive,
+    googleDriveUpload: Upload,
     projectCreate: FolderPlus,
     agentDefinition: Bot,
     settingsInput: KeyRound,
@@ -1582,6 +1587,8 @@ function Body({
   }
   if (b.kind === "coderWorkspace") return <CoderWorkspaceBody body={b} />;
   if (b.kind === "gmailArchive") return <GmailArchiveBody body={b} />;
+  if (b.kind === "googleDriveUpload")
+    return <GoogleDriveUploadApprovalBody body={b} />;
   if (b.kind === "sessionRuntime") return <SessionRuntimeBody body={b} />;
   if (b.kind === "projectCreate") return <ProjectCreateBody body={b} />;
   if (b.kind === "agentDefinition") return <AgentDefinitionBody body={b} />;

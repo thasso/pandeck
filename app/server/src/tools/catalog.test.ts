@@ -1699,8 +1699,22 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
       ...GOOGLE_READS,
       "google_gmail_archive",
       "google_drive_download",
+      "google_drive_upload",
     ])
       assert.ok(active("assistant").has(name), name);
+    // The Drive upload is local, external, and never in Plan (Task-1713).
+    const tools = agentToolsFor("assistant");
+    assert.equal(
+      tools.find((tool) => tool.name === "google_drive_upload")?.sideEffects,
+      "external",
+    );
+    assert.ok(
+      !modeGatedActiveToolNames(
+        "plan",
+        tools,
+        new Set(tools.map((tool) => tool.name)),
+      ).has("google_drive_upload"),
+    );
   });
 });
 

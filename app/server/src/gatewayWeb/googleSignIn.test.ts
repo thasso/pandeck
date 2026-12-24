@@ -50,13 +50,13 @@ const GOOGLE_COOKIE = "__Host-pgw_google";
 const SLACK_COOKIE = "__Host-pgw_slack";
 const CALLBACK = `${PUBLIC_ORIGIN}/auth/google/callback`;
 const SLACK_CALLBACK = `${PUBLIC_ORIGIN}/auth/slack/callback`;
-/** D-S1, in that order: the config's default list. */
+/** D-S1, in that order: the config's default list (Drive's full scope, Task-1713). */
 const D_S1_SCOPES = [
   "openid",
   "email",
   "profile",
   "https://www.googleapis.com/auth/calendar.readonly",
-  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/drive",
   "https://www.googleapis.com/auth/gmail.modify",
   "https://www.googleapis.com/auth/meetings.space.readonly",
 ];
@@ -511,7 +511,7 @@ test("AC3: the authorize URL carries exactly the literal parameters, the D-S1 sc
   assert.equal(param("response_type"), "code");
   assert.equal(
     param("scope"),
-    "openid email profile https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/meetings.space.readonly",
+    "openid email profile https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/meetings.space.readonly",
   );
   assert.equal(param("access_type"), "offline");
   assert.equal(param("prompt"), "consent");

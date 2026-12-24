@@ -99,6 +99,21 @@ const GOOGLE_JSON_ENDPOINTS = {
       typeof value.id === "string" &&
       typeof value.mimeType === "string",
   },
+  /**
+   * (5) Drive's `about?fields=importFormats` (Task-1713): an object of
+   * source types, each a list of the Google types it can be imported as.
+   */
+  driveAbout: {
+    api: "drive",
+    shape: (value: unknown) =>
+      isObject(value) &&
+      isObject(value.importFormats) &&
+      Object.values(value.importFormats).every(
+        (types) =>
+          Array.isArray(types) &&
+          types.every((type) => typeof type === "string"),
+      ),
+  },
   /** (6) Gmail labels. */
   gmailLabels: {
     api: "gmail",

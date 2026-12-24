@@ -19,6 +19,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `confluencePage`          | `confluence_mutate_page`                                                                                                                   | `confluence:create`, `…:edit`, `…:comment`, `…:delete`                                                                            |
 | `tempoWorklog`            | `tempo_mutate_worklogs`                                                                                                                    | `tempo:create`, `tempo:update`                                                                                                    |
 | `gmailArchive`            | `google_gmail_archive`                                                                                                                     | `gmailArchive`                                                                                                                    |
+| `googleDriveUpload`       | `google_drive_upload`                                                                                                                      | `googleDrive:create`, `googleDrive:replace`                                                                                       |
 | `sessionSpawn`            | `session_spawn` with `operation: "propose"`                                                                                                | `sessionSpawn`                                                                                                                    |
 | `managedPullRequestMerge` | `worktree_finish_pull_request` into the default branch                                                                                     | `managedPullRequestMerge`                                                                                                         |
 | `managedCommitOverride`   | `worktree_commit` with `force: true`                                                                                                       | none: never granted                                                                                                               |
@@ -160,19 +161,20 @@ card left behind by a release that no longer lists its route fails closed.
 ## Gateway-prepared cards
 
 In gateway client mode (`docs/workers.md` "Client mode"), `jira_mutate_issue`,
-`confluence_mutate_page` and `google_gmail_archive` prepare on the gateway and
-raise the same `jiraIssue`, `confluencePage` or `gmailArchive` card as the local
-tools, with context `{via: "gateway"}` (Task-1463 P6b, Task-1576); the Gmail
-card's context also holds `googleSubject`, the gateway's Google account id,
-which is its apply's `site`. The card, its grant keys and the idle and boot
-paths are unchanged. Approved, by a click or a grant, the kind's executor sends
-the card's items to the gateway's `tools.apply`
+`confluence_mutate_page`, `google_gmail_archive` and `google_drive_upload`
+prepare on the gateway and raise the same `jiraIssue`, `confluencePage`,
+`gmailArchive` or `googleDriveUpload` card as the local tools, with context
+`{via: "gateway"}` (Task-1463 P6b, Task-1576, Task-1713); the Gmail and Drive
+cards' context also holds `googleSubject`, the gateway's Google account id,
+which is its apply's `site` and never part of the body. The card, its grant keys
+and the idle and boot paths are unchanged. Approved, by a click or a grant, the
+kind's executor sends the card's items to the gateway's `tools.apply`
 (`tools/gateway/remoteApply.ts`); it never reads local credentials, on any path.
 
 Before it sends, in order: the body's kind; client mode, else "This change was
 prepared on the credential gateway, which this server no longer uses. Nothing
 was written; ask for it again."; the items without result fields through the
-closed proposal check and the Atlassian site pattern (for Gmail, a
+closed proposal check and the Atlassian site pattern (for Gmail and Drive, a
 `googleSubject` of printable ASCII up to 253 characters), else "This proposal
 can't be sent to the gateway. Nothing was written; ask for it again."; then a
 wait of up to 15 s for the link's first listing after a boot. With nothing
@@ -237,15 +239,64 @@ three minutes. Wait three minutes, then check the issue; ask again only for what
 is missing. Don't approve the same upload again unchecked." Three minutes
 exceeds the gateway's 145 s plus margin.
 
+**Drive upload cards** (Task-1713). `google_drive_upload` raises one
+`googleDriveUpload` card for exactly one file: a new file in a folder (My
+Drive's root by default), optionally converted into a Google Doc, Sheet or
+Slides file when Drive's `importFormats` lists the source type, or a new version
+of one stored, non-Google file, which keeps its name and folder and whose
+earlier version Drive keeps. The source is a session attachment or an absolute
+host path, 1 byte to 100 MiB, frozen and hashed into the session's attachments
+before the card, as for Jira and Confluence uploads; editing the host file
+afterwards changes nothing. The proposal reads the folder or the file and
+refuses a shortcut, a trashed or read-only target, a Google Docs-type file and a
+conversion Drive does not offer; a failed proposal discards its own copies, and
+the committed-card rule below applies. Approved, the executor rechecks the
+folder or the file (a replace refuses a file whose head revision or type
+changed), proves the staged bytes against the approved size and SHA-256, then
+starts one Drive resumable upload and sends exactly those bytes, the last piece
+only after the digest matched. A refusal up to that send fails the card with
+nothing written. Once the bytes are sent, an unreadable or unexpected answer
+fails it with "Google Drive did not confirm the upload; the file may already be
+there. Check Drive before asking again." (an HTTP status, when there was one,
+follows "upload"). The local apply is bounded by the gateway's upload deadline
+for the file's size (`uploadApplyDeadlineMs` in `uploadApplyDeadline.ts`, the
+one formula both use), over the token, the rechecks, the initiation and the
+send; expiring before the send fails the card with "Google Drive did not start
+the upload; nothing was written.", after it with the uncertain text above. The
+local proposal's token and reads are bounded at 45 s. Executed, the item carries
+the file's id, name, type and Drive link. Both apply paths need the
+`https://www.googleapis.com/auth/drive` grant: the local one in Settings
+("Google sign-in"), the gateway's on its page.
+
+A gateway-prepared Drive card (Task-1713 M2) is an upload card as above: its one
+frozen copy is opened and put on the gateway, then applied naming the upload.
+The gateway's refusals before its upload left (a changed account, a missing
+scope, a moved head revision, Drive not starting the upload) fail the card with
+nothing written. Wherever the table says "may have written", it reads: "The
+gateway did not confirm the upload. The file may already be in Google Drive, and
+an upload already sent can still finish within about three minutes. Wait three
+minutes, then check Google Drive; ask again only if the file is missing. Don't
+approve the same upload again unchecked." Its one record must be exactly
+`{effects: "possible", fileId, name, mimeType, webViewLink?}` and fit the item
+(a replace keeps its file id, a conversion has the Google type), and its link
+must be a Drive or Docs link, which becomes the card's result link; any other
+record is "may have written". Success shows the local summary ("Uploaded <name>
+to Google Drive.").
+
+On the gateway's `/mcp` (Task-1713 M3), `google_drive_upload` has no approval
+card and writes in the call once switched on (it is off by default): the
+harness's permission prompt is the only check, as for the other `/mcp` writes
+([gateway-mcp.md](gateway-mcp.md#upload-files-from-your-machine)).
+
 Items apply in order. An item that started finishes; once the connection drops
 or the bound expires the edge starts no further item, and the card says it may
 have written.
 
-In client mode for either product, a failed proposal discards the host-path
-copies it made only if the approval store confirms that no card references them.
-A committed card keeps its copies even if notification or transfer fails. A
-local Jira upload uses the same committed-card rule. Existing session
-attachments are never discarded by the proposal.
+In client mode for any of these products, a failed proposal discards the
+host-path copies it made only if the approval store confirms that no card of its
+own kind references them. A committed card keeps its copies even if notification
+or transfer fails. A local Jira upload uses the same committed-card rule.
+Existing session attachments are never discarded by the proposal.
 
 ### Rolling P6b back
 

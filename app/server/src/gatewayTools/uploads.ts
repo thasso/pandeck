@@ -1,8 +1,9 @@
 /**
  * The edge's upload store (Task-1441 P8a, v02 AC6 with v03 K1/K5/K7, v09 P1
- * and v10 S2): the approved bytes of a client-mode `uploadAttachment`, sent
- * by Pandeck in `uploads.put` chunks before the `tools.apply` that writes
- * them.
+ * and v10 S2): the approved bytes of a client-mode upload item (a Jira or
+ * Confluence `uploadAttachment`, a Drive upload; the write's own predicate,
+ * Task-1713), sent by Pandeck in `uploads.put` chunks before the
+ * `tools.apply` that writes them.
  *
  * - **Scope.** Each client connection gets one scope (`store.scope(userId)`),
  *   created by the listener and never named on the wire. An upload is found
@@ -71,8 +72,6 @@ const UPLOAD_RESERVE_OVERHEAD = 2 * MIB;
 export const UPLOAD_IDLE_MS = 60_000;
 /** An unattached upload this long after its open is discarded. */
 export const UPLOAD_MAX_UNATTACHED_MS = 600_000;
-/** The upload apply's deadline ceiling (v02 AC9). */
-export const UPLOAD_APPLY_MAX_MS = 145_000;
 /** A `/mcp` transfer stream not taken this long after its open: discarded. */
 export const MCP_TRANSFER_START_MS = 120_000;
 /** A `/mcp` transfer with no progress for this long: discarded (sliding). */
@@ -108,15 +107,15 @@ export const TRANSFER_MISMATCH =
   "The files named do not match the upload: name every sourceUploadRef of the begin exactly once, with its fileName, size and sha256. The gateway discarded the upload and nothing was written.";
 
 /**
- * The edge's upload apply deadline (v08 N1, v09 P3): the tool's own write
- * deadline plus 1 s per started MiB of the items' bytes, at most 145 s. The
- * bytes are already here, so no transfer time falls inside it. Pandeck's link
- * keeps its own copy of this formula (`gatewayClientLink.ts`), pinned by a
- * shared table test.
+ * The edge's upload apply deadline: the tool's own write deadline plus 1 s
+ * per started MiB of the items' bytes, at most 145 s. The bytes are already
+ * here, so no transfer time falls inside it. One leaf owns the formula, so
+ * the local Drive upload's bound cannot drift from it.
  */
-export function uploadApplyDeadlineMs(work: number, baseMs = 45_000): number {
-  return Math.min(UPLOAD_APPLY_MAX_MS, baseMs + 1_000 * Math.ceil(work / MIB));
-}
+export {
+  UPLOAD_APPLY_MAX_MS,
+  uploadApplyDeadlineMs,
+} from "../uploadApplyDeadline.ts";
 
 /** One upload source as `tools.prepare` carries it (v02 AC2). */
 export interface UploadEntry {
@@ -194,11 +193,16 @@ export interface UploadScope {
   /** The connection ended: its unattached uploads are discarded. */
   end(): void;
   /**
-   * The host's synchronous consumption for one `tools.apply` (v03 K5). The
+   * The host's synchronous consumption for one `tools.apply` (v03 K5).
+   * `uploadItem` is the write's own predicate for which items upload. The
    * caller registers `outputSettled` with the answer's output hold at once,
    * whatever the outcome.
    */
-  consume(uploadId: string, items: readonly unknown[]): UploadConsumed;
+  consume(
+    uploadId: string,
+    items: readonly unknown[],
+    uploadItem: (item: unknown) => boolean,
+  ): UploadConsumed;
 }
 
 /** Whom a `/mcp` transfer belongs to: the begin's binding (Task-1470 D3). */
@@ -352,16 +356,14 @@ function validOpen(streams: UploadStreamSpec[], work: number): boolean {
   );
 }
 
-/** One `uploadAttachment` item's attachment fields, else undefined. */
+/** One upload item's attachment fields, else undefined. */
 function uploadAttachmentOf(
   item: unknown,
+  uploadItem: (item: unknown) => boolean,
 ): { id: unknown; size: unknown; sha256: unknown } | undefined {
-  if (typeof item !== "object" || item === null) return undefined;
-  const { operation, attachment } = item as {
-    operation?: unknown;
-    attachment?: unknown;
-  };
-  if (operation !== "uploadAttachment") return undefined;
+  if (typeof item !== "object" || item === null || !uploadItem(item))
+    return undefined;
+  const { attachment } = item as { attachment?: unknown };
   const fields =
     typeof attachment === "object" && attachment !== null
       ? (attachment as Record<string, unknown>)
@@ -378,12 +380,16 @@ function uploadAttachmentOf(
  * stream with its exact size and digest, the items' total is the open's
  * `work` and at most 100 MiB, and every stream is referenced.
  */
-function itemsMatch(upload: Upload, items: readonly unknown[]): boolean {
+function itemsMatch(
+  upload: Upload,
+  items: readonly unknown[],
+  uploadItem: (item: unknown) => boolean,
+): boolean {
   const referenced = new Set<string>();
   let work = 0;
   let count = 0;
   for (const item of items) {
-    const fields = uploadAttachmentOf(item);
+    const fields = uploadAttachmentOf(item, uploadItem);
     if (!fields) continue;
     count += 1;
     if (typeof fields.id !== "string") return false;
@@ -948,7 +954,7 @@ export function createUploadStore(options: StoreOptions): UploadStore {
             if (upload.state !== "attached") discard(id, upload);
         },
 
-        consume(uploadId, items) {
+        consume(uploadId, items, uploadItem) {
           const upload = uploads.get(uploadId);
           const nothing = () => {};
           if (!upload || upload.state === "attached")
@@ -959,7 +965,10 @@ export function createUploadStore(options: StoreOptions): UploadStore {
                 : ITEMS_INVALID,
               outputSettled: nothing,
             };
-          if (upload.state !== "sealed" || !itemsMatch(upload, items)) {
+          if (
+            upload.state !== "sealed" ||
+            !itemsMatch(upload, items, uploadItem)
+          ) {
             // Discarded: the bytes go now, the reservation once the refusal's
             // output has settled (v03 K5).
             uploads.delete(uploadId);

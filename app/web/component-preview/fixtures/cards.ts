@@ -511,6 +511,74 @@ export const approvalBodies: ApprovalCard[] = [
       })),
     },
   }),
+  approval("appr_drive_upload", {
+    kind: "googleDriveUpload",
+    status: "pending",
+    title: "Upload Q3 report to Google Drive as a Google Doc",
+    summary: "Q3 report.docx into Reports",
+    body: {
+      kind: "googleDriveUpload",
+      items: [
+        {
+          operation: "create",
+          attachment: {
+            fileName: "Q3 report.docx",
+            mediaType:
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            size: 48_213,
+            source: "/home/alex/reports/Q3 report.docx",
+            stagedAttachmentId: "gup-0123456789abcdef",
+            sha256: "a".repeat(64),
+          },
+          name: "Q3 report",
+          folder: {
+            id: "folder-reports",
+            name: "Reports",
+            myDrive: false,
+            webViewLink:
+              "https://drive.google.com/drive/folders/folder-reports",
+          },
+          convertTo: "application/vnd.google-apps.document",
+        },
+      ],
+    },
+  }),
+  approval("appr_drive_replace", {
+    kind: "googleDriveUpload",
+    status: "executed",
+    title: "Upload a new version of Price list.pdf",
+    summary: "prices-2027.pdf replaces the contents of Price list.pdf",
+    resultSummary: "Uploaded a new version of Price list.pdf.",
+    body: {
+      kind: "googleDriveUpload",
+      items: [
+        {
+          operation: "replace",
+          attachment: {
+            fileName: "prices-2027.pdf",
+            mediaType: "application/pdf",
+            size: 1_204_331,
+            source: "session attachment prices-2027.pdf",
+            stagedAttachmentId: "att-prices",
+            sha256: "b".repeat(64),
+          },
+          target: {
+            id: "file-prices",
+            name: "Price list.pdf",
+            mimeType: "application/pdf",
+            headRevisionId: "rev-41",
+            webViewLink: "https://drive.google.com/file/d/file-prices/view",
+          },
+          result: {
+            fileId: "file-prices",
+            name: "Price list.pdf",
+            mimeType: "application/pdf",
+            webViewLink: "https://drive.google.com/file/d/file-prices/view",
+          },
+        },
+      ],
+    },
+  }),
   approval("appr_project", {
     kind: "projectCreate",
     status: "executed",

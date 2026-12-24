@@ -3792,6 +3792,14 @@ export function GoogleWorkspaceSection({
       ? `Connected as ${google.accountEmail}`
       : "Connected"
     : "Not authorized yet";
+  // Both write permissions the app asks for; the note names the missing ones.
+  const fullyAuthorized =
+    google.gmailArchiveAuthorized && google.driveUploadAuthorized;
+  const missingPermission = !google.gmailArchiveAuthorized
+    ? google.driveUploadAuthorized
+      ? "Email archiving needs updated Google permission. Reauthorize once to enable it."
+      : "Email archiving and Drive uploads need updated Google permission. Reauthorize once to enable them."
+    : "Drive uploads need updated Google permission. Reauthorize once to enable them.";
 
   return (
     <div className="mx-auto max-w-xl px-6 py-8">
@@ -3820,13 +3828,13 @@ export function GoogleWorkspaceSection({
           <Badge
             variant={
               connected
-                ? google.gmailArchiveAuthorized
+                ? fullyAuthorized
                   ? "success"
                   : "warning"
                 : "secondary"
             }
           >
-            {connected && google.gmailArchiveAuthorized ? (
+            {connected && fullyAuthorized ? (
               <CheckCircle2 />
             ) : (
               <AlertTriangle />
@@ -3839,12 +3847,9 @@ export function GoogleWorkspaceSection({
                 ? "Sign in with Google to connect your account."
                 : "Google sign-in is not available yet. The app administrator needs to finish the Google setup."}
             </div>
-          ) : !google.gmailArchiveAuthorized ? (
+          ) : !fullyAuthorized ? (
             <Alert variant="warning" role="note">
-              <AlertDescription>
-                Email archiving needs updated Google permission. Reauthorize
-                once to enable it.
-              </AlertDescription>
+              <AlertDescription>{missingPermission}</AlertDescription>
             </Alert>
           ) : null}
         </div>
