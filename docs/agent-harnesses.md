@@ -549,10 +549,10 @@ next turn until the user changes or resets it. It never runs the old target. See
 
 Antigravity's registration is unavailable. It does not use the internal ACP
 client or account library in `app/server/src/antigravity/`. The pilot has no
-production callers. Its `localHost.ts` is an explicit local execution option,
-not a fallback for managed accounts. The pilot runs on Node on Linux and macOS
-and belongs on a standalone execution side, outside the server's request path.
-Production placement and Bun compatibility are not established.
+production callers. Its `localHost.ts` is a standalone Node execution option for
+Linux and macOS, outside the server's request path. It is not a fallback for
+managed accounts. Production CLI ownership on the shared Worker and packaged Bun
+compatibility are separate work.
 
 The trusted operator supplies the absolute path to the installed official CLI
 and an existing private profile root intended for `DATA_DIR`. One local host and
@@ -618,12 +618,19 @@ existing login, and old handles cannot resume. Turn counts and `usage --json`
 readings do not enter the app's usage cache; missing quota buckets are not login
 evidence.
 
-The pilot also has a Worker factory and a remote session adapter. Tests alone
-compose them with the real Worker and session runtime. The factory binds one
-verified account view. Its private open spec carries only the expected in-memory
-generation, exact model and effort, and an optional native resume handle. It
-refuses leased opens. The adapter opens an unleased channel on a connection the
-caller supplies and supports ordinary text turns and Stop. It does not forward
+The pilot's internal `openInProcessAntigravity` uses the same in-process Worker
+as pi and Claude. Loading the module registers one dispatcher with no default
+account. For each unleased open, a trusted caller lends the factory bound to its
+connected view. The private payload carries a single-use open ID, the in-memory
+generation, exact model and effort, and an optional native resume handle. The
+dispatcher spends the matching loan before calling the account owner and rejects
+it if its connection ended. The opener accepts only a resume handle it issued
+for that generation. Neither the opener nor the dispatcher launches the CLI
+directly. Only synthetic tests call this composition. Ordinary boot does not
+load it, and there is no production Worker registration, account persistence, or
+session recovery. The general Worker migration will move the harnesses together.
+
+The remote adapter supports ordinary text turns and Stop. It does not forward
 native tool calls, permission requests or chunk IDs to the app as tools,
 approvals or transcript anchors. The runtime writes the log. Only per-turn
 input, output and cache token counts enter that log; quota and the other native

@@ -48,6 +48,7 @@ async function closeEngine(channel: EngineChannel, commandId: number) {
 export async function openAntigravityAdapter(
   connection: WorkerConnection,
   selection: OpenSpec,
+  sharedOpenId?: string,
 ): Promise<{
   adapter: PromptableAdapter;
   resume: ResumeHandle;
@@ -60,7 +61,9 @@ export async function openAntigravityAdapter(
   const opened = await openEngineChannel(
     connection,
     ANTIGRAVITY,
-    spec,
+    sharedOpenId === undefined
+      ? spec
+      : { openId: sharedOpenId, selection: spec },
     ({ info, snapshot }, channel) => {
       // Attach must not throw: the channel is not live yet. This engine has no
       // history or events before its first command, and its snapshot is idle.

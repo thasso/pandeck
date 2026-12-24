@@ -100,7 +100,7 @@ readline.on("line", (raw) => {
         _meta: { antigravity: { turnUsage: true } },
         ...(resume ? { sessionId: params.sessionId } : {}),
       });
-      if (resume && params.sessionId !== sessionId) fail(id);
+      if (resume && (params.sessionId !== sessionId || config.rejectResume)) fail(id);
       else result(id, { sessionId, configOptions: settings() });
       return;
     }
