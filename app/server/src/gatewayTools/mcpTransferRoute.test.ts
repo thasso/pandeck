@@ -40,6 +40,13 @@ const sha = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 
 const open: { close(): unknown }[] = [];
+declare module "vitest" {
+  interface TaskMeta {
+    /** Fix2's positive response-queue witness, in bytes (JSON reporter). */
+    queueWitness?: Record<string, number | boolean | string>;
+  }
+}
+
 afterEach(async () => {
   while (open.length) await open.pop()!.close();
 });
@@ -82,6 +89,8 @@ async function setup(
     ...(options.outputMs === undefined ? {} : { outputMs: options.outputMs }),
   });
   const responses: http.ServerResponse[] = [];
+  /** The first transfer's queues, read right after each write (fix2). */
+  const writeWitness = { writes: 0, response: 0, socket: 0 };
   /** Each transfer request's own socket, and whether its response was attached to it. */
   const requestSockets: net.Socket[] = [];
   const attachedAtDispatch: boolean[] = [];
@@ -97,6 +106,22 @@ async function setup(
     if (heldByTransfer(req)) return;
     if (req.url?.startsWith(MCP_TRANSFER_PREFIX)) {
       options.onTransfer?.(req);
+      if (responses.length === 0) {
+        const write = res.write.bind(res) as (...args: unknown[]) => boolean;
+        (res as { write: unknown }).write = (...args: unknown[]) => {
+          const accepted = write(...args);
+          writeWitness.writes += 1;
+          writeWitness.response = Math.max(
+            writeWitness.response,
+            res.writableLength,
+          );
+          writeWitness.socket = Math.max(
+            writeWitness.socket,
+            req.socket.writableLength,
+          );
+          return accepted;
+        };
+      }
       responses.push(res);
       requestSockets.push(req.socket);
       attachedAtDispatch.push(res.socket === req.socket);
@@ -188,6 +213,7 @@ async function setup(
     responses,
     requestSockets,
     attachedAtDispatch,
+    writeWitness,
     caller,
     advance: (ms: number) => {
       clock += ms;
@@ -1161,7 +1187,10 @@ describe.each([
     conn.socket.destroy();
   });
 
-  test("a paused reader keeps the queued output bounded, then gets every byte", async () => {
+  test("a paused reader keeps the queued output bounded, then gets every byte", async ({
+    annotate,
+    task,
+  }) => {
     const s = await setup({ handedTls });
     const SIZE = 20 * MIB;
     const bytes = fixture(SIZE, 5);
@@ -1169,11 +1198,34 @@ describe.each([
     const conn = await stalledGet(s, d);
     let queued = 0;
     let socketQueued = 0;
+    let combined = 0;
     for (let i = 0; i < 20; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 15));
-      queued = Math.max(queued, s.responses[0]!.writableLength);
-      socketQueued = Math.max(socketQueued, queuedOf(s).socket);
+      const now = queuedOf(s);
+      queued = Math.max(queued, now.response);
+      socketQueued = Math.max(socketQueued, now.socket);
+      combined = Math.max(combined, now.response + now.socket);
     }
+    const witness = {
+      runtime: process.versions.bun
+        ? `bun ${process.versions.bun}`
+        : `node ${process.version}`,
+      shape: handedTls ? "handed-tls" : "listening",
+      writes: s.writeWitness.writes,
+      writeResponse: s.writeWitness.response,
+      writeSocket: s.writeWitness.socket,
+      pausedResponse: queued,
+      pausedSocket: socketQueued,
+      pausedCombined: combined,
+    };
+    task.meta.queueWitness = witness;
+    await annotate(JSON.stringify(witness), "queue-witness");
+    // Fix2's positive witness, with no runtime branch: the response's own
+    // count right after a write, and the queues while paused.
+    expect(s.writeWitness.response, JSON.stringify(witness)).toBeGreaterThan(0);
+    expect(combined, JSON.stringify(witness)).toBeGreaterThan(0);
+    expect(s.writeWitness.response).toBeLessThanOrEqual(4 * MIB);
+    expect(s.writeWitness.socket).toBeLessThanOrEqual(4 * MIB);
     // At most one 3 MiB piece past the stream's own buffer (AC5), in the
     // response and in the socket (fix1 F001).
     expect(queued).toBeLessThanOrEqual(4 * MIB);

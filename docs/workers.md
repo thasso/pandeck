@@ -5359,28 +5359,43 @@ use the typed `coder.api` client method below.
     attachment's own, else the download's `Content-Type`.
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
-    the answer is a fixed 500 "Internal error." with no file byte. The body is
-    then written as its prefix, the file's base64 in pieces of at most 3 MiB of
-    input, and its suffix, with an exact `content-length`. After each write the
-    writer waits for `drain` if `write()` returned false, then for the request's
-    socket to have an empty queue, so at most one piece is queued. The suffix is
-    its own write: its callback, any owed `drain` and freshly empty response and
-    socket queues must all be seen before the empty `end()`. The response's
-    `finish` then hands the keep-alive connection on at once: nothing of this
-    writer touches it again, whatever a later response queues. The exchange's
-    bound ends when the SDK answers; writing the body has its own 120 s bound
-    (`MCP_FILE_OUTPUT_MS`), after which, or when the reader goes away, the
-    unfinished response is destroyed (its socket too while attached to it) and
-    the writer waits for the socket's `close`.
+    the answer is a fixed 500 "Internal error." with no file byte. Nothing, head
+    included, is written until the response is attached to the request's socket
+    (`res.socket === req.socket`); a pipelined response waits there, under the
+    output bound, behind the one before it. It is woken by the response's
+    `socket` event, which is in the runtimes' source, not their documented API:
+    on Node 24.22.3 and Bun 1.4.2 `assignSocket` makes the response the socket's
+    owner and sets `res.socket`, then emits `socket`, then flushes. A runtime
+    upgrade revalidates this order (the event pins in `fileBodyWriter.test.ts`).
+    The body is then written as its prefix, the file's base64 in pieces of at
+    most 3 MiB of input, and its suffix, with an exact `content-length`. After
+    each write the writer waits for `drain` if `write()` returned false, then
+    for the request's socket to have an empty queue, so at most one piece is
+    queued. The suffix is its own write: its callback, any owed `drain` and
+    freshly empty response and socket queues must all be seen before the empty
+    `end()`. The response's `finish` then hands the keep-alive connection on at
+    once: nothing of this writer touches it again, whatever a later response
+    queues. The exchange's bound ends when the SDK answers; writing the body has
+    its own 120 s bound (`MCP_FILE_OUTPUT_MS`), after which, or when the reader
+    goes away, the unfinished response is destroyed. Whether the socket is the
+    writer's is decided at that stop: once attached, the socket is destroyed too
+    and the writer waits for its `close`, the output bound still armed. Stopped
+    before attachment, the writer has written nothing and owns no socket: it
+    destroys only its response, never the preceding owner's socket, and exits at
+    once; a module-level `once("socket")` hook that holds nothing of the file
+    destroys the connection if that response is ever assigned. Every wait reads
+    state without acting on it and is published before the writer's end is
+    checked, so a stop never leaves it unwoken.
   - **Permit.** The download's permit is released once its holds have settled:
     the execution, the response's `finish` or `close` with the writer stopped
     (so not before its last bytes have left the socket's queue, or a discarded
-    socket has closed), and, for an address answer, the address's end (expiry,
-    burn, or its GET's writer exit together with that response's `finish` or
-    `close`). A plain or failure answer, the exchange's 504 and an early close
-    settle the output hold the same way. A `/mcp` download shares the one
-    budget, so it answers the busy text above while a client download or upload
-    holds it, and holds it against them.
+    socket it owned has closed; a response stopped before attachment holds no
+    byte and releases at its own `close`), and, for an address answer, the
+    address's end (expiry, burn, or its GET's writer exit together with that
+    response's `finish` or `close`). A plain or failure answer, the exchange's
+    504 and an early close settle the output hold the same way. A `/mcp`
+    download shares the one budget, so it answers the busy text above while a
+    client download or upload holds it, and holds it against them.
 
 - **Client-mode uploads** (`gateway-client/1.3`, Task-1441 P8a;
   `gatewayTools/uploads.ts`, decoded in `gateway/clientMethods.ts`). Pandeck

@@ -12,6 +12,7 @@ import { EventEmitter } from "node:events";
 import http from "node:http";
 import net, { type Socket } from "node:net";
 import tls from "node:tls";
+import { Duplex } from "node:stream";
 import { afterEach, test, vi } from "vitest";
 import { modelConnection } from "../gateway/clientListener.ts";
 import { edgeTlsFor } from "../gateway/x509.ts";
@@ -21,11 +22,19 @@ import {
   SOCKET_RECHECK_MS,
   createOutputHold,
   writeFileBody,
+  type BodySocket,
   type BodyWriterOptions,
   type FileBody,
   type WriterEvent,
   type WriterExit,
 } from "./fileBodyWriter.ts";
+
+declare module "vitest" {
+  interface TaskMeta {
+    /** Fix2's positive response-queue witness, in bytes (JSON reporter). */
+    queueWitness?: Record<string, number | boolean | string>;
+  }
+}
 
 afterEach(() => {
   // Spies first: one made under fake timers restores the fake `setTimeout`.
@@ -390,6 +399,12 @@ class QueueResponse extends EventEmitter {
   /** Emit `finish` inside `end()` itself. */
   finishInEnd = false;
   throwOnWrite = false;
+  /** A write marks the socket destroyed without its close (fix2 R1). */
+  killSocketOnWrite = false;
+  /** `destroy()` emits this response's `close`: at once, next tick or never. */
+  closeOnDestroy: "none" | "sync" | "tick" = "none";
+  /** `destroy()` of an attached response closes its socket at once (R1). */
+  destroyClosesSocket = false;
   head: number | undefined;
   own: (string | Uint8Array)[] = [];
   callbacks: ((error?: Error | null) => void)[] = [];
@@ -409,12 +424,15 @@ class QueueResponse extends EventEmitter {
     if (this.socket) this.socket.accept(chunk);
     else this.own.push(chunk);
     if (callback) this.callbacks.push(callback);
+    if (this.killSocketOnWrite && this.socket) this.socket.destroyed = true;
     if (this.refuse && this.drainAtOnce)
       queueMicrotask(() => this.emit("drain"));
     return !this.refuse;
   }
+  /** As the runtimes' `assignSocket`: owner, `socket`, the event, flush. */
   assign(socket: QueueSocket) {
     this.socket = socket;
+    this.emit("socket", socket);
     for (const chunk of this.own.splice(0)) socket.accept(chunk);
   }
   /** Runs the pending write callbacks, in order. */
@@ -432,6 +450,10 @@ class QueueResponse extends EventEmitter {
   destroy() {
     this.destroys += 1;
     this.destroyed = true;
+    if (this.destroyClosesSocket) this.socket?.close();
+    if (this.closeOnDestroy === "sync") this.emit("close");
+    else if (this.closeOnDestroy === "tick")
+      process.nextTick(() => this.emit("close"));
   }
   listening(): number {
     // Its own detach listener is not the writer's.
@@ -918,28 +940,331 @@ test("F002: a stalled empty end before finish is still A's: the bound destroys t
   assert.equal(s.runA.exit(), "timeout");
 });
 
-test("F002: a writer on a response not yet assigned paces on its own drain and, stopped, cancels only its own response, never the preceding owner's socket", async () => {
+/** Counts the `close` events `emitter` emits from here on. */
+function closesOf(emitter: EventEmitter): () => number {
+  const emit = vi.spyOn(emitter, "emit");
+  return () => emit.mock.calls.filter(([event]) => event === "close").length;
+}
+
+for (const ownership of ["exclusive", "reusable"] as const)
+  test(`F003 R1 (${ownership}): a readiness read that finds the socket destroyed, its close fired inside the teardown, still stops once, releases and leaves no timer`, async () => {
+    vi.useFakeTimers();
+    const socket = new QueueSocket();
+    socket.closeMode = "sync";
+    const res = new QueueResponse(socket);
+    res.killSocketOnWrite = true;
+    res.destroyClosesSocket = true;
+    res.closeOnDestroy = "sync";
+    const closes = closesOf(socket);
+    const run = startQueued(
+      res,
+      { bytes: fixture(MiB), prefix: "{", suffix: "}" },
+      { ownership, socket },
+    );
+    await vi.advanceTimersByTimeAsync(SOCKET_RECHECK_MS);
+    await run.writing;
+    assert.equal(run.exit(), "stopped");
+    assert.equal(run.exits(), 1);
+    assert.equal(run.released(), 1);
+    assert.deepEqual(socket.wire, ["{"], "no write after the dead read");
+    assert.equal(closes(), 1);
+    assert.equal(res.destroys, 1);
+    assert.equal(vi.getTimerCount(), 0);
+    assert.equal(socket.listening(), 0);
+    assert.equal(res.listening(), 0);
+  });
+
+test("F003 R4: an owned join keeps the output timer armed; past it a heard close ends the join, and an unheard closed socket is read again at the deadline; the release waits for the response's close", async () => {
   vi.useFakeTimers();
+  for (const heard of [true, false]) {
+    const socket = new QueueSocket();
+    socket.closeMode = "manual";
+    const res = new QueueResponse(socket);
+    const controller = new AbortController();
+    const run = startQueued(
+      res,
+      { bytes: fixture(MiB), prefix: "{", suffix: "}" },
+      {
+        ownership: "reusable",
+        socket,
+        signal: controller.signal,
+        outputMs: 300,
+      },
+    );
+    await turn();
+    controller.abort();
+    await turn();
+    assert.equal(socket.destroys, 1);
+    assert.equal(vi.getTimerCount(), 1, "the output timer stays armed");
+    if (heard) {
+      await vi.advanceTimersByTimeAsync(300);
+      assert.equal(run.exits(), 0, "the deadline does not settle the join");
+      socket.close();
+    } else {
+      socket.closed = true; // closed, its event not heard
+      await vi.advanceTimersByTimeAsync(299);
+      assert.equal(run.exits(), 0);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    await run.writing;
+    assert.equal(run.exit(), "stopped");
+    assert.equal(run.released(), 0, "the response has not closed");
+    res.emit("close");
+    assert.equal(run.released(), 1);
+    assert.equal(vi.getTimerCount(), 0);
+    assert.equal(socket.listening(), 0);
+  }
+});
+
+/** B, unassigned behind a live preceding response on `socket`. */
+function unassignedSplice(options: { signal?: AbortSignal } = {}) {
   const socket = new QueueSocket();
   socket.writableLength = 999; // the preceding response's bytes
   const b = new QueueResponse(null);
-  b.refuse = true;
   const run = startQueued(
     b,
     { bytes: fixture(4 * MiB), prefix: "{", suffix: "}" },
+    { ownership: "reusable", socket, outputMs: 300, ...options },
+  );
+  return { socket, b, run };
+}
+
+for (const cause of ["timeout", "abort"] as const)
+  test(`F004 R2 (${cause}): a reusable writer stopped before its response is assigned writes nothing, destroys only its response, joins no close, and ends the connection only at its own turn`, async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const { socket, b, run } = unassignedSplice({ signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    assert.equal(b.head, undefined, "no head before attachment");
+    assert.equal(b.own.length, 0);
+    if (cause === "timeout") await vi.advanceTimersByTimeAsync(200);
+    else controller.abort();
+    await turn();
+    await run.writing;
+    assert.equal(run.exit(), cause === "timeout" ? "timeout" : "stopped");
+    assert.equal(run.exits(), 1, "no socket close joined");
+    assert.equal(b.destroys, 1);
+    assert.equal(socket.destroys, 0, "the preceding owner's socket untouched");
+    assert.equal(socket.writableLength, 999);
+    assert.equal(b.head, undefined);
+    assert.equal(b.writableLength, 0, "no byte retained");
+    assert.deepEqual(b.listeners("socket").length, 1, "only the turn hook");
+    assert.equal(socket.listening(), 0);
+    assert.equal(vi.getTimerCount(), 0);
+    assert.equal(run.released(), 0, "the release waits for its own close");
+    b.emit("close");
+    assert.equal(run.released(), 1);
+    assert.equal(b.listening(), 0, "neither the writer's nor the hold's");
+    socket.writableLength = 0;
+    b.assign(socket);
+    assert.equal(socket.destroys, 1, "destroyed at its turn");
+    assert.equal(socket.wire.length, 0, "nothing on the wire");
+    b.emit("socket", socket);
+    assert.equal(socket.destroys, 1, "a duplicate event changes nothing");
+    assert.equal(b.listeners("socket").length, 0);
+  });
+
+test("F004: a never-assigned response retains only the module-level turn hook, the same function for every writer, and no per-file listener", async () => {
+  vi.useFakeTimers();
+  const runs = [unassignedSplice(), unassignedSplice()];
+  await vi.advanceTimersByTimeAsync(300);
+  for (const { b, run } of runs) {
+    await run.writing;
+    b.emit("close");
+    assert.equal(run.released(), 1);
+    // Its own detach listener and the hook; nothing of the writer.
+    assert.deepEqual(b.eventNames(), ["finish", "socket"]);
+    assert.equal(b.listenerCount("finish"), 1);
+  }
+  const [first, second] = runs.map(({ b }) => b.listeners("socket"));
+  assert.equal(first!.length, 1);
+  assert.equal(first![0], second![0], "one module-level function");
+  assert.equal((first![0] as () => void).name, "destroyAtTurn");
+});
+
+for (const order of ["before", "after"] as const)
+  test(`F004: a cancel inside the socket event, ${order} the writer's listener, finds the response attached: it owns and destroys the socket, joins its close and writes nothing`, async () => {
+    vi.useFakeTimers();
+    const socket = new QueueSocket();
+    const b = new QueueResponse(null);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (order === "before") b.on("socket", cancel);
+    const run = startQueued(
+      b,
+      { bytes: fixture(MiB), prefix: "{", suffix: "}" },
+      { ownership: "reusable", socket, signal: controller.signal },
+    );
+    if (order === "after") b.on("socket", cancel);
+    await turn();
+    socket.closeMode = "manual";
+    b.assign(socket);
+    await turn();
+    assert.equal(b.destroys, 1);
+    assert.equal(socket.destroys, 1, "owned once attached");
+    assert.equal(run.exits(), 0, "joined to the socket's close");
+    socket.close();
+    await run.writing;
+    assert.equal(run.exit(), "stopped");
+    assert.equal(b.head, undefined);
+    assert.equal(socket.wire.length, 0);
+    assert.deepEqual(b.listeners("socket"), [cancel], "no turn hook, no poke");
+    assert.equal(vi.getTimerCount(), 0);
+  });
+
+for (const closeMode of ["sync", "manual"] as const)
+  test(`F004: the preceding owner's socket destroyed before assignment (${closeMode === "sync" ? "closed" : "close unheard"}): stopped without touching it again`, async () => {
+    vi.useFakeTimers();
+    const { socket, b, run } = unassignedSplice();
+    await turn();
+    socket.closeMode = closeMode;
+    socket.destroy();
+    await turn();
+    if (closeMode === "manual") {
+      assert.equal(run.exits(), 0, "found at the deadline");
+      await vi.advanceTimersByTimeAsync(300);
+    }
+    await run.writing;
+    assert.equal(run.exit(), closeMode === "sync" ? "stopped" : "timeout");
+    assert.equal(socket.destroys, 1);
+    assert.equal(b.destroys, 1);
+    assert.equal(b.head, undefined);
+    assert.equal(socket.wire.length, 0);
+  });
+
+test("F004 sibling: a reusable response finished before its witnessed end stops, destroys nothing and joins no close: from finish the socket is the next response's", async () => {
+  vi.useFakeTimers();
+  const socket = new QueueSocket();
+  socket.closeMode = "manual";
+  const res = new QueueResponse(socket);
+  const run = startQueued(
+    res,
+    { bytes: fixture(MiB), prefix: "{", suffix: "}" },
     { ownership: "reusable", socket, outputMs: 300 },
   );
   await turn();
-  b.emit("drain");
+  res.finish();
   await turn();
-  assert.equal(b.own.length, 2, "paced by its own drain, not A's queue");
-  await vi.advanceTimersByTimeAsync(300);
-  assert.equal(b.destroys, 1);
-  assert.equal(socket.destroys, 0);
-  assert.equal(run.exits(), 0, "joined to the socket's close");
-  socket.close();
   await run.writing;
-  assert.equal(run.exit(), "timeout");
+  assert.equal(run.exit(), "stopped");
+  assert.equal(run.exits(), 1, "no join on a socket it no longer owns");
+  assert.equal(res.destroys + socket.destroys, 0);
+  assert.equal(socket.closed, false);
+  assert.equal(run.released(), 1);
+  assert.equal(vi.getTimerCount(), 0);
+  assert.equal(socket.listening(), 0);
+});
+
+test("F004 R3: a response attached later writes its head only after the socket event, then delivers exact bytes and hands off", async () => {
+  vi.useFakeTimers();
+  const { socket, b, run } = unassignedSplice();
+  await vi.advanceTimersByTimeAsync(100);
+  assert.equal(b.head, undefined);
+  socket.writableLength = 0; // the preceding response is out
+  b.assign(socket);
+  assert.equal(b.head, undefined, "the writer goes on after the event");
+  await turn();
+  assert.equal(b.head, 200);
+  for (let i = 0; i < 3; i += 1) {
+    socket.flush();
+    await turn();
+  }
+  b.flushed();
+  socket.flush();
+  await vi.advanceTimersByTimeAsync(SOCKET_RECHECK_MS);
+  assert.ok(b.ended);
+  b.finish();
+  await run.writing;
+  assert.equal(run.exit(), "finished");
+  assert.equal(
+    joined(socket.wire).toString("hex"),
+    joined(["{", fixture(4 * MiB), "}"]).toString("hex"),
+  );
+  assert.equal(run.released(), 1);
+  assert.equal(b.destroys + socket.destroys, 0);
+  assert.equal(b.listeners("socket").length, 0);
+});
+
+/** A real `http.ServerResponse`, never assigned, and a sink socket. */
+function realResponse() {
+  const req = new http.IncomingMessage(null as unknown as Socket);
+  req.method = "POST";
+  req.httpVersionMajor = 1;
+  req.httpVersionMinor = 1;
+  const res = new http.ServerResponse(req);
+  const sink = { bytes: 0 };
+  const socket = new Duplex({
+    read() {},
+    write(chunk: Buffer, _encoding, callback) {
+      sink.bytes += chunk.length;
+      callback();
+    },
+  });
+  return { res, socket, sink };
+}
+
+test("F004 pin: the runtime's socket event carries the socket, after res.socket and the owner are set and before any buffered byte is flushed", async () => {
+  const { res, socket, sink } = realResponse();
+  res.writeHead(200, { "content-length": 1 });
+  res.write("{");
+  const seen: object[] = [];
+  res.on("socket", (arg: unknown) =>
+    seen.push({
+      argument: arg === socket,
+      resSocket: res.socket === socket,
+      owner:
+        (socket as unknown as { _httpMessage?: unknown })._httpMessage === res,
+      bytes: sink.bytes,
+    }),
+  );
+  res.assignSocket(socket as unknown as Socket);
+  await tick();
+  assert.deepEqual(seen, [
+    { argument: true, resSocket: true, owner: true, bytes: 0 },
+  ]);
+  assert.ok(sink.bytes > 0, "flushed after the event");
+  socket.destroy();
+});
+
+test("F004 R2 on a real response: aborted before assignment it buffers nothing, releases at its own close, leaves the socket alone, and its later assignment destroys the socket with no byte", async () => {
+  const { res, socket, sink } = realResponse();
+  const controller = new AbortController();
+  const hold = createOutputHold(res);
+  let released = 0;
+  hold.onSettled(() => (released += 1));
+  const exited = hold.writerStarted();
+  const writing = writeFileBody(
+    res,
+    {
+      status: 200,
+      headers: { "content-length": 4 },
+      bytes: fixture(2),
+      prefix: "{",
+      suffix: "}",
+    },
+    {
+      ownership: "reusable",
+      socket: socket as unknown as BodySocket,
+      signal: controller.signal,
+    },
+  ).then((exit) => {
+    exited();
+    return exit;
+  });
+  await tick();
+  controller.abort();
+  assert.equal(await writing, "stopped");
+  assert.equal(res.headersSent, false);
+  assert.equal(res.writableLength, 0);
+  const output = (res as unknown as { outputData?: unknown[] }).outputData;
+  assert.equal(output?.length ?? 0, 0, "no buffered output");
+  assert.equal(socket.destroyed, false);
+  for (let i = 0; i < 3 && released === 0; i += 1) await tick();
+  assert.equal(released, 1, "released at the response's own close");
+  res.assignSocket(socket as unknown as Socket);
+  await tick();
+  assert.equal(socket.destroyed, true, "ended at its turn");
+  assert.equal(sink.bytes, 0);
 });
 
 test("F002: a refused suffix owes a drain: callback and drain in either order", async () => {
@@ -1049,6 +1374,10 @@ async function spliceServer(handedTls: boolean) {
     released: 0,
     maxResponse: 0,
     maxSocket: 0,
+    /** Read synchronously right after each write (fix2 witness). */
+    writes: 0,
+    writeResponse: 0,
+    writeSocket: 0,
     response: undefined as http.ServerResponse | undefined,
     socket: undefined as Socket | undefined,
     attached: false,
@@ -1063,6 +1392,17 @@ async function spliceServer(handedTls: boolean) {
     const sample = () => {
       state.maxResponse = Math.max(state.maxResponse, res.writableLength);
       state.maxSocket = Math.max(state.maxSocket, req.socket.writableLength);
+    };
+    const write = res.write.bind(res) as (...args: unknown[]) => boolean;
+    (res as { write: unknown }).write = (...args: unknown[]) => {
+      const accepted = write(...args);
+      state.writes += 1;
+      state.writeResponse = Math.max(state.writeResponse, res.writableLength);
+      state.writeSocket = Math.max(
+        state.writeSocket,
+        req.socket.writableLength,
+      );
+      return accepted;
     };
     void writeFileBody(
       res,
@@ -1111,7 +1451,10 @@ async function spliceServer(handedTls: boolean) {
 }
 
 for (const handedTls of [false, true])
-  test(`native: a 20 MiB splice to a paused, then resumed reader on ${handedTls ? "a handed-TLS server" : "a listening server"}: bounded queues, exact bytes, the tail witnessed, the keep-alive socket handed on intact`, async () => {
+  test(`native: a 20 MiB splice to a paused, then resumed reader on ${handedTls ? "a handed-TLS server" : "a listening server"}: bounded queues, exact bytes, the tail witnessed, the keep-alive socket handed on intact`, async ({
+    annotate,
+    task,
+  }) => {
     const s = await spliceServer(handedTls);
     try {
       const tcp = net.connect(s.port, "127.0.0.1");
@@ -1129,16 +1472,44 @@ for (const handedTls of [false, true])
       );
       client.pause();
       client.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      let pausedResponse = 0;
+      let pausedSocket = 0;
+      let pausedCombined = 0;
       for (let i = 0; i < 20; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 15));
         const res = s.state.response;
         if (!res || !s.state.socket) continue;
-        s.state.maxResponse = Math.max(s.state.maxResponse, res.writableLength);
-        s.state.maxSocket = Math.max(
-          s.state.maxSocket,
-          s.state.socket.writableLength,
-        );
+        const response = res.writableLength;
+        const socket = s.state.socket.writableLength;
+        pausedResponse = Math.max(pausedResponse, response);
+        pausedSocket = Math.max(pausedSocket, socket);
+        pausedCombined = Math.max(pausedCombined, response + socket);
+        s.state.maxResponse = Math.max(s.state.maxResponse, response);
+        s.state.maxSocket = Math.max(s.state.maxSocket, socket);
       }
+      const witness = {
+        runtime: process.versions.bun
+          ? `bun ${process.versions.bun}`
+          : `node ${process.version}`,
+        shape: handedTls ? "handed-tls" : "listening",
+        writes: s.state.writes,
+        writeResponse: s.state.writeResponse,
+        writeSocket: s.state.writeSocket,
+        pausedResponse,
+        pausedSocket,
+        pausedCombined,
+      };
+      task.meta.queueWitness = witness;
+      await annotate(JSON.stringify(witness), "queue-witness");
+      // Fix2's positive witness, with no runtime branch: the response's own
+      // count is positive right after a write, and the queues while paused.
+      assert.ok(s.state.writeResponse > 0, JSON.stringify(witness));
+      assert.ok(pausedCombined > 0, JSON.stringify(witness));
+      assert.ok(
+        s.state.writeResponse <= 4 * MiB + 64 * 1024 &&
+          s.state.writeSocket <= 4 * MiB + 64 * 1024,
+        JSON.stringify(witness),
+      );
       assert.equal(s.state.exit, undefined, "the paused reader holds it");
       assert.equal(s.state.released, 0);
       // One encoded piece (4 MiB) and framing, in each queue.

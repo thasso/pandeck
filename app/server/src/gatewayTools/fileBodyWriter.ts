@@ -1,33 +1,47 @@
 /**
  * A file body's writer and its settlement (Task-1441 P7b Y1, Task-1714 DL6,
- * M2 fix1): the one stop logic both file answers share, kept free of V8-only
- * code so that Node and Bun load and test the same module.
+ * M2 fix1, fix2): the one stop logic both file answers share, kept free of
+ * V8-only code so that Node and Bun load and test the same module.
  *
  * - **Writing.** The head, an optional prefix, the file in pieces of at most
  *   3 MiB input, then an optional suffix and an empty end. A spliced `/mcp`
  *   answer (`writeSplicedFile`) encodes each piece as base64; a
  *   `/mcp-transfer/` GET writes raw views of the bytes, never a copy.
+ * - **Attachment** (fix2 F004): a `reusable` writer with the request's socket
+ *   writes nothing, head included, until its response is attached to that
+ *   socket (`res.socket === socket`), woken by the response's `socket` event.
+ *   A pipelined response waits behind the one before it; this event is in the
+ *   runtimes' source, not their documented API (Node 24.22.3, Bun 1.4.2:
+ *   `assignSocket` sets the socket's owner and `res.socket`, then emits it,
+ *   then flushes), so a runtime upgrade revalidates it.
  * - **Pacing** (fix1 F001): after every write, accepted or refused, a refused
  *   write waits for the response's `drain`, then, with the request's socket
- *   supplied and attached, for that socket's queue to be empty. A response
- *   may report `drain` and `finish` while its socket still holds the bytes
- *   (Bun's handed TLS sockets); the socket's queue is the transport's own
- *   count. At most one piece and its framing are queued at a time.
+ *   supplied, for that socket's queue to be empty. A response may report
+ *   `drain` and `finish` while its socket still holds the bytes (Bun's handed
+ *   TLS sockets); the socket's queue is the transport's own count. At most
+ *   one piece and its framing are queued at a time.
  * - **Ownership.** The caller says which: an `exclusive` writer (the GET)
  *   owns its socket to the end, and succeeds only at the response's `finish`
  *   with the socket's queue seen empty and live at or after it. A `reusable`
- *   writer (a splice on a keep-alive connection, fix1 F002) writes its suffix
- *   with a callback before an empty end, and needs that callback, any owed
- *   `drain` and freshly empty response and socket queues before it ends. Its
- *   `finish` then hands the connection on at once, in a listener that runs
- *   first: from there no timer, abort, wait or teardown of this writer
- *   touches the response or the socket, whatever a later response queues.
+ *   writer (a splice on a keep-alive connection, fix1 F002) owns the socket
+ *   from its attachment to its `finish`: it writes its suffix with a callback
+ *   before an empty end, and needs that callback, any owed `drain` and
+ *   freshly empty response and socket queues before it ends. Its `finish`
+ *   then hands the connection on at once, in a listener that runs first: from
+ *   there no timer, abort, wait or teardown of this writer touches the
+ *   response or the socket, whatever a later response queues.
+ * - **Waiting** (fix2 F003): every wait reads state without acting on it; a
+ *   stop it finds is taken outside the read, and a wait is published before
+ *   the writer's end is checked, so no stop can leave it unwoken.
  * - **Stopping** (v03 Y1): the output timer, a response or socket `error`, a
  *   `close` before success, a failed write or the caller's abort stop the
- *   writer: no further piece, then teardown of what it owns (an exclusive
- *   writer's response and socket; a reusable writer's unfinished response,
- *   and the socket only while attached to it). With a socket supplied the
- *   loop then waits for the socket's actual `close`, and exits.
+ *   writer: no further piece, then teardown of what it owns, decided at the
+ *   stop. An owned socket (exclusive, or a reusable writer's while attached)
+ *   is destroyed with the response and the loop waits for its actual
+ *   `close`, with the output timer still armed. A reusable writer stopped
+ *   before attachment owns no socket and has written nothing: it destroys
+ *   only its response and exits, leaving `destroyAtTurn` to end the
+ *   connection if the response is ever assigned.
  * - **Settlement** (`createOutputHold`): what is registered runs once, when
  *   the response has emitted `finish` or `close` and no writer is still
  *   running, in either order.
@@ -61,6 +75,8 @@ export interface BodyResponse {
   destroy(): unknown;
   on(event: string, listener: () => void): unknown;
   off(event: string, listener: () => void): unknown;
+  /** Used only for `destroyAtTurn` on a response cancelled unassigned. */
+  once(event: "socket", listener: (socket: unknown) => void): unknown;
   prependListener(event: string, listener: () => void): unknown;
 }
 
@@ -139,8 +155,21 @@ function tailCallback(witness: TailWitness): WriteCallback {
 }
 
 /**
+ * Ends the connection of a response stopped before it was assigned, once it
+ * is (fix2 F004 G2/G3). The runtime emits `socket` after making this
+ * response the socket's owner, so the connection is no longer the preceding
+ * response's. Module-level so that it holds nothing of the writer or file.
+ */
+function destroyAtTurn(socket: unknown): void {
+  (socket as { destroy?: () => unknown } | undefined)?.destroy?.();
+}
+
+/** What a wait's state read finds: go on, wait, or stop. */
+type WaitState = "ready" | "wait" | "stopped";
+
+/**
  * Writes `body` (Y1). Settles when the writer has stopped: after success,
- * or after a stop, once its pending wait has ended and, with a socket, the
+ * after a stop that owned no socket, or after a stop once the owned
  * socket has closed. It never rejects.
  */
 export async function writeFileBody(
@@ -165,6 +194,10 @@ export async function writeFileBody(
   let handedOff = false;
   /** The response emitted `drain` since the last write. */
   let drainSeen = false;
+  /** A reusable writer saw its response attached to the socket (fix2 G1). */
+  let assigned = false;
+  /** Decided at the stop: the socket is this writer's to destroy and join. */
+  let owned = false;
   let socketClosed = socket?.closed === true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let immediate: ReturnType<typeof setImmediate> | undefined;
@@ -185,37 +218,47 @@ export async function writeFileBody(
   };
   /** Whether the response is attached to the captured socket. */
   const attached = (): boolean => socket !== undefined && res.socket === socket;
-  /** Whether the socket's queue paces this writer. */
-  const gated = (): boolean =>
-    socket !== undefined && (exclusive || attached());
-  /** A live, empty socket queue; a destroyed socket stops the writer. */
-  const socketEmpty = (): boolean => {
-    if (!socket) return true;
-    if (socket.destroyed) {
-      halt("stopped");
-      return false;
-    }
-    return socket.writableLength === 0;
+  /** A reusable writer with a socket waits for attachment (fix2 G1). */
+  const gatedOnAttachment = !exclusive && socket !== undefined;
+  /** The socket's queue, read only (fix2 F003): a destroyed socket is dead. */
+  const socketState = (): "none" | "empty" | "queued" | "dead" => {
+    if (!socket) return "none";
+    if (socket.destroyed) return "dead";
+    return socket.writableLength === 0 ? "empty" : "queued";
+  };
+  /**
+   * The socket's part of a wait: none without a socket; for a reusable
+   * writer, a response no longer attached before its finish is a stop.
+   */
+  const socketPart = (): WaitState => {
+    if (!socket) return "ready";
+    if (gatedOnAttachment && !attached()) return "stopped";
+    const state = socketState();
+    return state === "dead" ? "stopped" : state === "queued" ? "wait" : "ready";
   };
   const teardown = (): void => {
     if (exclusive) {
+      owned = socket !== undefined;
       if (!res.destroyed) res.destroy();
       if (socket && !socket.destroyed) socket.destroy();
       return;
     }
-    // Only the unfinished response owns the connection; the socket only
-    // while attached to it, never through the saved reference alone.
+    // After the handoff nothing is this writer's.
     if (finished) return;
-    const owned = attached();
+    // From attachment to finish the connection is this response's (G2).
+    owned = socket !== undefined && (assigned || attached());
+    // Unassigned, nothing was written: end the connection at its own turn.
+    // Registered before the destroy, so no assignment can slip between.
+    if (socket !== undefined && !owned) res.once("socket", destroyAtTurn);
     if (!res.destroyed) res.destroy();
     if (owned && socket && !socket.destroyed) socket.destroy();
   };
   const halt = (why: Exclude<WriterExit, "finished">): void => {
     if (exit !== undefined) return;
-    // 1-3: no further piece, teardown at once, the wait ended.
+    // 1-3: no further piece, teardown at once, the wait ended. The output
+    // timer stays armed while an owned close is joined (fix2 F003).
     exit = why;
     probe("stopped");
-    clearTimeout(timer);
     cancelRechecks();
     teardown();
     poke();
@@ -237,12 +280,20 @@ export async function writeFileBody(
     unsubscribeSocket();
     poke();
   };
+  /** The exclusive end's state: `finish`, then the live queue seen empty. */
+  const exclusiveEnd = (): WaitState => {
+    if (!finished) return "wait";
+    const state = socketState();
+    return state === "dead" ? "stopped" : state === "queued" ? "wait" : "ready";
+  };
   const onFinish = (): void => {
     finished = true;
     if (exit !== undefined) return;
     if (!ending) return halt("stopped");
     if (exclusive) {
-      if (socketEmpty()) succeed();
+      const state = exclusiveEnd();
+      if (state === "ready") succeed();
+      else if (state === "stopped") halt("stopped");
       else poke();
       return;
     }
@@ -261,8 +312,12 @@ export async function writeFileBody(
   };
   const onSocketHint = (): void => {
     // Read at once: a graceful end may follow in the same turn.
-    if (exclusive && finished && exit === undefined && socketEmpty()) succeed();
-    else poke();
+    if (exclusive && finished && exit === undefined) {
+      const state = exclusiveEnd();
+      if (state === "ready") return succeed();
+      if (state === "stopped") return halt("stopped");
+    }
+    poke();
   };
   const onSocketClose = (): void => {
     socketClosed = true;
@@ -270,19 +325,26 @@ export async function writeFileBody(
     poke();
   };
   /**
-   * Waits until `ready` (or a stop). A positive socket queue that `watch`
-   * says matters is read again on the next turn, then every
+   * Waits until `state` is ready, or stops. `state` only reads; a stop it
+   * reports is taken here, never inside it, and the wait is published before
+   * the writer's end is checked (fix2 F003 I1). A positive socket queue that
+   * `watch` says matters is read again on the next turn, then every
    * `SOCKET_RECHECK_MS`, one timer at a time.
    */
   const until = async (
-    ready: () => boolean,
+    state: () => WaitState,
     watch: () => boolean,
   ): Promise<void> => {
     let turned = false;
-    while (exit === undefined && !ready()) {
+    for (;;) {
+      if (exit !== undefined) return;
+      const now = state();
+      if (now === "ready") return;
+      if (now === "stopped") return halt("stopped");
       await new Promise<void>((resolve) => {
         wake = resolve;
-        if (socket && !socket.destroyed && socket.writableLength > 0 && watch())
+        if (exit !== undefined) return poke();
+        if (watch() && socketState() === "queued")
           if (!turned) {
             turned = true;
             immediate = setImmediate(poke);
@@ -295,8 +357,8 @@ export async function writeFileBody(
   const pace = async (refused: boolean): Promise<void> => {
     if (refused) probe("waiting");
     await until(
-      () => (!refused || drainSeen) && (!gated() || socketEmpty()),
-      gated,
+      () => (refused && !drainSeen ? "wait" : socketPart()),
+      () => socket !== undefined,
     );
     if (refused && exit === undefined) probe("drained");
   };
@@ -304,19 +366,36 @@ export async function writeFileBody(
   res.on("close", onResClose);
   res.on("error", abort);
   res.on("drain", onDrain);
+  if (gatedOnAttachment) res.on("socket", poke);
   socket?.on("drain", onSocketHint);
   socket?.on("finish", onSocketHint);
   socket?.on("close", onSocketClose);
   socket?.on("error", abort);
   signal?.addEventListener("abort", abort);
   timer = setTimeout(
-    () => halt("timeout"),
+    () => (exit === undefined ? halt("timeout") : poke()),
     options.outputMs ?? MCP_FILE_OUTPUT_MS,
   );
   try {
     try {
       if (signal?.aborted || res.destroyed || socket?.destroyed) abort();
       if (exit !== undefined) return exit;
+      if (gatedOnAttachment) {
+        // Fix2 G1: nothing before attachment, inside the output bound. The
+        // usual response is attached at dispatch and goes on in this turn.
+        if (!attached())
+          await until(
+            () =>
+              attached()
+                ? "ready"
+                : socketState() === "dead"
+                  ? "stopped"
+                  : "wait",
+            () => false,
+          );
+        if (exit !== undefined) return exit;
+        assigned = true;
+      }
       const prefix = body.prefix ?? "";
       const suffix = body.suffix ?? "";
       /** The reusable tail's callback rides the last write with bytes. */
@@ -367,10 +446,8 @@ export async function writeFileBody(
         // Fix1 step 5: finish, then the live queue seen empty.
         ending = true;
         res.end();
-        await until(
-          () => finished && socketEmpty() && (succeed(), true),
-          () => finished,
-        );
+        await until(exclusiveEnd, () => finished);
+        if (exit === undefined) succeed();
         return exit ?? "finished";
       }
       // Fix1 step 3: the tail witnessed before the empty end.
@@ -379,18 +456,15 @@ export async function writeFileBody(
         witness.flushed = true;
       }
       if (refusedLast) probe("waiting");
-      await until(() => {
-        if (witness.failed) {
-          halt("stopped");
-          return true;
-        }
-        return (
-          witness.flushed &&
-          (!refusedLast || drainSeen) &&
-          res.writableLength === 0 &&
-          (socket === undefined || (attached() && socketEmpty()))
-        );
-      }, attached);
+      await until(
+        () => {
+          if (witness.failed) return "stopped";
+          if (!witness.flushed || (refusedLast && !drainSeen)) return "wait";
+          if (res.writableLength !== 0) return "wait";
+          return socketPart();
+        },
+        () => socket !== undefined,
+      );
       if (exit !== undefined) return exit;
       if (refusedLast) probe("drained");
       // The same turn: nothing can queue between the witness and the end.
@@ -398,7 +472,7 @@ export async function writeFileBody(
       ending = true;
       res.end();
       await until(
-        () => false,
+        () => "wait",
         () => false,
       );
       return exit ?? "finished";
@@ -407,10 +481,15 @@ export async function writeFileBody(
       halt("stopped");
       return exit ?? "stopped";
     } finally {
-      // A discard joins the socket's actual close, not the destroy call.
-      if (exit !== "finished" && !handedOff && socket)
-        while (!socketClosed)
-          await new Promise<void>((resolve) => (wake = resolve));
+      // A discard of an owned socket joins its actual close, not the destroy
+      // call; the wait is published before the close is checked (F003).
+      const joined = socket;
+      if (exit !== "finished" && !handedOff && owned && joined)
+        while (!socketClosed && !joined.closed)
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+            if (socketClosed || joined.closed) poke();
+          });
     }
   } finally {
     // 4: whatever ended it, the same cleanup.
@@ -420,6 +499,7 @@ export async function writeFileBody(
     res.off("close", onResClose);
     res.off("error", abort);
     res.off("drain", onDrain);
+    if (gatedOnAttachment) res.off("socket", poke);
     unsubscribeSocket();
     signal?.removeEventListener("abort", abort);
     witness.poke = undefined;
