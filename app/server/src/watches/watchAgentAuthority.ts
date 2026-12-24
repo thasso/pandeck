@@ -1,7 +1,10 @@
 import { hasWatchTools, isPersonalAssistantAgentType } from "@assistant/shared";
 import { permanentAssistantStore } from "../db/permanentAssistantStore.ts";
 import { sessionStore, type SessionMeta } from "../db/sessionStore.ts";
-import { actionsRunTargetAgrees, type WatchRecord } from "../db/watchStore.ts";
+import {
+  sessionBoundTargetAgrees,
+  type WatchRecord,
+} from "../db/watchStore.ts";
 import { assertWatchTarget } from "./watchCommands.ts";
 
 /** A tool's caller comes from its registered session, not the action it named. */
@@ -39,8 +42,9 @@ export function agentWatchTarget(
 
 /**
  * An existing Watch an agent may read or manage: its row's session is an
- * available target, and an Actions run Watch's binding agrees with that
- * session ({@link actionsRunTargetAgrees}). Anything else is not found.
+ * available target, and an Actions run or workflow Watch's binding agrees
+ * with that session ({@link sessionBoundTargetAgrees}). Anything else is not
+ * found.
  */
 export function assertAgentWatch(caller: SessionMeta, row: WatchRecord) {
   try {
@@ -48,5 +52,5 @@ export function assertAgentWatch(caller: SessionMeta, row: WatchRecord) {
   } catch {
     throw new Error("Watch not found.");
   }
-  if (!actionsRunTargetAgrees(row)) throw new Error("Watch not found.");
+  if (!sessionBoundTargetAgrees(row)) throw new Error("Watch not found.");
 }

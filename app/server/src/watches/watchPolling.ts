@@ -7,6 +7,7 @@ import {
   isJiraWatch,
   isSlackWatch,
   usableProgress,
+  withoutOwedEvidence,
   WATCH_INTERVAL_MS,
   watchExpired,
   watchStore,
@@ -14,6 +15,7 @@ import {
   type GithubIssueCommentWatchRecord,
   type GithubReviewRequestWatchRecord,
   type GithubActionsRunWatchRecord,
+  type GithubActionsWorkflowWatchRecord,
   type GithubIssueWatchRecord,
   type GithubPullRequestCommentWatchRecord,
   type GithubReviewWatchRecord,
@@ -247,14 +249,16 @@ function maintain(now: number): WatchRecord[] {
       effectiveWatchState(row, now) === "expired"
     ) {
       // A damaged discussion resolution, pull request comment, issue, issue
-      // comment, review request or Actions run Watch expires with its
-      // progress as stored: no status is settled from it (`usableProgress`).
+      // comment, review request, Actions run or workflow Watch expires with
+      // its progress as stored: no status is settled from it
+      // (`usableProgress`). An expired match is no longer owed, so a
+      // workflow Watch's frozen evidence of it goes in the same write.
       const usable = usableProgress(row);
       const progress =
         usable?.delivery?.state !== "pending"
           ? row.progress
           : {
-              ...usable,
+              ...withoutOwedEvidence(usable),
               delivery: { state: "expired" as const, atMs: now },
             };
       watchStore.save(row, {
@@ -415,6 +419,7 @@ export function makeWatchPoller(
       | GithubIssueCommentWatchRecord
       | GithubReviewRequestWatchRecord
       | GithubActionsRunWatchRecord
+      | GithubActionsWorkflowWatchRecord
     )[],
     signal: AbortSignal,
   ) => {
