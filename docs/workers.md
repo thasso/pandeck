@@ -4796,24 +4796,30 @@ use the typed `coder.api` client method below.
     `content-disposition: attachment`, `x-content-type-options: nosniff`,
     `cache-control: no-store`, `connection: close` and `x-accel-buffering: no`;
     the raw bytes go in views of at most 3 MiB under the shared writer's 120 s
-    bound (`MCP_FILE_OUTPUT_MS`). The writer owns the request's socket
-    exclusively: after each piece it waits for any owed `drain`, then for the
-    socket's queue to be empty, and it succeeds only at the response's `finish`
-    with that queue seen empty while the socket is live, so a response that
-    finishes early (Bun's handed TLS sockets) does not end the GET. It stops at
-    the bound, a response or socket `error`, the socket's or an unfinished
-    response's `close`, or the response's own `timeout` (the page's idle bound,
-    "Streaming" below, `interrupted`); then it destroys the response and the
-    socket and waits for the socket's actual `close`. A GET never extends the
-    request's body timer. Once the writer has exited and the response has
-    emitted `finish` or `close`, in either order, the socket becomes done, then
-    the address is deleted, its bytes dropped and the permit hold ended, exactly
-    once; until then a later request on the socket is held, not dispatched. On
-    Bun 1.4.2 a request pipelined after a GET on the model port truncates the
-    GET's body ("Bun runtime differences" in `docs/deployment.md`); pipelining
-    clients are not in the delivery path. Addresses live in memory: a restart
-    drops them, and a later GET gets 404. Log words add `pending`, `served`,
-    `interrupted`, `timeout`, `expired` and `unflushed`.
+    upper bound (`MCP_FILE_OUTPUT_MS`). This is not a success guarantee: the
+    direct page connection's 10 s socket-inactivity timer can stop a very slow
+    reader earlier, and native progress semantics are not verified. Direct
+    `/mcp` remains disabled in production pending Task-1719. Relay connections
+    use the model port and do not have the page's idle timer. The writer owns
+    the request's socket exclusively: after each piece it waits for any owed
+    `drain`, then for the socket's queue to be empty, and it succeeds only at
+    the response's `finish` with that queue seen empty while the socket is live,
+    so a response that finishes early (Bun's handed TLS sockets) does not end
+    the GET. It stops at the bound, a response or socket `error`, the socket's
+    or an unfinished response's `close`, or the response's own `timeout` (the
+    page's idle bound, "Streaming" below, `interrupted`); then it destroys the
+    response and the socket and waits for the socket's actual `close`. A GET
+    never extends the request's body timer. The download command's separate 120
+    s start window expires from the answer; it is not the writer's 120 s limit.
+    Once the writer has exited and the response has emitted `finish` or `close`,
+    in either order, the socket becomes done, then the address is deleted, its
+    bytes dropped and the permit hold ended, exactly once; until then a later
+    request on the socket is held, not dispatched. On Bun 1.4.2 a request
+    pipelined after a GET on the model port truncates the GET's body ("Bun
+    runtime differences" in `docs/deployment.md`); pipelining clients are not in
+    the delivery path. Addresses live in memory: a restart drops them, and a
+    later GET gets 404. Log words add `pending`, `served`, `interrupted`,
+    `timeout`, `expired` and `unflushed`.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.
@@ -5381,16 +5387,17 @@ use the typed `coder.api` client method below.
     `end()`. The response's `finish` then hands the keep-alive connection on at
     once: nothing of this writer touches it again, whatever a later response
     queues. The exchange's bound ends when the SDK answers; writing the body has
-    its own 120 s bound (`MCP_FILE_OUTPUT_MS`), after which, or when the reader
-    goes away, the unfinished response is destroyed. Whether the socket is the
-    writer's is decided at that stop: once attached, the socket is destroyed too
-    and the writer waits for its `close`, the output bound still armed. Stopped
-    before attachment, the writer has written nothing and owns no socket: it
-    destroys only its response, never the preceding owner's socket, and exits at
-    once; a module-level `once("socket")` hook that holds nothing of the file
-    destroys the connection if that response is ever assigned. Every wait reads
-    state without acting on it and is published before the writer's end is
-    checked, so a stop never leaves it unwoken.
+    its own 120 s writer bound (`MCP_FILE_OUTPUT_MS`), which is an upper bound;
+    when it expires, or when the reader goes away, the unfinished response is
+    destroyed. Whether the socket is the writer's is decided at that stop: once
+    attached, the socket is destroyed too and the writer waits for its `close`,
+    the output bound still armed. Stopped before attachment, the writer has
+    written nothing and owns no socket: it destroys only its response, never the
+    preceding owner's socket, and exits at once; a module-level `once("socket")`
+    hook that holds nothing of the file destroys the connection if that response
+    is ever assigned. Every wait reads state without acting on it and is
+    published before the writer's end is checked, so a stop never leaves it
+    unwoken.
   - **Client inactivity** (Task-1714 F005). While the writer runs, the response
     it writes, attached to the live captured socket, may emit `timeout` on a
     listener with an idle bound (the page's, 10 s; `/mcp` there 170 s). The

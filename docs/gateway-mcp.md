@@ -219,9 +219,10 @@ All four examples use the server name `pandeck-gateway`, port 8795 and
 Every example also raises the harness's time limit to 300 s. The gateway answers
 each call in one JSON response, after the tool has finished, and allows a call
 up to 155 s (`confluence_download_attachment` and `jira_download_attachment` may
-take 150 s); a file answer then has up to 120 s more to arrive (a large file's
-download command has its own 120 s, [below](#download-large-files)). Most tools
-finish in seconds, but a client with a 60 s limit would cut off the slow ones.
+take 150 s). A file answer then has up to 120 s more for its body to arrive; the
+large-file command has a separate 120 s start window,
+[below](#download-large-files). Most tools finish in seconds, but a client with
+a 60 s limit would cut off the slow ones.
 
 #### Claude Code
 
@@ -477,8 +478,13 @@ one comes back as a one-time download command, over either way of connecting:
    file once.
 3. The agent checks that the saved file's SHA-256 equals `transport.sha256`.
 
-The transfer itself must finish within 120 seconds of starting. The gateway cuts
-a slower or stalled one, and the address is then used up: call the tool again.
+The file must be fully read within the 120 s writer limit. This is an upper
+bound, not a success guarantee. On a direct page connection, the socket's 10 s
+inactivity timer may cut a very slow reader earlier; native progress semantics
+are not verified. Direct `/mcp` remains disabled in production pending
+[Task-1719](deployment.md#releasing-mcp-transfers). Relay connections do not use
+that page idle timer. If a transfer is interrupted, the address is used up; call
+the tool again.
 
 **One file at a time.** The gateway keeps a large file in memory from the tool's
 answer until its download finishes or its address expires, about four minutes at
@@ -492,11 +498,11 @@ where an upload's does (the agent's transcript and its own shell's argv, at most
 120 seconds and one use), never in `curl`'s argv, the URL or gateway logs. A
 direct connection's address is bearer-only.
 
-| What you see                                                                                             | Cause                                                                        | Fix                                                                                         |
-| -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| "This download address is not valid, already used or expired …"                                          | The 120 seconds passed, the address was used, or the secret is wrong.        | Call the download tool again.                                                               |
-| `curl` fails part-way, or the saved file's SHA-256 differs                                               | The transfer was interrupted, or cut at 120 seconds; the address is used up. | Call the download tool again and run the new command on its own.                            |
-| "This tool is turned off for /mcp on the gateway page; nothing was sent."                                | The tool was switched off after it answered.                                 | Switch it back on and call it again.                                                        |
-| "Downloading a file over 11534336 bytes through this relay needs a newer relay; nothing was downloaded." | The machine's relay is older than the gateway.                               | Update the relay ([deployment.md](deployment.md#gateway-client-units)).                     |
-| "Files over 11534336 bytes cannot be downloaded on this connection; nothing was downloaded."             | The connection gives the gateway no address to answer with.                  | Connect through an up-to-date relay or directly ([above](#direct-connection-with-sign-in)). |
-| "The gateway is already transferring a file …"                                                           | Another download or upload holds the gateway's one transfer.                 | Retry when it finishes, or after its address expires.                                       |
+| What you see                                                                                             | Cause                                                                                                                                     | Fix                                                                                             |
+| -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| "This download address is not valid, already used or expired …"                                          | The 120 seconds passed, the address was used, or the secret is wrong.                                                                     | Call the download tool again.                                                                   |
+| `curl` fails part-way, or the saved file's SHA-256 differs                                               | The transfer was interrupted, hit the 120 s writer limit, or the direct page's earlier socket inactivity timeout; the address is used up. | Call the download tool again and run the new command on its own.                                |
+| "This tool is turned off for /mcp on the gateway page; nothing was sent."                                | The tool was switched off after it answered.                                                                                              | Switch it back on and call it again.                                                            |
+| "Downloading a file over 11534336 bytes through this relay needs a newer relay; nothing was downloaded." | The machine's relay is older than the gateway.                                                                                            | Update the relay ([deployment.md](deployment.md#gateway-client-units)).                         |
+| "Files over 11534336 bytes cannot be downloaded on this connection; nothing was downloaded."             | The connection gives the gateway no address to answer with.                                                                               | Connect through an up-to-date relay. Direct `/mcp` is disabled in production pending Task-1719. |
+| "The gateway is already transferring a file …"                                                           | Another download or upload holds the gateway's one transfer.                                                                              | Retry when it finishes, or after its address expires.                                           |

@@ -1628,7 +1628,12 @@ location /mcp-transfer/ {
 - `proxy_http_version 1.1` to the upstream.
 - `proxy_read_timeout` and `proxy_send_timeout` above 300 s (330 s is deployed).
   They bound upload inactivity behind the edge's 300 s request backstop; they
-  are not the GET's 120 s total deadline, which the edge enforces itself.
+  are not the GET writer's 120 s upper bound, which the edge enforces itself. A
+  direct page reader can be cut earlier by the page socket's 10 s inactivity
+  timer. Native progress semantics are not verified, so the 120 s bound does not
+  guarantee a successful download. The direct path remains disabled in
+  production pending Task-1719; relay connections do not use the page idle
+  timer.
 - No access log for the location (`access_log off`, or a `log_format` without
   `$request` and `$request_uri`): a default line holds the address id. The error
   log must not quote the request line either; the production edge runs
