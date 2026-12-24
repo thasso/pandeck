@@ -1,5 +1,6 @@
 /**
  * Forced garbage collection for retention tests (Task-1441 P8a, v06 X1).
+ * Use Bun's full collector under Bun and expose V8's collector under Node.
  *
  * "After settlement" means two forced collections, each followed by a
  * `setImmediate` turn, never a synchronous check at return. A retention check
@@ -11,8 +12,17 @@
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
-setFlagsFromString("--expose-gc");
-const gc = runInNewContext("gc") as () => void;
+const bun = (
+  globalThis as typeof globalThis & { Bun?: { gc(full: boolean): void } }
+).Bun;
+const gc = (() => {
+  if (process.versions.bun) {
+    if (!bun) throw new Error("Bun's collector is unavailable");
+    return () => bun.gc(true);
+  }
+  setFlagsFromString("--expose-gc");
+  return runInNewContext("gc") as () => void;
+})();
 
 export const MIB = 1024 * 1024;
 

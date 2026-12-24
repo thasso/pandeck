@@ -824,6 +824,12 @@ clients:
 
 ### Running the server suite under Bun
 
+The Bun suite checker cannot list a failure in a file where any test declares a
+Vitest fixture, even if the failing test does not use it. Vitest initializes
+fixtures inside the callback the checker observes, before the test body starts.
+The checker fails the run rather than treating a fixture setup error as an
+expected body failure. It still runs every test in the file.
+
 There is no CI job for this yet. The run needs a per-test expected-failure
 comparison, because vitest cannot skip single tests by name from outside the
 file. The run takes under 3 minutes on a 24-core host. The recipe, from
