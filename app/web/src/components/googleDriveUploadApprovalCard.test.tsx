@@ -60,7 +60,7 @@ test("a create with conversion shows the file, the name, the folder and the Goog
         {
           operation: "create",
           attachment,
-          name: "Quarterly *report*",
+          name: "Q4 *final* [x](https://e.x)",
           folder: {
             id: "f1",
             name: "Team folder",
@@ -78,8 +78,9 @@ test("a create with conversion shows the file, the name, the folder and the Goog
   expect(text).toContain("2.0 KB");
   expect(text).toContain("from /home/alex/Quarterly report.docx");
   expect(text).toContain("Convert to");
-  // The agent-chosen name renders as Markdown; the file name stays literal.
-  expect(container.querySelector("em")?.textContent).toBe("report");
+  // The name Drive receives is shown literally: no emphasis, no link.
+  expect(text).toContain("Q4 *final* [x](https://e.x)");
+  expect(container.querySelector("em")).toBeNull();
   expect(links(container)).toEqual([
     ["Team folder", "https://drive.google.com/drive/folders/f1"],
   ]);

@@ -15,7 +15,6 @@ import type {
 } from "@assistant/shared";
 import { formatFileSize } from "../lib/servedFiles.ts";
 import { MutationOutcome } from "./JiraIssueApprovalBody.tsx";
-import { Markdown } from "./Markdown.tsx";
 
 const GOOGLE_KIND: Record<string, string> = {
   "application/vnd.google-apps.document": "Google Doc",
@@ -137,10 +136,9 @@ function UploadItem({ item }: { item: GoogleDriveUploadApprovalItem }) {
       ) : null}
       {item.operation === "create" ? (
         <>
-          {/* The agent chose this name: agent text renders through Markdown. */}
           {item.name ? (
             <Row label="Name">
-              <Markdown text={item.name} inline />
+              <span className="break-all">{item.name}</span>
             </Row>
           ) : null}
           {item.folder ? (
