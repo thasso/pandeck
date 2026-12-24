@@ -279,6 +279,16 @@ export interface EdgeTools {
    * closed with the transfer (destroyed at once once the transfer is done).
    */
   heldByTransfer(req: http.IncomingMessage): boolean;
+  /**
+   * For a transfer target the listener refuses before `handleTransfer`
+   * (relay id, registry, admission), called before its refusal, which says
+   * `connection: close`: the socket is marked as a transfer's and ends
+   * shortly after the reply, body unread (AC4, D11).
+   */
+  closeRefusedTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void;
   /** The host `/mcp` runs on, for gateway client 1.x's `tools.*`; never throws. */
   host: {
     /** 1.20: server-only thread reads, subject to the user's Slack thread exposure. */

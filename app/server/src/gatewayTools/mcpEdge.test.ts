@@ -21,7 +21,7 @@
  * line logged.
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -29,6 +29,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import { join, relative } from "node:path";
@@ -2105,26 +2106,13 @@ test("Task-1470: an upload through the relay seals at the edge and reaches Jira 
   }
 });
 
-test("Task-1470 AC4: on the model port, a request pipelined after an upload is not dispatched; closed with the transfer", async () => {
-  const { e, a1, tokens } = await twoUsers();
-  const bytes = binary(4096);
-  const [address] = addressesOf(
-    rpcText(
-      await raw(a1.url, {
-        headers: {
-          authorization: `Bearer ${tokens.a1}`,
-          "mcp-protocol-version": "2025-06-18",
-        },
-        body: beginCall([{ fileName: "f.bin", bytes }]),
-      }),
-    ),
-  );
-  const mcpCalls = e.seams.githubPorts.length;
+/** One raw mTLS connection to the edge's model port as `relay`'s client. */
+async function modelSocket(e: Edge, relay: { dir: string }) {
   const socket = tls.connect({
     host: "127.0.0.1",
     port: e.gateway.clients!.modelPort,
-    key: readFileSync(join(a1.dir, "client-key.pem")),
-    cert: readFileSync(join(a1.dir, "client-cert.pem")),
+    key: readFileSync(join(relay.dir, "client-key.pem")),
+    cert: readFileSync(join(relay.dir, "client-cert.pem")),
     ca: e.gateway.clients!.caPem,
     checkServerIdentity: () => undefined,
   });
@@ -2136,37 +2124,197 @@ test("Task-1470 AC4: on the model port, a request pipelined after an upload is n
   let received = "";
   socket.on("data", (chunk: Buffer) => (received += chunk.toString("latin1")));
   socket.on("error", () => {});
-  const closed = new Promise<void>((resolve) => socket.once("close", resolve));
-  const head = (lines: string[]) => `${lines.join("\r\n")}\r\n\r\n`;
+  const started = performance.now();
+  const closed = new Promise<number>((resolve) =>
+    socket.once("close", () => resolve(performance.now() - started)),
+  );
+  return { socket, received: () => received, closed };
+}
+
+const rawHead = (lines: string[]) => `${lines.join("\r\n")}\r\n\r\n`;
+
+/** A begin over `/mcp` through the relay: one address for `bytes`. */
+async function relayAddress(
+  url: string,
+  token: string,
+  bytes: Buffer,
+): Promise<Address> {
+  const [address] = addressesOf(
+    rpcText(
+      await raw(url, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: beginCall([{ fileName: "f.bin", bytes }]),
+      }),
+    ),
+  );
+  return address!;
+}
+
+/** The upload's head on the model port, as the relay forwards it. */
+const transferPut = (address: Address, size: number, extra: string[] = []) =>
+  rawHead([
+    `PUT ${new URL(address.url).pathname} HTTP/1.1`,
+    "Host: edge",
+    `Authorization: Bearer ${address.secret}`,
+    `Content-Length: ${size}`,
+    ...extra,
+  ]);
+
+/** `/mcp`'s initialize on the model port, asking for 100. */
+const mcpInit = (token: string) =>
+  rawHead([
+    "POST /mcp HTTP/1.1",
+    "Host: edge",
+    `Authorization: Bearer ${token}`,
+    "Content-Type: application/json",
+    "Accept: application/json, text/event-stream",
+    "Expect: 100-continue",
+    `Content-Length: ${Buffer.byteLength(INIT)}`,
+  ]);
+
+test("Task-1470 AC4: on the model port, a request pipelined after an upload is not dispatched; closed with the transfer", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const mcpCalls = e.seams.githubPorts.length;
+  const model = await modelSocket(e, a1);
   // One write: the upload, then `/mcp` with its token, asking for 100.
-  socket.write(
+  model.socket.write(
     Buffer.concat([
-      Buffer.from(
-        head([
-          `PUT ${new URL(address!.url).pathname} HTTP/1.1`,
-          "Host: edge",
-          `Authorization: Bearer ${address!.secret}`,
-          `Content-Length: ${bytes.byteLength}`,
-        ]),
-      ),
+      Buffer.from(transferPut(address, bytes.byteLength)),
+      bytes,
+      Buffer.from(mcpInit(tokens.a1)),
+    ]),
+  );
+  await model.closed;
+  const received = model.received();
+  assert.deepEqual(received.match(/^HTTP\/1\.1 \d{3}/gm), ["HTTP/1.1 200"]);
+  assert.doesNotMatch(received, /100 Continue/);
+  assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+});
+
+test("Task-1470 AC4: on the model port, a CONNECT pipelined after an upload is not dispatched; closed with the transfer", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const model = await modelSocket(e, a1);
+  // One write: the upload, then a CONNECT, which Node hands to its own
+  // `connect` event rather than `request`.
+  model.socket.write(
+    Buffer.concat([
+      Buffer.from(transferPut(address, bytes.byteLength)),
       bytes,
       Buffer.from(
-        head([
-          "POST /mcp HTTP/1.1",
-          "Host: edge",
-          `Authorization: Bearer ${tokens.a1}`,
-          "Content-Type: application/json",
-          "Accept: application/json, text/event-stream",
-          "Expect: 100-continue",
-          `Content-Length: ${Buffer.byteLength(INIT)}`,
+        rawHead([
+          "CONNECT example.test:443 HTTP/1.1",
+          "Host: example.test:443",
         ]),
       ),
     ]),
   );
-  await closed;
-  assert.deepEqual(received.match(/^HTTP\/1\.1 \d{3}/gm), ["HTTP/1.1 200"]);
-  assert.doesNotMatch(received, /100 Continue/);
+  await model.closed;
+  const received = model.received();
+  assert.deepEqual(received.match(/HTTP\/1\.1 \d{3}/g), ["HTTP/1.1 200"]);
+  assert.ok(received.endsWith(TRANSFER_TEXT.received), received);
+  // The CONNECT reached neither admission's records nor the method floor.
+  const records = e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  assert.deepEqual(
+    records.filter((record) => record.method === "CONNECT"),
+    [],
+  );
+  assert.equal(
+    records.filter((record) => record.path === "/mcp-transfer").length,
+    1,
+  );
+});
+
+test("Task-1470 AC4/D11: an upload refused before its gate (a replayed relay id, the registry unreadable) says connection: close, reads no body, dispatches nothing after it and closes; the address stays usable", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const mcpCalls = e.seams.githubPorts.length;
+  const boot = randomBytes(16).toString("hex");
+  let sequence = 0;
+  /**
+   * A model socket that has had one answered request, so the edge admitted
+   * it at the handshake; with a relay id, the edge has now seen that id.
+   */
+  const primed = async (rid?: string) => {
+    const model = await modelSocket(e, a1);
+    model.socket.write(
+      rawHead(["GET /unknown HTTP/1.1", "Host: edge", ...(rid ? [rid] : [])]),
+    );
+    await vi.waitFor(() => {
+      const text = model.received();
+      const head = /^HTTP\/1\.1 \d{3}[\s\S]*?\r\n\r\n/.exec(text);
+      assert.ok(head);
+      const length = /\r\ncontent-length: (\d+)\r\n/i.exec(head[0]);
+      assert.equal(text.length, head[0].length + Number(length?.[1] ?? 0));
+    });
+    assert.doesNotMatch(model.received(), /\r\nconnection: close\r\n/i);
+    const primedLength = model.received().length;
+    return { ...model, after: () => model.received().slice(primedLength) };
+  };
+  const replayedRid = () => `x-pandeck-relay-id: ${boot}:${++sequence}`;
+  const cases: { name: string; status: RegExp; breakRegistry?: true }[] = [
+    { name: "replayed relay id", status: /^HTTP\/1\.1 409 / },
+    {
+      name: "registry unreadable",
+      status: /^HTTP\/1\.1 503 /,
+      breakRegistry: true,
+    },
+  ];
+  for (const { name, status, breakRegistry } of cases) {
+    const unreadRid = breakRegistry ? [] : [replayedRid()];
+    const pipelinedRid = breakRegistry ? [] : [replayedRid()];
+    const unread = await primed(unreadRid[0]);
+    const pipelined = await primed(pipelinedRid[0]);
+    const file = join(e.stateDir, "clients.json");
+    const good = readFileSync(file, "utf8");
+    if (breakRegistry) writeFileSync(file, "temporarily invalid JSON");
+    try {
+      // Asks for 100 and sends no body: refused unread, then closed.
+      unread.socket.write(
+        transferPut(address, bytes.byteLength, [
+          ...unreadRid,
+          "Expect: 100-continue",
+        ]),
+      );
+      // The whole upload, then `/mcp`: only the refusal answers.
+      pipelined.socket.write(
+        Buffer.concat([
+          Buffer.from(transferPut(address, bytes.byteLength, pipelinedRid)),
+          bytes,
+          Buffer.from(mcpInit(tokens.a1)),
+        ]),
+      );
+      const [unreadClosed] = await Promise.all([
+        unread.closed,
+        pipelined.closed,
+      ]);
+      assert.ok(
+        unreadClosed < 3_000,
+        `${name}: closed after ${unreadClosed} ms`,
+      );
+    } finally {
+      writeFileSync(file, good);
+    }
+    for (const model of [unread, pipelined]) {
+      // After the priming answer: the refusal, and nothing more.
+      const text = model.after();
+      assert.match(text, status, name);
+      assert.match(text, /\r\nconnection: close\r\n/i, name);
+      assert.doesNotMatch(text, /100 Continue/, name);
+      assert.equal(text.match(/HTTP\/1\.1 \d{3}/g)?.length, 1, name);
+    }
+  }
   assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+  // Nothing was taken: the same address still takes the upload.
+  const put = await putTo(address.url, address.secret, bytes);
+  assert.equal(put.status, 200, put.text);
 });
 
 /** An edge with one direct grant, behind a stand-in for the page's dispatch. */

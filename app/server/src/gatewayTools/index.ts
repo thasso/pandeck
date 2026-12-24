@@ -27,6 +27,7 @@ import {
 } from "./mcp.ts";
 import { confluenceDeleteSwitchFor } from "./confluenceMutatePage.ts";
 import {
+  closeRefusedTransfer,
   createMcpTransfers,
   heldByTransfer,
   type TransferRoute,
@@ -66,6 +67,11 @@ export interface EdgeToolSet {
   ): void;
   /** Whether a transfer used `req`'s socket (AC4): see `heldByTransfer`. */
   heldByTransfer(req: http.IncomingMessage): boolean;
+  /** A transfer refused before `handleTransfer`: see `closeRefusedTransfer`. */
+  closeRefusedTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void;
   /** The same host, for gateway client 1.x's `tools.*` (Task-1398, Task-1463). */
   host: ToolHost;
   /**
@@ -124,6 +130,7 @@ export function createEdgeTools(options: EdgeToolOptions = {}): EdgeToolSet {
     handleTransfer: (req, res, route, timing) =>
       transfers.handle(req, res, route, timing),
     heldByTransfer,
+    closeRefusedTransfer,
     host,
     uploads,
     integrations: {

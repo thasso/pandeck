@@ -382,6 +382,67 @@ test("/mcp, the token endpoint and a body-less GET with a long answer are not cu
   assert.equal(token.socket.destroyed, false, "kept past the body bound");
 });
 
+test("a Content-Length: 0 GET with a long answer is not cut", async () => {
+  const { port } = await startPage();
+  const raw = await connect(port);
+  raw.socket.write(
+    head([
+      "GET /mcp HTTP/1.1",
+      "Host: gateway.test",
+      `Authorization: Bearer ${TOKEN}`,
+      "Content-Length: 0",
+      `x-test-slow: ${3 * SHORT.body}`,
+    ]),
+  );
+  const answered = await raw.until(/slow answer/);
+  assert.match(answered, /^HTTP\/1\.1 200/);
+  assert.doesNotMatch(answered, /connection: close/i);
+});
+
+test("two unread body-less GETs on one keep-alive socket are both answered, and it stays open", async () => {
+  const { port, served } = await startPage();
+  const raw = await connect(port);
+  const get = head([
+    "GET /mcp HTTP/1.1",
+    "Host: gateway.test",
+    `Authorization: Bearer ${TOKEN}`,
+    "x-test-slow: 0",
+  ]);
+  raw.socket.write(get);
+  await raw.until(/slow answer/);
+  raw.socket.write(get);
+  const text = await raw.until(/slow answer[\s\S]*slow answer/);
+  // The second status line follows the first body with no line break.
+  assert.deepEqual(text.match(/HTTP\/1\.1 \d{3}/g), [
+    "HTTP/1.1 200",
+    "HTTP/1.1 200",
+  ]);
+  assert.doesNotMatch(text, /connection: close/i);
+  assert.equal(served(), 2);
+  await sleep(SHORT.body + 200);
+  assert.equal(raw.socket.destroyed, false, "kept past the body bound");
+});
+
+test("a chunked GET whose body never ends is cut at the body bound", async () => {
+  const { port } = await startPage();
+  const raw = await connect(port);
+  // Transfer-Encoding makes a GET bodied: no final chunk ever comes.
+  raw.socket.write(
+    head([
+      "GET /mcp HTTP/1.1",
+      "Host: gateway.test",
+      `Authorization: Bearer ${TOKEN}`,
+      "Transfer-Encoding: chunked",
+      `x-test-slow: ${3 * SHORT.body}`,
+    ]) + "1\r\nx\r\n",
+  );
+  const sent = performance.now() - raw.started;
+  const closed = (await raw.closed) - sent;
+  assert.ok(closed >= SHORT.body - 50, `cut after ${closed} ms`);
+  assert.ok(closed < SHORT.body + 600, `cut after ${closed} ms`);
+  assert.deepEqual(statusLines(raw.received()), []);
+});
+
 test("each keep-alive message gets its own body timer", async () => {
   const { port } = await startPage();
   const raw = await connect(port);

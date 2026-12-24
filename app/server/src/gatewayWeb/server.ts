@@ -524,27 +524,38 @@ function boundBody(
 ): BodyBound {
   const socket = req.socket;
   let grace = false;
+  // A message without Transfer-Encoding whose Content-Length is absent or
+  // exactly "0" is complete at arrival; any other framing takes the
+  // stricter bodied path. `req.complete` alone is not enough: Bun leaves it
+  // false on an unread body-less request until the response finishes, so
+  // a slow answer would be cut and keep-alive closed.
+  const length = req.headers["content-length"];
+  const bodyless =
+    req.headers["transfer-encoding"] === undefined &&
+    (length === undefined || length === "0");
+  const complete = (): boolean => bodyless || req.complete;
   const timer = setTimeout(() => socket.destroy(), bodyMs);
   const clear = (): void => {
     clearTimeout(timer);
     socket.off("close", clear);
   };
   const settle = (): void => {
-    if (req.complete) clear();
+    if (complete()) clear();
   };
   socket.once("close", clear);
   req.once("end", settle);
   req.once("close", settle);
-  // A body-less message completes in the same parse that emitted
-  // `request`, and an unread one never emits `end`: look once it is done.
-  setImmediate(settle);
+  // A body already received completes in the parse that emitted `request`,
+  // and an unread one never emits `end`: look once that parse is done.
+  if (bodyless) clear();
+  else setImmediate(settle);
   const writeHead = res.writeHead;
   res.writeHead = ((...args: unknown[]) => {
-    if (!req.complete && !res.headersSent) res.setHeader("connection", "close");
+    if (!complete() && !res.headersSent) res.setHeader("connection", "close");
     return Reflect.apply(writeHead, res, args) as ServerResponse;
   }) as ServerResponse["writeHead"];
   res.once("finish", () => {
-    if (req.complete) clear();
+    if (complete()) clear();
     else if (!grace) socket.destroy();
   });
   return {

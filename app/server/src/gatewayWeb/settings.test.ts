@@ -693,6 +693,7 @@ function fakeTools(check: () => Promise<IntegrationCheck>): EdgeTools {
   return {
     handleTransfer: () => {},
     heldByTransfer: () => false,
+    closeRefusedTransfer: () => {},
     handleMcp: (_req, res) => {
       res.writeHead(200);
       res.end("mcp");

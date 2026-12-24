@@ -143,6 +143,7 @@ function cookieValue(answer: Answer, name: string): string | undefined {
 const TOOLS: EdgeTools = {
   handleTransfer: () => {},
   heldByTransfer: () => false,
+  closeRefusedTransfer: () => {},
   handleMcp: (_req, res) => {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("mcp-ok");

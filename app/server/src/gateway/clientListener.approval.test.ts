@@ -69,6 +69,7 @@ afterAll(() => upstreams.close());
 const tools: EdgeTools = {
   handleTransfer: () => {},
   heldByTransfer: () => false,
+  closeRefusedTransfer: () => {},
   handleMcp: (_req, res, caller) => {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`mcp ${caller.clientId}`);

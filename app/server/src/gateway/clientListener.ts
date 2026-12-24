@@ -748,11 +748,17 @@ async function listen(
   return typeof address === "object" && address ? address.port : 0;
 }
 
-function json(res: http.ServerResponse, status: number, value: unknown): void {
+function json(
+  res: http.ServerResponse,
+  status: number,
+  value: unknown,
+  headers: http.OutgoingHttpHeaders = {},
+): void {
   const body = JSON.stringify(value);
   res.writeHead(status, {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(body),
+    ...headers,
   });
   res.end(body);
 }
@@ -2341,6 +2347,9 @@ export async function startClientListener(
         socket.destroy();
         return;
       }
+      // The same first step as `dispatchModel` (AC4): a CONNECT after an
+      // upload on this socket is not dispatched; closed with the transfer.
+      if (deps.tools?.heldByTransfer(req)) return;
       const { client, admitted, registryUnavailable } = modelAdmission(
         req.socket,
       );
@@ -2386,7 +2395,17 @@ export async function startClientListener(
       observations
     )
       return observations(req, res, admitted);
+    // An upload refused here, before its gate, keeps the gate's refusal
+    // contract (AC4, D11): the socket is marked before the reply, its body
+    // is never read, and it closes shortly after; nothing later on it is
+    // dispatched. Any other request keeps its own handling.
+    const refusedTransfer = (): http.OutgoingHttpHeaders => {
+      if (!(deps.tools && transfer)) return {};
+      deps.tools.closeRefusedTransfer(req, res);
+      return { connection: "close" };
+    };
     if (duplicateRelayId(req.rawHeaders, admitted)) {
+      const closing = refusedTransfer();
       const { status, body } = refusalResponse(
         { case: "duplicate-rid" },
         "claude",
@@ -2394,18 +2413,21 @@ export async function startClientListener(
       res.writeHead(status, {
         "content-type": "application/json",
         "content-length": Buffer.byteLength(body),
+        ...closing,
       });
       res.end(body);
-      req.resume();
+      if (!closing.connection) req.resume();
       return;
     }
     if (registryUnavailable) {
+      const closing = refusedTransfer();
       forwarder
         .observeLocal(req, res, admitted, traced)
         .refuse("registry-unavailable");
-      return json(res, 503, { error: "client registry unavailable" });
+      return json(res, 503, { error: "client registry unavailable" }, closing);
     }
     if (!client || !admitted) {
+      refusedTransfer();
       forwarder.observeLocal(req, res, admitted, traced).refuse("forbidden");
       const { status, body } = refusalResponse({ case: "forbidden" }, "claude");
       res.writeHead(status, {

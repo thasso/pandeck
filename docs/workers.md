@@ -4639,9 +4639,14 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
     completes only with exactly `size` bytes and the declared digest. The answer
     is `200` "Received. …"; every answer carries `connection: close` and a fixed
     text, reads no refused body and destroys the socket 1 s after a refusal that
-    did not finish. A request arriving later on that socket is not dispatched;
-    closed with the transfer: no handler, forwarder or `100 Continue`, and on a
-    socket whose transfer already answered it is destroyed at once.
+    did not finish. A request arriving later on that socket, CONNECT on the
+    model port included, is not dispatched; closed with the transfer: no
+    handler, forwarder or `100 Continue`, and on a socket whose transfer already
+    answered it is destroyed at once. A transfer the model port refuses before
+    this route (a replayed relay id, the registry unreadable, no admitted
+    client) keeps its fixed refusal and record but ends the same way:
+    `connection: close`, body unread, socket marked and closed 1 s after the
+    reply (`EdgeTools.closeRefusedTransfer`).
   - **Lifetimes.** Each stream must be taken within 120 s of the begin, hard and
     per stream; a miss discards the whole upload. An upload idle 120 s (sliding
     from the begin, each chunk and each finish) or unattached 600 s is
@@ -6514,19 +6519,23 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   `nosniff` and `no-referrer`. The listener allows 64 connections, a 10 s
   handshake, 5 s for headers and 10 s of socket inactivity. Each request's body
   must also end within 5 s of its headers: a timer armed per request (so per
-  keep-alive message) destroys the socket, and a body-less request is complete
-  at once, so a slow reader of a GET is never cut. A client gets about 10 s for
-  headers and body together, a client that sends its headers fast 5 s for the
-  body. Only an admitted `/mcp-transfer/` PUT lifts that timer, up to the 300 s
-  request bound, which no other request reaches. An answer sent before its
-  request's body ended carries `Connection: close`, and the socket is destroyed
-  when the answer finishes unless the body has ended; `/mcp` and
-  `/mcp-transfer/` keep their 1 s grace, so a 413 stays readable.
-  `/api/integrations/atlassian/set` takes 4 KiB (a valid credential exceeds 1
-  KiB once JSON-escaped). While an `/api/integrations/*` route's adapter runs (a
-  set: Atlassian's 15 s check, then the vault's 10 s write) its socket idles up
-  to 30 s; the 10 s bound is back before the response, so keep-alive handling is
-  as for every route. The wire shapes are `app/shared/gatewayUi.ts`.
+  keep-alive message) destroys the socket, and a body-less request (no
+  `Transfer-Encoding`, `Content-Length` absent or exactly `0`) is complete on
+  arrival, so a slow answer to a GET is never cut and its connection stays open.
+  Every other framing, a chunked GET included, is bodied. The body-less rule
+  cannot be `req.complete` alone: Bun leaves it false on an unread body-less
+  request until the answer finishes. A client gets about 10 s for headers and
+  body together, a client that sends its headers fast 5 s for the body. Only an
+  admitted `/mcp-transfer/` PUT lifts that timer, up to the 300 s request bound,
+  which no other request reaches. An answer sent before its request's body ended
+  carries `Connection: close`, and the socket is destroyed when the answer
+  finishes unless the body has ended; `/mcp` and `/mcp-transfer/` keep their 1 s
+  grace, so a 413 stays readable. `/api/integrations/atlassian/set` takes 4 KiB
+  (a valid credential exceeds 1 KiB once JSON-escaped). While an
+  `/api/integrations/*` route's adapter runs (a set: Atlassian's 15 s check,
+  then the vault's 10 s write) its socket idles up to 30 s; the 10 s bound is
+  back before the response, so keep-alive handling is as for every route. The
+  wire shapes are `app/shared/gatewayUi.ts`.
 - **Accounts and logins** (Task-1402 B2). Behind the session (else
   `401 {"error": "signed_out"}`), the user and the actor only from it:
   `GET /api/accounts` → `{accounts: [{id, provider, name, needsLogin}]}`, plus

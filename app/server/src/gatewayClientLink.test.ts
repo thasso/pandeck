@@ -344,6 +344,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
   const tools: EdgeTools = {
     handleTransfer: () => {},
     heldByTransfer: () => false,
+    closeRefusedTransfer: () => {},
     handleMcp: (_req, res) => {
       res.writeHead(404);
       res.end();

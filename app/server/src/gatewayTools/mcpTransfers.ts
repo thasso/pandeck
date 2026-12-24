@@ -28,11 +28,13 @@
  *   refused request's body is never read.
  * - **The socket (AC4, requester ruling M1).** `handle` marks it before any
  *   await: `active` until the transfer's reply finishes or the response
- *   closes, then `done`. Both listeners read `transferSocketState` before
- *   any other dispatch, `checkContinue` included: a later request on an
- *   active socket is not dispatched; closed with the transfer, and it starts
- *   no timer and gets no 100 Continue. One on a done socket is destroyed at
- *   once.
+ *   closes, then `done`. Both listeners call `heldByTransfer` before any
+ *   other dispatch, `checkContinue` and the model port's CONNECT included: a
+ *   later request on an active socket is not dispatched; closed with the
+ *   transfer, and it starts no timer and gets no 100 Continue. One on a done
+ *   socket is destroyed at once. A listener refusing a transfer before
+ *   `handle` (relay id, registry, admission) marks and ends the socket the
+ *   same way through `closeRefusedTransfer`, body unread.
  *
  * Neither the secret nor the address id is logged or echoed; the listeners
  * mask the path to `/mcp-transfer` in every trace and record. Nothing here names a product: the store's
@@ -283,6 +285,50 @@ export function heldByTransfer(req: http.IncomingMessage): boolean {
   return state !== undefined;
 }
 
+/** Marks `req`'s socket `active` until `res` finishes or closes. */
+function markTransferSocket(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): void {
+  const socket = req.socket;
+  transferSockets.set(socket, "active");
+  const done = () => transferSockets.set(socket, "done");
+  res.once("finish", done);
+  res.once("close", done);
+}
+
+/**
+ * A refused request's socket goes shortly after the reply, which the client
+ * reads in that grace; its body is never read. `close` follows `finish` at
+ * once, so only an unfinished reply ends the socket there.
+ */
+function endAfterRefusal(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): void {
+  res.once("finish", () =>
+    setTimeout(() => req.socket.destroy(), REFUSED_GRACE_MS).unref(),
+  );
+  res.once("close", () => {
+    if (!res.writableFinished) req.socket.destroy();
+  });
+}
+
+/**
+ * For a listener refusing a `/mcp-transfer/` request before `handle` (AC4,
+ * D11): called before the refusal is written, which must say `connection:
+ * close`. The socket is marked as `handle` marks it, so a later request on
+ * it is not dispatched; closed with the transfer, and it ends as `handle`'s
+ * refusals end it, body unread.
+ */
+export function closeRefusedTransfer(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): void {
+  markTransferSocket(req, res);
+  endAfterRefusal(req, res);
+}
+
 const sameBinding = (a: TransferBinding, b: TransferBinding): boolean =>
   a.path === "relay"
     ? b.path === "relay" && a.clientId === b.clientId
@@ -406,24 +452,12 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
     handle(req, res, route, timing) {
       // Before anything can await: the listener dispatches nothing more on
       // this socket (AC4, A6's ordering note).
-      const socket = req.socket;
-      transferSockets.set(socket, "active");
-      const done = () => transferSockets.set(socket, "done");
-      res.once("finish", done);
-      res.once("close", done);
+      markTransferSocket(req, res);
       const outcome = (word: string) =>
         log(`mcp-transfer ${route.listener.path} ${word}`);
       const refuse = (status: number, text: string, word: string): void => {
         outcome(word);
-        // The body is never read; the socket goes shortly after the reply,
-        // which the client reads in that grace. `close` follows `finish` at
-        // once, so only an unfinished reply ends the socket there.
-        res.once("finish", () =>
-          setTimeout(() => req.socket.destroy(), REFUSED_GRACE_MS).unref(),
-        );
-        res.once("close", () => {
-          if (!res.writableFinished) req.socket.destroy();
-        });
+        endAfterRefusal(req, res);
         reply(res, status, text);
       };
 
