@@ -255,6 +255,17 @@ async function begin(port: number, files: Buffer[]) {
   }));
 }
 
+const wrongSecret = (secret: string) =>
+  `${secret.slice(0, -1)}${secret.endsWith("A") ? "B" : "A"}`;
+
+test("wrong-secret fixture always differs for A and non-A suffixes", () => {
+  for (const secret of ["pgt-fixtureA", "pgt-fixtureB"]) {
+    const wrong = wrongSecret(secret);
+    assert.notEqual(wrong, secret);
+    assert.equal(wrong.slice(0, -1), secret.slice(0, -1));
+  }
+});
+
 const putHead = (
   address: { path: string; secret: string },
   length: number | undefined,
@@ -496,7 +507,7 @@ test("a refused upload closes without reading; the same command then succeeds", 
   const wrong = await connect(port);
   wrong.socket.write(
     putHead(
-      { ...address!, secret: `${address!.secret.slice(0, -1)}A` },
+      { ...address!, secret: wrongSecret(address!.secret) },
       bytes.length,
     ),
   );

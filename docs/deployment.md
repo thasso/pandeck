@@ -785,11 +785,14 @@ clients:
   as a property.
 - That unlistened parser, under Bun 1.4.2, destroys the connection when a
   request arrives before the previous response finished: HTTP/1.1 pipelining
-  ends the connection, and a stream in progress with it. A listening Bun
-  `http.Server`, and Node in both shapes, serve pipelined requests in order. The
-  relay sends one request at a time on each connection, so production traffic
-  never pipelines; `clientListener.test.ts` pins the behaviour (M3b), so a Bun
-  that serves pipelined requests fails it and gets the Node assertions.
+  ends the connection, and a stream in progress with it. This includes
+  `/mcp-transfer` sockets, whose upload is then discarded, never sealed; the
+  relay serializes their requests before forwarding, so production transfer PUTs
+  do not pipeline. A listening Bun `http.Server`, and Node in both shapes, serve
+  pipelined requests in order. The relay sends one request at a time on each
+  connection, so production traffic never pipelines; `clientListener.test.ts`
+  pins the behaviour (M3b), so a Bun that serves pipelined requests fails it and
+  gets the Node assertions.
 - The relay's loopback model port is a sniffing `net` listener that hands
   sockets to an unlistened `http.Server` too, and its clients (engines on this
   machine) may pipeline. Under Bun 1.4.2 that parser loses a request whose head

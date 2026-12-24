@@ -4651,7 +4651,11 @@ Coder. The Pandeck-hosted tools use the typed `coder.api` client method below.
     per stream; a miss discards the whole upload. An upload idle 120 s (sliding
     from the begin, each chunk and each finish) or unattached 600 s is
     discarded, freeing the permit. A dropped connection or a body cut short
-    discards it too.
+    discards it at once, on both runtimes, and its refs then answer
+    `TRANSFER_UNKNOWN`. A body that ends after its connection is gone is not
+    sealed: Bun 1.4.2 can end a pipelined body that way, and gives a handed
+    socket's death mid-body only as the response's `close`, which the route also
+    watches.
   - **Write.** On `/mcp` an `uploadAttachment` item takes `sourceUploadRef`,
     `fileName` (the begin's name; a rename is declared at begin), `size` and
     `sha256` instead of `sourcePath` or `sourceAttachmentId`; Pandeck's schema

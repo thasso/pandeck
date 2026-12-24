@@ -528,6 +528,9 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
       req.on("data", onData);
       req.once("end", () => {
         if (ended) return;
+        // A body whose connection is already gone cannot be answered, so it is
+        // not sealed: Bun 1.4.2 ends a pipelined body after destroying its socket.
+        if (req.socket.destroyed) return broken();
         ended = true;
         const finished = writer.finish();
         if (!finished.ok) {
@@ -556,6 +559,11 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
       req.once("error", broken);
       req.once("close", () => {
         if (!req.complete) broken();
+      });
+      // The response's close is the signal both runtimes give when the
+      // connection dies before the body ends; Bun's handed sockets give no other.
+      res.once("close", () => {
+        if (!ended) broken();
       });
     },
   };

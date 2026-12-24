@@ -1,15 +1,19 @@
 /**
  * `PUT /mcp-transfer/<id>` (Task-1470 PR1 D3, AC3/AC4) on a real HTTP
  * server: every redemption refusal, the body's end seal, the single winner,
- * the done socket and log hygiene. The listener here is a minimal stand-in
- * for milestone 2's: it dispatches the prefix (and `checkContinue`) to the
- * handler and dispatches nothing more on a socket a transfer used. Every value
- * is fake; digests are computed from the `i % 251` fixtures.
+ * the done socket, a connection that dies before the body ends, and log
+ * hygiene. The listener here is a minimal stand-in for milestone 2's: it
+ * dispatches the prefix (and `checkContinue`) to the handler and dispatches
+ * nothing more on a socket a transfer used; `handedTls` gives it the model
+ * port's shape. Every value is fake; digests are computed from the `i % 251`
+ * fixtures.
  */
 import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
-import { afterEach, describe, expect, test } from "vitest";
+import tls from "node:tls";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { edgeTlsFor } from "../gateway/x509.ts";
 import type { TransferCaller } from "./descriptor.ts";
 import { createFileBudget } from "./host.ts";
 import {
@@ -19,7 +23,11 @@ import {
   heldByTransfer,
   type TransferRoute,
 } from "./mcpTransfers.ts";
-import { createUploadStore, type TransferOwner } from "./uploads.ts";
+import {
+  TRANSFER_UNKNOWN,
+  createUploadStore,
+  type TransferOwner,
+} from "./uploads.ts";
 
 const MIB = 1024 * 1024;
 const fixture = (size: number, seed = 0) =>
@@ -44,6 +52,14 @@ async function setup(
     caller?: TransferCaller;
     exposed?: TransferRoute["exposed"];
     admits?: () => boolean;
+    /**
+     * The model port's shape: TLS sockets handed to an HTTP server that never
+     * listens (`clientListener.ts`), where Bun 1.4.2 fires no request event
+     * when the connection dies mid-body.
+     */
+    handedTls?: boolean;
+    /** Runs on each transfer request before the handler, as a deadline would. */
+    onTransfer?: (req: http.IncomingMessage) => void;
   } = {},
 ) {
   const fileBudget = createFileBudget();
@@ -68,24 +84,45 @@ async function setup(
     // pipelined request is not dispatched; closed with the transfer. Once it
     // is done, the socket is destroyed at once.
     if (heldByTransfer(req)) return;
-    if (req.url?.startsWith(MCP_TRANSFER_PREFIX))
+    if (req.url?.startsWith(MCP_TRANSFER_PREFIX)) {
+      options.onTransfer?.(req);
       return transfers.handle(req, res, route, {
         admitLongBody: () => admitted.push(1),
       });
+    }
     others.push(req.url ?? "");
     res.end("other");
   };
   const server = http.createServer(dispatch);
   server.on("checkContinue", dispatch);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const sockets = new Set<net.Socket>();
+  let listener: net.Server = server;
+  if (options.handedTls) {
+    // As the model port sets them: Bun ignores them as options.
+    server.keepAliveTimeout = 0;
+    server.headersTimeout = 0;
+    server.requestTimeout = 0;
+    listener = tls.createServer(
+      { key: TEST_TLS.serverKeyPem, cert: TEST_TLS.serverCertPem },
+      (socket) => {
+        sockets.add(socket);
+        socket.once("close", () => sockets.delete(socket));
+        server.emit("connection", socket);
+      },
+    );
+  }
+  await new Promise<void>((resolve) =>
+    listener.listen(0, "127.0.0.1", resolve),
+  );
   open.push({
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
-        server.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+        listener.close(() => resolve());
       }),
   });
-  const port = (server.address() as net.AddressInfo).port;
+  const port = (listener.address() as net.AddressInfo).port;
   const caller: TransferCaller = options.caller ?? {
     userId: "user-1",
     binding: { path: "relay", clientId: "client-1" },
@@ -125,6 +162,7 @@ async function setup(
     );
   return {
     port,
+    handedTls: options.handedTls ?? false,
     fileBudget,
     store,
     transfers,
@@ -221,6 +259,35 @@ const until = async (check: () => boolean) => {
   for (let i = 0; i < 200 && !check(); i += 1)
     await new Promise((resolve) => setTimeout(resolve, 10));
 };
+
+/** A server certificate for the handed-TLS listener; fake, made per run. */
+const TEST_TLS = edgeTlsFor(["127.0.0.1"], undefined);
+
+/**
+ * One raw connection to `s`, TLS over a TCP socket of its own on a handed-TLS
+ * listener, so a test can also reset it; everything read is kept.
+ */
+async function dial(s: { port: number; handedTls: boolean }) {
+  const tcp = net.connect(s.port, "127.0.0.1");
+  tcp.on("error", () => {});
+  const socket = s.handedTls
+    ? tls.connect({
+        socket: tcp,
+        ca: TEST_TLS.caCertPem,
+        checkServerIdentity: () => undefined,
+      })
+    : tcp;
+  socket.on("error", () => {});
+  await new Promise((resolve) =>
+    socket.once(s.handedTls ? "secureConnect" : "connect", resolve),
+  );
+  let text = "";
+  socket.on("data", (chunk: Buffer) => (text += chunk.toString("latin1")));
+  const closed = new Promise<void>((resolve) =>
+    socket.once("close", () => resolve()),
+  );
+  return { socket, tcp, text: () => text, closed };
+}
 
 describe("an admitted PUT", () => {
   test("seals the stream at the body's end; the claim gets exactly the bytes", async () => {
@@ -393,6 +460,173 @@ describe("a body that does not complete", () => {
     expect(s.transfers.addresses).toBe(0);
   });
 });
+
+describe.each([
+  ["a listening server", false],
+  ["a handed-TLS server, the model port's shape", true],
+])(
+  "on %s, the connection's end against the body's end (F007)",
+  (_, handedTls) => {
+    const SIZE = 64 * 1024;
+    const bytes = fixture(SIZE);
+    type Dialed = Awaited<ReturnType<typeof dial>>;
+    const sleep = (ms: number) =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+
+    /** One begun file and an open connection to send it on. */
+    async function opened(options: Parameters<typeof setup>[0] = {}) {
+      const s = await setup({ ...options, handedTls });
+      const [file] = s.begin([bytes]);
+      const header = Buffer.from(head(file!.path, file!.secret, SIZE));
+      return { s, file: file!, header, conn: await dial(s) };
+    }
+
+    /**
+     * An upload whose body never verifiably ended: within about a second it is
+     * gone with its address and reservation, and its ref is unknown.
+     */
+    async function expectDiscarded(
+      s: Awaited<ReturnType<typeof setup>>,
+      file: ReturnType<Awaited<ReturnType<typeof setup>>["begin"]>[number],
+    ) {
+      await vi.waitFor(
+        () => {
+          expect(s.store.transfers.held).toEqual({ uploads: 0, scopes: 0 });
+          expect(s.fileBudget.reserved).toBe(0);
+        },
+        { timeout: 1_000, interval: 20 },
+      );
+      expect(s.transfers.addresses).toBe(0);
+      expect(s.lines).toEqual(["mcp-transfer relay aborted"]);
+      const claimed = s.claimAll([file]);
+      expect(claimed.ok).toBe(false);
+      if (!claimed.ok) expect(claimed.message).toBe(TRANSFER_UNKNOWN);
+      const again = await dial(s);
+      again.socket.write(head(file.path, file.secret, SIZE));
+      await again.closed;
+      expect(again.text()).toMatch(/^HTTP\/1\.1 404 /);
+    }
+
+    /** A sealed upload: attached, it gives exactly the verified bytes. */
+    async function expectSealed(
+      s: Awaited<ReturnType<typeof setup>>,
+      file: ReturnType<Awaited<ReturnType<typeof setup>>["begin"]>[number],
+      conn?: Dialed,
+    ) {
+      expect(s.lines).toEqual(["mcp-transfer relay sealed"]);
+      const claimed = s.claimAll([file]);
+      if (!claimed.ok) throw new Error(claimed.message);
+      // A late end of the transfer's connection changes nothing once attached.
+      conn?.socket.destroy();
+      await conn?.closed;
+      const got = await claimed.upload.stagedBytes({
+        stagedAttachmentId: file.sourceUploadRef,
+        size: SIZE,
+        sha256: sha(bytes),
+      });
+      expect(sha(got)).toBe(sha(bytes));
+      // Released only when both holds have settled.
+      claimed.outputSettled();
+      expect(s.fileBudget.reserved).toBeGreaterThan(0);
+      claimed.upload.executionSettled();
+      expect(s.fileBudget.reserved).toBe(0);
+      expect(s.store.transfers.held).toEqual({ uploads: 0, scopes: 0 });
+    }
+
+    const deaths: [string, (c: Dialed) => void, number][] = [
+      ["a client destroy mid-body", (c) => c.socket.destroy(), SIZE / 2],
+      ["a client reset mid-body", (c) => c.tcp.resetAndDestroy(), SIZE / 2],
+      [
+        "a client destroy after the take, before any body byte",
+        (c) => c.socket.destroy(),
+        0,
+      ],
+    ];
+    test.each(deaths)(
+      "%s discards the upload at once",
+      async (_name, die, sent) => {
+        const { s, file, header, conn } = await opened();
+        conn.socket.write(Buffer.concat([header, bytes.subarray(0, sent)]));
+        await vi.waitFor(() => expect(s.admitted).toHaveLength(1));
+        await sleep(50);
+        expect(s.lines).toEqual([]);
+        die(conn);
+        await conn.closed;
+        expect(conn.text()).toBe("");
+        await expectDiscarded(s, file);
+      },
+    );
+
+    test("the server ending the connection mid-body, as a deadline does, discards the upload at once", async () => {
+      const { s, file, header, conn } = await opened({
+        onTransfer: (req) => setTimeout(() => req.socket.destroy(), 150),
+      });
+      conn.socket.write(Buffer.concat([header, bytes.subarray(0, SIZE / 2)]));
+      await conn.closed;
+      expect(conn.text()).toBe("");
+      await expectDiscarded(s, file);
+    });
+
+    test("a request pipelined after the body: answered and sealed, or unanswered and discarded", async () => {
+      const { s, file, header, conn } = await opened();
+      conn.socket.write(
+        Buffer.concat([
+          header,
+          Buffer.from(bytes),
+          Buffer.from("GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        ]),
+      );
+      await conn.closed;
+      expect(s.others).toEqual([]);
+      // Bun 1.4.2's unlistened parser drops the connection without a reply.
+      if (conn.text() === "") await expectDiscarded(s, file);
+      else {
+        expect(conn.text().match(/HTTP\/1\.1 \d{3}/g)).toEqual([
+          "HTTP/1.1 200",
+        ]);
+        await expectSealed(s, file);
+      }
+    });
+
+    test("a destroy after the reply, or the body in three writes, seals the verified bytes", async () => {
+      const replied = (conn: Dialed) =>
+        vi.waitFor(() => expect(conn.text()).toMatch(/^HTTP\/1\.1 200 /));
+      const whole = await opened();
+      whole.conn.socket.write(Buffer.concat([whole.header, bytes]));
+      await replied(whole.conn);
+      await expectSealed(whole.s, whole.file, whole.conn);
+
+      const split = await opened();
+      split.conn.socket.write(split.header);
+      for (const [from, to] of [
+        [0, SIZE / 4],
+        [SIZE / 4, SIZE / 2],
+        [SIZE / 2, SIZE],
+      ] as const) {
+        await sleep(20);
+        split.conn.socket.write(bytes.subarray(from, to));
+      }
+      await replied(split.conn);
+      await expectSealed(split.s, split.file, split.conn);
+    });
+
+    test.each([
+      ["a half-close", (c: Dialed) => c.socket.end()],
+      ["a destroy", (c: Dialed) => c.socket.destroy()],
+    ])(
+      "the whole body then %s at once: sealed whole or discarded, never sealed short",
+      async (_name, end) => {
+        const { s, file, header, conn } = await opened();
+        conn.socket.write(Buffer.concat([header, bytes]), () => end(conn));
+        await conn.closed;
+        await vi.waitFor(() => expect(s.lines).toHaveLength(1));
+        if (s.lines[0] === "mcp-transfer relay sealed")
+          await expectSealed(s, file);
+        else await expectDiscarded(s, file);
+      },
+    );
+  },
+);
 
 describe("refusals before the take: nothing read, nothing consumed", () => {
   test.each([

@@ -32,6 +32,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { join, relative } from "node:path";
 import tls from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,11 +43,13 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { afterAll, afterEach, beforeEach, test, vi } from "vitest";
 import { DATA_DIR } from "../config.ts";
+import { createFileBudget } from "./host.ts";
 import {
   CLIENT_METHODS,
   GATEWAY_CLIENT_PROTOCOL,
   encodeClientMessage,
 } from "../gateway/clientMethods.ts";
+import type { ModelDeadlines } from "../gateway/clientListener.ts";
 import type { CredentialOutcome, EdgeTools } from "../gateway/edgeTools.ts";
 import {
   startGateway,
@@ -111,6 +114,7 @@ import { fakeJiraAnswer } from "../test/jiraMutateFetch.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
 import { TRANSFER_TEXT } from "./mcpTransfers.ts";
+import { TRANSFER_UNKNOWN } from "./uploads.ts";
 
 const realFetch = globalThis.fetch;
 const relayRoot = makeShortSocketDir();
@@ -180,6 +184,8 @@ interface Seams {
   releases: (() => void)[];
   signals: AbortSignal[];
   githubPorts: Array<{ pat: boolean; coverage: boolean }>;
+  transferHeld(): { uploads: number; scopes: number };
+  fileBudget: { readonly reserved: number };
 }
 
 interface Edge {
@@ -196,10 +202,6 @@ interface Edge {
   }>;
 }
 
-async function edge(deadlineMs?: number): Promise<Edge> {
-  return edgeWith({ ...(deadlineMs ? { deadlineMs } : {}) });
-}
-
 async function edgeWith({
   deadlineMs,
   vault,
@@ -207,9 +209,11 @@ async function edgeWith({
   githubApiEndpoint,
   githubPatFixture,
   approvalOrigin,
+  modelDeadlines,
 }: {
   approvalOrigin?: string;
   deadlineMs?: number;
+  modelDeadlines?: ModelDeadlines;
   vault?: RemoteVaultOptions;
   githubPersonalTokens?: boolean;
   githubApiEndpoint?: GatewayOptions["githubApiEndpoint"];
@@ -217,13 +221,20 @@ async function edgeWith({
 }): Promise<Edge> {
   const lines: string[] = [];
   const log = (line: string) => lines.push(line);
-  const inner = createEdgeTools({ log, ...(deadlineMs ? { deadlineMs } : {}) });
+  const fileBudget = createFileBudget();
+  const inner = createEdgeTools({
+    log,
+    fileBudget,
+    ...(deadlineMs ? { deadlineMs } : {}),
+  });
   const seams: Seams = {
     locked: false,
     hold: false,
     releases: [],
     signals: [],
     githubPorts: [],
+    transferHeld: () => inner.uploads.transfers.held,
+    fileBudget,
   };
   const tools: EdgeTools = {
     ...inner,
@@ -265,6 +276,7 @@ async function edgeWith({
     tools,
     ...(vault ? { vault } : {}),
     ...(githubApiEndpoint ? { githubApiEndpoint } : {}),
+    ...(modelDeadlines ? { modelDeadlines } : {}),
   });
   open.push(gateway);
   gateway.clients!.registry.addUser("A");
@@ -401,8 +413,11 @@ const INIT = JSON.stringify({
 });
 
 /** Two users' clients with their credentials set. */
-async function twoUsers(deadlineMs?: number) {
-  const e = await edge(deadlineMs);
+async function twoUsers(deadlineMs?: number, modelDeadlines?: ModelDeadlines) {
+  const e = await edgeWith({
+    ...(deadlineMs ? { deadlineMs } : {}),
+    ...(modelDeadlines ? { modelDeadlines } : {}),
+  });
   const a1 = await e.relay("A");
   const a2 = await e.relay("A");
   const b1 = await e.relay("B");
@@ -2108,9 +2123,11 @@ test("Task-1470: an upload through the relay seals at the edge and reaches Jira 
 
 /** One raw mTLS connection to the edge's model port as `relay`'s client. */
 async function modelSocket(e: Edge, relay: { dir: string }) {
+  // TLS over a TCP socket of its own, which a test can reset.
+  const tcp = net.connect(e.gateway.clients!.modelPort, "127.0.0.1");
+  tcp.on("error", () => {});
   const socket = tls.connect({
-    host: "127.0.0.1",
-    port: e.gateway.clients!.modelPort,
+    socket: tcp,
     key: readFileSync(join(relay.dir, "client-key.pem")),
     cert: readFileSync(join(relay.dir, "client-cert.pem")),
     ca: e.gateway.clients!.caPem,
@@ -2128,7 +2145,7 @@ async function modelSocket(e: Edge, relay: { dir: string }) {
   const closed = new Promise<number>((resolve) =>
     socket.once("close", () => resolve(performance.now() - started)),
   );
-  return { socket, received: () => received, closed };
+  return { socket, tcp, received: () => received, closed };
 }
 
 const rawHead = (lines: string[]) => `${lines.join("\r\n")}\r\n\r\n`;
@@ -2175,11 +2192,115 @@ const mcpInit = (token: string) =>
     `Content-Length: ${Buffer.byteLength(INIT)}`,
   ]);
 
+/** `address`'s upload as one `jira_mutate_issue` item, over `client`'s `/mcp`. */
+const writeUpload = (client: Client, address: Address) =>
+  client.callTool({
+    name: "jira_mutate_issue",
+    arguments: {
+      items: [
+        {
+          operation: "uploadAttachment",
+          issue: "TW-1",
+          sourceUploadRef: address.sourceUploadRef,
+          fileName: address.fileName,
+          size: address.size,
+          sha256: address.sha256,
+        },
+      ],
+    },
+  });
+
+/** The `mcp-transfer` outcome lines logged since `from`. */
+const transferLines = (e: Edge, from: number) =>
+  e.lines.slice(from).filter((line) => line.startsWith("mcp-transfer "));
+
+/**
+ * What an upload whose body never verifiably ended leaves, the same on both
+ * runtimes (Task-1470 F007): within about a second nothing is held or
+ * reserved; its ref is refused as unknown before any credential read or Jira
+ * request; its address is gone.
+ */
+async function assertDiscarded(
+  e: Edge,
+  relay: { url: string; token: string },
+  address: Address,
+  bytes: Buffer,
+  from: number,
+  name: string,
+) {
+  await vi.waitFor(
+    () => {
+      assert.deepEqual(e.seams.transferHeld(), { uploads: 0, scopes: 0 }, name);
+      assert.equal(e.seams.fileBudget.reserved, 0, name);
+    },
+    { timeout: 1_000, interval: 20 },
+  );
+  assert.deepEqual(
+    transferLines(e, from),
+    ["mcp-transfer relay aborted"],
+    name,
+  );
+  const reads = e.seams.signals.length;
+  const seen = stubJiraFetch();
+  const refused = await writeUpload(
+    await mcpClient(relay.url, relay.token),
+    address,
+  );
+  assert.equal(refused.isError, true, name);
+  assert.ok(
+    textOf(refused).includes(TRANSFER_UNKNOWN),
+    `${name}: ${textOf(refused)}`,
+  );
+  assert.equal(e.seams.signals.length, reads, `${name}: a credential was read`);
+  assert.deepEqual(seen, [], `${name}: Jira was called`);
+  assert.equal(
+    (await putTo(address.url, address.secret, bytes)).status,
+    404,
+    `${name}: the address is still there`,
+  );
+}
+
+/**
+ * A sealed upload's write: Jira gets exactly the verified bytes, after a
+ * credential read, and both holds then release everything.
+ */
+async function assertWrittenWhole(
+  e: Edge,
+  relay: { url: string; token: string },
+  address: Address,
+  bytes: Buffer,
+  name: string,
+) {
+  const reads = e.seams.signals.length;
+  const seen = stubJiraFetch((request) => fakeJiraAnswer(request));
+  const written = await writeUpload(
+    await mcpClient(relay.url, relay.token),
+    address,
+  );
+  assert.notEqual(written.isError, true, `${name}: ${textOf(written)}`);
+  assert.deepEqual(
+    seen
+      .filter((request) => request.upload)
+      .map((request) => [
+        request.upload!.bytes.byteLength,
+        sha256Hex(request.upload!.bytes),
+      ]),
+    [[bytes.byteLength, sha256Hex(bytes)]],
+    name,
+  );
+  assert.ok(e.seams.signals.length > reads, `${name}: no credential read`);
+  await vi.waitFor(() => {
+    assert.deepEqual(e.seams.transferHeld(), { uploads: 0, scopes: 0 }, name);
+    assert.equal(e.seams.fileBudget.reserved, 0, name);
+  });
+}
+
 test("Task-1470 AC4: on the model port, a request pipelined after an upload is not dispatched; closed with the transfer", async () => {
   const { e, a1, tokens } = await twoUsers();
   const bytes = binary(4096);
   const address = await relayAddress(a1.url, tokens.a1, bytes);
   const mcpCalls = e.seams.githubPorts.length;
+  const from = e.lines.length;
   const model = await modelSocket(e, a1);
   // One write: the upload, then `/mcp` with its token, asking for 100.
   model.socket.write(
@@ -2191,9 +2312,251 @@ test("Task-1470 AC4: on the model port, a request pipelined after an upload is n
   );
   await model.closed;
   const received = model.received();
-  assert.deepEqual(received.match(/^HTTP\/1\.1 \d{3}/gm), ["HTTP/1.1 200"]);
+  assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+  if (process.versions.bun) {
+    // Bun 1.4.2's unlistened parser destroys a pipelined model-port socket
+    // before the transfer reply (docs/deployment.md). If a later Bun serves
+    // the pipeline, this pin fails and must be replaced with the Node
+    // assertions below. The upload must still never seal.
+    assert.equal(
+      received,
+      "",
+      "the parser ends the connection without a reply",
+    );
+    await assertDiscarded(
+      e,
+      { url: a1.url, token: tokens.a1 },
+      address,
+      bytes,
+      from,
+      "pipelined",
+    );
+  } else {
+    assert.deepEqual(received.match(/^HTTP\/1\.1 \d{3}/gm), ["HTTP/1.1 200"]);
+    assert.doesNotMatch(received, /100 Continue/);
+  }
+});
+
+test("Task-1470 F007: on the model port, a connection that dies before the body ends discards the upload at once, on both runtimes", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(64 * 1024);
+  const cases: {
+    name: string;
+    body: Buffer;
+    die: (model: Awaited<ReturnType<typeof modelSocket>>) => void;
+  }[] = [
+    {
+      name: "client destroy mid-body",
+      body: bytes.subarray(0, bytes.byteLength / 2),
+      die: (model) => model.socket.destroy(),
+    },
+    {
+      name: "client reset mid-body",
+      body: bytes.subarray(0, bytes.byteLength / 2),
+      die: (model) => model.tcp.resetAndDestroy(),
+    },
+    {
+      name: "client destroy after the take, before any body byte",
+      body: Buffer.alloc(0),
+      die: (model) => model.socket.destroy(),
+    },
+  ];
+  for (const { name, body, die } of cases) {
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    model.socket.write(
+      Buffer.concat([
+        Buffer.from(transferPut(address, bytes.byteLength)),
+        body,
+      ]),
+    );
+    // Long enough for the edge to admit, take and read what was sent.
+    await delay(150);
+    assert.deepEqual(transferLines(e, from), [], `${name}: settled early`);
+    die(model);
+    await model.closed;
+    assert.equal(model.received(), "", name);
+    await assertDiscarded(
+      e,
+      { url: a1.url, token: tokens.a1 },
+      address,
+      bytes,
+      from,
+      name,
+    );
+  }
+});
+
+test("Task-1470 F007: on the model port, the model body deadline ends a stalled upload and discards it at once, on both runtimes", async () => {
+  const deadlines = { headersMs: 60_000, requestMs: 1_000, idleMs: 5_000 };
+  const { e, a1, tokens } = await twoUsers(undefined, deadlines);
+  const bytes = binary(64 * 1024);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const from = e.lines.length;
+  const model = await modelSocket(e, a1);
+  model.socket.write(
+    Buffer.concat([
+      Buffer.from(transferPut(address, bytes.byteLength)),
+      bytes.subarray(0, bytes.byteLength / 2),
+    ]),
+  );
+  // The client stays open and silent: only the edge's own timer ends this.
+  const closedAfter = await model.closed;
+  assert.ok(
+    closedAfter >= deadlines.requestMs - 100 &&
+      closedAfter <= deadlines.requestMs + 1_500,
+    `closed after ${closedAfter} ms`,
+  );
+  assert.equal(model.received(), "");
+  await assertDiscarded(
+    e,
+    { url: a1.url, token: tokens.a1 },
+    address,
+    bytes,
+    from,
+    "body deadline",
+  );
+});
+
+test("Task-1470 F007: on the model port, a whole body keeps its verified bytes whatever the connection does next, on both runtimes", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const relay = { url: a1.url, token: tokens.a1 };
+  const bytes = binary(64 * 1024);
+  const head = (address: Address) =>
+    Buffer.from(transferPut(address, bytes.byteLength));
+  const replied = (model: Awaited<ReturnType<typeof modelSocket>>) =>
+    vi.waitFor(() =>
+      assert.ok(model.received().endsWith(TRANSFER_TEXT.received)),
+    );
+  // Each must seal: the body's end was read before anything else happened.
+  const sealing: {
+    name: string;
+    send: (
+      model: Awaited<ReturnType<typeof modelSocket>>,
+      address: Address,
+    ) => Promise<void>;
+  }[] = [
+    {
+      name: "destroyed after its reply",
+      send: async (model, address) => {
+        model.socket.write(Buffer.concat([head(address), bytes]));
+        await replied(model);
+        model.socket.destroy();
+      },
+    },
+    {
+      name: "the body in three writes, 20 ms apart",
+      send: async (model, address) => {
+        model.socket.write(head(address));
+        for (const part of [0, 1, 2]) {
+          await delay(20);
+          model.socket.write(
+            bytes.subarray(
+              (part * bytes.byteLength) / 4,
+              part === 2 ? undefined : ((part + 1) * bytes.byteLength) / 4,
+            ),
+          );
+        }
+        await replied(model);
+      },
+    },
+  ];
+  for (const { name, send } of sealing) {
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    await send(model, address);
+    assert.match(model.received(), /^HTTP\/1\.1 200 /, name);
+    assert.deepEqual(
+      transferLines(e, from),
+      ["mcp-transfer relay sealed"],
+      name,
+    );
+    model.socket.destroy();
+    await assertWrittenWhole(e, relay, address, bytes, name);
+  }
+  // The body's end and the connection's end arrive together: either outcome
+  // is allowed, but a sealed upload always holds exactly the verified bytes.
+  const racing: {
+    name: string;
+    end: (model: Awaited<ReturnType<typeof modelSocket>>) => void;
+  }[] = [
+    { name: "then a half-close at once", end: (model) => model.socket.end() },
+    { name: "then a destroy at once", end: (model) => model.socket.destroy() },
+  ];
+  for (const { name, end } of racing) {
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    // At once once the whole upload has left this process.
+    model.socket.write(Buffer.concat([head(address), bytes]), () => end(model));
+    await model.closed;
+    await vi.waitFor(() => assert.equal(transferLines(e, from).length, 1));
+    const [line] = transferLines(e, from);
+    if (line === "mcp-transfer relay sealed")
+      await assertWrittenWhole(e, relay, address, bytes, name);
+    else await assertDiscarded(e, relay, address, bytes, from, name);
+  }
+});
+
+test("Task-1470 AC4: on the model port, a request after a finished upload's reply is destroyed before dispatch, on both runtimes", async () => {
+  // Production deadlines: a close well inside them is the done rule's.
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const mcpCalls = e.seams.githubPorts.length;
+  const model = await modelSocket(e, a1);
+  model.socket.write(
+    Buffer.concat([Buffer.from(transferPut(address, bytes.byteLength)), bytes]),
+  );
+  await vi.waitFor(() =>
+    assert.ok(model.received().endsWith(TRANSFER_TEXT.received)),
+  );
+  const sentAt = performance.now();
+  // Node closes on the reply's `connection: close` by itself; Bun 1.4.2 can
+  // leave the socket open, and then this request reaches the done rule.
+  model.socket.write(mcpInit(tokens.a1));
+  model.socket.write(INIT);
+  await model.closed;
+  const closedAfter = performance.now() - sentAt;
+  assert.ok(closedAfter < 1_000, `closed ${closedAfter} ms after the request`);
+  const received = model.received();
+  assert.deepEqual(received.match(/HTTP\/1\.1 \d{3}/g), ["HTTP/1.1 200"]);
   assert.doesNotMatch(received, /100 Continue/);
   assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+  await assertWrittenWhole(
+    e,
+    { url: a1.url, token: tokens.a1 },
+    address,
+    bytes,
+    "done socket",
+  );
+});
+
+test("Task-1470 AC4: on the model port, a silent socket after a finished upload closes at the model idle deadline, on both runtimes", async () => {
+  const deadlines = { headersMs: 1_500, requestMs: 300_000, idleMs: 700 };
+  const { e, a1, tokens } = await twoUsers(undefined, deadlines);
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const model = await modelSocket(e, a1);
+  model.socket.write(
+    Buffer.concat([Buffer.from(transferPut(address, bytes.byteLength)), bytes]),
+  );
+  await vi.waitFor(() =>
+    assert.ok(model.received().endsWith(TRANSFER_TEXT.received)),
+  );
+  const repliedAt = performance.now();
+  // The client sends nothing more and never closes.
+  await model.closed;
+  const closedAfter = performance.now() - repliedAt;
+  assert.ok(
+    closedAfter <= deadlines.headersMs + 1_000,
+    `closed ${closedAfter} ms after the reply`,
+  );
+  assert.deepEqual(model.received().match(/HTTP\/1\.1 \d{3}/g), [
+    "HTTP/1.1 200",
+  ]);
 });
 
 test("Task-1470 AC4: on the model port, a CONNECT pipelined after an upload is not dispatched; closed with the transfer", async () => {
