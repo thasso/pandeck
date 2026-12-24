@@ -4810,7 +4810,7 @@ use the typed `coder.api` client method below.
     page's idle bound, "Streaming" below, `interrupted`); then it destroys the
     response and the socket and waits for the socket's actual `close`. A GET
     never extends the request's body timer. The download command's separate 120
-    s start window expires from the answer; it is not the writer's 120 s limit.
+    s start window runs from address issue; it is not the writer's 120 s limit.
     Once the writer has exited and the response has emitted `finish` or `close`,
     in either order, the socket becomes done, then the address is deleted, its
     bytes dropped and the permit hold ended, exactly once; until then a later
