@@ -10,6 +10,7 @@ import {
   GITHUB_COMMENT_AUTHORS,
   GITHUB_ISSUE_WATCH_EVENTS,
   GITHUB_REVIEW_REQUEST_RECIPIENTS,
+  GITHUB_ACTIONS_WORKFLOW_EVENTS,
   GITHUB_REVIEW_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubIssueWatchStartAllowed,
@@ -32,6 +33,9 @@ import {
   GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL,
   GITHUB_REVIEW_REQUEST_RULES,
   GITHUB_ACTIONS_RUN_RULES,
+  GITHUB_ACTIONS_WORKFLOW_EVENT_HELP,
+  GITHUB_ACTIONS_WORKFLOW_EVENT_LABEL,
+  GITHUB_ACTIONS_WORKFLOW_RULES,
   GITHUB_REVIEW_RULES,
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
@@ -40,6 +44,7 @@ import {
   githubPullRequestCommentWatchFields,
   githubReviewRequestWatchFields,
   githubActionsRunWatchFields,
+  githubActionsWorkflowWatchFields,
   githubReviewWatchFields,
   GITHUB_THREAD_REPLY_RULES,
   GITHUB_THREAD_RESOLUTION_RULES,
@@ -57,6 +62,7 @@ import {
   type GithubPullRequestCommentWatchDraft,
   type GithubReviewRequestWatchDraft,
   type GithubActionsRunWatchDraft,
+  type GithubActionsWorkflowWatchDraft,
   type GithubReviewWatchDraft,
   type GithubThreadReplyWatchDraft,
   type GithubThreadResolutionWatchDraft,
@@ -112,7 +118,8 @@ type SourceKind =
   | "issue"
   | "issueComments"
   | "requests"
-  | "run";
+  | "run"
+  | "workflow";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
@@ -121,6 +128,7 @@ type CommentField = "repo" | "number" | "authors" | "authorLogin";
 type IssueField = "repo" | "number" | "start";
 type RequestField = "repo" | "recipient";
 type RunField = "url" | "repo" | "runId";
+type WorkflowField = "repo" | "workflowFile" | "event";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
@@ -140,6 +148,7 @@ const SOURCE_FIELDS = {
   issueComments: [],
   requests: [],
   run: [],
+  workflow: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -345,6 +354,20 @@ export function WatchCreateDialog({
     setRun((draft) => ({ ...draft, ...change }));
     setRunError(undefined);
   };
+  // Failures by default: the usual reason to watch a workflow.
+  const [workflow, setWorkflow] = useState<GithubActionsWorkflowWatchDraft>({
+    repo: "",
+    workflowFile: "",
+    event: "failures",
+  });
+  const [workflowError, setWorkflowError] = useState<{
+    field: WorkflowField;
+    error: string;
+  }>();
+  const editWorkflow = (change: Partial<GithubActionsWorkflowWatchDraft>) => {
+    setWorkflow((draft) => ({ ...draft, ...change }));
+    setWorkflowError(undefined);
+  };
   const editIssue = (change: Partial<GithubIssueWatchDraft>) => {
     setIssue((draft) => ({ ...draft, ...change }));
     setIssueError(undefined);
@@ -402,6 +425,17 @@ export function WatchCreateDialog({
       setRequestsError(undefined);
       setSentFor("requests");
       onCreate({ ...settings, ...fieldsRequests });
+      return;
+    }
+    if (source === "workflow") {
+      const fieldsWorkflow = githubActionsWorkflowWatchFields(workflow);
+      if ("error" in fieldsWorkflow) {
+        setWorkflowError(fieldsWorkflow);
+        return;
+      }
+      setWorkflowError(undefined);
+      setSentFor("workflow");
+      onCreate({ ...settings, ...fieldsWorkflow });
       return;
     }
     if (source === "run") {
@@ -643,6 +677,23 @@ export function WatchCreateDialog({
     runError?.field === name ? (
       <FieldError id={`${id}-run-${name}-error`}>{runError.error}</FieldError>
     ) : null;
+  const workflowInvalid = (name: WorkflowField, help?: string) =>
+    workflowError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-wf-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const workflowFieldError = (name: WorkflowField) =>
+    workflowError?.field === name ? (
+      <FieldError id={`${id}-wf-${name}-error`}>
+        {workflowError.error}
+      </FieldError>
+    ) : null;
   const issueInvalid = (name: IssueField, help?: string) =>
     issueError?.field === name
       ? {
@@ -727,7 +778,8 @@ export function WatchCreateDialog({
                         next === "issue" ||
                         next === "issueComments" ||
                         next === "requests" ||
-                        next === "run"
+                        next === "run" ||
+                        next === "workflow"
                         ? next
                         : "jira",
                     );
@@ -743,6 +795,7 @@ export function WatchCreateDialog({
                     setIssueCommentsError(undefined);
                     setRequestsError(undefined);
                     setRunError(undefined);
+                    setWorkflowError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -781,6 +834,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="run">
                     GitHub Actions run finished
+                  </NativeSelectOption>
+                  <NativeSelectOption value="workflow">
+                    GitHub Actions workflow runs finished
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -1233,6 +1289,81 @@ export function WatchCreateDialog({
                 <FieldDescription id={`${id}-run-help`}>
                   One workflow run on GitHub.com. {GITHUB_ACTIONS_RUN_RULES}
                 </FieldDescription>
+              </Fragment>
+            ) : source === "workflow" ? (
+              <Fragment key="workflow">
+                {/* No maxLength here: the browser would cut a paste to a
+                    valid prefix before validation sees all of it. */}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor={`${id}-wf-repo`}>
+                      Repository
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-wf-repo`}
+                      value={workflow.repo}
+                      onChange={(event) =>
+                        editWorkflow({ repo: event.target.value })
+                      }
+                      placeholder="octo-org/web"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...workflowInvalid("repo")}
+                    />
+                    {workflowFieldError("repo")}
+                  </Field>
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor={`${id}-wf-file`}>
+                      Workflow file
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-wf-file`}
+                      value={workflow.workflowFile}
+                      onChange={(event) =>
+                        editWorkflow({ workflowFile: event.target.value })
+                      }
+                      placeholder="deploy.yml"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...workflowInvalid("workflowFile", `${id}-wf-file-help`)}
+                    />
+                    <FieldDescription id={`${id}-wf-file-help`}>
+                      The file name in .github/workflows, not the name GitHub
+                      shows for the workflow.
+                    </FieldDescription>
+                    {workflowFieldError("workflowFile")}
+                  </Field>
+                </div>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-wf-event`}>Prompt on</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-wf-event`}
+                    value={workflow.event}
+                    required
+                    onChange={(event) =>
+                      editWorkflow({
+                        event:
+                          GITHUB_ACTIONS_WORKFLOW_EVENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "failures",
+                      })
+                    }
+                    {...workflowInvalid("event", `${id}-wf-event-help`)}
+                  >
+                    {GITHUB_ACTIONS_WORKFLOW_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_ACTIONS_WORKFLOW_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-wf-event-help`}>
+                    {`${GITHUB_ACTIONS_WORKFLOW_EVENT_HELP[workflow.event]} `}
+                    {GITHUB_ACTIONS_WORKFLOW_RULES}
+                  </FieldDescription>
+                  {workflowFieldError("event")}
+                </Field>
               </Fragment>
             ) : source === "issueComments" ? (
               <Fragment key="issueComments">
@@ -1832,6 +1963,14 @@ export function WatchCreateDialog({
                   On the first match prompts once, for the earliest new comment.
                   On new matches prompts once per check with every new comment
                   it found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "workflow" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the lowest-numbered
+                  matching run the first check finds, then ends. On new matches
+                  prompts once per check that finds matching runs, counting all
+                  of them and naming up to three, until you pause or remove the
+                  Watch.
                 </FieldDescription>
               ) : source === "requests" ? (
                 <FieldDescription>

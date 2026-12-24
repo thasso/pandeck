@@ -3,11 +3,14 @@ import { Eye, Pause, Play, Trash2 } from "lucide-react";
 import {
   githubActionsRunHref,
   githubActionsRunLocator,
+  githubActionsWorkflowHref,
   githubCommitHref,
   githubIssueHref,
   githubPullRequestHref,
   githubReviewCommentHref,
   jiraIssueHref,
+  isGithubActionsWorkflowFile,
+  githubWatchRepo,
   slackThreadHref,
   watchEnded,
   watchHasPendingMatch,
@@ -26,6 +29,9 @@ import { sessionPath } from "../../lib/sessionRoutes.ts";
 import {
   formatWatchTime,
   GITHUB_ACTIONS_RUN_RULES,
+  GITHUB_ACTIONS_WORKFLOW_EVENT_HELP,
+  GITHUB_ACTIONS_WORKFLOW_RULES,
+  githubActionsWorkflowEventLabel,
   GITHUB_CI_EVENT_LABEL,
   GITHUB_COMMENT_AUTHORS_HELP,
   GITHUB_ISSUE_COMMENT_RULES,
@@ -219,6 +225,12 @@ export function WatchDetailPage({
   const issueComments = locator.kind === "githubIssueComment";
   const requests = locator.kind === "githubReviewRequest";
   const run = locator.kind === "githubActionsRun";
+  const workflow = locator.kind === "githubActionsWorkflow";
+  // Only a saved repository and file a create could have written link.
+  const workflowReadable =
+    locator.kind === "githubActionsWorkflow" &&
+    !!githubWatchRepo(locator.repo) &&
+    isGithubActionsWorkflowFile(locator.workflowFile);
   // A review request Watch names a repository, not one page to link; its
   // matches link each pull request.
   const sourceHref =
@@ -255,7 +267,14 @@ export function WatchDetailPage({
                     ? slackThreadHref(locator.channelId, locator.threadTs)
                     : locator.kind === "githubActionsRun"
                       ? githubActionsRunHref(locator.repo, locator.runId)
-                      : jiraIssueHref(locator.site, locator.issueKey);
+                      : locator.kind === "githubActionsWorkflow"
+                        ? workflowReadable
+                          ? githubActionsWorkflowHref(
+                              locator.repo,
+                              locator.workflowFile,
+                            )
+                          : undefined
+                        : jiraIssueHref(locator.site, locator.issueKey);
   const sourceTitle =
     locator.kind === "githubReviewRequest"
       ? locator.repo || "Unreadable saved repository"
@@ -284,7 +303,11 @@ export function WatchDetailPage({
                       ? githubActionsRunLocator(locator)
                         ? `${locator.repo} run ${locator.runId}`
                         : "Unreadable saved locator"
-                      : locator.issueKey;
+                      : locator.kind === "githubActionsWorkflow"
+                        ? workflowReadable
+                          ? `${locator.workflowFile} in ${locator.repo}`
+                          : "Unreadable saved locator"
+                        : locator.issueKey;
   // A comment Watch's filter and username come from its loaded detail only,
   // never from the summary.
   const actor =
@@ -310,10 +333,13 @@ export function WatchDetailPage({
                         "Anyone except the connected Slack account")
                       : source?.kind === "githubActionsRun"
                         ? "Finished, whatever the conclusion"
-                        : source
-                          ? (source.authorAccountId ??
-                            "Anyone except the connected Jira account")
-                          : "…";
+                        : source?.kind === "githubActionsWorkflow"
+                          ? (githubActionsWorkflowEventLabel(source.event) ??
+                            "…")
+                          : source
+                            ? (source.authorAccountId ??
+                              "Anyone except the connected Jira account")
+                            : "…";
   const starts =
     source?.kind === "githubReviewRequest"
       ? "Including requests already pending when the Watch was created"
@@ -344,11 +370,13 @@ export function WatchDetailPage({
                         : "With replies after it was created"
                       : source?.kind === "githubActionsRun"
                         ? "Including a run already finished when the Watch was created"
-                        : source
-                          ? source.start.kind === "afterComment"
-                            ? `After comment #${source.start.commentId}`
-                            : "With comments after it was created"
-                          : "…";
+                        : source?.kind === "githubActionsWorkflow"
+                          ? "With runs finished after it was created"
+                          : source
+                            ? source.start.kind === "afterComment"
+                              ? `After comment #${source.start.commentId}`
+                              : "With comments after it was created"
+                            : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -652,7 +680,9 @@ export function WatchDetailPage({
                               ? "Slack thread"
                               : run
                                 ? "Actions run"
-                                : "Jira issue"}
+                                : workflow
+                                  ? "Workflow"
+                                  : "Jira issue"}
                 </dt>
                 <dd className={ci ? "break-all font-mono" : "break-words"}>
                   {sourceHref ? (
@@ -687,7 +717,9 @@ export function WatchDetailPage({
                                 ? "Slack user"
                                 : run
                                   ? "Outcome"
-                                  : "Author"}
+                                  : workflow
+                                    ? "Prompt on"
+                                    : "Author"}
                 </dt>
                 <dd className="break-all">{actor}</dd>
               </div>
@@ -715,7 +747,9 @@ export function WatchDetailPage({
                               ? "The thread, user filter and starting point"
                               : run
                                 ? "The run and starting point"
-                                : "The issue, author and starting point"}{" "}
+                                : workflow
+                                  ? "The repository, workflow file and which runs count"
+                                  : "The issue, author and starting point"}{" "}
               can&apos;t be changed. To watch something else, add a new Watch
               from the session.
             </p>
@@ -777,6 +811,14 @@ export function WatchDetailPage({
             ) : run ? (
               <p className="text-xs text-muted-foreground">
                 {GITHUB_ACTIONS_RUN_RULES}
+              </p>
+            ) : workflow ? (
+              <p className="text-xs text-muted-foreground">
+                {source?.kind === "githubActionsWorkflow" &&
+                githubActionsWorkflowEventLabel(source.event)
+                  ? `${GITHUB_ACTIONS_WORKFLOW_EVENT_HELP[source.event]} `
+                  : ""}
+                {GITHUB_ACTIONS_WORKFLOW_RULES}
               </p>
             ) : ci ? (
               <p className="text-xs text-muted-foreground">

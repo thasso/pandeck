@@ -1422,6 +1422,104 @@ it("sends an Actions run Watch by link or by repository and run ID, always Once 
   expect(bySuffix<HTMLInputElement>("run-id")!.value).toBe(" 51288089270 ");
 });
 
+it("sends a workflow Watch with its repository, file and filter, offering Continuous, refusing bad fields in place and keeping its draft", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "workflow")
+      ?.textContent,
+  ).toBe("GitHub Actions workflow runs finished");
+  select("source", "workflow");
+  expect(
+    [...bySuffix<HTMLSelectElement>("frequency")!.options].map(
+      (option) => option.value,
+    ),
+  ).toEqual(["once", "continuous"]);
+  const event = bySuffix<HTMLSelectElement>("wf-event")!;
+  expect(event.value).toBe("failures");
+  expect([...event.options].map((option) => option.textContent)).toEqual([
+    "Failures",
+    "Every completion",
+  ]);
+  expect(form.textContent).toContain("newest 100 runs");
+  expect(form.textContent).toContain(
+    "runs among the newest 100 that are still unfinished are followed",
+  );
+  expect(form.textContent).not.toContain("never count. After that");
+  named("name")!.value = "Deploys";
+  named("prompt")!.value = "Look into the failure.";
+  const repo = bySuffix<HTMLInputElement>("wf-repo")!;
+  const file = bySuffix<HTMLInputElement>("wf-file")!;
+  typeInto(repo, "https://github.com/acme/web");
+  typeInto(file, "deploy.yml");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(repo.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("as owner/repo");
+  typeInto(repo, " acme/web ");
+  expect(repo.getAttribute("aria-invalid")).toBeNull();
+  typeInto(file, ".github/workflows/deploy.yml");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(file.getAttribute("aria-invalid")).toBe("true");
+  expect(file.getAttribute("aria-describedby")).toMatch(
+    /wf-workflowFile-error .*wf-file-help$/,
+  );
+  expect(form.textContent).toContain("without a folder or link");
+  typeInto(file, " deploy.yml ");
+  select("frequency", "continuous");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubActionsWorkflow",
+    name: "Deploys",
+    repo: "acme/web",
+    workflowFile: "deploy.yml",
+    event: "failures",
+    frequency: "continuous",
+    prompt: "Look into the failure.",
+  });
+  select("wf-event", "completed");
+  expect(form.textContent).toContain("whatever its conclusion");
+  select("frequency", "once");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(2);
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubActionsWorkflow",
+      event: "completed",
+      frequency: "once",
+    }),
+  );
+  // Each source keeps its own draft.
+  select("source", "run");
+  expect(bySuffix("wf-repo")).toBeNull();
+  select("source", "workflow");
+  expect(bySuffix<HTMLInputElement>("wf-repo")!.value).toBe(" acme/web ");
+  expect(bySuffix<HTMLInputElement>("wf-file")!.value).toBe(" deploy.yml ");
+  expect(bySuffix<HTMLSelectElement>("wf-event")!.value).toBe("completed");
+});
+
 /** Opens the create form on an Actions run Watch, in the given mode. */
 function openRunForm(mode: "url" | "id") {
   render([]);

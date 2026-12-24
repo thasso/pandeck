@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppearanceSettings, DisplayMessage } from "@assistant/shared";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
 import type {
+  GithubActionsRunConclusion,
   GithubReviewEventRef,
   GithubReviewThreadReplyEventRef,
 } from "@assistant/shared/watches";
@@ -1979,6 +1980,138 @@ describe("MessageList prompt origins", () => {
         fields,
         ["Watch: Release build"],
       ]);
+    }
+  });
+
+  it("states a workflow batch only from a valid origin, linking up to three runs with how many more, else a neutral Watch row in every label and the expanded row", () => {
+    const run = (
+      runNumber: number,
+      conclusion: GithubActionsRunConclusion = "failure",
+      attempt = 1,
+    ) => ({
+      runNumber,
+      runId: 9_000_000_000 + runNumber,
+      attempt,
+      conclusion,
+    });
+    const actionsWorkflow = {
+      kind: "githubActionsWorkflow" as const,
+      repo: "acme/web",
+      workflowFile: "deploy.yml",
+      event: "failures" as const,
+      runs: [run(9, "startup_failure", 2), run(8), run(7, "timed_out")],
+    };
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "Deploys",
+      count: 5,
+      actionsWorkflow,
+    };
+    const prompt = "Look into the failures.";
+    const open = (fields: Record<string, unknown>) => {
+      act(() => root.unmount());
+      ({ container, root } = mount());
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: prompt }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      const toggle = container.querySelector<HTMLElement>(
+        "[data-activity-toggle]",
+      )!;
+      const collapsed = {
+        label: toggle.getAttribute("aria-label"),
+        title: container.querySelector("span[title]")?.getAttribute("title"),
+      };
+      act(() => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      const panel = container.querySelector("div.border-l")!;
+      return {
+        ...collapsed,
+        heading: panel.querySelector("p")?.textContent,
+        text: panel.textContent,
+        links: [...panel.querySelectorAll("a[href]")].map((link) => [
+          link.getAttribute("href"),
+          link.textContent,
+        ]),
+      };
+    };
+    const href = (n: number) =>
+      `https://github.com/acme/web/actions/runs/${9_000_000_000 + n}`;
+
+    const shown = open({});
+    expect(shown.label).toBe(
+      `GitHub Actions workflow Watch: Deploys: ${prompt}`,
+    );
+    expect(shown.title).toBe("GitHub Actions workflow Watch: Deploys");
+    expect(shown.heading).toBe("GitHub Actions workflow Watch: Deploys");
+    expect(shown.text).toContain("5 workflow runs matched");
+    expect(shown.text).toContain("deploy.yml in acme/web");
+    expect(shown.text).toContain("and 2 more");
+    expect(shown.text).toContain(prompt);
+    expect(shown.links.map(([link]) => link)).toEqual([
+      href(9),
+      href(8),
+      href(7),
+    ]);
+    expect(shown.links[0]![1]).toContain("Run #9");
+    expect(shown.links[0]![1]).toContain("attempt 2");
+    const single = open({
+      count: 1,
+      actionsWorkflow: { ...actionsWorkflow, runs: [run(4)] },
+    });
+    expect(single.text).toContain("1 workflow run matched");
+    expect(single.links.map(([link]) => link)).toEqual([href(4)]);
+
+    for (const fields of [
+      { count: 2 },
+      { count: 0 },
+      { count: 1_001 },
+      { count: "5" },
+      { actionsWorkflow: null },
+      { actionsWorkflow: [] },
+      { actionsWorkflow: { ...actionsWorkflow, runs: [] } },
+      {
+        actionsWorkflow: {
+          ...actionsWorkflow,
+          runs: [...actionsWorkflow.runs].reverse(),
+        },
+      },
+      {
+        actionsWorkflow: {
+          ...actionsWorkflow,
+          runs: [run(9, "success"), run(8), run(7)],
+        },
+      },
+      { actionsWorkflow: { ...actionsWorkflow, workflowFile: "../x.yml" } },
+      { actionsWorkflow: { ...actionsWorkflow, url: "https://x.test" } },
+      { actionsWorkflow: { ...actionsWorkflow, kind: "githubActionsRun" } },
+      {
+        actionsRun: {
+          kind: "githubActionsRun",
+          repo: "acme/web",
+          runId: 51_288_089_270,
+          attempt: 1,
+          conclusion: "failure",
+          current: false,
+        },
+      },
+    ]) {
+      const neutral = open(fields);
+      expect([fields, neutral.label, neutral.title, neutral.heading]).toEqual([
+        fields,
+        `Watch: Deploys: ${prompt}`,
+        "Watch: Deploys",
+        "Watch: Deploys",
+      ]);
+      expect([fields, neutral.text]).toEqual([
+        fields,
+        `Watch: Deploys${prompt}`,
+      ]);
+      expect([fields, neutral.links]).toEqual([fields, []]);
     }
   });
 

@@ -45,6 +45,7 @@ import type { ClientTimelineEntry } from "@assistant/shared/runtime";
 import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
 import {
   githubActionsRunMatchRef,
+  githubActionsWorkflowMatchRef,
   githubReviewRequestMatchRef,
 } from "@assistant/shared/watches";
 import { WatchMatchLinks } from "./watches/WatchStatus.tsx";
@@ -620,6 +621,12 @@ const UserMessage = memo(function UserMessage({
     watch?.actionsRun !== undefined
       ? (githubActionsRunMatchRef(watch) ?? null)
       : undefined;
+  // Workflow facts likewise: a batch exactly as a check writes it, or a
+  // neutral Watch row (null).
+  const actionsWorkflow =
+    watch?.actionsWorkflow !== undefined
+      ? (githubActionsWorkflowMatchRef(watch) ?? null)
+      : undefined;
   const peerPromptBlock = message.blocks.find((b) => b.kind === "peerPrompt");
   const backgroundWorkPresentation =
     origin?.kind === "system" && origin.presentation?.kind === "background-work"
@@ -743,8 +750,18 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
-          {reviewRequests === null || actionsRun === null ? null : watch &&
-            actionsRun ? (
+          {reviewRequests === null ||
+          actionsRun === null ||
+          actionsWorkflow === null ? null : watch && actionsWorkflow ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {watch.count === 1
+                  ? "1 workflow run matched"
+                  : `${watch.count} workflow runs matched`}
+              </span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && actionsRun ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>Run finished</span>
               <WatchMatchLinks refs={watch} includeIssue />
@@ -947,10 +964,12 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
     if (
       (origin.reviewRequests !== undefined &&
         !githubReviewRequestMatchRef(origin)) ||
-      (origin.actionsRun !== undefined && !githubActionsRunMatchRef(origin))
+      (origin.actionsRun !== undefined && !githubActionsRunMatchRef(origin)) ||
+      (origin.actionsWorkflow !== undefined &&
+        !githubActionsWorkflowMatchRef(origin))
     )
       return `Watch: ${origin.name}`;
-    return `${origin.issue !== undefined ? "GitHub issue" : origin.actionsRun !== undefined ? "GitHub Actions run" : origin.reviewRequests !== undefined ? "GitHub review request" : origin.issueComments !== undefined ? "GitHub issue comment" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+    return `${origin.issue !== undefined ? "GitHub issue" : origin.actionsRun !== undefined ? "GitHub Actions run" : origin.actionsWorkflow !== undefined ? "GitHub Actions workflow" : origin.reviewRequests !== undefined ? "GitHub review request" : origin.issueComments !== undefined ? "GitHub issue comment" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   }
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";

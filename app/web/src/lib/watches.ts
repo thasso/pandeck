@@ -15,6 +15,8 @@ import {
 import {
   GITHUB_ACTIONS_RUN_CONCLUSIONS,
   githubActionsRunLocator,
+  GITHUB_ACTIONS_WORKFLOW_EVENTS,
+  isGithubActionsWorkflowFile,
   githubIssueWatchStartAllowed,
   parseGithubActionsRunId,
   githubWatchRepo,
@@ -34,6 +36,8 @@ import {
   watchEnded,
   type GithubActionsRunConclusion,
   type GithubActionsRunWatchCreate,
+  type GithubActionsWorkflowEvent,
+  type GithubActionsWorkflowWatchCreate,
   type GithubCiEventRef,
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
@@ -264,6 +268,11 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
     return githubActionsRunLocator(source)
       ? `Actions run ${source.runId} in ${source.repo}`
       : "Actions run with an unreadable saved locator";
+  if (source.kind === "githubActionsWorkflow")
+    return githubWatchRepo(source.repo) &&
+      isGithubActionsWorkflowFile(source.workflowFile)
+      ? `Workflow ${source.workflowFile} in ${source.repo}`
+      : "Workflow with an unreadable saved locator";
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -769,6 +778,7 @@ export function githubThreadReplyMatchRefs(
     issueComments,
     reviewRequests,
     actionsRun,
+    actionsWorkflow,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -776,6 +786,7 @@ export function githubThreadReplyMatchRefs(
     issueComments !== undefined ||
     reviewRequests !== undefined ||
     actionsRun !== undefined ||
+    actionsWorkflow !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -916,6 +927,7 @@ export function githubThreadResolutionMatchRef(
     issueComments,
     reviewRequests,
     actionsRun,
+    actionsWorkflow,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -923,6 +935,7 @@ export function githubThreadResolutionMatchRef(
     issueComments !== undefined ||
     reviewRequests !== undefined ||
     actionsRun !== undefined ||
+    actionsWorkflow !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1084,6 +1097,7 @@ const MATCH_REF_KEYS = [
   "issueComments",
   "reviewRequests",
   "actionsRun",
+  "actionsWorkflow",
 ] as const;
 
 /**
@@ -1310,6 +1324,7 @@ export function githubIssueMatchRef(
     issueComments,
     reviewRequests,
     actionsRun,
+    actionsWorkflow,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -1324,6 +1339,7 @@ export function githubIssueMatchRef(
     issueComments !== undefined ||
     reviewRequests !== undefined ||
     actionsRun !== undefined ||
+    actionsWorkflow !== undefined ||
     count !== 1 ||
     !issue ||
     typeof issue !== "object" ||
@@ -1581,4 +1597,90 @@ export function githubActionsRunWatchFields(
         "Enter the run ID as digits, like 123456789, without leading zeros.",
     };
   return { source: "githubActionsRun", frequency: "once", repo, runId };
+}
+
+/** Which completed runs count, as every workflow Watch surface names it. */
+export const GITHUB_ACTIONS_WORKFLOW_EVENT_LABEL: Record<
+  GithubActionsWorkflowEvent,
+  string
+> = {
+  failures: "Failures",
+  completed: "Every completion",
+};
+
+/** What each filter counts, as the create form explains it. */
+export const GITHUB_ACTIONS_WORKFLOW_EVENT_HELP: Record<
+  GithubActionsWorkflowEvent,
+  string
+> = {
+  failures:
+    "Counts a run that failed, timed out or couldn’t start. Cancelled and skipped runs don’t count.",
+  completed:
+    "Counts every finished run, whatever its conclusion, cancelled and skipped included.",
+};
+
+/** A filter's label, or undefined for anything else. */
+export function githubActionsWorkflowEventLabel(
+  value: unknown,
+): string | undefined {
+  return GITHUB_ACTIONS_WORKFLOW_EVENTS.includes(
+    value as GithubActionsWorkflowEvent,
+  )
+    ? GITHUB_ACTIONS_WORKFLOW_EVENT_LABEL[value as GithubActionsWorkflowEvent]
+    : undefined;
+}
+
+/**
+ * The rules every workflow Watch surface states (`docs/watches.md`): a
+ * silent setup that still follows unfinished runs, catch-up to the last
+ * checkpoint, a rerun picked up only among the newest 100 but followed
+ * deeper once seen, and the limits.
+ */
+export const GITHUB_ACTIONS_WORKFLOW_RULES =
+  "Creating the Watch prompts nothing: attempts that already finished never count, and runs among the newest 100 that are still unfinished are followed and count when they finish. GitHub is checked about every five minutes. Each check reads the newest 100 runs, and older pages for new runs back to where the last check stopped and for unfinished runs it follows, at most 1,000 runs deep; a check that can’t reach that far or prove what changed fails instead of guessing. A rerun of a run the Watch last saw finished is picked up only while that run is among the newest 100. Once the Watch follows an unfinished run, a rerun included, its latest attempt counts when it finishes, even beyond the newest 100 and even if a newer attempt replaced the one it saw. GitHub can replace attempts between checks, so the Watch may not see every attempt. A paused Watch isn’t checked; after you resume it, the next check catches up from where it stopped.";
+
+/** The workflow fields of the create form, as typed. */
+export interface GithubActionsWorkflowWatchDraft {
+  repo: string;
+  workflowFile: string;
+  event: GithubActionsWorkflowEvent;
+}
+
+/**
+ * The workflow create fields a draft gives, or the first field that can't
+ * be sent and why: exactly `owner/repo`, a link refused rather than taken
+ * apart, the workflow's file name as it is in `.github/workflows`, never a
+ * path or display name, and one of the filters. Only outer whitespace is
+ * trimmed.
+ */
+export function githubActionsWorkflowWatchFields(
+  draft: GithubActionsWorkflowWatchDraft,
+):
+  | Pick<
+      GithubActionsWorkflowWatchCreate,
+      "source" | "repo" | "workflowFile" | "event"
+    >
+  | { error: string; field: "repo" | "workflowFile" | "event" } {
+  const repo = draft.repo.trim();
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  const workflowFile = draft.workflowFile.trim();
+  if (!isGithubActionsWorkflowFile(workflowFile))
+    return {
+      field: "workflowFile",
+      error:
+        "Enter the file name from .github/workflows, like deploy.yml, without a folder or link.",
+    };
+  if (!GITHUB_ACTIONS_WORKFLOW_EVENTS.includes(draft.event))
+    return { field: "event", error: "Choose which finished runs count." };
+  return {
+    source: "githubActionsWorkflow",
+    repo,
+    workflowFile,
+    event: draft.event,
+  };
 }

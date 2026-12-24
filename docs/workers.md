@@ -6187,7 +6187,7 @@ Accepted residuals:
   then on the exact query keys and body rules of each entry; the path is
   re-encoded from its segments. An encoded `/` is refused in every segment but
   one: the label name of `issues.labelRemove`, the last of exactly seven, where
-  it is data. Its 41 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
+  it is data. Its 43 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
   `pulls.list`, `pulls.create`, `pulls.get`, `pulls.update` (exactly one of
   `base`, `body` or `state: "closed"`), `pulls.merge` (`merge-async` with
   exactly `merge_method`, a lowercase 40-hex `sha` and
@@ -6230,23 +6230,32 @@ Accepted residuals:
   changed byte, an alias, a named operation, another field or variable, or any
   other login is refused before GitHub; no other `user` root passes. An edge
   without it refuses the read as `github_not_allowed`, and only creating a Watch
-  that names a user fails as unsupported. Both entries are available to every
-  enrolled client under the existing credential rules, on the App user route or
-  as a requested PAT, with no approval of their own. No entry writes contents or
-  workflows. Page and `per_page` values are bounded per entry. The GraphQL
-  rules: a mutation passes only as the exact document Pandeck sends, shared
-  through the import-free `githubGraphqlDocuments.ts` (`MARK_READY` with exactly
-  `{id}`; `DELETE_REF` with one ref update whose `afterOid` is 40 zeros, so
-  `updateRefs` only deletes; `RESOLVE_REVIEW_THREAD` and
-  `UNRESOLVE_REVIEW_THREAD` with exactly `{threadId}`). One `node` read passes
-  the same way, before the lexer: `REVIEW_THREAD_OF` with exactly `{id}`, one
-  review thread's ownership fields, so no general `node` root reads any object
-  by its global id; `WATCH_USER` is matched the same way, so no general `user`
-  root reads a profile. Any other document goes through a lexer that skips
-  strings, block strings and comments and requires one `query` (or anonymous)
-  operation, no `mutation`, `subscription` or `fragment` definition, top-level
-  fields (aliases included) only `repository` and `viewer`, at most 64 KiB and
-  at most 64 variables.
+  that names a user fails as unsupported. Two more, read-only, are for the
+  workflow Watch (`docs/github.md`, the workflow read): `actions.workflow` (GET
+  of `actions/workflows/{file}` with no query, the file one segment of ASCII
+  letters, digits, `_`, `-` and `.` ending `.yml` or `.yaml`, no leading dot, at
+  most 91 characters before the extension, the server's own grammar) and
+  `actions.workflowRuns` (GET of `actions/workflows/{workflow_id}/runs` with a
+  canonical ID of 1 to 12 digits and exactly `per_page=100` and `page` 1-10, no
+  other filter). No catalog, run list of the repository, timing, enable or
+  dispatch route passes. An edge without them refuses the read as
+  `github_not_allowed`; Pandeck fails it as unsupported, never through another
+  route. These entries are available to every enrolled client under the existing
+  credential rules, on the App user route or as a requested PAT, with no
+  approval of their own. No entry writes contents or workflows. Page and
+  `per_page` values are bounded per entry. The GraphQL rules: a mutation passes
+  only as the exact document Pandeck sends, shared through the import-free
+  `githubGraphqlDocuments.ts` (`MARK_READY` with exactly `{id}`; `DELETE_REF`
+  with one ref update whose `afterOid` is 40 zeros, so `updateRefs` only
+  deletes; `RESOLVE_REVIEW_THREAD` and `UNRESOLVE_REVIEW_THREAD` with exactly
+  `{threadId}`). One `node` read passes the same way, before the lexer:
+  `REVIEW_THREAD_OF` with exactly `{id}`, one review thread's ownership fields,
+  so no general `node` root reads any object by its global id; `WATCH_USER` is
+  matched the same way, so no general `user` root reads a profile. Any other
+  document goes through a lexer that skips strings, block strings and comments
+  and requires one `query` (or anonymous) operation, no `mutation`,
+  `subscription` or `fragment` definition, top-level fields (aliases included)
+  only `repository` and `viewer`, at most 64 KiB and at most 64 variables.
 
   Pandeck's GitHub write tools (Task-1450, `docs/github.md`, "Write tools in
   client mode") send their proposal reads and approved writes through this
