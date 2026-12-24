@@ -9,7 +9,7 @@ import {
   observationPath,
   withRequestFraming,
 } from "./modelTraffic.ts";
-import { selfSignedIdentity } from "../gateway/x509.ts";
+import { edgeTlsFor } from "../gateway/x509.ts";
 import { createObservations, type Delivery } from "./observations.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -305,12 +305,18 @@ test("F001 (m2): withRequestFraming puts back the framing a filter took", () => 
   ]);
 });
 
+/**
+ * The recording edge's TLS, shaped as the gateway's: a server leaf for
+ * 127.0.0.1 issued by its own CA, which the relay trusts. Bun 1.4.2 refuses a
+ * self-signed leaf given as its own `ca` (docs/deployment.md).
+ */
+const RECORDING_TLS = edgeTlsFor(["127.0.0.1"], undefined);
+
 /** A TLS edge recording each request's path and raw headers. */
 async function recordingEdge() {
-  const identity = selfSignedIdentity("edge.test", "server", ["127.0.0.1"]);
   const seen: { path: string; headers: string[] }[] = [];
   const server = https.createServer(
-    { key: identity.keyPem, cert: identity.certPem },
+    { key: RECORDING_TLS.serverKeyPem, cert: RECORDING_TLS.serverCertPem },
     (req, res) => {
       seen.push({ path: req.url ?? "", headers: req.rawHeaders });
       req.resume();
@@ -318,7 +324,10 @@ async function recordingEdge() {
     },
   );
   const port = await listen(server);
-  return { seen, edge: { host: "127.0.0.1", port, ca: identity.certPem } };
+  return {
+    seen,
+    edge: { host: "127.0.0.1", port, ca: RECORDING_TLS.caCertPem },
+  };
 }
 
 test("Task-1470 D4: the relay names its bound port only on exactly /mcp, read per request, and strips a caller's copy", async () => {
@@ -340,8 +349,8 @@ test("Task-1470 D4: the relay names its bound port only on exactly /mcp, read pe
     }),
   );
   const port = await listen(server);
-  const send = (path: string) =>
-    new Promise<void>((resolve, reject) => {
+  const request = (path: string) =>
+    new Promise<{ status: number; text: string }>((resolve, reject) => {
       const req = http.request(
         `http://127.0.0.1:${port}${path}`,
         {
@@ -352,13 +361,24 @@ test("Task-1470 D4: the relay names its bound port only on exactly /mcp, read pe
           },
         },
         (res) => {
-          res.resume();
-          res.on("end", resolve);
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (text += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, text }));
         },
       );
       req.on("error", reject);
       req.end("{}");
     });
+  // Each request must reach the edge: a failed forward names its cause.
+  const send = async (path: string) => {
+    const answer = await request(path);
+    assert.equal(
+      answer.status,
+      200,
+      `${path}: the relay answered ${answer.status} ${answer.text}; its log: ${r.logs.join(" | ")}`,
+    );
+  };
   // Before the port is known nothing is added; afterwards it is, per request.
   await send("/mcp");
   bound = 4321;
