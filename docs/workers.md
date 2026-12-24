@@ -870,10 +870,13 @@ it.
     returns.
   - The internal
     [Antigravity ACP pilot](agent-harnesses.md#antigravity-acp-pilot-client)
-    uses these same methods without a lease. Only tests inject its factory. Its
-    private close command waits for native cleanup. The caller still removes the
-    channel if quiet is unconfirmed. Connection loss alone is not a quiet
-    receipt.
+    uses these same methods on the shared in-process Worker without a lease. Its
+    internal composition registers a dispatcher with no default account. Each
+    open lends a bound account factory once, on a live connection. Only
+    synthetic tests use this composition; server boot does not load it. It adds
+    no launch path or persisted account or session state. Its private close
+    command waits for native cleanup. The caller still removes the channel if
+    quiet is unconfirmed. Connection loss alone is not a quiet receipt.
   - pi's items (`piSdk/piEngineHosted.ts`): `event`, each engine event after the
     engine's own policy; `disposition`, what the engine did with a `submit` or
     `continueFailedTurn`, before pi's first event of it; and `state`, after
