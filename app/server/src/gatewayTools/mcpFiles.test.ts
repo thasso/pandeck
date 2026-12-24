@@ -62,6 +62,7 @@ import {
 import { JIRA_DOWNLOAD_TEXT } from "./jiraDownload.ts";
 import { createMcpHandler, type McpHandlerOptions } from "./mcp.ts";
 import { MCP_FILE_MAX_BYTES } from "./mcpFileResult.ts";
+import { EDGE_TOOLS } from "./tools.ts";
 
 const handlerOptions: McpHandlerOptions[] = [];
 
@@ -453,6 +454,29 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
     drive.inputSchema.properties.maxDownloadBytes!.description,
     limitText(50 * MiB, GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES),
   );
+});
+
+test("every /mcp file tool's spec equals its client default and cap, and its description and limit text carry the address advice (Task-1714 AC1, AC2, DL11)", () => {
+  const files = EDGE_TOOLS.filter((tool) => tool.file?.mcp);
+  assert.deepEqual(files.map((tool) => tool.name).sort(), [
+    "confluence_download_attachment",
+    "github_download_file",
+    "google_drive_download",
+    "jira_download_attachment",
+  ]);
+  for (const tool of files) {
+    const { defaultBytes, maxBytes, mcp } = tool.file!;
+    assert.equal(mcp!.defaultBytes, defaultBytes, tool.name);
+    assert.equal(mcp!.maxBytes, maxBytes, tool.name);
+    assert.equal(maxBytes, 100 * MiB, tool.name);
+    assertAddressAdvice(mcp!.description);
+    assert.equal(
+      mcp!.limitDescription,
+      limitText(defaultBytes, maxBytes),
+      tool.name,
+    );
+    assert.equal(tool.effect, "read", tool.name);
+  }
 });
 
 test("a /mcp call of the download reaches the host's /mcp entry and answers the file in the result", async () => {

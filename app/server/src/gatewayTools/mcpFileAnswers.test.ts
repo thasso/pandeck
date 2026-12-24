@@ -37,7 +37,13 @@ import {
 } from "./host.ts";
 import { createMcpHandler, type McpHandlerOptions } from "./mcp.ts";
 import type { WriterEvent } from "./fileBodyWriter.ts";
-import { newPlaceholder } from "./mcpFileResult.ts";
+import { MCP_FILE_MAX_BYTES, newPlaceholder } from "./mcpFileResult.ts";
+import {
+  DOWNLOAD_RELAY_TOO_OLD,
+  DOWNLOAD_UNAVAILABLE,
+  createMcpTransfers,
+} from "./mcpTransfers.ts";
+import { createUploadStore } from "./uploads.ts";
 import {
   modelConnection,
   type ModelConnection,
@@ -969,3 +975,390 @@ test("the SDK client accepts each part and its own result check passes: blob, im
     }
   }
 });
+
+// --- Task-1714: download addresses through the real adapter ------------------
+
+/** The relay identity a newer relay reports; `origin` set once listening. */
+const RELAY_CALLER = {
+  userId: "user-1",
+  binding: { path: "relay" as const, clientId: "client-1" },
+};
+
+interface DownloadServed {
+  port: number;
+  url: string;
+  transfers: ReturnType<typeof createMcpTransfers>;
+  lines: string[];
+  reads: () => number;
+}
+
+/**
+ * The host at its production inline threshold (no `mcpInlineMaxBytes`), the
+ * real download registry, the real `/mcp` handler and the address route on
+ * one loopback server. `oldRelay` drops the caller's origin, as a pre-PR1
+ * relay reports it; `noIdentity` drops the transfer identity altogether. A
+ * GET never admits a long body.
+ */
+async function serveDownloads(
+  tools: AtlassianToolDescriptor[],
+  budget: FileBudget,
+  options: { oldRelay?: boolean; noIdentity?: boolean; startMs?: number } = {},
+): Promise<DownloadServed> {
+  const lines: string[] = [];
+  const transfers = createMcpTransfers({
+    store: createUploadStore({ fileBudget: budget }).transfers,
+    admits: () => true,
+    log: (line) => lines.push(line),
+    ...(options.startMs === undefined ? {} : { startMs: options.startMs }),
+  });
+  const host = createToolHost(tools, {
+    log: (line) => lines.push(line),
+    fileBudget: budget,
+    downloads: transfers,
+  });
+  const handle = createMcpHandler(host, (line) => lines.push(line));
+  let reads = 0;
+  let origin = "";
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith("/mcp-transfer/")) {
+      transfers.handle(
+        req,
+        res,
+        {
+          listener: { path: "relay", userId: "user-1", clientId: "client-1" },
+          exposed: () => () => true,
+        },
+        {
+          admitLongBody: () => {
+            throw new Error("a GET admits no long body");
+          },
+        },
+      );
+      return;
+    }
+    handle(req, res, {
+      clientId: "client-1",
+      exposed: () => true,
+      ...(options.noIdentity
+        ? {}
+        : {
+            transferCaller: {
+              ...RELAY_CALLER,
+              origin: options.oldRelay
+                ? (undefined as unknown as string)
+                : origin,
+            },
+          }),
+      credential: () => {
+        reads += 1;
+        return Promise.resolve({ ok: true, credential: CREDENTIAL });
+      },
+    });
+  });
+  open.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  origin = `http://127.0.0.1:${port}`;
+  return {
+    port,
+    url: `${origin}/mcp`,
+    transfers,
+    lines,
+    reads: () => reads,
+  };
+}
+
+interface AddressAnswer {
+  transport: Record<string, unknown>;
+  download: {
+    method: string;
+    url: string;
+    command: string;
+    expiresInSeconds: number;
+  };
+  next: string;
+}
+
+/** The address answer's JSON, its secret and its path. */
+function addressOf(received: Received) {
+  const result = resultOf(received);
+  assert.equal(result.isError, undefined, received.body.toString("utf8"));
+  assert.equal(result.content.length, 1, "no file part");
+  const json = JSON.parse(result.content[0]!.text as string) as AddressAnswer;
+  const secret = /'(pgt_[^']+)'/.exec(json.download.command)?.[1];
+  assert.ok(secret, json.download.command);
+  return { json, secret, path: new URL(json.download.url).pathname };
+}
+
+/** One GET with the bearer secret, read in full. */
+function getOnce(
+  port: number,
+  path: string,
+  secret: string,
+): Promise<{
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+}> {
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: "GET",
+        agent: false,
+        headers: { authorization: `Bearer ${secret}` },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+/** The download fixture at 12 MiB, above the default inline threshold. */
+const addressFixture = () =>
+  mcpFixture({ maxBytes: 12 * MiB, defaultBytes: 12 * MiB });
+
+test("Task-1714 AC1 at the default threshold through the real adapter: 11534336 bytes arrive inline, 11534337 as an address whose GET serves the same bytes once; the permit is held from the flushed answer to the served GET, released once", async () => {
+  const budget = countingBudget();
+  const served = await serveDownloads([addressFixture()], budget);
+  // At the threshold: today's inline answer, no address.
+  const inline = await post(
+    served.url,
+    callOf({ id: "bin", size: MCP_FILE_MAX_BYTES }),
+  );
+  const part = resultOf(inline).content[1] as {
+    resource: { blob: string };
+  };
+  assert.deepEqual(
+    new Uint8Array(Buffer.from(part.resource.blob, "base64")),
+    fixtureBytes(MCP_FILE_MAX_BYTES),
+  );
+  assert.equal(served.transfers.addresses, 0);
+  await until(() => budget.releases === 1);
+  // One byte more: the address answer, small and with no file byte.
+  const size = MCP_FILE_MAX_BYTES + 1;
+  const received = await post(served.url, callOf({ id: "bin", size }, 2));
+  assert.ok(received.body.length < 8_192, `${received.body.length}`);
+  const { json, secret, path } = addressOf(received);
+  assert.deepEqual(json.transport, {
+    name: "fixture.bin",
+    mimeType: "application/octet-stream",
+    size,
+    sha256: sha256(fixtureBytes(size)),
+    deliveredAs: "address",
+  });
+  assert.equal(json.download.method, "GET");
+  assert.equal(json.download.expiresInSeconds, 120);
+  assert.match(path, /^\/mcp-transfer\/[0-9a-f]{32}$/);
+  assert.equal(json.download.url, `http://127.0.0.1:${served.port}${path}`);
+  assert.equal(served.transfers.addresses, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(budget.releases, 1, "held after the flushed answer");
+  assert.equal(budget.reserved, 2 * 12 * MiB + RESERVE_OVERHEAD);
+  const got = await getOnce(served.port, path, secret);
+  assert.equal(got.status, 200);
+  assert.equal(got.headers["content-type"], "application/octet-stream");
+  assert.equal(Number(got.headers["content-length"]), size);
+  assert.equal(sha256(got.body), sha256(fixtureBytes(size)));
+  assert.deepEqual(new Uint8Array(got.body), fixtureBytes(size));
+  await until(() => budget.releases === 2);
+  assert.equal(budget.reserved, 0);
+  assert.equal(served.transfers.addresses, 0);
+  const replay = await getOnce(served.port, path, secret);
+  assert.equal(replay.status, 404);
+  assert.equal(budget.releases, 2, "a replay releases nothing");
+  const id = path.slice("/mcp-transfer/".length);
+  for (const line of served.lines) {
+    assert.ok(!line.includes("pgt_"), line);
+    assert.ok(!line.includes(id), line);
+  }
+}, 30_000);
+
+test("Task-1714 AC6: while an address waits for its GET, a second file call answers FILE_BUSY with no vault read; the start window's expiry releases the permit once, the GET then finds nothing, and the next call proceeds", async () => {
+  const budget = countingBudget();
+  const served = await serveDownloads([addressFixture()], budget, {
+    startMs: 400,
+  });
+  const size = MCP_FILE_MAX_BYTES + 1;
+  const { secret, path } = addressOf(
+    await post(served.url, callOf({ id: "bin", size })),
+  );
+  const reads = served.reads();
+  const busy = resultOf(
+    await post(served.url, callOf({ id: "bin", size: 10 }, 2)),
+  );
+  assert.equal(busy.isError, true);
+  assert.equal(busy.content[0]!.text, FILE_BUSY);
+  assert.equal(served.reads(), reads, "no vault read");
+  assert.equal(budget.releases, 0);
+  await until(() => budget.releases === 1);
+  assert.equal(budget.reserved, 0);
+  assert.equal(served.transfers.addresses, 0);
+  assert.equal((await getOnce(served.port, path, secret)).status, 404);
+  const next = resultOf(
+    await post(served.url, callOf({ id: "bin", size: 10 }, 3)),
+  );
+  assert.equal(next.isError, undefined);
+  await until(() => budget.releases === 2);
+  assert.equal(budget.releases, 2, "exactly once each");
+}, 30_000);
+
+test("Task-1714 AC3/D4: through an old relay a large download is refused with the fixed text, issuing nothing and holding no permit; an inline download still answers", async () => {
+  const budget = countingBudget();
+  const served = await serveDownloads([addressFixture()], budget, {
+    oldRelay: true,
+  });
+  const refused = resultOf(
+    await post(served.url, callOf({ id: "bin", size: MCP_FILE_MAX_BYTES + 1 })),
+  );
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content[0]!.text, DOWNLOAD_RELAY_TOO_OLD);
+  assert.equal(served.transfers.addresses, 0);
+  await until(() => budget.releases === 1);
+  assert.equal(budget.reserved, 0);
+  const inline = resultOf(
+    await post(served.url, callOf({ id: "bin", size: 1000 }, 2)),
+  );
+  assert.equal(inline.isError, undefined);
+  assert.equal(inline.content.length, 2);
+  await until(() => budget.releases === 2);
+});
+
+test("Task-1714 DL7/DL4 at the default threshold through the real adapter: a caller with no transfer identity gets DOWNLOAD_UNAVAILABLE; a final text over maxResultChars burns its address unflushed; each permit is released once", async () => {
+  const size = MCP_FILE_MAX_BYTES + 1;
+  {
+    const budget = countingBudget();
+    const served = await serveDownloads([addressFixture()], budget, {
+      noIdentity: true,
+    });
+    const refused = resultOf(
+      await post(served.url, callOf({ id: "bin", size })),
+    );
+    assert.equal(refused.isError, true);
+    assert.equal(refused.content[0]!.text, DOWNLOAD_UNAVAILABLE);
+    assert.equal(served.transfers.addresses, 0);
+    await until(() => budget.releases === 1);
+    assert.equal(budget.reserved, 0);
+    assert.deepEqual(
+      served.lines.filter((line) => line.startsWith("mcp-transfer")),
+      [],
+      "nothing issued",
+    );
+  }
+  {
+    const budget = countingBudget();
+    const served = await serveDownloads(
+      [
+        mcpFixture(
+          { maxBytes: 12 * MiB, defaultBytes: 12 * MiB },
+          { maxResultChars: 200 },
+        ),
+      ],
+      budget,
+    );
+    const burned = resultOf(
+      await post(served.url, callOf({ id: "bin", size })),
+    );
+    assert.equal(burned.isError, true);
+    assert.equal(burned.content[0]!.text, "The tool's result is too large.");
+    assert.equal(served.transfers.addresses, 0);
+    await until(() => budget.releases === 1);
+    assert.equal(budget.reserved, 0);
+    assert.deepEqual(
+      served.lines.filter((line) => line.startsWith("mcp-transfer")),
+      ["mcp-transfer relay unflushed"],
+      "issued, then burned before any GET",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(budget.releases, 1, "exactly once");
+  }
+}, 30_000);
+
+/** A bytes-owning fixture above the inline threshold (see `ownedFixture`). */
+const ownedAddress = () => ownedFixture(MCP_FILE_MAX_BYTES + 1);
+
+test("Task-1714 retention, the control first: after an address expires, after an unflushed answer burns it, and after its GET is served, nothing keeps the file's bytes", async () => {
+  const control = await retentionControl();
+  assert.ok(control.retainedVisible, JSON.stringify(control));
+  assert.ok(control.clearedAfterDrop, JSON.stringify(control));
+  const size = MCP_FILE_MAX_BYTES + 1;
+  // Expiry: the address's start window ends with no GET.
+  {
+    const budget = countingBudget();
+    const { tool, owned } = ownedAddress();
+    const served = await serveDownloads([tool], budget, { startMs: 300 });
+    addressOf(await post(served.url, callOf({ id: "bin", size })));
+    await until(() => budget.releases === 1);
+    assert.equal(served.transfers.addresses, 0);
+    assert.equal(await collected(owned.target), true, "after expiry");
+  }
+  // Unflushed: the host's delivery report says the answer never left.
+  {
+    const budget = countingBudget();
+    const { tool, owned } = ownedAddress();
+    const transfers = createMcpTransfers({
+      store: createUploadStore({ fileBudget: budget }).transfers,
+      admits: () => true,
+      log: () => {},
+    });
+    const host = createToolHost([tool], {
+      log: () => {},
+      fileBudget: budget,
+      downloads: transfers,
+    });
+    const settled: (() => void)[] = [];
+    let report: ((flushed: boolean) => void) | undefined;
+    const answer = await host.mcpCall(
+      "fixture_file_read",
+      { id: "bin", size },
+      {
+        clientId: "client-1",
+        exposed: () => true,
+        credential: () => Promise.resolve({ ok: true, credential: CREDENTIAL }),
+        onSettled: (fn) => settled.push(fn),
+        onDelivered: (fn) => (report = fn),
+        transferCaller: { ...RELAY_CALLER, origin: "https://edge.test" },
+      },
+    );
+    assert.ok(answer.ok && answer.file === undefined);
+    assert.equal(transfers.addresses, 1);
+    for (const fn of settled.splice(0)) fn();
+    report?.(false);
+    assert.equal(budget.releases, 1, "burned at once");
+    assert.equal(transfers.addresses, 0);
+    assert.equal(
+      await collected(owned.target),
+      true,
+      "after an unflushed answer",
+    );
+  }
+  // Served: the GET's writer exits and its response settles.
+  {
+    const budget = countingBudget();
+    const { tool, owned } = ownedAddress();
+    const served = await serveDownloads([tool], budget);
+    const { secret, path } = addressOf(
+      await post(served.url, callOf({ id: "bin", size })),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const got = await getOnce(served.port, path, secret);
+    assert.equal(got.status, 200);
+    assert.equal(got.body.length, size);
+    await until(() => budget.releases === 1);
+    assert.equal(await collected(owned.target), true, "after a served GET");
+  }
+}, 60_000);

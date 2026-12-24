@@ -133,7 +133,7 @@ import {
   stubDriveFetch,
 } from "../test/driveUploadFetch.ts";
 import { DRIVE_UPLOAD_NOTE } from "./googleDriveUpload.ts";
-import { TRANSFER_TEXT } from "./mcpTransfers.ts";
+import { DOWNLOAD_RELAY_TOO_OLD, TRANSFER_TEXT } from "./mcpTransfers.ts";
 import { TRANSFER_UNKNOWN } from "./uploads.ts";
 
 const realFetch = globalThis.fetch;
@@ -206,6 +206,11 @@ interface Seams {
   githubPorts: Array<{ pat: boolean; coverage: boolean }>;
   transferHeld(): { uploads: number; scopes: number };
   fileBudget: { readonly reserved: number };
+  /**
+   * Drop the relay's origin from `/mcp` callers, as the listener does for a
+   * relay too old to send its port header (`clientListener.ts`).
+   */
+  oldRelay: boolean;
 }
 
 interface Edge {
@@ -258,6 +263,7 @@ async function edgeWith({
     githubPorts: [],
     transferHeld: () => inner.uploads.transfers.held,
     fileBudget,
+    oldRelay: false,
   };
   const tools: EdgeTools = {
     ...inner,
@@ -272,6 +278,14 @@ async function edgeWith({
         // a real record for this routing test. Never add a port the listener omitted.
         ...(githubPatFixture && caller.githubPat
           ? { githubPat: async () => githubPatFixture }
+          : {}),
+        ...(seams.oldRelay && caller.transferCaller
+          ? {
+              transferCaller: {
+                userId: caller.transferCaller.userId,
+                binding: caller.transferCaller.binding,
+              },
+            }
           : {}),
         // The listener's per-user `/mcp` predicate, passed through.
         exposed: (name) => caller.exposed(name),
@@ -2145,6 +2159,172 @@ test("Task-1470: an upload through the relay seals at the edge and reaches Jira 
       assert.ok(!text.includes(sentinel), `${file} holds ${sentinel}`);
   }
 });
+
+/** A download address's GET, as its command sends it. */
+function getFrom(
+  url: string,
+  secret: string,
+): Promise<{
+  status: number;
+  body: Buffer;
+  headers: http.IncomingHttpHeaders;
+}> {
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      url,
+      {
+        method: "GET",
+        agent: false,
+        headers: { authorization: `Bearer ${secret}` },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            body: Buffer.concat(chunks),
+            headers: response.headers,
+          }),
+        );
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+/**
+ * A stubbed Confluence attachment: its v2 metadata, then its bytes from the
+ * download link. Every value is fake.
+ */
+function confluenceAttachment(bytes: Buffer, title: string) {
+  onIssue = (url) => {
+    if (url.pathname.includes("/wiki/api/v2/attachments/"))
+      return Promise.resolve(
+        Response.json({
+          id: "att101",
+          title,
+          pageId: "123",
+          mediaType: "application/octet-stream",
+          fileSize: bytes.byteLength,
+          version: { number: 1 },
+          downloadLink: `/download/attachments/123/${title}?version=1&api=v2`,
+        }),
+      );
+    if (url.pathname.includes("/wiki/download/attachments/123/"))
+      return Promise.resolve(
+        new Response(new Uint8Array(bytes), {
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(bytes.byteLength),
+          },
+        }),
+      );
+    return issueAnswer(url);
+  };
+}
+
+test("Task-1714: a 12 MiB Confluence attachment through the relay answers a one-time address whose GET through the relay returns the same bytes once; an old relay is refused with the fixed text; a small one stays inline; no line, record or file holds the id or secret", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const client = await mcpClient(a1.url, tokens.a1);
+  const call = () =>
+    client.callTool({
+      name: "confluence_download_attachment",
+      arguments: { attachmentId: "att101" },
+    });
+  const released = () =>
+    vi.waitFor(() => assert.equal(e.seams.fileBudget.reserved, 0), {
+      timeout: 5_000,
+      interval: 20,
+    });
+
+  // A small attachment: today's inline answer, its bytes in the file part.
+  const small = binary(1_000, 9);
+  confluenceAttachment(small, "small.bin");
+  const inline = await call();
+  assert.notEqual(inline.isError, true, textOf(inline));
+  const parts = inline.content as {
+    type: string;
+    resource?: { blob: string };
+  }[];
+  assert.equal(parts.length, 2);
+  assert.ok(
+    Buffer.from(parts[1]!.resource!.blob, "base64").equals(small),
+    "inline bytes",
+  );
+  await released();
+
+  // 12 MiB: above the inline threshold, an address on the relay's origin.
+  const bytes = binary(12 * 1024 * 1024, 5);
+  confluenceAttachment(bytes, "big.bin");
+  const answered = await call();
+  assert.notEqual(answered.isError, true, textOf(answered));
+  assert.equal((answered.content as unknown[]).length, 1, "no file part");
+  const json = JSON.parse(textOf(answered)) as {
+    transport: Record<string, unknown>;
+    download: {
+      method: string;
+      url: string;
+      command: string;
+      expiresInSeconds: number;
+    };
+  };
+  assert.deepEqual(json.transport, {
+    name: "big.bin",
+    mimeType: "application/octet-stream",
+    size: bytes.byteLength,
+    sha256: sha256Hex(bytes),
+    deliveredAs: "address",
+  });
+  assert.equal(json.download.method, "GET");
+  assert.equal(json.download.expiresInSeconds, 120);
+  assert.match(
+    json.download.url,
+    new RegExp(`^${a1.relay.url}/mcp-transfer/[0-9a-f]{32}$`),
+  );
+  const secret = /'(pgt_[^']+)'/.exec(json.download.command)![1]!;
+  const id = json.download.url.split("/").pop()!;
+  assert.ok(e.seams.fileBudget.reserved > 0, "held until the GET");
+  const got = await getFrom(json.download.url, secret);
+  assert.equal(got.status, 200);
+  assert.equal(got.headers["content-type"], "application/octet-stream");
+  assert.equal(Number(got.headers["content-length"]), bytes.byteLength);
+  assert.equal(sha256Hex(got.body), sha256Hex(bytes));
+  assert.ok(got.body.equals(bytes), "the same bytes");
+  await released();
+  assert.equal((await getFrom(json.download.url, secret)).status, 404);
+
+  // A relay too old to name its port: refused, nothing issued or held.
+  e.seams.oldRelay = true;
+  const refused = await call();
+  assert.equal(refused.isError, true);
+  assert.equal(textOf(refused), DOWNLOAD_RELAY_TOO_OLD);
+  await released();
+  e.seams.oldRelay = false;
+
+  // Every record shows only the fixed path; nothing holds the secret or id.
+  const records = e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  const transfers = records.filter((record) =>
+    record.path.startsWith("/mcp-transfer"),
+  );
+  assert.equal(transfers.length, 2);
+  for (const record of transfers) assert.equal(record.path, "/mcp-transfer");
+  assert.ok(
+    e.lines.includes("mcp-transfer relay served"),
+    e.lines.filter((line) => line.startsWith("mcp-transfer")).join("\n"),
+  );
+  const all = [...e.lines, JSON.stringify(records)].join("\n");
+  for (const sentinel of [secret, id])
+    assert.ok(!all.includes(sentinel), `a line or record holds ${sentinel}`);
+  for (const file of [...filesUnder(e.stateDir), ...filesUnder(a1.dir)]) {
+    if (file.endsWith(".sock")) continue;
+    const text = readFileSync(file, "latin1");
+    for (const sentinel of [secret, id])
+      assert.ok(!text.includes(sentinel), `${file} holds ${sentinel}`);
+  }
+}, 60_000);
 
 test("Task-1713 M3: Drive's upload on /mcp through the relay: begin is listed only once its switch is on; a create and a replace reach Drive whole, with what fileName meant", async () => {
   const e = await edgeWith({ googleView: driveView() });

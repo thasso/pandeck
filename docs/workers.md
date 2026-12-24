@@ -4808,9 +4808,12 @@ use the typed `coder.api` client method below.
     request's body timer. Once the writer has exited and the response has
     emitted `finish` or `close`, in either order, the socket becomes done, then
     the address is deleted, its bytes dropped and the permit hold ended, exactly
-    once; until then a later request on the socket is held, not dispatched. Log
-    words add `pending`, `served`, `interrupted`, `timeout`, `expired` and
-    `unflushed`.
+    once; until then a later request on the socket is held, not dispatched. On
+    Bun 1.4.2 a request pipelined after a GET on the model port truncates the
+    GET's body ("Bun runtime differences" in `docs/deployment.md`); pipelining
+    clients are not in the delivery path. Addresses live in memory: a restart
+    drops them, and a later GET gets 404. Log words add `pending`, `served`,
+    `interrupted`, `timeout`, `expired` and `unflushed`.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.
@@ -5415,7 +5418,11 @@ use the typed `coder.api` client method below.
     response's `finish` or `close`). A plain or failure answer, the exchange's
     504 and an early close settle the output hold the same way. A `/mcp`
     download shares the one budget, so it answers the busy text above while a
-    client download or upload holds it, and holds it against them.
+    client download or upload holds it, and holds it against them. An address
+    answer keeps the permit (2E + 2 MiB, 102 MiB at the default E) and the
+    file's bytes after the fetch for up to 120 s of start window plus the GET's
+    120 s writer bound; meanwhile every other file call and upload is busy.
+    Task-1705 lifts the single permit.
 
 - **Client-mode uploads** (`gateway-client/1.3`, Task-1441 P8a;
   `gatewayTools/uploads.ts`, decoded in `gateway/clientMethods.ts`). Pandeck
@@ -6733,7 +6740,9 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   request until the answer finishes. A client gets about 10 s for headers and
   body together, a client that sends its headers fast 5 s for the body. Only an
   admitted `/mcp-transfer/` PUT lifts that timer, up to the 300 s request bound,
-  which no other request reaches. An answer sent before its request's body ended
+  which no other request reaches. A `/mcp-transfer/` download GET is body-less
+  and never lifts it: its response is bounded by the writer's 120 s and the 10 s
+  socket inactivity (Task-1714). An answer sent before its request's body ended
   carries `Connection: close`, and the socket is destroyed when the answer
   finishes unless the body has ended; `/mcp` and `/mcp-transfer/` keep their 1 s
   grace, so a 413 stays readable. `/api/integrations/atlassian/set` takes 4 KiB

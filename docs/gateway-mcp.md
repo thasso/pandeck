@@ -219,7 +219,8 @@ All four examples use the server name `pandeck-gateway`, port 8795 and
 Every example also raises the harness's time limit to 300 s. The gateway answers
 each call in one JSON response, after the tool has finished, and allows a call
 up to 155 s (`confluence_download_attachment` and `jira_download_attachment` may
-take 150 s); a file answer then has up to 120 s more to arrive. Most tools
+take 150 s); a file answer then has up to 120 s more to arrive (a large file's
+download command has its own 120 s, [below](#download-large-files)). Most tools
 finish in seconds, but a client with a 60 s limit would cut off the slow ones.
 
 #### Claude Code
@@ -455,3 +456,47 @@ gateway must not log the `Authorization` header.
 | "The gateway is already transferring a file …"                                   | The gateway moves one file at a time, and another upload or download is under way.      | Retry when it finishes, or after the other upload expires (at most 10 minutes). |
 | "The files named do not match the upload …"                                      | The write left out a `sourceUploadRef` or changed a file's name, size or SHA-256.       | Start again with `gateway_upload_begin`; the upload was discarded.              |
 | A write that uploaded files timed out or was interrupted                         | Interrupting does not stop the write on the gateway.                                    | Wait 150 seconds before reading the target or retrying.                         |
+
+## Download large files
+
+`jira_download_attachment`, `confluence_download_attachment`,
+`github_download_file` and `google_drive_download` have the same limits on
+`/mcp` as in Pandeck: 50 MiB by default (GitHub 25 MiB), at most 100 MiB. A file
+of at most 11,534,336 bytes comes back inside the result, as before. A larger
+one comes back as a one-time download command, over either way of connecting:
+
+1. The answer's JSON holds the tool's usual metadata, `transport` with the
+   file's name, type, size and SHA-256, and a `download.command`:
+
+   ```sh
+   printf 'Authorization: Bearer %s\n' '<secret>' | curl -q -fsS --max-redirs 0 -H @- -o <output file> '<url>'
+   ```
+
+2. The agent replaces `<output file>` with the path to save to and runs the
+   command on its own, within 120 seconds of the answer. The address sends the
+   file once.
+3. The agent checks that the saved file's SHA-256 equals `transport.sha256`.
+
+The transfer itself must finish within 120 seconds of starting. The gateway cuts
+a slower or stalled one, and the address is then used up: call the tool again.
+
+**One file at a time.** The gateway keeps a large file in memory from the tool's
+answer until its download finishes or its address expires, about four minutes at
+most. Meanwhile other downloads and uploads answer "The gateway is already
+transferring a file …".
+
+**Approve each command on its own**, as for uploads: decline a broad rule such
+as `printf *`. The download tools stay marked read-only; running the command is
+the agent's own shell action, under the harness's approval. The secret appears
+where an upload's does (the agent's transcript and its own shell's argv, at most
+120 seconds and one use), never in `curl`'s argv, the URL or gateway logs. A
+direct connection's address is bearer-only.
+
+| What you see                                                                                             | Cause                                                                        | Fix                                                                                         |
+| -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| "This download address is not valid, already used or expired …"                                          | The 120 seconds passed, the address was used, or the secret is wrong.        | Call the download tool again.                                                               |
+| `curl` fails part-way, or the saved file's SHA-256 differs                                               | The transfer was interrupted, or cut at 120 seconds; the address is used up. | Call the download tool again and run the new command on its own.                            |
+| "This tool is turned off for /mcp on the gateway page; nothing was sent."                                | The tool was switched off after it answered.                                 | Switch it back on and call it again.                                                        |
+| "Downloading a file over 11534336 bytes through this relay needs a newer relay; nothing was downloaded." | The machine's relay is older than the gateway.                               | Update the relay ([deployment.md](deployment.md#gateway-client-units)).                     |
+| "Files over 11534336 bytes cannot be downloaded on this connection; nothing was downloaded."             | The connection gives the gateway no address to answer with.                  | Connect through an up-to-date relay or directly ([above](#direct-connection-with-sign-in)). |
+| "The gateway is already transferring a file …"                                                           | Another download or upload holds the gateway's one transfer.                 | Retry when it finishes, or after its address expires.                                       |

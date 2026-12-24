@@ -220,11 +220,14 @@ arguments.
 core with the edge too (`app/server/src/confluenceDownload.ts`, Task-1441). The
 edge's tool (`gatewayTools/confluenceDownload.ts`) answers fixed texts and the
 file's bytes, one transfer at a time per edge: `docs/workers.md` "File answers".
-On `/mcp` (Task-1441 P7b) it returns the file inside the result, at most
-11,534,336 bytes: a small UTF-8 text file as text, a small PNG, JPEG, GIF or
-WebP image as an image, and any other file as a saved file, after a JSON part
-with the attachment's metadata and the file's name, type, size and SHA-256
-(`docs/workers.md` "`/mcp` file results").
+On `/mcp` it has the client default and cap (50 MiB and 100 MiB, Task-1714). It
+returns a file of at most 11,534,336 bytes inside the result (Task-1441 P7b): a
+small UTF-8 text file as text, a small PNG, JPEG, GIF or WebP image as an image,
+and any other file as a saved file, after a JSON part with the attachment's
+metadata and the file's name, type, size and SHA-256. A larger file comes back
+as that JSON with `transport` and a one-time download command instead
+(`docs/workers.md` "`/mcp` file results";
+[gateway-mcp.md](gateway-mcp.md#download-large-files)).
 
 `confluence_mutate_page`'s prepare and apply live beside `tools/confluence/` in
 modules the local tool and the edge share: `confluenceMutate.ts` (schema,
