@@ -610,6 +610,43 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
       gql(WATCH_USER, { login }),
     ],
   ),
+  // Workflow Watches: one workflow by its file name, as
+  // `githubActionsWorkflow` sends it, and its run pages by the numeric
+  // workflow ID, exactly 100 rows a page, pages 1 to 10, as
+  // `githubActionsWorkflowRunsPage` sends them.
+  ...[
+    "deploy.yml",
+    "ci.yaml",
+    "_build-and-test.v2.yml",
+    "-x.yml",
+    "0.yaml",
+    `${"a".repeat(91)}.yaml`,
+  ].map((file): [string, Request] => [
+    "actions.workflow",
+    { method: "GET", path: `${repo}/actions/workflows/${file}` },
+  ]),
+  ...(
+    [
+      ["1", "1"],
+      ["3160", "2"],
+      ["999999999999", "10"],
+    ] as const
+  ).map(([id, page]): [string, Request] => [
+    "actions.workflowRuns",
+    {
+      method: "GET",
+      path: `${repo}/actions/workflows/${id}/runs`,
+      query: { per_page: "100", page },
+    },
+  ]),
+  [
+    "actions.workflowRuns",
+    {
+      method: "GET",
+      path: `${repo}/actions/workflows/7/runs`,
+      query: { page: "5", per_page: "100" },
+    },
+  ],
   // Issue Watches: one issue's state is an ordinary repository read, as
   // `githubIssueState` sends it; no new id.
   ...[1, 26_242, 2_147_483_647].map((number): [string, Request] => [
@@ -663,15 +700,17 @@ test("every allowlist entry accepts what gitHosting sends, and every id is cover
     [...new Set(ACCEPTED.map(([id]) => id))].sort(),
     [...GITHUB_API_IDS].sort(),
   );
-  // PR5's 22, Task-1450's 17, the reply Watch's one and the comment
-  // Watch's one, in that order.
-  assert.equal(GITHUB_API_IDS.length, 41);
-  assert.equal(new Set(GITHUB_API_IDS).size, 41);
+  // PR5's 22, Task-1450's 17, the reply Watch's one, the comment Watch's
+  // one and the workflow Watch's two, in that order.
+  assert.equal(GITHUB_API_IDS.length, 43);
+  assert.equal(new Set(GITHUB_API_IDS).size, 43);
   assert.equal(GITHUB_API_IDS[22], "user.get");
   assert.equal(GITHUB_API_IDS[38], "graphql.unresolveThread");
   assert.deepEqual(GITHUB_API_IDS.slice(39), [
     "pulls.reviewComments",
     "graphql.watchUser",
+    "actions.workflow",
+    "actions.workflowRuns",
   ]);
 });
 
@@ -1485,6 +1524,82 @@ const NEAR_MISSES: [string, Request][] = [
       path: `${repo}/actions/workflows/1/dispatches`,
       body: { ref: "main" },
     },
+  ],
+  // Workflow Watches: only one file by name and its numbered run pages.
+  ...[
+    ["the catalog", "actions/workflows"],
+    ["a numeric workflow", "actions/workflows/3160"],
+    ["a path", "actions/workflows/.github%2Fworkflows%2Fdeploy.yml"],
+    ["a slash in the file", "actions/workflows/a%2Fdeploy.yml"],
+    ["a dot file", "actions/workflows/.deploy.yml"],
+    ["no extension", "actions/workflows/deploy"],
+    ["another extension", "actions/workflows/deploy.json"],
+    ["an upper-case extension", "actions/workflows/deploy.YML"],
+    ["a space", "actions/workflows/de%20ploy.yml"],
+    ["non-ASCII", "actions/workflows/d%C3%A9ploy.yml"],
+    ["a 99-character file", `actions/workflows/${"a".repeat(91)}.yml.yml`],
+    ["a file's runs", "actions/workflows/deploy.yml/runs"],
+    ["a file's timing", "actions/workflows/deploy.yml/timing"],
+    ["a workflow's timing", "actions/workflows/3160/timing"],
+    ["a run list by workflow 0", "actions/workflows/0/runs"],
+    ["a leading zero", "actions/workflows/03160/runs"],
+    ["a 13-digit workflow", "actions/workflows/1000000000000/runs"],
+    ["a run list past the workflow", "actions/workflows/1/runs/1"],
+    ["the repository's run list", "actions/runs"],
+  ].map(([name, path]): [string, Request] => [
+    `workflow: ${name}`,
+    {
+      method: "GET",
+      path: `${repo}/${path}`,
+      ...(path!.endsWith("/runs")
+        ? { query: { per_page: "100", page: "1" } }
+        : {}),
+    },
+  ]),
+  [
+    "a workflow file with a query",
+    {
+      method: "GET",
+      path: `${repo}/actions/workflows/deploy.yml`,
+      query: { ref: "main" },
+    },
+  ],
+  ...[
+    {},
+    { per_page: "100" },
+    { page: "1" },
+    { per_page: "100", page: "0" },
+    { per_page: "100", page: "11" },
+    { per_page: "100", page: "01" },
+    { per_page: "99", page: "1" },
+    { per_page: "1", page: "1" },
+    { per_page: "100", page: "1", status: "completed" },
+    { per_page: "100", page: "1", branch: "main" },
+    { per_page: "100", page: "1", exclude_pull_requests: "true" },
+  ].map((query): [string, Request] => [
+    `workflow runs with ${JSON.stringify(query)}`,
+    { method: "GET", path: `${repo}/actions/workflows/1/runs`, query },
+  ]),
+  ...(["POST", "PUT", "PATCH", "DELETE"] as const).flatMap(
+    (method): [string, Request][] => [
+      [
+        `${method} a workflow file`,
+        { method, path: `${repo}/actions/workflows/deploy.yml`, body: {} },
+      ],
+      [
+        `${method} workflow runs`,
+        {
+          method,
+          path: `${repo}/actions/workflows/1/runs`,
+          query: { per_page: "100", page: "1" },
+          body: {},
+        },
+      ],
+    ],
+  ),
+  [
+    "enable a workflow",
+    { method: "PUT", path: `${repo}/actions/workflows/deploy.yml/enable` },
   ],
   // AC7: no contents write.
   [

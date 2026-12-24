@@ -760,8 +760,10 @@ const NEW_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
 
 /**
  * One real request per id added after Task-1450, as Pandeck sends it: the
- * reply Watch's review comment pages (`githubPullRequestReviewComments`) and
- * the comment Watch's username read (`githubUserAccountId`).
+ * reply Watch's review comment pages (`githubPullRequestReviewComments`),
+ * the comment Watch's username read (`githubUserAccountId`) and the workflow
+ * Watch's file read and run page (`githubActionsWorkflow`,
+ * `githubActionsWorkflowRunsPage`).
  */
 const LATER_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
   [
@@ -772,6 +774,17 @@ const LATER_ID_REQUESTS: ReadonlyArray<[string, GithubApiRequest]> = [
     }),
   ],
   ["graphql.watchUser", graphql(WATCH_USER, { login: "ada" })],
+  [
+    "actions.workflow",
+    request("GET", "/repos/acme/web/actions/workflows/ci.yml"),
+  ],
+  [
+    "actions.workflowRuns",
+    request("GET", "/repos/acme/web/actions/workflows/3160/runs", {
+      per_page: "100",
+      page: "1",
+    }),
+  ],
 ];
 
 test("the frozen table is the 22 ids before Task-1450, in the live table's order", () => {

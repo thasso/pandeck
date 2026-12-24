@@ -79,12 +79,27 @@
  * answered only by that run in that repository and, with pins, only by that
  * exact run and repository node. Nothing is shared or kept; grouping
  * consumers of one run is the caller's.
+ *
+ * A GitHub Actions workflow and its runs (`actionsWorkflow`) are REST core
+ * reads under the same rules: the workflow by its file name, then its run
+ * pages by the proven numeric workflow ID, one at a time and only while the
+ * caller asks for the next, each guarded at its send (and busy retry) with
+ * the core budget and the caller's demand for that page, checked against
+ * the proven login and proven whole before the next leaves. Without pins
+ * the repository's IDs are read first (`repo.get`); with pins every run
+ * must name them, and an empty first page is proven by that repository read
+ * instead. The workflow must stay the pinned one. Each proven prefix is
+ * handed to the caller as it grows, so a deeper page's failure never takes
+ * back a shorter one. A gateway too old for the workflow routes fails as
+ * `unsupported`. Nothing is shared or kept between calls; grouping
+ * consumers of one workflow, and judging prefixes, is the caller's.
  */
 import {
   GITHUB_API_BASE,
   GithubAccountUnproven,
   GithubHttpError,
   GithubPrincipalChanged,
+  GithubResponseTooLarge,
   githubAnswerIsFrom,
   githubGraphqlRateLimit,
   githubRateLimit,
@@ -93,6 +108,8 @@ import {
 } from "../githubClient.ts";
 import {
   githubActionsRun,
+  githubActionsWorkflow,
+  githubActionsWorkflowRunsPage,
   githubCommitCiEvidence,
   githubIssueComments,
   githubIssueState,
@@ -106,6 +123,7 @@ import {
   githubReviewThreadResolved,
   githubTeamMembership,
   githubUserAccountId,
+  githubWorkflowRepository,
 } from "../gitHosting.ts";
 import {
   GithubActionsRunRefusal,
@@ -115,6 +133,15 @@ import {
   type GithubActionsRunEvidence,
   type GithubActionsRunPins,
 } from "../githubActionsRunEvidence.ts";
+import {
+  GithubWorkflowRefusal,
+  GITHUB_WORKFLOW_MAX_PAGES,
+  extendGithubWorkflowRunPrefix,
+  isGithubWorkflowFile,
+  isGithubWorkflowPins,
+  type GithubWorkflowPins,
+  type GithubWorkflowRunPrefix,
+} from "../githubActionsWorkflowEvidence.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
 import {
   GithubIssueRefusal,
@@ -295,6 +322,18 @@ const MESSAGES = {
     "GitHub couldn't find the workflow run, or it isn't visible to the connected account.",
   runReplaced:
     "This run ID no longer names the workflow run the Watch was created for. Create a new Watch.",
+  invalidWorkflow:
+    "The GitHub workflow file isn't valid. Use its file name in .github/workflows, such as deploy.yml.",
+  workflowEvidence:
+    "GitHub returned an incomplete or inconsistent answer for this workflow or its runs.",
+  workflowNotFound:
+    "GitHub couldn't find this workflow file in the repository, or it isn't visible to the connected account.",
+  workflowReplaced:
+    "This workflow file no longer names the workflow the Watch was created for. Create a new Watch.",
+  workflowGap:
+    "GitHub's run list no longer connects to where this Watch left off: a run it last saw or was following is missing. The Watch kept its place. If this persists, create a new Watch.",
+  workflowLimit:
+    "This workflow had more runs since the last check than a Watch can catch up on (at most 1,000). The Watch kept its place. If this persists, create a new Watch.",
   unsupported:
     "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
@@ -581,6 +620,75 @@ interface WatchGithub {
     pins?: GithubActionsRunPins,
     options?: WatchGithubReadOptions,
   ): Promise<GithubActionsRunEvidence>;
+  /**
+   * One GitHub Actions workflow of this repository by its file name
+   * (`isGithubWorkflowFile`) and a prefix of its runs, newest first. Without
+   * `pins`, first the repository's IDs (`githubWorkflowRepository`, the
+   * existing `repo.get`), then the workflow (`githubActionsWorkflow`), then
+   * run page 1; with `pins` (`isGithubWorkflowPins`), the workflow, which
+   * must be that pinned workflow (`workflowReplaced` otherwise), then page
+   * 1, whose every run must name the pinned repository (`repository`
+   * otherwise) and which, when empty, is proven by the repository read
+   * instead. With `pins` and `options.proveRepository`, the repository is
+   * read first as without pins and must be the pinned one (`repository`
+   * otherwise) before the workflow is read: setup that stores a baseline
+   * proves account, repository, workflow and page 1 in that order. After each proven page `options.more` gets the scan so far and
+   * decides whether page `n + 1` is read; none is past the list's end or
+   * page ten, though `more` still hears of that last prefix. A malformed file or pins is `invalidWorkflow` before any send.
+   * Each read is refused before any send once the batch is not current or
+   * `options.demand` throws, and guarded at each send (and busy retry) with
+   * the core budget and `demand`. A file GitHub does not show fails as
+   * `workflowNotFound`, a repository as `repositoryEvidence`; any answer
+   * that does not prove its part, an oversize or torn page included, as
+   * `workflowEvidence` (`repositoryEvidence` for the repository read); an
+   * edge without the routes as `unsupported`. Never retargets anything; a
+   * fresh copy, never shown as is; current when it resolves, assert again
+   * synchronously before any effect.
+   */
+  actionsWorkflow(
+    file: string,
+    pins: GithubWorkflowPins | undefined,
+    options?: WatchGithubWorkflowOptions,
+  ): Promise<WatchGithubWorkflowScan>;
+}
+
+/**
+ * A workflow and the prefix of its runs one scan proved: the pins it was
+ * proven against (the caller's, or the repository and workflow IDs it read
+ * first) and every run of pages 1 to `prefix.pages`.
+ */
+export interface WatchGithubWorkflowScan {
+  pins: GithubWorkflowPins;
+  prefix: GithubWorkflowRunPrefix;
+}
+
+/** How one workflow scan is guarded and how deep it reads. */
+interface WatchGithubWorkflowOptions {
+  /**
+   * Runs synchronously before the scan, before each read and right before
+   * each read actually leaves (after a gateway queue wait, before every
+   * busy retry), after the currency check and before `beforeDispatch`,
+   * told the run page that read is (undefined for the repository and
+   * workflow reads). A throw leaves that read and every later one unsent
+   * and reaches the caller unchanged: the place to stop once no Watch still
+   * needs the scan, or that page.
+   */
+  demand?: (page: number | undefined) => void;
+  /**
+   * Gets the scan so far, a fresh copy, synchronously after each run page
+   * is proven whole, together with every earlier page, and the batch is
+   * still current; returns whether page `n + 1` is wanted. Whatever later
+   * pages bring, their failure included, this prefix was proven. A throw
+   * leaves every later page unsent and reaches the caller unchanged.
+   * Without it, page 1 alone is read.
+   */
+  more?: (scan: WatchGithubWorkflowScan) => boolean;
+  /**
+   * With pins, read the repository first and require the pinned one
+   * before any dependent read, as a scan without pins does. Polling leaves
+   * it unset: its pins were proven at setup and page 1 names them.
+   */
+  proveRepository?: boolean;
 }
 
 /** How one issue comment list is guarded and what it reports on the way. */
@@ -785,7 +893,9 @@ type WatchGithubRead =
   | "repository"
   | "reviewRequests"
   | "teams"
-  | "run";
+  | "run"
+  | "workflowRepository"
+  | "workflow";
 
 /** The GraphQL reads; every other read is REST core. */
 const isGraphqlRead = (what: WatchGithubRead): boolean =>
@@ -815,6 +925,20 @@ function classify(
         : err.kind === "locator"
           ? "invalidRun"
           : "runEvidence",
+    );
+  if (err instanceof GithubWorkflowRefusal)
+    return new WatchGithubError(
+      err.kind === "account"
+        ? "account"
+        : err.kind === "locator"
+          ? "invalidWorkflow"
+          : err.kind === "repository"
+            ? "repository"
+            : err.kind === "replaced"
+              ? "workflowReplaced"
+              : what === "workflowRepository"
+                ? "repositoryEvidence"
+                : "workflowEvidence",
     );
   if (err instanceof GithubCiRefusal)
     return new WatchGithubError(
@@ -937,10 +1061,21 @@ function classify(
   // discussion or workflow run read is answered the same way, never by
   // another route.
   if (
-    (what === "comments" || what === "run" || graphql) &&
+    (what === "comments" ||
+      what === "run" ||
+      what === "workflow" ||
+      what === "workflowRepository" ||
+      graphql) &&
     isGithubGatewayNotAllowed(err)
   )
     return new WatchGithubError("unsupported");
+  if (
+    (what === "workflow" || what === "workflowRepository") &&
+    (err instanceof SyntaxError || err instanceof GithubResponseTooLarge)
+  )
+    return new WatchGithubError(
+      what === "workflow" ? "workflowEvidence" : "repositoryEvidence",
+    );
   if (err instanceof SyntaxError)
     return new WatchGithubError(
       what === "pull" || what === "reviews" || what === "comments"
@@ -988,6 +1123,10 @@ function classify(
       return new WatchGithubError("notFound");
     if (err.status === 404 && what === "run")
       return new WatchGithubError("runNotFound");
+    if (err.status === 404 && what === "workflow")
+      return new WatchGithubError("workflowNotFound");
+    if (err.status === 404 && what === "workflowRepository")
+      return new WatchGithubError("repositoryEvidence");
     // GitHub answers an unknown commit with 422 ("No commit found").
     if ((err.status === 404 || err.status === 422) && what === "checks")
       return new WatchGithubError("commitNotFound");
@@ -1333,7 +1472,9 @@ export function watchGithubBatch(
           | "user"
           | "issueComments"
           | "repository"
-          | "reviewRequests",
+          | "reviewRequests"
+          | "workflowRepository"
+          | "workflow",
         read: (guard: () => void) => Promise<T>,
         demand: (() => void) | undefined,
         own?: (error: unknown) => boolean,
@@ -1787,6 +1928,97 @@ export function watchGithubBatch(
           if (pins !== undefined && !isSameGithubActionsRun(run, pins))
             throw new WatchGithubError("runReplaced");
           return { ...run };
+        },
+        async actionsWorkflow(file, pins, scanOptions = {}) {
+          if (
+            !isGithubWorkflowFile(file) ||
+            (pins !== undefined && !isGithubWorkflowPins(pins))
+          )
+            throw new WatchGithubError("invalidWorkflow");
+          const { demand, more, proveRepository } = scanOptions;
+          const locator = { owner, repo, file };
+          const pageDemand = (page: number | undefined) =>
+            demand && (() => demand(page));
+          const repository = () =>
+            guardedRead(
+              "workflowRepository",
+              (guard) =>
+                githubWorkflowRepository(
+                  pinned,
+                  { owner, repo },
+                  threadReadOptions(guard),
+                ),
+              pageDemand(undefined),
+            );
+          const proven =
+            pins === undefined || proveRepository
+              ? await repository()
+              : undefined;
+          if (
+            pins !== undefined &&
+            proven !== undefined &&
+            (proven.repositoryId !== pins.repositoryId ||
+              proven.repositoryNodeId !== pins.repositoryNodeId)
+          )
+            throw new WatchGithubError("repository");
+          const workflow = await guardedRead(
+            "workflow",
+            (guard) =>
+              githubActionsWorkflow(pinned, locator, threadReadOptions(guard)),
+            pageDemand(undefined),
+          );
+          if (
+            pins !== undefined &&
+            (workflow.workflowId !== pins.workflowId ||
+              workflow.workflowNodeId !== pins.workflowNodeId)
+          )
+            throw new WatchGithubError("workflowReplaced");
+          const scanPins: GithubWorkflowPins = pins
+            ? { ...pins }
+            : { ...proven!, ...workflow };
+          let prefix: GithubWorkflowRunPrefix | undefined;
+          for (let page = 1; ; page++) {
+            const before = prefix;
+            prefix = await guardedRead(
+              "workflow",
+              async (guard) =>
+                extendGithubWorkflowRunPrefix(
+                  before,
+                  await githubActionsWorkflowRunsPage(
+                    pinned,
+                    locator,
+                    scanPins,
+                    page,
+                    threadReadOptions(guard),
+                  ),
+                ),
+              pageDemand(page),
+            );
+            // An empty list names no repository: prove the pins apart.
+            if (
+              page === 1 &&
+              prefix.runs.length === 0 &&
+              proven === undefined
+            ) {
+              const again = await repository();
+              if (
+                again.repositoryId !== scanPins.repositoryId ||
+                again.repositoryNodeId !== scanPins.repositoryNodeId
+              )
+                throw new WatchGithubError("repository");
+            }
+            const scan = (): WatchGithubWorkflowScan => ({
+              pins: { ...scanPins },
+              prefix: {
+                ...prefix!,
+                runs: prefix!.runs.map((run) => ({ ...run })),
+              },
+            });
+            // The caller hears of every proven prefix, the last included.
+            const wanted = more?.(scan()) ?? false;
+            if (!wanted || prefix.end || page >= GITHUB_WORKFLOW_MAX_PAGES)
+              return scan();
+          }
         },
       };
     },
