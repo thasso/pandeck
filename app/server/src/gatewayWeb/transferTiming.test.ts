@@ -21,8 +21,21 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { afterEach, beforeAll, test, vi } from "vitest";
 import { edgeTlsFor } from "../gateway/x509.ts";
-import { createEdgeTools } from "../gatewayTools/index.ts";
-import { heldByTransfer } from "../gatewayTools/mcpTransfers.ts";
+import { encodeAtlassianCredential } from "../gatewayTools/atlassian.ts";
+import type { McpFileSpec } from "../gatewayTools/descriptor.ts";
+import {
+  fixtureBytes,
+  fixtureFileTool,
+} from "../gatewayTools/fileFixtureTool.ts";
+import { createFileBudget, createToolHost } from "../gatewayTools/host.ts";
+import { createEdgeTools, type EdgeToolSet } from "../gatewayTools/index.ts";
+import { createMcpHandler } from "../gatewayTools/mcp.ts";
+import {
+  closeRefusedTransfer,
+  createMcpTransfers,
+  heldByTransfer,
+} from "../gatewayTools/mcpTransfers.ts";
+import { createUploadStore } from "../gatewayTools/uploads.ts";
 import {
   assertClosingExpectationRefusal,
   assertTransferExpectationGuard,
@@ -78,13 +91,24 @@ const sha = (bytes: Uint8Array) =>
  */
 async function startPage(
   bounds: typeof SHORT | "default" = SHORT,
-  options: { live?: () => boolean } = {},
+  options: {
+    live?: () => boolean;
+    /** Tools composed in the test (Task-1714), else the real edge tools. */
+    tools?: (log: (line: string) => void) => PageTools;
+    exposed?: ReadonlySet<string>;
+    /** The fixture credential, for a file tool behind `/mcp`. */
+    credential?: string;
+    idleMs?: number;
+  } = {},
 ) {
   const lines: string[] = [];
-  const tools = createEdgeTools({ log: (line) => lines.push(line) });
+  const log = (line: string) => lines.push(line);
+  const tools: PageTools = options.tools?.(log) ?? createEdgeTools({ log });
   let served = 0;
   let transferred = 0;
-  const exposed = (name: string) => EXPOSED.has(name);
+  let admitted = 0;
+  const exposedNames = options.exposed ?? EXPOSED;
+  const exposed = (name: string) => exposedNames.has(name);
   const port: GatewayWebMcp = {
     scopes: () => [],
     create: () => "limit_reached",
@@ -105,7 +129,12 @@ async function startPage(
           origin: PUBLIC_ORIGIN,
         },
         exposed,
-        credential: () => Promise.resolve({ ok: false, absent: true }),
+        credential: () =>
+          Promise.resolve(
+            options.credential === undefined
+              ? { ok: false, absent: true }
+              : { ok: true, credential: options.credential },
+          ),
       });
     },
     transfer: (req, res, timing) => {
@@ -122,7 +151,12 @@ async function startPage(
               ? exposed
               : undefined,
         },
-        timing,
+        {
+          admitLongBody: () => {
+            admitted += 1;
+            timing.admitLongBody();
+          },
+        },
       );
     },
     heldByTransfer: (req) => tools.heldByTransfer(req),
@@ -157,7 +191,7 @@ async function startPage(
     mcp: port,
     log: (line) => lines.push(line),
     oidcTestOptions: { allowInsecureRequests: true },
-    testIdleMs: { idle: IDLE_MS, integration: 30_000 },
+    testIdleMs: { idle: options.idleMs ?? IDLE_MS, integration: 30_000 },
     ...(bounds === "default" ? {} : { testRequestMs: bounds }),
   });
   open.push(web);
@@ -166,8 +200,16 @@ async function startPage(
     lines,
     served: () => served,
     transferred: () => transferred,
+    /** `admitLongBody` calls: an admitted upload's, never a GET's. */
+    admitted: () => admitted,
   };
 }
+
+/** What the page's port needs of the edge tools. */
+type PageTools = Pick<
+  EdgeToolSet,
+  "handleMcp" | "handleTransfer" | "heldByTransfer" | "closeRefusedTransfer"
+>;
 
 /** One raw TLS connection: what it received, and when it closed. */
 interface Raw {
@@ -712,3 +754,413 @@ test("the default body bound cuts a slow body after about 5 s", async () => {
     clearInterval(drip);
   }
 }, 15_000);
+
+// --- Task-1714: download GETs on the real page listener ---------------------
+
+const DOWNLOAD_SIZE = 20 * 1024 * 1024;
+/** The fixture's `/mcp` form, its limits above the 20 MiB answer. */
+const DOWNLOAD_MCP: McpFileSpec = {
+  description: "A test-only file tool on /mcp.",
+  limitDescription: "Largest file.",
+  defaultBytes: 32 * 1024 * 1024,
+  maxBytes: 32 * 1024 * 1024,
+  project: (json) => ({
+    status: (json as { status?: unknown }).status ?? null,
+  }),
+  uri: () => "pandeck-gateway://fixture/F0FIXTURE",
+};
+const DOWNLOAD_EXPOSED = new Set(["fixture_file_read"]);
+const FIXTURE_CREDENTIAL = encodeAtlassianCredential({
+  site: "example.atlassian.net",
+  email: "a@x.test",
+  token: "fake-1",
+});
+
+/**
+ * The page with the fixture file tool behind a host and the download
+ * registry composed here, at the production inline threshold, over one
+ * counting permit (no production extra-tools option).
+ */
+async function startDownloadPage(
+  bounds: typeof SHORT | "default" = SHORT,
+  idleMs = IDLE_MS,
+  /** A passive look at each transfer request before it is handled (F005). */
+  observe?: (req: IncomingMessage, res: ServerResponse) => void,
+) {
+  const inner = createFileBudget();
+  const budget = {
+    releases: 0,
+    reserve(bytes: number) {
+      const release = inner.reserve(bytes);
+      return release
+        ? () => {
+            budget.releases += 1;
+            release();
+          }
+        : undefined;
+    },
+    get reserved() {
+      return inner.reserved;
+    },
+  };
+  const parts: {
+    host?: ReturnType<typeof createToolHost>;
+    transfers?: ReturnType<typeof createMcpTransfers>;
+  } = {};
+  const page = await startPage(bounds, {
+    exposed: DOWNLOAD_EXPOSED,
+    credential: FIXTURE_CREDENTIAL,
+    idleMs,
+    tools: (log) => {
+      const transfers = createMcpTransfers({
+        store: createUploadStore({ fileBudget: budget }).transfers,
+        admits: () => true,
+        log,
+      });
+      const host = createToolHost(
+        [
+          fixtureFileTool({
+            file: {
+              limitParam: "maxDownloadBytes",
+              defaultBytes: DOWNLOAD_MCP.defaultBytes,
+              maxBytes: DOWNLOAD_MCP.maxBytes,
+              mcp: DOWNLOAD_MCP,
+            },
+          }),
+        ],
+        { log, fileBudget: budget, downloads: transfers },
+      );
+      parts.host = host;
+      parts.transfers = transfers;
+      return {
+        handleMcp: createMcpHandler(host, log),
+        handleTransfer: (req, res, route, timing) => {
+          observe?.(req, res);
+          return transfers.handle(req, res, route, timing);
+        },
+        heldByTransfer,
+        closeRefusedTransfer,
+      };
+    },
+  });
+  return { ...page, budget, host: parts.host!, transfers: parts.transfers! };
+}
+
+/** A `tools/call` of the fixture over the page's `/mcp`: its address. */
+async function offerOverPage(port: number, size = DOWNLOAD_SIZE) {
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "fixture_file_read", arguments: { id: "bin", size } },
+  });
+  const raw = await connect(port);
+  raw.socket.write(
+    head([
+      "POST /mcp HTTP/1.1",
+      "Host: gateway.test",
+      `Authorization: Bearer ${TOKEN}`,
+      "Content-Type: application/json",
+      "Accept: application/json, text/event-stream",
+      "MCP-Protocol-Version: 2025-06-18",
+      `Content-Length: ${Buffer.byteLength(body)}`,
+    ]) + body,
+  );
+  const text = await raw.until(/\r\n\r\n[\s\S]*\}\s*$/);
+  raw.socket.destroy();
+  const json = JSON.parse(text.slice(text.indexOf("\r\n\r\n") + 4)) as {
+    result: { content: { text: string }[]; isError?: boolean };
+  };
+  assert.notEqual(json.result.isError, true, json.result.content[0]!.text);
+  assert.equal(json.result.content.length, 1, "an address, no file part");
+  const answer = JSON.parse(json.result.content[0]!.text) as {
+    transport: { size: number; sha256: string };
+    download: { url: string; command: string };
+  };
+  assert.equal(answer.transport.size, size);
+  return {
+    path: new URL(answer.download.url).pathname,
+    secret: /'(pgt_[^']+)'/.exec(answer.download.command)![1]!,
+    sha256: answer.transport.sha256,
+  };
+}
+
+const getHead = (
+  address: { path: string; secret: string },
+  extra: string[] = [],
+) =>
+  head([
+    `GET ${address.path} HTTP/1.1`,
+    "Host: gateway.test",
+    `Authorization: Bearer ${address.secret}`,
+    ...extra,
+  ]);
+
+/** The response's head and body bytes once `size` body bytes arrived. */
+async function wholeBody(raw: Raw, size: number, ms = 20_000) {
+  const end = performance.now() + ms;
+  for (;;) {
+    const text = raw.received();
+    const at = text.indexOf("\r\n\r\n");
+    if (at >= 0 && text.length - at - 4 >= size)
+      return {
+        head: text.slice(0, at),
+        body: Buffer.from(text.slice(at + 4), "latin1"),
+      };
+    if (raw.socket.destroyed || performance.now() > end)
+      throw new Error(`body incomplete: ${text.length} chars received`);
+    await sleep(20);
+  }
+}
+
+/** A GET whose reader pauses `pauseMs` mid-body, then reads it all. */
+async function pausedGet(
+  port: number,
+  address: { path: string; secret: string },
+  pauseMs: number,
+) {
+  const raw = await connect(port);
+  raw.socket.write(getHead(address));
+  await raw.until(/\r\n\r\n/);
+  raw.socket.pause();
+  await sleep(pauseMs);
+  raw.socket.resume();
+  return wholeBody(raw, DOWNLOAD_SIZE);
+}
+
+const expectServed = (
+  got: { head: string; body: Buffer },
+  address: { sha256: string },
+) => {
+  assert.match(got.head, /^HTTP\/1\.1 200 /);
+  assert.match(got.head, /\r\ncontent-type: application\/octet-stream\r\n/i);
+  assert.match(
+    got.head,
+    new RegExp(`\\r\\ncontent-length: ${DOWNLOAD_SIZE}\\r\\n`, "i"),
+  );
+  assert.match(got.head, /\r\nconnection: close\r\n/i);
+  assert.equal(got.body.length, DOWNLOAD_SIZE);
+  assert.equal(sha(got.body), address.sha256);
+  assert.equal(sha(got.body), sha(fixtureBytes(DOWNLOAD_SIZE)));
+};
+
+test("Task-1714 AC8: a 20 MiB GET on the page whose reader pauses 1 s, past the 400 ms body bound, still arrives whole; no long body is admitted and the permit is released once", async () => {
+  const page = await startDownloadPage();
+  const address = await offerOverPage(page.port);
+  const got = await pausedGet(page.port, address, 1_000);
+  expectServed(got, address);
+  await vi.waitFor(() => assert.equal(page.budget.releases, 1), {
+    timeout: 2_000,
+  });
+  assert.equal(page.budget.reserved, 0);
+  assert.equal(page.transfers.addresses, 0);
+  assert.equal(page.admitted(), 0, "a GET admits no long body");
+  assert.deepEqual(
+    page.lines.filter((line) => line.startsWith("mcp-transfer")),
+    ["mcp-transfer direct served"],
+  );
+  const id = address.path.slice("/mcp-transfer/".length);
+  for (const line of page.lines) {
+    assert.ok(!line.includes("pgt_"), line);
+    assert.ok(!line.includes(id), line);
+  }
+}, 30_000);
+
+test("Task-1714 AC8: with the default bounds and the production 10 s idle bound, a reader paused 6 s still gets the whole file", async () => {
+  const page = await startDownloadPage("default", 10_000);
+  const address = await offerOverPage(page.port);
+  const got = await pausedGet(page.port, address, 6_000);
+  expectServed(got, address);
+  await vi.waitFor(() => assert.equal(page.budget.releases, 1), {
+    timeout: 2_000,
+  });
+  assert.equal(page.admitted(), 0);
+}, 40_000);
+
+test("Task-1714 AC8: a reader stalled past the idle bound is cut, and the address and permit are released once", async () => {
+  const page = await startDownloadPage();
+  const address = await offerOverPage(page.port);
+  const raw = await connect(page.port);
+  raw.socket.write(getHead(address));
+  await raw.until(/\r\n\r\n/);
+  raw.socket.pause();
+  const stalled = performance.now();
+  // A paused client emits no `close` while its data is unread: the server
+  // side is the oracle.
+  await vi.waitFor(() => assert.equal(page.budget.releases, 1), {
+    timeout: IDLE_MS + 5_000,
+    interval: 20,
+  });
+  const cut = performance.now() - stalled;
+  const state = JSON.stringify({ cut, lines: page.lines });
+  // Cut by socket inactivity once the queues are full, not by the body bound.
+  assert.ok(cut >= IDLE_MS - 100, state);
+  assert.ok(cut < IDLE_MS + 3_000, state);
+  assert.ok(raw.received().length < DOWNLOAD_SIZE, state);
+  assert.equal(page.budget.reserved, 0);
+  assert.equal(page.transfers.addresses, 0);
+  assert.ok(
+    !page.lines.includes("mcp-transfer direct served"),
+    page.lines.join("\n"),
+  );
+}, 30_000);
+
+/**
+ * F005's passive record of one page GET: its response's `timeout` (read
+ * before the writer's listener runs), the `destroy()` calls inside and after
+ * that dispatch (the page's own timeout callback destroys the socket after
+ * it), and the real `close` events. Every wrapper delegates.
+ */
+function observeGet() {
+  const seen = {
+    order: [] as string[],
+    atTimeout: undefined as
+      { attached: boolean; live: boolean; queued: number } | undefined,
+    socket: undefined as { closed: boolean } | undefined,
+  };
+  const observe = (req: IncomingMessage, res: ServerResponse) => {
+    const socket = req.socket;
+    seen.socket = socket;
+    let inTimeout = false;
+    const emit = res.emit.bind(res) as (...args: unknown[]) => boolean;
+    (res as { emit: unknown }).emit = (...args: unknown[]) => {
+      if (args[0] !== "timeout") return emit(...args);
+      seen.atTimeout ??= {
+        attached: res.socket === socket,
+        live: !socket.destroyed && !res.destroyed,
+        queued: res.writableLength + socket.writableLength,
+      };
+      seen.order.push("response timeout");
+      inTimeout = true;
+      try {
+        return emit(...args);
+      } finally {
+        inTimeout = false;
+      }
+    };
+    const resDestroy = res.destroy.bind(res);
+    (res as { destroy: unknown }).destroy = (error?: Error) => {
+      seen.order.push(`response destroy${inTimeout ? " in timeout" : ""}`);
+      return resDestroy(error);
+    };
+    const socketDestroy = socket.destroy.bind(socket);
+    (socket as { destroy: unknown }).destroy = (error?: Error) => {
+      seen.order.push(`socket destroy${inTimeout ? " in timeout" : ""}`);
+      return socketDestroy(error);
+    };
+    res.on("close", () => seen.order.push("response close"));
+    socket.on("close", () => seen.order.push("socket close"));
+  };
+  return { seen, observe };
+}
+
+test("Task-1714 F005: on the page a stalled reader's response timeout stops the writer before the page's timeout callback: response then socket destroyed while attached and queued, both real closes, the writer's exit and one release", async () => {
+  const { seen, observe } = observeGet();
+  const page = await startDownloadPage(SHORT, IDLE_MS, observe);
+  const address = await offerOverPage(page.port);
+  const raw = await connect(page.port);
+  raw.socket.write(getHead(address));
+  await raw.until(/\r\n\r\n/);
+  raw.socket.pause();
+  const stalled = performance.now();
+  await vi.waitFor(() => assert.equal(page.budget.releases, 1), {
+    timeout: IDLE_MS + 5_000,
+    interval: 20,
+  });
+  const cut = performance.now() - stalled;
+  const state = JSON.stringify({
+    cut,
+    order: seen.order,
+    atTimeout: seen.atTimeout,
+    socketClosed: seen.socket?.closed,
+    lines: page.lines,
+  });
+  const at = (event: string) => seen.order.indexOf(event);
+  // At the response's timeout: attached to its live socket, output queued.
+  assert.equal(seen.atTimeout?.attached, true, state);
+  assert.equal(seen.atTimeout?.live, true, state);
+  assert.ok((seen.atTimeout?.queued ?? 0) > 0, state);
+  // Within that dispatch the writer destroyed the response, then the
+  // socket; the page's callback destroyed the socket again after it.
+  assert.ok(at("response destroy in timeout") > at("response timeout"), state);
+  assert.ok(
+    at("socket destroy in timeout") > at("response destroy in timeout"),
+    state,
+  );
+  assert.ok(at("socket destroy") > at("socket destroy in timeout"), state);
+  // Both real closes; the settlement (the log word and the one release)
+  // follows the writer's exit, which waits for the socket's own close.
+  assert.ok(at("response close") > at("socket destroy in timeout"), state);
+  assert.ok(at("socket close") > at("socket destroy in timeout"), state);
+  assert.equal(seen.socket?.closed, true, state);
+  assert.ok(cut >= IDLE_MS - 100, state);
+  assert.ok(cut < IDLE_MS + 3_000, state);
+  assert.equal(page.budget.releases, 1);
+  assert.equal(page.budget.reserved, 0);
+  assert.equal(page.transfers.addresses, 0);
+  assert.deepEqual(
+    page.lines.filter((line) => line.startsWith("mcp-transfer")),
+    ["mcp-transfer direct interrupted"],
+  );
+}, 30_000);
+
+test("Task-1714 AC4/AC8: on the page a GET with content-length: 1 and a GET on a pending address are refused before the take; each address is then served", async () => {
+  const page = await startDownloadPage();
+  // A body on a GET: refused, the address still redeemable.
+  const address = await offerOverPage(page.port);
+  const refused = await connect(page.port);
+  refused.socket.write(getHead(address, ["Content-Length: 1"]));
+  await refused.closed;
+  assert.deepEqual(statusLines(refused.received()), ["HTTP/1.1 400"]);
+  assert.equal(page.transfers.addresses, 1);
+  const raw = await connect(page.port);
+  raw.socket.write(getHead(address));
+  expectServed(await wholeBody(raw, DOWNLOAD_SIZE), address);
+  await vi.waitFor(() => assert.equal(page.budget.releases, 1), {
+    timeout: 2_000,
+  });
+  // A pending address: its answer's delivery not yet reported.
+  const settled: (() => void)[] = [];
+  let report: ((flushed: boolean) => void) | undefined;
+  const answer = await page.host.mcpCall(
+    "fixture_file_read",
+    { id: "bin", size: DOWNLOAD_SIZE },
+    {
+      clientId: `grant ${GRANT.grantId}`,
+      exposed: (name) => DOWNLOAD_EXPOSED.has(name),
+      credential: () =>
+        Promise.resolve({ ok: true, credential: FIXTURE_CREDENTIAL }),
+      onSettled: (fn) => settled.push(fn),
+      onDelivered: (fn) => (report = fn),
+      transferCaller: {
+        userId: GRANT.userId,
+        binding: { path: "direct", grantId: GRANT.grantId },
+        origin: PUBLIC_ORIGIN,
+      },
+    },
+  );
+  assert.ok(answer.ok, JSON.stringify(answer));
+  const json = JSON.parse(answer.text) as {
+    transport: { sha256: string };
+    download: { url: string; command: string };
+  };
+  const pending = {
+    path: new URL(json.download.url).pathname,
+    secret: /'(pgt_[^']+)'/.exec(json.download.command)![1]!,
+    sha256: json.transport.sha256,
+  };
+  const early = await connect(page.port);
+  early.socket.write(getHead(pending));
+  await early.closed;
+  assert.deepEqual(statusLines(early.received()), ["HTTP/1.1 404"]);
+  assert.equal(page.transfers.addresses, 1, "unchanged");
+  for (const fn of settled.splice(0)) fn();
+  report!(true);
+  const late = await connect(page.port);
+  late.socket.write(getHead(pending));
+  expectServed(await wholeBody(late, DOWNLOAD_SIZE), pending);
+  await vi.waitFor(() => assert.equal(page.budget.releases, 2), {
+    timeout: 2_000,
+  });
+  assert.equal(page.admitted(), 0);
+}, 40_000);

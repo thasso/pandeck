@@ -16,6 +16,10 @@ import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  modelConnection,
+  type ModelConnection,
+} from "../gateway/clientListener.ts";
 import { edgeTlsFor } from "../gateway/x509.ts";
 import type { TransferCaller } from "./descriptor.ts";
 import { createFileBudget } from "./host.ts";
@@ -73,6 +77,11 @@ async function setup(
     onTransfer?: (req: http.IncomingMessage) => void;
     /** A download GET's body bound (Task-1714); the default is 120 s. */
     outputMs?: number;
+    /**
+     * With `handedTls`, the model port's own connection timers
+     * (`modelConnection`) with this idle bound (F005).
+     */
+    modelIdleMs?: number;
   } = {},
 ) {
   const fileBudget = createFileBudget();
@@ -94,6 +103,9 @@ async function setup(
   /** Each transfer request's own socket, and whether its response was attached to it. */
   const requestSockets: net.Socket[] = [];
   const attachedAtDispatch: boolean[] = [];
+  /** How many `timeout` events the transfer responses emitted (F005). */
+  const responseTimeouts = { count: 0 };
+  const connections = new WeakMap<net.Socket, ModelConnection>();
   const route: TransferRoute = {
     listener: options.listener ?? RELAY_ROUTE,
     exposed: options.exposed ?? (() => () => true),
@@ -104,7 +116,9 @@ async function setup(
     // pipelined request is not dispatched; closed with the transfer. Once it
     // is done, the socket is destroyed at once.
     if (heldByTransfer(req)) return;
+    connections.get(req.socket)?.request(req, res);
     if (req.url?.startsWith(MCP_TRANSFER_PREFIX)) {
+      res.on("timeout", () => (responseTimeouts.count += 1));
       options.onTransfer?.(req);
       if (responses.length === 0) {
         const write = res.write.bind(res) as (...args: unknown[]) => boolean;
@@ -146,6 +160,15 @@ async function setup(
       (socket) => {
         sockets.add(socket);
         socket.once("close", () => sockets.delete(socket));
+        if (options.modelIdleMs !== undefined)
+          connections.set(
+            socket,
+            modelConnection(socket, {
+              headersMs: 5_000,
+              requestMs: 60_000,
+              idleMs: options.modelIdleMs,
+            }),
+          );
         server.emit("connection", socket);
       },
     );
@@ -202,6 +225,7 @@ async function setup(
   return {
     port,
     handedTls: options.handedTls ?? false,
+    responseTimeouts,
     fileBudget,
     store,
     transfers,
@@ -1186,6 +1210,30 @@ describe.each([
     expect(s.fileBudget.reserved).toBe(0);
     conn.socket.destroy();
   });
+
+  if (handedTls)
+    test("F005: with the model port's own timers, idle is off while the GET is open: no response timeout, and the existing output bound cuts the stalled reader", async () => {
+      const IDLE = 200;
+      const s = await setup({ handedTls, outputMs: 1_000, modelIdleMs: IDLE });
+      const d = offered(s, fixture(20 * MIB));
+      const conn = await dial(s);
+      conn.socket.pause();
+      const started = performance.now();
+      conn.socket.write(getHead(d.path, d.secret));
+      await vi.waitFor(() => expect(d.releases()).toBe(1), {
+        timeout: 4_000,
+        interval: 10,
+      });
+      const elapsed = performance.now() - started;
+      // Long past the idle bound, only the writer's own bound cut it.
+      expect(elapsed).toBeGreaterThanOrEqual(1_000 - 50);
+      expect(elapsed).toBeLessThan(3_000);
+      expect(s.responseTimeouts.count).toBe(0);
+      expect(s.lines).toEqual(["mcp-transfer relay timeout"]);
+      expect(s.transfers.addresses).toBe(0);
+      expect(s.fileBudget.reserved).toBe(0);
+      conn.socket.destroy();
+    });
 
   test("a paused reader keeps the queued output bounded, then gets every byte", async ({
     annotate,

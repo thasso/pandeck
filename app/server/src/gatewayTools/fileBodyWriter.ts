@@ -33,8 +33,18 @@
  * - **Waiting** (fix2 F003): every wait reads state without acting on it; a
  *   stop it finds is taken outside the read, and a wait is published before
  *   the writer's end is checked, so no stop can leave it unwoken.
+ * - **Client inactivity** (fix3 F005): while the writer runs, the response
+ *   it writes, attached to the request's live socket, may emit `timeout`.
+ *   The runtimes emit it before the server's own timeout callback (Node
+ *   24.22.3 and Bun 1.4.2, in their source: socket `timeout`, then the
+ *   current response's, then the server's), so the writer stops there, at
+ *   once, and its usual teardown destroys the response before the server
+ *   destroys the socket. Bun 1.4.2 was seen to emit neither close after a
+ *   socket destroyed first. A runtime upgrade revalidates this order. No
+ *   timer is set or reset; a stalled reader is `stopped`, not `timeout`.
  * - **Stopping** (v03 Y1): the output timer, a response or socket `error`, a
- *   `close` before success, a failed write or the caller's abort stop the
+ *   `close` before success, a failed write, the response's `timeout` or the
+ *   caller's abort stop the
  *   writer: no further piece, then teardown of what it owns, decided at the
  *   stop. An owned socket (exclusive, or a reusable writer's while attached)
  *   is destroyed with the response and the loop waits for its actual
@@ -264,6 +274,16 @@ export async function writeFileBody(
     poke();
   };
   const abort = (): void => halt("stopped");
+  /**
+   * The current response's `timeout` (fix3 F005): only while running and
+   * attached to the live captured socket. The latch is read first, so a
+   * stale call touches nothing.
+   */
+  const onResponseTimeout = (): void => {
+    if (exit !== undefined || !socket || res.socket !== socket) return;
+    if (socket.destroyed || res.destroyed) return;
+    halt("stopped");
+  };
   const unsubscribeSocket = (): void => {
     socket?.off("drain", onSocketHint);
     socket?.off("finish", onSocketHint);
@@ -277,6 +297,7 @@ export async function writeFileBody(
     clearTimeout(timer);
     cancelRechecks();
     signal?.removeEventListener("abort", abort);
+    res.off("timeout", onResponseTimeout);
     unsubscribeSocket();
     poke();
   };
@@ -366,6 +387,7 @@ export async function writeFileBody(
   res.on("close", onResClose);
   res.on("error", abort);
   res.on("drain", onDrain);
+  res.on("timeout", onResponseTimeout);
   if (gatedOnAttachment) res.on("socket", poke);
   socket?.on("drain", onSocketHint);
   socket?.on("finish", onSocketHint);
@@ -499,6 +521,7 @@ export async function writeFileBody(
     res.off("close", onResClose);
     res.off("error", abort);
     res.off("drain", onDrain);
+    res.off("timeout", onResponseTimeout);
     if (gatedOnAttachment) res.off("socket", poke);
     unsubscribeSocket();
     signal?.removeEventListener("abort", abort);

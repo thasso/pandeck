@@ -77,7 +77,7 @@ class FakeResponse extends EventEmitter {
   }
   /** The writer's and the hold's listeners. */
   listening(): number {
-    return ["finish", "close", "error", "drain"].reduce(
+    return ["finish", "close", "error", "drain", "timeout"].reduce(
       (sum, event) => sum + this.listenerCount(event),
       0,
     );
@@ -458,7 +458,7 @@ class QueueResponse extends EventEmitter {
   listening(): number {
     // Its own detach listener is not the writer's.
     return (
-      ["finish", "close", "error", "drain"].reduce(
+      ["finish", "close", "error", "drain", "timeout"].reduce(
         (sum, event) => sum + this.listenerCount(event),
         0,
       ) - 1
@@ -1357,6 +1357,207 @@ test("F002: modelConnection counts A open through its tail; at A's finish the id
   }
 });
 
+// --- Fix3 F005: the active response's timeout stops the writer first -------
+
+/**
+ * Records the order of the response's and the socket's `destroy()` calls,
+ * then delegates: the fakes' own behaviour is unchanged.
+ */
+function destroyOrder(res: QueueResponse, socket: QueueSocket) {
+  const order: string[] = [];
+  const resDestroy = res.destroy.bind(res);
+  const socketDestroy = socket.destroy.bind(socket);
+  res.destroy = () => {
+    order.push("res");
+    resDestroy();
+  };
+  socket.destroy = () => {
+    order.push("socket");
+    socketDestroy();
+  };
+  return order;
+}
+
+for (const ownership of ["exclusive", "reusable"] as const)
+  for (const closes of ["socket first", "response first"] as const)
+    test(`F005 (${ownership}, ${closes}): the attached response's timeout stops the writer synchronously, response before socket; the exit joins the socket's close and the release waits for both closes`, async () => {
+      vi.useFakeTimers();
+      const socket = new QueueSocket();
+      socket.closeMode = "manual";
+      const res = new QueueResponse(socket);
+      res.refuse = true;
+      const order = destroyOrder(res, socket);
+      const run = startQueued(
+        res,
+        { bytes: fixture(8 * MiB), prefix: "{", suffix: "}" },
+        { ownership, socket },
+      );
+      await turn();
+      assert.ok(socket.writableLength > 0, "output is queued");
+      assert.equal(res.socket, socket);
+      // The runtime's dispatch: the response's listeners, then the server's
+      // callback, which destroys the socket again.
+      res.emit("timeout", socket);
+      assert.deepEqual(order, ["res", "socket"], "stopped within the emit");
+      assert.ok(run.events.includes("stopped"));
+      socket.destroy();
+      assert.deepEqual(order, ["res", "socket", "socket"]);
+      await turn();
+      assert.equal(run.exits(), 0, "the exit joins the socket's real close");
+      assert.equal(run.released(), 0);
+      if (closes === "socket first") {
+        socket.close();
+        await run.writing;
+        assert.equal(run.exit(), "stopped");
+        assert.equal(run.released(), 0, "the response has not closed");
+        res.emit("close");
+      } else {
+        res.emit("close");
+        await turn();
+        assert.equal(run.released(), 0, "the writer has not exited");
+        socket.close();
+        await run.writing;
+        assert.equal(run.exit(), "stopped");
+      }
+      assert.equal(run.released(), 1);
+      assert.equal(run.exits(), 1);
+      assert.equal(vi.getTimerCount(), 0);
+      assert.equal(res.listening(), 0);
+      assert.equal(socket.listening(), 0);
+    });
+
+test("F005: after the output timer stopped the writer, a response timeout changes nothing; the word stays timeout", async () => {
+  vi.useFakeTimers();
+  const socket = new QueueSocket();
+  socket.closeMode = "manual";
+  const res = new QueueResponse(socket);
+  res.refuse = true;
+  const order = destroyOrder(res, socket);
+  const run = startQueued(
+    res,
+    { bytes: fixture(4 * MiB) },
+    { ownership: "exclusive", socket, outputMs: 300 },
+  );
+  await turn();
+  await vi.advanceTimersByTimeAsync(300);
+  assert.deepEqual(order, ["res", "socket"]);
+  res.emit("timeout", socket);
+  assert.deepEqual(order, ["res", "socket"]);
+  socket.close();
+  res.emit("close");
+  await run.writing;
+  assert.equal(run.exit(), "timeout");
+  assert.equal(run.released(), 1);
+  assert.equal(res.listening(), 0);
+});
+
+test("F005: a writer already stopped by the caller, a destroyed socket or a destroyed response is not stopped again by a timeout", async () => {
+  vi.useFakeTimers();
+  // Already stopped: the latch is read first.
+  {
+    const socket = new QueueSocket();
+    socket.closeMode = "manual";
+    const res = new QueueResponse(socket);
+    res.refuse = true;
+    const order = destroyOrder(res, socket);
+    const controller = new AbortController();
+    const run = startQueued(
+      res,
+      { bytes: fixture(4 * MiB) },
+      { ownership: "exclusive", socket, signal: controller.signal },
+    );
+    await turn();
+    controller.abort();
+    assert.deepEqual(order, ["res", "socket"]);
+    res.emit("timeout", socket);
+    assert.deepEqual(order, ["res", "socket"]);
+    socket.close();
+    res.emit("close");
+    await run.writing;
+    assert.equal(run.exit(), "stopped");
+    assert.equal(run.released(), 1);
+  }
+  // A socket destroyed without its close, or a destroyed response: the
+  // timeout itself destroys nothing.
+  for (const destroyed of ["socket", "response"] as const) {
+    const socket = new QueueSocket();
+    socket.closeMode = "manual";
+    const res = new QueueResponse(socket);
+    res.refuse = true;
+    const run = startQueued(
+      res,
+      { bytes: fixture(4 * MiB) },
+      { ownership: "exclusive", socket },
+    );
+    await turn();
+    if (destroyed === "socket") socket.destroyed = true;
+    else res.destroyed = true;
+    const order = destroyOrder(res, socket);
+    res.emit("timeout", socket);
+    assert.deepEqual(order, [], destroyed);
+    assert.equal(run.events.includes("stopped"), false, destroyed);
+    // End it by the existing paths.
+    socket.close();
+    res.emit("close");
+    await run.writing;
+    assert.equal(run.exit(), "stopped");
+    assert.equal(run.released(), 1);
+    assert.equal(res.listening(), 0);
+  }
+});
+
+test("F005: a reusable response not yet attached ignores a timeout; once attached it delivers and hands off, and a later timeout finds no listener", async () => {
+  vi.useFakeTimers();
+  const socket = new QueueSocket();
+  const res = new QueueResponse(null);
+  const order = destroyOrder(res, socket);
+  const bytes = fixture(MiB);
+  const run = startQueued(
+    res,
+    { bytes, prefix: "{", suffix: "}" },
+    { ownership: "reusable", socket },
+  );
+  await turn();
+  res.emit("timeout", socket);
+  assert.deepEqual(order, []);
+  assert.equal(res.head, undefined);
+  res.assign(socket);
+  for (let i = 0; i < 4 && !res.ended; i += 1) {
+    await turn();
+    res.flushed();
+    socket.flush();
+    await vi.advanceTimersByTimeAsync(SOCKET_RECHECK_MS);
+  }
+  assert.ok(res.ended);
+  res.finish();
+  await run.writing;
+  assert.equal(run.exit(), "finished");
+  assert.equal(res.listenerCount("timeout"), 0, "removed at the handoff");
+  res.emit("timeout", socket);
+  assert.deepEqual(order, []);
+  assert.equal(run.released(), 1);
+  assert.equal(socket.listening(), 0);
+});
+
+test("F005: without a socket a timeout stops nothing; after an exclusive success a late timeout finds no listener", async () => {
+  vi.useFakeTimers();
+  const res = new FakeResponse();
+  const bytes = fixture(MiB);
+  const run = startRaw(res, bytes);
+  await turn();
+  res.emit("timeout");
+  assert.equal(res.destroys, 0);
+  assert.ok(res.ended, "it went on to the end");
+  res.emit("finish");
+  await run.writing;
+  assert.equal(run.exit(), "finished");
+  assert.equal(res.listenerCount("timeout"), 0);
+  res.emit("timeout");
+  assert.equal(res.destroys, 0);
+  assert.equal(run.released(), 1);
+  assert.equal(res.listening(), 0);
+});
+
 // --- Fix1 native check: one reusable splice on a real loopback socket -------
 //
 // One request per connection, no pipelining and no later request: a 20 MiB
@@ -1365,7 +1566,11 @@ test("F002: modelConnection counts A open through its tail; at A's finish the id
 
 const SPLICE_TLS = edgeTlsFor(["127.0.0.1"], undefined);
 
-async function spliceServer(handedTls: boolean) {
+async function spliceServer(
+  handedTls: boolean,
+  /** F005: a listening server's idle, destroying the socket as the page does. */
+  options: { idleMs?: number } = {},
+) {
   const bytes = fixture(20 * MiB);
   const prefix = '{"a":"';
   const suffix = '"}';
@@ -1381,14 +1586,25 @@ async function spliceServer(handedTls: boolean) {
     response: undefined as http.ServerResponse | undefined,
     socket: undefined as Socket | undefined,
     attached: false,
+    /** F005's passive record, in the order things happened. */
+    order: [] as string[],
+    /** The socket's own `closed` when the writer exited. */
+    exitSocketClosed: undefined as boolean | undefined,
+    /** At the response's `timeout`, before the writer's listener ran. */
+    atTimeout: undefined as
+      { attached: boolean; live: boolean; queued: number } | undefined,
   };
   const server = http.createServer((req, res) => {
     state.response = res;
     state.socket = req.socket;
     state.attached = res.socket === req.socket;
     const hold = createOutputHold(res);
-    hold.onSettled(() => (state.released += 1));
+    hold.onSettled(() => {
+      state.order.push("release");
+      state.released += 1;
+    });
     const exited = hold.writerStarted();
+    if (options.idleMs !== undefined) observeTimeout(req, res, state);
     const sample = () => {
       state.maxResponse = Math.max(state.maxResponse, res.writableLength);
       state.maxSocket = Math.max(state.maxSocket, req.socket.writableLength);
@@ -1423,10 +1639,16 @@ async function spliceServer(handedTls: boolean) {
       },
       { ownership: "reusable", socket: req.socket, probe: sample },
     ).then((how) => {
+      state.order.push("exit");
+      state.exitSocketClosed = req.socket.closed;
       state.exit = how;
       exited();
     });
   });
+  if (options.idleMs !== undefined) {
+    server.setTimeout(options.idleMs, (socket) => socket.destroy());
+    server.on("timeout", () => state.order.push("server timeout"));
+  }
   let listener: net.Server = server;
   if (handedTls) {
     server.keepAliveTimeout = 0;
@@ -1449,6 +1671,122 @@ async function spliceServer(handedTls: boolean) {
     });
   return { bytes, prefix, suffix, state, port, close };
 }
+
+/**
+ * F005's passive observation of one response: its `timeout` (read before the
+ * writer's listener runs), the `destroy()` calls inside and after that
+ * dispatch, and the real `close` events. Every wrapper delegates.
+ */
+function observeTimeout(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  state: {
+    order: string[];
+    atTimeout?:
+      { attached: boolean; live: boolean; queued: number } | undefined;
+  },
+) {
+  const socket = req.socket;
+  let inTimeout = false;
+  const emit = res.emit.bind(res) as (...args: unknown[]) => boolean;
+  (res as { emit: unknown }).emit = (...args: unknown[]) => {
+    if (args[0] !== "timeout") return emit(...args);
+    state.atTimeout ??= {
+      attached: res.socket === socket,
+      live: !socket.destroyed && !res.destroyed,
+      queued: res.writableLength + socket.writableLength,
+    };
+    state.order.push("response timeout");
+    inTimeout = true;
+    try {
+      return emit(...args);
+    } finally {
+      inTimeout = false;
+    }
+  };
+  const resDestroy = res.destroy.bind(res);
+  (res as { destroy: unknown }).destroy = (error?: Error) => {
+    state.order.push(`response destroy${inTimeout ? " in timeout" : ""}`);
+    return resDestroy(error);
+  };
+  const socketDestroy = socket.destroy.bind(socket);
+  (socket as { destroy: unknown }).destroy = (error?: Error) => {
+    state.order.push(`socket destroy${inTimeout ? " in timeout" : ""}`);
+    return socketDestroy(error);
+  };
+  res.on("close", () => state.order.push("response close"));
+  socket.on("close", () => state.order.push("socket close"));
+}
+
+/**
+ * F005's order, on the runtime running the test: the response's timeout
+ * stops the writer at once, response before socket, before the server's
+ * callback; then both real closes, the writer's exit and one release.
+ */
+function assertResponseFirst(state: {
+  order: string[];
+  atTimeout?: { attached: boolean; live: boolean; queued: number } | undefined;
+  exitSocketClosed?: boolean | undefined;
+  released: number;
+}) {
+  const seen = JSON.stringify({
+    order: state.order,
+    atTimeout: state.atTimeout,
+    exitSocketClosed: state.exitSocketClosed,
+    released: state.released,
+  });
+  const at = (event: string) => state.order.indexOf(event);
+  assert.equal(state.atTimeout?.attached, true, seen);
+  assert.equal(state.atTimeout?.live, true, seen);
+  assert.ok((state.atTimeout?.queued ?? 0) > 0, seen);
+  assert.equal(
+    state.order.filter((event) => event === "response timeout").length,
+    1,
+    seen,
+  );
+  const timeout = at("response timeout");
+  const resDestroy = at("response destroy in timeout");
+  const socketDestroy = at("socket destroy in timeout");
+  assert.ok(timeout >= 0 && resDestroy > timeout, seen);
+  assert.ok(socketDestroy > resDestroy, seen);
+  // Both real closes come. An observer's place among a close's listeners is
+  // not the writer's or the hold's: the writer exits only once the socket
+  // says it is closed, and the hold releases only after that exit and the
+  // response's close or finish, which its own listener sees first.
+  assert.ok(at("response close") > socketDestroy, seen);
+  assert.ok(at("socket close") > socketDestroy, seen);
+  assert.ok(at("exit") > socketDestroy, seen);
+  assert.equal(state.exitSocketClosed, true, seen);
+  assert.ok(at("release") > at("exit"), seen);
+  assert.equal(state.released, 1, seen);
+}
+
+test("F005 native inline: on a listening server whose idle destroys sockets, a paused reader's splice is stopped by its response's timeout before the server's callback; real closes, one exit, one release", async () => {
+  const IDLE = 300;
+  const s = await spliceServer(false, { idleMs: IDLE });
+  try {
+    const client = net.connect(s.port, "127.0.0.1");
+    client.on("error", () => {});
+    await new Promise((resolve) => client.once("connect", resolve));
+    client.pause();
+    client.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    const started = performance.now();
+    for (let i = 0; i < 500 && s.state.released === 0; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    const elapsed = performance.now() - started;
+    assertResponseFirst(s.state);
+    assert.ok(
+      s.state.order.indexOf("server timeout") >
+        s.state.order.indexOf("socket destroy in timeout"),
+      JSON.stringify(s.state.order),
+    );
+    assert.equal(s.state.exit, "stopped");
+    assert.ok(elapsed < 5 * IDLE + 2_000, String(elapsed));
+    client.destroy();
+  } finally {
+    await s.close();
+  }
+}, 30_000);
 
 for (const handedTls of [false, true])
   test(`native: a 20 MiB splice to a paused, then resumed reader on ${handedTls ? "a handed-TLS server" : "a listening server"}: bounded queues, exact bytes, the tail witnessed, the keep-alive socket handed on intact`, async ({

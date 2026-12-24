@@ -4802,13 +4802,15 @@ use the typed `coder.api` client method below.
     with that queue seen empty while the socket is live, so a response that
     finishes early (Bun's handed TLS sockets) does not end the GET. It stops at
     the bound, a response or socket `error`, the socket's or an unfinished
-    response's `close`; then it destroys the response and the socket and waits
-    for the socket's actual `close`. A GET never extends the request's body
-    timer. Once the writer has exited and the response has emitted `finish` or
-    `close`, in either order, the socket becomes done, then the address is
-    deleted, its bytes dropped and the permit hold ended, exactly once; until
-    then a later request on the socket is held, not dispatched. Log words add
-    `pending`, `served`, `interrupted`, `timeout`, `expired` and `unflushed`.
+    response's `close`, or the response's own `timeout` (the page's idle bound,
+    "Streaming" below, `interrupted`); then it destroys the response and the
+    socket and waits for the socket's actual `close`. A GET never extends the
+    request's body timer. Once the writer has exited and the response has
+    emitted `finish` or `close`, in either order, the socket becomes done, then
+    the address is deleted, its bytes dropped and the permit hold ended, exactly
+    once; until then a later request on the socket is held, not dispatched. Log
+    words add `pending`, `served`, `interrupted`, `timeout`, `expired` and
+    `unflushed`.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.
@@ -5386,6 +5388,24 @@ use the typed `coder.api` client method below.
     destroys the connection if that response is ever assigned. Every wait reads
     state without acting on it and is published before the writer's end is
     checked, so a stop never leaves it unwoken.
+  - **Client inactivity** (Task-1714 F005). While the writer runs, the response
+    it writes, attached to the live captured socket, may emit `timeout` on a
+    listener with an idle bound (the page's, 10 s; `/mcp` there 170 s). The
+    writer then stops at once, in that listener, and its usual teardown destroys
+    the response, then the socket; the word is `interrupted`, not `timeout`. It
+    relies on the runtimes' order, in their source, not their documented API: on
+    Node 24.22.3 and Bun 1.4.2 the socket's `timeout` emits the current
+    response's `timeout` before the server's, whose callback (the page's)
+    destroys the socket after the writer has. On Bun 1.4.2 a page GET whose
+    socket the page destroyed first emitted neither close, and its permit was
+    still held 135 s later. The writer sets and resets no timer, does not react
+    to another response's timeout or once it has finished, and changes neither
+    completion rule: the exit still waits for the socket's real `close`, and the
+    hold for the response's `finish` or `close`. A close lost or delayed by any
+    other means still holds the permit. The model port turns idle off while a
+    request is open, so only the output bound applies there. A runtime upgrade
+    revalidates this order (the F005 pins in `fileBodyWriter.test.ts`,
+    `transferTiming.test.ts` and `mcpTransferRoute.test.ts`).
   - **Permit.** The download's permit is released once its holds have settled:
     the execution, the response's `finish` or `close` with the writer stopped
     (so not before its last bytes have left the socket's queue, or a discarded
