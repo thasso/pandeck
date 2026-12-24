@@ -45,10 +45,12 @@ import {
   type ToolDescriptor,
 } from "./descriptor.ts";
 import {
+  MCP_ADDRESS_ADVICE,
   MCP_FILE_MAX_BYTES,
   MCP_IMAGE_INLINE_MAX,
   MCP_IMAGE_MAX_DIM,
   MCP_TEXT_INLINE_MAX,
+  mcpLimitDescription,
 } from "./mcpFileResult.ts";
 
 /**
@@ -73,7 +75,7 @@ export const DOWNLOAD_TEXT = {
 } as const;
 
 /** The download's `/mcp` description (P7b AC1, v04 W5, v05 V3b). */
-const MCP_DOWNLOAD_DESCRIPTION = `Download one Confluence page attachment and return its bytes in this result, after a JSON part with the attachment's metadata and the file's name, type, size and SHA-256. A UTF-8 text file up to ${MCP_TEXT_INLINE_MAX} bytes comes back as text, and a PNG, JPEG, GIF or WebP image up to ${MCP_IMAGE_INLINE_MAX} bytes and ${MCP_IMAGE_MAX_DIM} pixels a side as an image; larger images and other files arrive as saved files within ${MCP_FILE_MAX_BYTES} bytes. A file over the limit is refused and nothing is sent. Find attachment ids with confluence_lookup kind=attachments.`;
+const MCP_DOWNLOAD_DESCRIPTION = `Download one Confluence page attachment and return its bytes in this result, after a JSON part with the attachment's metadata and the file's name, type, size and SHA-256. A UTF-8 text file up to ${MCP_TEXT_INLINE_MAX} bytes comes back as text, and a PNG, JPEG, GIF or WebP image up to ${MCP_IMAGE_INLINE_MAX} bytes and ${MCP_IMAGE_MAX_DIM} pixels a side as an image; larger images and other files up to ${MCP_FILE_MAX_BYTES} bytes arrive as saved files. ${MCP_ADDRESS_ADVICE} A file over the limit is refused and nothing is sent. Find attachment ids with confluence_lookup kind=attachments.`;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -108,9 +110,12 @@ function downloadUri(json: unknown): string {
 
 const MCP_DOWNLOAD: McpFileSpec = {
   description: MCP_DOWNLOAD_DESCRIPTION,
-  limitDescription: `Largest file downloaded. Defaults to ${MCP_FILE_MAX_BYTES} bytes, at most ${MCP_FILE_MAX_BYTES}.`,
-  maxBytes: MCP_FILE_MAX_BYTES,
-  defaultBytes: MCP_FILE_MAX_BYTES,
+  limitDescription: mcpLimitDescription(
+    CONFLUENCE_DOWNLOAD_DEFAULT_BYTES,
+    CONFLUENCE_ATTACHMENT_MAX_BYTES,
+  ),
+  maxBytes: CONFLUENCE_ATTACHMENT_MAX_BYTES,
+  defaultBytes: CONFLUENCE_DOWNLOAD_DEFAULT_BYTES,
   project: projectDownload,
   uri: downloadUri,
 };

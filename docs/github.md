@@ -417,12 +417,15 @@ It never writes to GitHub.
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
 GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up
-to 100 MiB (11 MiB on the edge's `/mcp`). A Git LFS file arrives as its pointer,
-marked `lfsPointer: true`. Only a regular file is downloaded: the Git trees at
-the ref must show the path as a plain or executable file with the same blob sha,
-so a symlink (which the Contents API follows to its target) or a submodule is
-refused. The bytes come from the file's raw `download_url` without any
-credential, following at most three `https` redirects.
+to 100 MiB. On the edge's `/mcp` the limits are the same; a file over 11,534,336
+bytes comes back as a one-time download command instead of inside the result
+(Task-1714, [gateway-mcp.md](gateway-mcp.md#download-large-files)). A Git LFS
+file arrives as its pointer, marked `lfsPointer: true`. Only a regular file is
+downloaded: the Git trees at the ref must show the path as a plain or executable
+file with the same blob sha, so a symlink (which the Contents API follows to its
+target) or a submodule is refused. The bytes come from the file's raw
+`download_url` without any credential, following at most three `https`
+redirects.
 
 ### Git through the gateway
 

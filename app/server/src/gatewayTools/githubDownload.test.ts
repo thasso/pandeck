@@ -22,7 +22,9 @@ import { gitBlobSha, GITHUB_DOWNLOAD_MAX_BYTES } from "../githubDownload.ts";
 import { GITHUB_BINARY_NOTE } from "../githubReadContent.ts";
 import { GITHUB_GET_CONTENT_DESCRIPTION } from "../githubReadSchemas.ts";
 import { classifyFile, MCP_FILE_MAX_BYTES } from "./mcpFileResult.ts";
-import { createToolHost, type ToolCaller } from "./host.ts";
+import { createFileBudget, createToolHost, type ToolCaller } from "./host.ts";
+import { createMcpTransfers } from "./mcpTransfers.ts";
+import { createUploadStore } from "./uploads.ts";
 import type { CredentialOutcome } from "./toolCredential.ts";
 import { EDGE_TOOLS } from "./tools.ts";
 
@@ -1009,17 +1011,76 @@ test("/mcp: a small source file classifies as text and a PNG as an image", async
   );
 });
 
-test("/mcp: its own cap, which the over-limit text names", async () => {
+test("/mcp: the client cap, which the over-limit text names (Task-1714 AC1)", async () => {
   serveContents(
-    fileAnswer("big.bin", Buffer.from("x"), { size: MCP_FILE_MAX_BYTES + 1 }),
+    fileAnswer("big.bin", Buffer.from("x"), {
+      size: GITHUB_DOWNLOAD_MAX_BYTES + 1,
+    }),
   );
-  const answer = await edge().mcpCall({ repo: REPO, path: "big.bin" });
+  const answer = await edge().mcpCall({
+    repo: REPO,
+    path: "big.bin",
+    maxBytes: GITHUB_DOWNLOAD_MAX_BYTES,
+  });
   assert.deepEqual(answer, {
     ok: false,
     code: "tool_error",
-    message: tooLarge(MCP_FILE_MAX_BYTES, MCP_FILE_MAX_BYTES),
+    message: tooLarge(GITHUB_DOWNLOAD_MAX_BYTES, GITHUB_DOWNLOAD_MAX_BYTES),
   });
   assert.deepEqual(raw.seen, []);
+});
+
+test("/mcp: an 11534337-byte file gets a download address, not a file part (Task-1714 AC1)", async () => {
+  const bytes = binary(MCP_FILE_MAX_BYTES + 1);
+  serveContents(fileAnswer("data/big.bin", bytes));
+  serveRaw(raw, bytes);
+  const fileBudget = createFileBudget();
+  const transfers = createMcpTransfers({
+    store: createUploadStore({ fileBudget }).transfers,
+    admits: () => true,
+    log: () => {},
+  });
+  const host = createToolHost(EDGE_TOOLS, {
+    log: () => {},
+    fileBudget,
+    downloads: transfers,
+  });
+  const outputs: (() => void)[] = [];
+  const answer = await host.mcpCall(
+    "github_download_file",
+    { repo: REPO, path: "data/big.bin" },
+    {
+      ...callerOf(),
+      // The output settles only after the answer, as on `/mcp`.
+      onSettled: (fn) => outputs.push(fn),
+      transferCaller: {
+        userId: "user-1",
+        binding: { path: "relay", clientId: "client-1" },
+        origin: "https://edge.test:4443",
+      },
+      onDelivered: () => {},
+    },
+  );
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  if (!answer.ok) return;
+  assert.equal(answer.file, undefined);
+  const json = JSON.parse(answer.text) as {
+    sha: string;
+    transport: Record<string, unknown>;
+    download: { method: string; expiresInSeconds: number };
+  };
+  assert.equal(json.sha, gitBlobSha(bytes));
+  assert.deepEqual(json.transport, {
+    name: "big.bin",
+    mimeType: "application/octet-stream",
+    size: bytes.byteLength,
+    sha256: sha256(bytes),
+    deliveredAs: "address",
+  });
+  assert.equal(json.download.method, "GET");
+  assert.equal(json.download.expiresInSeconds, 120);
+  assert.equal(transfers.addresses, 1);
+  assert.equal(fileBudget.reserved, 2 * 25 * 1024 * 1024 + 2 * 1024 * 1024);
 });
 
 test("V6d: the binary note and the edge's github_get_content description name github_download_file", () => {

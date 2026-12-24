@@ -57,12 +57,11 @@ import {
 import type { TransferCaller } from "./descriptor.ts";
 import type { CredentialSource } from "./toolCredential.ts";
 import { NO_SUCH_TOOL, type ToolHost } from "./host.ts";
+import { createOutputHold, type WriterEvent } from "./fileBodyWriter.ts";
 import {
   classifyFile,
-  createOutputHold,
   newPlaceholder,
   writeSplicedFile,
-  type WriterEvent,
 } from "./mcpFileResult.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -467,6 +466,8 @@ export function createMcpHandler(
           },
           {
             signal: controller.signal,
+            // The request's own socket paces the splice (fix1 F001).
+            socket: req.socket,
             ...(options.fileOutputMs !== undefined
               ? { outputMs: options.fileOutputMs }
               : {}),
@@ -489,7 +490,8 @@ export function createMcpHandler(
       log(`mcp request of client ${caller.clientId} failed`);
       if (!res.headersSent)
         rpcError(res, 500, -32603, "The gateway could not serve the request.");
-      else res.destroy();
+      // A finished response has handed its connection on (fix1 F002).
+      else if (!res.writableFinished) res.destroy();
     });
   };
 }

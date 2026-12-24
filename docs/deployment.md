@@ -792,7 +792,17 @@ clients:
   pipelined requests in order. The relay sends one request at a time on each
   connection, so production traffic never pipelines; `clientListener.test.ts`
   pins the behaviour (M3b), so a Bun that serves pipelined requests fails it and
-  gets the Node assertions.
+  gets the Node assertions. A request pipelined after a `/mcp-transfer` download
+  GET on that parser truncates the GET's body (observed natively, Task-1714);
+  pipelining clients are not in the delivery path.
+- Relied on, from the runtimes' source rather than their documented API, and the
+  same on Node 24.22.3 and Bun 1.4.2 (Task-1714): a `ServerResponse` is attached
+  to its socket (`res.socket` set) before it emits `socket`, and a socket's
+  `timeout` emits the current response's `timeout` before the server's. The
+  shared file writer waits on the first and stops on the second
+  (`docs/workers.md` "`/mcp` file results"). A Bun or Node upgrade revalidates
+  both: the pins in `fileBodyWriter.test.ts`, `mcpTransferRoute.test.ts` and
+  `transferTiming.test.ts` must pass on both runtimes.
 - The relay's loopback model port is a sniffing `net` listener that hands
   sockets to an unlistened `http.Server` too, and its clients (engines on this
   machine) may pipeline. Under Bun 1.4.2 that parser loses a request whose head
@@ -1575,7 +1585,7 @@ preview range, invalid or duplicate owners, automatic enrollment without the own
 gateway page, and an ambiguous default email. Messages start with
 `services.personal-assistant.gatewayClient:`.
 
-### Releasing `/mcp` uploads
+### Releasing `/mcp` transfers
 
 `/mcp` uploads (`docs/workers.md` "`/mcp` transfers") need the edge and every
 relay to be at least the Task-1470 release. Deploy the edge first, then restart
@@ -1584,6 +1594,56 @@ a deploy does not restart a relay. Until it is restarted, `gateway_upload_begin`
 through it answers "Uploading through this relay needs a newer relay; nothing
 was uploaded." and reserves nothing; every other tool keeps working. A new relay
 against an old edge changes nothing.
+
+`/mcp` downloads above 11,534,336 bytes (Task-1714) are an edge-only release:
+relays at the Task-1470 release already forward the GET and name their port, so
+no relay is restarted or redeployed. Through an older relay a large download
+answers "Downloading a file over 11534336 bytes through this relay needs a newer
+relay; nothing was downloaded." and holds nothing; smaller downloads keep
+answering inline.
+
+**Reverse proxy.** The relay path does not pass the page's reverse proxy; the
+direct path does. nginx's default response buffering would read a 100 MiB
+download as fast as the edge sends it and spool what exceeds its memory buffers
+to disk, so the user's file lands on the host and the edge's 120 s writer bound
+and file permit no longer cover the client's read. The edge sends
+`x-accel-buffering: no` on every download as a backstop, but the location itself
+must say:
+
+```nginx
+location /mcp-transfer/ {
+    # proxy_pass and headers as for the page's other locations
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    client_max_body_size 100m;
+    proxy_read_timeout 330s;
+    proxy_send_timeout 330s;
+    access_log off;
+}
+```
+
+- `proxy_buffering off` and `proxy_request_buffering off`: stream both ways.
+- `client_max_body_size 100m`: the largest upload.
+- `proxy_http_version 1.1` to the upstream.
+- `proxy_read_timeout` and `proxy_send_timeout` above 300 s (330 s is deployed).
+  They bound upload inactivity behind the edge's 300 s request backstop; they
+  are not the GET writer's 120 s upper bound, which the edge enforces itself. A
+  direct page reader can be cut earlier by the page socket's 10 s inactivity
+  timer. Native progress semantics are not verified, so the 120 s bound does not
+  guarantee a successful download. The direct path remains disabled in
+  production pending Task-1719; relay connections do not use the page idle
+  timer.
+- No access log for the location (`access_log off`, or a `log_format` without
+  `$request` and `$request_uri`): a default line holds the address id. The error
+  log must not quote the request line either; the production edge runs
+  `error_log … crit`, which never does. Neither log may record `Authorization`.
+
+The production edge already has these settings. Another proxy must stream the
+response the same way and follow the same logging rule. Before direct `/mcp` is
+turned on in production (Task-1719), confirm on the host that a large direct
+download leaves nothing in nginx's temp directory and that neither nginx log
+holds an id or `pgt_`; that check is not part of this release.
 
 **Live test.** After a release, run it once through a relay and once over a
 direct connection, with the Atlassian connection on and both write tools on for
@@ -1597,9 +1657,18 @@ direct connection, with the Atlassian connection on and both write tools on for
 3. Attach a file to a new issue under TW-1 in Jira, read it back with
    `jira_download_attachment` and compare the same way.
 
+4. For downloads (after a Task-1714 release, through a relay; directly once
+   Task-1719 turns direct `/mcp` on): attach a file of about 20 MiB of random
+   bytes to a new child page of "Gateway write test", then read it back with
+   `confluence_download_attachment`. The answer is a download command; approve
+   it on its own and compare the saved file's byte count and SHA-256 with the
+   local file and with `transport.sha256`. A small file still comes back inside
+   the result.
+
 Every comparison must match. Then check that the gateway page's request log
 shows the transfer requests only as `/mcp-transfer`, and that no `pgt_` secret
-appears in the edge or relay journal.
+or address id appears in the edge or relay journal (or, for a direct download,
+nginx's logs).
 
 **Timing on the deployed page.** Run these against the page's own listener (a
 reverse proxy that buffers request bodies hides the bounds), with the `mcpOAuth`

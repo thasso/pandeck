@@ -9,6 +9,7 @@
  * host's log line; and the `/mcp` form. Every token, id and name is fake.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import {
   GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES,
@@ -19,7 +20,9 @@ import { driveFileFields } from "../googleDriveRead.ts";
 import { GOOGLE_TEST_TOKEN } from "../test/googleReadFixtures.ts";
 import { pngOf } from "../test/imageHeaders.ts";
 import { DRIVE_DOWNLOAD_TEXT } from "./googleDriveDownload.ts";
-import { createToolHost, type ToolCaller } from "./host.ts";
+import { createFileBudget, createToolHost, type ToolCaller } from "./host.ts";
+import { createMcpTransfers } from "./mcpTransfers.ts";
+import { createUploadStore } from "./uploads.ts";
 import { MCP_FILE_MAX_BYTES, classifyFile } from "./mcpFileResult.ts";
 import type { CredentialOutcome } from "./toolCredential.ts";
 import { EDGE_TOOLS } from "./tools.ts";
@@ -698,13 +701,10 @@ test("/mcp: a text file and a PNG come back classified, with the small closed pr
   );
 });
 
-test("/mcp: its own cap, declared or streamed, named in the over-limit text", async () => {
-  const atCap = DRIVE_DOWNLOAD_TEXT.tooLarge(
-    MCP_FILE_MAX_BYTES,
-    MCP_FILE_MAX_BYTES,
-  );
-  assert.match(atCap, /larger than 11534336 bytes/);
-  serve({ "pdf-1": { ...PDF, size: String(12 * 1024 * 1024) } });
+test("/mcp: the client cap, declared or streamed, named in the over-limit text (Task-1714 AC1)", async () => {
+  const atCap = DRIVE_DOWNLOAD_TEXT.tooLarge(CAP, CAP);
+  assert.match(atCap, /larger than 104857600 bytes/);
+  serve({ "pdf-1": { ...PDF, size: String(CAP + 1) } });
   const declared = await mcpCall({ fileId: "pdf-1", maxDownloadBytes: CAP });
   assert.deepEqual(declared, {
     ok: false,
@@ -713,13 +713,90 @@ test("/mcp: its own cap, declared or streamed, named in the over-limit text", as
   });
   assert.equal(seen.length, 1);
 
+  // A limit above the inline threshold still refuses a longer stream.
+  const limit = MCP_FILE_MAX_BYTES + 1;
+  const overLimit = DRIVE_DOWNLOAD_TEXT.tooLarge(limit, CAP);
   const mib = new Uint8Array(1024 * 1024);
   const stream = countedStream(Array.from({ length: 12 }, () => mib));
   serve({ "doc-1": DOC }, (url) =>
     url.pathname.endsWith("/export") ? stream.response : undefined,
   );
-  const streamed = await mcpCall({ fileId: "doc-1" });
-  assert.deepEqual(streamed, { ok: false, code: "tool_error", message: atCap });
+  const streamed = await mcpCall({ fileId: "doc-1", maxDownloadBytes: limit });
+  assert.deepEqual(streamed, {
+    ok: false,
+    code: "tool_error",
+    message: overLimit,
+  });
   assert.equal(stream.state.cancelled, true);
   assert.equal(stream.state.pulled, 12);
+});
+
+test("/mcp: above 11534336 bytes the answer keeps the projected file and adds transport and a download address (Task-1714 AC2)", async () => {
+  const size = MCP_FILE_MAX_BYTES + 1;
+  const bytes = new Uint8Array(size).map((_b, i) => i % 251);
+  serve({ "pdf-1": { ...PDF, size: String(size) } }, () => bytesOf(bytes));
+  const fileBudget = createFileBudget();
+  const transfers = createMcpTransfers({
+    store: createUploadStore({ fileBudget }).transfers,
+    admits: () => true,
+    log: () => {},
+  });
+  const withAddress = createToolHost(EDGE_TOOLS, {
+    log: (line) => lines.push(line),
+    fileBudget,
+    downloads: transfers,
+  });
+  const delivered: ((flushed: boolean) => void)[] = [];
+  const outputs: (() => void)[] = [];
+  const answer = await withAddress.mcpCall(
+    "google_drive_download",
+    { fileId: "pdf-1" },
+    {
+      ...callerOf(),
+      // The output settles only after the answer, as on `/mcp`.
+      onSettled: (fn) => outputs.push(fn),
+      transferCaller: {
+        userId: "user-1",
+        binding: { path: "relay", clientId: "client-1" },
+        origin: "https://edge.test:4443",
+      },
+      onDelivered: (fn) => delivered.push(fn),
+    },
+  );
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  if (!answer.ok) return;
+  assert.equal(answer.file, undefined);
+  const json = JSON.parse(answer.text) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(json), [
+    "status",
+    "file",
+    "exportMimeType",
+    "sourceBytes",
+    "transport",
+    "download",
+    "next",
+  ]);
+  assert.deepEqual(json.file, {
+    id: "pdf-1",
+    name: "Q4/plan.pdf",
+    mimeType: "application/pdf",
+    size,
+    modifiedTime: PDF.modifiedTime,
+  });
+  assert.deepEqual(json.transport, {
+    name: driveDownloadName(PDF, null),
+    mimeType: "application/pdf",
+    size,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    deliveredAs: "address",
+  });
+  assert.equal(transfers.addresses, 1);
+  assert.equal(delivered.length, 1);
+  // The output settles: the address still holds the permit.
+  for (const fn of outputs.splice(0)) fn();
+  assert.equal(fileBudget.reserved, 2 * 50 * 1024 * 1024 + 2 * 1024 * 1024);
+  // An unflushed answer burns the address and frees the permit.
+  delivered[0]!(false);
+  assert.equal(transfers.addresses, 0);
+  assert.equal(fileBudget.reserved, 0);
 });

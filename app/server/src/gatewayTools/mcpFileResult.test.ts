@@ -18,14 +18,13 @@ import {
   MCP_TEXT_INLINE_MAX,
   base64Length,
   classifyFile,
-  createOutputHold,
   encodePiece,
   newPlaceholder,
   writeSplicedFile,
   type Classified,
   type InlineLimits,
-  type WriterEvent,
 } from "./mcpFileResult.ts";
+import { createOutputHold, type WriterEvent } from "./fileBodyWriter.ts";
 import { retentionControl, settleGc } from "../test/forcedGc.ts";
 import { pngHeader } from "../test/imageHeaders.ts";
 
@@ -478,12 +477,14 @@ test("pieces are views of at most 3 MiB from 3-aligned offsets, and join to the 
 
 /**
  * A response whose `write` refuses when `blocked`, and whose `destroy` only
- * records: the test decides when `close` follows.
+ * records: the test decides when `close` follows. A write's callback runs
+ * on a microtask (the chunk is out at once); its queue is always empty.
  */
 class FakeResponse extends EventEmitter {
   destroyed = false;
   blocked = false;
   destroys = 0;
+  readonly writableLength = 0;
   chunks: string[] = [];
   head:
     { status: number; headers: Record<string, string | number> } | undefined;
@@ -491,12 +492,13 @@ class FakeResponse extends EventEmitter {
   writeHead(status: number, headers: Record<string, string | number>) {
     this.head = { status, headers };
   }
-  write(chunk: string): boolean {
+  write(chunk: string, callback?: () => void): boolean {
     this.chunks.push(chunk);
+    if (callback) queueMicrotask(callback);
     return !this.blocked;
   }
-  end(chunk: string) {
-    this.chunks.push(chunk);
+  end(chunk?: string) {
+    if (chunk !== undefined) this.chunks.push(chunk);
     this.ended = true;
   }
   destroy() {
@@ -633,7 +635,9 @@ test("drain resumes the writer piece by piece", async () => {
   res.blocked = true;
   const bytes = new Uint8Array(7 * MiB).map((_v, i) => i % 13);
   const run = startWriter(res, bytes);
-  for (let round = 0; round < 4 && !res.ended; round += 1) {
+  // The prefix, three pieces, then the suffix, each refused (fix1: the
+  // suffix is its own write before the empty end).
+  for (let round = 0; round < 5 && !res.ended; round += 1) {
     await tick();
     res.emit("drain");
   }

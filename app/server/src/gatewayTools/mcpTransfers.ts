@@ -28,13 +28,29 @@
  *   refused request's body is never read.
  * - **The socket (AC4, requester ruling M1).** `handle` marks it before any
  *   await: `active` until the transfer's reply finishes or the response
- *   closes, then `done`. Both listeners call `heldByTransfer` before any
+ *   closes (a winning GET: until its output hold settles), then `done`. Both listeners call `heldByTransfer` before any
  *   other dispatch, `checkContinue` and the model port's CONNECT included: a
  *   later request on an active socket is not dispatched; closed with the
  *   transfer, and it starts no timer and gets no 100 Continue. One on a done
  *   socket is destroyed at once. A listener refusing a transfer before
  *   `handle` (relay id, registry, admission) marks and ends the socket the
  *   same way through `closeRefusedTransfer`, body unread.
+ *
+ * - **Downloads** (Task-1714, plan v05 D12): above the inline threshold the
+ *   host asks `offerDownload` for an address that alone holds the fetched
+ *   bytes and the end of the file permit's address hold. It is born
+ *   `pending`, becomes `ready` only when the answer's flush is confirmed
+ *   (`delivered(true)`; `false` burns it) and `taken` by the one GET that
+ *   wins. The same redemption serves `GET /mcp-transfer/<id>`, by kind: a
+ *   download needs the binding's caller to still expose its origin tool and
+ *   no request body; then the take, and the raw bytes under
+ *   `MCP_FILE_OUTPUT_MS` with the shared body writer, which owns the socket
+ *   exclusively and succeeds only once its queue is empty. Its one terminal
+ *   step (start-window expiry from issue, an unflushed answer, or the GET's
+ *   writer exit together with the response's `finish` or `close`) deletes
+ *   the address, drops the bytes and releases the hold once. A loser, a
+ *   GET on a `pending` address and a method that does not match the kind
+ *   change nothing.
  *
  * Neither the secret nor the address id is logged or echoed; the listeners
  * mask the path to `/mcp-transfer` in every trace and record. Nothing here names a product: the store's
@@ -44,6 +60,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type http from "node:http";
 import type { Socket } from "node:net";
 import type { TransferCaller } from "./descriptor.ts";
+import { createOutputHold, writeFileBody } from "./fileBodyWriter.ts";
+import { MCP_FILE_MAX_BYTES } from "./mcpFileResult.ts";
 import {
   MCP_TRANSFER_START_MS,
   UPLOAD_CHUNK_MAX_BYTES,
@@ -190,9 +208,36 @@ function beginFiles(
   return { files: valid };
 }
 
+/** The fixed texts a download address's GET is answered with (DL8). */
+export const DOWNLOAD_TEXT = {
+  invalid:
+    "This download address is not valid, already used or expired; nothing was sent. Call the download tool again.\n",
+  method: "This download address only accepts GET; nothing was sent.\n",
+  request:
+    "Fetch the file with the command the download tool answered, unchanged except for the output file path; nothing was sent.\n",
+  off: "This tool is turned off for /mcp on the gateway page; nothing was sent.\n",
+} as const;
+
+/** A large download through a relay too old to report its port (DL7). */
+export const DOWNLOAD_RELAY_TOO_OLD = `Downloading a file over ${MCP_FILE_MAX_BYTES} bytes through this relay needs a newer relay; nothing was downloaded.`;
+/** A large download on a caller that cannot redeem an address (DL7). */
+export const DOWNLOAD_UNAVAILABLE = `Files over ${MCP_FILE_MAX_BYTES} bytes cannot be downloaded on this connection; nothing was downloaded.`;
+/** The address answer's advice (D12, AC2): the command alone, then the digest. */
+const DOWNLOAD_NEXT =
+  "Run download.command on its own, not chained with other commands, within 120 seconds, replacing <output file> with the path to save the file to. Then check that the saved file's SHA-256 equals transport.sha256.";
+
+/** The command head both directions share: the secret on stdin. */
+const commandHead = (secret: string): string =>
+  `printf 'Authorization: Bearer %s\\n' '${secret}' | curl -q -fsS --max-redirs 0 -H @-`;
+
 /** The answered command: the secret on stdin, never curl's argv or the URL. */
 export function transferCommand(secret: string, url: string): string {
-  return `printf 'Authorization: Bearer %s\\n' '${secret}' | curl -q -fsS --max-redirs 0 -H @- -T <local file> '${url}'`;
+  return `${commandHead(secret)} -T <local file> '${url}'`;
+}
+
+/** A download's command (D12): the same head, the body to `<output file>`. */
+export function downloadCommand(secret: string, url: string): string {
+  return `${commandHead(secret)} -o <output file> '${url}'`;
 }
 
 /** One file of `begin`'s answer. */
@@ -237,7 +282,8 @@ export interface TransferTiming {
   admitLongBody(): void;
 }
 
-interface Address {
+interface UploadAddress {
+  kind: "upload";
   secretHash: Buffer;
   owner: TransferOwner;
   issuedAt: number;
@@ -246,8 +292,62 @@ interface Address {
   size: number;
 }
 
+/**
+ * A download address (DL2): `pending` until its answer's flush is confirmed,
+ * then `ready`, then `taken` by the one GET that wins. Only this record holds
+ * the bytes; its terminal step drops them and ends the permit's address hold.
+ */
+interface DownloadAddress {
+  kind: "download";
+  secretHash: Buffer;
+  owner: TransferOwner;
+  issuedAt: number;
+  originTool: string;
+  size: number;
+  bytes: Uint8Array | undefined;
+  state: "pending" | "ready" | "taken";
+  /** The start window's timer; cleared at the take. */
+  timer: ReturnType<typeof setTimeout> | undefined;
+  ended: boolean;
+  /** The permit's address hold: called once, by the terminal step. */
+  release(): void;
+}
+
+type Address = UploadAddress | DownloadAddress;
+
+/** What the host asks for above the inline threshold (DL2, DL4). */
+interface DownloadRequest {
+  /** The caller's transfer identity; issuing needs its origin. */
+  caller: TransferCaller & { origin: string };
+  /** The registry's name of the tool that fetched the bytes. */
+  originTool: string;
+  bytes: Uint8Array;
+  /** Ends the permit's address hold; the registry calls it exactly once. */
+  release(): void;
+}
+
+/** An issued download address: the answer's part and its delivery hook. */
+interface DownloadOffer {
+  answer: {
+    download: {
+      method: "GET";
+      url: string;
+      command: string;
+      expiresInSeconds: number;
+    };
+    next: string;
+  };
+  /**
+   * The answer's flush (DL4): `true` makes the address redeemable, `false`
+   * burns it. A call after expiry, burn or an earlier call does nothing.
+   */
+  delivered(flushed: boolean): void;
+}
+
 export interface McpTransfers {
   begin(files: unknown, caller: TransferCaller | undefined): BeginOutcome;
+  /** Issues a `pending` download address holding `bytes` (DL2). */
+  offerDownload(request: DownloadRequest): DownloadOffer;
   handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -264,6 +364,8 @@ interface McpTransfersOptions {
   admits(exposed: (name: string) => boolean): boolean;
   log?: (line: string) => void;
   startMs?: number;
+  /** A download GET's body bound; tests only (default `MCP_FILE_OUTPUT_MS`). */
+  outputMs?: number;
   now?: () => number;
 }
 
@@ -285,16 +387,24 @@ export function heldByTransfer(req: http.IncomingMessage): boolean {
   return state !== undefined;
 }
 
-/** Marks `req`'s socket `active` until `res` finishes or closes. */
+/**
+ * Marks `req`'s socket `active` until `res` finishes or closes. The answer
+ * detaches both listeners: a winning GET moves the socket to `done` itself,
+ * once its writer has exited (fix1 step 7).
+ */
 function markTransferSocket(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-): void {
+): () => void {
   const socket = req.socket;
   transferSockets.set(socket, "active");
   const done = () => transferSockets.set(socket, "done");
   res.once("finish", done);
   res.once("close", done);
+  return () => {
+    res.off("finish", done);
+    res.off("close", done);
+  };
 }
 
 /**
@@ -357,6 +467,7 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
     res: http.ServerResponse,
     status: number,
     text: string,
+    allow?: string,
   ): void => {
     if (res.headersSent || res.destroyed) return;
     res.writeHead(status, {
@@ -364,8 +475,28 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
       "content-length": Buffer.byteLength(text),
       "cache-control": "no-store",
       connection: "close",
+      ...(allow === undefined ? {} : { allow }),
     });
     res.end(text);
+  };
+
+  /**
+   * A download's one terminal step (DL3): it leaves the registry, drops its
+   * bytes and ends the permit's address hold, once whatever calls it.
+   */
+  const endDownload = (
+    id: string,
+    address: DownloadAddress,
+    word: string,
+  ): void => {
+    if (address.ended) return;
+    address.ended = true;
+    if (addresses.get(id) === address) addresses.delete(id);
+    clearTimeout(address.timer);
+    address.timer = undefined;
+    address.bytes = undefined;
+    log(`mcp-transfer ${address.owner.binding.path} ${word}`);
+    address.release();
   };
 
   return {
@@ -418,6 +549,7 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
       const issuedAt = now();
       for (const { file, ref, id, secret } of issued)
         addresses.set(id, {
+          kind: "upload",
           secretHash: hashOf(secret),
           owner,
           issuedAt,
@@ -449,32 +581,165 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
       };
     },
 
+    offerDownload({ caller, originTool, bytes, release }) {
+      const id = randomBytes(16).toString("hex");
+      const secret = `pgt_${randomBytes(32).toString("base64url")}`;
+      const address: DownloadAddress = {
+        kind: "download",
+        secretHash: hashOf(secret),
+        owner: { userId: caller.userId, binding: caller.binding },
+        issuedAt: now(),
+        originTool,
+        size: bytes.byteLength,
+        bytes,
+        state: "pending",
+        timer: undefined,
+        ended: false,
+        release,
+      };
+      // DL5: the start window runs from issue, whether or not it was flushed.
+      address.timer = setTimeout(() => {
+        if (address.state !== "taken") endDownload(id, address, "expired");
+      }, startMs);
+      address.timer.unref?.();
+      addresses.set(id, address);
+      const url = `${caller.origin}${MCP_TRANSFER_PREFIX}${id}`;
+      return {
+        answer: {
+          download: {
+            method: "GET",
+            url,
+            command: downloadCommand(secret, url),
+            expiresInSeconds: Math.floor(startMs / 1000),
+          },
+          next: DOWNLOAD_NEXT,
+        },
+        delivered(flushed) {
+          if (address.ended || address.state !== "pending") return;
+          if (flushed) address.state = "ready";
+          else endDownload(id, address, "unflushed");
+        },
+      };
+    },
+
     handle(req, res, route, timing) {
       // Before anything can await: the listener dispatches nothing more on
       // this socket (AC4, A6's ordering note).
-      markTransferSocket(req, res);
+      const unmark = markTransferSocket(req, res);
       const outcome = (word: string) =>
         log(`mcp-transfer ${route.listener.path} ${word}`);
-      const refuse = (status: number, text: string, word: string): void => {
+      const refuse = (
+        status: number,
+        text: string,
+        word: string,
+        allow?: string,
+      ): void => {
         outcome(word);
         endAfterRefusal(req, res);
-        reply(res, status, text);
+        reply(res, status, text, allow);
+      };
+      // Before the lookup the method picks the texts (DL6 step 1): a GET's
+      // are the download's, everything else keeps PR1's upload texts.
+      const early = req.method === "GET" ? DOWNLOAD_TEXT : TRANSFER_TEXT;
+      /**
+       * A redeemed download (DL6 steps 5-8): no request body, the take, then
+       * the raw bytes under the output bound. The terminal step runs once
+       * the writer has exited and the response has finished or closed.
+       */
+      const serveDownload = (key: string, address: DownloadAddress): void => {
+        const length = req.headers["content-length"];
+        if (
+          req.headers["transfer-encoding"] !== undefined ||
+          (length !== undefined && length !== "0")
+        )
+          return refuse(400, DOWNLOAD_TEXT.request, "length");
+        // The take (DL6 step 6), synchronous since the `ready` check: one
+        // winner; a later GET finds `taken`, then nothing.
+        address.state = "taken";
+        clearTimeout(address.timer);
+        address.timer = undefined;
+        const bytes = address.bytes!;
+        let word = "interrupted";
+        // The socket stays `active` until the writer has exited and the
+        // response has ended, not at `finish` (fix1 step 7): a response may
+        // finish while its socket still holds the bytes.
+        unmark();
+        const socket = req.socket;
+        const hold = createOutputHold(res);
+        hold.onSettled(() => {
+          transferSockets.set(socket, "done");
+          endDownload(key, address, word);
+        });
+        const exited = hold.writerStarted();
+        void writeFileBody(
+          res,
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": address.size,
+              "content-disposition": "attachment",
+              "x-content-type-options": "nosniff",
+              "cache-control": "no-store",
+              connection: "close",
+              // DL9: a proxy that missed `proxy_buffering off` still streams.
+              "x-accel-buffering": "no",
+            },
+            bytes,
+          },
+          {
+            // No other response can use this socket (AC4): it is drained
+            // and owned to the end (fix1 F001).
+            ownership: "exclusive",
+            socket,
+            ...(options.outputMs === undefined
+              ? {}
+              : { outputMs: options.outputMs }),
+          },
+        )
+          // It never rejects; were it to, the bytes stop and the hold ends.
+          .catch((): "stopped" => {
+            res.destroy();
+            return "stopped";
+          })
+          .then((exit) => {
+            word =
+              exit === "finished"
+                ? "served"
+                : exit === "timeout"
+                  ? "timeout"
+                  : "interrupted";
+            exited();
+          });
       };
 
       const url = req.url ?? "";
-      if (url.includes("?")) return refuse(400, TRANSFER_TEXT.request, "query");
+      if (url.includes("?")) return refuse(400, early.request, "query");
       const id = ID_PATH_RE.exec(url)?.[1];
-      if (req.method !== "PUT")
+      if (req.method !== "PUT" && req.method !== "GET")
         return refuse(405, TRANSFER_TEXT.method, "method");
       if (req.headers.origin !== undefined)
-        return refuse(403, TRANSFER_TEXT.request, "origin");
+        return refuse(403, early.request, "origin");
       const auth = authorizations(req);
       const secret =
         auth.length === 1 ? BEARER_RE.exec(auth[0]!)?.[1] : undefined;
-      if (!secret) return refuse(401, TRANSFER_TEXT.request, "authorization");
+      if (!secret) return refuse(401, early.request, "authorization");
       const address = id === undefined ? undefined : addresses.get(id);
       if (!address || now() - address.issuedAt > startMs)
-        return refuse(404, TRANSFER_TEXT.invalid, "unknown");
+        return refuse(404, early.invalid, "unknown");
+      // Redeemable (DL4): a download only once its answer was flushed, and
+      // only until one GET took it.
+      if (address.kind === "download" && address.state !== "ready")
+        return refuse(
+          404,
+          early.invalid,
+          address.state === "pending" ? "pending" : "taken",
+        );
+      // The method must match the kind (DL6 step 3): the address is unchanged.
+      if (address.kind === "upload" && req.method !== "PUT")
+        return refuse(405, TRANSFER_TEXT.method, "method", "PUT");
+      if (address.kind === "download" && req.method !== "GET")
+        return refuse(405, DOWNLOAD_TEXT.method, "method", "GET");
       const { listener } = route;
       const bound =
         listener.path === "relay"
@@ -483,10 +748,14 @@ export function createMcpTransfers(options: McpTransfersOptions): McpTransfers {
               clientId: listener.clientId,
             }) && listener.userId === address.owner.userId
           : address.owner.binding.path === "direct";
-      if (!bound) return refuse(404, TRANSFER_TEXT.invalid, "binding");
+      if (!bound) return refuse(404, early.invalid, "binding");
       if (!timingSafeEqual(hashOf(secret), address.secretHash))
-        return refuse(404, TRANSFER_TEXT.invalid, "secret");
+        return refuse(404, early.invalid, "secret");
       const exposed = route.exposed(address.owner);
+      if (address.kind === "download")
+        return exposed?.(address.originTool) === true
+          ? serveDownload(id!, address)
+          : refuse(403, DOWNLOAD_TEXT.off, "off");
       if (!exposed || !options.admits(exposed))
         return refuse(403, TRANSFER_TEXT.off, "off");
       const length = req.headers["content-length"];

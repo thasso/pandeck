@@ -4768,6 +4768,58 @@ use the typed `coder.api` client method below.
     `attachmentId` needs `fileName` equal to that attachment's title. The result
     projects each item's `fileName`, `size` and `sha256`; action keys
     (`jira:write`, `confluence:write`) and hints are unchanged.
+  - **Downloads** (Task-1714; `mcpTransfers.ts` `offerDownload`, the host's
+    `downloads`, `fileBodyWriter.ts`). A `/mcp` file answer above 11,534,336
+    bytes ("`/mcp` file results" below) gets a download address in the same
+    registry: the same id, secret, hash, binding and 120 s window, plus the
+    origin tool's name. It is issued only when the caller reports delivery, has
+    a transfer identity with its origin, and the host has the registry;
+    otherwise the call answers `tool_error` "Downloading a file over 11534336
+    bytes through this relay needs a newer relay; nothing was downloaded." (a
+    relay binding without its port) or "Files over 11534336 bytes cannot be
+    downloaded on this connection; nothing was downloaded.", issuing nothing.
+    The address alone holds the bytes and the end of the file permit's third
+    hold. It is born `pending` and becomes `ready` only when its answer's flush
+    is confirmed; an unflushed answer, or a final text over the tool's
+    `maxResultChars`, burns it. The window runs from issue: a `pending` or
+    `ready` address expires at 120 s. `GET /mcp-transfer/<id>` goes through the
+    same route and order as a PUT. Before the lookup a GET gets the download
+    texts ("This download address …; nothing was sent."), every other method
+    PR1's upload texts. Then, by kind: a download must be `ready` (else 404, a
+    `pending` one unchanged); a method that does not match the address's kind is
+    405 with that kind's text and `allow`, the address unchanged; after the
+    binding and secret, the owner's current exposure must still offer the origin
+    tool (403), and the GET must carry no body (`Transfer-Encoding`, or
+    `Content-Length` other than absent or `0`: 400, still redeemable). The take
+    makes it `taken` (a later GET: 404, changing nothing). The response is 200
+    `application/octet-stream` with `content-length`,
+    `content-disposition: attachment`, `x-content-type-options: nosniff`,
+    `cache-control: no-store`, `connection: close` and `x-accel-buffering: no`;
+    the raw bytes go in views of at most 3 MiB under the shared writer's 120 s
+    upper bound (`MCP_FILE_OUTPUT_MS`). This is not a success guarantee: the
+    direct page connection's 10 s socket-inactivity timer can stop a very slow
+    reader earlier, and native progress semantics are not verified. Direct
+    `/mcp` remains disabled in production pending Task-1719. Relay connections
+    use the model port and do not have the page's idle timer. The writer owns
+    the request's socket exclusively: after each piece it waits for any owed
+    `drain`, then for the socket's queue to be empty, and it succeeds only at
+    the response's `finish` with that queue seen empty while the socket is live,
+    so a response that finishes early (Bun's handed TLS sockets) does not end
+    the GET. It stops at the bound, a response or socket `error`, the socket's
+    or an unfinished response's `close`, or the response's own `timeout` (the
+    page's idle bound, "Streaming" below, `interrupted`); then it destroys the
+    response and the socket and waits for the socket's actual `close`. A GET
+    never extends the request's body timer. The download command's separate 120
+    s start window runs from address issue; it is not the writer's 120 s limit.
+    Once the writer has exited and the response has emitted `finish` or `close`,
+    in either order, the socket becomes done, then the address is deleted, its
+    bytes dropped and the permit hold ended, exactly once; until then a later
+    request on the socket is held, not dispatched. On Bun 1.4.2 a request
+    pipelined after a GET on the model port truncates the GET's body ("Bun
+    runtime differences" in `docs/deployment.md`); pipelining clients are not in
+    the delivery path. Addresses live in memory: a restart drops them, and a
+    later GET gets 404. Log words add `pending`, `served`, `interrupted`,
+    `timeout`, `expired` and `unflushed`.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.
@@ -5278,10 +5330,20 @@ use the typed `coder.api` client method below.
   (`file.mcp`) and answer the file inside the `tools/call` result: no
   `gateway-client` wire changes, and the client listing never carries
   `file.mcp`.
-  - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
-    (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
-    it before any classification, and an over-limit call answers P7a's text with
-    that number and sends no file byte. A UTF-8 text file up to 32,768 bytes
+  - **Limits.** Each tool's `/mcp` default and cap equal its client ones (Jira,
+    Confluence and Drive 50 MiB and 100 MiB, GitHub 25 MiB and 100 MiB;
+    Task-1714); P7a's metadata precheck and streamed check enforce them before
+    any classification, and an over-limit call answers P7a's text with those
+    numbers and sends no file byte. A file of at most 11,534,336 bytes
+    (`MCP_FILE_MAX_BYTES`, the inline threshold) is answered in the result as
+    below. A larger one gets a download address instead ("`/mcp` transfers",
+    "Downloads"): one JSON text part, the projection plus
+    `transport: {name, mimeType, size, sha256, deliveredAs: "address"}`,
+    `download: {method: "GET", url, command, expiresInSeconds: 120}` and `next`,
+    with no file part. The command is the upload's with `-o <output file>`; the
+    descriptions and `next` ask the agent to run it on its own within 120 s,
+    then check the SHA-256 against `transport.sha256`. Drive's projected `file`
+    stays beside `transport`. A UTF-8 text file up to 32,768 bytes
     (`MCP_TEXT_INLINE_MAX`) and a PNG, JPEG, GIF or WebP image up to 8,389,778
     bytes (`MCP_IMAGE_INLINE_MAX`) and 7,900 pixels a side (`MCP_IMAGE_MAX_DIM`)
     go inline; every other file, larger images included, goes as a saved file.
@@ -5308,19 +5370,66 @@ use the typed `coder.api` client method below.
     attachment's own, else the download's `Content-Type`.
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
-    the answer is a fixed 500 "Internal error." with no file byte. The body is
-    then written as its prefix, the file's base64 in pieces of at most 3 MiB of
-    input, and its suffix, with an exact `content-length`. The next piece is
-    written at once unless the previous `write()` returned false; only then does
-    the writer wait for `drain`. The exchange's bound ends when the SDK answers;
-    writing the body has its own 120 s bound (`MCP_FILE_OUTPUT_MS`), after
-    which, or when the reader goes away, the response is destroyed.
-  - **Permit.** The download's permit is released once both holds have settled:
-    the execution, and the response's `finish` or `close` with the writer
-    stopped. A plain or failure answer, the exchange's 504 and an early close
-    settle the output hold the same way. A `/mcp` download shares the one
-    budget, so it answers the busy text above while a client download or upload
-    holds it, and holds it against them.
+    the answer is a fixed 500 "Internal error." with no file byte. Nothing, head
+    included, is written until the response is attached to the request's socket
+    (`res.socket === req.socket`); a pipelined response waits there, under the
+    output bound, behind the one before it. It is woken by the response's
+    `socket` event, which is in the runtimes' source, not their documented API:
+    on Node 24.22.3 and Bun 1.4.2 `assignSocket` makes the response the socket's
+    owner and sets `res.socket`, then emits `socket`, then flushes. A runtime
+    upgrade revalidates this order (the event pins in `fileBodyWriter.test.ts`).
+    The body is then written as its prefix, the file's base64 in pieces of at
+    most 3 MiB of input, and its suffix, with an exact `content-length`. After
+    each write the writer waits for `drain` if `write()` returned false, then
+    for the request's socket to have an empty queue, so at most one piece is
+    queued. The suffix is its own write: its callback, any owed `drain` and
+    freshly empty response and socket queues must all be seen before the empty
+    `end()`. The response's `finish` then hands the keep-alive connection on at
+    once: nothing of this writer touches it again, whatever a later response
+    queues. The exchange's bound ends when the SDK answers; writing the body has
+    its own 120 s writer bound (`MCP_FILE_OUTPUT_MS`), which is an upper bound;
+    when it expires, or when the reader goes away, the unfinished response is
+    destroyed. Whether the socket is the writer's is decided at that stop: once
+    attached, the socket is destroyed too and the writer waits for its `close`,
+    the output bound still armed. Stopped before attachment, the writer has
+    written nothing and owns no socket: it destroys only its response, never the
+    preceding owner's socket, and exits at once; a module-level `once("socket")`
+    hook that holds nothing of the file destroys the connection if that response
+    is ever assigned. Every wait reads state without acting on it and is
+    published before the writer's end is checked, so a stop never leaves it
+    unwoken.
+  - **Client inactivity** (Task-1714 F005). While the writer runs, the response
+    it writes, attached to the live captured socket, may emit `timeout` on a
+    listener with an idle bound (the page's, 10 s; `/mcp` there 170 s). The
+    writer then stops at once, in that listener, and its usual teardown destroys
+    the response, then the socket; the word is `interrupted`, not `timeout`. It
+    relies on the runtimes' order, in their source, not their documented API: on
+    Node 24.22.3 and Bun 1.4.2 the socket's `timeout` emits the current
+    response's `timeout` before the server's, whose callback (the page's)
+    destroys the socket after the writer has. On Bun 1.4.2 a page GET whose
+    socket the page destroyed first emitted neither close, and its permit was
+    still held 135 s later. The writer sets and resets no timer, does not react
+    to another response's timeout or once it has finished, and changes neither
+    completion rule: the exit still waits for the socket's real `close`, and the
+    hold for the response's `finish` or `close`. A close lost or delayed by any
+    other means still holds the permit. The model port turns idle off while a
+    request is open, so only the output bound applies there. A runtime upgrade
+    revalidates this order (the F005 pins in `fileBodyWriter.test.ts`,
+    `transferTiming.test.ts` and `mcpTransferRoute.test.ts`).
+  - **Permit.** The download's permit is released once its holds have settled:
+    the execution, the response's `finish` or `close` with the writer stopped
+    (so not before its last bytes have left the socket's queue, or a discarded
+    socket it owned has closed; a response stopped before attachment holds no
+    byte and releases at its own `close`), and, for an address answer, the
+    address's end (expiry, burn, or its GET's writer exit together with that
+    response's `finish` or `close`). A plain or failure answer, the exchange's
+    504 and an early close settle the output hold the same way. A `/mcp`
+    download shares the one budget, so it answers the busy text above while a
+    client download or upload holds it, and holds it against them. An address
+    answer keeps the permit (2E + 2 MiB, 102 MiB at the default E) and the
+    file's bytes after the fetch for up to 120 s of start window plus the GET's
+    120 s writer bound; meanwhile every other file call and upload is busy.
+    Task-1705 lifts the single permit.
 
 - **Client-mode uploads** (`gateway-client/1.3`, Task-1441 P8a;
   `gatewayTools/uploads.ts`, decoded in `gateway/clientMethods.ts`). Pandeck
@@ -6638,7 +6747,9 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   request until the answer finishes. A client gets about 10 s for headers and
   body together, a client that sends its headers fast 5 s for the body. Only an
   admitted `/mcp-transfer/` PUT lifts that timer, up to the 300 s request bound,
-  which no other request reaches. An answer sent before its request's body ended
+  which no other request reaches. A `/mcp-transfer/` download GET is body-less
+  and never lifts it: its response is bounded by the writer's 120 s and the 10 s
+  socket inactivity (Task-1714). An answer sent before its request's body ended
   carries `Connection: close`, and the socket is destroyed when the answer
   finishes unless the body has ended; `/mcp` and `/mcp-transfer/` keep their 1 s
   grace, so a 413 stays readable. `/api/integrations/atlassian/set` takes 4 KiB
