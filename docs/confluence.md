@@ -241,15 +241,22 @@ Atlassian credential and no approval card: the client's approval of the call is
 the user's consent, and Confluence changes as soon as the call runs. Its
 schema's structure is the local one. It differs as follows:
 
-- **Uploads come from Pandeck, in client mode only** (Task-1441 P8a). Pandeck
-  freezes each source into the session's attachments, the card shows the file as
-  the local card does, and on approval Pandeck sends the approved bytes to the
-  edge before the apply that writes them (`docs/workers.md` "Gateway uploads"
-  and "Client-mode uploads"). On `/mcp`, which has no byte source, an
-  `uploadAttachment` item still refuses the whole call before anything is read
-  or sent ("Uploading attachments isn't available on this connection yet; upload
-  from a Pandeck session in client mode instead. Nothing was written to
-  Confluence.", Task-1441 P7b).
+- **Uploads come from the caller's machine.** In client mode (Task-1441 P8a)
+  Pandeck freezes each source into the session's attachments, the card shows the
+  file as the local card does, and on approval Pandeck sends the approved bytes
+  to the edge before the apply that writes them (`docs/workers.md` "Gateway
+  uploads" and "Client-mode uploads"). On `/mcp` (Task-1470) the harness first
+  sends each file with `gateway_upload_begin` and its upload commands
+  (`docs/workers.md` "`/mcp` transfers", user guide `docs/gateway-mcp.md`). Its
+  `uploadAttachment` item then names `sourceUploadRef`, `fileName` (required,
+  1-255 characters, as declared at begin), `size` and `sha256` instead of
+  `sourceAttachmentId` or `sourcePath`. One call takes every file of one begin,
+  at most 10 and 100 MiB together; the edge checks each file's bytes and digest
+  before reading the credential, and any mismatch writes nothing. With
+  `attachmentId` (a new version) `fileName` must equal that attachment's title,
+  else the call is refused with nothing written. The result repeats each item's
+  `fileName`, `size` and `sha256`, which the harness's prompt showed for
+  approval.
 - **A sign-in from before the upload scope gets a 403.** Uploads need
   `write:confluence-file`, which the gateway asks for since Task-1439 P1. A user
   whose Atlassian grant is older keeps the old scopes, so Confluence refuses the

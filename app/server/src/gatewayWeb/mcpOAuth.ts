@@ -39,6 +39,16 @@ import {
 } from "@assistant/shared/gatewayUi";
 import { parseJson } from "./accounts.ts";
 
+/** The page's body bound: only an admitted upload may lift it (U8, D11). */
+export interface TransferTiming {
+  admitLongBody(): void;
+}
+
+/** Whether `url` is an `/mcp` upload address's raw target (Task-1470 D2). */
+export function isTransferTarget(url: string): boolean {
+  return url.startsWith("/mcp-transfer/");
+}
+
 /** Tokens the port answers for a code or a refresh. */
 export interface GatewayWebMcpTokens {
   accessToken: string;
@@ -75,6 +85,24 @@ export interface GatewayWebMcp {
     res: ServerResponse,
     grant: { userId: string; grantId: string },
   ): void;
+  /**
+   * `/mcp-transfer/<id>` (Task-1470 D2): the edge redeems the upload address
+   * and reads its body, answering itself. It calls `timing.admitLongBody()`
+   * only once the address is admitted, and never logs the secret or the id.
+   */
+  transfer(
+    req: IncomingMessage,
+    res: ServerResponse,
+    timing: TransferTiming,
+  ): void;
+  /**
+   * The listener's first step for every HTTP request event (AC4): true when
+   * an upload used the socket, so the request is not dispatched; closed
+   * with the transfer.
+   */
+  heldByTransfer(req: IncomingMessage): boolean;
+  /** Marks and closes the socket of an upload refused before `transfer`. */
+  closeRefusedTransfer(req: IncomingMessage, res: ServerResponse): void;
   list(userId: string): GatewayUiMcpGrant[];
   setScopes(
     userId: string,
@@ -624,15 +652,22 @@ export function createMcpOAuth(options: McpOAuthOptions) {
 
   /**
    * The routes outside the page's session and mutation gate: discovery,
-   * registration, authorization, tokens and `/mcp`. True when it answered.
+   * registration, authorization, tokens, `/mcp` and its upload addresses.
+   * True when it answered.
    */
   const publicRoute = async (
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
+    timing: TransferTiming,
   ): Promise<boolean> => {
     const method = req.method ?? "GET";
     const path = url.pathname;
+    // Before any body byte: the edge decides, and refuses any `Origin`.
+    if (isTransferTarget(req.url ?? "")) {
+      port.transfer(req, res, timing);
+      return true;
+    }
     if (path === "/mcp") {
       mcp(req, res);
       return true;

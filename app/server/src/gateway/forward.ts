@@ -597,6 +597,22 @@ function refusalCase(refusal: Refusal): string {
   }
 }
 
+/** The fixed path every line and record shows for an `/mcp` upload address. */
+export const TRANSFER_SHOWN_PATH = "/mcp-transfer";
+
+/** Whether `url` is an `/mcp` upload address's target (Task-1470 D2). */
+export function isTransferTarget(url: string): boolean {
+  return url.startsWith(`${TRANSFER_SHOWN_PATH}/`);
+}
+
+/**
+ * `path` with every upload address id cut to `/mcp-transfer` (AC11), in any
+ * shape a caller sent: an id is a capability's handle, never logged.
+ */
+function maskTransferPath(path: string): string {
+  return path.replace(/\/mcp-transfer\/[^?#]*/g, TRANSFER_SHOWN_PATH);
+}
+
 export function createForwarder(deps: ForwarderDeps): {
   /** `admitted`: on a client's port, the client the listener admitted. */
   handleRequest: (
@@ -670,8 +686,9 @@ export function createForwarder(deps: ForwarderDeps): {
         ? url.slice("/anthropic-mcp".length).split("?")[0] || "/"
         : undefined;
     // Display only. Routing, policy and marking keep the full raw target.
-    const pathname =
-      (shownPath ?? route?.pathname ?? mcpPath ?? url).split(/[?#]/)[0] ?? "";
+    const pathname = maskTransferPath(
+      (shownPath ?? route?.pathname ?? mcpPath ?? url).split(/[?#]/)[0] ?? "",
+    );
     const clientId = deps.clientOf?.(req);
     const { requests } = deps;
     const recording = requests && admitted;

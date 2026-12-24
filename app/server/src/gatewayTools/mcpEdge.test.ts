@@ -21,6 +21,7 @@
  * line logged.
  */
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -28,9 +29,12 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { join, relative } from "node:path";
+import tls from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -39,11 +43,13 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { afterAll, afterEach, beforeEach, test, vi } from "vitest";
 import { DATA_DIR } from "../config.ts";
+import { createFileBudget } from "./host.ts";
 import {
   CLIENT_METHODS,
   GATEWAY_CLIENT_PROTOCOL,
   encodeClientMessage,
 } from "../gateway/clientMethods.ts";
+import type { ModelDeadlines } from "../gateway/clientListener.ts";
 import type { CredentialOutcome, EdgeTools } from "../gateway/edgeTools.ts";
 import {
   startGateway,
@@ -102,9 +108,17 @@ import {
   FAKE_GOOGLE_SUB,
   startGoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import {
+  assertClosingExpectationRefusal,
+  assertTransferExpectationGuard,
+} from "../test/expectationRefusal.ts";
 import { makeShortSocketDir } from "../test/shortSocketDir.ts";
+import { stubJiraFetch } from "../test/jiraEdgeFetch.ts";
+import { fakeJiraAnswer } from "../test/jiraMutateFetch.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
+import { TRANSFER_TEXT } from "./mcpTransfers.ts";
+import { TRANSFER_UNKNOWN } from "./uploads.ts";
 
 const realFetch = globalThis.fetch;
 const relayRoot = makeShortSocketDir();
@@ -174,6 +188,8 @@ interface Seams {
   releases: (() => void)[];
   signals: AbortSignal[];
   githubPorts: Array<{ pat: boolean; coverage: boolean }>;
+  transferHeld(): { uploads: number; scopes: number };
+  fileBudget: { readonly reserved: number };
 }
 
 interface Edge {
@@ -185,11 +201,9 @@ interface Edge {
     clientId: string;
     relay: RunningRelay;
     url: string;
+    /** The relay's state directory, its client identity files in it. */
+    dir: string;
   }>;
-}
-
-async function edge(deadlineMs?: number): Promise<Edge> {
-  return edgeWith({ ...(deadlineMs ? { deadlineMs } : {}) });
 }
 
 async function edgeWith({
@@ -198,8 +212,12 @@ async function edgeWith({
   githubPersonalTokens = false,
   githubApiEndpoint,
   githubPatFixture,
+  approvalOrigin,
+  modelDeadlines,
 }: {
+  approvalOrigin?: string;
   deadlineMs?: number;
+  modelDeadlines?: ModelDeadlines;
   vault?: RemoteVaultOptions;
   githubPersonalTokens?: boolean;
   githubApiEndpoint?: GatewayOptions["githubApiEndpoint"];
@@ -207,13 +225,20 @@ async function edgeWith({
 }): Promise<Edge> {
   const lines: string[] = [];
   const log = (line: string) => lines.push(line);
-  const inner = createEdgeTools({ log, ...(deadlineMs ? { deadlineMs } : {}) });
+  const fileBudget = createFileBudget();
+  const inner = createEdgeTools({
+    log,
+    fileBudget,
+    ...(deadlineMs ? { deadlineMs } : {}),
+  });
   const seams: Seams = {
     locked: false,
     hold: false,
     releases: [],
     signals: [],
     githubPorts: [],
+    transferHeld: () => inner.uploads.transfers.held,
+    fileBudget,
   };
   const tools: EdgeTools = {
     ...inner,
@@ -248,10 +273,14 @@ async function edgeWith({
   const gateway = await startGateway({
     stateDir,
     log,
-    clients: { githubPersonalTokens },
+    clients: {
+      githubPersonalTokens,
+      ...(approvalOrigin ? { approvalOrigin } : {}),
+    },
     tools,
     ...(vault ? { vault } : {}),
     ...(githubApiEndpoint ? { githubApiEndpoint } : {}),
+    ...(modelDeadlines ? { modelDeadlines } : {}),
   });
   open.push(gateway);
   gateway.clients!.registry.addUser("A");
@@ -277,7 +306,7 @@ async function edgeWith({
         log,
       });
       open.push(relay);
-      return { clientId, relay, url: `${relay.url}/mcp` };
+      return { clientId, relay, url: `${relay.url}/mcp`, dir };
     },
   };
 }
@@ -388,8 +417,11 @@ const INIT = JSON.stringify({
 });
 
 /** Two users' clients with their credentials set. */
-async function twoUsers(deadlineMs?: number) {
-  const e = await edge(deadlineMs);
+async function twoUsers(deadlineMs?: number, modelDeadlines?: ModelDeadlines) {
+  const e = await edgeWith({
+    ...(deadlineMs ? { deadlineMs } : {}),
+    ...(modelDeadlines ? { modelDeadlines } : {}),
+  });
   const a1 = await e.relay("A");
   const a2 = await e.relay("A");
   const b1 = await e.relay("B");
@@ -426,8 +458,9 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   // Task-1566 github_download_file, Task-1576 google_drive_download,
   // Task-1704 jira_download_attachment); Google's five reads (Task-1574) and
   // the Gmail archive (Task-1576); GitHub's notifications and /mcp-only ref
-  // checks (Task-1551 B1).
-  assert.equal(tools.length, 35);
+  // checks (Task-1551 B1); the upload issuer, read-only, while an upload
+  // consumer is listed (Task-1470 AC8, D5).
+  assert.equal(tools.length, 36);
   // Every tool but the write tools (Task-1463, Task-1576) is read-only.
   const writes = new Set([
     "jira_mutate_issue",
@@ -526,6 +559,7 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "jira_mutate_issue",
       "confluence_mutate_page",
       "google_gmail_archive",
+      "gateway_upload_begin",
     ],
   );
   assert.deepEqual(listed.tools[0]!.inputSchema.required, ["issue"]);
@@ -1878,4 +1912,916 @@ test("a Google record connected in a vault process reaches Google's Drive API th
     "auth/drive.readonly",
   ])
     assert.ok(!seen.includes(secret), secret);
+});
+
+// --- Task-1470 PR1: `/mcp` upload addresses on the real listeners ---------
+
+const sha256Hex = (bytes: Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+const binary = (size: number, seed = 0) =>
+  Buffer.from(Uint8Array.from({ length: size }, (_, i) => (i + seed) % 251));
+
+interface Address {
+  sourceUploadRef: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  url: string;
+  secret: string;
+  id: string;
+}
+
+/** A begin answer's files, each with its address's secret and id. */
+function addressesOf(text: string): Address[] {
+  const answer = JSON.parse(text) as {
+    files: (Omit<Address, "url" | "secret" | "id"> & {
+      put: { url: string; command: string };
+    })[];
+  };
+  return answer.files.map(({ put, ...file }) => ({
+    ...file,
+    url: put.url,
+    secret: /'(pgt_[^']+)'/.exec(put.command)![1]!,
+    id: new URL(put.url).pathname.split("/").pop()!,
+  }));
+}
+
+const beginCall = (files: { fileName: string; bytes: Buffer }[]) =>
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: "gateway_upload_begin",
+      arguments: {
+        files: files.map((file) => ({
+          fileName: file.fileName,
+          size: file.bytes.byteLength,
+          sha256: sha256Hex(file.bytes),
+        })),
+      },
+    },
+  });
+
+/** A raw `tools/call` answer's first text. */
+const rpcText = (answer: { status: number; text: string }) => {
+  assert.equal(answer.status, 200, answer.text);
+  const json = JSON.parse(answer.text) as {
+    result: { content: { text: string }[]; isError?: boolean };
+  };
+  assert.notEqual(json.result.isError, true, json.result.content[0]!.text);
+  return json.result.content[0]!.text;
+};
+
+/** The address's PUT, as its command sends it. */
+function putTo(
+  url: string,
+  secret: string,
+  body: Buffer,
+): Promise<{
+  status: number;
+  text: string;
+  headers: http.IncomingHttpHeaders;
+}> {
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      url,
+      {
+        method: "PUT",
+        agent: false,
+        headers: {
+          authorization: `Bearer ${secret}`,
+          "content-length": String(body.byteLength),
+        },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
+            headers: response.headers,
+          }),
+        );
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+/** Every file under `dir`. */
+const filesUnder = (dir: string): string[] =>
+  readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    return statSync(path).isDirectory() ? filesUnder(path) : [path];
+  });
+
+test("Task-1470: an upload through the relay seals at the edge and reaches Jira whole; no line, record or file holds its secret or id", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const client = await mcpClient(a1.url, tokens.a1);
+  const files = [
+    { fileName: "notes.txt", bytes: Buffer.from("hello gateway\n".repeat(20)) },
+    { fileName: "blob.bin", bytes: binary(70_000, 3) },
+  ];
+  const begun = await client.callTool({
+    name: "gateway_upload_begin",
+    arguments: {
+      files: files.map((file) => ({
+        fileName: file.fileName,
+        size: file.bytes.byteLength,
+        sha256: sha256Hex(file.bytes),
+      })),
+    },
+  });
+  assert.notEqual(begun.isError, true, textOf(begun));
+  const addresses = addressesOf(textOf(begun));
+  // The relay named its own port on `/mcp`: the addresses are its.
+  for (const address of addresses)
+    assert.ok(
+      address.url.startsWith(`${a1.relay.url}/mcp-transfer/`),
+      address.url,
+    );
+  // A wrong secret is refused at the edge and keeps the address.
+  const first = addresses[0]!;
+  const wrong = await putTo(
+    first.url,
+    `${first.secret.slice(0, -1)}${first.secret.endsWith("A") ? "B" : "A"}`,
+    files[0]!.bytes,
+  );
+  assert.equal(wrong.status, 404);
+  for (const [i, address] of addresses.entries()) {
+    const put = await putTo(address.url, address.secret, files[i]!.bytes);
+    assert.equal(put.status, 200, put.text);
+    assert.equal(put.text, TRANSFER_TEXT.received);
+    assert.equal(put.headers.connection, "close");
+  }
+  const seen = stubJiraFetch((request) => fakeJiraAnswer(request));
+  const written = await client.callTool({
+    name: "jira_mutate_issue",
+    arguments: {
+      items: addresses.map((address) => ({
+        operation: "uploadAttachment",
+        issue: "TW-1",
+        sourceUploadRef: address.sourceUploadRef,
+        fileName: address.fileName,
+        size: address.size,
+        sha256: address.sha256,
+      })),
+    },
+  });
+  assert.notEqual(written.isError, true, textOf(written));
+  const uploads = seen.filter((request) => request.upload);
+  assert.deepEqual(
+    uploads.map((request) => [
+      request.path,
+      request.upload!.fileName,
+      request.upload!.bytes.byteLength,
+      sha256Hex(request.upload!.bytes),
+    ]),
+    files.map((file) => [
+      "/rest/api/3/issue/TW-1/attachments",
+      file.fileName,
+      file.bytes.byteLength,
+      sha256Hex(file.bytes),
+    ]),
+  );
+  for (const request of uploads)
+    assert.equal(request.auth, basic("a@x.test", A_TOKEN));
+  const projected = (
+    JSON.parse(textOf(written)) as { items: Record<string, unknown>[] }
+  ).items.map(({ fileName, size, sha256 }) => ({ fileName, size, sha256 }));
+  assert.deepEqual(
+    projected,
+    files.map((file) => ({
+      fileName: file.fileName,
+      size: file.bytes.byteLength,
+      sha256: sha256Hex(file.bytes),
+    })),
+  );
+
+  // Every record shows only the fixed path; nothing anywhere holds a secret
+  // or an id.
+  const records = e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  const transfers = records.filter((record) =>
+    record.path.startsWith("/mcp-transfer"),
+  );
+  assert.equal(transfers.length, 3);
+  for (const record of transfers) assert.equal(record.path, "/mcp-transfer");
+  const sentinels = addresses.flatMap((address) => [
+    address.secret,
+    address.id,
+  ]);
+  const all = [...e.lines, JSON.stringify(records)].join("\n");
+  for (const sentinel of sentinels)
+    assert.ok(!all.includes(sentinel), `a line or record holds ${sentinel}`);
+  for (const file of [...filesUnder(e.stateDir), ...filesUnder(a1.dir)]) {
+    if (file.endsWith(".sock")) continue;
+    const text = readFileSync(file, "latin1");
+    for (const sentinel of sentinels)
+      assert.ok(!text.includes(sentinel), `${file} holds ${sentinel}`);
+  }
+});
+
+/** One raw mTLS connection to the edge's model port as `relay`'s client. */
+async function modelSocket(e: Edge, relay: { dir: string }) {
+  // TLS over a TCP socket of its own, which a test can reset.
+  const tcp = net.connect(e.gateway.clients!.modelPort, "127.0.0.1");
+  tcp.on("error", () => {});
+  const socket = tls.connect({
+    socket: tcp,
+    key: readFileSync(join(relay.dir, "client-key.pem")),
+    cert: readFileSync(join(relay.dir, "client-cert.pem")),
+    ca: e.gateway.clients!.caPem,
+    servername: "localhost",
+  });
+  open.push({ close: () => socket.destroy() });
+  await new Promise<void>((resolve, reject) => {
+    socket.once("secureConnect", resolve);
+    socket.once("error", reject);
+  });
+  let received = "";
+  socket.on("data", (chunk: Buffer) => (received += chunk.toString("latin1")));
+  socket.on("error", () => {});
+  const started = performance.now();
+  const closed = new Promise<number>((resolve) =>
+    socket.once("close", () => resolve(performance.now() - started)),
+  );
+  return { socket, tcp, received: () => received, closed };
+}
+
+const rawHead = (lines: string[]) => `${lines.join("\r\n")}\r\n\r\n`;
+
+/** A begin over `/mcp` through the relay: one address for `bytes`. */
+async function relayAddress(
+  url: string,
+  token: string,
+  bytes: Buffer,
+): Promise<Address> {
+  const [address] = addressesOf(
+    rpcText(
+      await raw(url, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: beginCall([{ fileName: "f.bin", bytes }]),
+      }),
+    ),
+  );
+  return address!;
+}
+
+/** The upload's head on the model port, as the relay forwards it. */
+const transferPut = (address: Address, size: number, extra: string[] = []) =>
+  rawHead([
+    `PUT ${new URL(address.url).pathname} HTTP/1.1`,
+    "Host: edge",
+    `Authorization: Bearer ${address.secret}`,
+    `Content-Length: ${size}`,
+    ...extra,
+  ]);
+
+/** `/mcp`'s initialize on the model port, asking for 100. */
+const mcpInit = (token: string) =>
+  rawHead([
+    "POST /mcp HTTP/1.1",
+    "Host: edge",
+    `Authorization: Bearer ${token}`,
+    "Content-Type: application/json",
+    "Accept: application/json, text/event-stream",
+    "Expect: 100-continue",
+    `Content-Length: ${Buffer.byteLength(INIT)}`,
+  ]);
+
+/** `address`'s upload as one `jira_mutate_issue` item, over `client`'s `/mcp`. */
+const writeUpload = (client: Client, address: Address) =>
+  client.callTool({
+    name: "jira_mutate_issue",
+    arguments: {
+      items: [
+        {
+          operation: "uploadAttachment",
+          issue: "TW-1",
+          sourceUploadRef: address.sourceUploadRef,
+          fileName: address.fileName,
+          size: address.size,
+          sha256: address.sha256,
+        },
+      ],
+    },
+  });
+
+/** The `mcp-transfer` outcome lines logged since `from`. */
+const transferLines = (e: Edge, from: number) =>
+  e.lines.slice(from).filter((line) => line.startsWith("mcp-transfer "));
+
+/**
+ * What an upload whose body never verifiably ended leaves, the same on both
+ * runtimes (Task-1470 F007): within about a second nothing is held or
+ * reserved; its ref is refused as unknown before any credential read or Jira
+ * request; its address is gone.
+ */
+async function assertDiscarded(
+  e: Edge,
+  relay: { url: string; token: string },
+  address: Address,
+  bytes: Buffer,
+  from: number,
+  name: string,
+) {
+  await vi.waitFor(
+    () => {
+      assert.deepEqual(e.seams.transferHeld(), { uploads: 0, scopes: 0 }, name);
+      assert.equal(e.seams.fileBudget.reserved, 0, name);
+    },
+    { timeout: 1_000, interval: 20 },
+  );
+  assert.deepEqual(
+    transferLines(e, from),
+    ["mcp-transfer relay aborted"],
+    name,
+  );
+  const reads = e.seams.signals.length;
+  const seen = stubJiraFetch();
+  const refused = await writeUpload(
+    await mcpClient(relay.url, relay.token),
+    address,
+  );
+  assert.equal(refused.isError, true, name);
+  assert.ok(
+    textOf(refused).includes(TRANSFER_UNKNOWN),
+    `${name}: ${textOf(refused)}`,
+  );
+  assert.equal(e.seams.signals.length, reads, `${name}: a credential was read`);
+  assert.deepEqual(seen, [], `${name}: Jira was called`);
+  assert.equal(
+    (await putTo(address.url, address.secret, bytes)).status,
+    404,
+    `${name}: the address is still there`,
+  );
+}
+
+/**
+ * A sealed upload's write: Jira gets exactly the verified bytes, after a
+ * credential read, and both holds then release everything.
+ */
+async function assertWrittenWhole(
+  e: Edge,
+  relay: { url: string; token: string },
+  address: Address,
+  bytes: Buffer,
+  name: string,
+) {
+  const reads = e.seams.signals.length;
+  const seen = stubJiraFetch((request) => fakeJiraAnswer(request));
+  const written = await writeUpload(
+    await mcpClient(relay.url, relay.token),
+    address,
+  );
+  assert.notEqual(written.isError, true, `${name}: ${textOf(written)}`);
+  assert.deepEqual(
+    seen
+      .filter((request) => request.upload)
+      .map((request) => [
+        request.upload!.bytes.byteLength,
+        sha256Hex(request.upload!.bytes),
+      ]),
+    [[bytes.byteLength, sha256Hex(bytes)]],
+    name,
+  );
+  assert.ok(e.seams.signals.length > reads, `${name}: no credential read`);
+  await vi.waitFor(() => {
+    assert.deepEqual(e.seams.transferHeld(), { uploads: 0, scopes: 0 }, name);
+    assert.equal(e.seams.fileBudget.reserved, 0, name);
+  });
+}
+
+test("F010: the model port's alternative expectation event honours the transfer socket guard", async () => {
+  const servers = vi.spyOn(http, "createServer");
+  const e = await edgeWith({});
+  const parsers = servers.mock.results
+    .map((result) => result.value as http.Server)
+    .filter((server) => !server.listening);
+  servers.mockRestore();
+  assert.equal(parsers.length, 1);
+  const parser = parsers[0]!;
+  const enrolled = await e.relay("A");
+  const peer = new Promise<net.Socket>((resolve) =>
+    parser.once("connection", resolve),
+  );
+  await modelSocket(e, enrolled);
+  const socket = await peer;
+  const calls = e.seams.githubPorts.length;
+  const records = () =>
+    e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  const before = records();
+  assertTransferExpectationGuard(
+    parser,
+    socket,
+    e.gateway.clients!.heldByTransfer,
+  );
+  assert.equal(e.seams.githubPorts.length, calls);
+  assert.deepEqual(records(), before);
+});
+
+test.each(["ordinary", "transfer"])(
+  "F010: the model port refuses a complete %s request with an unsupported expectation",
+  async (target) => {
+    const { e, a1, tokens } = await twoUsers();
+    const bytes = Buffer.from("{}");
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const calls = e.seams.githubPorts.length;
+    const records = () =>
+      e.gateway.requests!.since("A", undefined, 0, 1000).records;
+    const before = records();
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    const expect = "Expect: unsupported";
+    const [headers, body] =
+      target === "transfer"
+        ? [transferPut(address, bytes.length, [expect]), bytes]
+        : [
+            mcpInit(tokens.a1).replace("Expect: 100-continue", expect),
+            Buffer.from(INIT),
+          ];
+    model.socket.write(Buffer.concat([Buffer.from(headers), body]));
+    await assertClosingExpectationRefusal(model.closed, model.received);
+    assert.equal(e.seams.githubPorts.length, calls);
+    assert.deepEqual(records(), before);
+    assert.deepEqual(transferLines(e, from), []);
+
+    const accepted = await modelSocket(e, a1);
+    accepted.socket.write(
+      Buffer.concat([
+        Buffer.from(
+          transferPut(address, bytes.length, ["Expect: 100-continue"]),
+        ),
+        bytes,
+      ]),
+    );
+    await vi.waitFor(() =>
+      assert.ok(accepted.received().endsWith(TRANSFER_TEXT.received)),
+    );
+    assert.deepEqual(accepted.received().match(/^HTTP\/1\.1 \d{3}/gm), [
+      "HTTP/1.1 100",
+      "HTTP/1.1 200",
+    ]);
+    assert.deepEqual(transferLines(e, from), ["mcp-transfer relay sealed"]);
+  },
+);
+
+test("Task-1470 AC4: on the model port, a request pipelined after an upload is not dispatched; closed with the transfer", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const mcpCalls = e.seams.githubPorts.length;
+  const from = e.lines.length;
+  const model = await modelSocket(e, a1);
+  // One write: the upload, then `/mcp` with its token, asking for 100.
+  model.socket.write(
+    Buffer.concat([
+      Buffer.from(transferPut(address, bytes.byteLength)),
+      bytes,
+      Buffer.from(mcpInit(tokens.a1)),
+    ]),
+  );
+  await model.closed;
+  const received = model.received();
+  assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+  if (process.versions.bun) {
+    // Bun 1.4.2's unlistened parser destroys a pipelined model-port socket
+    // before the transfer reply (docs/deployment.md). If a later Bun serves
+    // the pipeline, this pin fails and must be replaced with the Node
+    // assertions below. The upload must still never seal.
+    assert.equal(
+      received,
+      "",
+      "the parser ends the connection without a reply",
+    );
+    await assertDiscarded(
+      e,
+      { url: a1.url, token: tokens.a1 },
+      address,
+      bytes,
+      from,
+      "pipelined",
+    );
+  } else {
+    assert.deepEqual(received.match(/^HTTP\/1\.1 \d{3}/gm), ["HTTP/1.1 200"]);
+    assert.doesNotMatch(received, /100 Continue/);
+  }
+});
+
+test("Task-1470 F007: on the model port, a connection that dies before the body ends discards the upload at once, on both runtimes", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(64 * 1024);
+  const cases: {
+    name: string;
+    body: Buffer;
+    die: (model: Awaited<ReturnType<typeof modelSocket>>) => void;
+  }[] = [
+    {
+      name: "client destroy mid-body",
+      body: bytes.subarray(0, bytes.byteLength / 2),
+      die: (model) => model.socket.destroy(),
+    },
+    {
+      name: "client reset mid-body",
+      body: bytes.subarray(0, bytes.byteLength / 2),
+      die: (model) => model.tcp.resetAndDestroy(),
+    },
+    {
+      name: "client destroy after the take, before any body byte",
+      body: Buffer.alloc(0),
+      die: (model) => model.socket.destroy(),
+    },
+  ];
+  for (const { name, body, die } of cases) {
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    model.socket.write(
+      Buffer.concat([
+        Buffer.from(transferPut(address, bytes.byteLength)),
+        body,
+      ]),
+    );
+    // Long enough for the edge to admit, take and read what was sent.
+    await delay(150);
+    assert.deepEqual(transferLines(e, from), [], `${name}: settled early`);
+    die(model);
+    await model.closed;
+    assert.equal(model.received(), "", name);
+    await assertDiscarded(
+      e,
+      { url: a1.url, token: tokens.a1 },
+      address,
+      bytes,
+      from,
+      name,
+    );
+  }
+});
+
+test("Task-1470 F007: on the model port, the model body deadline ends a stalled upload and discards it at once, on both runtimes", async () => {
+  const deadlines = { headersMs: 60_000, requestMs: 1_000, idleMs: 5_000 };
+  const { e, a1, tokens } = await twoUsers(undefined, deadlines);
+  const bytes = binary(64 * 1024);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const from = e.lines.length;
+  const model = await modelSocket(e, a1);
+  model.socket.write(
+    Buffer.concat([
+      Buffer.from(transferPut(address, bytes.byteLength)),
+      bytes.subarray(0, bytes.byteLength / 2),
+    ]),
+  );
+  // The client stays open and silent: only the edge's own timer ends this.
+  const closedAfter = await model.closed;
+  assert.ok(
+    closedAfter >= deadlines.requestMs - 100 &&
+      closedAfter <= deadlines.requestMs + 1_500,
+    `closed after ${closedAfter} ms`,
+  );
+  assert.equal(model.received(), "");
+  await assertDiscarded(
+    e,
+    { url: a1.url, token: tokens.a1 },
+    address,
+    bytes,
+    from,
+    "body deadline",
+  );
+});
+
+test("Task-1470 F007: on the model port, a whole body keeps its verified bytes whatever the connection does next, on both runtimes", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const relay = { url: a1.url, token: tokens.a1 };
+  const bytes = binary(64 * 1024);
+  const head = (address: Address) =>
+    Buffer.from(transferPut(address, bytes.byteLength));
+  const replied = (model: Awaited<ReturnType<typeof modelSocket>>) =>
+    vi.waitFor(() =>
+      assert.ok(model.received().endsWith(TRANSFER_TEXT.received)),
+    );
+  // Each must seal: the body's end was read before anything else happened.
+  const sealing: {
+    name: string;
+    send: (
+      model: Awaited<ReturnType<typeof modelSocket>>,
+      address: Address,
+    ) => Promise<void>;
+  }[] = [
+    {
+      name: "destroyed after its reply",
+      send: async (model, address) => {
+        model.socket.write(Buffer.concat([head(address), bytes]));
+        await replied(model);
+        model.socket.destroy();
+      },
+    },
+    {
+      name: "the body in three writes, 20 ms apart",
+      send: async (model, address) => {
+        model.socket.write(head(address));
+        for (const part of [0, 1, 2]) {
+          await delay(20);
+          model.socket.write(
+            bytes.subarray(
+              (part * bytes.byteLength) / 4,
+              part === 2 ? undefined : ((part + 1) * bytes.byteLength) / 4,
+            ),
+          );
+        }
+        await replied(model);
+      },
+    },
+  ];
+  for (const { name, send } of sealing) {
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    await send(model, address);
+    assert.match(model.received(), /^HTTP\/1\.1 200 /, name);
+    assert.deepEqual(
+      transferLines(e, from),
+      ["mcp-transfer relay sealed"],
+      name,
+    );
+    model.socket.destroy();
+    await assertWrittenWhole(e, relay, address, bytes, name);
+  }
+  // The body's end and the connection's end arrive together: either outcome
+  // is allowed, but a sealed upload always holds exactly the verified bytes.
+  const racing: {
+    name: string;
+    end: (model: Awaited<ReturnType<typeof modelSocket>>) => void;
+  }[] = [
+    { name: "then a half-close at once", end: (model) => model.socket.end() },
+    { name: "then a destroy at once", end: (model) => model.socket.destroy() },
+  ];
+  for (const { name, end } of racing) {
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    // At once once the whole upload has left this process.
+    model.socket.write(Buffer.concat([head(address), bytes]), () => end(model));
+    await model.closed;
+    await vi.waitFor(() => assert.equal(transferLines(e, from).length, 1));
+    const [line] = transferLines(e, from);
+    if (line === "mcp-transfer relay sealed")
+      await assertWrittenWhole(e, relay, address, bytes, name);
+    else await assertDiscarded(e, relay, address, bytes, from, name);
+  }
+});
+
+test("Task-1470 AC4: on the model port, a request after a finished upload's reply is destroyed before dispatch, on both runtimes", async () => {
+  // Production deadlines: a close well inside them is the done rule's.
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const mcpCalls = e.seams.githubPorts.length;
+  const model = await modelSocket(e, a1);
+  model.socket.write(
+    Buffer.concat([Buffer.from(transferPut(address, bytes.byteLength)), bytes]),
+  );
+  await vi.waitFor(() =>
+    assert.ok(model.received().endsWith(TRANSFER_TEXT.received)),
+  );
+  const sentAt = performance.now();
+  // Node closes on the reply's `connection: close` by itself; Bun 1.4.2 can
+  // leave the socket open, and then this request reaches the done rule.
+  model.socket.write(mcpInit(tokens.a1));
+  model.socket.write(INIT);
+  await model.closed;
+  const closedAfter = performance.now() - sentAt;
+  assert.ok(closedAfter < 1_000, `closed ${closedAfter} ms after the request`);
+  const received = model.received();
+  assert.deepEqual(received.match(/HTTP\/1\.1 \d{3}/g), ["HTTP/1.1 200"]);
+  assert.doesNotMatch(received, /100 Continue/);
+  assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+  await assertWrittenWhole(
+    e,
+    { url: a1.url, token: tokens.a1 },
+    address,
+    bytes,
+    "done socket",
+  );
+});
+
+test("Task-1470 AC4: on the model port, a silent socket after a finished upload closes at the model idle deadline, on both runtimes", async () => {
+  const deadlines = { headersMs: 1_500, requestMs: 300_000, idleMs: 700 };
+  const { e, a1, tokens } = await twoUsers(undefined, deadlines);
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const model = await modelSocket(e, a1);
+  model.socket.write(
+    Buffer.concat([Buffer.from(transferPut(address, bytes.byteLength)), bytes]),
+  );
+  await vi.waitFor(() =>
+    assert.ok(model.received().endsWith(TRANSFER_TEXT.received)),
+  );
+  const repliedAt = performance.now();
+  // The client sends nothing more and never closes.
+  await model.closed;
+  const closedAfter = performance.now() - repliedAt;
+  assert.ok(
+    closedAfter <= deadlines.headersMs + 1_000,
+    `closed ${closedAfter} ms after the reply`,
+  );
+  assert.deepEqual(model.received().match(/HTTP\/1\.1 \d{3}/g), [
+    "HTTP/1.1 200",
+  ]);
+});
+
+test("Task-1470 AC4: on the model port, a CONNECT pipelined after an upload is not dispatched; closed with the transfer", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const model = await modelSocket(e, a1);
+  // One write: the upload, then a CONNECT, which Node hands to its own
+  // `connect` event rather than `request`.
+  model.socket.write(
+    Buffer.concat([
+      Buffer.from(transferPut(address, bytes.byteLength)),
+      bytes,
+      Buffer.from(
+        rawHead([
+          "CONNECT example.test:443 HTTP/1.1",
+          "Host: example.test:443",
+        ]),
+      ),
+    ]),
+  );
+  await model.closed;
+  const received = model.received();
+  assert.deepEqual(received.match(/HTTP\/1\.1 \d{3}/g), ["HTTP/1.1 200"]);
+  assert.ok(received.endsWith(TRANSFER_TEXT.received), received);
+  // The CONNECT reached neither admission's records nor the method floor.
+  const records = e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  assert.deepEqual(
+    records.filter((record) => record.method === "CONNECT"),
+    [],
+  );
+  assert.equal(
+    records.filter((record) => record.path === "/mcp-transfer").length,
+    1,
+  );
+});
+
+test("Task-1470 AC4/D11: an upload refused before its gate (a replayed relay id, the registry unreadable) says connection: close, reads no body, dispatches nothing after it and closes; the address stays usable", async () => {
+  const { e, a1, tokens } = await twoUsers();
+  const bytes = binary(4096);
+  const address = await relayAddress(a1.url, tokens.a1, bytes);
+  const mcpCalls = e.seams.githubPorts.length;
+  const boot = randomBytes(16).toString("hex");
+  let sequence = 0;
+  /**
+   * A model socket that has had one answered request, so the edge admitted
+   * it at the handshake; with a relay id, the edge has now seen that id.
+   */
+  const primed = async (rid?: string) => {
+    const model = await modelSocket(e, a1);
+    model.socket.write(
+      rawHead(["GET /unknown HTTP/1.1", "Host: edge", ...(rid ? [rid] : [])]),
+    );
+    await vi.waitFor(() => {
+      const text = model.received();
+      const head = /^HTTP\/1\.1 \d{3}[\s\S]*?\r\n\r\n/.exec(text);
+      assert.ok(head);
+      const length = /\r\ncontent-length: (\d+)\r\n/i.exec(head[0]);
+      assert.equal(text.length, head[0].length + Number(length?.[1] ?? 0));
+    });
+    assert.doesNotMatch(model.received(), /\r\nconnection: close\r\n/i);
+    const primedLength = model.received().length;
+    return { ...model, after: () => model.received().slice(primedLength) };
+  };
+  const replayedRid = () => `x-pandeck-relay-id: ${boot}:${++sequence}`;
+  const cases: { name: string; status: RegExp; breakRegistry?: true }[] = [
+    { name: "replayed relay id", status: /^HTTP\/1\.1 409 / },
+    {
+      name: "registry unreadable",
+      status: /^HTTP\/1\.1 503 /,
+      breakRegistry: true,
+    },
+  ];
+  for (const { name, status, breakRegistry } of cases) {
+    const unreadRid = breakRegistry ? [] : [replayedRid()];
+    const pipelinedRid = breakRegistry ? [] : [replayedRid()];
+    const unread = await primed(unreadRid[0]);
+    const pipelined = await primed(pipelinedRid[0]);
+    const file = join(e.stateDir, "clients.json");
+    const good = readFileSync(file, "utf8");
+    if (breakRegistry) writeFileSync(file, "temporarily invalid JSON");
+    try {
+      // Asks for 100 and sends no body: refused unread, then closed.
+      unread.socket.write(
+        transferPut(address, bytes.byteLength, [
+          ...unreadRid,
+          "Expect: 100-continue",
+        ]),
+      );
+      // The whole upload, then `/mcp`: only the refusal answers.
+      pipelined.socket.write(
+        Buffer.concat([
+          Buffer.from(transferPut(address, bytes.byteLength, pipelinedRid)),
+          bytes,
+          Buffer.from(mcpInit(tokens.a1)),
+        ]),
+      );
+      const [unreadClosed] = await Promise.all([
+        unread.closed,
+        pipelined.closed,
+      ]);
+      assert.ok(
+        unreadClosed < 3_000,
+        `${name}: closed after ${unreadClosed} ms`,
+      );
+    } finally {
+      writeFileSync(file, good);
+    }
+    for (const model of [unread, pipelined]) {
+      // After the priming answer: the refusal, and nothing more.
+      const text = model.after();
+      assert.match(text, status, name);
+      assert.match(text, /\r\nconnection: close\r\n/i, name);
+      assert.doesNotMatch(text, /100 Continue/, name);
+      assert.equal(text.match(/HTTP\/1\.1 \d{3}/g)?.length, 1, name);
+    }
+  }
+  assert.equal(e.seams.githubPorts.length, mcpCalls, "the /mcp never ran");
+  // Nothing was taken: the same address still takes the upload.
+  const put = await putTo(address.url, address.secret, bytes);
+  assert.equal(put.status, 200, put.text);
+});
+
+/** An edge with one direct grant, behind a stand-in for the page's dispatch. */
+async function directGrant() {
+  const e = await edgeWith({ approvalOrigin: "https://gateway.test" });
+  const listener = e.gateway.clients!;
+  const minted = listener.mcpGrants.create({
+    userId: "A",
+    clientId: "harness",
+    clientName: "Harness",
+    scopes: ["jira:write"],
+  });
+  assert.notEqual(minted, "limit_reached");
+  const grantId = (minted as Exclude<typeof minted, "limit_reached">).grant.id;
+  // `/mcp` and its addresses go to the listener, as `gatewayEdge.ts` routes
+  // the page's.
+  const server = http.createServer((req, res) => {
+    if (listener.heldByTransfer(req)) return;
+    if (req.url?.startsWith("/mcp-transfer/"))
+      return listener.handleGrantTransfer(req, res, { admitLongBody() {} });
+    listener.handleGrantMcp(req, res, { userId: "A", grantId });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  open.push({
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const bytes = binary(1000);
+  const [address] = addressesOf(
+    rpcText(
+      await raw(`${origin}/mcp`, {
+        headers: { "mcp-protocol-version": "2025-06-18" },
+        body: beginCall([{ fileName: "f.bin", bytes }]),
+      }),
+    ),
+  );
+  // Direct addresses live at the page's public origin.
+  assert.ok(address!.url.startsWith("https://gateway.test/mcp-transfer/"));
+  const local = `${origin}${new URL(address!.url).pathname}`;
+  return {
+    listener,
+    grantId,
+    put: () => putTo(local, address!.secret, bytes),
+  };
+}
+
+test("Task-1470 D3: a direct address is admitted only while its grant's scopes and the user's switch offer an upload tool, read at the PUT", async () => {
+  const { listener, grantId, put } = await directGrant();
+  // The grant's scope narrowed after begin: refused, the address kept.
+  assert.ok(listener.mcpGrants.setScopes("A", grantId, ["jira:read"]));
+  assert.equal((await put()).status, 403);
+  assert.ok(listener.mcpGrants.setScopes("A", grantId, ["jira:write"]));
+  // The user's `/mcp` switch off for the one upload tool the grant allows.
+  listener.toolExposure.set("A", "jira_mutate_issue", "mcp", false);
+  assert.equal((await put()).status, 403);
+  listener.toolExposure.set("A", "jira_mutate_issue", "mcp", true);
+  const admitted = await put();
+  assert.equal(admitted.status, 200, admitted.text);
+});
+
+test("Task-1470 D3: a direct address whose grant was revoked after begin is refused", async () => {
+  const { listener, grantId, put } = await directGrant();
+  assert.ok(listener.mcpGrants.revoke("A", grantId));
+  assert.equal((await put()).status, 403);
 });

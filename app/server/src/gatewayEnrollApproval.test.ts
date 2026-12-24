@@ -141,6 +141,9 @@ function cookieValue(answer: Answer, name: string): string | undefined {
 
 /** Tools whose `/mcp` answers 200 once the edge's gate let the call in. */
 const TOOLS: EdgeTools = {
+  handleTransfer: () => {},
+  heldByTransfer: () => false,
+  closeRefusedTransfer: () => {},
   handleMcp: (_req, res) => {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("mcp-ok");

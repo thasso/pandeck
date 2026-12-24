@@ -24,8 +24,47 @@ export type CredentialOutcome =
   | { ok: false; locked: true }
   | { ok: false; unavailable: true };
 
+/** Which connection an `/mcp` upload belongs to (Task-1470 D3, D6). */
+type TransferBinding =
+  { path: "relay"; clientId: string } | { path: "direct"; grantId: string };
+
+/** The gateway user and connection of an `/mcp` upload address. */
+interface TransferOwner {
+  userId: string;
+  binding: TransferBinding;
+}
+
+/**
+ * An admitted `/mcp` request's transfer identity (Task-1470 D4): `origin`
+ * is where its addresses live: the relay's loopback origin from its
+ * validated port header, or the page's public origin. A relay too old to
+ * name its port leaves it out.
+ */
+interface TransferCaller extends TransferOwner {
+  origin?: string;
+}
+
+/** The listener a `/mcp-transfer/` request arrived on (Task-1470 D2). */
+interface TransferRoute {
+  listener:
+    { path: "relay"; userId: string; clientId: string } | { path: "direct" };
+  /**
+   * The owner's `/mcp` exposure, read now: the relay client's policy, or
+   * the direct grant's liveness, switch and scopes; undefined when that
+   * caller no longer stands.
+   */
+  exposed(owner: TransferOwner): ((name: string) => boolean) | undefined;
+}
+
+/** The listener's body bound: only an admitted transfer may extend it. */
+export interface TransferTiming {
+  admitLongBody(): void;
+}
+
 interface McpCaller {
   clientId: string;
+  /** Present on every admitted `/mcp` request (Task-1470). */
+  transferCaller?: TransferCaller;
   /**
    * Whether the user's tool exposure policy (Task-1551) offers `name` on
    * the caller's channel. The gateway only supplies it from its store; the
@@ -223,6 +262,32 @@ export interface EdgeTools {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     caller: McpCaller,
+  ): void;
+  /**
+   * `/mcp-transfer/<id>` (Task-1470 D2): the address's redemption and body.
+   * Synchronous up to its first await: it marks the socket first.
+   */
+  handleTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    route: TransferRoute,
+    timing: TransferTiming,
+  ): void;
+  /**
+   * Every listener's first step for a request or `checkContinue` (AC4):
+   * true when a transfer used the socket, so the request is not dispatched;
+   * closed with the transfer (destroyed at once once the transfer is done).
+   */
+  heldByTransfer(req: http.IncomingMessage): boolean;
+  /**
+   * For a transfer target the listener refuses before `handleTransfer`
+   * (relay id, registry, admission), called before its refusal, which says
+   * `connection: close`: the socket is marked as a transfer's and ends
+   * shortly after the reply, body unread (AC4, D11).
+   */
+  closeRefusedTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
   ): void;
   /** The host `/mcp` runs on, for gateway client 1.x's `tools.*`; never throws. */
   host: {

@@ -1877,6 +1877,9 @@ function fakeTools(
   host: Partial<EdgeTools["host"]> = {},
 ): EdgeTools {
   return {
+    handleTransfer: () => {},
+    heldByTransfer: () => false,
+    closeRefusedTransfer: () => {},
     handleMcp: (_req, res) => {
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("mcp");

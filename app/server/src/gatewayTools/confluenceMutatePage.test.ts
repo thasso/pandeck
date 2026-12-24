@@ -872,7 +872,8 @@ test("AC9 (a): ten maximal rows serialize within the budget without shrinking, a
         resultVersion: 999_999_999,
         title: worst(200),
         attachment: {
-          fileName: worst(200),
+          // Task-1470: file names cap at 255, an upload's canonical maximum.
+          fileName: worst(255),
           resultId: `att${"9".repeat(20)}`,
           resultVersion: 999_999_999,
         },
@@ -899,7 +900,7 @@ test("AC9 (a): ten maximal rows serialize within the budget without shrinking, a
     assert.equal(item.url, url);
     assert.equal(item.version, 999_999_999);
     assert.equal(item.title!.length, 200);
-    assert.equal(item.attachment!.fileName.length, 200);
+    assert.equal(item.attachment!.fileName.length, 255);
     assert.equal(item.attachment!.id, `att${"9".repeat(20)}`);
     assert.equal(item.attachment!.version, 999_999_999);
     assert.equal(item.warning!.length, 400);

@@ -341,6 +341,8 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "jira_mutate_issue",
       "confluence_mutate_page",
       "google_gmail_archive",
+      // Task-1470 AC8: listed while an upload consumer is.
+      "gateway_upload_begin",
     ],
   );
   const entry = tools.find(
@@ -772,7 +774,7 @@ test("an open client upload holds the same permit: /mcp answers FILE_BUSY with n
   assert.ok(fetch.mock.calls.length > 0);
 });
 
-test("a /mcp upload answers MCP_UPLOAD_UNAVAILABLE with no vault read and no Atlassian request (AC9)", async () => {
+test("a /mcp upload naming a host path is refused by the /mcp schema with no vault read and no Atlassian request (Task-1470 D7)", async () => {
   const fetch = vi.fn(() => Promise.reject(new Error("no request expected")));
   vi.stubGlobal("fetch", fetch);
   const edge = await serveEdge();
@@ -788,10 +790,14 @@ test("a /mcp upload answers MCP_UPLOAD_UNAVAILABLE with no vault read and no Atl
       "confluence_mutate_page",
     ),
   );
-  assert.deepEqual(answer.json.result, failure(MCP_UPLOAD_UNAVAILABLE));
+  // `sourcePath` and `sourceAttachmentId` are not part of /mcp's form.
+  assert.deepEqual(
+    answer.json.result,
+    failure("Invalid arguments: items[1] has an unknown property."),
+  );
   assert.equal(
     MCP_UPLOAD_UNAVAILABLE,
-    "Uploading attachments isn't available on this connection yet; upload from a Pandeck session in client mode instead. Nothing was written to Confluence.",
+    "Uploading attachments isn't available on this connection; nothing was written to Confluence.",
   );
   assert.notEqual(MCP_UPLOAD_UNAVAILABLE, UPLOAD_UNAVAILABLE);
   assert.equal(edge.reads(), 0);

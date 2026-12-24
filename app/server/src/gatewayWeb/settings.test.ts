@@ -691,6 +691,9 @@ test("T4 socket idle: an integration request outlives the idle bound, which is b
 /** Fake Atlassian tools: any `*.atlassian.net`, a check as told. */
 function fakeTools(check: () => Promise<IntegrationCheck>): EdgeTools {
   return {
+    handleTransfer: () => {},
+    heldByTransfer: () => false,
+    closeRefusedTransfer: () => {},
     handleMcp: (_req, res) => {
       res.writeHead(200);
       res.end("mcp");

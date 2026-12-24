@@ -26,6 +26,13 @@ import {
   type McpHandlerOptions,
 } from "./mcp.ts";
 import { confluenceDeleteSwitchFor } from "./confluenceMutatePage.ts";
+import {
+  closeRefusedTransfer,
+  createMcpTransfers,
+  heldByTransfer,
+  type TransferRoute,
+  type TransferTiming,
+} from "./mcpTransfers.ts";
 import { describeSlackAccessView } from "./slack.ts";
 import { edgeTools } from "./tools.ts";
 import { createUploadStore, type UploadStore } from "./uploads.ts";
@@ -47,6 +54,23 @@ export interface EdgeToolSet {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     caller: McpCaller,
+  ): void;
+  /**
+   * `PUT /mcp-transfer/<id>` (Task-1470 D2): one `/mcp` upload address's
+   * redemption and body, on the listener the gateway names.
+   */
+  handleTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    route: TransferRoute,
+    timing: TransferTiming,
+  ): void;
+  /** Whether a transfer used `req`'s socket (AC4): see `heldByTransfer`. */
+  heldByTransfer(req: http.IncomingMessage): boolean;
+  /** A transfer refused before `handleTransfer`: see `closeRefusedTransfer`. */
+  closeRefusedTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
   ): void;
   /** The same host, for gateway client 1.x's `tools.*` (Task-1398, Task-1463). */
   host: ToolHost;
@@ -72,13 +96,28 @@ export interface EdgeToolOptions extends ToolHostOptions, McpHandlerOptions {
 
 export function createEdgeTools(options: EdgeToolOptions = {}): EdgeToolSet {
   const log = options.log ?? ((line: string) => console.log(`[tools] ${line}`));
+  // One file permit for the process: a download and an upload, client or
+  // `/mcp`, never overlap (Task-1441 P8a, v10 S2; Task-1470).
+  const fileBudget = options.fileBudget ?? createFileBudget();
+  const uploads = createUploadStore({ fileBudget });
+  // Redemption asks the host, built below, whether an upload tool is still
+  // admitted (D3 step 5).
+  let host: ToolHost | undefined;
+  const transfers = createMcpTransfers({
+    store: uploads.transfers,
+    admits: (exposed) => host?.admitsUploads(exposed) ?? false,
+    log,
+  });
   const tools = edgeTools({
     confluenceDeletes: confluenceDeleteSwitchFor(options.atlassianScopes),
+    transfers,
   });
-  // One file permit for the process: a download and an upload never overlap
-  // (Task-1441 P8a, v10 S2).
-  const fileBudget = options.fileBudget ?? createFileBudget();
-  const host = createToolHost(tools, { ...options, log, fileBudget });
+  host = createToolHost(tools, {
+    ...options,
+    log,
+    fileBudget,
+    transfers: uploads.transfers,
+  });
   return {
     handleMcp: createMcpHandler(host, log, {
       // A write tool's own deadline can outlast the host's (Task-1463), and
@@ -88,8 +127,12 @@ export function createEdgeTools(options: EdgeToolOptions = {}): EdgeToolSet {
         ? { lifecycleMs: options.lifecycleMs }
         : {}),
     }),
+    handleTransfer: (req, res, route, timing) =>
+      transfers.handle(req, res, route, timing),
+    heldByTransfer,
+    closeRefusedTransfer,
     host,
-    uploads: createUploadStore({ fileBudget }),
+    uploads,
     integrations: {
       atlassian: {
         parse(input) {

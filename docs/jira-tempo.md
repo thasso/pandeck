@@ -331,9 +331,20 @@ locally and in client mode (Task-1704).
   copies. Committed cards keep their copies even after approval, rejection or
   expiry. Existing session attachments are pinned, not copied or removed. In
   client mode Pandeck sends the approved bytes through the gateway upload store
-  before apply, and the edge sends the multipart POST. The edge refuses uploads
-  on `/mcp` and in two-phase calls without an upload context before contacting
-  Jira. Deploy the edge first (see `docs/workers.md` "Gateway uploads").
+  before apply, and the edge sends the multipart POST. The edge refuses
+  two-phase calls without an upload context before contacting Jira. Deploy the
+  edge first (see `docs/workers.md` "Gateway uploads").
+
+  On `/mcp` (Task-1470) the harness first sends each file to the gateway with
+  `gateway_upload_begin` and its upload commands, then names it in an item with
+  `issue`, `sourceUploadRef`, `fileName` (required, 1-255 characters, the name
+  declared at begin), `size` and `sha256`, all as declared; `sourceAttachmentId`
+  and `sourcePath` are not offered there. A call takes every file of one begin,
+  at most 10 and 100 MiB together, and the edge checks each one's bytes and
+  digest before reading the credential; any mismatch writes nothing. The result
+  repeats each item's `fileName`, `size` and `sha256`. There is no card: the
+  harness's own prompt, which shows those fields, is the approval
+  (`docs/workers.md` "`/mcp` transfers", user guide `docs/gateway-mcp.md`).
 
 - **Never through `jira.api`:** all three refuse the gateway credential variant
   before any request, since its read drops the byte bound. Client mode uses the
@@ -344,18 +355,18 @@ locally and in client mode (Task-1704).
   over its read, a list over its read, or failed. None quotes Jira's body, a
   file name or a URL.
 
-| Path                           | Default      | Override                                                                                                          | Ceiling and why                                         | Beyond the ceiling |
-| ------------------------------ | ------------ | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------ |
-| Attachment list, Jira read     | n/a          | none                                                                                                              | 4 MiB of issue JSON (memory; the edge `jira.api` bound) | Fixed refusal      |
-| Attachment list, result        | 50 entries   | `maxResults` ≤ 100; `startAt`/`nextStartAt`                                                                       | 50,000 serialized characters (edge answers 60,000)      | Page on            |
-| Attachment metadata, Jira read | n/a          | none                                                                                                              | 256 KiB                                                 | Fixed refusal      |
-| Download, local                | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | 100 MiB held in memory                                  | Task-1705          |
-| Download, client mode          | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | the edge's file permit and the 102 MiB link frame       | Task-1705          |
-| Download, `/mcp`               | 11,534,336 B | the limit argument, clamped to 11,534,336                                                                         | `/mcp`'s file answer bound for external clients         | None               |
-| Upload, local                  | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file                                        | Task-1705          |
-| Upload, client mode            | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file and per proposal                       | Task-1705          |
-| Upload, `/mcp`                 | n/a          | None                                                                                                              | Refused                                                 | n/a                |
-| After download                 | n/a          | `read_attachment maxCharacters`; Read with offset/limit on `path`; `convert_pdf`/`convert_xlsx` by `attachmentId` | their own bounds                                        | n/a                |
+| Path                           | Default      | Override                                                                                                          | Ceiling and why                                                       | Beyond the ceiling |
+| ------------------------------ | ------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------ |
+| Attachment list, Jira read     | n/a          | none                                                                                                              | 4 MiB of issue JSON (memory; the edge `jira.api` bound)               | Fixed refusal      |
+| Attachment list, result        | 50 entries   | `maxResults` ≤ 100; `startAt`/`nextStartAt`                                                                       | 50,000 serialized characters (edge answers 60,000)                    | Page on            |
+| Attachment metadata, Jira read | n/a          | none                                                                                                              | 256 KiB                                                               | Fixed refusal      |
+| Download, local                | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | 100 MiB held in memory                                                | Task-1705          |
+| Download, client mode          | 50 MiB       | `maxBytes` ≤ 100 MiB                                                                                              | the edge's file permit and the 102 MiB link frame                     | Task-1705          |
+| Download, `/mcp`               | 11,534,336 B | the limit argument, clamped to 11,534,336                                                                         | `/mcp`'s file answer bound for external clients                       | None               |
+| Upload, local                  | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file                                                      | Task-1705          |
+| Upload, client mode            | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB per file and per proposal                                     | Task-1705          |
+| Upload, `/mcp`                 | 100 MiB      | None; a lower site limit applies                                                                                  | 100 MiB and 10 files per `gateway_upload_begin`, sent before the call | Task-1705          |
+| After download                 | n/a          | `read_attachment maxCharacters`; Read with offset/limit on `path`; `convert_pdf`/`convert_xlsx` by `attachmentId` | their own bounds                                                      | n/a                |
 
 Retained ceilings and absences: Jira's issue read has no attachment paging, so
 an issue whose attachment list exceeds 4 MiB of JSON cannot be listed; a file

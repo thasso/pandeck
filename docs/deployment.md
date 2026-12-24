@@ -785,11 +785,14 @@ clients:
   as a property.
 - That unlistened parser, under Bun 1.4.2, destroys the connection when a
   request arrives before the previous response finished: HTTP/1.1 pipelining
-  ends the connection, and a stream in progress with it. A listening Bun
-  `http.Server`, and Node in both shapes, serve pipelined requests in order. The
-  relay sends one request at a time on each connection, so production traffic
-  never pipelines; `clientListener.test.ts` pins the behaviour (M3b), so a Bun
-  that serves pipelined requests fails it and gets the Node assertions.
+  ends the connection, and a stream in progress with it. This includes
+  `/mcp-transfer` sockets, whose upload is then discarded, never sealed; the
+  relay serializes their requests before forwarding, so production transfer PUTs
+  do not pipeline. A listening Bun `http.Server`, and Node in both shapes, serve
+  pipelined requests in order. The relay sends one request at a time on each
+  connection, so production traffic never pipelines; `clientListener.test.ts`
+  pins the behaviour (M3b), so a Bun that serves pipelined requests fails it and
+  gets the Node assertions.
 - The relay's loopback model port is a sniffing `net` listener that hands
   sockets to an unlistened `http.Server` too, and its clients (engines on this
   machine) may pipeline. Under Bun 1.4.2 that parser loses a request whose head
@@ -1571,6 +1574,75 @@ Evaluation rejects unsafe state paths, colliding ports, ports at or above the
 preview range, invalid or duplicate owners, automatic enrollment without the own
 gateway page, and an ambiguous default email. Messages start with
 `services.personal-assistant.gatewayClient:`.
+
+### Releasing `/mcp` uploads
+
+`/mcp` uploads (`docs/workers.md` "`/mcp` transfers") need the edge and every
+relay to be at least the Task-1470 release. Deploy the edge first, then restart
+each relay (`sudo systemctl restart pandeck-relay`, at a quiet moment as above);
+a deploy does not restart a relay. Until it is restarted, `gateway_upload_begin`
+through it answers "Uploading through this relay needs a newer relay; nothing
+was uploaded." and reserves nothing; every other tool keeps working. A new relay
+against an old edge changes nothing.
+
+**Live test.** After a release, run it once through a relay and once over a
+direct connection, with the Atlassian connection on and both write tools on for
+`/mcp`. In Claude Code, ask the agent to:
+
+1. Attach a small text file and a small binary file (a few KiB of random bytes)
+   to a new child page of "Gateway write test" in Confluence. Approve one upload
+   command at a time; decline any offer to always allow `printf *`.
+2. Read both back with `confluence_download_attachment` and compare each file's
+   byte count and SHA-256 with the local file (`wc -c`, `sha256sum`).
+3. Attach a file to a new issue under TW-1 in Jira, read it back with
+   `jira_download_attachment` and compare the same way.
+
+Every comparison must match. Then check that the gateway page's request log
+shows the transfer requests only as `/mcp-transfer`, and that no `pgt_` secret
+appears in the edge or relay journal.
+
+**Timing on the deployed page.** Run these against the page's own listener (a
+reverse proxy that buffers request bodies hides the bounds), with the `mcpOAuth`
+switch on:
+
+- A POST that sends its headers at once and then trickles its body is closed
+  about 5 s after the headers.
+- A POST that trickles both headers and body is closed at most about 10 s after
+  its first byte: up to 5 s for the headers, then 5 s for the body.
+- A 100 MiB direct upload (begin, then its command with a 100 MiB file)
+  succeeds: only an admitted upload extends the body bound, up to 300 s.
+
+```sh
+python3 - <page host> <header seconds> <<'PY'
+import select, socket, ssl, sys, time
+host, header_s = sys.argv[1], float(sys.argv[2])
+head = (f"POST /oauth/token HTTP/1.1\r\nHost: {host}\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: 400\r\n\r\n").encode()
+s = ssl.create_default_context().wrap_socket(
+    socket.create_connection((host, 443)), server_hostname=host)
+start = time.monotonic()
+def closed():
+    if not select.select([s], [], [], 0)[0]:
+        return False
+    try:
+        return s.recv(1) == b""
+    except OSError:
+        return True
+try:
+    for i, byte in enumerate(head + b"a" * 400):
+        if closed():
+            break
+        s.send(bytes([byte]))
+        time.sleep(header_s / len(head) if i < len(head) else 0.1)
+except OSError:
+    pass
+print(f"closed after {time.monotonic() - start:.1f} s")
+PY
+```
+
+Header seconds `0` is the first case (closed after about 5 s), `4` the second
+(about 9 to 10 s). Change 443 if the page listens elsewhere.
 
 ### Second instance and host enablement
 

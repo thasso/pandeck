@@ -9,9 +9,10 @@
  * (`remoteTools.ts`).
  *
  * The operation gate runs first, before the credential is read: an upload
- * passes only where the host set an upload context, a client connection's
+ * passes only where the host set an upload context: a client connection's
  * `tools.prepare` with declared sources or its `tools.apply` with a consumed
- * upload (Task-1441 P8a), and is refused everywhere else, `/mcp` included;
+ * upload (Task-1441 P8a), or an `/mcp` call whose `gateway_upload_begin`
+ * upload the host claimed (Task-1470 D8); it is refused everywhere else.
  * `delete`/`deleteAttachment`
  * only pass where the gateway's requested Atlassian scope list holds their
  * scope (`confluenceDeleteSwitchFor`), fixed when the edge starts. The first
@@ -61,7 +62,13 @@ import {
   WARNING_FALLBACK,
 } from "../mutationResultCodec.ts";
 import { confluenceConfigOf } from "./atlassian.ts";
-import { checkDeclaredSources, declaredSource } from "./declaredUploads.ts";
+import {
+  checkDeclaredSources,
+  classifyUploadItem,
+  declaredSource,
+  mcpUploadItemProperties,
+  transferSources,
+} from "./declaredUploads.ts";
 import {
   ToolError,
   type AtlassianCredential,
@@ -101,9 +108,13 @@ import {
 /** Client mode's upload refusal (P5b): `tools.prepare` and `tools.apply`. */
 export const UPLOAD_UNAVAILABLE =
   "Uploading attachments is not available through this gateway yet; nothing was written to Confluence.";
-/** `/mcp`'s upload refusal (Task-1441 P7b AC9, v07 R1): the one-call `execute`. */
+/**
+ * `/mcp`'s refusal of an upload item without its claimed upload (Task-1470
+ * D8): the host claims every upload before `execute`, so only a defect or a
+ * connection without uploads reaches it.
+ */
 export const MCP_UPLOAD_UNAVAILABLE =
-  "Uploading attachments isn't available on this connection yet; upload from a Pandeck session in client mode instead. Nothing was written to Confluence.";
+  "Uploading attachments isn't available on this connection; nothing was written to Confluence.";
 export const PAGE_DELETE_OFF =
   "Deleting pages is not enabled on this gateway; nothing was written to Confluence.";
 export const ATTACHMENT_DELETE_OFF =
@@ -137,7 +148,7 @@ const WARNING_MAX = 300;
 const ITEM_ERROR_MAX = 600;
 const ITEM_WARNING_MAX = 400;
 const TITLE_MAX = 200;
-const FILE_NAME_MAX = 200;
+const FILE_NAME_MAX = 255;
 const SHRUNK_TEXT_MAX = 200;
 const SHRUNK_NAME_MAX = 50;
 const VERSION_MAX = 999_999_999;
@@ -155,7 +166,7 @@ const OPERATIONS = [
 ] as const satisfies readonly ConfluencePageMutationOperation[];
 
 const CONFLUENCE_MUTATE_PAGE_EDGE_DESCRIPTION =
-  "Change Confluence pages: create a page, edit one (append, prepend or replace its body, rename it, relabel it), add a footer comment, or move a page or an attachment to the trash. CommonMark/GFM is converted to Atlassian Document Format. This tool writes in one call: the client asks the user to approve it, and Confluence changes as soon as it runs. Use it only when the user explicitly asks to write to Confluence, and ask first when the target page, space or content is ambiguous. Prefer append over replace: replace rebuilds the body from Markdown and destroys the page's macros, layouts and images. uploadAttachment isn't available on this connection yet (upload from a Pandeck session in client mode instead), and deletes work only where this gateway enables them. Keep batches small. Interrupting the call does not stop it; it may still be writing. After a timeout or interrupt, wait 60 s before reading the pages and before any retry: an early unchanged read does not prove nothing will change.";
+  "Change Confluence pages: create a page, edit one (append, prepend or replace its body, rename it, relabel it), add a footer comment, or move a page or an attachment to the trash. CommonMark/GFM is converted to Atlassian Document Format. This tool writes in one call: the client asks the user to approve it, and Confluence changes as soon as it runs. Use it only when the user explicitly asks to write to Confluence, and ask first when the target page, space or content is ambiguous. Prefer append over replace: replace rebuilds the body from Markdown and destroys the page's macros, layouts and images. uploadAttachment attaches files sent via gateway_upload_begin; deletes work only where this gateway enables them. Keep batches small. Interrupting the call does not stop it; it may still be writing. After a timeout or interrupt, wait 60 s (150 s if it uploaded files) before reading the pages and before any retry: an early unchanged read does not prove nothing will change.";
 
 const localItems = confluenceMutateParamsSchema.properties.items;
 const localItem = localItems.items;
@@ -187,11 +198,41 @@ const edgeConfluenceMutateParamsSchema = {
   },
 } satisfies ObjectSchema;
 
+const edgeItems = edgeConfluenceMutateParamsSchema.properties.items;
+
+/**
+ * `/mcp`'s form (Task-1470 D7): the edge schema with `uploadAttachment`
+ * naming a `gateway_upload_begin` ref, its `size` and `sha256` in place of a
+ * session attachment or a host path.
+ */
+const mcpConfluenceMutateParamsSchema = {
+  ...edgeConfluenceMutateParamsSchema,
+  properties: {
+    ...edgeConfluenceMutateParamsSchema.properties,
+    items: {
+      ...edgeItems,
+      items: {
+        ...edgeItems.items,
+        properties: mcpUploadItemProperties(
+          edgeItems.items.properties,
+          "uploadAttachment",
+          " With attachmentId, it must equal that attachment's title.",
+        ),
+      },
+    },
+  },
+} satisfies ObjectSchema;
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
 /** One row's attachment in the projected result. */
 interface ProjectedAttachment {
   fileName: string;
   id?: string;
   version?: number;
+  /** uploadAttachment: the claimed bytes. */
+  size?: number;
+  sha256?: string;
 }
 
 /** One row of the projected result. */
@@ -264,6 +305,8 @@ function projectAttachment(
     credential,
   );
   const written = version(attachment.resultVersion);
+  // Only an upload stages bytes; a deleted attachment's size is not claimed.
+  const uploaded = attachment.stagedAttachmentId !== undefined;
   return {
     fileName: projectText(
       typeof attachment.fileName === "string" ? attachment.fileName : "",
@@ -273,6 +316,14 @@ function projectAttachment(
     ),
     ...(id !== undefined ? { id } : {}),
     ...(written !== undefined ? { version: written } : {}),
+    ...(uploaded && typeof attachment.size === "number"
+      ? { size: attachment.size }
+      : {}),
+    ...(uploaded &&
+    typeof attachment.sha256 === "string" &&
+    SHA256_HEX.test(attachment.sha256)
+      ? { sha256: attachment.sha256 }
+      : {}),
   };
 }
 
@@ -331,7 +382,7 @@ function projectItem(
 /**
  * The applied items as the caller's answer: every string capped and vetted,
  * ids and links vetted on their raw values. At most `MAX_MUTATION_ITEMS` rows
- * of these caps serialize to about 44,450 characters, under `budget`; a
+ * of these caps serialize to about 46,000 characters, under `budget`; a
  * shrink guard keeps the result within it in Confluence's order, never
  * removing a row's operation, page id, outcome or error.
  */
@@ -556,12 +607,13 @@ const freezeDeclared =
 
 /**
  * One call's phases: prepare's reads on its own signal, with the declared
- * sources' seam when a client declared them; apply on the call's signal,
- * with no staged bytes (`/mcp` never uploads).
+ * sources' seam when a client declared them or `/mcp` claimed them; apply on
+ * the call's signal, with the claimed upload's bytes when there is one.
  */
 function confluencePhases(
   items: ConfluenceMutateParams["items"],
   uploads?: ReadonlyMap<string, UploadEntry>,
+  staged?: AttachedUpload["stagedBytes"],
 ): (
   config: ConfluenceConfig,
   credential: AtlassianCredential,
@@ -579,10 +631,19 @@ function confluencePhases(
         describeError: (err) =>
           describeConfluenceWriteFailure(err, credential, [signal]),
         stopBefore,
+        ...(staged ? { stagedBytes: mismatchAsConfluence(staged) } : {}),
       });
     },
   });
 }
+
+/** Staged bytes whose recheck failure is the fixed mismatch, per item. */
+const mismatchAsConfluence =
+  (staged: AttachedUpload["stagedBytes"]) =>
+  (attachment: ConfluenceAttachmentMutationDisplay) =>
+    staged(attachment).catch(() => {
+      throw new ConfluenceMutationError(UPLOAD_MISMATCH);
+    });
 
 /**
  * The descriptor for an edge whose deletes are `deletes`. The listing is the
@@ -600,16 +661,29 @@ export function confluenceMutatePageTool(
     integration: "atlassian",
     maxResultChars: 60_000,
     deadlineMs: WRITE_DEADLINE_MS,
+    uploadRefs: {
+      items: (params) => (params as ConfluenceMutateParams).items ?? [],
+      classify: (item) => classifyUploadItem(item, "uploadAttachment"),
+      mcpInputSchema: mcpConfluenceMutateParamsSchema,
+    },
     async execute(params, ctx) {
       const requested = params as ConfluenceMutateParams;
       // Before the credential, so a refused call reads and sends nothing.
-      // `/mcp` never carries an upload context: an upload answers
-      // `MCP_UPLOAD_UNAVAILABLE`.
-      gate(requested.items, deletes, { path: "mcp", uploads: false });
+      // An upload needs the upload the host claimed for this call.
+      gate(requested.items, deletes, {
+        path: "mcp",
+        uploads: ctx.transfer !== undefined,
+      });
+      const { items, uploads } = transferSources(
+        requested.items,
+        ctx.transfer,
+        "uploadAttachment",
+        MCP_UPLOAD_UNAVAILABLE,
+      );
       const { credential, prepared, applied } = await runWrite(
         ctx,
         CONFLUENCE_WRITE,
-        confluencePhases(requested.items),
+        confluencePhases(items, uploads, ctx.transfer?.stagedBytes),
       );
       return projectConfluenceResult(
         {
@@ -705,12 +779,7 @@ const CONFLUENCE_APPLY = (
       describeError: (err) =>
         describeConfluenceWriteFailure(err, credential, [deps.signal]),
       ...(upload
-        ? {
-            stagedBytes: (attachment: ConfluenceAttachmentMutationDisplay) =>
-              upload.stagedBytes(attachment).catch(() => {
-                throw new ConfluenceMutationError(UPLOAD_MISMATCH);
-              }),
-          }
+        ? { stagedBytes: mismatchAsConfluence(upload.stagedBytes) }
         : {}),
     }),
   vetting: vettingFor,
