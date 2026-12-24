@@ -96,11 +96,13 @@ export interface GatewayWebMcp {
     timing: TransferTiming,
   ): void;
   /**
-   * The listener's first step for every request and `checkContinue` (AC4):
-   * true when an upload used the socket, so the request is not dispatched;
-   * closed with the transfer.
+   * The listener's first step for every HTTP request event (AC4): true when
+   * an upload used the socket, so the request is not dispatched; closed
+   * with the transfer.
    */
   heldByTransfer(req: IncomingMessage): boolean;
+  /** Marks and closes the socket of an upload refused before `transfer`. */
+  closeRefusedTransfer(req: IncomingMessage, res: ServerResponse): void;
   list(userId: string): GatewayUiMcpGrant[];
   setScopes(
     userId: string,

@@ -408,7 +408,9 @@ names it in the write.
 `/mcp` (and, for a direct connection, ticked under **Connected apps**). The
 address works only on the way the begin came in: through the same relay, or
 directly on the gateway page. Turning the write off before a file is sent
-refuses that file.
+refuses that file. On the gateway's page and model-port listeners, an
+unsupported HTTP `Expect` header gets a closing `417` response and leaves the
+upload address usable.
 
 **Your approval.** The write's permission prompt shows each file's target, name,
 size and SHA-256; approve it only when they match what you meant to send.

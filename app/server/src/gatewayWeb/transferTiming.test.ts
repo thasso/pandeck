@@ -14,12 +14,19 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import https from "node:https";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { afterEach, beforeAll, test } from "vitest";
+import { afterEach, beforeAll, test, vi } from "vitest";
 import { edgeTlsFor } from "../gateway/x509.ts";
 import { createEdgeTools } from "../gatewayTools/index.ts";
+import { heldByTransfer } from "../gatewayTools/mcpTransfers.ts";
+import {
+  assertClosingExpectationRefusal,
+  assertTransferExpectationGuard,
+} from "../test/expectationRefusal.ts";
 import {
   CLIENT_ID,
   CLIENT_PW,
@@ -76,6 +83,7 @@ async function startPage(
   const lines: string[] = [];
   const tools = createEdgeTools({ log: (line) => lines.push(line) });
   let served = 0;
+  let transferred = 0;
   const exposed = (name: string) => EXPOSED.has(name);
   const port: GatewayWebMcp = {
     scopes: () => [],
@@ -100,7 +108,8 @@ async function startPage(
         credential: () => Promise.resolve({ ok: false, absent: true }),
       });
     },
-    transfer: (req, res, timing) =>
+    transfer: (req, res, timing) => {
+      transferred += 1;
       tools.handleTransfer(
         req,
         res,
@@ -114,8 +123,10 @@ async function startPage(
               : undefined,
         },
         timing,
-      ),
+      );
+    },
     heldByTransfer: (req) => tools.heldByTransfer(req),
+    closeRefusedTransfer: (req, res) => tools.closeRefusedTransfer(req, res),
     list: () => [],
     setScopes: () => false,
     revoke: () => false,
@@ -150,7 +161,12 @@ async function startPage(
     ...(bounds === "default" ? {} : { testRequestMs: bounds }),
   });
   open.push(web);
-  return { port: web.port, lines, served: () => served };
+  return {
+    port: web.port,
+    lines,
+    served: () => served,
+    transferred: () => transferred,
+  };
 }
 
 /** One raw TLS connection: what it received, and when it closed. */
@@ -476,6 +492,60 @@ test("each keep-alive message gets its own body timer", async () => {
   assert.ok(closed >= SHORT.body - 50, `second cut after ${closed} ms`);
   assert.ok(closed < SHORT.body + 600, `second cut after ${closed} ms`);
 });
+
+test("F010: the page's alternative expectation event honours the transfer socket guard", async () => {
+  const servers = vi.spyOn(https, "createServer");
+  const socket = new Socket();
+  try {
+    const { served, transferred } = await startPage();
+    const page = servers.mock.results.at(-1)?.value as https.Server;
+    assert.ok(page.listening);
+    assertTransferExpectationGuard(page, socket, heldByTransfer);
+    assert.equal(served(), 0);
+    assert.equal(transferred(), 0);
+  } finally {
+    socket.destroy();
+    servers.mockRestore();
+  }
+});
+
+test.each(["ordinary", "transfer"])(
+  "F010: the page refuses a complete %s request with an unsupported expectation",
+  async (target) => {
+    const { port, served, transferred } = await startPage("default");
+    const body = Buffer.from("{}");
+    const [address] = await begin(port, [body]);
+    const calls = served();
+    const refused = await connect(port);
+    const expect = "Expect: unsupported";
+    const headers =
+      target === "transfer"
+        ? putHead(address!, body.length, [expect])
+        : head([
+            "POST /mcp HTTP/1.1",
+            "Host: gateway.test",
+            `Authorization: Bearer ${TOKEN}`,
+            `Content-Length: ${body.length}`,
+            "x-test-slow: 0",
+            expect,
+          ]);
+    refused.socket.write(Buffer.concat([Buffer.from(headers), body]));
+    await assertClosingExpectationRefusal(refused.closed, refused.received);
+    assert.equal(served(), calls);
+    assert.equal(transferred(), 0);
+
+    const accepted = await connect(port);
+    accepted.socket.write(
+      Buffer.concat([
+        Buffer.from(putHead(address!, body.length, ["Expect: 100-continue"])),
+        body,
+      ]),
+    );
+    const text = await accepted.until(/HTTP\/1\.1 200[\s\S]*\r\n\r\n[\s\S]+/);
+    assert.deepEqual(statusLines(text), ["HTTP/1.1 100", "HTTP/1.1 200"]);
+    assert.equal(transferred(), 1);
+  },
+);
 
 test("a refused upload closes without reading; the same command then succeeds", async () => {
   const { port, lines } = await startPage();

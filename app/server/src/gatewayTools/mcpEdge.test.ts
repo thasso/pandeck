@@ -108,6 +108,10 @@ import {
   FAKE_GOOGLE_SUB,
   startGoogleOAuthFake,
 } from "../test/googleOAuthFake.ts";
+import {
+  assertClosingExpectationRefusal,
+  assertTransferExpectationGuard,
+} from "../test/expectationRefusal.ts";
 import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import { stubJiraFetch } from "../test/jiraEdgeFetch.ts";
 import { fakeJiraAnswer } from "../test/jiraMutateFetch.ts";
@@ -2131,7 +2135,7 @@ async function modelSocket(e: Edge, relay: { dir: string }) {
     key: readFileSync(join(relay.dir, "client-key.pem")),
     cert: readFileSync(join(relay.dir, "client-cert.pem")),
     ca: e.gateway.clients!.caPem,
-    checkServerIdentity: () => undefined,
+    servername: "localhost",
   });
   open.push({ close: () => socket.destroy() });
   await new Promise<void>((resolve, reject) => {
@@ -2294,6 +2298,80 @@ async function assertWrittenWhole(
     assert.equal(e.seams.fileBudget.reserved, 0, name);
   });
 }
+
+test("F010: the model port's alternative expectation event honours the transfer socket guard", async () => {
+  const servers = vi.spyOn(http, "createServer");
+  const e = await edgeWith({});
+  const parsers = servers.mock.results
+    .map((result) => result.value as http.Server)
+    .filter((server) => !server.listening);
+  servers.mockRestore();
+  assert.equal(parsers.length, 1);
+  const parser = parsers[0]!;
+  const enrolled = await e.relay("A");
+  const peer = new Promise<net.Socket>((resolve) =>
+    parser.once("connection", resolve),
+  );
+  await modelSocket(e, enrolled);
+  const socket = await peer;
+  const calls = e.seams.githubPorts.length;
+  const records = () =>
+    e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  const before = records();
+  assertTransferExpectationGuard(
+    parser,
+    socket,
+    e.gateway.clients!.heldByTransfer,
+  );
+  assert.equal(e.seams.githubPorts.length, calls);
+  assert.deepEqual(records(), before);
+});
+
+test.each(["ordinary", "transfer"])(
+  "F010: the model port refuses a complete %s request with an unsupported expectation",
+  async (target) => {
+    const { e, a1, tokens } = await twoUsers();
+    const bytes = Buffer.from("{}");
+    const address = await relayAddress(a1.url, tokens.a1, bytes);
+    const calls = e.seams.githubPorts.length;
+    const records = () =>
+      e.gateway.requests!.since("A", undefined, 0, 1000).records;
+    const before = records();
+    const from = e.lines.length;
+    const model = await modelSocket(e, a1);
+    const expect = "Expect: unsupported";
+    const [headers, body] =
+      target === "transfer"
+        ? [transferPut(address, bytes.length, [expect]), bytes]
+        : [
+            mcpInit(tokens.a1).replace("Expect: 100-continue", expect),
+            Buffer.from(INIT),
+          ];
+    model.socket.write(Buffer.concat([Buffer.from(headers), body]));
+    await assertClosingExpectationRefusal(model.closed, model.received);
+    assert.equal(e.seams.githubPorts.length, calls);
+    assert.deepEqual(records(), before);
+    assert.deepEqual(transferLines(e, from), []);
+
+    const accepted = await modelSocket(e, a1);
+    accepted.socket.write(
+      Buffer.concat([
+        Buffer.from(
+          transferPut(address, bytes.length, ["Expect: 100-continue"]),
+        ),
+        bytes,
+      ]),
+    );
+    await vi.waitFor(() =>
+      assert.ok(accepted.received().endsWith(TRANSFER_TEXT.received)),
+    );
+    assert.deepEqual(accepted.received().match(/^HTTP\/1\.1 \d{3}/gm), [
+      "HTTP/1.1 100",
+      "HTTP/1.1 200",
+    ]);
+    assert.deepEqual(transferLines(e, from), ["mcp-transfer relay sealed"]);
+  },
+);
 
 test("Task-1470 AC4: on the model port, a request pipelined after an upload is not dispatched; closed with the transfer", async () => {
   const { e, a1, tokens } = await twoUsers();

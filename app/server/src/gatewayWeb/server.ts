@@ -2110,23 +2110,33 @@ export async function startGatewayWeb(
 
   const bodyMs = options.testRequestMs?.body ?? BODY_MS;
   /**
-   * Every request, and every `checkContinue`, starts here (AC4): one on a
-   * socket an upload used is not dispatched; closed with the transfer. That
-   * check comes before any await or timer, so a parked request arms no
-   * bound and never keeps its socket. With `expect`, only an admitted upload
-   * sends 100 (the edge does, once admitted); every other request gets it
-   * at once, as without the listener.
+   * All three HTTP request events start here (AC4): a request on a socket
+   * an upload used arms no bound and is not dispatched. An unsupported
+   * expectation ends here, unread, within the page's body bound. For
+   * `100-continue`, the edge sends 100 only after upload admission; every
+   * other request gets it at once.
    */
   const dispatch = (
     req: IncomingMessage,
     res: ServerResponse,
-    expectsContinue: boolean,
+    expectation?: "continue" | "unsupported",
   ): void => {
     if (mcp?.heldByTransfer(req)) return;
     req.on("error", () => {});
     const bound = boundBody(req, res, bodyMs);
-    if (expectsContinue && !(mcp && isTransferTarget(req.url ?? "")))
-      res.writeContinue();
+    const transfer = isTransferTarget(req.url ?? "");
+    if (expectation === "unsupported") {
+      if (mcp && transfer) {
+        bound.keepGrace();
+        mcp.closeRefusedTransfer(req, res);
+      } else {
+        res.once("finish", () => req.socket.destroySoon());
+      }
+      res.writeHead(417, { connection: "close", "content-length": "0" });
+      res.end();
+      return;
+    }
+    if (expectation === "continue" && !(mcp && transfer)) res.writeContinue();
     handle(req, res, bound).catch(() => {
       if (!res.headersSent) text(res, 500, "internal error");
       else res.destroy();
@@ -2141,9 +2151,12 @@ export async function startGatewayWeb(
       requestTimeout: options.testRequestMs?.request ?? REQUEST_MS,
       connectionsCheckingInterval: options.testRequestMs?.check ?? 1_000,
     },
-    (req, res) => dispatch(req, res, false),
+    dispatch,
   );
-  server.on("checkContinue", (req, res) => dispatch(req, res, true));
+  server.on("checkContinue", (req, res) => dispatch(req, res, "continue"));
+  server.on("checkExpectation", (req, res) =>
+    dispatch(req, res, "unsupported"),
+  );
   server.maxConnections = MAX_CONNECTIONS;
   server.setTimeout(idleMs, (socket) => socket.destroy());
 

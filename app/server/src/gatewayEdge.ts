@@ -612,6 +612,7 @@ function webMcp(
     | "handleGrantMcp"
     | "handleGrantTransfer"
     | "heldByTransfer"
+    | "closeRefusedTransfer"
   >,
 ): GatewayWebMcp {
   const grants = listener.mcpGrants;
@@ -647,6 +648,7 @@ function webMcp(
     transfer: (req, res, timing) =>
       listener.handleGrantTransfer(req, res, timing),
     heldByTransfer: (req) => listener.heldByTransfer(req),
+    closeRefusedTransfer: (req, res) => listener.closeRefusedTransfer(req, res),
     list: (userId) => grants.list(userId).map(view),
     setScopes: (userId, grantId, scopes) =>
       grants.setScopes(userId, grantId, scopes),

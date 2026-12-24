@@ -598,6 +598,11 @@ export interface RunningClientListener {
   ): void;
   /** Whether an upload used `req`'s socket (AC4), for the page. */
   heldByTransfer(req: http.IncomingMessage): boolean;
+  /** Marks and closes an upload refused by the page before dispatch (AC4). */
+  closeRefusedTransfer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void;
   close(): Promise<void>;
 }
 
@@ -2303,17 +2308,16 @@ export async function startClientListener(
   };
   // Never listened: only admitted sockets reach it, through `connection`.
   /**
-   * Every model request, and every `checkContinue`, starts here (AC4): a
-   * request on a socket an upload used is not dispatched; closed with the
-   * transfer. Checked before any await or timer, so a parked request
-   * starts no deadline and never keeps its socket. With `expect`, only an
-   * admitted transfer sends 100 (from its handler); every other request
-   * gets it at once, as without the listener.
+   * All three model request events start here (AC4): a request on a socket
+   * an upload used starts no deadline and is not dispatched. An unsupported
+   * expectation ends here before dispatch or any new model deadline. For
+   * `100-continue`, the transfer handler sends 100 only after admission;
+   * every other request gets it at once.
    */
   const dispatchModel = (
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    expectsContinue: boolean,
+    expectation?: "continue" | "unsupported",
   ): void => {
     const connection = modelConnections.get(req.socket);
     if (!connection) {
@@ -2321,15 +2325,26 @@ export async function startClientListener(
       return;
     }
     if (deps.tools?.heldByTransfer(req)) return;
+    const transfer = isTransferTarget(req.url ?? "");
+    if (expectation === "unsupported") {
+      if (deps.tools && transfer) deps.tools.closeRefusedTransfer(req, res);
+      else res.once("finish", () => req.socket.destroySoon());
+      res.writeHead(417, { connection: "close", "content-length": "0" });
+      res.end();
+      return;
+    }
     connection.request(req, res);
-    if (expectsContinue && !(deps.tools && isTransferTarget(req.url ?? "")))
+    if (expectation === "continue" && !(deps.tools && transfer))
       res.writeContinue();
     serveModel(req, res);
   };
-  const modelHttp = http.createServer((req, res) =>
-    dispatchModel(req, res, false),
+  const modelHttp = http.createServer(dispatchModel);
+  modelHttp.on("checkContinue", (req, res) =>
+    dispatchModel(req, res, "continue"),
   );
-  modelHttp.on("checkContinue", (req, res) => dispatchModel(req, res, true));
+  modelHttp.on("checkExpectation", (req, res) =>
+    dispatchModel(req, res, "unsupported"),
+  );
   // Its own timeouts are off, so the socket's timeout is ours alone. Set as
   // properties: Bun 1.4.2 ignores `keepAliveTimeout` as an option.
   modelHttp.keepAliveTimeout = 0;
@@ -2944,6 +2959,8 @@ export async function startClientListener(
       );
     },
     heldByTransfer: (req) => deps.tools?.heldByTransfer(req) ?? false,
+    closeRefusedTransfer: (req, res) =>
+      deps.tools?.closeRefusedTransfer(req, res),
     async close() {
       clearInterval(revocations);
       scheduleWakes.close();
