@@ -28,7 +28,15 @@ import {
   effectiveFileLimit,
   type FileBudget,
   type ToolCaller,
+  type ToolHostOptions,
 } from "./host.ts";
+import { MCP_FILE_MAX_BYTES } from "./mcpFileResult.ts";
+import {
+  DOWNLOAD_RELAY_TOO_OLD,
+  DOWNLOAD_UNAVAILABLE,
+  createMcpTransfers,
+} from "./mcpTransfers.ts";
+import { MCP_TRANSFER_START_MS, createUploadStore } from "./uploads.ts";
 
 const FAKE = { site: "acme.atlassian.net", email: "a@x.test", token: "fake-1" };
 const MiB = 1024 * 1024;
@@ -644,4 +652,253 @@ test("the budget admits one reservation at a time and never one above its capaci
   assert.ok(budget.reserve(100));
   // A 100 MiB call fits the production budget: 202 MiB of 210.
   assert.ok(createFileBudget().reserve(2 * 100 * MiB + 2 * MiB));
+});
+
+// --- /mcp download addresses (Task-1714 DL1, DL3, DL4, DL7) -----------------
+
+const RELAY_IDENTITY = {
+  userId: "user-1",
+  binding: { path: "relay" as const, clientId: "client-1" },
+  origin: "https://edge.test:4443",
+};
+
+/**
+ * A `/mcp` host whose file tool answers `id` bytes under a 12-byte `/mcp`
+ * default and cap, the real download registry, and an inline threshold of 4 bytes
+ * unless `options` says otherwise.
+ */
+function addressHost(
+  options: Partial<ToolHostOptions> = {},
+  extra: Partial<AtlassianToolDescriptor> = {},
+) {
+  const budget = countingBudget();
+  const lines: string[] = [];
+  const transfers = createMcpTransfers({
+    store: createUploadStore({ fileBudget: budget }).transfers,
+    admits: () => true,
+    log: (line) => lines.push(line),
+  });
+  const host = createToolHost(
+    [
+      fileTool((params) => Promise.resolve(fileOf(Number(params.id ?? 1))), {
+        file: { ...SPEC, mcp: { ...MCP, defaultBytes: 12 } },
+        ...extra,
+      }),
+    ],
+    {
+      log: () => {},
+      fileBudget: budget,
+      downloads: transfers,
+      mcpInlineMaxBytes: 4,
+      ...options,
+    },
+  );
+  return { host, budget, transfers, lines };
+}
+
+/** `fileCaller` with a transfer identity and a delivery report. */
+function addressCaller(
+  identity: ToolCaller["transferCaller"] | null = RELAY_IDENTITY,
+  reports = true,
+) {
+  const caller = fileCaller();
+  const delivered: ((flushed: boolean) => void)[] = [];
+  return Object.assign(caller, {
+    delivered,
+    ...(identity ? { transferCaller: identity } : {}),
+    ...(reports
+      ? {
+          onDelivered: (fn: (flushed: boolean) => void) => delivered.push(fn),
+        }
+      : {}),
+  });
+}
+
+test("the inline threshold defaults to MCP_FILE_MAX_BYTES: 11534336 bytes answer inline, 11534337 an address (AC1)", async () => {
+  const BIG_MCP: McpFileSpec = {
+    ...MCP,
+    defaultBytes: 12 * MiB,
+    maxBytes: 12 * MiB,
+  };
+  for (const [size, inline] of [
+    [MCP_FILE_MAX_BYTES, true],
+    [MCP_FILE_MAX_BYTES + 1, false],
+  ] as const) {
+    const { host, budget, transfers } = addressHost(
+      { mcpInlineMaxBytes: undefined as unknown as number },
+      { file: { ...SPEC, maxBytes: 12 * MiB, mcp: BIG_MCP } },
+    );
+    const caller = addressCaller();
+    const answer = await host.mcpCall(
+      "fixture_file",
+      { id: String(size) },
+      caller,
+    );
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    if (!answer.ok) continue;
+    assert.equal(answer.file?.size, inline ? size : undefined);
+    assert.equal(transfers.addresses, inline ? 0 : 1);
+    assert.equal(budget.asked[0], 2 * 12 * MiB + 2 * MiB);
+    caller.settleOutput();
+    caller.delivered[0]?.(false);
+    assert.equal(budget.reserved, 0);
+  }
+});
+
+test("an address answer is the projection plus transport, download and next, with no file and no bytes (AC2)", async () => {
+  const { host, transfers } = addressHost();
+  const caller = addressCaller();
+  const answer = await host.mcpCall("fixture_file", { id: "5" }, caller);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  if (!answer.ok) return;
+  assert.equal(answer.file, undefined);
+  const json = JSON.parse(answer.text) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(json), [
+    "projected",
+    "transport",
+    "download",
+    "next",
+  ]);
+  assert.deepEqual(json.projected, { status: "saved" });
+  assert.deepEqual(json.transport, {
+    name: "a.bin",
+    mimeType: "x/y",
+    size: 5,
+    sha256: createHash("sha256").update(bytesOf(5)).digest("hex"),
+    deliveredAs: "address",
+  });
+  assert.equal(transfers.addresses, 1);
+  assert.equal(caller.delivered.length, 1);
+  // At the threshold itself the answer is the inline file.
+  const inline = await addressHost().host.mcpCall(
+    "fixture_file",
+    { id: "4" },
+    addressCaller(),
+  );
+  assert.ok(inline.ok && inline.file?.size === 4);
+});
+
+test("the permit's three holds: execution and output settled still hold it while the address lives; expiry releases it once (DL3, DL5)", async () => {
+  vi.useFakeTimers();
+  const { host, budget, transfers } = addressHost();
+  const caller = addressCaller();
+  const answer = await host.mcpCall("fixture_file", { id: "5" }, caller);
+  assert.ok(answer.ok);
+  await vi.advanceTimersByTimeAsync(0);
+  caller.settleOutput();
+  caller.delivered[0]!(true);
+  assert.equal(budget.releases, 0, "held after the flushed answer");
+  assert.equal(budget.reserved, 2 * 12 + 2 * MiB);
+  await vi.advanceTimersByTimeAsync(MCP_TRANSFER_START_MS - 1);
+  assert.equal(budget.releases, 0);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.equal(budget.releases, 1, "released at expiry");
+  assert.equal(transfers.addresses, 0);
+  caller.delivered[0]!(false);
+  assert.equal(budget.releases, 1, "a late delivered releases nothing");
+});
+
+test("an unflushed answer burns the address: released once both execution and output have settled (DL4)", async () => {
+  const { host, budget, transfers } = addressHost();
+  const caller = addressCaller();
+  await host.mcpCall("fixture_file", { id: "5" }, caller);
+  caller.delivered[0]!(false);
+  assert.equal(transfers.addresses, 0);
+  assert.equal(budget.releases, 0, "the output has not settled");
+  caller.settleOutput();
+  assert.equal(budget.releases, 1);
+  assert.equal(budget.reserved, 0);
+});
+
+test("a second file call while an address is pending answers FILE_BUSY and sends nothing", async () => {
+  const { host, budget } = addressHost();
+  const first = addressCaller();
+  await host.mcpCall("fixture_file", { id: "5" }, first);
+  first.settleOutput();
+  const second = addressCaller();
+  const busy = await host.mcpCall("fixture_file", { id: "2" }, second);
+  assert.deepEqual(busy, { ok: false, code: "tool_error", message: FILE_BUSY });
+  assert.equal(second.reads, 0);
+  assert.equal(budget.asked.length, 2);
+  assert.equal(budget.releases, 0);
+});
+
+test("a final text over maxResultChars after issuing burns the address: result_too_large, released after the output (DL4)", async () => {
+  const { host, budget, transfers } = addressHost({}, { maxResultChars: 200 });
+  const caller = addressCaller();
+  const answer = await host.mcpCall("fixture_file", { id: "5" }, caller);
+  assert.equal(answer.ok, false);
+  if (answer.ok) return;
+  assert.equal(answer.code, "result_too_large");
+  assert.equal(transfers.addresses, 0);
+  assert.equal(caller.delivered.length, 0, "nothing waits for a flush");
+  assert.equal(budget.releases, 0);
+  caller.settleOutput();
+  assert.equal(budget.releases, 1);
+});
+
+test("without a relay origin, a transfer identity, a delivery report or the registry, nothing is issued and the permit goes with the output (DL7)", async () => {
+  const cases: [
+    string,
+    ReturnType<typeof addressCaller>,
+    Partial<ToolHostOptions>,
+    string,
+  ][] = [
+    [
+      "an old relay",
+      addressCaller({
+        ...RELAY_IDENTITY,
+        origin: undefined as unknown as string,
+      }),
+      {},
+      DOWNLOAD_RELAY_TOO_OLD,
+    ],
+    ["no transfer identity", addressCaller(null), {}, DOWNLOAD_UNAVAILABLE],
+    [
+      "no delivery report",
+      addressCaller(RELAY_IDENTITY, false),
+      {},
+      DOWNLOAD_UNAVAILABLE,
+    ],
+    [
+      "no registry",
+      addressCaller(),
+      {
+        downloads: undefined as unknown as NonNullable<
+          ToolHostOptions["downloads"]
+        >,
+      },
+      DOWNLOAD_UNAVAILABLE,
+    ],
+  ];
+  for (const [name, caller, options, message] of cases) {
+    const { host, budget, transfers } = addressHost(options);
+    const answer = await host.mcpCall("fixture_file", { id: "5" }, caller);
+    assert.deepEqual(answer, { ok: false, code: "tool_error", message }, name);
+    assert.equal(transfers.addresses, 0, name);
+    await settle();
+    caller.settleOutput();
+    assert.equal(budget.reserved, 0, name);
+    assert.equal(budget.releases, 1, name);
+  }
+  assert.equal(
+    DOWNLOAD_RELAY_TOO_OLD,
+    "Downloading a file over 11534336 bytes through this relay needs a newer relay; nothing was downloaded.",
+  );
+  assert.equal(
+    DOWNLOAD_UNAVAILABLE,
+    "Files over 11534336 bytes cannot be downloaded on this connection; nothing was downloaded.",
+  );
+});
+
+test("the client route never issues an address, whatever the size", async () => {
+  const { host, transfers } = addressHost();
+  const caller = addressCaller();
+  const answer = await host.call(
+    "fixture_file",
+    { id: "12", maxBytes: 16 },
+    caller,
+  );
+  assert.ok(answer.ok && answer.file?.size === 12);
+  assert.equal(transfers.addresses, 0);
 });

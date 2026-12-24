@@ -34,14 +34,16 @@ import {
 } from "./descriptor.ts";
 import { runEdgeGithubRead } from "./githubEdgeRead.ts";
 import {
+  MCP_ADDRESS_ADVICE,
   MCP_FILE_MAX_BYTES,
   MCP_IMAGE_INLINE_MAX,
   MCP_IMAGE_MAX_DIM,
   MCP_TEXT_INLINE_MAX,
+  mcpLimitDescription,
 } from "./mcpFileResult.ts";
 
 /** The download's `/mcp` description, in the Confluence download's terms. */
-const MCP_DOWNLOAD_DESCRIPTION = `Download one GitHub repository file at an optional ref and return its bytes in this result, after a JSON part with the repository, path, ref, the file's blob sha and size, and whether it is a Git LFS pointer. The bytes are checked against that sha and never truncated. A UTF-8 text file up to ${MCP_TEXT_INLINE_MAX} bytes comes back as text, and a PNG, JPEG, GIF or WebP image up to ${MCP_IMAGE_INLINE_MAX} bytes and ${MCP_IMAGE_MAX_DIM} pixels a side as an image; larger images and other files arrive as saved files within ${MCP_FILE_MAX_BYTES} bytes. A file over the limit is refused and nothing is sent. To read text or list a directory use github_get_content.`;
+const MCP_DOWNLOAD_DESCRIPTION = `Download one GitHub repository file at an optional ref and return its bytes in this result, after a JSON part with the repository, path, ref, the file's blob sha and size, and whether it is a Git LFS pointer. The bytes are checked against that sha and never truncated. A UTF-8 text file up to ${MCP_TEXT_INLINE_MAX} bytes comes back as text, and a PNG, JPEG, GIF or WebP image up to ${MCP_IMAGE_INLINE_MAX} bytes and ${MCP_IMAGE_MAX_DIM} pixels a side as an image; larger images and other files up to ${MCP_FILE_MAX_BYTES} bytes arrive as saved files. ${MCP_ADDRESS_ADVICE} A file over the limit is refused and nothing is sent. To read text or list a directory use github_get_content.`;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -68,9 +70,12 @@ function downloadUri(json: unknown): string {
 
 const MCP_DOWNLOAD: McpFileSpec = {
   description: MCP_DOWNLOAD_DESCRIPTION,
-  limitDescription: `Largest file downloaded. Defaults to ${MCP_FILE_MAX_BYTES} bytes, at most ${MCP_FILE_MAX_BYTES}.`,
-  maxBytes: MCP_FILE_MAX_BYTES,
-  defaultBytes: MCP_FILE_MAX_BYTES,
+  limitDescription: mcpLimitDescription(
+    GITHUB_DOWNLOAD_DEFAULT_BYTES,
+    GITHUB_DOWNLOAD_MAX_BYTES,
+  ),
+  maxBytes: GITHUB_DOWNLOAD_MAX_BYTES,
+  defaultBytes: GITHUB_DOWNLOAD_DEFAULT_BYTES,
   project: projectDownload,
   uri: downloadUri,
 };

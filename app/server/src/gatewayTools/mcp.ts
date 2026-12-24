@@ -57,12 +57,11 @@ import {
 import type { TransferCaller } from "./descriptor.ts";
 import type { CredentialSource } from "./toolCredential.ts";
 import { NO_SUCH_TOOL, type ToolHost } from "./host.ts";
+import { createOutputHold, type WriterEvent } from "./fileBodyWriter.ts";
 import {
   classifyFile,
-  createOutputHold,
   newPlaceholder,
   writeSplicedFile,
-  type WriterEvent,
 } from "./mcpFileResult.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;

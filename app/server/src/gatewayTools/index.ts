@@ -86,7 +86,9 @@ export interface EdgeToolSet {
   };
 }
 
-export interface EdgeToolOptions extends ToolHostOptions, McpHandlerOptions {
+export interface EdgeToolOptions
+  // The inline threshold is a host test seam, never runtime config (DL1).
+  extends Omit<ToolHostOptions, "mcpInlineMaxBytes">, McpHandlerOptions {
   /**
    * The Atlassian scopes the gateway requests (`ui.json` or its default),
    * read once at start. Absent, Confluence deletes are off (fail closed).
@@ -117,6 +119,8 @@ export function createEdgeTools(options: EdgeToolOptions = {}): EdgeToolSet {
     log,
     fileBudget,
     transfers: uploads.transfers,
+    // Downloads use the same registry, wired apart from uploads (DL2).
+    downloads: transfers,
   });
   return {
     handleMcp: createMcpHandler(host, log, {

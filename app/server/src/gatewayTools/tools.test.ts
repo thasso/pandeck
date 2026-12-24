@@ -447,8 +447,9 @@ test("google_drive_download is the edge's Drive file tool, single files within t
     defaultBytes: 50 * 1024 * 1024,
     maxBytes: 100 * 1024 * 1024,
   });
-  assert.equal(mcp?.defaultBytes, 11_534_336);
-  assert.equal(mcp?.maxBytes, 11_534_336);
+  // Task-1714 AC1: /mcp has the client's limits, the address above 11 MiB.
+  assert.equal(mcp?.defaultBytes, 50 * 1024 * 1024);
+  assert.equal(mcp?.maxBytes, 100 * 1024 * 1024);
   const listed = createEdgeTools({ log: () => {} })
     .host.list(() => true)
     .find((tool) => tool.name === "google_drive_download");

@@ -46,7 +46,11 @@ import {
   MCP_UPLOAD_UNAVAILABLE,
   UPLOAD_UNAVAILABLE,
 } from "./confluenceMutatePage.ts";
-import type { AtlassianToolDescriptor, ToolDescriptor } from "./descriptor.ts";
+import type {
+  AtlassianToolDescriptor,
+  ToolDescriptor,
+  TransferCaller,
+} from "./descriptor.ts";
 import { fixtureFileTool } from "./fileFixtureTool.ts";
 import {
   FILE_BUSY,
@@ -75,8 +79,15 @@ vi.mock("./mcp.ts", async (importActual) => {
 const { createEdgeTools } = await import("./index.ts");
 
 const MiB = 1024 * 1024;
+/** The inline threshold (Task-1714 DL1), no longer the `/mcp` cap. */
 const FILE = MCP_FILE_MAX_BYTES;
 const CLIENT_CAP = CONFLUENCE_ATTACHMENT_MAX_BYTES;
+/** The caller's transfer identity: above FILE an address can be issued. */
+const IDENTITY: TransferCaller = {
+  userId: "user-1",
+  binding: { path: "relay", clientId: "client-1" },
+  origin: "https://edge.test:4443",
+};
 const SENTINEL = "SENTINEL-z4-9c1e";
 const CREDENTIAL = encodeAtlassianCredential({
   site: ORACLE_SITE,
@@ -119,6 +130,7 @@ async function listen(
     handle(req, res, {
       clientId: "client-1",
       exposed: () => true,
+      transferCaller: IDENTITY,
       credential: () => {
         reads += 1;
         return Promise.resolve({ ok: true, credential: CREDENTIAL });
@@ -139,10 +151,15 @@ async function serveEdge(): Promise<
     uploads: ReturnType<typeof createEdgeTools>["uploads"];
     mcpCalls: () => number;
     calls: () => number;
+    reserved: () => number;
   }
 > {
   const lines: string[] = [];
-  const tools = createEdgeTools({ log: (line) => lines.push(line) });
+  const budget = createFileBudget();
+  const tools = createEdgeTools({
+    log: (line) => lines.push(line),
+    fileBudget: budget,
+  });
   const mcpCall = vi.spyOn(tools.host, "mcpCall");
   const call = vi.spyOn(tools.host, "call");
   const served = await listen(tools.handleMcp, lines);
@@ -152,6 +169,7 @@ async function serveEdge(): Promise<
     uploads: tools.uploads,
     mcpCalls: () => mcpCall.mock.calls.length,
     calls: () => call.mock.calls.length,
+    reserved: () => budget.reserved,
   };
 }
 
@@ -233,6 +251,66 @@ const metaOf = (posted: Posted) =>
 
 const sha256 = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
+
+/** A download tool's `/mcp` limit text (Task-1714 DL11). */
+const limitText = (defaultBytes: number, maxBytes: number) =>
+  `Largest file downloaded. Defaults to ${defaultBytes} bytes, at most ${maxBytes}. A file over 11534336 bytes comes back as a one-time download command.`;
+
+/** DL11: the threshold, the command on its own, 120 s and the digest check. */
+function assertAddressAdvice(description: string): void {
+  assert.match(description, /up to 11534336 bytes arrive as saved files/);
+  assert.match(description, /one-time download command/);
+  assert.match(description, /on its own, not chained with other commands/);
+  assert.match(description, /within 120 seconds/);
+  assert.match(description, /SHA-256 equals transport\.sha256/);
+}
+
+/**
+ * A download address answer (Task-1714 AC2): one text part only, the
+ * projection plus `transport`, `download` and `next`; the secret only
+ * inside the command.
+ */
+function addressOf(posted: Posted) {
+  const content = posted.json.result!.content;
+  assert.equal(posted.json.result!.isError, undefined);
+  assert.equal(content.length, 1);
+  assert.equal(content[0]!.type, "text");
+  const json = metaOf(posted) as {
+    transport: {
+      name: string;
+      mimeType: string;
+      size: number;
+      sha256: string;
+      deliveredAs: string;
+    };
+    download: Record<string, unknown>;
+    next: string;
+    file?: unknown;
+  };
+  assert.equal(json.file, undefined);
+  const { download: address } = json;
+  assert.deepEqual(Object.keys(address), [
+    "method",
+    "url",
+    "command",
+    "expiresInSeconds",
+  ]);
+  assert.equal(address.method, "GET");
+  assert.equal(address.expiresInSeconds, 120);
+  assert.match(
+    String(address.url),
+    /^https:\/\/edge\.test:4443\/mcp-transfer\/[0-9a-f]{32}$/,
+  );
+  const secret = /'(pgt_[A-Za-z0-9_-]{43})'/.exec(String(address.command))?.[1];
+  assert.ok(secret);
+  assert.equal(
+    address.command,
+    `printf 'Authorization: Bearer %s\\n' '${secret}' | curl -q -fsS --max-redirs 0 -H @- -o <output file> '${String(address.url)}'`,
+  );
+  assert.equal(posted.text.split(secret).length, 2, "the secret once");
+  assert.match(json.next, /on its own/);
+  return json;
+}
 
 /** One attachment the stubbed Confluence serves. */
 interface Served1 {
@@ -351,33 +429,29 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
   )!;
   assert.notEqual(entry.description, CONFLUENCE_DOWNLOAD_DESCRIPTION);
   assert.match(entry.description, /return its bytes in this result/);
+  assertAddressAdvice(entry.description);
+  // Task-1714 AC1: the client's default and cap, the address above FILE.
   assert.equal(
     entry.inputSchema.properties.maxBytes!.description,
-    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
+    limitText(CONFLUENCE_DOWNLOAD_DEFAULT_BYTES, CLIENT_CAP),
   );
-  assert.ok(!JSON.stringify(entry).includes(String(CLIENT_CAP)));
   // The GitHub download too (Task-1566): its /mcp description and limit.
   const github = tools.find((tool) => tool.name === "github_download_file")!;
   assert.notEqual(github.description, GITHUB_DOWNLOAD_DESCRIPTION);
   assert.match(github.description, /return its bytes in this result/);
+  assertAddressAdvice(github.description);
   assert.equal(
     github.inputSchema.properties.maxBytes!.description,
-    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
+    limitText(25 * MiB, GITHUB_DOWNLOAD_MAX_BYTES),
   );
-  assert.ok(
-    !JSON.stringify(github).includes(String(GITHUB_DOWNLOAD_MAX_BYTES)),
-  );
-  // The Drive download too (Task-1576 AC9): its /mcp description and limit,
-  // never the client's 100 MiB maximum.
+  // The Drive download too (Task-1576 AC9): its /mcp description and limit.
   const drive = tools.find((tool) => tool.name === "google_drive_download")!;
   assert.notEqual(drive.description, GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION);
   assert.match(drive.description, /return its bytes in this result/);
+  assertAddressAdvice(drive.description);
   assert.equal(
     drive.inputSchema.properties.maxDownloadBytes!.description,
-    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
-  );
-  assert.ok(
-    !JSON.stringify(drive).includes(String(GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES)),
+    limitText(50 * MiB, GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES),
   );
 });
 
@@ -471,7 +545,7 @@ function recordingDownload(seen: unknown[], budget = createFileBudget()) {
   return { tool, budget };
 }
 
-test("on /mcp the download sees 11534336 as its limit and cap, reserves 2E + 2 MiB, and a larger limit is clamped", async () => {
+test("on /mcp the download sees the client default and cap, reserves 2E + 2 MiB, and a larger limit is clamped (Task-1714 AC1)", async () => {
   stubConfluence(
     attachmentOf("att201", "a.pdf", new Uint8Array(8), "application/pdf"),
   );
@@ -487,10 +561,11 @@ test("on /mcp the download sees 11534336 as its limit and cap, reserves 2E + 2 M
   await post(served.url, download({ attachmentId: "att201", maxBytes: 1e12 }));
   await post(served.url, download({ attachmentId: "att201", maxBytes: 100 }));
   const reserved = (limit: number) => 2 * limit + 2 * MiB;
+  const E = CONFLUENCE_DOWNLOAD_DEFAULT_BYTES;
   assert.deepEqual(seen, [
-    { limit: FILE, cap: FILE, reserved: reserved(FILE) },
-    { limit: FILE, cap: FILE, reserved: reserved(FILE) },
-    { limit: 100, cap: FILE, reserved: reserved(100) },
+    { limit: E, cap: CLIENT_CAP, reserved: reserved(E) },
+    { limit: CLIENT_CAP, cap: CLIENT_CAP, reserved: reserved(CLIENT_CAP) },
+    { limit: 100, cap: CLIENT_CAP, reserved: reserved(100) },
   ]);
 });
 
@@ -551,32 +626,46 @@ test("the client listing entry is P7a's byte for byte, its file limits exactly t
   ]);
 });
 
-test("over the /mcp limit, by the metadata before any download or by the streamed bytes, the text names 11534336 and never the client cap", async () => {
+test("over the /mcp limit, by the metadata before any download or by the streamed bytes, the text names the client cap (Task-1714 AC1)", async () => {
   const cases = [
     {
-      // The metadata says FILE + 1: refused before the download request.
+      // The metadata says the cap + 1: refused before the download request.
+      att: attachmentOf(
+        "att300",
+        "big.pdf",
+        new Uint8Array(1),
+        "application/pdf",
+        CLIENT_CAP + 1,
+      ),
+      args: { maxBytes: CLIENT_CAP },
+      limit: CLIENT_CAP,
+      downloads: 0,
+    },
+    {
+      // The metadata says the default E + 1, with the limit omitted.
       att: attachmentOf(
         "att301",
         "big.pdf",
         new Uint8Array(1),
         "application/pdf",
-        FILE + 1,
+        CONFLUENCE_DOWNLOAD_DEFAULT_BYTES + 1,
       ),
       args: {},
-      limit: FILE,
+      limit: CONFLUENCE_DOWNLOAD_DEFAULT_BYTES,
       downloads: 0,
     },
     {
-      // The metadata understates it: the stream stops past the limit.
+      // The metadata understates it: the stream stops past the limit, a
+      // refusal and not an address although the limit is above FILE.
       att: attachmentOf(
         "att302",
         "big.pdf",
-        new Uint8Array(FILE + 1),
+        new Uint8Array(FILE + 2),
         "application/pdf",
         5,
       ),
-      args: {},
-      limit: FILE,
+      args: { maxBytes: FILE + 1 },
+      limit: FILE + 1,
       downloads: 1,
     },
     {
@@ -599,16 +688,15 @@ test("over the /mcp limit, by the metadata before any download or by the streame
       edge.url,
       download({ attachmentId: entry.att.meta.id, ...entry.args }),
     );
-    const text = DOWNLOAD_TEXT.tooLarge(entry.limit, FILE);
+    const text = DOWNLOAD_TEXT.tooLarge(entry.limit, CLIENT_CAP);
     assert.deepEqual(answer.json.result, failure(text));
-    assert.match(text, /at most 11534336\b/);
-    assert.ok(!answer.text.includes(String(CLIENT_CAP)));
+    assert.match(text, /at most 104857600\b/);
     assert.equal(seen.filter(isDownload).length, entry.downloads);
   }
 });
 
-test("the limit's edges on /mcp: FILE − 1 and FILE arrive as blobs, FILE + 1 is refused", async () => {
-  for (const [size, ok] of [
+test("the threshold's edges on /mcp: FILE − 1 and FILE arrive as blobs, FILE + 1 as a download address (Task-1714 AC1)", async () => {
+  for (const [size, inline] of [
     [FILE - 1, true],
     [FILE, true],
     [FILE + 1, false],
@@ -617,11 +705,18 @@ test("the limit's edges on /mcp: FILE − 1 and FILE arrive as blobs, FILE + 1 i
     stubConfluence(attachmentOf("att401", "f.pdf", bytes, "application/pdf"));
     const edge = await serveEdge();
     const answer = await post(edge.url, download({ attachmentId: "att401" }));
-    if (!ok) {
-      assert.deepEqual(
-        answer.json.result,
-        failure(DOWNLOAD_TEXT.tooLarge(FILE, FILE)),
-      );
+    if (!inline) {
+      const { transport } = addressOf(answer);
+      assert.deepEqual(transport, {
+        name: "f.pdf",
+        mimeType: "application/pdf",
+        size,
+        sha256: sha256(bytes),
+        deliveredAs: "address",
+      });
+      // The permit is held through the flushed answer (Task-1714 AC6).
+      const E = CONFLUENCE_DOWNLOAD_DEFAULT_BYTES;
+      assert.equal(edge.reserved(), 2 * E + 2 * MiB);
       continue;
     }
     const part = answer.json.result!.content[1] as {
@@ -637,21 +732,20 @@ test("the limit's edges on /mcp: FILE − 1 and FILE arrive as blobs, FILE + 1 i
   }
 }, 60_000);
 
-test("images on /mcp: a FILE-byte PNG and a 12000-pixel PNG are blobs, a FILE + 1 PNG is refused (W5)", async () => {
+test("images on /mcp: a FILE-byte PNG and a 12000-pixel PNG are blobs, a FILE + 1 PNG is a download address (W5, Task-1714 AC1)", async () => {
   for (const [bytes, expected] of [
     [pngOf(64, 64, FILE), "resource"],
     [pngOf(12_000, 12_000, 4_000), "resource"],
     [pngOf(7_900, 7_900, 4_000), "image"],
-    [pngOf(64, 64, FILE + 1), "refused"],
+    [pngOf(64, 64, FILE + 1), "address"],
   ] as const) {
     stubConfluence(attachmentOf("att501", "p.png", bytes, "image/png"));
     const edge = await serveEdge();
     const answer = await post(edge.url, download({ attachmentId: "att501" }));
-    if (expected === "refused") {
-      assert.deepEqual(
-        answer.json.result,
-        failure(DOWNLOAD_TEXT.tooLarge(FILE, FILE)),
-      );
+    if (expected === "address") {
+      const { transport } = addressOf(answer);
+      assert.equal(transport.mimeType, "image/png");
+      assert.equal(transport.size, FILE + 1);
       continue;
     }
     const file = metaOf(answer).file as { deliveredAs: string; size: number };
@@ -886,19 +980,18 @@ function stubJira(bytes: Uint8Array, size = bytes.byteLength): URL[] {
 const jiraDownload = (args: Record<string, unknown>) =>
   download(args, "jira_download_attachment");
 
-test("the /mcp listing has the Jira download with its own description and the 11534336 limit", async () => {
+test("the /mcp listing has the Jira download with its own description and the client's limits (Task-1714 AC1)", async () => {
   const { url } = await serveEdge();
   const tools = (await post(url, listing)).json.result!.tools!;
   const entry = tools.find((tool) => tool.name === "jira_download_attachment")!;
   assert.notEqual(entry.description, JIRA_DOWNLOAD_DESCRIPTION);
   assert.match(entry.description, /return its bytes in this result/);
   assert.match(entry.description, /jira_lookup kind=attachments/);
+  assertAddressAdvice(entry.description);
   assert.equal(
     entry.inputSchema.properties.maxBytes!.description,
-    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
+    limitText(50 * MiB, JIRA_CLIENT_CAP),
   );
-  assert.ok(!JSON.stringify(entry).includes(String(JIRA_CLIENT_CAP)));
-  assert.ok(!JSON.stringify(entry).includes("52428800"));
 });
 
 test("a /mcp Jira download delivers a small PDF's bytes and exactly the five metadata fields, no path or URL", async () => {
@@ -962,17 +1055,19 @@ test("on /mcp an 11534336-byte Jira attachment arrives whole with the limit omit
   assert.equal(seen.filter((url) => url.pathname === JIRA_CONTENT).length, 1);
 }, 60_000);
 
-test("on /mcp an 11534337-byte declared Jira attachment is refused even with maxBytes 104857600, naming 11534336", async () => {
-  const seen = stubJira(new Uint8Array(1), 11_534_337);
+test("on /mcp a Jira attachment declared over the cap is refused with maxBytes 104857600, naming 104857600 (Task-1714 AC1)", async () => {
+  const seen = stubJira(new Uint8Array(1), JIRA_CLIENT_CAP + 1);
   const edge = await serveEdge();
   const answer = await post(
     edge.url,
     jiraDownload({ attachmentId: "10042", maxBytes: JIRA_CLIENT_CAP }),
   );
   const text =
-    "The attachment is larger than the 11534336-byte limit; nothing was saved. Raise maxBytes (at most 11534336) to fetch it.";
-  assert.equal(JIRA_DOWNLOAD_TEXT.tooLarge(11_534_336, 11_534_336), text);
+    "The attachment is larger than the 104857600-byte limit; nothing was saved. Raise maxBytes (at most 104857600) to fetch it.";
+  assert.equal(
+    JIRA_DOWNLOAD_TEXT.tooLarge(JIRA_CLIENT_CAP, JIRA_CLIENT_CAP),
+    text,
+  );
   assert.deepEqual(answer.json.result, failure(text));
-  assert.ok(!answer.text.includes(String(JIRA_CLIENT_CAP)));
   assert.equal(seen.filter((url) => url.pathname === JIRA_CONTENT).length, 0);
 });

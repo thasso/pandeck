@@ -36,7 +36,8 @@ import {
   type FileBudget,
 } from "./host.ts";
 import { createMcpHandler, type McpHandlerOptions } from "./mcp.ts";
-import { newPlaceholder, type WriterEvent } from "./mcpFileResult.ts";
+import type { WriterEvent } from "./fileBodyWriter.ts";
+import { newPlaceholder } from "./mcpFileResult.ts";
 import {
   modelConnection,
   type ModelConnection,
@@ -67,6 +68,13 @@ afterEach(async () => {
     ),
   );
 });
+
+/**
+ * The test-only 32 MiB `/mcp` spec of the spliced-answer tests, and the host's
+ * inline threshold in `serve`: these tests keep exercising the spliced answer
+ * (Task-1714 DL1), never a download address.
+ */
+const BIG = 32 * MiB;
 
 /** The fixture's `/mcp` form: a closed projection and a fixed URI. */
 const FIXTURE_MCP: McpFileSpec = {
@@ -157,6 +165,7 @@ async function serve(
   const host = createToolHost(tools, {
     log: (line) => lines.push(line),
     fileBudget: budget,
+    mcpInlineMaxBytes: BIG,
   });
   const handle = createMcpHandler(host, (line) => lines.push(line), options);
   let reads = 0;
@@ -660,7 +669,6 @@ async function rawPost(
   });
 }
 
-const BIG = 32 * MiB;
 const bigFixture = () => mcpFixture({ maxBytes: BIG, defaultBytes: BIG }, {});
 
 /**

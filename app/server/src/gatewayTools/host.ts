@@ -93,6 +93,12 @@ import {
   type CredentialSource,
 } from "./toolCredential.ts";
 import { checkArguments } from "./schema.ts";
+import { MCP_FILE_MAX_BYTES } from "./mcpFileResult.ts";
+import {
+  DOWNLOAD_RELAY_TOO_OLD,
+  DOWNLOAD_UNAVAILABLE,
+  type McpTransfers,
+} from "./mcpTransfers.ts";
 import {
   UPLOAD_APPLY_MAX_MS,
   uploadApplyDeadlineMs,
@@ -348,6 +354,16 @@ export interface ToolHostOptions {
    * without it a call naming refs is refused unclaimed.
    */
   transfers?: Pick<TransferStore, "claim">;
+  /**
+   * `/mcp` download addresses (Task-1714 DL2), on the same permit; without
+   * them a file above the inline threshold is refused (DL7).
+   */
+  downloads?: Pick<McpTransfers, "offerDownload">;
+  /**
+   * Tests only, never runtime config (`createEdgeTools` omits it): the
+   * largest `/mcp` file answered inline (DL1). Default `MCP_FILE_MAX_BYTES`.
+   */
+  mcpInlineMaxBytes?: number;
 }
 
 /** The edge's file memory: one live reservation at most (OD-7a1). */
@@ -409,6 +425,9 @@ export function createFileBudget(capacity = FILE_MEMORY_BUDGET): FileBudget {
     },
   };
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The local tools' `clamp`: non-finite → `fallback`, else truncated. */
 function clampTrunc(
@@ -647,6 +666,7 @@ export function createToolHost(
     return tool?.mcpOnly ? undefined : tool;
   };
   const fileBudget = options.fileBudget ?? createFileBudget();
+  const mcpInlineMaxBytes = options.mcpInlineMaxBytes ?? MCP_FILE_MAX_BYTES;
   /** The `/mcp` tools that take uploads: the issuers' admission (D5). */
   const uploadConsumers = tools.filter(
     (tool) => tool.uploadRefs !== undefined && mcpVisible(tool),
@@ -775,12 +795,14 @@ export function createToolHost(
       tool.integration === "gateway" ? deliveryFor(caller) : undefined;
     let ok = false;
     try {
-      const ran = await runCall(tool, checked.params, caller, {
+      const done = await runCall(tool, checked.params, caller, {
         file,
         cardPayload,
         claim,
         delivery,
       });
+      const ran =
+        file && route === "mcp" ? addressed(tool, done, file, caller) : done;
       ok = ran.answer.ok;
       file?.answered(ran.answer);
       return ran;
@@ -815,8 +837,9 @@ export function createToolHost(
   };
 
   /**
-   * A file call's permit and its two holds (H1): released exactly once, when
-   * the execution and the answer's output have both settled.
+   * A file call's permit and its holds (H1, Task-1714 DL3): released exactly
+   * once, when the execution and the answer's output have both settled and
+   * no download address holds it.
    */
   interface FilePermit {
     /** The spec in effect on the call's route (v09 U1). */
@@ -826,6 +849,11 @@ export function createToolHost(
     /** The tool's own execution promise: the execution hold. */
     executing(pending: Promise<unknown>): void;
     answered(answer: ToolAnswer): void;
+    /**
+     * Opens the address hold; the answer ends it, once. Undefined when the
+     * permit was already released, so nothing may be issued under it.
+     */
+    holdAddress(): (() => void) | undefined;
   }
 
   const filePermit = (
@@ -838,9 +866,12 @@ export function createToolHost(
   ): FilePermit => {
     let execution = false;
     let output = false;
+    let addressHolds = 0;
+    let released = false;
     let stuck: ReturnType<typeof setTimeout> | undefined;
     const settle = () => {
-      if (!execution || !output) return;
+      if (released || !execution || !output || addressHolds > 0) return;
+      released = true;
       clearTimeout(stuck);
       release();
     };
@@ -870,7 +901,79 @@ export function createToolHost(
         }, FILE_NOT_SETTLED_LOG_MS);
         stuck.unref?.();
       },
+      holdAddress() {
+        if (released) return undefined;
+        addressHolds += 1;
+        let ended = false;
+        return () => {
+          if (ended) return;
+          ended = true;
+          addressHolds -= 1;
+          settle();
+        };
+      },
     };
+  };
+
+  /**
+   * A `/mcp` file answer above the inline threshold (Task-1714 DL1, DL4,
+   * DL7): after every check of `answerOf`, the bytes go to a `pending`
+   * download address under the permit's address hold, and the answer is
+   * plain JSON naming it. The address turns `ready` only when this answer's
+   * flush is confirmed. Without the caller's delivery report, a transfer
+   * identity with its origin, or the registry, nothing is issued.
+   */
+  const addressed = (
+    tool: ToolDescriptor,
+    ran: Ran,
+    file: FilePermit,
+    caller: ToolCaller,
+  ): Ran => {
+    const { answer } = ran;
+    if (!answer.ok || !answer.file || answer.file.size <= mcpInlineMaxBytes)
+      return ran;
+    const refusal = (message: string): Ran => ({
+      answer: { ok: false, code: "tool_error", message },
+    });
+    const transferCaller = caller.transferCaller;
+    const origin = transferCaller?.origin;
+    if (transferCaller?.binding.path === "relay" && origin === undefined)
+      return refusal(DOWNLOAD_RELAY_TOO_OLD);
+    const downloads = options.downloads;
+    if (
+      !caller.onDelivered ||
+      !transferCaller ||
+      origin === undefined ||
+      !downloads
+    )
+      return refusal(DOWNLOAD_UNAVAILABLE);
+    const release = file.holdAddress();
+    if (!release) return refusal(DOWNLOAD_UNAVAILABLE);
+    const { name, mimeType, size, sha256, bytes } = answer.file;
+    const offer = downloads.offerDownload({
+      caller: { ...transferCaller, origin },
+      originTool: tool.name,
+      bytes,
+      release,
+    });
+    const projected: unknown = JSON.parse(answer.text);
+    const text = JSON.stringify({
+      ...(isRecord(projected) ? projected : {}),
+      transport: { name, mimeType, size, sha256, deliveredAs: "address" },
+      ...offer.answer,
+    });
+    if (text.length > (tool.maxResultChars ?? DEFAULT_MAX_RESULT_CHARS)) {
+      offer.delivered(false);
+      return {
+        answer: {
+          ok: false,
+          code: "result_too_large",
+          message: failureText(tool, "result_too_large"),
+        },
+      };
+    }
+    caller.onDelivered(offer.delivered);
+    return { answer: { ok: true, text } };
   };
 
   /**

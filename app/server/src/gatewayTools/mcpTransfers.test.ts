@@ -6,15 +6,22 @@
  * computed from the `i % 251` fixtures.
  */
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import type http from "node:http";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { TransferCaller } from "./descriptor.ts";
 import { createFileBudget, type FileBudget } from "./host.ts";
+import { MCP_FILE_OUTPUT_MS } from "./fileBodyWriter.ts";
 import {
   BEGIN_RELAY_TOO_OLD,
   BEGIN_UNAVAILABLE,
+  DOWNLOAD_TEXT,
+  TRANSFER_TEXT,
   canonicalFileName,
   createMcpTransfers,
+  downloadCommand,
   transferCommand,
+  type TransferRoute,
 } from "./mcpTransfers.ts";
 import {
   MCP_TRANSFER_IDLE_MS,
@@ -702,5 +709,424 @@ describe("claim", () => {
     const writer = s.store.transfers.take(open.uploadId, "upr_0")!;
     writer.put(files[0]!);
     expect(writer.finish()).toEqual({ ok: true, sealed: true });
+  });
+});
+
+// --- Download addresses (Task-1714 DL2-DL8), on fake request events ---------
+
+/** A request as `handle` reads it: url, method, headers and its socket. */
+class FakeRequest extends EventEmitter {
+  readonly socket = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    destroy() {
+      this.destroyed = true;
+    },
+  });
+  complete = true;
+  readonly headers: Record<string, string>;
+  readonly rawHeaders: string[];
+  constructor(
+    readonly method: string,
+    readonly url: string,
+    headers: Record<string, string>,
+  ) {
+    super();
+    this.headers = headers;
+    this.rawHeaders = Object.entries(headers).flat();
+  }
+}
+
+/** A response that records its head and body; the test emits its events. */
+class FakeResponse extends EventEmitter {
+  destroyed = false;
+  headersSent = false;
+  writableFinished = false;
+  blocked = false;
+  status = 0;
+  headers: Record<string, string | number> = {};
+  chunks: Uint8Array[] = [];
+  text = "";
+  writeHead(status: number, headers: Record<string, string | number>) {
+    this.status = status;
+    this.headers = headers;
+    this.headersSent = true;
+    return this;
+  }
+  write(chunk: string | Uint8Array): boolean {
+    if (typeof chunk === "string") this.text += chunk;
+    else this.chunks.push(chunk);
+    return !this.blocked;
+  }
+  end(chunk?: string) {
+    if (chunk !== undefined) this.text += chunk;
+    return this;
+  }
+  destroy() {
+    this.destroyed = true;
+  }
+  /** The response's own end, as a socket gives it. */
+  finish() {
+    this.writableFinished = true;
+    this.emit("finish");
+    this.emit("close");
+  }
+}
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function downloads(options: { outputMs?: number; exposes?: boolean } = {}) {
+  const lines: string[] = [];
+  const store = createUploadStore({ fileBudget: createFileBudget() });
+  const transfers = createMcpTransfers({
+    store: store.transfers,
+    admits: () => true,
+    log: (line) => lines.push(line),
+    ...(options.outputMs === undefined ? {} : { outputMs: options.outputMs }),
+  });
+  let exposes = options.exposes ?? true;
+  const route: TransferRoute = {
+    listener: { path: "relay", userId: "user-1", clientId: "client-1" },
+    exposed: () => (name) => exposes && name === "jira_download_attachment",
+  };
+  let releases = 0;
+  const offer = (bytes: Uint8Array = fixture(5 * MIB + 3)) => {
+    const offered = transfers.offerDownload({
+      caller: { ...RELAY, origin: RELAY.origin! },
+      originTool: "jira_download_attachment",
+      bytes,
+      release: () => (releases += 1),
+    });
+    const { url, command } = offered.answer.download;
+    const secret = /'(pgt_[A-Za-z0-9_-]{43})'/.exec(command)![1]!;
+    return { ...offered, url, secret, path: new URL(url).pathname, bytes };
+  };
+  /** One request through `handle`, its response returned. */
+  const request = (
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    res = new FakeResponse(),
+  ) => {
+    transfers.handle(
+      new FakeRequest(method, path, headers) as unknown as http.IncomingMessage,
+      res as unknown as http.ServerResponse,
+      route,
+      { admitLongBody: () => expect.unreachable("a GET never extends") },
+    );
+    return res;
+  };
+  const get = (
+    address: { path: string; secret: string },
+    headers: Record<string, string> = {},
+    res?: FakeResponse,
+  ) =>
+    request(
+      "GET",
+      address.path,
+      { authorization: `Bearer ${address.secret}`, ...headers },
+      res,
+    );
+  return {
+    transfers,
+    lines,
+    offer,
+    request,
+    get,
+    releases: () => releases,
+    turnOff: () => (exposes = false),
+  };
+}
+
+describe("download addresses", () => {
+  test("an offer answers the GET command with the secret on stdin and holds one pending address", () => {
+    const d = downloads();
+    const offered = d.offer();
+    expect(offered.answer.download.method).toBe("GET");
+    expect(offered.answer.download.expiresInSeconds).toBe(120);
+    expect(offered.url).toMatch(
+      /^http:\/\/127\.0\.0\.1:4100\/mcp-transfer\/[0-9a-f]{32}$/,
+    );
+    expect(offered.answer.download.command).toBe(
+      `printf 'Authorization: Bearer %s\\n' '${offered.secret}' | curl -q -fsS --max-redirs 0 -H @- -o <output file> '${offered.url}'`,
+    );
+    expect(downloadCommand("S", "U")).toBe(
+      transferCommand("S", "U").replace("-T <local file>", "-o <output file>"),
+    );
+    expect(offered.answer.next).toMatch(/on its own, not chained/);
+    expect(offered.answer.next).toMatch(/120 seconds/);
+    expect(offered.answer.next).toMatch(/transport\.sha256/);
+    expect(d.transfers.addresses).toBe(1);
+    expect(d.releases()).toBe(0);
+  });
+
+  test("pending refuses a GET and changes nothing; delivered(true) makes it ready, and the GET streams the exact bytes and headers", async () => {
+    const d = downloads();
+    const offered = d.offer();
+    const early = d.get(offered);
+    expect(early.status).toBe(404);
+    expect(early.text).toBe(DOWNLOAD_TEXT.invalid);
+    expect(d.transfers.addresses).toBe(1);
+    offered.delivered(true);
+    const res = d.get(offered);
+    await tick();
+    expect(res.status).toBe(200);
+    expect(res.headers).toEqual({
+      "content-type": "application/octet-stream",
+      "content-length": offered.bytes.byteLength,
+      "content-disposition": "attachment",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+      connection: "close",
+      "x-accel-buffering": "no",
+    });
+    expect(sha(Buffer.concat(res.chunks))).toBe(sha(offered.bytes));
+    expect(d.releases()).toBe(0);
+    res.finish();
+    await tick();
+    expect(d.releases()).toBe(1);
+    expect(d.transfers.addresses).toBe(0);
+    expect(d.lines).toEqual([
+      "mcp-transfer relay pending",
+      "mcp-transfer relay served",
+    ]);
+    // Gone: a later GET finds nothing.
+    expect(d.get(offered).status).toBe(404);
+    expect(d.releases()).toBe(1);
+  });
+
+  test("delivered(false) burns a pending address and releases once; later calls are no-ops", () => {
+    const d = downloads();
+    const offered = d.offer();
+    offered.delivered(false);
+    expect(d.releases()).toBe(1);
+    expect(d.transfers.addresses).toBe(0);
+    offered.delivered(true);
+    offered.delivered(false);
+    expect(d.releases()).toBe(1);
+    expect(d.get(offered).status).toBe(404);
+    expect(d.lines).toEqual([
+      "mcp-transfer relay unflushed",
+      "mcp-transfer relay unknown",
+    ]);
+  });
+
+  test.each(["pending", "ready"] as const)(
+    "a %s address expires at 120 s from issue, releasing once; a late delivered is a no-op",
+    async (state) => {
+      vi.useFakeTimers();
+      const d = downloads();
+      const offered = d.offer();
+      if (state === "ready") offered.delivered(true);
+      await vi.advanceTimersByTimeAsync(MCP_TRANSFER_START_MS - 1);
+      expect(d.releases()).toBe(0);
+      expect(d.transfers.addresses).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(d.releases()).toBe(1);
+      expect(d.transfers.addresses).toBe(0);
+      offered.delivered(true);
+      offered.delivered(false);
+      expect(d.releases()).toBe(1);
+      expect(d.lines).toEqual(["mcp-transfer relay expired"]);
+    },
+  );
+
+  test("a method that does not match the kind is 405 with the kind's text and allow, and both addresses stay redeemable", async () => {
+    const d = downloads();
+    const offered = d.offer();
+    offered.delivered(true);
+    const put = d.request("PUT", offered.path, {
+      authorization: `Bearer ${offered.secret}`,
+      "content-length": String(offered.bytes.byteLength),
+    });
+    expect(put.status).toBe(405);
+    expect(put.text).toBe(DOWNLOAD_TEXT.method);
+    expect(put.headers.allow).toBe("GET");
+    // An upload address answers a GET with its own text.
+    const upload = d.transfers.begin(
+      [{ fileName: "a.bin", size: 4, sha256: sha(fixture(4)) }],
+      RELAY,
+    );
+    if (!upload.ok) throw new Error(upload.message);
+    upload.delivered(true);
+    const { command, url } = upload.answer.files[0]!.put;
+    const uploadSecret = /'(pgt_[A-Za-z0-9_-]{43})'/.exec(command)![1]!;
+    const wrong = d.get({ path: new URL(url).pathname, secret: uploadSecret });
+    expect(wrong.status).toBe(405);
+    expect(wrong.text).toBe(TRANSFER_TEXT.method);
+    expect(wrong.headers.allow).toBe("PUT");
+    expect(d.transfers.addresses).toBe(2);
+    expect(d.releases()).toBe(0);
+    const res = d.get(offered);
+    await tick();
+    expect(res.status).toBe(200);
+    res.finish();
+    await tick();
+    expect(d.releases()).toBe(1);
+  });
+
+  test("before the lookup a GET gets the download texts, a PUT still PR1's", () => {
+    const d = downloads();
+    const offered = d.offer();
+    const cases: [string, string, Record<string, string>, number, string][] = [
+      ["GET", `${offered.path}?x=1`, {}, 400, DOWNLOAD_TEXT.request],
+      [
+        "GET",
+        offered.path,
+        { origin: "https://evil.test" },
+        403,
+        DOWNLOAD_TEXT.request,
+      ],
+      [
+        "GET",
+        offered.path,
+        { authorization: "Bearer nope" },
+        401,
+        DOWNLOAD_TEXT.request,
+      ],
+      [
+        "PUT",
+        offered.path,
+        { authorization: "Bearer nope" },
+        401,
+        TRANSFER_TEXT.request,
+      ],
+      ["HEAD", offered.path, {}, 405, TRANSFER_TEXT.method],
+    ];
+    for (const [method, path, headers, status, text] of cases) {
+      const res = d.request(method, path, {
+        ...(headers.authorization || headers.origin
+          ? {}
+          : { authorization: `Bearer ${offered.secret}` }),
+        ...headers,
+      });
+      expect([method, path, res.status, res.text]).toEqual([
+        method,
+        path,
+        status,
+        text,
+      ]);
+    }
+    expect(d.transfers.addresses).toBe(1);
+    expect(d.releases()).toBe(0);
+  });
+
+  test("a wrong secret, a request body, or a turned-off origin tool refuse before the take; the address still serves", async () => {
+    const d = downloads();
+    const offered = d.offer();
+    offered.delivered(true);
+    const wrongSecret = d.get({ ...offered, secret: `pgt_${"A".repeat(43)}` });
+    expect([wrongSecret.status, wrongSecret.text]).toEqual([
+      404,
+      DOWNLOAD_TEXT.invalid,
+    ]);
+    for (const body of [
+      { "content-length": "1" },
+      { "transfer-encoding": "chunked" },
+    ]) {
+      const res = d.get(offered, body);
+      expect([res.status, res.text]).toEqual([400, DOWNLOAD_TEXT.request]);
+    }
+    expect(d.get(offered, { "content-length": "0" }).status).toBe(200);
+    expect(d.releases()).toBe(0);
+    // The GET above took it; a second address for the off case.
+    const second = d.offer();
+    second.delivered(true);
+    d.turnOff();
+    const off = d.get(second);
+    expect([off.status, off.text]).toEqual([403, DOWNLOAD_TEXT.off]);
+    expect(d.transfers.addresses).toBe(2);
+  });
+
+  test("a replay during an active GET is refused and touches neither the address nor the permit; the winner completes", async () => {
+    const d = downloads();
+    const offered = d.offer();
+    offered.delivered(true);
+    const winner = new FakeResponse();
+    winner.blocked = true;
+    d.get(offered, {}, winner);
+    await tick();
+    const loser = d.get(offered);
+    expect([loser.status, loser.text]).toEqual([404, DOWNLOAD_TEXT.invalid]);
+    expect(d.releases()).toBe(0);
+    expect(d.transfers.addresses).toBe(1);
+    winner.blocked = false;
+    winner.emit("drain");
+    await tick();
+    winner.finish();
+    await tick();
+    expect(sha(Buffer.concat(winner.chunks))).toBe(sha(offered.bytes));
+    expect(d.releases()).toBe(1);
+    expect(d.lines).toEqual([
+      "mcp-transfer relay taken",
+      "mcp-transfer relay served",
+    ]);
+  });
+
+  test("a stalled reader is cut at the output bound; the release waits for close, once", async () => {
+    vi.useFakeTimers();
+    const d = downloads({ outputMs: 400 });
+    const offered = d.offer();
+    offered.delivered(true);
+    const res = new FakeResponse();
+    res.blocked = true;
+    d.get(offered, {}, res);
+    await vi.advanceTimersByTimeAsync(399);
+    expect(res.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(res.destroyed).toBe(true);
+    expect(d.releases()).toBe(0);
+    res.emit("close");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(d.releases()).toBe(1);
+    expect(d.transfers.addresses).toBe(0);
+    expect(d.lines).toEqual(["mcp-transfer relay timeout"]);
+  });
+
+  test("the default GET bound is MCP_FILE_OUTPUT_MS", async () => {
+    vi.useFakeTimers();
+    const d = downloads();
+    const offered = d.offer();
+    offered.delivered(true);
+    const res = new FakeResponse();
+    res.blocked = true;
+    d.get(offered, {}, res);
+    await vi.advanceTimersByTimeAsync(MCP_FILE_OUTPUT_MS - 1);
+    expect(res.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(res.destroyed).toBe(true);
+  });
+
+  test("the client going away mid-body: close stops the writer and the release follows its exit, once", async () => {
+    const d = downloads();
+    const offered = d.offer();
+    offered.delivered(true);
+    const res = new FakeResponse();
+    res.blocked = true;
+    d.get(offered, {}, res);
+    await tick();
+    res.destroyed = true;
+    res.emit("close");
+    await tick();
+    expect(d.releases()).toBe(1);
+    expect(d.transfers.addresses).toBe(0);
+    expect(d.get(offered).status).toBe(404);
+    expect(d.releases()).toBe(1);
+    expect(d.lines[0]).toBe("mcp-transfer relay interrupted");
+  });
+
+  test("no log line holds a secret or an address id", async () => {
+    const d = downloads();
+    const offered = d.offer();
+    d.get(offered);
+    offered.delivered(true);
+    const res = d.get(offered);
+    await tick();
+    res.finish();
+    await tick();
+    const id = offered.path.split("/").at(-1)!;
+    for (const line of d.lines) {
+      expect(line).not.toContain("pgt_");
+      expect(line).not.toContain(id);
+    }
   });
 });

@@ -13,13 +13,19 @@
  *   once; the writer then sends the prefix, the file's base64 in pieces of at
  *   most 3 MiB input, waiting for `drain` whenever a write is refused, and
  *   the suffix, under an exact `content-length`.
- * - **Stopping** (v03 Y1): the output timer, a response `error`, a `close`
- *   before `finish` or the call's abort stop the writer: no further piece,
- *   `destroy()` at once, then the loop exits and drops the bytes. The
- *   output hold (`createOutputHold`) settles only once the loop has exited
- *   and the response has emitted `finish` or `close`.
+ * - **Stopping** (v03 Y1): the shared body writer (`fileBodyWriter.ts`,
+ *   also the `/mcp-transfer/` GET's): the output timer, a response `error`,
+ *   a `close` before `finish` or the call's abort stop the writer: no
+ *   further piece, `destroy()` at once, then the loop exits and drops the
+ *   bytes. The output hold (`createOutputHold`) settles only once the loop
+ *   has exited and the response has emitted `finish` or `close`.
  */
 import { randomBytes } from "node:crypto";
+import {
+  FILE_PIECE_BYTES,
+  writeFileBody,
+  type WriterEvent,
+} from "./fileBodyWriter.ts";
 
 /**
  * The applied M8 values (P7b handoff, "Applied values").
@@ -29,9 +35,21 @@ export const MCP_IMAGE_INLINE_MAX = 8_389_778;
 export const MCP_IMAGE_MAX_DIM = 7_900;
 export const MCP_FILE_MAX_BYTES = 11_534_336;
 /** How long a file answer's body may take once its head is written (Z3). */
-export const MCP_FILE_OUTPUT_MS = 120_000;
-/** Input bytes per encoded piece: 3-aligned, so the pieces join (Y4). */
-const PIECE_INPUT_BYTES = 3 * 1024 * 1024;
+export { MCP_FILE_OUTPUT_MS } from "./fileBodyWriter.ts";
+
+/**
+ * What every `/mcp` download tool says about a file above the inline
+ * threshold (Task-1714 DL11): the address answer, the command run on its
+ * own within 120 s, and the SHA-256 check.
+ */
+export const MCP_ADDRESS_ADVICE = `A larger file, up to the limit, is not in this result: its JSON adds transport (the file's name, type, size and SHA-256) and a one-time download command. Run download.command on its own, not chained with other commands, within 120 seconds, replacing <output file> with the path to save to; then check that the saved file's SHA-256 equals transport.sha256.`;
+
+/** A `/mcp` download tool's limit argument (DL11): its default and cap. */
+export const mcpLimitDescription = (
+  defaultBytes: number,
+  maxBytes: number,
+): string =>
+  `Largest file downloaded. Defaults to ${defaultBytes} bytes, at most ${maxBytes}. A file over ${MCP_FILE_MAX_BYTES} bytes comes back as a one-time download command.`;
 
 export interface InlineLimits {
   textMax: number;
@@ -253,7 +271,7 @@ export function encodePiece(
   offset: number,
   length: number,
 ): string {
-  if (length > PIECE_INPUT_BYTES || offset % 3 !== 0)
+  if (length > FILE_PIECE_BYTES || offset % 3 !== 0)
     throw new Error("a piece is at most 3 MiB from a 3-aligned offset");
   return Buffer.from(
     source.buffer,
@@ -262,7 +280,7 @@ export function encodePiece(
   ).toString("base64");
 }
 
-/** What the writer needs of an `http.ServerResponse`; a fake in tests. */
+/** What the spliced writer needs of an `http.ServerResponse`; a fake in tests. */
 export interface SplicedResponse {
   readonly destroyed: boolean;
   writeHead(status: number, headers: Record<string, string | number>): unknown;
@@ -272,10 +290,6 @@ export interface SplicedResponse {
   on(event: string, listener: () => void): unknown;
   off(event: string, listener: () => void): unknown;
 }
-
-/** The writer's steps, reported to a test seam (v04 W6 2). */
-export type WriterEvent =
-  "head" | "write-refused" | "waiting" | "drained" | "stopped" | "exited";
 
 export interface SplicedBody {
   status: number;
@@ -292,140 +306,33 @@ export interface WriterOptions {
 }
 
 /**
- * Writes `prefix`, the file's base64 and `suffix` (Y1). Settles when the
- * writer has stopped: after `finish`, or after an abort, once its pending
- * wait has ended. It never rejects.
+ * Writes `prefix`, the file's base64 and `suffix` (Y1) through the shared
+ * body writer (`fileBodyWriter.ts`). Settles when the writer has stopped:
+ * after `finish`, or after an abort, once its pending wait has ended. It
+ * never rejects.
  */
 export async function writeSplicedFile(
   res: SplicedResponse,
   body: SplicedBody,
   options: WriterOptions,
 ): Promise<void> {
-  const probe = options.probe ?? (() => {});
-  let source: Uint8Array | undefined = body.bytes;
-  const size = source.byteLength;
-  let stopped = false;
-  let finished = false;
-  let stop: () => void = () => {};
-  const stopping = new Promise<void>((resolve) => (stop = resolve));
-  let onFinished: () => void = () => {};
-  const finishing = new Promise<void>((resolve) => (onFinished = resolve));
-  const abort = (): void => {
-    if (stopped) return;
-    // 1-3: no further piece, the response destroyed at once, the wait ended.
-    stopped = true;
-    probe("stopped");
-    if (!res.destroyed) res.destroy();
-    stop();
-  };
-  const onFinish = (): void => {
-    finished = true;
-    onFinished();
-  };
-  const onClose = (): void => {
-    if (!finished) abort();
-  };
-  res.on("finish", onFinish);
-  res.on("close", onClose);
-  res.on("error", abort);
-  options.signal.addEventListener("abort", abort);
-  const timer = setTimeout(abort, options.outputMs ?? MCP_FILE_OUTPUT_MS);
-  const drained = async (): Promise<void> => {
-    probe("waiting");
-    let onDrain: () => void = () => {};
-    const draining = new Promise<void>((resolve) => (onDrain = resolve));
-    res.on("drain", onDrain);
-    try {
-      await Promise.race([draining, stopping]);
-    } finally {
-      res.off("drain", onDrain);
-    }
-    if (!stopped) probe("drained");
-  };
-  try {
-    if (options.signal.aborted || res.destroyed) abort();
-    if (stopped) return;
-    res.writeHead(body.status, {
-      "content-type": "application/json",
-      "content-length":
-        Buffer.byteLength(body.prefix) +
-        base64Length(size) +
-        Buffer.byteLength(body.suffix),
-    });
-    probe("head");
-    if (!res.write(body.prefix)) await drained();
-    for (let offset = 0; offset < size && !stopped;) {
-      const length = Math.min(PIECE_INPUT_BYTES, size - offset);
-      const piece = encodePiece(source, offset, length);
-      offset += length;
-      if (stopped) break;
-      if (!res.write(piece)) {
-        probe("write-refused");
-        await drained();
-      }
-    }
-    if (stopped) return;
-    res.end(body.suffix);
-    await Promise.race([finishing, stopping]);
-  } finally {
-    // 4: whatever ended it, the same cleanup.
-    clearTimeout(timer);
-    res.off("finish", onFinish);
-    res.off("close", onClose);
-    res.off("error", abort);
-    options.signal.removeEventListener("abort", abort);
-    source = undefined;
-    probe("exited");
-  }
-}
-
-/**
- * One `/mcp` exchange's output hold (Y1 step 5, v08 T3, v09 U6): what the
- * host's `onSettled` registers runs once, when the response has emitted
- * `finish` or `close` and no writer is still running, whether a writer ran
- * or not.
- */
-export interface OutputHold {
-  onSettled(fn: () => void): void;
-  /** A writer starts; the answer is its exit. */
-  writerStarted(): () => void;
-}
-
-export function createOutputHold(res: {
-  once(event: string, listener: () => void): unknown;
-  off(event: string, listener: () => void): unknown;
-}): OutputHold {
-  let ended = false;
-  let writers = 0;
-  let settled = false;
-  const pending: (() => void)[] = [];
-  const check = (): void => {
-    if (settled || !ended || writers > 0) return;
-    settled = true;
-    for (const fn of pending.splice(0)) fn();
-  };
-  const onEnd = (): void => {
-    res.off("finish", onEnd);
-    res.off("close", onEnd);
-    ended = true;
-    check();
-  };
-  res.once("finish", onEnd);
-  res.once("close", onEnd);
-  return {
-    onSettled(fn) {
-      if (settled) fn();
-      else pending.push(fn);
+  const { bytes, prefix, suffix } = body;
+  await writeFileBody(
+    res,
+    {
+      status: body.status,
+      headers: {
+        "content-type": "application/json",
+        "content-length":
+          Buffer.byteLength(prefix) +
+          base64Length(bytes.byteLength) +
+          Buffer.byteLength(suffix),
+      },
+      bytes,
+      piece: encodePiece,
+      prefix,
+      suffix,
     },
-    writerStarted() {
-      writers += 1;
-      let exited = false;
-      return () => {
-        if (exited) return;
-        exited = true;
-        writers -= 1;
-        check();
-      };
-    },
-  };
+    options,
+  );
 }

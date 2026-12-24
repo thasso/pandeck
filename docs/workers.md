@@ -4768,6 +4768,40 @@ use the typed `coder.api` client method below.
     `attachmentId` needs `fileName` equal to that attachment's title. The result
     projects each item's `fileName`, `size` and `sha256`; action keys
     (`jira:write`, `confluence:write`) and hints are unchanged.
+  - **Downloads** (Task-1714; `mcpTransfers.ts` `offerDownload`, the host's
+    `downloads`, `fileBodyWriter.ts`). A `/mcp` file answer above 11,534,336
+    bytes ("`/mcp` file results" below) gets a download address in the same
+    registry: the same id, secret, hash, binding and 120 s window, plus the
+    origin tool's name. It is issued only when the caller reports delivery, has
+    a transfer identity with its origin, and the host has the registry;
+    otherwise the call answers `tool_error` "Downloading a file over 11534336
+    bytes through this relay needs a newer relay; nothing was downloaded." (a
+    relay binding without its port) or "Files over 11534336 bytes cannot be
+    downloaded on this connection; nothing was downloaded.", issuing nothing.
+    The address alone holds the bytes and the end of the file permit's third
+    hold. It is born `pending` and becomes `ready` only when its answer's flush
+    is confirmed; an unflushed answer, or a final text over the tool's
+    `maxResultChars`, burns it. The window runs from issue: a `pending` or
+    `ready` address expires at 120 s. `GET /mcp-transfer/<id>` goes through the
+    same route and order as a PUT. Before the lookup a GET gets the download
+    texts ("This download address …; nothing was sent."), every other method
+    PR1's upload texts. Then, by kind: a download must be `ready` (else 404, a
+    `pending` one unchanged); a method that does not match the address's kind is
+    405 with that kind's text and `allow`, the address unchanged; after the
+    binding and secret, the owner's current exposure must still offer the origin
+    tool (403), and the GET must carry no body (`Transfer-Encoding`, or
+    `Content-Length` other than absent or `0`: 400, still redeemable). The take
+    makes it `taken` (a later GET: 404, changing nothing). The response is 200
+    `application/octet-stream` with `content-length`,
+    `content-disposition: attachment`, `x-content-type-options: nosniff`,
+    `cache-control: no-store`, `connection: close` and `x-accel-buffering: no`;
+    the raw bytes go in views of at most 3 MiB, waiting for `drain`, under the
+    shared writer's 120 s bound (`MCP_FILE_OUTPUT_MS`), which also stops at a
+    response `error` or an early `close`. A GET never extends the request's body
+    timer. Once the writer has exited and the response has emitted `finish` or
+    `close`, in either order, the address is deleted, its bytes dropped and the
+    permit hold ended, exactly once. Log words add `pending`, `served`,
+    `interrupted`, `timeout`, `expired` and `unflushed`.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.
@@ -5278,10 +5312,20 @@ use the typed `coder.api` client method below.
   (`file.mcp`) and answer the file inside the `tools/call` result: no
   `gateway-client` wire changes, and the client listing never carries
   `file.mcp`.
-  - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
-    (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
-    it before any classification, and an over-limit call answers P7a's text with
-    that number and sends no file byte. A UTF-8 text file up to 32,768 bytes
+  - **Limits.** Each tool's `/mcp` default and cap equal its client ones (Jira,
+    Confluence and Drive 50 MiB and 100 MiB, GitHub 25 MiB and 100 MiB;
+    Task-1714); P7a's metadata precheck and streamed check enforce them before
+    any classification, and an over-limit call answers P7a's text with those
+    numbers and sends no file byte. A file of at most 11,534,336 bytes
+    (`MCP_FILE_MAX_BYTES`, the inline threshold) is answered in the result as
+    below. A larger one gets a download address instead ("`/mcp` transfers",
+    "Downloads"): one JSON text part, the projection plus
+    `transport: {name, mimeType, size, sha256, deliveredAs: "address"}`,
+    `download: {method: "GET", url, command, expiresInSeconds: 120}` and `next`,
+    with no file part. The command is the upload's with `-o <output file>`; the
+    descriptions and `next` ask the agent to run it on its own within 120 s,
+    then check the SHA-256 against `transport.sha256`. Drive's projected `file`
+    stays beside `transport`. A UTF-8 text file up to 32,768 bytes
     (`MCP_TEXT_INLINE_MAX`) and a PNG, JPEG, GIF or WebP image up to 8,389,778
     bytes (`MCP_IMAGE_INLINE_MAX`) and 7,900 pixels a side (`MCP_IMAGE_MAX_DIM`)
     go inline; every other file, larger images included, goes as a saved file.
@@ -5315,12 +5359,14 @@ use the typed `coder.api` client method below.
     the writer wait for `drain`. The exchange's bound ends when the SDK answers;
     writing the body has its own 120 s bound (`MCP_FILE_OUTPUT_MS`), after
     which, or when the reader goes away, the response is destroyed.
-  - **Permit.** The download's permit is released once both holds have settled:
-    the execution, and the response's `finish` or `close` with the writer
-    stopped. A plain or failure answer, the exchange's 504 and an early close
-    settle the output hold the same way. A `/mcp` download shares the one
-    budget, so it answers the busy text above while a client download or upload
-    holds it, and holds it against them.
+  - **Permit.** The download's permit is released once its holds have settled:
+    the execution, the response's `finish` or `close` with the writer stopped,
+    and, for an address answer, the address's end (expiry, burn, or its GET's
+    writer exit together with that response's `finish` or `close`). A plain or
+    failure answer, the exchange's 504 and an early close settle the output hold
+    the same way. A `/mcp` download shares the one budget, so it answers the
+    busy text above while a client download or upload holds it, and holds it
+    against them.
 
 - **Client-mode uploads** (`gateway-client/1.3`, Task-1441 P8a;
   `gatewayTools/uploads.ts`, decoded in `gateway/clientMethods.ts`). Pandeck

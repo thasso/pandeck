@@ -18,14 +18,13 @@ import {
   MCP_TEXT_INLINE_MAX,
   base64Length,
   classifyFile,
-  createOutputHold,
   encodePiece,
   newPlaceholder,
   writeSplicedFile,
   type Classified,
   type InlineLimits,
-  type WriterEvent,
 } from "./mcpFileResult.ts";
+import { createOutputHold, type WriterEvent } from "./fileBodyWriter.ts";
 import { retentionControl, settleGc } from "../test/forcedGc.ts";
 import { pngHeader } from "../test/imageHeaders.ts";
 
