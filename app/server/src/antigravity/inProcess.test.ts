@@ -628,6 +628,43 @@ test("interleaves accounts, keeps exclusivity through close, and resumes only an
   expect(inProcessWorkerEnginesForTests()).toBe(0);
 });
 
+test.each(["same-generation getter", "foreign-generation property"])(
+  "rejects an inherited resume (%s) before dispatch or account work",
+  async (kind) => {
+    shared();
+    const open = await composition();
+    const slot = fixture();
+    const account = await slot("origin");
+    const first = await open(account.view, SELECT);
+    await first.adapter.dispose();
+    const readResume = vi.fn(() => first.resume);
+    class Selection {
+      model = SELECT.model;
+      effort = SELECT.effort;
+      get resume() {
+        return readResume();
+      }
+    }
+    const getter = kind === "same-generation getter";
+    const target = getter ? account : await slot("foreign");
+    const selection = getter
+      ? new Selection()
+      : Object.setPrototypeOf({ ...SELECT }, { resume: first.resume });
+    const trace = target.trace();
+    const count = inProcessWorkerServedMethodForTests(ENGINE_METHODS.open);
+    const [result] = await Promise.allSettled([open(target.view, selection)]);
+    expect(readResume).not.toHaveBeenCalled();
+    expect(inProcessWorkerServedMethodForTests(ENGINE_METHODS.open)).toBe(
+      count,
+    );
+    expect(target.trace()).toEqual(trace);
+    expect(result).toMatchObject({
+      status: "rejected",
+      reason: { message: INVALID },
+    });
+  },
+);
+
 test("expires an unclaimed loan on connection end before either epoch can dispatch it", async () => {
   const old = shared();
   const open = await composition();

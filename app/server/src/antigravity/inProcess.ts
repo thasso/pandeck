@@ -59,8 +59,10 @@ export async function openInProcessAntigravity(
 ) {
   const fields = shape(options, ["model", "effort"], ["resume"]);
   if (!fields) throw new Error(INVALID_OPEN);
-  const { profileKey, open } = view;
   const hasResume = Object.hasOwn(fields, "resume");
+  // An inherited binding is neither an own handle nor a request to start new.
+  if (!hasResume && "resume" in fields) throw new Error(INVALID_OPEN);
+  const { profileKey, open } = view;
   const resume = hasResume ? fields.resume : undefined;
   const selection = decodeOpenSpec({
     profileKey,
