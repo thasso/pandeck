@@ -490,6 +490,7 @@ describe("the claim seam", () => {
   });
 
   test("a call with no ref runs the ordinary path and claims nothing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const { tool, seen } = consumer();
     const s = setup(tool);
     sealed(s, [fixture(10)]);
