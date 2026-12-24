@@ -12,6 +12,11 @@ import {
   githubActionsRunHref,
   githubActionsRunLocator,
   githubActionsRunMatchRef,
+  githubActionsWorkflowEventHolds,
+  githubActionsWorkflowHref,
+  githubActionsWorkflowMatchRef,
+  isGithubActionsWorkflowEvent,
+  isGithubActionsWorkflowFile,
   parseGithubActionsRunId,
   parseGithubActionsRunUrl,
   GITHUB_COMMENT_AUTHORS,
@@ -771,6 +776,187 @@ describe("GitHub Actions run match refs", () => {
       ).toBeUndefined();
     for (const value of [null, undefined, "x", 7, [], { count: 1 }])
       expect(githubActionsRunMatchRef(value)).toBeUndefined();
+  });
+});
+
+describe("GitHub Actions workflow files, links and filters", () => {
+  it("takes one workflow file name, never a path, URL or display name", () => {
+    for (const file of [
+      "deploy.yml",
+      "ci.yaml",
+      "_build-1.2.yml",
+      "-x.yml",
+      `${"a".repeat(91)}.yml`,
+    ])
+      expect([file, isGithubActionsWorkflowFile(file)]).toEqual([file, true]);
+    for (const file of [
+      "",
+      ".yml",
+      ".hidden.yml",
+      "deploy",
+      "deploy.YML",
+      "deploy.yml.txt",
+      ".github/workflows/deploy.yml",
+      "../deploy.yml",
+      "dep loy.yml",
+      "dep%20loy.yml",
+      "déploy.yml",
+      " deploy.yml",
+      "deploy.yml\n",
+      `${"a".repeat(92)}.yml`,
+      7,
+      null,
+    ])
+      expect([file, isGithubActionsWorkflowFile(file)]).toEqual([file, false]);
+  });
+
+  it("links a workflow's run list only from a valid repository and file", () => {
+    expect(githubActionsWorkflowHref("acme/web", "deploy.yml")).toBe(
+      "https://github.com/acme/web/actions/workflows/deploy.yml",
+    );
+    for (const [repo, file] of [
+      ["acme/web", "../x.yml"],
+      ["acme", "deploy.yml"],
+      ["https://github.com/acme/web", "deploy.yml"],
+      ["acme/web", "deploy"],
+      [7, "deploy.yml"],
+    ])
+      expect(githubActionsWorkflowHref(repo, file)).toBeUndefined();
+  });
+
+  it("failures counts failure, timed_out and startup_failure; completed counts every conclusion", () => {
+    expect(isGithubActionsWorkflowEvent("failures")).toBe(true);
+    expect(isGithubActionsWorkflowEvent("completed")).toBe(true);
+    for (const other of ["failure", "success", "", null])
+      expect(isGithubActionsWorkflowEvent(other)).toBe(false);
+    for (const conclusion of GITHUB_ACTIONS_RUN_CONCLUSIONS) {
+      expect(githubActionsWorkflowEventHolds("completed", conclusion)).toBe(
+        true,
+      );
+      expect([
+        conclusion,
+        githubActionsWorkflowEventHolds("failures", conclusion),
+      ]).toEqual([
+        conclusion,
+        ["failure", "timed_out", "startup_failure"].includes(conclusion),
+      ]);
+    }
+  });
+});
+
+describe("GitHub Actions workflow match refs", () => {
+  const run = (runNumber: number, conclusion = "failure") => ({
+    runNumber,
+    runId: 9_000_000_000 + runNumber,
+    attempt: 1,
+    conclusion,
+  });
+  const ref = (
+    runs: unknown[] = [run(9), run(7)],
+    count: unknown = 2,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    id: "b",
+    count,
+    matchedAtMs: 1,
+    actionsWorkflow: {
+      kind: "githubActionsWorkflow",
+      repo: "acme/web",
+      workflowFile: "deploy.yml",
+      event: "failures",
+      runs,
+      ...extra,
+    },
+  });
+
+  it("returns a fresh exact copy naming at most three runs, highest first, for a count up to 1,000", () => {
+    const match = ref();
+    const read = githubActionsWorkflowMatchRef(match);
+    expect(read).toEqual(match.actionsWorkflow);
+    expect(read).not.toBe(match.actionsWorkflow);
+    expect(read!.runs[0]).not.toBe(match.actionsWorkflow.runs[0]);
+    expect(
+      githubActionsWorkflowMatchRef(ref([run(9), run(8), run(7)], 1_000)),
+    ).toBeDefined();
+    expect(githubActionsWorkflowMatchRef(ref([run(4)], 1))).toBeDefined();
+    expect(
+      githubActionsWorkflowMatchRef(
+        ref([run(4, "success")], 1, { event: "completed" }),
+      ),
+    ).toBeDefined();
+  });
+
+  it("refuses a count its runs disagree with, runs out of order or filtered out, and any extra, missing or invalid key", () => {
+    const bad: Array<ReturnType<typeof ref>> = [
+      ref([run(9), run(7)], 1),
+      ref([run(9), run(7)], 3),
+      ref([run(9), run(8), run(7)], 1_001),
+      ref([run(9), run(8), run(7), run(6)], 4),
+      ref([], 0),
+      ref([run(9)], "1"),
+      ref([run(7), run(9)]),
+      ref([run(9), run(9)]),
+      ref([run(9), { ...run(7), runId: run(9).runId }]),
+      ref([run(9), run(7, "success")]),
+      ref([run(9), run(7, "in_progress")]),
+      ref([run(9), { ...run(7), runNumber: 0 }]),
+      ref([run(9), { ...run(7), attempt: 0 }]),
+      ref([run(9), { ...run(7), url: "https://github.com/x" }]),
+      ref([run(9), { ...run(7), nodeId: "WFR_7" }]),
+      ref(undefined, 2, { event: "failure" }),
+      ref(undefined, 2, { workflowFile: ".github/workflows/deploy.yml" }),
+      ref(undefined, 2, { repo: "acme/../web" }),
+      ref(undefined, 2, { kind: "githubActionsRun" }),
+      ref(undefined, 2, { workflowName: "Deploy" }),
+    ];
+    for (const match of bad)
+      expect([match, githubActionsWorkflowMatchRef(match)]).toEqual([
+        match,
+        undefined,
+      ]);
+    const { event: _event, ...missing } = ref().actionsWorkflow;
+    expect(
+      githubActionsWorkflowMatchRef({ count: 2, actionsWorkflow: missing }),
+    ).toBeUndefined();
+    for (const value of [null, undefined, "x", 7, [], { count: 1 }])
+      expect(githubActionsWorkflowMatchRef(value)).toBeUndefined();
+  });
+
+  it("is the only reader of a workflow ref: mixed refs are nobody's", () => {
+    for (const other of [
+      "comments",
+      "replies",
+      "pullRequest",
+      "ci",
+      "reviews",
+      "threadReplies",
+      "threadResolution",
+      "prComments",
+      "issue",
+      "issueComments",
+      "reviewRequests",
+      "actionsRun",
+    ])
+      expect(
+        githubActionsWorkflowMatchRef({ ...ref(), [other]: [] }),
+      ).toBeUndefined();
+    expect(
+      githubActionsRunMatchRef({
+        count: 1,
+        actionsRun: {
+          kind: "githubActionsRun",
+          repo: "acme/web",
+          runId: 1,
+          attempt: 1,
+          conclusion: "failure",
+          current: false,
+        },
+        actionsWorkflow: ref().actionsWorkflow,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubReviewRequestMatchRef({ ...ref(), reviewRequests: [] }),
+    ).toBeUndefined();
   });
 });
 
