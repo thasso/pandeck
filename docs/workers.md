@@ -868,6 +868,12 @@ it.
   - `engine.dispose { engineId, discard? }` removes the engine, deleting its
     file with `discard`; an engine still opening is disposed when its factory
     returns.
+  - The internal
+    [Antigravity ACP pilot](agent-harnesses.md#antigravity-acp-pilot-client)
+    uses these same methods without a lease. Only tests inject its factory. Its
+    private close command waits for native cleanup. The caller still removes the
+    channel if quiet is unconfirmed. Connection loss alone is not a quiet
+    receipt.
   - pi's items (`piSdk/piEngineHosted.ts`): `event`, each engine event after the
     engine's own policy; `disposition`, what the engine did with a `submit` or
     `continueFailedTurn`, before pi's first event of it; and `state`, after

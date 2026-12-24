@@ -400,6 +400,13 @@ interface SessionAdapter {
   dispose(): void | Promise<void>;
 }
 
+export interface AdapterTeardown {
+  /** One assistant completion for the active run, if there is content to keep. */
+  assistant?: Extract<AdapterEvent, { type: "messageCompleted" }>;
+  /** Only a provider outcome already sealed before the notification. */
+  terminal?: Extract<AdapterEvent, { type: "runCompleted" }>;
+}
+
 /** A {@link SessionAdapter} that also owns its conversation and accepts prompts. */
 export interface PromptableAdapter extends SessionAdapter {
   /** The live model provider at run start, not a persisted session projection. */
@@ -414,6 +421,14 @@ export interface PromptableAdapter extends SessionAdapter {
   /** Run one prompt to completion. Resolves with the run result (errors resolve, not reject). */
   prompt(text: string, options?: PromptOptions): Promise<AgentRunResult>;
   abort(): void | Promise<void>;
+  /**
+   * Opt in to synchronous transcript handoff after runtime admission closes,
+   * before it closes the run or unsubscribes. Retire the adapter's event stream
+   * and return already accepted content, marked aborted if still in flight.
+   * Do not emit events, do native I/O or wait here. The runtime persists the
+   * message at most once and owns run closure; `dispose` still owns cleanup.
+   */
+  prepareForTeardown?(): AdapterTeardown | undefined;
   setModel(model: SessionConfigModel): void | Promise<void>;
   setReasoning(level: string): void | Promise<void>;
   /** Optional model catalog for the picker; a missing/failed list degrades to empty. */

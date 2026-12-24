@@ -391,16 +391,22 @@ restarts its reply deadline.
   A session torn down mid-turn — deleted, or its harness released — ends its
   open run the same way, as an end someone asked for, before anything stops
   observing it: its store calls `SessionRuntime.closeForTeardown` ahead of the
-  harness's own dispose, and `disposeSession` does it first. Waiting prompts and
-  steers are released, whatever the provider answers afterwards (a default clean
-  end included) is ignored, the session takes no new prompt and its idle edge
-  offers no queued work. A failure the run reported before the teardown stays a
-  failure. Only a process that dies leaves a run for boot recovery, which
-  records it as `restart`. A steer acceptance the provider had already queued
-  when its run closed (Claude's `command_lifecycle` arriving after a teardown or
-  after the run ended) appends nothing after the close: the message counts as
-  possibly read — `stopped` when that close was a Stop or teardown, otherwise
-  the uncertain-read notice — and is never sent again.
+  harness's own dispose, and `disposeSession` does it first. An adapter may opt
+  in to handing off already accepted assistant text synchronously. The runtime
+  records it before the run marker closes, without waiting for native cleanup.
+  The handoff can only answer the run it belongs to. For opting-in adapters,
+  ordinary admission writes the start marker and user entry and binds the run to
+  its receipt before notifying start or user-entry listeners. Teardown at those
+  edges closes the recorded run without starting a provider prompt. A terminal
+  result already sealed for that run keeps its outcome. Waiting prompts and
+  steers are released, later provider answers are ignored, and the session takes
+  no new prompt or offers queued work at idle. A failure the run reported before
+  teardown stays a failure. Only a process that dies leaves a run for boot
+  recovery, which records it as `restart`. A steer acceptance the provider had
+  already queued when its run closed (Claude's `command_lifecycle` arriving
+  after a teardown or after the run ended) appends nothing after the close: the
+  message counts as possibly read — `stopped` when that close was a Stop or
+  teardown, otherwise the uncertain-read notice — and is never sent again.
 
   A delivery the runtime never confirmed with a receipt append, whether its
   prompt threw or resolved, is reconciled before anything is retried or

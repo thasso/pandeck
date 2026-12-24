@@ -2173,6 +2173,147 @@ test("a teardown ends the open run as a deliberate end and lets nothing new star
   }
 });
 
+test.each(["pending", "previous failure", "throwing hook"] as const)(
+  "opt-in teardown closes and releases waiters once with %s",
+  async (scenario) => {
+    const store = new SessionLogStore(true);
+    const runtime = new SessionRuntime(store);
+    const script = new ScriptedAdapter();
+    let notifications = 0;
+    const adapter: PromptableAdapter = Object.assign(script, {
+      prepareForTeardown() {
+        notifications++;
+        runtime.closeForTeardown("s1");
+        if (scenario === "throwing hook")
+          throw new Error("fixture handoff failed");
+        return {
+          assistant: {
+            type: "messageCompleted" as const,
+            streamId: "partial",
+            content: [{ type: "text" as const, text: "accepted" }],
+            stopReason: "aborted" as const,
+          },
+        };
+      },
+    });
+    runtime.createSession("s1", adapter);
+    const idled: string[] = [];
+    const finalized: Array<{ outcome: RunOutcome; entries: string[] }> = [];
+    const entries = () =>
+      store
+        .open("s1")
+        .rawEntries()
+        .map((entry) => entry.type);
+    setSessionIdleHook((id) => idled.push(id));
+    try {
+      const receipt = runtime.prompt("s1", "hold");
+      receipt.observe((event) => {
+        if (event.type === "run-ended")
+          finalized.push({ outcome: event.outcome, entries: entries() });
+      });
+      if (scenario === "previous failure")
+        script.emit({ type: "runFailing", errorMessage: "fixture failure" });
+      runtime.closeForTeardown("s1");
+      runtime.closeForTeardown("s1");
+      await receipt; // The ScriptedAdapter has not answered.
+      assert.equal(notifications, 1);
+      assert.equal(finalized.length, 1);
+      const failed = scenario === "previous failure";
+      assert.deepEqual(finalized[0]!.outcome, {
+        runId: receipt.runId,
+        stopReason: failed ? "error" : "aborted",
+        abortRequested: !failed,
+      });
+      const expected = [
+        "run.started",
+        "message",
+        ...(scenario === "throwing hook" ? [] : ["message"]),
+        failed ? "run.ended" : "run.aborted",
+      ];
+      assert.deepEqual(finalized[0]!.entries, expected);
+      assert.deepEqual(idled, []);
+      script.emit({ type: "messageStarted", streamId: "late" });
+      script.emit({
+        type: "messageCompleted",
+        streamId: "late",
+        content: [{ type: "text", text: "not retained" }],
+      });
+      script.emit({ type: "runCompleted", stopReason: "end" });
+      script.finishRun({ stopReason: "end" });
+      assert.deepEqual(entries(), expected);
+      assert.equal(finalized.length, 1);
+      await assert.rejects(runtime.prompt("s1", "again"), InactiveSessionError);
+      assert.equal(script.promptCount, 1);
+    } finally {
+      setSessionIdleHook(undefined);
+      await runtime.disposeSession("s1");
+    }
+  },
+);
+
+test("an opt-in synchronous delta can close before the prompt waiter is installed", async () => {
+  const runtime = new SessionRuntime(new SessionLogStore(true));
+  const script = new ScriptedAdapter();
+  const prompt = script.prompt.bind(script);
+  script.prompt = (text, options) => {
+    const pending = prompt(text, options);
+    script.emit({ type: "messageStarted", streamId: "s" });
+    script.emit({
+      type: "messageDelta",
+      streamId: "s",
+      delta: { kind: "text", text: "partial" },
+    });
+    return pending;
+  };
+  runtime.createSession(
+    "s1",
+    Object.assign(script, {
+      prepareForTeardown: () => ({
+        assistant: {
+          type: "messageCompleted" as const,
+          streamId: "s",
+          stopReason: "aborted" as const,
+          content: [{ type: "text" as const, text: "partial" }],
+        },
+      }),
+    }),
+  );
+  runtime.openSessionStream("s1", (event) => {
+    if (event.type === "messageDelta") runtime.closeForTeardown("s1");
+  });
+  const trailing: string[] = [];
+  runtime.openSessionStream("s1", (event) => trailing.push(event.type));
+  const receipt = runtime.prompt("s1", "hold");
+  await receipt;
+  assert.equal(receipt.outcome?.stopReason, "aborted");
+  assert.ok(trailing.includes("messageCompleted"));
+  assert.ok(
+    !trailing.includes("messageDelta"),
+    "no stale delta after reentrant completion",
+  );
+  script.finishRun({ stopReason: "aborted" });
+  await runtime.disposeSession("s1");
+});
+
+test("opt-in teardown at the running edge refuses the pending provider call", async () => {
+  const runtime = new SessionRuntime(new SessionLogStore(true));
+  const script = new ScriptedAdapter();
+  runtime.createSession(
+    "s1",
+    Object.assign(script, { prepareForTeardown: () => undefined }),
+  );
+  runtime.openSessionStream("s1", (event) => {
+    if (event.type === "runStateChanged" && event.runState === "running")
+      runtime.closeForTeardown("s1");
+  });
+  const receipt = runtime.prompt("s1", "hold");
+  await receipt;
+  assert.equal(receipt.outcome?.stopReason, "aborted");
+  assert.equal(receipt.provider, "not-called");
+  assert.equal(script.promptCount, 0);
+  await runtime.disposeSession("s1");
+});
+
 /**
  * An acceptance the provider had queued arrives after the run it was aimed at
  * closed: nothing is appended after the close, and the caller hears it may
