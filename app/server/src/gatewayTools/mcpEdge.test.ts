@@ -19,6 +19,10 @@
  * loopback Google OAuth fake, read by the edge for `google_drive_search_files`
  * on `/mcp`, with Bearer to Google's Drive API only and the `google view`
  * line logged.
+ *
+ * And Drive's upload on `/mcp` (Task-1713 M3): begin, the PUT through the
+ * relay and `google_drive_upload` against a stubbed Drive, with a decoded
+ * Google view at the edge's credential seam.
  */
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -117,6 +121,18 @@ import { stubJiraFetch } from "../test/jiraEdgeFetch.ts";
 import { fakeJiraAnswer } from "../test/jiraMutateFetch.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
+import {
+  DRIVE_FOLDER,
+  DRIVE_SESSION_ID,
+  DRIVE_TARGET,
+  DRIVE_TOKEN,
+  NEW_FILE_ID,
+  NEW_FILE_LINK,
+  driveView,
+  driveWrites,
+  stubDriveFetch,
+} from "../test/driveUploadFetch.ts";
+import { DRIVE_UPLOAD_NOTE } from "./googleDriveUpload.ts";
 import { TRANSFER_TEXT } from "./mcpTransfers.ts";
 import { TRANSFER_UNKNOWN } from "./uploads.ts";
 
@@ -214,8 +230,11 @@ async function edgeWith({
   githubPatFixture,
   approvalOrigin,
   modelDeadlines,
+  googleView,
 }: {
   approvalOrigin?: string;
+  /** A decoded Google access view every `google` read answers (Task-1713). */
+  googleView?: object;
   deadlineMs?: number;
   modelDeadlines?: ModelDeadlines;
   vault?: RemoteVaultOptions;
@@ -259,6 +278,8 @@ async function edgeWith({
         credential: async (integration, signal) => {
           seams.signals.push(signal);
           if (seams.locked) return { ok: false, locked: true };
+          if (googleView && integration === "google")
+            return { ok: true, credential: JSON.stringify(googleView) };
           const real = await caller.credential(integration, signal);
           if (!seams.hold) return real;
           return new Promise<CredentialOutcome>((resolve) =>
@@ -2123,6 +2144,173 @@ test("Task-1470: an upload through the relay seals at the edge and reaches Jira 
     for (const sentinel of sentinels)
       assert.ok(!text.includes(sentinel), `${file} holds ${sentinel}`);
   }
+});
+
+test("Task-1713 M3: Drive's upload on /mcp through the relay: begin is listed only once its switch is on; a create and a replace reach Drive whole, with what fileName meant", async () => {
+  const e = await edgeWith({ googleView: driveView() });
+  const a1 = await e.relay("A");
+  const token = e.gateway.clients!.registry.setMcpToken(a1.clientId);
+  const exposure = e.gateway.clients!.toolExposure;
+  // Jira's and Confluence's uploads off for A: only Drive's can admit begin.
+  for (const name of ["jira_mutate_issue", "confluence_mutate_page"])
+    assert.deepEqual(exposure.set("A", name, "mcp", false), { ok: true });
+  const off = (await (await mcpClient(a1.url, token)).listTools()).tools.map(
+    (tool) => tool.name,
+  );
+  // Off by default: neither Drive's upload nor the issuer is listed.
+  assert.ok(!off.includes("google_drive_upload"));
+  assert.ok(!off.includes("gateway_upload_begin"));
+  assert.deepEqual(exposure.set("A", "google_drive_upload", "mcp", true), {
+    ok: true,
+  });
+  const client = await mcpClient(a1.url, token);
+  const { tools } = await client.listTools();
+  assert.ok(tools.some((tool) => tool.name === "gateway_upload_begin"));
+  const drive = tools.find((tool) => tool.name === "google_drive_upload")!;
+  assert.equal(drive.annotations?.readOnlyHint, false);
+  const item = (
+    drive.inputSchema.properties as {
+      items: { items: { properties: Record<string, unknown> } };
+    }
+  ).items.items;
+  assert.deepEqual(Object.keys(item.properties).sort(), [
+    "convertTo",
+    "fileId",
+    "fileName",
+    "operation",
+    "parentId",
+    "sha256",
+    "size",
+    "sourceUploadRef",
+  ]);
+
+  /** Begin and PUT one file; its address. */
+  const upload = async (fileName: string, bytes: Buffer) => {
+    const begun = await client.callTool({
+      name: "gateway_upload_begin",
+      arguments: {
+        files: [{ fileName, size: bytes.byteLength, sha256: sha256Hex(bytes) }],
+      },
+    });
+    assert.notEqual(begun.isError, true, textOf(begun));
+    const [address] = addressesOf(textOf(begun));
+    assert.ok(address!.url.startsWith(`${a1.relay.url}/mcp-transfer/`));
+    const put = await putTo(address!.url, address!.secret, bytes);
+    assert.equal(put.status, 200, put.text);
+    assert.equal(put.text, TRANSFER_TEXT.received);
+    return address!;
+  };
+  const refOf = (address: Address) => ({
+    sourceUploadRef: address.sourceUploadRef,
+    fileName: address.fileName,
+    size: address.size,
+    sha256: address.sha256,
+  });
+
+  // create: report.docx converted into the Google Doc "report".
+  const report = binary(90_000, 5);
+  const created = await upload("report.docx", report);
+  const seen = stubDriveFetch();
+  const written = await client.callTool({
+    name: "google_drive_upload",
+    arguments: {
+      items: [
+        {
+          operation: "create",
+          ...refOf(created),
+          parentId: DRIVE_FOLDER.id,
+          convertTo: "document",
+        },
+      ],
+    },
+  });
+  assert.notEqual(written.isError, true, textOf(written));
+  const createWrites = driveWrites(seen);
+  assert.deepEqual(
+    createWrites.map((request) => request.method),
+    ["POST", "PUT"],
+  );
+  assert.deepEqual(JSON.parse(createWrites[0]!.body!), {
+    name: "report",
+    parents: [DRIVE_FOLDER.id],
+    mimeType: "application/vnd.google-apps.document",
+  });
+  assert.equal(createWrites[0]!.authorization, `Bearer ${DRIVE_TOKEN}`);
+  assert.equal(createWrites[1]!.authorization, null);
+  assert.equal(sha256Hex(createWrites[1]!.bytes!), sha256Hex(report));
+  assert.deepEqual(JSON.parse(textOf(written)), {
+    status: "uploaded",
+    operation: "create",
+    file: {
+      id: NEW_FILE_ID,
+      name: "report",
+      mimeType: "application/vnd.google-apps.document",
+      webViewLink: NEW_FILE_LINK,
+    },
+    source: {
+      fileName: "report.docx",
+      size: report.byteLength,
+      sha256: sha256Hex(report),
+    },
+    note: DRIVE_UPLOAD_NOTE.converted,
+  });
+  // The claim used the upload: the same refs again are refused unread.
+  const again = await client.callTool({
+    name: "google_drive_upload",
+    arguments: { items: [{ operation: "create", ...refOf(created) }] },
+  });
+  assert.equal(again.isError, true);
+  assert.equal(textOf(again), TRANSFER_UNKNOWN);
+
+  // replace: fileName names the source only; the target keeps its name.
+  const pdf = binary(40_000, 9);
+  const replaced = await upload("new.pdf", pdf);
+  const seenReplace = stubDriveFetch();
+  const replacedAnswer = await client.callTool({
+    name: "google_drive_upload",
+    arguments: {
+      items: [
+        { operation: "replace", ...refOf(replaced), fileId: DRIVE_TARGET.id },
+      ],
+    },
+  });
+  assert.notEqual(replacedAnswer.isError, true, textOf(replacedAnswer));
+  const replaceWrites = driveWrites(seenReplace);
+  assert.deepEqual(
+    replaceWrites.map((request) => request.method),
+    ["PATCH", "PUT"],
+  );
+  assert.deepEqual(JSON.parse(replaceWrites[0]!.body!), {});
+  assert.equal(sha256Hex(replaceWrites[1]!.bytes!), sha256Hex(pdf));
+  assert.deepEqual(JSON.parse(textOf(replacedAnswer)), {
+    status: "uploaded",
+    operation: "replace",
+    file: {
+      id: DRIVE_TARGET.id,
+      name: DRIVE_TARGET.name,
+      mimeType: DRIVE_TARGET.mimeType,
+      webViewLink: DRIVE_TARGET.webViewLink,
+    },
+    source: {
+      fileName: "new.pdf",
+      size: pdf.byteLength,
+      sha256: sha256Hex(pdf),
+    },
+    note: DRIVE_UPLOAD_NOTE.replace,
+  });
+
+  // No line or record holds the token, the session URI or an address.
+  const records = e.gateway.requests!.since("A", undefined, 0, 1000).records;
+  const all = [...e.lines, JSON.stringify(records)].join("\n");
+  for (const sentinel of [
+    DRIVE_TOKEN,
+    DRIVE_SESSION_ID,
+    created.secret,
+    created.id,
+    replaced.secret,
+    replaced.id,
+  ])
+    assert.ok(!all.includes(sentinel), `a line or record holds ${sentinel}`);
 });
 
 /** One raw mTLS connection to the edge's model port as `relay`'s client. */

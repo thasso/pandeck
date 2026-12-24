@@ -283,6 +283,11 @@ must be a Drive or Docs link, which becomes the card's result link; any other
 record is "may have written". Success shows the local summary ("Uploaded <name>
 to Google Drive.").
 
+On the gateway's `/mcp` (Task-1713 M3), `google_drive_upload` has no approval
+card and writes in the call once switched on (it is off by default): the
+harness's permission prompt is the only check, as for the other `/mcp` writes
+([gateway-mcp.md](gateway-mcp.md#upload-files-from-your-machine)).
+
 Items apply in order. An item that started finishes; once the connection drops
 or the bound expires the edge starts no further item, and the card says it may
 have written.

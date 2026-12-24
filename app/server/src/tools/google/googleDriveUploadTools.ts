@@ -132,7 +132,8 @@ export const googleDriveUploadTool = defineAgentTool<{ items?: unknown[] }>({
         source,
         stageId !== undefined ? { stageId } : {},
       );
-      // The token and Drive's reads get the edge prepare's bound.
+      // The token and Drive's reads get a write's base deadline (45 s); the
+      // edge's own prepare bound is 30 s.
       const deadline = localDeadline(UPLOAD_WRITE_BASE_MS, ctx.signal);
       try {
         const { signal } = deadline;

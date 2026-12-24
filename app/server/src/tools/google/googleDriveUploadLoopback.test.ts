@@ -2,8 +2,8 @@
  * The local `google_drive_upload` against a Google peer that stalls
  * (Task-1713 F-M1-2), through Node's own `fetch` and a loopback HTTP peer.
  * The local apply is bounded by the edge's upload deadline for its bytes
- * (`uploadApplyDeadlineMs`), the proposal's reads by the edge prepare's
- * 45 s. Only `setTimeout`/`clearTimeout` are faked, so the deadline is
+ * (`uploadApplyDeadlineMs`), the proposal's reads by a write's 45 s base
+ * deadline (`UPLOAD_WRITE_BASE_MS`). Only `setTimeout`/`clearTimeout` are faked, so the deadline is
  * advanced while the peer holds its answer.
  *
  * Every `https://www.googleapis.com` request goes to the peer, path and
@@ -214,7 +214,7 @@ describe("the local apply is bounded by the edge's upload deadline", () => {
   );
 });
 
-test("the proposal's reads are bounded by the edge prepare's deadline", async () => {
+test("the proposal's reads are bounded by a write's 45 s base deadline", async () => {
   stall = "root";
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const err = await expireAfter(

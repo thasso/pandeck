@@ -4597,13 +4597,12 @@ use the typed `coder.api` client method below.
 - **Drive upload** (Task-1713, `gatewayTools/googleDriveUpload.ts`, core
   `googleDriveWrite.ts` and leaf `googleDriveUpload.ts`, shared with the local
   tool; effect `write`, action key `google:write`, deadline 45 s, an upload's
-  grown by W). `google_drive_upload` takes the local schema (exactly one
-  `create` or `replace` item). A client runs it in two phases
-  (`twoPhase: true`), the approved bytes arriving through `uploads.open/put`
-  before the apply ("Client-mode uploads" below); `/mcp` refuses every call
-  before the vault read with "Uploading to Google Drive isn't available on this
-  connection; nothing was written." until its file transfer exists (Task-1470),
-  and its `/mcp` switch is off by default.
+  grown by W). A client's `google_drive_upload` takes the local schema (exactly
+  one `create` or `replace` item) and runs in two phases (`twoPhase: true`), the
+  approved bytes arriving through `uploads.open/put` before the apply
+  ("Client-mode uploads" below). On `/mcp` (Task-1713 M3; switch off by default)
+  it runs in one call on an upload from `gateway_upload_begin` (Task-1470),
+  described under "/mcp" below.
 
   **Prepare**, writing nothing: the arguments (`checkDriveUploadParams`,
   `invalid_params` with the leaf's text); the declared source, before the vault
@@ -4638,6 +4637,37 @@ use the typed `coder.api` client method below.
   `google view` line, then
   `tool google_drive_upload prepare|apply client <id> …`.
 
+  **`/mcp`** (Task-1713 M3): the descriptor's `uploadRefs` declares the form
+  `mcpDriveUploadParamsSchema`, which lists and runs it there: one closed item,
+  `operation` `create` or `replace` with the required `sourceUploadRef`,
+  `fileName`, `size` and `sha256` from begin, plus `parentId` and `convertTo`
+  (create) or `fileId` (replace); never `sourceAttachmentId`, `sourcePath` or
+  `name`. `classifyDriveUploadItem` answers `ref` or `invalid`, never `none`: a
+  canonical `fileName` (`canonicalFileName`), `size` an integer of 1 byte to 100
+  MiB, `sha256` 64 lowercase hex, and the operation's own fields (create no
+  `fileId`; replace a `fileId` and no `parentId` or `convertTo`). The host
+  claims the ref before the vault read (PR1's texts: a mismatched `fileName`,
+  `size` or `sha256` discards the upload; unknown, foreign, receiving or
+  attached refs are refused untouched) and sizes the deadline as for any claimed
+  upload (`max(45 s, uploadApplyDeadlineMs(work))`). `execute` builds the source
+  from the claimed entry: its type is inferred from `fileName`, begin's
+  unverified `mimeType` hint used only when the name gives
+  `application/octet-stream` and the hint is a valid MIME type. A `create` names
+  the file `fileName`, less its last extension when converting; a `replace`
+  sends empty initiation metadata, so the `fileId` file keeps its name and
+  `fileName` names only the source. Then the view, subject and scope, the shared
+  plan and apply as above on the call's signal and deadline, with the fence
+  `(signal, signal, deadlineAt)`. The claim used the upload, so every refusal
+  before the `PUT` appends "The uploaded file was used up; call
+  gateway_upload_begin and PUT the file again before retrying."; after the
+  `PUT`, the unconfirmed text alone. The answer is
+  `{status: "uploaded", operation, file: {id, name, mimeType, webViewLink?}, source: {fileName, size, sha256}, note}`,
+  `file.name` Drive's own and `note` fixed per operation (create: "fileName
+  became the new file's name.", with " Its extension was dropped for the
+  converted Google file." when the name lost one; replace: "fileName names the
+  uploaded source only; the Drive file kept its name."). An answer that would
+  carry the token is withheld.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp` (per-harness setup:
   [gateway-mcp.md](gateway-mcp.md)): stateless Streamable HTTP with JSON
@@ -4662,8 +4692,9 @@ use the typed `coder.api` client method below.
 - **`/mcp` transfers** (Task-1470 PR1; `gatewayTools/gatewayUploadBegin.ts`,
   `mcpTransfers.ts`, `declaredUploads.ts`, the store in `uploads.ts`). A harness
   attaches files from its own machine to `jira_mutate_issue` and
-  `confluence_mutate_page` (user guide: [gateway-mcp.md](gateway-mcp.md) "Upload
-  files from your machine").
+  `confluence_mutate_page`, and uploads one to Drive with `google_drive_upload`
+  (Task-1713 M3, under "Drive upload" above; user guide:
+  [gateway-mcp.md](gateway-mcp.md) "Upload files from your machine").
   - **Begin.** `gateway_upload_begin` is `mcpOnly`, read-hinted (staging bytes
     on the gateway writes no product; consent rests on the write's prompt) and
     reads no credential. It sits outside the exposure policy: the host lists and
@@ -4723,19 +4754,20 @@ use the typed `coder.api` client method below.
     sealed: Bun 1.4.2 can end a pipelined body that way, and gives a handed
     socket's death mid-body only as the response's `close`, which the route also
     watches.
-  - **Write.** On `/mcp` an `uploadAttachment` item takes `sourceUploadRef`,
-    `fileName` (the begin's name; a rename is declared at begin), `size` and
-    `sha256` instead of `sourcePath` or `sourceAttachmentId`; Pandeck's schema
-    is unchanged. Before `execute` the host claims the refs in the caller's own
-    scope: all of one begin, each exactly once, with its begin metadata. Unknown
-    or foreign refs answer `TRANSFER_UNKNOWN` touching nothing; any other
-    mismatch answers `invalid_params` `TRANSFER_MISMATCH` and discards the
-    upload. The write then runs the shared apply over the claimed bytes, its
-    deadline `uploadApplyDeadlineMs(W)` ("Client-mode uploads" below), so wait
-    150 s after a timeout or interrupt. Confluence with `attachmentId` needs
-    `fileName` equal to that attachment's title. The result projects each item's
-    `fileName`, `size` and `sha256`; action keys (`jira:write`,
-    `confluence:write`) and hints are unchanged.
+  - **Write.** On `/mcp` an `uploadAttachment` item (and every Drive upload
+    item, whose `fileName` meanings are under "Drive upload") takes
+    `sourceUploadRef`, `fileName` (the begin's name; a rename is declared at
+    begin), `size` and `sha256` instead of `sourcePath` or `sourceAttachmentId`;
+    Pandeck's schema is unchanged. Before `execute` the host claims the refs in
+    the caller's own scope: all of one begin, each exactly once, with its begin
+    metadata. Unknown or foreign refs answer `TRANSFER_UNKNOWN` touching
+    nothing; any other mismatch answers `invalid_params` `TRANSFER_MISMATCH` and
+    discards the upload. The write then runs the shared apply over the claimed
+    bytes, its deadline `uploadApplyDeadlineMs(W)` ("Client-mode uploads"
+    below), so wait 150 s after a timeout or interrupt. Confluence with
+    `attachmentId` needs `fileName` equal to that attachment's title. The result
+    projects each item's `fileName`, `size` and `sha256`; action keys
+    (`jira:write`, `confluence:write`) and hints are unchanged.
   - **Logs.** The request log records every transfer request under path
     `/mcp-transfer` (`maskTransferPath` in `gateway/forward.ts`; the relay's
     observations mask the same way), never the id; nothing logs the secret.

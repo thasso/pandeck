@@ -5,8 +5,11 @@
  * order (the declared source before the credential, then the subject, the
  * scope and the reads), apply's bound, closed check, upload, fence and
  * ledger, each refusal code's fixed text, the sentinels (the token and the
- * session URI in no answer or log line), and the routes (`/mcp` refuses,
- * a client's `tools.call` is two-phase only).
+ * session URI in no answer or log line), and the routes (a client's
+ * `tools.call` is two-phase only). M3: `/mcp`'s form, classify, the claim
+ * (mismatches discard; unknown, foreign, receiving and attached refs are
+ * refused untouched), create and replace with the answer's echo, the type
+ * from the name, and the used-up refusals after the claim.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -14,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   GOOGLE_DRIVE_UPLOAD_DESCRIPTION,
   DRIVE_UPLOAD_EDGE_TEXT,
+  googleDriveUploadParamsSchema,
   type DriveUploadRefusalCode,
 } from "../googleDriveUpload.ts";
 import { DriveUploadRefusal } from "../googleDriveWrite.ts";
@@ -35,7 +39,21 @@ import {
   stubDriveFetch,
   type SeenDrive,
 } from "../test/driveUploadFetch.ts";
-import { createFileBudget, type ToolCaller } from "./host.ts";
+import type { TransferCaller } from "./descriptor.ts";
+import { GATEWAY_UPLOAD_BEGIN } from "./gatewayUploadBegin.ts";
+import {
+  DRIVE_UPLOAD_NOTE,
+  DRIVE_UPLOAD_USED_UP,
+  classifyDriveUploadItem,
+  googleDriveUpload,
+  mcpDriveUploadParamsSchema,
+} from "./googleDriveUpload.ts";
+import {
+  UPLOAD_ITEM_INVALID,
+  createFileBudget,
+  mcpDeadlineMs,
+  type ToolCaller,
+} from "./host.ts";
 import { createEdgeTools } from "./index.ts";
 import {
   ITEMS_INVALID,
@@ -44,14 +62,19 @@ import {
   type ApplyAnswer,
 } from "./twoPhase.ts";
 import {
+  TRANSFER_MISMATCH,
+  TRANSFER_RECEIVING,
+  TRANSFER_UNKNOWN,
+  UPLOAD_APPLY_MAX_MS,
   UPLOAD_EXPIRED,
   UPLOAD_MISMATCH,
   UPLOAD_SOURCE_MISSING,
   UploadMismatchError,
+  uploadApplyDeadlineMs,
   type UploadEntry,
   type UploadScope,
 } from "./uploads.ts";
-import { STOP_TEXT } from "./writeCall.ts";
+import { STOP_TEXT, WRITE_DEADLINE_MS } from "./writeCall.ts";
 
 /** Lets a test make the shared core throw; the real core otherwise. */
 const core = vi.hoisted(() => ({
@@ -857,19 +880,6 @@ describe("google_drive_upload refusal texts", () => {
 });
 
 describe("google_drive_upload routes", () => {
-  test("/mcp refuses every call before the credential", async () => {
-    const seen = stubDriveFetch();
-    const who = client();
-    for (const args of [{ items: [CREATE] }, { items: [REPLACE] }])
-      expect(await edge().host.mcpCall(NAME, args, who.caller)).toEqual({
-        ok: false,
-        code: "tool_error",
-        message: MCP_UNAVAILABLE,
-      });
-    expect(who.reads()).toBe(0);
-    expect(seen).toEqual([]);
-  });
-
   test("a client's tools.call is two-phase only", async () => {
     const seen = stubDriveFetch();
     const who = client();
@@ -880,16 +890,614 @@ describe("google_drive_upload routes", () => {
     expect(seen).toEqual([]);
   });
 
-  test("the client listing is a two-phase google:write; /mcp's description says it is not available", () => {
+  test("the client listing is the two-phase google:write and its schema; /mcp lists its own form", () => {
     const { host } = edge();
     const listed = host.list(() => true).find((tool) => tool.name === NAME);
     expect(listed).toMatchObject({
       effect: "write",
       actionKey: "google:write",
       twoPhase: true,
+      inputSchema: googleDriveUploadParamsSchema,
     });
     const mcp = host.mcpList(() => true).find((tool) => tool.name === NAME);
-    expect(mcp?.description).toMatch(/Not available on this connection yet/);
+    expect(mcp?.inputSchema).toEqual(mcpDriveUploadParamsSchema);
+    const item = mcpDriveUploadParamsSchema.properties.items.items;
+    expect(Object.keys(item.properties).sort()).toEqual(
+      [
+        "convertTo",
+        "fileId",
+        "fileName",
+        "operation",
+        "parentId",
+        "sha256",
+        "size",
+        "sourceUploadRef",
+      ].sort(),
+    );
+    expect(item.required).toEqual([
+      "operation",
+      "sourceUploadRef",
+      "fileName",
+      "size",
+      "sha256",
+    ]);
+    expect(item.additionalProperties).toBe(false);
+    // Both meanings of fileName, in the description and the field.
+    for (const text of [
+      mcp?.description,
+      item.properties.fileName.description,
+    ]) {
+      expect(text).toContain("gateway_upload_begin");
+      expect(text).toMatch(
+        /create: fileName becomes the new file's name|create: the new file's name/,
+      );
+      expect(text).toMatch(/without its extension when converting/);
+      expect(text).toMatch(
+        /replace: (fileName only names the source|the uploaded source's name only)/,
+      );
+    }
+    expect(mcp?.description).toMatch(/keeps its name, folder and id/);
     expect(mcp?.description).not.toBe(GOOGLE_DRIVE_UPLOAD_DESCRIPTION);
+    expect(mcp?.description.length).toBeLessThanOrEqual(1_024);
+  });
+});
+
+/* ------------------------------ /mcp (M3) ------------------------------ */
+
+const OWNER: TransferCaller = {
+  userId: "user-mcp-1",
+  binding: { path: "relay", clientId: "client-mcp-1" },
+};
+const MCP_SOURCE = new TextEncoder().encode("MCP-DOCX-BYTES-report-0123456789");
+const REF = "ref-drive-1";
+
+/** A `/mcp` caller: counted credential reads, both holds, the identity. */
+function mcpWho(view: object = driveView(), owner: TransferCaller = OWNER) {
+  const holds: (() => void)[] = [];
+  let reads = 0;
+  const caller: ToolCaller = {
+    clientId:
+      owner.binding.path === "relay" ? owner.binding.clientId : "client-mcp",
+    exposed: () => true,
+    credential: () => {
+      reads += 1;
+      return Promise.resolve({ ok: true, credential: JSON.stringify(view) });
+    },
+    onSettled: (fn) => void holds.push(fn),
+    onDelivered: (fn) => fn(true),
+    transferCaller: owner,
+  };
+  return {
+    caller,
+    reads: () => reads,
+    settle: () => holds.splice(0).forEach((fn) => fn()),
+  };
+}
+
+/** Begin's metadata for one file. */
+function declared(
+  fileName = "report.docx",
+  bytes = MCP_SOURCE,
+  mimeType?: string,
+) {
+  return {
+    ref: REF,
+    fileName,
+    size: bytes.byteLength,
+    sha256: sha(bytes),
+    ...(mimeType === undefined ? {} : { mimeType }),
+  };
+}
+
+/**
+ * An upload in `owner`'s scope as begin and the PUT leave it: sealed unless
+ * `receiving`, when `finish` completes it later.
+ */
+function uploaded(
+  set: ReturnType<typeof edge>,
+  file = declared(),
+  options: {
+    bytes?: Uint8Array;
+    receiving?: boolean;
+    owner?: TransferCaller;
+  } = {},
+) {
+  const bytes = options.bytes ?? MCP_SOURCE;
+  const owner = options.owner ?? OWNER;
+  const opened = set.uploads.transfers.open(
+    { userId: owner.userId, binding: owner.binding },
+    [file],
+    () => {},
+  );
+  if (!opened.ok) throw new Error(opened.message);
+  opened.delivered(true);
+  const writer = set.uploads.transfers.take(opened.uploadId, file.ref)!;
+  writer.put(bytes);
+  if (!options.receiving) writer.finish();
+  return { finish: () => writer.finish() };
+}
+
+/** An answer's text; fails the test on a refusal. */
+function textOf(answer: { ok: boolean; text?: string; message?: string }) {
+  assert.ok(answer.ok, answer.message);
+  return answer.text!;
+}
+
+/** The `/mcp` item naming `file`, with the operation's own fields. */
+const mcpCreate = (file = declared(), extra: object = {}) => ({
+  operation: "create",
+  sourceUploadRef: file.ref,
+  fileName: file.fileName,
+  size: file.size,
+  sha256: file.sha256,
+  ...extra,
+});
+const mcpReplace = (file = declared("new.pdf"), extra: object = {}) => ({
+  operation: "replace",
+  sourceUploadRef: file.ref,
+  fileName: file.fileName,
+  size: file.size,
+  sha256: file.sha256,
+  fileId: DRIVE_TARGET.id,
+  ...extra,
+});
+
+/** Records each initiation's declared type, then answers as Drive. */
+function typesSeen() {
+  const types: (string | null)[] = [];
+  const seen = stubDriveFetch((_entry, init) => {
+    const type = new Headers(init.headers).get("x-upload-content-type");
+    if (type !== null) types.push(type);
+    return undefined;
+  });
+  return { seen, types };
+}
+
+describe("google_drive_upload on /mcp (M3)", () => {
+  test("classify: every well-formed create or replace is a ref, all else invalid, never none", () => {
+    const file = declared();
+    expect(classifyDriveUploadItem(mcpCreate(file))).toEqual({
+      kind: "ref",
+      ref: REF,
+      fileName: file.fileName,
+      size: file.size,
+      sha256: file.sha256,
+    });
+    expect(
+      classifyDriveUploadItem(
+        mcpCreate(file, { parentId: DRIVE_FOLDER.id, convertTo: "document" }),
+      ).kind,
+    ).toBe("ref");
+    expect(classifyDriveUploadItem(mcpReplace()).kind).toBe("ref");
+    const invalid: unknown[] = [
+      null,
+      "item",
+      {},
+      { operation: "create" },
+      { ...mcpCreate(file), operation: "rename" },
+      { ...mcpCreate(file), operation: undefined },
+      // create's and replace's own fields
+      mcpCreate(file, { fileId: DRIVE_TARGET.id }),
+      { ...mcpReplace(), fileId: undefined },
+      mcpReplace(undefined, { parentId: DRIVE_FOLDER.id }),
+      mcpReplace(undefined, { convertTo: "document" }),
+      // each upload field missing or malformed
+      ...["sourceUploadRef", "fileName", "size", "sha256"].map((key) => ({
+        ...mcpCreate(file),
+        [key]: undefined,
+      })),
+      { ...mcpCreate(file), sourceUploadRef: 7 },
+      { ...mcpCreate(file), size: 0 },
+      { ...mcpCreate(file), size: 1.5 },
+      { ...mcpCreate(file), size: "32" },
+      { ...mcpCreate(file), size: 100 * MIB + 1 },
+      { ...mcpCreate(file), sha256: file.sha256.toUpperCase() },
+      { ...mcpCreate(file), sha256: file.sha256.slice(1) },
+      // non-canonical names
+      ...[
+        "",
+        " report.docx",
+        "report.docx ",
+        "a/b.docx",
+        "a\\b.docx",
+        "a\u0001b",
+        "x".repeat(256),
+      ].map((fileName) => ({ ...mcpCreate(file), fileName })),
+      ...[" new.pdf", "dir/new.pdf"].map((fileName) => ({
+        ...mcpReplace(),
+        fileName,
+      })),
+    ];
+    for (const item of invalid)
+      expect(classifyDriveUploadItem(item), JSON.stringify(item)).toEqual({
+        kind: "invalid",
+      });
+  });
+
+  test("begin is listed only while Drive's upload (or another upload tool) passes /mcp's policy", () => {
+    const { host } = edge();
+    const otherUploads = new Set([
+      "jira_mutate_issue",
+      "confluence_mutate_page",
+    ]);
+    const driveOff = (name: string) => name !== NAME && !otherUploads.has(name);
+    const driveOn = (name: string) => !otherUploads.has(name);
+    expect(host.admitsUploads(driveOff)).toBe(false);
+    expect(host.mcpListing(driveOff).map((tool) => tool.name)).not.toContain(
+      GATEWAY_UPLOAD_BEGIN,
+    );
+    expect(host.admitsUploads(driveOn)).toBe(true);
+    const listing = host.mcpListing(driveOn).map((tool) => tool.name);
+    expect(listing).toContain(NAME);
+    expect(listing).toContain(GATEWAY_UPLOAD_BEGIN);
+    // Drive adds no deadline of its own: PR1's write base and upload ceiling.
+    expect(googleDriveUpload.deadlineMs).toBe(WRITE_DEADLINE_MS);
+    expect(mcpDeadlineMs([googleDriveUpload])).toBe(UPLOAD_APPLY_MAX_MS);
+    expect(uploadApplyDeadlineMs(100 * MIB)).toBe(UPLOAD_APPLY_MAX_MS);
+  });
+
+  test("the client form, a name or a missing upload field is invalid_params before any claim or read", async () => {
+    const set = edge();
+    const seen = stubDriveFetch();
+    uploaded(set);
+    const who = mcpWho();
+    const file = declared();
+    const refused = [
+      { ...mcpCreate(file), sourceAttachmentId: "stage-1" },
+      { ...mcpCreate(file), sourcePath: "/home/ada/report.docx" },
+      { ...mcpCreate(file), name: "Other.docx" },
+      { ...mcpCreate(file), fileName: undefined },
+      mcpCreate(file, { fileId: DRIVE_TARGET.id }),
+      mcpReplace(declared(), { convertTo: "document" }),
+      { ...mcpCreate(file), fileName: " report.docx" },
+    ];
+    for (const item of refused) {
+      const answer = await set.host.mcpCall(
+        NAME,
+        { items: [item] },
+        who.caller,
+      );
+      expect(answer, JSON.stringify(item)).toMatchObject({
+        ok: false,
+        code: "invalid_params",
+      });
+    }
+    // The classify refusals answer the host's fixed text.
+    expect(
+      await set.host.mcpCall(
+        NAME,
+        { items: [mcpCreate(file, { fileId: DRIVE_TARGET.id })] },
+        who.caller,
+      ),
+    ).toEqual({
+      ok: false,
+      code: "invalid_params",
+      message: UPLOAD_ITEM_INVALID,
+    });
+    expect(who.reads()).toBe(0);
+    expect(seen).toEqual([]);
+    // Nothing was claimed: the upload still runs.
+    const answer = await set.host.mcpCall(
+      NAME,
+      { items: [mcpCreate(file)] },
+      who.caller,
+    );
+    who.settle();
+    expect(answer).toMatchObject({ ok: true });
+  });
+
+  test.each([
+    ["fileName", { fileName: "other.docx" }],
+    ["size", { size: MCP_SOURCE.byteLength + 1 }],
+    ["sha256", { sha256: "0".repeat(64) }],
+  ])(
+    "a %s that differs from begin's discards the upload with nothing read or sent",
+    async (_field, change) => {
+      const set = edge();
+      const seen = stubDriveFetch();
+      uploaded(set);
+      const who = mcpWho();
+      const answer = await set.host.mcpCall(
+        NAME,
+        { items: [{ ...mcpCreate(), ...change }] },
+        who.caller,
+      );
+      who.settle();
+      expect(answer).toEqual({
+        ok: false,
+        code: "invalid_params",
+        message: TRANSFER_MISMATCH,
+      });
+      // Discarded: the matching call now finds nothing.
+      expect(
+        await set.host.mcpCall(NAME, { items: [mcpCreate()] }, who.caller),
+      ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_UNKNOWN });
+      who.settle();
+      expect(who.reads()).toBe(0);
+      expect(seen).toEqual([]);
+    },
+  );
+
+  test("unknown, foreign, receiving and attached refs are refused, touching nothing", async () => {
+    const set = edge();
+    const seen = stubDriveFetch();
+    const who = mcpWho();
+    // Unknown.
+    expect(
+      await set.host.mcpCall(NAME, { items: [mcpCreate()] }, who.caller),
+    ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_UNKNOWN });
+    // Foreign: another user's upload stays the owner's.
+    uploaded(set);
+    const stranger = mcpWho(driveView(), {
+      userId: "user-mcp-2",
+      binding: { path: "relay", clientId: "client-mcp-2" },
+    });
+    expect(
+      await set.host.mcpCall(NAME, { items: [mcpCreate()] }, stranger.caller),
+    ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_UNKNOWN });
+    stranger.settle();
+    expect(stranger.reads()).toBe(0);
+    // Attached: claimed by a call still running.
+    let release: () => void = () => {};
+    core.plan = () =>
+      new Promise<never>((_resolve, reject) => {
+        release = () => reject(new DriveUploadRefusal("input", "fixture"));
+      });
+    const running = set.host.mcpCall(
+      NAME,
+      { items: [mcpCreate()] },
+      who.caller,
+    );
+    await vi.waitFor(() => expect(who.reads()).toBe(1));
+    expect(
+      await set.host.mcpCall(NAME, { items: [mcpCreate()] }, mcpWho().caller),
+    ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_UNKNOWN });
+    release();
+    expect(await running).toEqual({
+      ok: false,
+      code: "tool_error",
+      message: `${DRIVE_UPLOAD_EDGE_TEXT.input} ${DRIVE_UPLOAD_USED_UP}`,
+    });
+    who.settle();
+    core.plan = undefined;
+    // Receiving: refused untouched; once finished, the same claim runs.
+    const late = edge();
+    const stream = uploaded(late, declared(), { receiving: true });
+    const lateWho = mcpWho();
+    expect(
+      await late.host.mcpCall(NAME, { items: [mcpCreate()] }, lateWho.caller),
+    ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_RECEIVING });
+    expect(lateWho.reads()).toBe(0);
+    expect(driveWrites(seen)).toEqual([]);
+    stream.finish();
+    const answer = await late.host.mcpCall(
+      NAME,
+      { items: [mcpCreate()] },
+      lateWho.caller,
+    );
+    lateWho.settle();
+    expect(answer).toMatchObject({ ok: true });
+  });
+
+  test('a create converts report.docx into the Google Doc "report" and echoes what fileName meant', async () => {
+    const set = edge();
+    const { seen, types } = typesSeen();
+    const file = declared();
+    uploaded(set, file);
+    const who = mcpWho();
+    const answer = await set.host.mcpCall(
+      NAME,
+      {
+        items: [
+          mcpCreate(file, { parentId: DRIVE_FOLDER.id, convertTo: "document" }),
+        ],
+      },
+      who.caller,
+    );
+    who.settle();
+    assert.ok(answer.ok, JSON.stringify(answer));
+    const writes = driveWrites(seen);
+    expect(writes.map((request) => request.method)).toEqual(["POST", "PUT"]);
+    expect(JSON.parse(writes[0]!.body!)).toEqual({
+      name: "report",
+      parents: [DRIVE_FOLDER.id],
+      mimeType: "application/vnd.google-apps.document",
+    });
+    expect(types).toEqual([DOCX]);
+    expect(writes[1]!.bytes).toEqual(Buffer.from(MCP_SOURCE));
+    expect(writes[1]!.authorization).toBeNull();
+    expect(JSON.parse(textOf(answer))).toEqual({
+      status: "uploaded",
+      operation: "create",
+      file: {
+        id: NEW_FILE_ID,
+        name: "report",
+        mimeType: "application/vnd.google-apps.document",
+        webViewLink: NEW_FILE_LINK,
+      },
+      source: { fileName: file.fileName, size: file.size, sha256: file.sha256 },
+      note: DRIVE_UPLOAD_NOTE.converted,
+    });
+    for (const secret of [DRIVE_TOKEN, DRIVE_SESSION_ID])
+      expect(JSON.stringify(answer)).not.toContain(secret);
+    // Used: the ref is gone.
+    expect(
+      await set.host.mcpCall(NAME, { items: [mcpCreate(file)] }, who.caller),
+    ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_UNKNOWN });
+  });
+
+  test("a create without convertTo keeps fileName whole in My Drive's root", async () => {
+    const set = edge();
+    const seen = stubDriveFetch();
+    const file = declared("report.docx");
+    uploaded(set, file);
+    const who = mcpWho();
+    const answer = await set.host.mcpCall(
+      NAME,
+      { items: [mcpCreate(file)] },
+      who.caller,
+    );
+    who.settle();
+    assert.ok(answer.ok, JSON.stringify(answer));
+    expect(JSON.parse(driveWrites(seen)[0]!.body!)).toEqual({
+      name: "report.docx",
+      parents: ["root-ABC"],
+    });
+    expect(JSON.parse(textOf(answer))).toMatchObject({
+      operation: "create",
+      file: { name: "report.docx" },
+      note: DRIVE_UPLOAD_NOTE.create,
+    });
+  });
+
+  test("a replace never renames: empty initiation metadata, the target keeps its name", async () => {
+    const set = edge();
+    const seen = stubDriveFetch();
+    const file = declared("new.pdf");
+    uploaded(set, file);
+    const who = mcpWho();
+    const answer = await set.host.mcpCall(
+      NAME,
+      { items: [mcpReplace(file)] },
+      who.caller,
+    );
+    who.settle();
+    assert.ok(answer.ok, JSON.stringify(answer));
+    const writes = driveWrites(seen);
+    expect(writes.map((request) => request.method)).toEqual(["PATCH", "PUT"]);
+    expect(writes[0]!.url).toContain(`/files/${DRIVE_TARGET.id}?`);
+    expect(JSON.parse(writes[0]!.body!)).toEqual({});
+    expect(JSON.stringify(writes)).not.toContain("new.pdf");
+    expect(JSON.parse(textOf(answer))).toEqual({
+      status: "uploaded",
+      operation: "replace",
+      file: {
+        id: DRIVE_TARGET.id,
+        name: DRIVE_TARGET.name,
+        mimeType: DRIVE_TARGET.mimeType,
+        webViewLink: DRIVE_TARGET.webViewLink,
+      },
+      source: { fileName: "new.pdf", size: file.size, sha256: file.sha256 },
+      note: DRIVE_UPLOAD_NOTE.replace,
+    });
+  });
+
+  test.each([
+    ["notes.md", "text/x-fixture", "text/markdown"],
+    ["blob.zz9", "application/x-fixture", "application/x-fixture"],
+    ["blob.zz9", "not a type", "application/octet-stream"],
+    ["blob.zz9", undefined, "application/octet-stream"],
+  ])(
+    "%s with hint %s uploads as %s: the name first, the hint only as a fallback",
+    async (fileName, hint, expected) => {
+      const set = edge();
+      const { types } = typesSeen();
+      const file = declared(fileName, MCP_SOURCE, hint);
+      uploaded(set, file);
+      const who = mcpWho();
+      const answer = await set.host.mcpCall(
+        NAME,
+        { items: [mcpCreate(file)] },
+        who.caller,
+      );
+      who.settle();
+      expect(answer).toMatchObject({ ok: true });
+      expect(types).toEqual([expected]);
+    },
+  );
+
+  test("a refusal after the claim says the upload was used up; the ref is refused after", async () => {
+    const invalidView =
+      "The stored Google credential is invalid; connect Google again on the gateway's page.";
+    const cases: [object, object, string][] = [
+      [
+        driveView({
+          scope: "openid https://www.googleapis.com/auth/drive.readonly",
+        }),
+        mcpCreate(),
+        `${SCOPE_TEXT} ${DRIVE_UPLOAD_USED_UP}`,
+      ],
+      [
+        // The view's own decoder refuses it, after the claim too.
+        driveView({ subject: "not a subject!" }),
+        mcpCreate(),
+        `${invalidView} ${DRIVE_UPLOAD_USED_UP}`,
+      ],
+      [
+        driveView(),
+        mcpCreate(declared("notes.bin"), { convertTo: "document" }),
+        `${DRIVE_UPLOAD_EDGE_TEXT.conversion} ${DRIVE_UPLOAD_USED_UP}`,
+      ],
+      [
+        driveView(),
+        mcpReplace(declared(), { fileId: "missingFile9" }),
+        `${DRIVE_UPLOAD_EDGE_TEXT["target-unusable"]} ${DRIVE_UPLOAD_USED_UP}`,
+      ],
+    ];
+    for (const [view, item, message] of cases) {
+      const set = edge();
+      const seen = stubDriveFetch();
+      const typed = item as { fileName: string };
+      uploaded(set, declared(typed.fileName));
+      const who = mcpWho(view);
+      const answer = await set.host.mcpCall(
+        NAME,
+        { items: [item] },
+        who.caller,
+      );
+      who.settle();
+      expect(answer, message).toEqual({
+        ok: false,
+        code: "tool_error",
+        message,
+      });
+      expect(driveWrites(seen)).toEqual([]);
+      expectFixed(answer);
+      expect(
+        await set.host.mcpCall(NAME, { items: [item] }, mcpWho().caller),
+      ).toEqual({ ok: false, code: "tool_error", message: TRANSFER_UNKNOWN });
+    }
+  });
+
+  test("a failure after the PUT left says only that the file may be there", async () => {
+    const set = edge();
+    const seen = stubDriveFetch((entry) =>
+      entry.method === "PUT" ? driveJson({ error: {} }, 500) : undefined,
+    );
+    uploaded(set);
+    const who = mcpWho();
+    const answer = await set.host.mcpCall(
+      NAME,
+      { items: [mcpCreate()] },
+      who.caller,
+    );
+    who.settle();
+    expect(answer).toEqual({
+      ok: false,
+      code: "tool_error",
+      message: DRIVE_UPLOAD_EDGE_TEXT.unconfirmed,
+    });
+    expect(driveWrites(seen).map((request) => request.method)).toEqual([
+      "POST",
+      "PUT",
+    ]);
+  });
+
+  test("execute without a claimed upload refuses before the credential", async () => {
+    let reads = 0;
+    await expect(
+      googleDriveUpload.execute(
+        { items: [mcpCreate()] },
+        {
+          signal: new AbortController().signal,
+          deadlineAt: Date.now() + WRITE_DEADLINE_MS,
+          credential: () => {
+            reads += 1;
+            return Promise.resolve(driveView() as never);
+          },
+        },
+      ),
+    ).rejects.toThrow(MCP_UNAVAILABLE);
+    expect(reads).toBe(0);
   });
 });
