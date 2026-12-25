@@ -1,6 +1,6 @@
 /**
  * Handling a background fact survives NEW processes without replaying it.
- * Each phase is a separate Node process on one database, wired the way
+ * Each phase is a separate process on one database, wired the way
  * `index.ts` wires delivery, with only the provider scripted; nothing but
  * SQLite and the session logs carries anything from one phase to the next.
  *   pnpm --filter @assistant/server test src/backgroundHandlingRestart.test.ts
@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, test } from "vitest";
+import { serverSourceArgs, serverSourceEnv } from "./test/serverSourceChild.ts";
 
 const root = mkdtempSync(join(tmpdir(), "background-handling-restart-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -226,12 +227,12 @@ const script = `
 async function runPhase(phase: string): Promise<Record<string, any>> {
   const { stdout } = await promisify(execFile)(
     process.execPath,
-    ["--import", tsx, "--input-type=module", "-e", script, phase],
+    serverSourceArgs(tsx, "--input-type=module", "-e", script, phase),
     {
       cwd: sandbox.cwd,
       // An explicit environment, not the developer's: nothing inherited can
       // point a phase at real data, config, credentials or a Git identity.
-      env: {
+      env: serverSourceEnv({
         PATH: process.env.PATH ?? "",
         ...(process.env.NODE_COMPILE_CACHE
           ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE }
@@ -244,7 +245,7 @@ async function runPhase(phase: string): Promise<Record<string, any>> {
         XDG_CACHE_HOME: sandbox.cache,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: sandbox.gitconfig,
-      },
+      }),
       timeout: 90_000,
     },
   );

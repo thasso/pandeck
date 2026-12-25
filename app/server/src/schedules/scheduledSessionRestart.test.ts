@@ -2,7 +2,7 @@
  * AC18 A: a new-session occurrence killed at each point of its start never
  * sends its opening twice, never re-runs initialization, never reopens or
  * re-creates its session, and settles as `docs/schedules.md` "New sessions"
- * says. Each phase is a SEPARATE Node process
+ * says. Each phase is a separate process
  * (`test/scheduledSessionRestartChild.ts`) on one disposable data directory
  * per scenario, so only SQLite and the files under `DATA_DIR` carry facts
  * from one phase to the next. Every scenario ends with a `verify` process
@@ -26,6 +26,10 @@ import {
   type FakeCompatEndpoint,
 } from "../test/gatewayFixtures.ts";
 import type { RestartPhaseResult } from "../test/scheduledSessionRestartChild.ts";
+import {
+  serverSourceArgs,
+  serverSourceEnv,
+} from "../test/serverSourceChild.ts";
 
 const root = mkdtempSync(join(tmpdir(), "scheduled-session-restart-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -146,9 +150,9 @@ function runPhase(
   crashAt = "",
   killWhen?: (marks: string[]) => boolean,
 ): Promise<PhaseRun> {
-  const child = spawn(process.execPath, ["--import", "tsx", CHILD], {
+  const child = spawn(process.execPath, serverSourceArgs("tsx", CHILD), {
     cwd: SERVER_DIR,
-    env: {
+    env: serverSourceEnv({
       PATH: process.env.PATH ?? "",
       HOME: join(root, "home"),
       TMPDIR: join(root, "tmp"),
@@ -158,7 +162,7 @@ function runPhase(
       HARNESS: w.harness,
       CRASH_AT: crashAt,
       ENDPOINT: w.endpoint.baseUrl,
-    },
+    }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   live.add(child);

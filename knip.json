@@ -27,6 +27,7 @@
         "src/gateway/processFixture.ts",
         "vitest.bun.config.ts",
         "src/test/bunSuite/runner.ts",
+        "src/test/serverSourceSqlitePreload.ts",
         "src/test/bunSuite/fixtures/*.fixture.ts",
         "src/test/bunSuite/fixtures/setupFile.ts",
         "src/test/bunSuite/fixtures/vitest.config.ts",

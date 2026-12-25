@@ -13,6 +13,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import {
+  backgroundRestartSourceEnv,
+  serverSourceArgs,
+} from "./test/serverSourceChild.ts";
 import { afterAll, test } from "vitest";
 
 const dataDir = mkdtempSync(join(tmpdir(), "background-server-task-restart-"));
@@ -158,10 +162,13 @@ const script = `
 async function runPhase(phase: string): Promise<Record<string, any>> {
   const { stdout } = await promisify(execFile)(
     process.execPath,
-    ["--import", "tsx", "--input-type=module", "-e", script, phase],
+    serverSourceArgs("tsx", "--input-type=module", "-e", script, phase),
     {
       // `src/test/setup.ts` already pointed ASSISTANT_CONFIG at its fixture.
-      env: { ...process.env, DATA_DIR: dataDir, ASSISTANT_CWD: dataDir },
+      env: backgroundRestartSourceEnv({
+        DATA_DIR: dataDir,
+        ASSISTANT_CWD: dataDir,
+      }),
       timeout: 60_000,
     },
   );

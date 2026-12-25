@@ -1,6 +1,6 @@
 /**
  * A frozen-deadline fact is owed from the instant its terminal row COMMITS. Each
- * crash phase below is a separate Node process on one temporary database that
+ * crash phase below is a separate process on one temporary database that
  * dies inside the store's post-commit state-change notifier — after the
  * terminal row is durable and before `terminalize` returns to the supervisor,
  * so before the delivery queue ever sees the fact. Boot must still deliver it.
@@ -15,6 +15,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, test } from "vitest";
+import {
+  backgroundRestartSourceEnv,
+  serverSourceArgs,
+} from "./test/serverSourceChild.ts";
 
 const root = mkdtempSync(join(tmpdir(), "background-deadline-crash-"));
 const dataDir = join(root, "data");
@@ -159,15 +163,14 @@ async function run(
   try {
     ({ stdout } = await promisify(execFile)(
       process.execPath,
-      ["--import", "tsx", "--input-type=module", "-e", script, ...args],
+      serverSourceArgs("tsx", "--input-type=module", "-e", script, ...args),
       {
         // `src/test/setup.ts` already pointed ASSISTANT_CONFIG at its fixture.
-        env: {
-          ...process.env,
+        env: backgroundRestartSourceEnv({
           DATA_DIR: dataDir,
           ASSISTANT_CWD: root,
           HOME: home,
-        },
+        }),
         timeout: 60_000,
       },
     ));
