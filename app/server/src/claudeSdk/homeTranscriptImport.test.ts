@@ -29,7 +29,6 @@ import {
   cpSync,
 } from "node:fs";
 import fsp from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test, vi } from "vitest";
@@ -46,6 +45,32 @@ import {
   DEFAULT_CLAUDE_PROFILE_ID,
 } from "../credentialProfiles.ts";
 import { sessionStore } from "../db/sessionStore.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  // Only this test's module graph sees the mutable copy. Getters keep source
+  // named imports live, including an actually absent statfs, on both runtimes.
+  const overrides = { ...actual };
+  return {
+    ...actual,
+    default: overrides,
+    get lstat() {
+      return overrides.lstat;
+    },
+    get open() {
+      return overrides.open;
+    },
+    get readdir() {
+      return overrides.readdir;
+    },
+    get rename() {
+      return overrides.rename;
+    },
+    get statfs() {
+      return overrides.statfs;
+    },
+  };
+});
 
 const NOW = Date.parse("2026-11-06T10:00:00Z");
 const ASIDE = "projects.before-home-import-20261106T100000Z";
@@ -421,7 +446,6 @@ test("a fresh install (no Default Claude) skips the boot import: home untouched,
   process.env.HOME = fx.home;
   const readdir = vi.spyOn(fsp, "readdir");
   const lstat = vi.spyOn(fsp, "lstat");
-  syncBuiltinESMExports();
   try {
     const before = homeSnapshot(fx.home);
     // The boot's own entrypoint, with the app's paths.
@@ -450,7 +474,6 @@ test("a fresh install (no Default Claude) skips the boot import: home untouched,
   } finally {
     readdir.mockRestore();
     lstat.mockRestore();
-    syncBuiltinESMExports();
     process.env.HOME = previousHome;
     sessionStore.markDeleted("imp-fresh-unbound");
   }
@@ -787,7 +810,6 @@ test("AC10(0): nothing selected on a first run (a fresh install): done without r
   writeFileSync(fx.S, "file");
   const lstat = vi.spyOn(fsp, "lstat");
   const readdir = vi.spyOn(fsp, "readdir");
-  syncBuiltinESMExports();
   try {
     const result = await run(fx, { providerSessionIds: () => [] });
     assert.deepEqual(result, {
@@ -816,7 +838,6 @@ test("AC10(0): nothing selected on a first run (a fresh install): done without r
     });
   } finally {
     vi.restoreAllMocks();
-    syncBuiltinESMExports();
   }
 });
 
@@ -1241,12 +1262,10 @@ async function withNativeStatfs<T>(
 ): Promise<T> {
   const original = fsp.statfs;
   (fsp as { statfs: typeof fsp.statfs | undefined }).statfs = fake;
-  syncBuiltinESMExports();
   try {
     return await body();
   } finally {
     fsp.statfs = original;
-    syncBuiltinESMExports();
   }
 }
 
@@ -1534,6 +1553,8 @@ interface FsFaults {
   rename?: (from: string, to: string) => boolean;
   /** Fail the fsync of a handle opened on `path` when this says so. */
   sync?: (path: string) => boolean;
+  /** Witness the failure itself, not just the preceding open or path check. */
+  onFailure?: () => void;
 }
 
 /**
@@ -1547,7 +1568,10 @@ async function withFsFaults<T>(
 ): Promise<T> {
   const original = { rename: fsp.rename, open: fsp.open };
   fsp.rename = (async (...args: Parameters<typeof fsp.rename>) => {
-    if (faults.rename?.(String(args[0]), String(args[1]))) throw eio("rename");
+    if (faults.rename?.(String(args[0]), String(args[1]))) {
+      faults.onFailure?.();
+      throw eio("rename");
+    }
     return original.rename(...args);
   }) as typeof fsp.rename;
   fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
@@ -1555,17 +1579,16 @@ async function withFsFaults<T>(
     const handle = await original.open(...args);
     if (faults.sync?.(String(args[0])))
       handle.sync = async () => {
+        faults.onFailure?.();
         throw Object.assign(eio("fsync"), { code: faults.syncError ?? "EIO" });
       };
     return handle;
   }) as typeof fsp.open;
-  syncBuiltinESMExports();
   try {
     return await body();
   } finally {
     fsp.rename = original.rename;
     fsp.open = original.open;
-    syncBuiltinESMExports();
   }
 }
 
@@ -1664,18 +1687,20 @@ for (const seeded of [true, false])
       const old = seeded ? digest(fx.D) : undefined;
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
       const readdir = vi.spyOn(fsp, "readdir");
-      syncBuiltinESMExports();
       let result: HomeTranscriptImportResult;
       let sourceListed: boolean;
+      const onFailure = vi.fn();
       try {
-        result = await withFsFaults(faults(fx), () => run(fx));
+        result = await withFsFaults({ ...faults(fx), onFailure }, () =>
+          run(fx),
+        );
         sourceListed = readdir.mock.calls.some(([path]) =>
           String(path).startsWith(fx.S),
         );
       } finally {
         readdir.mockRestore();
-        syncBuiltinESMExports();
       }
+      assert.ok(onFailure.mock.calls.length > 0, "the named FS fault fired");
       assert.deepEqual(result, {
         outcome: "refused",
         operation,
