@@ -756,7 +756,7 @@ test("a connect longer than the integration bound but shorter than the connect b
   const session = await signIn(port);
   const { state, pending } = await started(port, session);
   const bounds: number[] = [];
-  const prototype = await httpsRequestSocketPrototype();
+  const prototype = await httpsRequestSocketPrototype(edgeTls);
   const setTimeout = prototype.setTimeout;
   vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,

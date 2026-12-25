@@ -1,13 +1,19 @@
 import { once } from "node:events";
 import https from "node:https";
 import type { AddressInfo, Socket } from "node:net";
-import { edgeTlsFor } from "../gateway/x509.ts";
+
+interface TlsMaterial {
+  serverKeyPem: string;
+  serverCertPem: string;
+  caCertPem: string;
+}
 
 /** The prototype that owns the actual listening HTTPS request socket. */
-export async function httpsRequestSocketPrototype(): Promise<Socket> {
+export async function httpsRequestSocketPrototype(
+  tls: TlsMaterial,
+): Promise<Socket> {
   // Bun supplies its own setTimeout on this prototype. Spying on net.Socket
   // (or sampling an outbound TLS socket) can miss every watchdog call.
-  const tls = edgeTlsFor(["127.0.0.1"], undefined);
   let prototype: Socket | undefined;
   const server = https.createServer(
     { key: tls.serverKeyPem, cert: tls.serverCertPem },

@@ -630,7 +630,7 @@ test("T4 socket idle: an integration request outlives the idle bound, which is b
   // Every idle bound set on a socket, with when; the test's own client
   // sockets set none.
   const bounds: { socket: net.Socket; ms: number; at: number }[] = [];
-  const prototype = await httpsRequestSocketPrototype();
+  const prototype = await httpsRequestSocketPrototype(edgeTls);
   const setTimeout = prototype.setTimeout;
   vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,

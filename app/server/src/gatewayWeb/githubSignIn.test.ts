@@ -813,7 +813,7 @@ test("a callback that outlasts the page wait redirects with the fixed vault refu
     markEntered();
     return vault;
   };
-  const watchdog = await manualSocketWatchdogs(port, 40_000);
+  const watchdog = await manualSocketWatchdogs(port, edgeTls, 40_000);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const answer = callback(port, { code: FAKE_GITHUB_CODE, state }, [
@@ -1107,7 +1107,7 @@ test("a check runs under the connect bound and gets its answer past the integrat
   });
   const session = await signIn(port);
   const bounds: number[] = [];
-  const prototype = await httpsRequestSocketPrototype();
+  const prototype = await httpsRequestSocketPrototype(edgeTls);
   const setTimeout = prototype.setTimeout;
   vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,

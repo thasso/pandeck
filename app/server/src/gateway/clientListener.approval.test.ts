@@ -48,11 +48,12 @@ import {
   type DevboxProofResult,
 } from "./devboxProof.ts";
 import type { EdgeTools } from "./edgeTools.ts";
+import { edgeTlsFor } from "./x509.ts";
 import { startGateway, type RunningGateway } from "./gateway.ts";
-
 import { httpsRequestSocketPrototype } from "../test/httpsRequestSocketPrototype.ts";
 
 const ORIGIN = "https://gateway.example.test";
+const edgeTls = edgeTlsFor(["127.0.0.1"], undefined);
 let upstreams: FakeUpstreams;
 let clock = Date.now();
 const open: { close(): unknown }[] = [];
@@ -1179,7 +1180,7 @@ test("a proof outlives the idle bound, which is back before the answer: a hangin
   // Every idle bound set on a socket, with when; the test's own client
   // sockets set none.
   const bounds: { socket: net.Socket; ms: number; at: number }[] = [];
-  const prototype = await httpsRequestSocketPrototype();
+  const prototype = await httpsRequestSocketPrototype(edgeTls);
   const setTimeout = prototype.setTimeout;
   vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,

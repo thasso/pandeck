@@ -440,7 +440,7 @@ test.each(["local", "sealed"] as const)(
         headers: { ...MUTATION, cookie: session },
       });
     const refresh = atl.hold("token");
-    const watchdog = await manualSocketWatchdogs(port, 30_000);
+    const watchdog = await manualSocketWatchdogs(port, edgeTls, 30_000);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const reading = status();
@@ -525,10 +525,14 @@ test.each(["local", "sealed"] as const)(
     let releaseExchange = () => {};
     // Only the route's JS deadline lives on the virtual clock. In Bun the
     // native socket wrapper would schedule its watchdog on that clock too.
-    const watchdog = await realSocketWatchdogs(port, [
-      [40_000, 1500],
-      [50_000, 2000],
-    ]);
+    const watchdog = await realSocketWatchdogs(
+      port,
+      [
+        [40_000, 1500],
+        [50_000, 2000],
+      ],
+      edgeTls,
+    );
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const reading = status();

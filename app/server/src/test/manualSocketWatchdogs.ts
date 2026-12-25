@@ -4,11 +4,16 @@ import { httpsRequestSocketPrototype } from "./httpsRequestSocketPrototype.ts";
 import { manualTimers } from "./manualTimers.ts";
 
 /** Put selected server-side socket watchdogs on a clock without faking I/O. */
-export async function manualSocketWatchdogs(port: number, ...bounds: number[]) {
+export async function manualSocketWatchdogs(
+  port: number,
+  tls: { serverKeyPem: string; serverCertPem: string; caCertPem: string },
+  ...bounds: number[]
+) {
   const clock = manualTimers();
   const watchdog = await socketWatchdogs(
     port,
     bounds.map((ms) => [ms, ms]),
+    tls,
     (expire, ms) => {
       const handle = clock.setTimeout(expire, ms);
       return () => clock.clearTimeout(handle);
@@ -21,10 +26,11 @@ export async function manualSocketWatchdogs(port: number, ...bounds: number[]) {
 export function realSocketWatchdogs(
   port: number,
   bounds: readonly (readonly [ms: number, realMs: number])[],
+  tls: { serverKeyPem: string; serverCertPem: string; caCertPem: string },
 ) {
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
-  return socketWatchdogs(port, bounds, (expire, ms) => {
+  return socketWatchdogs(port, bounds, tls, (expire, ms) => {
     const handle = realSetTimeout(expire, ms);
     return () => realClearTimeout(handle);
   });
@@ -33,6 +39,7 @@ export function realSocketWatchdogs(
 async function socketWatchdogs(
   port: number,
   bounds: readonly (readonly [ms: number, delay: number])[],
+  tls: { serverKeyPem: string; serverCertPem: string; caCertPem: string },
   schedule: (expire: () => void, delay: number) => () => void,
 ) {
   const fired: number[] = [];
@@ -44,7 +51,7 @@ async function socketWatchdogs(
     }),
   );
   const pending = new Map<Socket, () => void>();
-  const prototype = await httpsRequestSocketPrototype();
+  const prototype = await httpsRequestSocketPrototype(tls);
   const setTimeout = prototype.setTimeout;
   vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: Socket,
