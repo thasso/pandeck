@@ -1061,6 +1061,7 @@ describe("one read for a group, judged per Watch", () => {
           headers: { "retry-after": "600" },
         });
       }
+      return undefined;
     };
     await next();
     // Saved on page 1's proof; the later pause holds it, and neither the
