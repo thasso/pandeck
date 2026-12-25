@@ -681,7 +681,11 @@ const bigFixture = () => mcpFixture({ maxBytes: BIG, defaultBytes: BIG }, {});
  * A file tool whose bytes only the call holds: the test keeps a WeakRef to
  * their backing buffer and, as the control, one retained 1-byte view.
  */
-function ownedFixture(size: number, retain = false) {
+function ownedFixture(
+  size: number,
+  retain = false,
+  retainResult?: (result: FileResult) => void,
+) {
   const owned: { target?: WeakRef<ArrayBufferLike>; view?: Uint8Array } = {};
   const tool = mcpFixture(
     { maxBytes: size, defaultBytes: size },
@@ -691,10 +695,12 @@ function ownedFixture(size: number, retain = false) {
         const bytes = new Uint8Array(size).fill(7);
         owned.target = new WeakRef(bytes.buffer);
         if (retain) owned.view = bytes.subarray(7, 8);
-        return new FileResult(
+        const result = new FileResult(
           { status: "downloaded" },
           { name: "f.bin", mimeType: "application/octet-stream", bytes },
         );
+        retainResult?.(result);
+        return result;
       },
     },
   );
@@ -713,6 +719,13 @@ async function collected(
   return false;
 }
 
+async function assertCollected(
+  target: WeakRef<ArrayBufferLike> | undefined,
+  reason?: string,
+): Promise<void> {
+  assert.equal(await collected(target), true, reason);
+}
+
 test("the retention control, first: the forcedGc control passes, and a view retained past a /mcp answer keeps the bytes visible to the oracle", async () => {
   const control = await retentionControl();
   assert.ok(control.retainedVisible, JSON.stringify(control));
@@ -725,6 +738,25 @@ test("the retention control, first: the forcedGc control passes, and a view reta
   await until(() => budget.releases === 1);
   assert.equal(await collected(owned.target), false);
   assert.equal(owned.view?.byteLength, 1);
+
+  // Simulate leaking the result produced by the real tool handler after release.
+  const retained: { result?: FileResult } = {};
+  const leakBudget = countingBudget();
+  const leak = ownedFixture(4 * MiB, false, (result) => {
+    retained.result = result;
+  });
+  const leaking = await serve([leak.tool], leakBudget);
+  const reply = await post(leaking.url, callOf({ id: "bin" }));
+  assert.equal(reply.contentLength, reply.body.length);
+  await until(() => leakBudget.releases === 1);
+  await assert.rejects(assertCollected(leak.owned.target, "retained result"), {
+    code: "ERR_ASSERTION",
+    actual: false,
+    expected: true,
+    message: /^retained result/,
+  });
+  assert.ok(retained.result);
+  assert.equal(leak.owned.target?.deref(), retained.result.file.bytes.buffer);
 });
 
 test("a normal finish: once the permit is released, the bytes are collectable (Y1)", async () => {
@@ -1340,11 +1372,7 @@ test("Task-1714 retention, the control first: after an address expires, after an
     report?.(false);
     assert.equal(budget.releases, 1, "burned at once");
     assert.equal(transfers.addresses, 0);
-    assert.equal(
-      await collected(owned.target),
-      true,
-      "after an unflushed answer",
-    );
+    await assertCollected(owned.target, "after an unflushed answer");
   }
   // Served: the GET's writer exits and its response settles.
   {

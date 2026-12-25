@@ -2,9 +2,10 @@
  * Forced garbage collection for retention tests (Task-1441 P8a, v06 X1).
  * Use Bun's full collector under Bun and expose V8's collector under Node.
  *
- * "After settlement" means two forced collections, each followed by a
- * `setImmediate` turn, never a synchronous check at return. A retention check
- * watches a backing `ArrayBuffer` through a `WeakRef` plus Node's
+ * "After settlement" means two `setImmediate` turns, each forcing collection
+ * inside the callback before resuming the caller. The fresh macrotask stack
+ * avoids JSC conservatively rooting a settled object on the caller's stack.
+ * A retention check watches a backing `ArrayBuffer` through a `WeakRef` plus Node's
  * `arrayBuffers` figure, and a file that asserts retention runs the control
  * (`retentionControl`) first: without a passing control its oracles prove
  * nothing.
@@ -31,11 +32,19 @@ export function forceGc(): void {
   gc();
 }
 
-/** Two forced collections, each followed by a `setImmediate` turn. */
+/** One forced collection in each of two `setImmediate` callbacks. */
 export async function settleGc(): Promise<void> {
   for (let round = 0; round < 2; round += 1) {
-    gc();
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve, reject) => {
+      setImmediate(() => {
+        try {
+          gc();
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
   }
 }
 
