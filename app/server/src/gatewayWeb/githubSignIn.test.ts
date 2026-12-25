@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
-import net from "node:net";
+import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
@@ -37,6 +37,7 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "../test/gatewayUiIssuer.ts";
+import { httpsRequestSocketPrototype } from "../test/httpsRequestSocketPrototype.ts";
 import { manualSocketWatchdogs } from "../test/manualSocketWatchdogs.ts";
 import { FAKE_SLACK_CLIENT, FAKE_SLACK_CODE } from "../test/slackFake.ts";
 import type { GatewayWebAccounts } from "./accounts.ts";
@@ -409,6 +410,7 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   while (open.length) await open.pop()!.close();
 });
@@ -811,7 +813,7 @@ test("a callback that outlasts the page wait redirects with the fixed vault refu
     markEntered();
     return vault;
   };
-  const watchdog = manualSocketWatchdogs(port, 40_000);
+  const watchdog = await manualSocketWatchdogs(port, 40_000);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const answer = callback(port, { code: FAKE_GITHUB_CODE, state }, [
@@ -1105,8 +1107,9 @@ test("a check runs under the connect bound and gets its answer past the integrat
   });
   const session = await signIn(port);
   const bounds: number[] = [];
-  const setTimeout = net.Socket.prototype.setTimeout;
-  vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
+  const prototype = await httpsRequestSocketPrototype();
+  const setTimeout = prototype.setTimeout;
+  vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,
     ms: number,
     ...rest: unknown[]

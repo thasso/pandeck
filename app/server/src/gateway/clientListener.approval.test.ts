@@ -18,7 +18,7 @@ import {
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import type http from "node:http";
 import https from "node:https";
-import net from "node:net";
+import type net from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
@@ -49,6 +49,8 @@ import {
 } from "./devboxProof.ts";
 import type { EdgeTools } from "./edgeTools.ts";
 import { startGateway, type RunningGateway } from "./gateway.ts";
+
+import { httpsRequestSocketPrototype } from "../test/httpsRequestSocketPrototype.ts";
 
 const ORIGIN = "https://gateway.example.test";
 let upstreams: FakeUpstreams;
@@ -1177,8 +1179,9 @@ test("a proof outlives the idle bound, which is back before the answer: a hangin
   // Every idle bound set on a socket, with when; the test's own client
   // sockets set none.
   const bounds: { socket: net.Socket; ms: number; at: number }[] = [];
-  const setTimeout = net.Socket.prototype.setTimeout;
-  vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
+  const prototype = await httpsRequestSocketPrototype();
+  const setTimeout = prototype.setTimeout;
+  vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,
     ms: number,
     ...rest: unknown[]

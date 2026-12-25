@@ -23,7 +23,7 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, test, vi } from "vitest";
 import { seedLegacyDefaultAccounts } from "./test/legacyDefaultAccounts.ts";
 
 const home = mkdtempSync(join(tmpdir(), "gateway-link-home-"));
@@ -98,11 +98,16 @@ const seen: {
   account: string | undefined;
 }[] = [];
 let ca: string;
+let leaf: ReturnType<typeof issueLeafCertificate>;
 
 beforeAll(async () => {
   const pair = await loadOrCreateCa();
   ca = pair.certPem;
-  const leaf = issueLeafCertificate(pair, "chatgpt.com");
+  leaf = issueLeafCertificate(pair, "chatgpt.com");
+});
+
+// Bun's closeAllConnections also stops the listener. Give each test its own.
+beforeEach(async () => {
   upstream = https.createServer(
     { key: leaf.keyPem, cert: leaf.certPem },
     (req, res) => {
@@ -132,13 +137,15 @@ afterEach(async () => {
   while (links.length) await links.pop()!.close();
   for (const dir of scratch.splice(0))
     rmSync(dir, { recursive: true, force: true });
-  upstream.closeAllConnections();
+  await new Promise<void>((resolve) => {
+    upstream.close(() => resolve());
+    upstream.closeAllConnections();
+  });
   seen.length = 0;
   lines = [];
 });
 
-afterAll(async () => {
-  await new Promise<void>((resolve) => upstream.close(() => resolve()));
+afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 

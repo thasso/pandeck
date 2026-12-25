@@ -22,7 +22,6 @@ import {
 } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -59,7 +58,10 @@ import {
   startFakeIssuer,
   type FakeIssuer,
 } from "./test/gatewayUiIssuer.ts";
-import { manualSocketWatchdogs } from "./test/manualSocketWatchdogs.ts";
+import {
+  manualSocketWatchdogs,
+  realSocketWatchdogs,
+} from "./test/manualSocketWatchdogs.ts";
 
 const EDGE_ISSUER = "https://issuer.test";
 const CALLBACK = `${PUBLIC_ORIGIN}/auth/atlassian/callback`;
@@ -85,6 +87,7 @@ beforeAll(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   while (open.length) await open.pop()!.close();
 });
@@ -437,7 +440,7 @@ test.each(["local", "sealed"] as const)(
         headers: { ...MUTATION, cookie: session },
       });
     const refresh = atl.hold("token");
-    const watchdog = manualSocketWatchdogs(port, 30_000);
+    const watchdog = await manualSocketWatchdogs(port, 30_000);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const reading = status();
@@ -502,7 +505,7 @@ test.each(["local", "sealed"] as const)(
 test.each(["local", "sealed"] as const)(
   "F001: a %s vault outlives the page's status and callback waits",
   async (topology) => {
-    const { atl, status, startConnect, record, seal } =
+    const { atl, port, status, startConnect, record, seal } =
       await startBrowser(topology);
     atl.expiresInS = 60;
     assert.equal(
@@ -520,22 +523,12 @@ test.each(["local", "sealed"] as const)(
     const first = atl.hold("token");
     let releaseRetry = () => {};
     let releaseExchange = () => {};
-    let onCallbackWaiting!: () => void;
-    const callbackWaiting = new Promise<void>((resolve) => {
-      onCallbackWaiting = resolve;
-    });
-    // Drive JS deadlines with a virtual clock. Shorten only the routes' real
-    // socket watchdogs so the old in-process path fails with an actual reset.
-    const setTimeout = net.Socket.prototype.setTimeout;
-    vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
-      this: net.Socket,
-      ms: number,
-      listener?: () => void,
-    ) {
-      if (ms === 50_000) onCallbackWaiting();
-      const realMs = ms === 40_000 ? 1500 : ms === 50_000 ? 2000 : ms;
-      return setTimeout.call(this, realMs, listener) as net.Socket;
-    });
+    // Only the route's JS deadline lives on the virtual clock. In Bun the
+    // native socket wrapper would schedule its watchdog on that clock too.
+    const watchdog = await realSocketWatchdogs(port, [
+      [40_000, 1500],
+      [50_000, 2000],
+    ]);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const reading = status();
@@ -543,7 +536,7 @@ test.each(["local", "sealed"] as const)(
       await first.arrived;
       const returning = reconnect.callback();
       const responses = Promise.allSettled([reading, returning] as const);
-      await callbackWaiting;
+      await watchdog.armed(50_000);
 
       const retry = atl.hold("token");
       releaseRetry = retry.release;

@@ -20,7 +20,7 @@ import { join } from "node:path";
 import type tls from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
-import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { afterEach, beforeAll, beforeEach, test } from "vitest";
 import { DATA_DIR } from "../config.ts";
 import {
   issueLeafCertificate,
@@ -109,23 +109,22 @@ async function fakeUpstream(host: string): Promise<FakeUpstream> {
 
 beforeAll(async () => {
   ca = await loadOrCreateCa();
+});
+
+// Bun's closeAllConnections also stops the listener. Give each test its own.
+beforeEach(async () => {
   anthropic = await fakeUpstream(ANTHROPIC_HOST);
   chatgpt = await fakeUpstream(CHATGPT_HOST);
 });
 
 afterEach(async () => {
   while (running.length) await running.pop()!.close();
-  for (const fake of [anthropic, chatgpt]) {
-    fake.seen = [];
-    fake.handler = okHandler;
-    fake.server.closeAllConnections();
-  }
-  logLines = [];
-});
-
-afterAll(async () => {
   for (const fake of [anthropic, chatgpt])
-    await new Promise<void>((resolve) => fake.server.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      fake.server.close(() => resolve());
+      fake.server.closeAllConnections();
+    });
+  logLines = [];
 });
 
 function upstreamOverride(port: number) {

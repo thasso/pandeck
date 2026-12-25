@@ -13,12 +13,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
-import net from "node:net";
+import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import type { GatewayUiSlack } from "@assistant/shared/gatewayUi";
 import { edgeTlsFor } from "../gateway/x509.ts";
+import { httpsRequestSocketPrototype } from "../test/httpsRequestSocketPrototype.ts";
 import { FAKE_CLIENT, FAKE_CODE } from "../test/atlassianFake.ts";
 import {
   CLIENT_ID,
@@ -213,12 +214,13 @@ function callback(
   query: Record<string, string>,
   cookies: (string | undefined)[],
   provider: Provider = "slack",
+  headers: Record<string, string> = {},
 ): Promise<Answer> {
   const cookie = cookies.filter((c) => c !== undefined).join("; ");
   return request(
     port,
     `/auth/${provider}/callback?${new URLSearchParams(query).toString()}`,
-    cookie === "" ? {} : { headers: { cookie } },
+    { headers: { ...headers, ...(cookie === "" ? {} : { cookie }) } },
   );
 }
 
@@ -754,8 +756,9 @@ test("a connect longer than the integration bound but shorter than the connect b
   const session = await signIn(port);
   const { state, pending } = await started(port, session);
   const bounds: number[] = [];
-  const setTimeout = net.Socket.prototype.setTimeout;
-  vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
+  const prototype = await httpsRequestSocketPrototype();
+  const setTimeout = prototype.setTimeout;
+  vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,
     ms: number,
     ...rest: unknown[]
@@ -764,10 +767,14 @@ test("a connect longer than the integration bound but shorter than the connect b
     return setTimeout.call(this, ms, ...(rest as [])) as net.Socket;
   });
   fake.hold(1_200);
-  const answer = await callback(port, { code: FAKE_SLACK_CODE, state }, [
-    session,
-    pending,
-  ]);
+  // This measures the request watchdog, not the parser's next idle period.
+  const answer = await callback(
+    port,
+    { code: FAKE_SLACK_CODE, state },
+    [session, pending],
+    "slack",
+    { connection: "close" },
+  );
   assert.equal(redirected(answer), "/");
   assert.deepEqual(bounds.slice(-2), [3_000, 300]);
 });

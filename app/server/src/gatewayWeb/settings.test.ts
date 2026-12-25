@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import https from "node:https";
-import net from "node:net";
+import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
@@ -18,6 +18,7 @@ import { DATA_DIR } from "../config.ts";
 import { mcpTokenMatches } from "../gateway/clientRegistry.ts";
 import type { EdgeTools, IntegrationCheck } from "../gateway/edgeTools.ts";
 import { edgeTlsFor } from "../gateway/x509.ts";
+import { httpsRequestSocketPrototype } from "../test/httpsRequestSocketPrototype.ts";
 import { startEdge, type RunningEdge } from "../gatewayEdge.ts";
 import {
   CLIENT_ID,
@@ -629,8 +630,9 @@ test("T4 socket idle: an integration request outlives the idle bound, which is b
   // Every idle bound set on a socket, with when; the test's own client
   // sockets set none.
   const bounds: { socket: net.Socket; ms: number; at: number }[] = [];
-  const setTimeout = net.Socket.prototype.setTimeout;
-  vi.spyOn(net.Socket.prototype, "setTimeout").mockImplementation(function (
+  const prototype = await httpsRequestSocketPrototype();
+  const setTimeout = prototype.setTimeout;
+  vi.spyOn(prototype, "setTimeout").mockImplementation(function (
     this: net.Socket,
     ms: number,
     ...rest: unknown[]
