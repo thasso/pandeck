@@ -850,6 +850,268 @@ describe("one read for a group, judged per Watch", () => {
     expect(matchOf(id)).toBeUndefined();
     expect(watchStore.summary(id)?.state).toBe("expired");
   });
+
+  /**
+   * The two depths, the shallow Watch's only match a retry of run 62, which
+   * it last saw finished: its second attempt fails at position 100 of page 1,
+   * the last place such a retry counts.
+   */
+  async function retryAtTheEdge() {
+    const watches = await twoDepths();
+    github.runs.set(161, finishedRun("success"));
+    github.runs.set(62, finishedRun("failure", 2));
+    return watches;
+  }
+
+  /**
+   * The poller's real 120-second tick deadline, aborted on demand with the
+   * test clock moved to it. Every other timeout stays real; nothing sleeps.
+   */
+  function tickDeadline() {
+    const realTimeout = AbortSignal.timeout;
+    const deadlines: AbortController[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      if (ms !== 120_000) return realTimeout(ms);
+      const deadline = new AbortController();
+      deadlines.push(deadline);
+      return deadline.signal;
+    });
+    const clock = {
+      deadlines,
+      expired: false,
+      expire() {
+        const deadline = deadlines[0];
+        if (!deadline) return;
+        now += 120_000;
+        clock.expired = true;
+        deadline.abort(
+          new DOMException("Test tick budget expired", "TimeoutError"),
+        );
+      },
+    };
+    return clock;
+  }
+
+  it("the tick deadline on page 2 fails only the deep Watch: the shallow one keeps the retry page 1 proved at position 100, delivered once, even after a newer run pushes it out of the window", async () => {
+    const { deep, shallow, deepSession, shallowSession } =
+      await retryAtTheEdge();
+    const deepCursor = structuredClone(cursorOf(deep));
+    const clock = tickDeadline();
+    let checkedAt = 0;
+    github.override = (_path, page) => {
+      if (page === 1) checkedAt = now;
+      if (page === 2) clock.expire();
+    };
+    await next([shallow]);
+    expect(clock.expired).toBe(true);
+    expect(clock.deadlines).toHaveLength(1);
+    // Saved on page 1's proof, before page 2 was asked: once, and woken.
+    expect(matched(shallow)).toEqual([[62, 2, "failure"]]);
+    expect(matchOf(shallow)?.count).toBe(1);
+    expect(row(shallow).progress.failures).toBeUndefined();
+    expect(watchStore.summary(shallow)?.checkError).toBeUndefined();
+    expect(row(shallow).nextCheckAtMs).toBe(
+      checkedAt + GITHUB_WATCH_INTERVAL_MS,
+    );
+    expect(pageNumbers(shallow)).toEqual([...runRange(161, 62).keys()]);
+    expect(history(shallow)).toEqual([
+      {
+        id: matchOf(shallow)!.id,
+        count: 1,
+        matchedAtMs: checkedAt,
+        actionsWorkflow: matchOf(shallow)!.actionsWorkflow,
+        delivery: expect.objectContaining({ state: "delivered" }),
+      },
+    ]);
+    expect(shallowSession.driver.promptTexts).toHaveLength(1);
+    expect(shallowSession.driver.promptTexts[0]).toContain(
+      `{"runNumber":62,"runId":${runIdOf(62)},"attempt":2,"conclusion":"failure",`,
+    );
+    // The deep Watch alone fails: its checkpoint kept, backed off.
+    expect(cursorOf(deep)).toEqual(deepCursor);
+    expect(matchOf(deep)).toBeUndefined();
+    expect(row(deep).progress.failures).toBe(1);
+    expect(row(deep).nextCheckAtMs).toBe(now + GITHUB_WATCH_INTERVAL_MS);
+    expect(history(deep)).toEqual([]);
+    expect(deepSession.driver.promptTexts).toEqual([]);
+    // One scan to page 2, then the shallow Watch's delivery proof.
+    expect(github.calls.slice(0, 3)).toEqual(scanReads(1));
+    expect(github.calls.slice(3).sort()).toEqual([runsPage(2), "/user"].sort());
+
+    // A newer run puts run 62 at position 101: the saved match stands, and
+    // nothing counts it again.
+    github.override = undefined;
+    github.runs.set(162, finishedRun("success"));
+    const saved = matchOf(shallow)!.id;
+    await next([shallow, deep]);
+    expect(github.calls).toEqual([...scanReads(2), "/user"]);
+    expect(matchOf(shallow)?.id).toBe(saved);
+    expect(history(shallow)).toHaveLength(1);
+    expect(shallowSession.driver.promptTexts).toHaveLength(1);
+    expect(row(shallow).progress.failures).toBeUndefined();
+    expect(pageNumbers(shallow)).toEqual([...runRange(162, 63).keys()]);
+    expect(matchOf(deep)?.count).toBe(157);
+    expect(row(deep).progress.failures).toBeUndefined();
+    expect(deepSession.driver.promptTexts).toHaveLength(1);
+    for (const x of [deepSession, shallowSession]) expect(x.errors).toEqual([]);
+  });
+
+  it("control: the tick deadline before page 1 is proven commits nothing; both Watches keep their checkpoint and back off", async () => {
+    const { deep, shallow, deepSession, shallowSession } =
+      await retryAtTheEdge();
+    const before = [deep, shallow].map((id) => structuredClone(cursorOf(id)));
+    const clock = tickDeadline();
+    github.override = (_path, page) => {
+      if (page === 1) clock.expire();
+    };
+    await next();
+    expect(clock.expired).toBe(true);
+    expect(github.calls).toEqual(scanReads(1));
+    expect([deep, shallow].map((id) => cursorOf(id))).toEqual(before);
+    for (const id of [deep, shallow]) {
+      expect(matchOf(id)).toBeUndefined();
+      expect(row(id).progress.failures).toBe(1);
+      expect(row(id).nextCheckAtMs).toBe(now + GITHUB_WATCH_INTERVAL_MS);
+      expect(history(id)).toEqual([]);
+    }
+    for (const x of [deepSession, shallowSession])
+      expect(x.driver.promptTexts).toEqual([]);
+  });
+
+  it("control: the shallow Watch paused while page 1 is read, then the tick deadline on page 2: neither Watch advances, and the paused one is left as it is", async () => {
+    const { deep, shallow, shallowSession } = await retryAtTheEdge();
+    const deepCursor = structuredClone(cursorOf(deep));
+    const clock = tickDeadline();
+    let paused: ReturnType<typeof row> | undefined;
+    github.override = (_path, page) => {
+      if (page === 1) {
+        pause(shallow);
+        paused = structuredClone(row(shallow));
+      }
+      if (page === 2) clock.expire();
+    };
+    await next();
+    expect(clock.expired).toBe(true);
+    expect(github.calls).toEqual(scanReads(2));
+    expect(paused?.state).toBe("paused");
+    expect(row(shallow)).toEqual(paused);
+    expect(shallowSession.driver.promptTexts).toEqual([]);
+    expect(cursorOf(deep)).toEqual(deepCursor);
+    expect(matchOf(deep)).toBeUndefined();
+    expect(row(deep).progress.failures).toBe(1);
+  });
+
+  it("control: the caller's cancellation while page 1 is read commits nothing and fails no one", async () => {
+    const { deep, shallow, shallowSession } = await retryAtTheEdge();
+    const before = [deep, shallow].map((id) => structuredClone(row(id)));
+    const caller = new AbortController();
+    github.override = (_path, page) => {
+      if (page === 1) caller.abort();
+    };
+    now += GITHUB_WATCH_INTERVAL_MS;
+    github.calls = [];
+    await makeWatchPoller({ now: () => now }).tick(caller.signal);
+    expect(github.calls).toEqual(scanReads(1));
+    expect([deep, shallow].map((id) => row(id))).toEqual(before);
+    expect(shallowSession.driver.promptTexts).toEqual([]);
+  });
+
+  it("control: the integration disabled while page 1 is read commits neither Watch, whatever page 1 proved", async () => {
+    const { deep, shallow, shallowSession } = await retryAtTheEdge();
+    const before = [deep, shallow].map((id) => structuredClone(cursorOf(id)));
+    github.override = (_path, page) => {
+      if (page === 1) updateGithubSettings({ enabled: false });
+    };
+    await next();
+    updateGithubSettings({ enabled: true });
+    expect(github.calls).toEqual(scanReads(1));
+    expect([deep, shallow].map((id) => cursorOf(id))).toEqual(before);
+    for (const id of [deep, shallow]) {
+      expect(matchOf(id)).toBeUndefined();
+      expect(history(id)).toEqual([]);
+    }
+    expect(shallowSession.driver.promptTexts).toEqual([]);
+  });
+
+  it("the shallow Watch paused after its page-1 commit, then a throttled page 2: its saved match stays owed and untouched through the cooldown, and is delivered once on resume", async () => {
+    const { deep, shallow, shallowSession } = await retryAtTheEdge();
+    const deepCursor = structuredClone(cursorOf(deep));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let served = false;
+    let checkedAt = 0;
+    let paused: ReturnType<typeof row> | undefined;
+    github.override = (path, page) => {
+      // The shallow Watch's delivery proof is answered only after the tick.
+      if (path === "/user" && served)
+        return gate.then(() =>
+          Response.json({ ...github.user, name: WORKFLOW_SENTINEL }),
+        );
+      if (page === 1) {
+        served = true;
+        checkedAt = now;
+      }
+      if (page === 2) {
+        pause(shallow);
+        paused = structuredClone(row(shallow));
+        return new Response("{}", {
+          status: 429,
+          headers: { "retry-after": "600" },
+        });
+      }
+    };
+    await next();
+    // Saved on page 1's proof; the later pause holds it, and neither the
+    // throttle nor a stale snapshot rewrites it.
+    expect(matched(shallow)).toEqual([[62, 2, "failure"]]);
+    expect(paused?.state).toBe("paused");
+    expect(paused?.progress.delivery?.state).toBe("pending");
+    expect(row(shallow)).toEqual(paused);
+    expect(row(shallow).nextCheckAtMs).toBe(
+      checkedAt + GITHUB_WATCH_INTERVAL_MS,
+    );
+    expect(row(shallow).progress.failures).toBeUndefined();
+    expect(JSON.parse(raw(shallow).progress_json)).toHaveProperty(
+      "actionsWorkflowOwed",
+    );
+    expect(cursorOf(deep)).toEqual(deepCursor);
+    expect(matchOf(deep)).toBeUndefined();
+    expect(row(deep).progress.failures).toBe(1);
+    expect(github.calls[0]).toBe("/user");
+    expect(github.calls.filter((call) => call !== "/user")).toEqual(
+      scanReads(2).slice(1),
+    );
+
+    release();
+    await shallowSession.scheduler.wake(shallowSession.id);
+    expect(shallowSession.driver.promptTexts).toEqual([]);
+    expect(owed(shallow)).toBe(true);
+    expect(matched(shallow)).toEqual([[62, 2, "failure"]]);
+    // The shared cooldown holds the next tick.
+    await next();
+    expect(github.calls).toEqual([]);
+
+    // Once it has passed, a resume delivers the saved match once.
+    resetGithubWatchCooldown();
+    await changeWatch(
+      { kind: "setPaused", id: shallow, paused: false },
+      () => true,
+    );
+    await until(() => !owed(shallow));
+    expect(shallowSession.driver.promptTexts).toHaveLength(1);
+    expect(history(shallow)).toEqual([
+      {
+        id: matchOf(shallow)!.id,
+        count: 1,
+        matchedAtMs: checkedAt,
+        actionsWorkflow: matchOf(shallow)!.actionsWorkflow,
+        delivery: expect.objectContaining({ state: "delivered" }),
+      },
+    ]);
+    expect(shallowSession.errors).toEqual([]);
+  });
 });
 
 describe("delivery proves only the account and delivers only the batch it chose", () => {

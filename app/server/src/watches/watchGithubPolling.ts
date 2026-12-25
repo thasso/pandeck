@@ -1328,10 +1328,12 @@ class GithubActionsWorkflowDemandGone extends Error {}
  * and filter: a Watch whose minimum sufficient prefix is proven, or whose
  * own error is, is decided there and never needs a deeper page. The next
  * page is asked, and each of its sends and retries leaves, only while some
- * still wanted Watch is undecided. After the scan, even one a deeper page
- * failed or one stopped because no Watch needed more, every decided Watch
- * commits on the same proof; a failed scan is then thrown to the group's
- * handler, which fails only the Watches it left undecided and unchanged.
+ * still wanted Watch is undecided. A Watch decided on a prefix commits
+ * right there, synchronously while that prefix's proof is current, before
+ * any deeper page is asked: a deeper page's failure, the tick's deadline
+ * included, never takes it back. A failed scan is then thrown to the
+ * group's handler, which fails only the Watches it left undecided and
+ * unchanged.
  */
 async function checkGithubActionsWorkflowRows(
   github: WatchGithubCheck,
@@ -1340,22 +1342,32 @@ async function checkGithubActionsWorkflowRows(
 ): Promise<void> {
   const head = rows[0];
   if (!head) return;
-  const decided = new Map<
-    GithubActionsWorkflowWatchRecord,
-    GithubWorkflowDecision
-  >();
+  const decided = new Set<GithubActionsWorkflowWatchRecord>();
   const undecided = () => {
     const at = now();
     return rows.filter((row) => !decided.has(row) && issueStillWanted(row, at));
   };
   const judge = (scan: WatchGithubWorkflowScan): boolean => {
+    const steps: Array<
+      [GithubActionsWorkflowWatchRecord, GithubWorkflowDecision]
+    > = [];
     for (const row of undecided()) {
       const step = advanceGithubWorkflowCursor(
         row.progress.cursor.actionsWorkflow,
         scan.prefix,
         row.definition.source.event,
       );
-      if (step.kind !== "more") decided.set(row, step);
+      if (step.kind !== "more") steps.push([row, step]);
+    }
+    if (steps.length > 0) {
+      // Synchronous from here to every save this prefix decided.
+      github.assertCurrent();
+      const at = now();
+      for (const [row, step] of steps) {
+        decided.add(row);
+        if (issueStillWanted(row, at))
+          saveGithubActionsWorkflowCheck(row, step, at);
+      }
     }
     return undecided().length > 0;
   };
@@ -1375,14 +1387,6 @@ async function checkGithubActionsWorkflowRows(
   } catch (error) {
     if (!(error instanceof GithubActionsWorkflowDemandGone))
       failure = { error };
-  }
-  if (decided.size > 0) {
-    // Synchronous from here to every save of the group.
-    github.assertCurrent();
-    const at = now();
-    for (const [row, step] of decided)
-      if (issueStillWanted(row, at))
-        saveGithubActionsWorkflowCheck(row, step, at);
   }
   if (failure) throw failure.error;
 }
