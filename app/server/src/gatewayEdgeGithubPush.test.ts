@@ -52,7 +52,7 @@ import { setImmediate as immediate } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
-import { gitPushRefusal } from "./gateway/gitPush.ts";
+import { GIT_PUSH_SHOWN_PATHS, gitPushRefusal } from "./gateway/gitPush.ts";
 import type {
   GitPushEvent,
   GitPushLimits,
@@ -283,7 +283,10 @@ function parseMessages(raw: Buffer, responses: boolean): Message[] {
  */
 async function startHop(
   target: number,
-  options: { holdClientEnd?: boolean } = {},
+  options: {
+    holdClientEnd?: boolean;
+    shapeUpload?: (relay: net.Socket) => Transform;
+  } = {},
 ) {
   const exchanges: {
     up: Buffer[];
@@ -330,6 +333,8 @@ async function startHop(
         },
       });
       client.pipe(tail).pipe(relay, { end: false });
+    } else if (options.shapeUpload) {
+      client.pipe(options.shapeUpload(relay)).pipe(relay);
     } else client.pipe(relay);
     relay.pipe(client);
     client.on("error", () => {
@@ -379,6 +384,7 @@ async function setUp(
   options: {
     limits?: Partial<GitPushLimits>;
     timers?: GitPushTimers;
+    onPushEvent?: (event: GitPushEvent) => void;
     /** The page's `githubPersonalTokens` switch (Task-1567 V4). */
     personalTokens?: boolean;
     /** No GitHub App on either the page or the vault (Task-1612 V3). */
@@ -526,7 +532,10 @@ async function setUp(
         ? {}
         : { githubApiEndpoint: fake.endpoint }),
       ...(options.limits ? { gitPushLimits: options.limits } : {}),
-      gitPushDebug: (event) => pushEvents.push(event),
+      gitPushDebug: (event) => {
+        pushEvents.push(event);
+        options.onPushEvent?.(event);
+      },
       ...(options.timers ? { gitPushTimers: options.timers } : {}),
     },
   );
@@ -1524,11 +1533,13 @@ function answerEarly(f: Fixture, kind: "chunked" | "close") {
     writtenAt: undefined as number | undefined,
     endedAt: undefined as number | undefined,
     read: 0,
+    request: undefined as http.IncomingMessage | undefined,
   };
   f.fake.early.gitReceivePack = (req) => {
     // The probe POST takes GitHub's ordinary answer.
     if (!/chunked/i.test(String(req.headers["transfer-encoding"] ?? "")))
       return false;
+    stamps.request = req;
     req.on("data", (chunk: Buffer) => {
       stamps.read += chunk.length;
       if (stamps.writtenAt !== undefined || stamps.read < 1024 * 1024) return;
@@ -1544,12 +1555,121 @@ function answerEarly(f: Fixture, kind: "chunked" | "close") {
   return stamps;
 }
 
-test("P13: GitHub's early chunked 403 on a 3 MiB push reaches real git whole within 15 s, byte-identical after the head; no ref", async (ctx) => {
-  if (gitSkip) return ctx.skip(gitSkip);
-  const f = await setUp();
-  const hop = await startHop(f.relay.port);
+/** Hold actual Git payload on the Git side of the relay, before edge ingress. */
+function holdP13Upload() {
+  const prefixBytes = 1.5 * 1024 * 1024;
+  let pending:
+    { sentPayload: number; heldPayload: number; release(): void } | undefined;
+  return {
+    prefixBytes,
+    shape(relay: net.Socket) {
+      let head = Buffer.alloc(0);
+      let stage: Buffer[] = [];
+      let staged = 0;
+      let main: boolean | undefined;
+      return new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          if (main === undefined) {
+            head = Buffer.concat([head, chunk]);
+            const end = head.indexOf("\r\n\r\n");
+            if (end < 0 && head.length <= 16 * 1024) return done();
+            const headers = head.toString("latin1", 0, end);
+            main =
+              end >= 0 &&
+              headers.startsWith(
+                `POST /github-git/${OWNER}/${REPO}.git/git-receive-pack `,
+              ) &&
+              framingOf(headers) === "chunked";
+            const initial = head;
+            head = Buffer.alloc(0);
+            if (!main) return done(null, initial);
+            head = initial.subarray(0, end + 4);
+            this.push(head); // Pass the head before collecting body bytes.
+            chunk = initial.subarray(end + 4);
+          }
+          if (!main) return done(null, chunk);
+          stage.push(chunk);
+          staged += chunk.length;
+          // Have a real tail in hand before sending enough to trip the 1 MiB
+          // trigger. A gate on the next data event could miss the race again.
+          if (staged < prefixBytes + 16 * 1024) return done();
+          const bytes = Buffer.concat(stage, staged);
+          stage = [];
+          main = false;
+          const prefix = bytes.subarray(0, prefixBytes);
+          const held = bytes.subarray(prefixBytes);
+          const payload = (body: Buffer) =>
+            parseMessages(Buffer.concat([head, body]), false)[0]?.body.length ??
+            0;
+          const sentPayload = payload(prefix);
+          const heldPayload = payload(bytes) - sentPayload;
+          head = Buffer.alloc(0);
+          const discard = () => {
+            pending = undefined;
+            done();
+          };
+          pending = {
+            sentPayload,
+            heldPayload,
+            release() {
+              relay.off("close", discard);
+              // Let the real edge handler stop forwarding before the tail arrives.
+              queueMicrotask(() => done(null, held));
+            },
+          };
+          relay.once("close", discard);
+          this.push(prefix);
+        },
+      });
+    },
+    releaseAtHead() {
+      const tail = pending;
+      if (!tail) return;
+      pending = undefined;
+      tail.release();
+      return { sentPayload: tail.sentPayload, heldPayload: tail.heldPayload };
+    },
+  };
+}
+
+const P13_PARTIAL =
+  "P13 origin request must still be incomplete at the edge's 403 head";
+
+async function checkP13(reportComplete = (actual: boolean) => actual) {
+  const upload = holdP13Upload();
+  let early: ReturnType<typeof answerEarly>;
+  let atHead:
+    | {
+        event: GitPushEvent;
+        read: number;
+        sentPayload: number;
+        heldPayload: number;
+        complete: boolean;
+      }
+    | undefined;
+  const f = await setUp({
+    onPushEvent(event) {
+      // The raw edge parser stamps this synchronously after parsing the
+      // upstream's final head, before it stops forwarding the upload.
+      if (
+        event.name !== "upstream-head" ||
+        early?.writtenAt === undefined ||
+        !early.request
+      )
+        return;
+      const bytes = upload.releaseAtHead();
+      if (!bytes) return;
+      atHead = {
+        event,
+        read: early.read,
+        ...bytes,
+        complete: reportComplete(early.request.complete),
+      };
+    },
+  });
+  const hop = await startHop(f.relay.port, { shapeUpload: upload.shape });
   f.configure(hop.port);
-  const early = answerEarly(f, "chunked");
+  early = answerEarly(f, "chunked");
   const clone = await f.clone();
   await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
   const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
@@ -1563,14 +1683,101 @@ test("P13: GitHub's early chunked 403 on a 3 MiB push reaches real git whole wit
   assert.equal(answer.status, 403);
   assert.deepEqual(answer.body, early.body);
   assert.equal(await f.bareRef("refs/heads/t2"), "");
+  assert.ok(atHead, "the edge read the final head with a Git upload tail held");
+  const { event } = atHead;
+  const push = f.pushEvents.filter((one) => one.conn === event.conn);
+  assert.equal(push.find((one) => one.name === "answer")?.status, 403);
+  assert.ok(
+    !push
+      .slice(0, push.indexOf(event))
+      .some((one) => one.name === "request-end"),
+    "the edge did not finish reading the upload before its 403 head",
+  );
+  assert.ok(atHead.heldPayload > 0, "actual payload was held at the hop");
+  assert.ok(atHead.read >= 1024 * 1024, "the origin reached the 1 MiB trigger");
+  assert.ok(
+    atHead.read <= atHead.sentPayload,
+    "held bytes could not reach the origin",
+  );
+  const chunked = hop
+    .requests()
+    .filter((one) => framingOf(one.head) === "chunked");
+  assert.equal(chunked.length, 1, "the hop saw the main Git upload");
+  const main = chunked[0]!;
+  assert.ok(
+    atHead.read < main.body.length,
+    "the origin read strictly less than Git sent",
+  );
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+  const received = receivePacks(f.fake).find(
+    (one) => one.framing === "chunked",
+  );
+  assert.ok(received, "the fake recorded the main chunked push");
+  assert.ok(!atHead.complete, P13_PARTIAL);
   assert.ok(
     !receivePacks(f.fake).some(
       (one) => one.complete && one.framing === "chunked",
     ),
   );
-  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
-    timeout: LINGER_MS + 1_000,
-  });
+  assert.equal(
+    received.rawBodyComplete,
+    false,
+    "the upload was cut on the wire",
+  );
+  assert.ok(
+    (received.bodyBytes?.length ?? 0) >= 1024 * 1024,
+    "the fake read through the early answer trigger",
+  );
+  const length = received.rawBodyLength;
+  assert.ok(
+    length !== undefined && length <= upload.prefixBytes,
+    "no part of the withheld tail reached the origin",
+  );
+  assert.equal(received.rawBodySha256, sha256(main.raw.subarray(0, length)));
+  assert.equal(
+    early.request?.complete,
+    false,
+    "the origin parser marked a cut upload complete",
+  );
+  const { gateway } = f.edge;
+  const user = gateway.clients!.registry.users().find((one) => one.oidc);
+  assert.ok(user);
+  const record = gateway.requests
+    ?.since(user.id, undefined, 0, 500)
+    .records.findLast(
+      (one) =>
+        one.method === "POST" && one.path === GIT_PUSH_SHOWN_PATHS.receivePack,
+    );
+  assert.ok(record, "the edge logged the main receive-pack request");
+  assert.equal(record.status, 403);
+  assert.notEqual(
+    record.outcome,
+    "forwarded",
+    "the edge marked a cut upload forwarded",
+  );
+}
+
+test("P13: GitHub's early chunked 403 on a 3 MiB push reaches real git whole within 15 s, byte-identical after the head; no ref", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  await checkP13();
+}, 60_000);
+
+test("The P13 upload witness rejects a forced complete body at the edge's 403 head", async () => {
+  let actualComplete: boolean | undefined;
+  await assert.rejects(
+    checkP13((complete) => {
+      actualComplete = complete;
+      return true;
+    }),
+    { code: "ERR_ASSERTION", message: P13_PARTIAL },
+  );
+  assert.equal(
+    actualComplete,
+    false,
+    "the real edge callback saw an incomplete request before the control changed it",
+  );
 }, 60_000);
 
 test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no reset, within 15 s; the edge's FIN follows GitHub's EOF; the connection is destroyed by the drain bound, not by git's close", async (ctx) => {
