@@ -258,7 +258,7 @@ function testRig() {
       env,
       stdio: "pipe",
     });
-    track(child);
+    void track(child);
     return child;
   });
   const exec = vi.fn<Exec>(
@@ -295,7 +295,7 @@ function testRig() {
             done();
           });
         });
-        track(child);
+        void track(child);
       }),
   );
 
