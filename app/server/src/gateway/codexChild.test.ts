@@ -1,9 +1,27 @@
 import assert from "node:assert/strict";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, test } from "vitest";
-import { codexChildPort } from "./codexChild.ts";
+import { afterAll, beforeAll, test, vi } from "vitest";
+import { codexChildPort, type CodexChildCommand } from "./codexChild.ts";
+
+let observeSpawn: ((child: ChildProcess) => void) | undefined;
+vi.mock("node:child_process", async (load) => {
+  const actual = await load<typeof import("node:child_process")>();
+  // Observe the named import used by the port on Node and Bun. Keep all
+  // arguments, options and streams intact and return the actual handle.
+  return {
+    ...actual,
+    spawn: new Proxy(actual.spawn, {
+      apply(spawn, receiver, args) {
+        const child = Reflect.apply(spawn, receiver, args) as ChildProcess;
+        observeSpawn?.(child);
+        return child;
+      },
+    }),
+  };
+});
 
 let dir: string;
 const SENTINEL = "PA_CODEX_CHILD_SENTINEL";
@@ -174,20 +192,240 @@ test("a malformed line, a missing line, a non-zero exit or a spawn error fails c
   );
 });
 
-test("a child past the deadline is killed and fails closed", async () => {
-  const pidFile = join(dir, "deadline.pid");
-  const port = codexChildPort(
-    child(
-      "deadline",
-      `import("node:fs").then((fs) => fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)));
+function deadlineChild(name: string) {
+  const pidFile = join(dir, `${name}.pid`);
+  return child(
+    name,
+    `import("node:fs").then((fs) => fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)));
 setInterval(() => {}, 1000);`,
-    ),
-    { deadlineMs: 300 },
   );
-  const answer = port("/x", 1, signal());
-  const pid = await pidOf(pidFile);
-  assert.deepEqual(await answer, { ok: false, kind: "failed", code: "child" });
+}
+
+type LiveSample = { parent: number; identity: string; state: string };
+
+function liveSample(
+  pid: number,
+  script: string | undefined,
+): LiveSample | undefined {
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const [state, ppid] = fields;
+      const identity = fields[19]; // Field 22, kernel start ticks.
+      if (
+        state &&
+        identity &&
+        /^\d+$/.test(identity) &&
+        !/^[XZx]$/.test(state)
+      ) {
+        return { parent: Number(ppid), identity, state };
+      }
+    } else if (script) {
+      // macOS: match the exact, one-use absolute script argument and direct
+      // parent while the same spawned handle has not emitted exit. ps's
+      // second-resolution start time alone cannot distinguish PID reuse.
+      const output = execFileSync(
+        "/bin/ps",
+        ["-ww", "-o", "ppid=,stat=,command=", "-p", String(pid)],
+        {
+          encoding: "utf8",
+          env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      const match = /^\s*(\d+)\s+([A-Z])\S*\s+(.+)$/.exec(output.trimEnd());
+      if (
+        match?.[2] &&
+        !/^[XZ]$/.test(match[2]) &&
+        match[3]?.endsWith(` ${script}`)
+      ) {
+        return { parent: Number(match[1]), identity: script, state: match[2] };
+      }
+    }
+  } catch {
+    // No reliable sample. Never treat missing evidence as a match.
+  }
+  return undefined;
+}
+
+function reaped(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    // Unlike a zombie, a PID that has been reaped no longer exists.
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+type Terminal = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  at: number;
+};
+type KillAttempt = {
+  signal: NodeJS.Signals | number | undefined;
+  sample: LiveSample | undefined;
+  same: boolean;
+  at: number;
+  returned?: boolean;
+};
+type DeadlineWitness = {
+  pid: number;
+  parent: number;
+  spawnedAt: number;
+  initial?: LiveSample;
+  kills: KillAttempt[];
+  exit?: Terminal & { reaped: boolean };
+  close?: Terminal;
+};
+
+async function runDeadline(command: CodexChildCommand, suppressTerm = false) {
+  const began = performance.now();
+  const elapsed = () => performance.now() - began;
+  let witness: DeadlineWitness | undefined;
+  assert.equal(observeSpawn, undefined);
+  observeSpawn = (child) => {
+    const pid = child.pid;
+    if (!pid) return;
+    const observed: DeadlineWitness = {
+      pid,
+      parent: process.pid,
+      spawnedAt: elapsed(),
+      kills: [],
+    };
+    witness = observed;
+    const script =
+      command.file === process.execPath ? command.args[0] : undefined;
+    // The port starts its timer and writes the request synchronously. Do not
+    // block spawn on ps/procfs or wait for anything from the child's JS.
+    queueMicrotask(() => {
+      const initial = liveSample(pid, script);
+      if (!observed.exit && initial) observed.initial = initial;
+    });
+    child.once("exit", (code, signal) => {
+      observed.exit = { code, signal, at: elapsed(), reaped: reaped(pid) };
+    });
+    child.once("close", (code, signal) => {
+      observed.close = { code, signal, at: elapsed() };
+    });
+    const kill = child.kill.bind(child);
+    child.kill = (signal) => {
+      const sample = liveSample(pid, script);
+      const initial = observed.initial;
+      const same =
+        !observed.exit &&
+        !!sample &&
+        !!initial &&
+        sample.parent === process.pid &&
+        sample.parent === initial.parent &&
+        sample.identity === initial.identity;
+      const attempt: KillAttempt = { signal, sample, same, at: elapsed() };
+      observed.kills.push(attempt);
+      if (!same) return false;
+      if (suppressTerm && signal === "SIGTERM") return true;
+      attempt.returned = kill(signal);
+      return attempt.returned;
+    };
+  };
+  const port = codexChildPort(command, { deadlineMs: 300 });
+  let pending: ReturnType<typeof port>;
+  try {
+    pending = port("/x", 1, signal());
+  } finally {
+    observeSpawn = undefined;
+  }
+  const answer = await pending;
+  const answerAt = elapsed();
+  assert.ok(witness, "the port did not expose a real spawn PID");
+  return { witness, answer, answerAt };
+}
+
+type DeadlineRun = Awaited<ReturnType<typeof runDeadline>>;
+
+function assertReapedBeforeAnswer({ witness, answerAt }: DeadlineRun): void {
+  const { exit, close } = witness;
+  assert.ok(exit?.reaped, "the spawned child was not reaped at exit");
+  assert.ok(
+    close && exit.at <= close.at && close.at <= answerAt,
+    "the port answered before child exit and close",
+  );
+  assert.equal(close.code, exit.code);
+  assert.equal(close.signal, exit.signal);
+}
+
+function assertDeadlineTerm(run: DeadlineRun): void {
+  const { kills, exit } = run.witness;
+  const term = kills[0];
+  assert.equal(term?.signal, "SIGTERM", "the deadline never attempted SIGTERM");
+  assert.ok(
+    term?.same,
+    "the spawned process was not the same live child at SIGTERM",
+  );
+  assertReapedBeforeAnswer(run);
+  assert.equal(
+    exit?.signal,
+    "SIGTERM",
+    "the deadline child did not exit from SIGTERM",
+  );
+  assert.equal(exit?.code, null);
+  assert.equal(term.returned, true);
+  assert.equal(kills.length, 1);
+  assert.ok(exit && term.at <= exit.at);
+}
+
+test("a child past the deadline is killed and fails closed", async () => {
+  const run = await runDeadline(deadlineChild("deadline"));
+  console.info("deadline process witness", JSON.stringify(run));
+  assertDeadlineTerm(run);
+  const {
+    answer,
+    witness: { pid },
+  } = run;
+  assert.deepEqual(answer, { ok: false, kind: "failed", code: "child" });
   assert.equal(alive(pid), false);
+});
+
+test("the deadline oracle rejects a real startup exit", async () => {
+  // A native command exits without depending on the runtime's JS startup or
+  // the request callback. An actual exit, not a missing executable, is needed.
+  const run = await runDeadline({ file: "/bin/sh", args: ["-c", "exit 23"] });
+  console.info("startup exit process witness", JSON.stringify(run));
+  assertReapedBeforeAnswer(run);
+  assert.equal(run.witness.exit?.code, 23);
+  assert.equal(run.witness.exit?.signal, null);
+  assert.deepEqual(run.witness.kills, []);
+  assert.deepEqual(run.answer, { ok: false, kind: "failed", code: "child" });
+  assert.equal(alive(run.witness.pid), false);
+  assert.throws(() => assertDeadlineTerm(run), {
+    code: "ERR_ASSERTION",
+    message: /^the deadline never attempted SIGTERM(?:\n|$)/,
+    actual: undefined,
+    expected: "SIGTERM",
+  });
+});
+
+test("the deadline oracle rejects a no-op SIGTERM even after the real grace kills the child", async () => {
+  const run = await runDeadline(deadlineChild("deadline-noop"), true);
+  console.info("no-op TERM process witness", JSON.stringify(run));
+  assertReapedBeforeAnswer(run);
+  assert.deepEqual(
+    run.witness.kills.map((kill) => [kill.signal, kill.same, kill.returned]),
+    [
+      ["SIGTERM", true, undefined],
+      ["SIGKILL", true, true],
+    ],
+  );
+  assert.equal(run.witness.exit?.signal, "SIGKILL");
+  assert.deepEqual(run.answer, { ok: false, kind: "failed", code: "child" });
+  assert.equal(alive(run.witness.pid), false);
+  assert.throws(() => assertDeadlineTerm(run), {
+    code: "ERR_ASSERTION",
+    message: /^the deadline child did not exit from SIGTERM(?:\n|$)/,
+    actual: "SIGKILL",
+    expected: "SIGTERM",
+  });
 });
 
 test("an abort sends SIGTERM, then SIGKILL after the grace, and answers aborted once the child is gone", async () => {
