@@ -439,6 +439,8 @@ interface BrokerState {
   pipeSlots: Set<number>;
   pipeReaders: number;
   pipeUsable: boolean;
+  // Whether the pipe handles are currently referenced; see updateRef.
+  referenced: boolean;
   readiness: Promise<boolean>;
 }
 let broker: BrokerState | undefined;
@@ -471,26 +473,24 @@ function runLocally(entry: Pending): void {
   local()(entry.message);
 }
 
-function setRef(child: ChildProcess, busy: boolean): void {
+function updateRef(state: BrokerState): void {
   // An idle broker must not keep a script or test process alive; a busy one
-  // must, or a pending git call could outlive its own event loop.
-  for (const stream of [child.stdin, child.stdout] as const) {
+  // must, or a pending call could outlive its own event loop. Bun counts
+  // stdout refs, so change them only when moving between idle and busy,
+  // keeping one ref through queuing, in-flight, piped and reader work.
+  const busy = !!(
+    state.pending.size ||
+    state.queued.length ||
+    state.pipes.size ||
+    state.pipeReaders
+  );
+  if (state.referenced === busy) return;
+  state.referenced = busy;
+  for (const stream of [state.child.stdin, state.child.stdout] as const) {
     const handle = stream as unknown as { ref?(): void; unref?(): void };
     if (busy) handle.ref?.();
     else handle.unref?.();
   }
-}
-
-function updateRef(state: BrokerState): void {
-  setRef(
-    state.child,
-    !!(
-      state.pending.size ||
-      state.queued.length ||
-      state.pipes.size ||
-      state.pipeReaders
-    ),
-  );
 }
 
 function startBroker(): BrokerState | undefined {
@@ -514,6 +514,7 @@ function startBroker(): BrokerState | undefined {
   const state: BrokerState = {
     child,
     ready: false,
+    referenced: true, // Spawned pipes start referenced.
     pending: new Map(),
     queued: [],
     pipes: new Map(),
@@ -613,7 +614,7 @@ function startBroker(): BrokerState | undefined {
   child.stdout?.on("error", losePipes);
   child.stdout?.once("end", losePipes);
   child.stdout?.once("close", losePipes);
-  setRef(child, false);
+  updateRef(state);
   return state;
 }
 
@@ -815,7 +816,7 @@ export function awaitGroupExit(
 
 function write(state: NonNullable<typeof broker>, entry: Pending): void {
   state.pending.set(entry.message.id, entry);
-  setRef(state.child, true);
+  updateRef(state);
   state.child.stdin?.write(`${JSON.stringify(entry.message)}\n`);
 }
 
@@ -835,7 +836,7 @@ function submit(entry: Pending): void {
   if (broker.ready) write(broker, entry);
   else {
     broker.queued.push(entry);
-    setRef(broker.child, true);
+    updateRef(broker);
   }
 }
 
