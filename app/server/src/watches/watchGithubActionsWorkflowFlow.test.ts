@@ -119,6 +119,7 @@ beforeEach(async () => {
     "DELETE FROM session_watch_history; DELETE FROM session_watches;",
   );
   resetGithubWatchCooldown();
+  updateGithubSettings({ enabled: true, token: WORKFLOW_TOKEN });
   github = installWorkflowGithub();
   now = Date.now();
 });

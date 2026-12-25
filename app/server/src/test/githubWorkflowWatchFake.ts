@@ -8,7 +8,6 @@
  * show. Synthetic only: no live GitHub, no credentials.
  */
 import { vi } from "vitest";
-import { updateGithubSettings } from "../githubSettings.ts";
 
 export const WORKFLOW_TOKEN = "fake-github-workflow-watch-token-0001";
 export const WORKFLOW_SENTINEL = "SENTINEL-WORKFLOW-WATCH-UPSTREAM-TEXT";
@@ -124,8 +123,10 @@ function pageOf(github: FakeWorkflowGithub, page: number): Response {
 }
 
 /**
- * Enable the GitHub integration on the local PAT route and stub `fetch`
- * with a fake workflow GitHub, returned for the test to change.
+ * Stub `fetch` with a fake workflow GitHub, returned for the test to change.
+ * The caller first enables the GitHub integration on the local PAT route
+ * with `WORKFLOW_TOKEN`: tests seed settings themselves, so this helper
+ * writes none (`architecture.test.ts`).
  */
 export function installWorkflowGithub(
   runs: Map<number, FakeWorkflowRun> = new Map(),
@@ -137,7 +138,6 @@ export function installWorkflowGithub(
     workflowNode: WORKFLOW_NODE,
     override: undefined,
   };
-  updateGithubSettings({ enabled: true, token: WORKFLOW_TOKEN });
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

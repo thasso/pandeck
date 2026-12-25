@@ -18,6 +18,7 @@ import {
   watchStore,
   type GithubActionsWorkflowWatchCursor,
 } from "../db/watchStore.ts";
+import { updateGithubSettings } from "../githubSettings.ts";
 import { SessionBusyError } from "../session/runtime/errors.ts";
 import {
   finishedRun,
@@ -28,6 +29,7 @@ import {
   waitingRun,
   WORKFLOW_FILE,
   WORKFLOW_PATH,
+  WORKFLOW_TOKEN,
   type FakeWorkflowGithub,
 } from "../test/githubWorkflowWatchFake.ts";
 import { fakeHub } from "../test/scheduledPromptSeams.ts";
@@ -110,6 +112,7 @@ beforeEach(async () => {
     "DELETE FROM session_watch_history; DELETE FROM session_watches;",
   );
   resetGithubWatchCooldown();
+  updateGithubSettings({ enabled: true, token: WORKFLOW_TOKEN });
   github = installWorkflowGithub();
   now = Date.now();
 });

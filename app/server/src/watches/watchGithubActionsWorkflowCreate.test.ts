@@ -158,6 +158,7 @@ beforeEach(() => {
   getDb().exec(
     "DELETE FROM session_watch_history; DELETE FROM session_watches;",
   );
+  updateGithubSettings({ enabled: true, token: WORKFLOW_TOKEN });
   github = installWorkflowGithub(
     new Map([
       [8, finishedRun("failure")],
