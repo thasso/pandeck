@@ -613,13 +613,14 @@ test.runIf(process.platform === "linux")(
  * effect fails the test instead of passing it.
  */
 function tmpfsPreload(target: string, hits: string): string {
-  return `import fs from "node:fs";
+  return `import * as builtin from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+const fs = builtin.default;
 const TARGET = ${JSON.stringify(target)};
 const HITS = ${JSON.stringify(hits)};
 const TMPFS_MAGIC = 0x01021994;
-const realStatfsSync = fs.statfsSync;
-fs.statfsSync = function statfsSync(path, options) {
+const realStatfsSync = builtin.statfsSync;
+function statfsSync(path, options) {
   const stats = realStatfsSync.call(this, path, options);
   let canonical;
   try {
@@ -631,9 +632,16 @@ fs.statfsSync = function statfsSync(path, options) {
   fs.appendFileSync(HITS, canonical + "\\n");
   const type = typeof stats.type === "bigint" ? BigInt(TMPFS_MAGIC) : TMPFS_MAGIC;
   return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { type });
-};
-// The store imports \`statfsSync\` by name: rebind the ESM export too.
-syncBuiltinESMExports();
+}
+// sealedStore imports the named binding. Bun doesn't sync it from default fs.
+if (process.versions.bun) {
+  const original = { ...builtin };
+  const { mock } = await import("bun:test");
+  mock.module("node:fs", () => ({ ...original, statfsSync }));
+} else {
+  fs.statfsSync = statfsSync;
+  syncBuiltinESMExports();
+}
 `;
 }
 
@@ -646,13 +654,19 @@ test("vaultMain.ts with a simulated tmpfs exits 1, naming the account, when a cr
   const hits = join(fixture, "statfs-hits");
   const preload = join(fixture, "tmpfs-preload.mjs");
   let target = "";
-  await assertSealFailureAtStop(dir, () => {
-    const accountsDir = join(dir, "accounts");
-    mkdirSync(accountsDir, { mode: 0o700 });
-    target = realpathSync(accountsDir);
-    writeFileSync(preload, tmpfsPreload(target, hits));
-    return accountsDir;
-  }, ["--import", pathToFileURL(preload).href]);
+  await assertSealFailureAtStop(
+    dir,
+    () => {
+      const accountsDir = join(dir, "accounts");
+      mkdirSync(accountsDir, { mode: 0o700 });
+      target = realpathSync(accountsDir);
+      writeFileSync(preload, tmpfsPreload(target, hits));
+      return accountsDir;
+    },
+    process.versions.bun
+      ? ["--no-env-file", "--no-install", "--preload", preload]
+      : ["--import", pathToFileURL(preload).href],
+  );
   const consulted = readFileSync(hits, "utf8").trim().split("\n");
   assert.ok(consulted.length >= 1, "the simulated tmpfs was never consulted");
   assert.deepEqual(new Set(consulted), new Set([target]));

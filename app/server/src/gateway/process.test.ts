@@ -120,7 +120,7 @@ test("a failed model-port bind releases control ownership for a later start", as
     drainMs: 0,
   };
   try {
-    await assert.rejects(runGatewayProcess(options), /EADDRINUSE/);
+    await assert.rejects(runGatewayProcess(options), { code: "EADDRINUSE" });
     assert.equal(existsSync(socketPath), false);
   } finally {
     await new Promise<void>((resolve) => reservation.close(() => resolve()));
