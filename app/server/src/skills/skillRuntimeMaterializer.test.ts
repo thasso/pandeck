@@ -117,7 +117,10 @@ describe("materializeSkillRuntime", () => {
 
     assert.equal(second.root, first.root);
     assert.equal(rootAfter.ino, rootBefore.ino);
-    assert.deepEqual(await readdir(first.skillsDir), ["alpha", "zeta"]);
+    assert.deepEqual((await readdir(first.skillsDir)).sort(), [
+      "alpha",
+      "zeta",
+    ]);
     assert.equal(
       await readlink(join(first.skillsDir, "zeta")),
       resolve(libraryDir, "different-source"),

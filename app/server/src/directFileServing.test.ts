@@ -13,6 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { once } from "node:events";
 import {
   createServer,
@@ -715,8 +716,18 @@ describe("failures answer from the same branch (characterization)", () => {
 
   test("minting names what is wrong, in the words the route classifies", async () => {
     const missing = join(dir, "never.html");
+    const nativeMessage = await realpath(missing).then(
+      () => assert.fail("the fixture path must not exist"),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+        assert.ok(error.message.includes(missing));
+        return error.message;
+      },
+    );
     await assert.rejects(mintDocumentGrant(missing), {
-      message: `ENOENT: no such file or directory, realpath '${missing}'`,
+      code: "ENOENT",
+      message: nativeMessage,
     });
     await assert.rejects(mintDocumentGrant(dir, "file"), {
       message: `Not a file: ${dir}`,

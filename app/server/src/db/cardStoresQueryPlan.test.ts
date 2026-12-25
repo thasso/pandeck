@@ -55,14 +55,23 @@ function assertBounded(name: string, sql: string): void {
   }
 }
 
+function assertPlans(statements: Record<string, string>): void {
+  try {
+    for (const [name, sql] of Object.entries(statements))
+      if (!/^\s*INSERT/.test(sql)) assertBounded(name, sql);
+  } finally {
+    // Bun can leave write EXPLAIN statements active after all(). Never use
+    // their connection for the actual transactions in the hot-path tests.
+    closeDb();
+  }
+}
+
 test("every card statement searches an index", () => {
-  for (const [name, sql] of Object.entries(PULL_REQUEST_CARD_SQL))
-    if (!/^\s*INSERT/.test(sql)) assertBounded(name, sql);
+  assertPlans(PULL_REQUEST_CARD_SQL);
 });
 
 test("every approval and grant statement searches an index", () => {
-  for (const [name, sql] of Object.entries(APPROVAL_SQL))
-    if (!/^\s*INSERT/.test(sql)) assertBounded(name, sql);
+  assertPlans(APPROVAL_SQL);
 });
 
 /** Every SQL string prepared on the connection while `run` executes. */
