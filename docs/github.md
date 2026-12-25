@@ -414,6 +414,76 @@ scope, gateway policy or forwarded header:
 
 It never writes to GitHub.
 
+The workflow read (`githubActionsWorkflowEvidence.ts`, sent by
+`githubWorkflowRepository`, `githubActionsWorkflow` and
+`githubActionsWorkflowRunsPage` in `gitHosting.ts`, guarded by `actionsWorkflow`
+in `watches/watchGithub.ts`) proves one workflow's identity and a prefix of its
+runs, newest first. Pure transitions in
+`watches/watchGithubActionsWorkflowScan.ts` judge that prefix against a private
+cursor for the workflow Watch ([Watches](watches.md#github-actions-workflows)).
+Each read uses the lane already proven for the check and adds two read-only edge
+routes and no scope or forwarded header:
+
+- Without pins, one `GET /repos/{owner}/{repo}` (the existing `repo.get`) proves
+  the repository's numeric and node IDs: `full_name` passes the Watch repository
+  grammar and then matches ignoring case. Then one
+  `GET /repos/{owner}/{repo}/actions/workflows/{file}` (`actions.workflow`, no
+  query) reads the workflow by its file name: one ASCII segment ending `.yml` or
+  `.yaml`, no leading dot, at most 91 characters before the extension. The edge
+  matches the same grammar. The answer must name a workflow ID of 1 to
+  999,999,999,999 with a node ID, `path` exactly `.github/workflows/{file}`, and
+  `url` exactly
+  `https://api.github.com/repos/{owner}/{repo}/actions/workflows/{id}`. Its
+  state, name, badge and default branch are never read, and a catalog or display
+  name is never searched. With pins, a file that now names another workflow is
+  refused, never retargeted. Neither detail answer is ever paged: one with any
+  effective `Link` header, live or served from the cache, proves nothing.
+- Run pages are
+  `GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs?per_page=100&page={n}`
+  (`actions.workflowRuns`, `n` from 1 to 10, no other filter), by the proven
+  numeric ID, one at a time, and only while the caller asks for the next. Each
+  page must hold exactly the rows its `total_count` leaves for it. Every row
+  must prove itself as a run answer of the run read, of the pinned repository ID
+  and node, with the pinned `workflow_id`, the same `path` and a positive
+  `run_number`, even when no Watch needs that row. Run IDs, nodes and numbers
+  are unique and numbers strictly descend.
+- The page's effective `Link` header must name exactly one next page exactly
+  when the total leaves more rows. Every relation it supplies names a page of
+  the same workflow, in the numeric `repositories/{id}` or named form, with only
+  `per_page=100` and the page, in either order: `next` page `n + 1`; `prev` page
+  `n - 1` and `first` page 1, only past page 1; `last` the total's last page,
+  only before it. Only `next` is required, none is followed, and an empty first
+  page names none. Any other parameter, relation, duplicate, escape, port,
+  userinfo or fragment proves nothing. A cached page is served on a same-account
+  `304` with its cached `Link`; a live `Link` on the `304` replaces it and is
+  checked again, as the answer's own even when another answer updated the entry
+  meanwhile.
+- Later pages must keep the same total and continue the order without repeating
+  a row. A page that moved between reads is refused, never merged or retried in
+  the scan. After each proven page the caller gets the prefix so far, so a
+  deeper page's failure never takes back a shorter prefix. With pins, an empty
+  first page names no repository, so the repository read proves it instead.
+- Each read is bounded to 15 seconds including gateway queue wait, busy retries,
+  the body and its cancellation, and to 16 MiB of body, the stream cancelled
+  past it. An answer the bound overtakes is never parsed or cached. A `429` or
+  rate-limited `403` stays a throttle with its account, quota and deadline even
+  when its body cannot be read or its cancellation fails. It never follows a
+  redirect or returned URL, never falls back to another lane, and is guarded at
+  each send and busy retry by currency, the caller's demand for that page and
+  the core budget. It counts only as an effective `200` made as the proven
+  account. A scan costs the account proof, the repository read when unpinned,
+  the workflow read and 1 to 10 run pages, all REST core.
+- Only IDs, run numbers, attempts, `waiting` or `completed` with the run read's
+  conclusion labels are kept, never names, branches, commits, actors, titles,
+  links or GitHub's text. Failures carry fixed texts: an invalid file, a
+  workflow GitHub does not show, an answer that proves nothing (an oversize or
+  torn page included), another repository, a replaced workflow, an edge without
+  the routes (`unsupported`, never another route), another account, a throttle,
+  a denial or any other failure. The transitions add a broken continuity gap and
+  the 1,000-run limit, each keeping the Watch's place.
+
+It never writes to GitHub.
+
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
 GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up

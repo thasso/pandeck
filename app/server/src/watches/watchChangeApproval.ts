@@ -17,6 +17,7 @@ import {
   isGithubIssueWatch,
   isGithubReviewRequestWatch,
   isGithubActionsRunWatch,
+  isGithubActionsWorkflowWatch,
   isGithubPullRequestCommentWatch,
   isGithubReviewWatch,
   isGithubSourceWatch,
@@ -26,7 +27,8 @@ import {
   isSlackWatch,
   reviewRequestsDamaged,
   actionsRunDamaged,
-  actionsRunTargetAgrees,
+  actionsWorkflowDamaged,
+  sessionBoundTargetAgrees,
   usableProgress,
   watchStore,
   type WatchDefinition,
@@ -91,6 +93,11 @@ import {
   publicActionsRunSource,
   savedActionsRunState,
 } from "./watchGithubActionsRun.ts";
+import {
+  publicActionsWorkflowSettings,
+  publicActionsWorkflowSource,
+  savedActionsWorkflowState,
+} from "./watchGithubActionsWorkflow.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -121,7 +128,8 @@ function snapshot(
   now = Date.now(),
 ): WatchChangeSnapshot {
   // A review discussion, discussion resolution, pull request comment, issue,
-  // issue comment, review request or Actions run Watch's card shows only
+  // issue comment, review request, Actions run or workflow Watch's card
+  // shows only
   // rebuilt scalars: a damaged restore never puts a
   // stored object, pin or foreign key on it. A comment Watch's username is
   // the one entered, never the account ID it was resolved to.
@@ -161,7 +169,12 @@ function snapshot(
                       ...publicActionsRunSettings(definition),
                       source: publicActionsRunSource(definition.source),
                     }
-                  : { ...definition, prompt: definition.reaction.prompt };
+                  : definition.source.kind === "githubActionsWorkflow"
+                    ? {
+                        ...publicActionsWorkflowSettings(definition),
+                        source: publicActionsWorkflowSource(definition.source),
+                      }
+                    : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
   // A damaged discussion resolution, pull request comment, issue or issue
   // comment Watch owes nothing it could deliver.
@@ -251,7 +264,9 @@ export async function proposeWatchChange(
           isGithubReviewRequestWatch(stored) ||
           reviewRequestsDamaged(stored) ||
           isGithubActionsRunWatch(stored) ||
-          actionsRunDamaged(stored)))
+          actionsRunDamaged(stored) ||
+          isGithubActionsWorkflowWatch(stored) ||
+          actionsWorkflowDamaged(stored)))
     )
       assertUsableWatch(operation, stored);
     if (input.operation === "update") {
@@ -271,13 +286,14 @@ export async function proposeWatchChange(
     context = {
       generation: stored.generation,
       version: stored.version,
-      // A review request or Actions run Watch's edit or resume card is
-      // bound to the whole definition it was proposed against, validated
+      // A review request, Actions run or workflow Watch's edit or resume
+      // card is bound to the whole definition it was proposed against, validated
       // above and kept on the server: its source, pins, account and settings
       // are never shown on the card. A pause or removal needs none of it, so
       // a damaged definition is never copied into its approval.
       ...((isGithubReviewRequestWatch(stored) ||
-        isGithubActionsRunWatch(stored)) &&
+        isGithubActionsRunWatch(stored) ||
+        isGithubActionsWorkflowWatch(stored)) &&
       (operation === "update" || operation === "resume")
         ? { reviewedDefinition: stored.definition }
         : {}),
@@ -332,7 +348,9 @@ function assertTarget(
  * and any record carrying review request evidence that isn't exactly what
  * that kind writes (`reviewRequestsDamaged`), whatever its kind. An Actions
  * run Watch is held the same way: its resume reads no run, and its evidence
- * on any kind (`actionsRunDamaged`) refuses an edit or resume.
+ * on any kind (`actionsRunDamaged`) refuses an edit or resume. So does a
+ * workflow Watch's (`savedActionsWorkflowState`, `actionsWorkflowDamaged`):
+ * its resume reads no workflow and moves neither cursor nor hold.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
@@ -361,8 +379,13 @@ function assertUsableWatch(
     (isGithubActionsRunWatch(row) &&
       (operation === "update" || operation === "resume") &&
       "error" in savedActionsRunState(row)) ||
+    (isGithubActionsWorkflowWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedActionsWorkflowState(row)) ||
     ((operation === "update" || operation === "resume") &&
-      (reviewRequestsDamaged(row) || actionsRunDamaged(row)))
+      (reviewRequestsDamaged(row) ||
+        actionsRunDamaged(row) ||
+        actionsWorkflowDamaged(row)))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -373,9 +396,9 @@ function assertReviewedWatch(
 ) {
   if (!body.watchId) throw new Error("Missing reviewed Watch.");
   const row = liveWatch(body.watchId);
-  // An Actions run Watch whose binding stopped agreeing with its row is no
-  // longer one any agent may manage, whatever its card reviewed.
-  if (!actionsRunTargetAgrees(row)) throw new Error("Watch not found.");
+  // An Actions run or workflow Watch whose binding stopped agreeing with its
+  // row is no longer one any agent may manage, whatever its card reviewed.
+  if (!sessionBoundTargetAgrees(row)) throw new Error("Watch not found.");
   if (
     row.sessionId !== body.target.sessionId ||
     row.generation !== context.generation ||
@@ -390,15 +413,18 @@ function assertReviewedWatch(
     throw new Error(
       "This Watch changed after the proposal. Ask for the change again.",
     );
-  // A review request or Actions run Watch's edit or resume needs the very
+  // A review request, Actions run or workflow Watch's edit or resume needs
+  // the very
   // definition its card was proposed against, however it got replaced: a
   // missing binding never falls back to the stored one. A pause or removal
   // stays safe.
   if (
     (isGithubReviewRequestWatch(row) ||
       isGithubActionsRunWatch(row) ||
+      isGithubActionsWorkflowWatch(row) ||
       body.settings.source.kind === "githubReviewRequest" ||
-      body.settings.source.kind === "githubActionsRun") &&
+      body.settings.source.kind === "githubActionsRun" ||
+      body.settings.source.kind === "githubActionsWorkflow") &&
     (body.operation === "update" || body.operation === "resume") &&
     !isDeepStrictEqual(context.reviewedDefinition, row.definition)
   )
@@ -510,11 +536,12 @@ type AuthorizedRecord = {
 const PINNED_SOURCES: ReadonlySet<string> = new Set([
   "githubReviewRequest",
   "githubActionsRun",
+  "githubActionsWorkflow",
 ]);
 
 /**
- * Whether any card in play, or the Watch it names, is a review request or
- * Actions run one: the card handed to execution, the record as authorized,
+ * Whether any card in play, or the Watch it names, is a review request,
+ * Actions run or workflow one: the card handed to execution, the record as authorized,
  * the live record, or the stored Watch. A replaced card can't take its run
  * out of the check, whichever kind it now names.
  */
@@ -527,7 +554,9 @@ function reviewRequestChange(cards: Array<ApprovalCard | undefined>): boolean {
       PINNED_SOURCES.has(body.settings.source.kind) ||
       (!!body.before && PINNED_SOURCES.has(body.before.source.kind)) ||
       (!!row &&
-        (isGithubReviewRequestWatch(row) || isGithubActionsRunWatch(row)))
+        (isGithubReviewRequestWatch(row) ||
+          isGithubActionsRunWatch(row) ||
+          isGithubActionsWorkflowWatch(row)))
     );
   });
 }
@@ -580,7 +609,8 @@ async function executeWatchChange(
     throw changed();
   const trusted = pinned ? authorized : undefined;
   const { operation, settings } = body;
-  // An issue, issue comment, review request or Actions run Watch's resume,
+  // An issue, issue comment, review request, Actions run or workflow Watch's
+  // resume,
   // like a create, runs only while its card is still the executing one:
   // rechecked at every send of its account proof too.
   const issueResume =
@@ -588,7 +618,8 @@ async function executeWatchChange(
     (settings.source.kind === "githubIssueState" ||
       settings.source.kind === "githubIssueComment" ||
       settings.source.kind === "githubReviewRequest" ||
-      settings.source.kind === "githubActionsRun");
+      settings.source.kind === "githubActionsRun" ||
+      settings.source.kind === "githubActionsWorkflow");
   const assertAllowed = () => {
     assertAuthorized();
     if (
@@ -696,45 +727,53 @@ async function executeWatchChange(
                       event: source.event,
                       start: source.start.kind,
                     }
-                  : source.kind === "githubActionsRun"
+                  : source.kind === "githubActionsWorkflow"
                     ? {
                         ...common,
-                        // Always Once: the reviewed card says so, and the
-                        // create refuses anything else.
-                        frequency: "once" as const,
                         source: source.kind,
                         repo: source.repo,
-                        runId: source.runId,
+                        workflowFile: source.workflowFile,
+                        event: source.event,
                       }
-                    : source.kind === "githubReviewRequest"
+                    : source.kind === "githubActionsRun"
                       ? {
                           ...common,
+                          // Always Once: the reviewed card says so, and the
+                          // create refuses anything else.
+                          frequency: "once" as const,
                           source: source.kind,
                           repo: source.repo,
-                          recipient: source.recipient,
-                          start: source.start.kind,
+                          runId: source.runId,
                         }
-                      : source.kind === "slackThreadReply"
+                      : source.kind === "githubReviewRequest"
                         ? {
                             ...common,
                             source: source.kind,
-                            channelId: source.channelId,
-                            threadTs: source.threadTs,
-                            ...(source.actorUserId
-                              ? { actorUserId: source.actorUserId }
-                              : {}),
+                            repo: source.repo,
+                            recipient: source.recipient,
                             start: source.start.kind,
                           }
-                        : {
-                            ...common,
-                            issueKey: source.issueKey,
-                            ...(source.authorAccountId
-                              ? { authorAccountId: source.authorAccountId }
-                              : {}),
-                            ...(source.start.kind === "afterComment"
-                              ? { afterCommentId: source.start.commentId }
-                              : {}),
-                          },
+                        : source.kind === "slackThreadReply"
+                          ? {
+                              ...common,
+                              source: source.kind,
+                              channelId: source.channelId,
+                              threadTs: source.threadTs,
+                              ...(source.actorUserId
+                                ? { actorUserId: source.actorUserId }
+                                : {}),
+                              start: source.start.kind,
+                            }
+                          : {
+                              ...common,
+                              issueKey: source.issueKey,
+                              ...(source.authorAccountId
+                                ? { authorAccountId: source.authorAccountId }
+                                : {}),
+                              ...(source.start.kind === "afterComment"
+                                ? { afterCommentId: source.start.commentId }
+                                : {}),
+                            },
       assertAllowed,
       binding,
     );

@@ -247,6 +247,18 @@ export class GithubOriginRefusal extends Error {
 }
 
 /**
+ * A bounded request's answer (`maxBodyBytes`) was larger than its bound: its
+ * stream was cancelled, never read to the end, and nothing of it is kept.
+ * Fixed text.
+ */
+export class GithubResponseTooLarge extends Error {
+  constructor() {
+    super("GitHub's answer is larger than this read accepts.");
+    this.name = "GithubResponseTooLarge";
+  }
+}
+
+/**
  * A guarded request's answer came back under another principal than the one
  * it was asked as: a revalidation (`304`) under another login, or any answer
  * its `answeredBy` refused. The request is not asked again. Fixed text.
@@ -334,6 +346,12 @@ export interface GithubResponse<T> {
    * gateway, the login it answered under, which may differ from the one asked.
    */
   principal: string;
+  /**
+   * Only with `effectiveLink`: the whole `Link` header this answer counts
+   * with, null when none: the live one, or on a revalidation the one the
+   * client's cache serves with it ({@link nextLinked}'s rules), unparsed.
+   */
+  link?: string | null;
 }
 
 /**
@@ -441,6 +459,30 @@ export async function githubRequest<T>(
      * the text is not retained any longer than without it.
      */
     rateLimitedRefusal?: (text: string) => boolean;
+    /**
+     * Opt-in: the response also carries its effective whole `Link` header
+     * ({@link GithubResponse.link}), for a caller that validates every
+     * relation itself.
+     */
+    effectiveLink?: true;
+    /**
+     * Opt-in: the most body bytes this caller accepts. A token config reads
+     * the stream only that far and cancels it past the bound; a gateway
+     * answer (already bounded at the edge) is measured as received. A larger
+     * success answer rejects with {@link GithubResponseTooLarge} before the
+     * cache sees it; a larger refused one still throws its
+     * {@link GithubHttpError}, its status and rate evidence kept, without
+     * its text. So does a refusal whose body could not be read, a body
+     * read or a cancellation that rejected included; any other answer
+     * whose body failed rejects as the read did, never a partial result.
+     * Such a request is also bounded by its `signal` through its body and
+     * its cleanup: a read still pending, or a cancellation still settling,
+     * when it fires is left (the stream cancelled), and a success or
+     * revalidation it overtakes rejects with its reason before it is
+     * parsed or touches the cache. A refusal already received still throws
+     * its {@link GithubHttpError}.
+     */
+    maxBodyBytes?: number;
   } = {},
 ): Promise<GithubResponse<T>> {
   if ("token" in config && !config.token) {
@@ -510,6 +552,34 @@ export async function githubRequest<T>(
     );
   if (options.answeredBy && !options.answeredBy(principal))
     throw new GithubPrincipalChanged();
+  const refusal =
+    !ok && status !== 304 && !options.acceptStatuses?.includes(status);
+  if (sent.failure) {
+    // A bounded body that could not be read whole: a refusal still counts
+    // by its status and rate headers, never by its text.
+    if (!refusal) throw sent.failure.error;
+    throw new GithubHttpError(
+      status,
+      `GitHub API returned HTTP ${status} for ${method} ${url.pathname}; its body could not be read.`,
+      undefined,
+      retryAfterAt(header("retry-after"), Date.now()),
+      rateExhausted,
+    );
+  }
+  if (sent.oversize) {
+    if (!refusal) throw new GithubResponseTooLarge();
+    throw new GithubHttpError(
+      status,
+      `GitHub API returned HTTP ${status} for ${method} ${url.pathname}, over this read's size bound.`,
+      undefined,
+      retryAfterAt(header("retry-after"), Date.now()),
+      rateExhausted,
+    );
+  }
+  // A bounded request's signal fences everything below: an answer it
+  // overtook is neither parsed nor cached. A refusal still throws below.
+  if (options.maxBodyBytes !== undefined && !refusal)
+    options.signal?.throwIfAborted();
   let text = sent.text;
   let link = header("link");
   let scopes = header("x-oauth-scopes");
@@ -533,7 +603,11 @@ export async function githubRequest<T>(
       conditionalCache.delete(cacheKey);
       conditionalCache.set(cacheKey, entry);
     }
+    const live = link;
     ({ text, link } = entry);
+    // An `effectiveLink` caller judges a live Link as this answer's own,
+    // even where an overlapping newer entry stands.
+    if (options.effectiveLink && live !== null) link = live;
     scopes ??= entry.scopes;
   } else if (!ok && !options.acceptStatuses?.includes(status)) {
     throw new GithubHttpError(
@@ -554,8 +628,9 @@ export async function githubRequest<T>(
     !linkNamesNext(link)
   ) {
     // An older full answer for an entity a newer answer named a next page
-    // for: the entry stands, and this answer is paged too.
-    link = current.link;
+    // for: the entry stands, and this answer is paged too, unless its caller
+    // judges its own Link (`effectiveLink`).
+    if (!options.effectiveLink) link = current.link;
   } else if (cacheKey && ok && overtaken) {
     // An older full answer the entry was taken from meanwhile answers its
     // caller alone. Under the same ETag it may still add a next page.
@@ -599,6 +674,7 @@ export async function githubRequest<T>(
     ...(retryAt !== undefined ? { retryAt } : {}),
     scopes: parseScopes(scopes),
     principal,
+    ...(options.effectiveLink ? { link } : {}),
   };
 }
 
@@ -616,6 +692,14 @@ interface SentRequest {
   text: string;
   /** The principal the answer was made under, keying the cache and rate map. */
   principal: string;
+  /** The body was over `maxBodyBytes`: `text` is empty, the stream cancelled. */
+  oversize?: true;
+  /**
+   * The `maxBodyBytes` body could not be read whole (a read or cancellation
+   * failed, or the signal fired first): `text` is empty, the stream
+   * cancelled, and this is why.
+   */
+  failure?: { error: unknown };
   /** The cached entry whose ETag the request carried, if any. */
   cached: CachedAnswer | undefined;
   /**
@@ -632,7 +716,76 @@ type RequestOptions = {
   dispatchGuard?: () => void;
   answeredBy?: (principal: string) => boolean;
   refuseRedirects?: true;
+  maxBodyBytes?: number;
 };
+
+/**
+ * `work`, or once `signal` fires first, a rejection with its reason. The
+ * abort listener never outlives the race, and `work` settling later is
+ * handled, never an unhandled rejection.
+ */
+function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason as Error);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(error as Error);
+      },
+    );
+  });
+}
+
+/**
+ * `res`'s body as text, read at most `max` bytes far: a declared or actual
+ * length past it cancels the stream and reads as oversize, with no text. A
+ * read that fails, or that `signal` overtakes, cancels the stream and
+ * rejects. A cancellation is waited for only until `signal` fires, and its
+ * own failure is ignored: the stream is given up either way.
+ */
+async function boundedText(
+  res: Response,
+  max: number,
+  signal: AbortSignal | undefined,
+): Promise<{ text: string; oversize?: true }> {
+  const cancel = (cancelling: Promise<void>) =>
+    untilAborted(cancelling, signal).catch(() => undefined);
+  const declared = res.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > max) {
+    if (res.body) await cancel(res.body.cancel());
+    return { text: "", oversize: true };
+  }
+  if (!res.body) return { text: "" };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await untilAborted(reader.read(), signal);
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await cancel(reader.cancel());
+        return { text: "", oversize: true };
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    await cancel(reader.cancel(error));
+    throw error;
+  }
+  return { text: new TextDecoder().decode(Buffer.concat(chunks)) };
+}
 
 async function sendWithToken(
   config: GithubTokenConfig,
@@ -691,10 +844,19 @@ async function sendWithToken(
     current = target;
     res = await send(current);
   }
+  let body: Pick<SentRequest, "text" | "oversize" | "failure">;
+  if (options.maxBodyBytes === undefined) body = { text: await res.text() };
+  else
+    try {
+      body = await boundedText(res, options.maxBodyBytes, options.signal);
+    } catch (error) {
+      // The status and headers arrived: `githubRequest` judges them.
+      body = { text: "", failure: { error } };
+    }
   return {
     status: res.status,
     header: (name) => res.headers.get(name),
-    text: await res.text(),
+    ...body,
     principal,
     cached,
     seen: cached,
@@ -889,11 +1051,16 @@ async function sendThroughGateway(
   }
   const headers = answer.headers;
   const principal = gatewayPrincipal(config, answer.login);
+  const oversize =
+    options.maxBodyBytes !== undefined &&
+    Buffer.byteLength(answer.body) > options.maxBodyBytes;
   return {
     status: answer.status,
     header: (name) =>
       Object.hasOwn(headers, name) ? (headers[name] ?? null) : null,
-    text: answer.body,
+    ...(oversize
+      ? { text: "", oversize: true as const }
+      : { text: answer.body }),
     principal,
     cached,
     seen: principal === asked ? seen : null,

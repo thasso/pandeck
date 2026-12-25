@@ -308,6 +308,35 @@ const runMatch = {
 };
 const runHref = "https://github.com/acme/web/actions/runs/51288089270";
 
+const workflowSource = {
+  kind: "githubActionsWorkflow",
+  repo: "acme/web",
+  workflowFile: "deploy.yml",
+  event: "failures",
+} as const;
+const workflowRun = (runNumber: number, conclusion = "failure", attempt = 1) =>
+  ({
+    runNumber,
+    runId: 9_000_000_000 + runNumber,
+    attempt,
+    conclusion,
+  }) as const;
+const workflowMatch = {
+  id: "workflow-batch",
+  count: 5,
+  matchedAtMs: 42,
+  actionsWorkflow: {
+    kind: "githubActionsWorkflow",
+    repo: "acme/web",
+    workflowFile: "deploy.yml",
+    event: "failures",
+    runs: [workflowRun(9, "timed_out", 2), workflowRun(8), workflowRun(7)],
+  },
+};
+const workflowRunHref = (n: number) =>
+  `https://github.com/acme/web/actions/runs/${9_000_000_000 + n}`;
+const workflowHref = "https://github.com/acme/web/actions/workflows/deploy.yml";
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -805,6 +834,65 @@ describe("the Watches page", () => {
       "Succeeded, attempt 3",
       "Finished with no conclusion (finished when the Watch started)",
     ]);
+  });
+
+  it("identifies a workflow Watch and links at most three matched runs, highest first, with how many more", () => {
+    renderPage([
+      summary({
+        id: "w1",
+        source: workflowSource,
+        frequency: "continuous",
+        lastMatch: workflowMatch as unknown as typeof runMatch,
+      }),
+    ]);
+    expect(text()).toContain("Workflow deploy.yml in acme/web");
+    expect(
+      [...container.querySelectorAll('a[href*="/actions/runs/"]')].map(
+        (link) => [link.getAttribute("href"), link.textContent],
+      ),
+    ).toEqual([
+      [workflowRunHref(9), "Run #9: Timed out, attempt 2"],
+      [workflowRunHref(8), "Run #8: Failed"],
+      [workflowRunHref(7), "Run #7: Failed"],
+    ]);
+    expect(text()).toContain("and 2 more");
+  });
+
+  it("drops a malformed, miscounted or mixed workflow match instead of linking it", () => {
+    const ref = workflowMatch.actionsWorkflow;
+    for (const lastMatch of [
+      { ...workflowMatch, count: 2 },
+      { ...workflowMatch, count: 1_001 },
+      {
+        ...workflowMatch,
+        actionsWorkflow: { ...ref, runs: [...ref.runs].reverse() },
+      },
+      {
+        ...workflowMatch,
+        actionsWorkflow: {
+          ...ref,
+          runs: [workflowRun(9, "success"), workflowRun(8), workflowRun(7)],
+        },
+      },
+      {
+        ...workflowMatch,
+        actionsWorkflow: { ...ref, url: "https://untrusted.test" },
+      },
+      { ...workflowMatch, actionsWorkflow: { ...ref, workflowFile: "../x" } },
+      { ...workflowMatch, actionsRun: runRef },
+      { ...workflowMatch, actionsWorkflow: null },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: workflowSource,
+          frequency: "continuous",
+          lastMatch: lastMatch as unknown as typeof runMatch,
+        }),
+      ]);
+      expect(container.querySelector('a[href*="/actions/runs/"]')).toBeNull();
+      expect(text()).not.toContain("Run #");
+    }
   });
 
   it("drops a malformed, miscounted or mixed run match instead of linking it", () => {
@@ -1691,6 +1779,58 @@ describe("a Watch's detail", () => {
     });
     expect(text()).toContain("Unreadable saved locator");
     expect(container.querySelector('a[href*="/actions/runs/"]')).toBeNull();
+  });
+
+  it("shows a workflow Watch's workflow, filter, start and observation rules with its history, offering Once and Continuous", () => {
+    renderDetail({
+      watch: summary({
+        id: "w1",
+        source: workflowSource,
+        frequency: "continuous",
+      }),
+      detail: ready(
+        detailOf("w1", {
+          source: workflowSource,
+          frequency: "continuous",
+          history: [workflowMatch as unknown as typeof runMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Workflow");
+    expect(text()).toContain("Prompt on");
+    expect(text()).toContain("Failures");
+    expect(text()).toContain("With runs finished after it was created");
+    expect(text()).toContain(
+      "The repository, workflow file and which runs count",
+    );
+    expect(text()).toContain("couldn’t start");
+    expect(text()).toContain("newest 100 runs");
+    expect(text()).toContain("back to where the last check stopped");
+    expect(text()).toContain("even beyond the newest 100");
+    expect(text()).not.toContain(
+      "older pages only for runs it is already following",
+    );
+    expect(
+      container.querySelector(`a[href="${workflowHref}"]`)?.textContent,
+    ).toBe("deploy.yml in acme/web");
+    expect(
+      container.querySelector(`a[href="${workflowRunHref(9)}"]`)?.textContent,
+    ).toBe("Run #9: Timed out, attempt 2");
+    const frequency = container.querySelector<HTMLSelectElement>(
+      'select[id$="-frequency"]',
+    );
+    expect(
+      frequency && [...frequency.options].map((option) => option.value),
+    ).toEqual(["once", "continuous"]);
+    const unreadable = { ...workflowSource, workflowFile: "../x.yml" };
+    renderDetail({
+      watch: summary({ id: "w1", source: unreadable }),
+      detail: ready(detailOf("w1", { source: unreadable })),
+    });
+    expect(text()).toContain("Unreadable saved locator");
+    expect(
+      container.querySelector('a[href*="/actions/workflows/"]'),
+    ).toBeNull();
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {

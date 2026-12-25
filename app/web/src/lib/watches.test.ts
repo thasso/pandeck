@@ -65,6 +65,10 @@ import {
   GITHUB_ACTIONS_RUN_RULES,
   githubActionsRunConclusionLabel,
   githubActionsRunWatchFields,
+  GITHUB_ACTIONS_WORKFLOW_EVENT_HELP,
+  GITHUB_ACTIONS_WORKFLOW_RULES,
+  githubActionsWorkflowEventLabel,
+  githubActionsWorkflowWatchFields,
 } from "./watches.ts";
 
 function summary(
@@ -1548,5 +1552,160 @@ describe("githubCiWatchFields", () => {
     expect(githubCiOutcomeLabel("success")).toBe("All checks passed");
     for (const outcome of ["pending", "none", "toString", 1, null])
       expect(githubCiOutcomeLabel(outcome)).toBeUndefined();
+  });
+});
+
+describe("githubActionsWorkflowWatchFields", () => {
+  const draft = {
+    repo: " acme/web ",
+    workflowFile: " deploy.yml ",
+    event: "failures" as const,
+  };
+
+  it("sends the trimmed repository, file name and filter, nothing else", () => {
+    expect(githubActionsWorkflowWatchFields(draft)).toEqual({
+      source: "githubActionsWorkflow",
+      repo: "acme/web",
+      workflowFile: "deploy.yml",
+      event: "failures",
+    });
+    const long = `${"a".repeat(91)}.yml`;
+    expect(
+      githubActionsWorkflowWatchFields({
+        ...draft,
+        workflowFile: long,
+        event: "completed",
+      }),
+    ).toMatchObject({ workflowFile: long, event: "completed" });
+  });
+
+  it("refuses each bad field in place, never shortening a long name", () => {
+    for (const repo of ["", "acme", "https://github.com/acme/web"])
+      expect(githubActionsWorkflowWatchFields({ ...draft, repo })).toEqual({
+        field: "repo",
+        error: expect.stringContaining("owner/repo"),
+      });
+    for (const workflowFile of [
+      "",
+      "deploy",
+      ".github/workflows/deploy.yml",
+      "https://github.com/acme/web/actions/workflows/deploy.yml",
+      "dep loy.yml",
+      `${"a".repeat(92)}.yml`,
+    ])
+      expect([
+        workflowFile,
+        githubActionsWorkflowWatchFields({ ...draft, workflowFile }),
+      ]).toEqual([
+        workflowFile,
+        {
+          field: "workflowFile",
+          error: expect.stringContaining(".github/workflows"),
+        },
+      ]);
+    expect(
+      githubActionsWorkflowWatchFields({
+        ...draft,
+        event: "failure" as unknown as "failures",
+      }),
+    ).toEqual({ field: "event", error: expect.any(String) });
+  });
+
+  it("labels the source, both filters and the observation rules", () => {
+    const source = {
+      kind: "githubActionsWorkflow",
+      repo: "acme/web",
+      workflowFile: "deploy.yml",
+      event: "failures",
+    } as const;
+    expect(watchSourceLabel(source)).toBe("Workflow deploy.yml in acme/web");
+    expect(watchSourceLabel({ ...source, repo: "", workflowFile: "" })).toBe(
+      "Workflow with an unreadable saved locator",
+    );
+    expect(githubActionsWorkflowEventLabel("failures")).toBe("Failures");
+    expect(githubActionsWorkflowEventLabel("completed")).toBe(
+      "Every completion",
+    );
+    for (const value of ["failure", null, 1, "toString"])
+      expect(githubActionsWorkflowEventLabel(value)).toBeUndefined();
+    expect(GITHUB_ACTIONS_WORKFLOW_EVENT_HELP.failures).toContain("timed out");
+    expect(GITHUB_ACTIONS_WORKFLOW_EVENT_HELP.completed).toContain(
+      "whatever its conclusion",
+    );
+    for (const rule of [
+      // Setup is silent, but only for attempts already finished.
+      "Creating the Watch prompts nothing: attempts that already finished never count",
+      "runs among the newest 100 that are still unfinished are followed and count when they finish",
+      "five minutes",
+      // Later checks catch up past the first page to their checkpoint.
+      "older pages for new runs back to where the last check stopped and for unfinished runs it follows, at most 1,000 runs deep",
+      "fails instead of guessing",
+      // A retry of a run last seen finished is picked up only among the
+      // newest 100; a followed run's latest attempt counts deeper too.
+      "A rerun of a run the Watch last saw finished is picked up only while that run is among the newest 100.",
+      "its latest attempt counts when it finishes, even beyond the newest 100 and even if a newer attempt replaced the one it saw",
+      "GitHub can replace attempts between checks",
+      "A paused Watch isn’t checked",
+    ])
+      expect(GITHUB_ACTIONS_WORKFLOW_RULES).toContain(rule);
+    for (const claim of [
+      "never count. After that, each finished attempt counts once",
+      "older pages only for runs it is already following",
+      "runs that dropped out of the newest 100 while it was paused can be missed",
+      "counts only if a check sees it among the newest 100",
+      "reruns of runs that left the newest 100 can be missed",
+    ])
+      expect(GITHUB_ACTIONS_WORKFLOW_RULES).not.toContain(claim);
+  });
+
+  it("every sibling refuses a match carrying a workflow ref", () => {
+    const actionsWorkflow = {
+      kind: "githubActionsWorkflow",
+      repo: "acme/web",
+      workflowFile: "deploy.yml",
+      event: "failures",
+      runs: [
+        {
+          runNumber: 7,
+          runId: 9_000_000_007,
+          attempt: 1,
+          conclusion: "failure",
+        },
+      ],
+    } as const;
+    const commentRef = {
+      kind: "githubIssueComment",
+      repo: "acme/web",
+      number: 7,
+      commentId: 9,
+      createdAtMs: 1_000,
+    } as const;
+    expect(
+      githubIssueCommentMatchRefs({
+        count: 1,
+        issueComments: [commentRef],
+        actionsWorkflow,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubIssueMatchRef({
+        count: 1,
+        issue: {
+          kind: "githubIssueState",
+          repo: "acme/web",
+          number: 7,
+          event: "closed",
+          current: false,
+        },
+        actionsWorkflow,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({
+        count: 1,
+        threadReplies: [],
+        actionsWorkflow,
+      }),
+    ).toBeUndefined();
   });
 });

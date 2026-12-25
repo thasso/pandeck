@@ -28,7 +28,8 @@ export type WatchSource =
   | GithubIssueWatchSource
   | GithubIssueCommentWatchSource
   | GithubReviewRequestWatchSource
-  | GithubActionsRunWatchSource;
+  | GithubActionsRunWatchSource
+  | GithubActionsWorkflowWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -701,6 +702,7 @@ const WATCH_REF_KEYS = [
   "issueComments",
   "reviewRequests",
   "actionsRun",
+  "actionsWorkflow",
 ] as const;
 
 const REVIEW_REQUEST_REF_KEYS = [
@@ -980,6 +982,205 @@ export function githubActionsRunMatchRef(
   };
 }
 
+/**
+ * Which completions a workflow Watch counts: `failures` (a conclusion of
+ * `failure`, `timed_out` or `startup_failure`) or every `completed` one,
+ * cancellations, skips and conclusions this app doesn't know included.
+ */
+export type GithubActionsWorkflowEvent = "failures" | "completed";
+
+export const GITHUB_ACTIONS_WORKFLOW_EVENTS: readonly GithubActionsWorkflowEvent[] =
+  ["failures", "completed"];
+
+export function isGithubActionsWorkflowEvent(
+  value: unknown,
+): value is GithubActionsWorkflowEvent {
+  return GITHUB_ACTIONS_WORKFLOW_EVENTS.includes(
+    value as GithubActionsWorkflowEvent,
+  );
+}
+
+/** Whether a completion's conclusion counts for a workflow Watch's `event`. */
+export function githubActionsWorkflowEventHolds(
+  event: GithubActionsWorkflowEvent,
+  conclusion: GithubActionsRunConclusion,
+): boolean {
+  return (
+    event === "completed" ||
+    conclusion === "failure" ||
+    conclusion === "timed_out" ||
+    conclusion === "startup_failure"
+  );
+}
+
+/**
+ * A workflow file name as a Watch names one: one ASCII segment of 1 to 91
+ * letters, digits, `_`, `-` or `.` that starts with no `.`, then `.yml` or
+ * `.yaml`, case-sensitive, at most 96 characters. Never a path, display
+ * name or URL. The gateway holds its own copy, which it may not import.
+ */
+const WORKFLOW_FILE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,90}\.ya?ml$/;
+
+/** Whether `value` is exactly a workflow file name a Watch takes. */
+export function isGithubActionsWorkflowFile(value: unknown): value is string {
+  return typeof value === "string" && WORKFLOW_FILE.test(value);
+}
+
+/**
+ * One workflow file of one GitHub.com repository (`docs/watches.md`): the
+ * repository as entered, the file name and which completions count. Once
+ * prompts for the lowest-numbered matching run of the first check that
+ * finds any; Continuous for every check that does. Setup observes the
+ * latest runs and owes nothing for them; immutable after creation.
+ */
+export interface GithubActionsWorkflowWatchSource {
+  kind: "githubActionsWorkflow";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  workflowFile: string;
+  event: GithubActionsWorkflowEvent;
+}
+
+/** A workflow's run list on GitHub.com, built locally from checked scalars. */
+export function githubActionsWorkflowHref(
+  repo: unknown,
+  workflowFile: unknown,
+): string | undefined {
+  const parsed = githubWatchRepo(repo);
+  if (!parsed || !isGithubActionsWorkflowFile(workflowFile)) return;
+  return `https://github.com/${parsed.owner}/${parsed.repo}/actions/workflows/${workflowFile}`;
+}
+
+/** The most completions one workflow match counts. */
+export const GITHUB_ACTIONS_WORKFLOW_MATCHES_MAX = 1_000;
+
+/** The most runs one workflow match names. */
+export const GITHUB_ACTIONS_WORKFLOW_EXAMPLES_MAX = 3;
+
+/** A run's workflow-scoped number: a positive safe integer. */
+export function isGithubActionsRunNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * One completion a workflow match names: the run's workflow-scoped
+ * number, its ID, the attempt a check saw completed and its conclusion.
+ * Nothing GitHub wrote: no branch, commit, title or actor.
+ */
+export interface GithubActionsWorkflowRunRef {
+  runNumber: number;
+  runId: number;
+  attempt: number;
+  conclusion: GithubActionsRunConclusion;
+}
+
+/**
+ * One check's matching completions of a workflow Watch: the batch's
+ * `count` is how many (1 to 1,000; always 1 on a Once Watch), and `runs`
+ * names up to three, in descending run number, not finish order. Every
+ * named conclusion counts for `event`. Links are built locally
+ * ({@link githubActionsRunHref}).
+ */
+export interface GithubActionsWorkflowEventRef {
+  kind: "githubActionsWorkflow";
+  repo: string;
+  workflowFile: string;
+  event: GithubActionsWorkflowEvent;
+  runs: GithubActionsWorkflowRunRef[];
+}
+
+const ACTIONS_WORKFLOW_REF_KEYS = [
+  "kind",
+  "repo",
+  "workflowFile",
+  "event",
+  "runs",
+] as const;
+
+const ACTIONS_WORKFLOW_RUN_KEYS = [
+  "runNumber",
+  "runId",
+  "attempt",
+  "conclusion",
+] as const;
+
+function exactly(
+  fields: Record<string, unknown>,
+  keys: readonly string[],
+): boolean {
+  const own = Object.keys(fields);
+  return own.length === keys.length && keys.every((key) => own.includes(key));
+}
+
+/**
+ * A workflow match's ref exactly as a check writes it, or undefined: only
+ * `actionsWorkflow` among the ref kinds, a ref with exactly its own keys,
+ * a valid repository, file and event, a `count` from 1 to 1,000 and
+ * exactly `min(count, 3)` runs, each with exactly its own keys, a valid
+ * number, ID, attempt and a conclusion `event` counts, in strictly
+ * descending run number with distinct run IDs. A fresh copy, never the
+ * input. Imported chat origins and restored rows may hold anything, so
+ * nothing else names or links a run of a workflow Watch.
+ */
+export function githubActionsWorkflowMatchRef(
+  match: unknown,
+): GithubActionsWorkflowEventRef | undefined {
+  if (!match || typeof match !== "object" || Array.isArray(match)) return;
+  const fields = match as Record<string, unknown>;
+  if (
+    WATCH_REF_KEYS.some(
+      (key) => key !== "actionsWorkflow" && fields[key] !== undefined,
+    )
+  )
+    return;
+  const ref = fields.actionsWorkflow;
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const saved = ref as Record<string, unknown>;
+  const { repo, workflowFile, event, runs } = saved;
+  const { count } = fields;
+  if (
+    !exactly(saved, ACTIONS_WORKFLOW_REF_KEYS) ||
+    saved.kind !== "githubActionsWorkflow" ||
+    typeof repo !== "string" ||
+    !githubWatchRepo(repo) ||
+    !isGithubActionsWorkflowFile(workflowFile) ||
+    !isGithubActionsWorkflowEvent(event) ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > GITHUB_ACTIONS_WORKFLOW_MATCHES_MAX ||
+    !Array.isArray(runs) ||
+    runs.length !== Math.min(count, GITHUB_ACTIONS_WORKFLOW_EXAMPLES_MAX)
+  )
+    return;
+  const checked: GithubActionsWorkflowRunRef[] = [];
+  for (const value of runs as unknown[]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const run = value as Record<string, unknown>;
+    const { runNumber, runId, attempt, conclusion } = run;
+    if (
+      !exactly(run, ACTIONS_WORKFLOW_RUN_KEYS) ||
+      !isGithubActionsRunNumber(runNumber) ||
+      !isGithubActionsRunId(runId) ||
+      !isGithubActionsRunAttempt(attempt) ||
+      !isGithubActionsRunConclusion(conclusion) ||
+      !githubActionsWorkflowEventHolds(event, conclusion) ||
+      checked.some(
+        (seen) => seen.runNumber <= runNumber || seen.runId === runId,
+      )
+    )
+      return;
+    checked.push({ runNumber, runId, attempt, conclusion });
+  }
+  return {
+    kind: "githubActionsWorkflow",
+    repo,
+    workflowFile,
+    event,
+    runs: checked,
+  };
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -1105,6 +1306,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -1119,6 +1321,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -1133,6 +1336,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -1147,6 +1351,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /**
@@ -1165,6 +1370,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /**
@@ -1183,6 +1389,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -1198,6 +1405,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /**
@@ -1216,6 +1424,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /** One observed close or reopen; its batch's `count` is always 1. */
@@ -1231,6 +1440,7 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /**
@@ -1240,6 +1450,7 @@ export type WatchEventRefs =
       issueComments: GithubIssueCommentEventRef[];
       reviewRequests?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
       comments?: never;
       replies?: never;
       pullRequest?: never;
@@ -1264,10 +1475,12 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       actionsRun?: never;
+      actionsWorkflow?: never;
     }
   | {
       /** The one completion observed; its batch's `count` is always 1. */
       actionsRun: GithubActionsRunEventRef;
+      actionsWorkflow?: never;
       comments?: never;
       replies?: never;
       pullRequest?: never;
@@ -1279,6 +1492,25 @@ export type WatchEventRefs =
       issue?: never;
       issueComments?: never;
       reviewRequests?: never;
+    }
+  | {
+      /**
+       * One check's matching completions of one workflow: `count` of them,
+       * up to three named ({@link GithubActionsWorkflowEventRef}).
+       */
+      actionsWorkflow: GithubActionsWorkflowEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+      actionsRun?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -1328,7 +1560,8 @@ export interface WatchSummary {
     | Pick<GithubIssueWatchSource, "kind" | "repo" | "number">
     | Pick<GithubIssueCommentWatchSource, "kind" | "repo" | "number">
     | Pick<GithubReviewRequestWatchSource, "kind" | "repo">
-    | GithubActionsRunWatchSource;
+    | GithubActionsRunWatchSource
+    | GithubActionsWorkflowWatchSource;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -1598,6 +1831,21 @@ export type GithubActionsRunWatchCreate = Omit<
       }
   );
 
+/**
+ * A workflow Watch: one workflow file of one GitHub.com repository and
+ * which completions count, `once` or `continuous` like most Watches. No
+ * start, run, branch, event filter or pin: setup observes the latest runs
+ * and owes nothing for them.
+ */
+export type GithubActionsWorkflowWatchCreate = WatchCreateSettings & {
+  source: "githubActionsWorkflow";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** The file name alone ({@link isGithubActionsWorkflowFile}). */
+  workflowFile: string;
+  event: GithubActionsWorkflowEvent;
+};
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
@@ -1610,7 +1858,8 @@ export type WatchCreate =
   | GithubIssueWatchCreate
   | GithubIssueCommentWatchCreate
   | GithubReviewRequestWatchCreate
-  | GithubActionsRunWatchCreate;
+  | GithubActionsRunWatchCreate
+  | GithubActionsWorkflowWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

@@ -2,6 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import {
   githubActionsRunHref,
   githubActionsRunMatchRef,
+  githubActionsWorkflowMatchRef,
   githubCommitHref,
   githubIssueCommentHref,
   githubIssueHref,
@@ -87,6 +88,39 @@ export function WatchMatchLinks({
         {ref.attempt > 1 ? `, attempt ${ref.attempt}` : ""}
         {ref.current ? " (finished when the Watch started)" : ""}
       </a>
+    );
+  }
+  if (refs.actionsWorkflow !== undefined) {
+    // Only a batch exactly as a check writes it links, mixed with no other
+    // kind: each run page built here from its checked repository and run
+    // ID, at most three, highest run number first.
+    const ref = githubActionsWorkflowMatchRef(refs);
+    if (!ref) return null;
+    const { count } = refs as { count?: number };
+    const more = (count ?? ref.runs.length) - ref.runs.length;
+    return (
+      <>
+        {includeIssue ? (
+          <span>{`${ref.workflowFile} in ${ref.repo}`}</span>
+        ) : null}
+        {ref.runs.map((run) => {
+          const href = githubActionsRunHref(ref.repo, run.runId);
+          const label = githubActionsRunConclusionLabel(run.conclusion);
+          return href && label ? (
+            <a
+              key={run.runId}
+              className="text-primary underline"
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {`Run #${run.runNumber}: ${label}`}
+              {run.attempt > 1 ? `, attempt ${run.attempt}` : ""}
+            </a>
+          ) : null;
+        })}
+        {more > 0 ? <span>and {more} more</span> : null}
+      </>
     );
   }
   if (refs.reviewRequests !== undefined) {

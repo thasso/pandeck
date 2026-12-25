@@ -8,8 +8,9 @@
  * `watchGithubPullRequestComments.ts`), and issue and issue comment Watches
  * (the issue rules `watchGithubIssueState.ts`, the issue comment rules
  * `watchGithubIssueComments.ts`), review request Watches
- * (`watchGithubReviewRequests.ts`) and Actions run Watches
- * (`watchGithubActionsRun.ts`): the shared dispatch budget and the poll
+ * (`watchGithubReviewRequests.ts`), Actions run Watches
+ * (`watchGithubActionsRun.ts`) and workflow Watches
+ * (`watchGithubActionsWorkflow.ts`): the shared dispatch budget and the poll
  * arm. A check reads only through `watchGithub.ts`, which proves the
  * Watch's own route and account first.
  */
@@ -23,7 +24,9 @@ import {
 } from "@assistant/shared/watches";
 import {
   actionsRunDamaged,
+  actionsWorkflowDamaged,
   isGithubActionsRunWatch,
+  isGithubActionsWorkflowWatch,
   isGithubCiWatch,
   githubLifecycleMerged,
   isGithubIssueCommentWatch,
@@ -38,6 +41,7 @@ import {
   watchExpired,
   watchStore,
   type GithubActionsRunWatchRecord,
+  type GithubActionsWorkflowWatchRecord,
   type GithubCiWatchCursor,
   type GithubCiWatchRecord,
   type GithubIssueCommentWatchRecord,
@@ -59,6 +63,7 @@ import {
   WatchGithubError,
   watchGithubBatch,
   type WatchGithubOptions,
+  type WatchGithubWorkflowScan,
 } from "./watchGithub.ts";
 import { githubChangeStep } from "./watchGithubChanges.ts";
 import { githubCiMatches, githubCiMatchRef } from "./watchGithubCi.ts";
@@ -101,6 +106,14 @@ import {
 } from "./watchGithubActionsRun.ts";
 import type { GithubActionsRunEvidence } from "../githubActionsRunEvidence.ts";
 import {
+  githubActionsWorkflowObservation,
+  savedActionsWorkflowState,
+} from "./watchGithubActionsWorkflow.ts";
+import {
+  advanceGithubWorkflowCursor,
+  type GithubWorkflowStep,
+} from "./watchGithubActionsWorkflowScan.ts";
+import {
   githubThreadResolutionStep,
   savedThreadResolutionState,
 } from "./watchGithubThreadResolution.ts";
@@ -108,7 +121,7 @@ import {
 /**
  * Any kind of GitHub Watch: lifecycle, CI, review, review discussion,
  * discussion resolution, pull request comment, issue, issue comment, review
- * request or Actions run.
+ * request, Actions run or workflow.
  */
 type GithubSourceRecord =
   | GithubWatchRecord
@@ -120,7 +133,8 @@ type GithubSourceRecord =
   | GithubIssueWatchRecord
   | GithubIssueCommentWatchRecord
   | GithubReviewRequestWatchRecord
-  | GithubActionsRunWatchRecord;
+  | GithubActionsRunWatchRecord
+  | GithubActionsWorkflowWatchRecord;
 type WatchGithubCheck = Awaited<
   ReturnType<ReturnType<typeof watchGithubBatch>["connect"]>
 >;
@@ -1236,8 +1250,149 @@ async function checkGithubActionsRunRows(
     if (issueStillWanted(row, at)) saveGithubActionsRunCheck(row, run, at);
 }
 
+/** A decided judgement of one workflow Watch: advanced, or its own error. */
+type GithubWorkflowDecision = Exclude<GithubWorkflowStep, { kind: "more" }>;
+
 /**
- * An issue, issue comment, review request or Actions run Watch still
+ * Commit one workflow Watch's decision from the group's proven prefix, by
+ * its own cursor and filter: its own error fails it alone and keeps its
+ * cursor; an advance moves the cursor, and a match is pending in the same
+ * write as the cursor, the frozen evidence of every match it counts
+ * (`actionsWorkflowOwed`) and its history. Only while the stored row is
+ * still exactly the one the check began with ({@link reviewRequestUnchanged}),
+ * synchronously after the read. A next state its kind would refuse as
+ * damage (`savedActionsWorkflowState`) is never written: the check fails
+ * with the fixed evidence reason instead.
+ */
+function saveGithubActionsWorkflowCheck(
+  row: GithubActionsWorkflowWatchRecord,
+  step: GithubWorkflowDecision,
+  now: number,
+): void {
+  if (step.kind === "error") {
+    failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
+    return;
+  }
+  if (
+    watchExpired(row, now) ||
+    targetState(row.sessionId) === "missing" ||
+    !stillUsable(row) ||
+    !reviewRequestUnchanged(row, now)
+  )
+    return;
+  const observation = githubActionsWorkflowObservation(
+    row.definition.source,
+    row.definition.frequency,
+    step,
+  );
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const next: GithubActionsWorkflowWatchRecord = {
+    ...row,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: { ...progress, cursor: observation.cursor, lastCheckedAtMs: now },
+  };
+  if (observation.match && observation.owed) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      ...observation.match,
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+    next.progress.actionsWorkflowOwed = observation.owed;
+  }
+  if ("error" in savedActionsWorkflowState(next)) {
+    failGithubCheck(
+      row,
+      new WatchGithubError("workflowEvidence"),
+      now,
+      undefined,
+    );
+    return;
+  }
+  if (
+    watchStore.save(row, next) &&
+    observation.match &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
+}
+
+/** No workflow Watch of the group still needs the next read. */
+class GithubActionsWorkflowDemandGone extends Error {}
+
+/**
+ * Read and commit one workflow group's Watches, whatever filter, frequency
+ * or session each has: one scan (`actionsWorkflow`) for all of them, bound
+ * to the group's pins. Each proven prefix is judged for every Watch still
+ * wanted ({@link issueStillWanted}) and not yet decided, by its own cursor
+ * and filter: a Watch whose minimum sufficient prefix is proven, or whose
+ * own error is, is decided there and never needs a deeper page. The next
+ * page is asked, and each of its sends and retries leaves, only while some
+ * still wanted Watch is undecided. A Watch decided on a prefix commits
+ * right there, synchronously while that prefix's proof is current, before
+ * any deeper page is asked: a deeper page's failure, the tick's deadline
+ * included, never takes it back. A failed scan is then thrown to the
+ * group's handler, which fails only the Watches it left undecided and
+ * unchanged.
+ */
+async function checkGithubActionsWorkflowRows(
+  github: WatchGithubCheck,
+  rows: readonly GithubActionsWorkflowWatchRecord[],
+  now: () => number,
+): Promise<void> {
+  const head = rows[0];
+  if (!head) return;
+  const decided = new Set<GithubActionsWorkflowWatchRecord>();
+  const undecided = () => {
+    const at = now();
+    return rows.filter((row) => !decided.has(row) && issueStillWanted(row, at));
+  };
+  const judge = (scan: WatchGithubWorkflowScan): boolean => {
+    const steps: Array<
+      [GithubActionsWorkflowWatchRecord, GithubWorkflowDecision]
+    > = [];
+    for (const row of undecided()) {
+      const step = advanceGithubWorkflowCursor(
+        row.progress.cursor.actionsWorkflow,
+        scan.prefix,
+        row.definition.source.event,
+      );
+      if (step.kind !== "more") steps.push([row, step]);
+    }
+    if (steps.length > 0) {
+      // Synchronous from here to every save this prefix decided.
+      github.assertCurrent();
+      const at = now();
+      for (const [row, step] of steps) {
+        decided.add(row);
+        if (issueStillWanted(row, at))
+          saveGithubActionsWorkflowCheck(row, step, at);
+      }
+    }
+    return undecided().length > 0;
+  };
+  let failure: { error: unknown } | undefined;
+  try {
+    await github.actionsWorkflow(
+      head.definition.source.workflowFile,
+      head.definition.actionsWorkflowPin,
+      {
+        demand: () => {
+          if (undecided().length === 0)
+            throw new GithubActionsWorkflowDemandGone();
+        },
+        more: judge,
+      },
+    );
+  } catch (error) {
+    if (!(error instanceof GithubActionsWorkflowDemandGone))
+      failure = { error };
+  }
+  if (failure) throw failure.error;
+}
+
+/**
+ * An issue, issue comment, review request, Actions run or workflow Watch still
  * current, still usable and whose target session still exists: a Watch that survives the removal of its
  * session until the next tick removes it is no reason to send, retry, fail,
  * hold or save anything for it. An archived target still counts. Its stored
@@ -1255,7 +1410,7 @@ function issueStillWanted(row: GithubSourceRecord, now: number): boolean {
 }
 
 /**
- * A review request or Actions run Watch's stored row, read again, is still
+ * A review request, Actions run or workflow Watch's stored row, read again, is still
  * exactly the one its check began with: the same kind, revision, session,
  * state, generation, definition (source, recipient or run, pins, account,
  * expiry and settings) and progress, unexpired by its own stored expiry. A
@@ -1268,7 +1423,9 @@ function reviewRequestUnchanged(row: GithubSourceRecord, now: number): boolean {
     ? isGithubReviewRequestWatch
     : isGithubActionsRunWatch(row)
       ? isGithubActionsRunWatch
-      : undefined;
+      : isGithubActionsWorkflowWatch(row)
+        ? isGithubActionsWorkflowWatch
+        : undefined;
   if (!kind) return true;
   const latest = watchStore.get(row.id);
   return (
@@ -1417,8 +1574,9 @@ export function noteGithubWatchThrottle(
 /**
  * The saved row a throttled read's Watch became after its request left (an
  * edit, a pause or a resume), while it still names the same pull request,
- * route and account and has neither ended nor expired. Only a deadline of
- * it may move: the throttle is evidence about GitHub, not about the row.
+ * route and account and has neither ended nor expired; a workflow Watch
+ * also with the same cursor and owed evidence. Only a deadline of it may
+ * move: the throttle is evidence about GitHub, not about the row.
  */
 function liveSuccessor(
   row: GithubSourceRecord,
@@ -1441,13 +1599,28 @@ function liveSuccessor(
     (isGithubIssueCommentWatch(latest) &&
       ("error" in savedIssueCommentState(latest) ||
         targetState(latest.sessionId) === "missing")) ||
-    ((isGithubReviewRequestWatch(latest) || isGithubActionsRunWatch(latest)) &&
+    ((isGithubReviewRequestWatch(latest) ||
+      isGithubActionsRunWatch(latest) ||
+      isGithubActionsWorkflowWatch(latest)) &&
       targetState(latest.sessionId) === "missing") ||
     reviewRequestsDamaged(latest) ||
     actionsRunDamaged(latest) ||
-    // An Actions run read answered for its session's Watch: one moved to
-    // another session is no longer that read's Watch.
-    (isGithubActionsRunWatch(row) && latest.sessionId !== row.sessionId)
+    actionsWorkflowDamaged(latest) ||
+    // An Actions run or workflow read answered for its session's Watch: one
+    // moved to another session is no longer that read's Watch.
+    ((isGithubActionsRunWatch(row) || isGithubActionsWorkflowWatch(row)) &&
+      latest.sessionId !== row.sessionId) ||
+    // A workflow read answered for one checkpoint and the owed facts frozen
+    // beside it: a cursor or evidence saved since, even at the same
+    // revision, is another read's.
+    (isGithubActionsWorkflowWatch(row) &&
+      (!isDeepStrictEqual(latest.progress.cursor, row.progress.cursor) ||
+        !isDeepStrictEqual(
+          "actionsWorkflowOwed" in latest.progress
+            ? latest.progress.actionsWorkflowOwed
+            : undefined,
+          row.progress.actionsWorkflowOwed,
+        )))
   )
     return undefined;
   const pin = ({ definition }: GithubSourceRecord) => [
@@ -1462,6 +1635,9 @@ function liveSuccessor(
     "authorAccountId" in definition ? definition.authorAccountId : undefined,
     "repositoryNodeId" in definition ? definition.repositoryNodeId : undefined,
     "actionsRunPin" in definition ? definition.actionsRunPin : undefined,
+    "actionsWorkflowPin" in definition
+      ? definition.actionsWorkflowPin
+      : undefined,
   ];
   return isDeepStrictEqual(pin(latest), pin(row)) ? latest : undefined;
 }
@@ -1480,8 +1656,9 @@ function holdLatestCheck(
 /**
  * A delivery that stopped being owed in flight (paused, edited, target
  * archived) keeps the throttle as the retry time of that same owed batch.
- * An Actions run batch is that batch only with the facts it was read for:
- * another outcome saved under the same ID is not the one this read answered.
+ * An Actions run or workflow batch is that batch only with the facts it was
+ * read for: another outcome saved under the same ID is not the one this read
+ * answered.
  */
 export function holdLatestDelivery(
   row: GithubSourceRecord,
@@ -1492,7 +1669,7 @@ export function holdLatestDelivery(
   const latest = liveSuccessor(row, now);
   if (
     latest?.progress.lastMatch?.id === batch.id &&
-    (!isGithubActionsRunWatch(row) ||
+    ((!isGithubActionsRunWatch(row) && !isGithubActionsWorkflowWatch(row)) ||
       isDeepStrictEqual(latest.progress.lastMatch, batch)) &&
     latest.progress.delivery?.state === "pending" &&
     (latest.progress.deliveryRetryAtMs ?? 0) < until
@@ -1612,6 +1789,14 @@ function stillUsable(row: GithubSourceRecord): boolean {
       !("error" in savedActionsRunState(latest))
     );
   }
+  if (isGithubActionsWorkflowWatch(row)) {
+    const latest = watchStore.get(row.id);
+    return (
+      !!latest &&
+      isGithubActionsWorkflowWatch(latest) &&
+      !("error" in savedActionsWorkflowState(latest))
+    );
+  }
   return true;
 }
 
@@ -1629,7 +1814,8 @@ function failGithubCheck(
     ((isGithubIssueWatch(row) ||
       isGithubIssueCommentWatch(row) ||
       isGithubReviewRequestWatch(row) ||
-      isGithubActionsRunWatch(row)) &&
+      isGithubActionsRunWatch(row) ||
+      isGithubActionsWorkflowWatch(row)) &&
       targetState(row.sessionId) === "missing")
   )
     return;
@@ -1681,7 +1867,10 @@ function settledByMerge(row: GithubWatchRecord): boolean {
  * event, filter or start. A repository's review request Watches share the
  * route, account, repository and its node ID, whatever their recipient.
  * One run's Actions run Watches share the route, account, repository, run
- * ID and all three private pins, whatever their session. A JSON array: no
+ * ID and all three private pins, whatever their session. One workflow's
+ * Watches share the route, account, repository, exact workflow file and all
+ * four private pins, whatever their filter, frequency, session or cursor.
+ * A JSON array: no
  * opaque ID can run into its neighbour.
  */
 function githubGroupKey(row: GithubSourceRecord): string {
@@ -1701,6 +1890,19 @@ function githubGroupKey(row: GithubSourceRecord): string {
       nodeId,
       repositoryId,
       repositoryNodeId,
+    ]);
+  }
+  if (isGithubActionsWorkflowWatch(row)) {
+    const { repositoryId, repositoryNodeId, workflowId, workflowNodeId } =
+      row.definition.actionsWorkflowPin;
+    return JSON.stringify([
+      "actionsWorkflow",
+      ...lane,
+      row.definition.source.workflowFile,
+      repositoryId,
+      repositoryNodeId,
+      workflowId,
+      workflowNodeId,
     ]);
   }
   if (isGithubReviewRequestWatch(row))
@@ -1850,7 +2052,10 @@ function selectThreads(rows: GithubSourceRecord[]): GithubSourceRecord[] {
  * scans its one repository for every recipient and session, then reads the
  * team membership only while a team or both Watch still wants it
  * ({@link checkGithubReviewRequestRows}). A run group reads its one run once
- * for every session's Watch of it ({@link checkGithubActionsRunRows}).
+ * for every session's Watch of it ({@link checkGithubActionsRunRows}). A
+ * workflow group scans its one workflow's runs once for every filter,
+ * frequency and session, no deeper than its Watches still need
+ * ({@link checkGithubActionsWorkflowRows}).
  */
 export async function checkGithubWatches(
   due: readonly GithubSourceRecord[],
@@ -1904,10 +2109,14 @@ export async function checkGithubWatches(
       deferDamagedCheck(row, tickAt);
       continue;
     }
-    // Review request or Actions run evidence that isn't exactly what that
-    // kind writes, on a Watch of that kind or any other, is never read for
-    // or grouped.
-    if (reviewRequestsDamaged(row) || actionsRunDamaged(row)) {
+    // Review request, Actions run or workflow evidence that isn't exactly
+    // what that kind writes, on a Watch of that kind or any other, is never
+    // read for or grouped.
+    if (
+      reviewRequestsDamaged(row) ||
+      actionsRunDamaged(row) ||
+      actionsWorkflowDamaged(row)
+    ) {
       deferDamagedCheck(row, tickAt);
       continue;
     }
@@ -1934,7 +2143,9 @@ export async function checkGithubWatches(
         // An issue or review request group's Watches need their target
         // session too.
         const requestGroup =
-          isGithubReviewRequestWatch(head) || isGithubActionsRunWatch(head);
+          isGithubReviewRequestWatch(head) ||
+          isGithubActionsRunWatch(head) ||
+          isGithubActionsWorkflowWatch(head);
         const issueGroup =
           isGithubIssueWatch(head) ||
           isGithubIssueCommentWatch(head) ||
@@ -1976,6 +2187,15 @@ export async function checkGithubWatches(
             demand,
           });
           if (!wanted()) continue;
+          // A workflow group scans its one workflow's runs.
+          if (source.kind === "githubActionsWorkflow") {
+            await checkGithubActionsWorkflowRows(
+              github,
+              rows.filter(isGithubActionsWorkflowWatch),
+              now,
+            );
+            continue;
+          }
           // A run group reads its one run, never a pull request or issue.
           if (source.kind === "githubActionsRun") {
             await checkGithubActionsRunRows(

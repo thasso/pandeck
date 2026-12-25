@@ -54,6 +54,21 @@ import {
   parseGithubActionsRun,
   type GithubActionsRunEvidence,
 } from "./githubActionsRunEvidence.ts";
+import {
+  GithubWorkflowRefusal,
+  assertGithubWorkflowLocator,
+  assertGithubWorkflowRepository,
+  isGithubWorkflowPage,
+  isGithubWorkflowPins,
+  parseGithubWorkflow,
+  parseGithubWorkflowRepository,
+  parseGithubWorkflowRunsPage,
+  type GithubWorkflowIdentity,
+  type GithubWorkflowLocator,
+  type GithubWorkflowPins,
+  type GithubWorkflowRepository,
+  type GithubWorkflowRunsPage,
+} from "./githubActionsWorkflowEvidence.ts";
 import { readGithubCommitChecks } from "./githubCheckObservations.ts";
 import {
   GithubCiRefusal,
@@ -3523,6 +3538,140 @@ export async function githubActionsRun(
   if (res.status !== 200 || res.nextLinked || res.nextUrl !== null)
     throw new GithubActionsRunRefusal("evidence");
   return parseGithubActionsRun(res.data, locator);
+}
+
+/** How long one workflow read may take, queue wait and retries included. */
+const WORKFLOW_READ_MS = 15_000;
+/** The largest workflow answer read, as the gateway's own bound. */
+const WORKFLOW_ANSWER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * One guarded workflow GET (`githubActionsWorkflowEvidence.ts`) on `config`:
+ * encoded checked segments, at most {@link WORKFLOW_ANSWER_BYTES} of body
+ * (the stream cancelled past it), no redirect followed, bounded to 15
+ * seconds including any gateway queue wait and busy retry under the
+ * caller's own signal, and through the body and its cleanup: an answer the
+ * bound overtakes is never parsed or cached, though a refusal's status and
+ * rate evidence already received still count (`maxBodyBytes`). Guarded by
+ * `dispatchGuard` at each actual send.
+ * Counts only as an effective `200` made as a principal `answeredBy`
+ * accepts (`account` otherwise; `answeredBy` also sees each answer's
+ * principal as it arrives, an error included, refusing with
+ * `GithubPrincipalChanged`). A provider failure THROWS as from
+ * `githubRequest`, a rate limit, an oversize answer and an abort included,
+ * also one that fires as the answer arrives.
+ */
+async function githubWorkflowGet(
+  config: GithubApiConfig,
+  path: string,
+  query: Record<string, number> | undefined,
+  options: GithubThreadReadOptions,
+): Promise<GithubResponse<unknown>> {
+  const signal = requestSignal(options.signal, WORKFLOW_READ_MS);
+  const res = await githubRequest<unknown>(config, "GET", path, {
+    ...(query !== undefined ? { query } : {}),
+    signal,
+    ...(options.dispatchGuard !== undefined
+      ? { dispatchGuard: options.dispatchGuard }
+      : {}),
+    answeredBy: options.answeredBy,
+    refuseRedirects: true,
+    effectiveLink: true,
+    maxBodyBytes: WORKFLOW_ANSWER_BYTES,
+  });
+  signal.throwIfAborted();
+  if (!options.answeredBy(res.principal))
+    throw new GithubWorkflowRefusal("account");
+  if (res.status !== 200) throw new GithubWorkflowRefusal("evidence");
+  return res;
+}
+
+const repoPath = (ref: Pick<RemoteRepoRef, "owner" | "repo">) =>
+  `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}`;
+
+/**
+ * A workflow Watch's repository proof (`githubWorkflowRepository` evidence):
+ * one `GET /repos/{owner}/{repo}` with no query, the edge's existing
+ * `repo.get`, guarded as `githubWorkflowGet`. A detail answer is never
+ * paged: one whose effective `Link`, live or served with a revalidation,
+ * is present at all, well formed or not, proves nothing. The repository
+ * must pass the Watch grammar before any send (`GithubWorkflowRefusal`
+ * `locator`). Its proven numeric and node IDs.
+ */
+export async function githubWorkflowRepository(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  options: GithubThreadReadOptions,
+): Promise<GithubWorkflowRepository> {
+  const locator = { owner: ref.owner, repo: ref.repo };
+  assertGithubWorkflowRepository(locator);
+  const res = await githubWorkflowGet(
+    config,
+    repoPath(ref),
+    undefined,
+    options,
+  );
+  if (res.link !== null) throw new GithubWorkflowRefusal("evidence");
+  return parseGithubWorkflowRepository(res.data, locator);
+}
+
+/**
+ * One workflow by its file name (`parseGithubWorkflow`): a single
+ * `GET /repos/{owner}/{repo}/actions/workflows/{file}` with no query,
+ * guarded as `githubWorkflowGet`, never a catalog, a returned URL or a
+ * workflow by display name. The locator must pass before any send
+ * (`locator`); an answer with any effective `Link`, as for
+ * `githubWorkflowRepository`, proves nothing. Its proven numeric and node
+ * IDs.
+ */
+export async function githubActionsWorkflow(
+  config: GithubApiConfig,
+  locator: GithubWorkflowLocator,
+  options: GithubThreadReadOptions,
+): Promise<GithubWorkflowIdentity> {
+  assertGithubWorkflowLocator(locator);
+  const res = await githubWorkflowGet(
+    config,
+    `${repoPath(locator)}/actions/workflows/${encodeURIComponent(locator.file)}`,
+    undefined,
+    options,
+  );
+  if (res.link !== null) throw new GithubWorkflowRefusal("evidence");
+  return parseGithubWorkflow(res.data, locator);
+}
+
+/**
+ * Page `page` (1 to 10) of the pinned workflow's runs
+ * (`parseGithubWorkflowRunsPage`): one
+ * `GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs` with
+ * exactly `per_page=100` and `page`, built here, never from a returned
+ * `Link`, guarded as `githubWorkflowGet`. The answer's effective whole
+ * `Link`, a revalidated one included, is proven with its body. The locator,
+ * pins and page must pass before any send (`locator`). Nothing of the
+ * answer but the proven scalars is returned.
+ */
+export async function githubActionsWorkflowRunsPage(
+  config: GithubApiConfig,
+  locator: GithubWorkflowLocator,
+  pins: GithubWorkflowPins,
+  page: number,
+  options: GithubThreadReadOptions,
+): Promise<GithubWorkflowRunsPage> {
+  assertGithubWorkflowLocator(locator);
+  if (!isGithubWorkflowPins(pins) || !isGithubWorkflowPage(page))
+    throw new GithubWorkflowRefusal("locator");
+  const res = await githubWorkflowGet(
+    config,
+    `${repoPath(locator)}/actions/workflows/${pins.workflowId}/runs`,
+    { per_page: 100, page },
+    options,
+  );
+  return parseGithubWorkflowRunsPage(
+    res.data,
+    res.link ?? null,
+    { ...locator, pins },
+    page,
+  );
 }
 
 /** How long one half of a CI evidence read may take, queue wait included. */

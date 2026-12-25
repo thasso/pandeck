@@ -1676,8 +1676,9 @@ describe("V7 behind the frozen pre-Task-1450 matcher", () => {
 });
 
 test("every id Task-1450 adds was sent by a write tool above, and no later id", () => {
-  // PR5's 22, then Task-1450's 17, then the reply Watch's review comments
-  // and the comment Watch's username read.
+  // PR5's 22, then Task-1450's 17, then the reply Watch's review comments,
+  // the comment Watch's username read and the workflow Watch's file read
+  // and run pages. No write tool sends any id after Task-1450's.
   const task1450 = GITHUB_API_IDS.slice(22, 39);
   expect(task1450).toHaveLength(17);
   expect(task1450[0]).toBe("user.get");
@@ -1685,7 +1686,11 @@ test("every id Task-1450 adds was sent by a write tool above, and no later id", 
   expect(GITHUB_API_IDS.slice(39)).toEqual([
     "pulls.reviewComments",
     "graphql.watchUser",
+    "actions.workflow",
+    "actions.workflowRuns",
   ]);
   expect(hits.has("pulls.reviewComments")).toBe(false);
   expect(hits.has("graphql.watchUser")).toBe(false);
+  expect(hits.has("actions.workflow")).toBe(false);
+  expect(hits.has("actions.workflowRuns")).toBe(false);
 });

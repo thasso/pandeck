@@ -153,11 +153,22 @@ export const GITHUB_API_IDS = [
   "pulls.reviewComments",
   // One username's login and account ID, for comment Watches naming a user.
   "graphql.watchUser",
+  // One workflow file's identity and its run pages, for workflow Watches.
+  "actions.workflow",
+  "actions.workflowRuns",
 ] as const;
 type GithubApiId = (typeof GITHUB_API_IDS)[number];
 
 const OWNER_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const NUMBER_RE = /^[0-9]{1,12}$/;
+/** A workflow ID as Pandeck sends one: positive canonical decimal, 12 digits. */
+const WORKFLOW_ID_RE = /^[1-9][0-9]{0,11}$/;
+/**
+ * A workflow file name as Pandeck sends one: one ASCII segment, no leading
+ * dot, ending `.yml` or `.yaml`. Mirrors Pandeck's own grammar
+ * (`githubActionsWorkflowEvidence.ts`), which the gateway may not import.
+ */
+const WORKFLOW_FILE_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,90}\.ya?ml$/;
 const UUID_RE =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 /** A commit id as Pandeck sends it: 40 lowercase hex, never SHA-256. */
@@ -226,7 +237,16 @@ function isLabel(value: string): boolean {
   );
 }
 
-type SegmentClass = "o" | "r" | "n" | "id" | "uuid" | "oid" | "label";
+type SegmentClass =
+  | "o"
+  | "r"
+  | "n"
+  | "id"
+  | "uuid"
+  | "oid"
+  | "label"
+  | "workflowId"
+  | "workflowFile";
 
 type Segment =
   | { literal: string }
@@ -237,7 +257,9 @@ type Segment =
 function pattern(text: string): Segment[] {
   return text.split("/").map((part): Segment => {
     if (part === "{branch…}") return { class: "branch" };
-    const name = /^\{(o|r|n|id|uuid|oid|label)\}$/.exec(part)?.[1];
+    const name = /^\{(o|r|n|id|uuid|oid|label|workflowId|workflowFile)\}$/.exec(
+      part,
+    )?.[1];
     return name ? { class: name as SegmentClass } : { literal: part };
   });
 }
@@ -266,6 +288,10 @@ function segmentMatches(
       return OID_RE.test(value);
     case "label":
       return isLabel(value);
+    case "workflowId":
+      return WORKFLOW_ID_RE.test(value);
+    case "workflowFile":
+      return WORKFLOW_FILE_RE.test(value);
   }
 }
 
@@ -721,6 +747,22 @@ const REST: readonly Entry[] = [
     method: "GET",
     path: pattern("repos/{o}/{r}/pulls/{n}/comments"),
     query: PAGED_10,
+    required: ["per_page", "page"],
+  },
+  // Workflow Watches: one workflow by its file name, never a catalog, and
+  // its run pages by the numeric workflow ID the file read proved, always
+  // exactly 100 rows a page and at most ten pages.
+  {
+    id: "actions.workflow",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/actions/workflows/{workflowFile}"),
+    query: {},
+  },
+  {
+    id: "actions.workflowRuns",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/actions/workflows/{workflowId}/runs"),
+    query: { per_page: oneOf("100"), page: count(10) },
     required: ["per_page", "page"],
   },
 ];

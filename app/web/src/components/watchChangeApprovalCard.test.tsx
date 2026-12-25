@@ -856,6 +856,86 @@ it("shows a CI create's full commit or followed pull request, outcome and limits
   ).toBe("https://github.com/acme/web/pull/7");
 });
 
+it("shows a workflow create with its workflow link, filter, start, rules and the re-read on approval, and a resume that states what a pause can miss", () => {
+  const workflow: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    frequency: "continuous",
+    pendingMatch: false,
+    source: {
+      kind: "githubActionsWorkflow",
+      repo: "acme/web",
+      workflowFile: "deploy.yml",
+      event: "failures",
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: workflow },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Workflowdeploy.yml in acme/web");
+  expect(text).toContain("Prompt onFailures");
+  expect(text).toContain("Runs finished after approval");
+  for (const rule of [
+    "the repository and workflow must be the ones proposed, or nothing is created",
+    // Only attempts already finished are suppressed (O1).
+    "Attempts among them that already finished never prompt; unfinished runs are followed.",
+    "couldn’t start",
+    "newest 100 runs",
+    "back to where the last check stopped",
+    "even if a newer attempt replaced the one it saw",
+    "grants no authority to rerun, cancel or approve a run",
+  ])
+    expect(text).toContain(rule);
+  expect(text).not.toContain(
+    "Those runs become the starting point and never prompt",
+  );
+  expect(
+    [...host.querySelectorAll('a[href^="https://github.com/"]')].map((link) =>
+      link.getAttribute("href"),
+    ),
+  ).toEqual(["https://github.com/acme/web/actions/workflows/deploy.yml"]);
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: { ...workflow, state: "paused" },
+  });
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "Resuming continues from where the Watch stopped.",
+  );
+  // A followed run counts deeper; only picking up a retry needs the window.
+  expect(host.textContent).toContain(
+    "the latest attempt of runs it was following, even beyond the newest 100",
+  );
+  expect(host.textContent).toContain(
+    "A rerun of a run it last saw finished is picked up only while that run is among the newest 100.",
+  );
+  expect(host.textContent).not.toContain(
+    "counts only if it is still among the newest 100",
+  );
+  expect(host.textContent).not.toContain("others can be missed");
+  expect(host.textContent).not.toContain("Approving reads");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "create",
+    settings: {
+      ...workflow,
+      source: { ...workflow.source, workflowFile: "../x.yml" },
+    } as typeof workflow,
+  });
+  expect(host.textContent).toContain("Unreadable saved locator");
+  expect(host.querySelector('a[href^="https://github.com/"]')).toBeNull();
+});
+
 it("shows an Actions run create with its run link, any outcome and the immediate wake when already finished, and a resume that checks the run again", () => {
   const run: WatchChangeApprovalBody["settings"] = {
     ...settings,

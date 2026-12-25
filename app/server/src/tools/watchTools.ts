@@ -1,6 +1,8 @@
 import {
   GITHUB_ACTIONS_RUN_ID_MAX,
+  GITHUB_ACTIONS_WORKFLOW_EVENTS,
   githubActionsRunLocator,
+  isGithubActionsWorkflowFile,
   GITHUB_CI_WATCH_EVENTS,
   GITHUB_COMMENT_AUTHORS,
   GITHUB_ISSUE_WATCH_EVENTS,
@@ -26,14 +28,15 @@ import {
   type WatchEdit,
 } from "@assistant/shared/watches";
 import {
-  actionsRunTargetAgrees,
   effectiveWatchState,
   isGithubIssueCommentWatch,
   isGithubIssueWatch,
   isGithubReviewRequestWatch,
   isGithubActionsRunWatch,
+  isGithubActionsWorkflowWatch,
   isGithubPullRequestCommentWatch,
   isGithubThreadResolutionWatch,
+  sessionBoundTargetAgrees,
   watchStore,
   type WatchRecord,
 } from "../db/watchStore.ts";
@@ -69,6 +72,11 @@ import {
   publicActionsRunSettings,
   publicActionsRunSource,
 } from "../watches/watchGithubActionsRun.ts";
+import {
+  publicActionsWorkflowProgress,
+  publicActionsWorkflowSettings,
+  publicActionsWorkflowSource,
+} from "../watches/watchGithubActionsWorkflow.ts";
 
 const WATCH_ID = /^[a-f\d-]{36}$/;
 const STATES = ["active", "paused", "completed", "expired"] as const;
@@ -464,6 +472,31 @@ const githubActionsRunCreateFields = {
     maximum: GITHUB_ACTIONS_RUN_ID_MAX,
   },
 };
+const githubActionsWorkflowCreateFields = {
+  ...editFields,
+  frequency: {
+    type: "string",
+    enum: FREQUENCIES,
+    description:
+      "once: prompts for the lowest-numbered matching run of the first check that finds any, then ends. continuous: prompts once per check that finds matches, counting all of them and naming up to three.",
+  },
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubActionsWorkflow" },
+  repo: githubReviewCreateFields.repo,
+  workflowFile: {
+    type: "string",
+    minLength: 5,
+    maxLength: 96,
+    description:
+      "The workflow's file name in .github/workflows, ending .yml or .yaml, like deploy.yml: never a path, link or display name.",
+  },
+  event: {
+    type: "string",
+    enum: GITHUB_ACTIONS_WORKFLOW_EVENTS,
+    description:
+      "failures: an attempt concluding failure, timed_out or startup_failure. completed: any conclusion, cancelled and skipped included. Setup is silent: attempts already finished never match, and unfinished runs among the newest 100 are followed. Later checks read the newest 100 runs and page deeper for new runs back to the last checkpoint and for followed unfinished runs, at most 1,000 runs. A rerun of a run last seen finished is picked up only within the newest 100; once followed, a run's latest attempt matches when it finishes, even deeper or after a newer attempt replaced it. GitHub can replace attempts between checks, so some can be missed. Checked about every 5 minutes.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -554,6 +587,28 @@ function createRequest(
         ),
         // The one start: requests pending at setup count.
         start: "includeCurrent",
+      },
+    };
+  }
+  if (fields.source === "githubActionsWorkflow") {
+    exact(fields, [
+      "operation",
+      ...Object.keys(githubActionsWorkflowCreateFields),
+    ]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubActionsWorkflowFile(fields.workflowFile))
+      throw new Error(
+        "workflowFile must be a file name in .github/workflows ending .yml or .yaml, like deploy.yml.",
+      );
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubActionsWorkflow",
+        repo: fields.repo as string,
+        workflowFile: fields.workflowFile,
+        event: oneOf(fields.event, "event", GITHUB_ACTIONS_WORKFLOW_EVENTS),
       },
     };
   }
@@ -768,6 +823,7 @@ function createRequest(
       "githubIssueComment",
       "githubReviewRequest",
       "githubActionsRun",
+      "githubActionsWorkflow",
     ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
@@ -901,7 +957,9 @@ function listedProgress(row: WatchRecord) {
               ? publicReviewRequestProgress(row)
               : isGithubActionsRunWatch(row)
                 ? publicActionsRunProgress(row)
-                : row.progress;
+                : isGithubActionsWorkflowWatch(row)
+                  ? publicActionsWorkflowProgress(row)
+                  : row.progress;
   return {
     lastCheckedAtMs,
     checkFailed: checkError !== undefined,
@@ -966,7 +1024,7 @@ const read = defineAgentTool({
     // Before any filter or limit: a Watch it may not see counts nowhere.
     const matches = watchStore
       .forSession(sessionId)
-      .filter(actionsRunTargetAgrees)
+      .filter(sessionBoundTargetAgrees)
       .map((row) => ({ ...row, state: effectiveWatchState(row, now) }))
       .filter((row) => state === undefined || row.state === state);
     const watches = matches.slice(0, max).map((row) => {
@@ -988,11 +1046,13 @@ const read = defineAgentTool({
           ? listedSettings(publicThreadReplySettings(definition))
           : definition.source.kind === "githubActionsRun"
             ? listedSettings(publicActionsRunSettings(definition))
-            : {
-                name: definition.name,
-                frequency: definition.frequency,
-                expiresAtMs: definition.expiresAtMs,
-              }),
+            : definition.source.kind === "githubActionsWorkflow"
+              ? listedSettings(publicActionsWorkflowSettings(definition))
+              : {
+                  name: definition.name,
+                  frequency: definition.frequency,
+                  expiresAtMs: definition.expiresAtMs,
+                }),
         source:
           definition.source.kind === "jiraComment"
             ? {
@@ -1016,33 +1076,35 @@ const read = defineAgentTool({
                       ? publicIssueCommentLocator(definition.source)
                       : definition.source.kind === "githubActionsRun"
                         ? publicActionsRunSource(definition.source)
-                        : definition.source.kind === "githubReviewRequest"
-                          ? (({ kind, repo, recipient }) => ({
-                              kind,
-                              repo,
-                              recipient,
-                            }))(publicReviewRequestSource(definition.source))
-                          : definition.source.kind === "githubIssueState"
-                            ? (({ kind, repo, number, event }) => ({
+                        : definition.source.kind === "githubActionsWorkflow"
+                          ? publicActionsWorkflowSource(definition.source)
+                          : definition.source.kind === "githubReviewRequest"
+                            ? (({ kind, repo, recipient }) => ({
                                 kind,
                                 repo,
-                                number,
-                                event,
-                              }))(publicIssueSource(definition.source))
-                            : definition.source.kind === "githubCi" &&
-                                definition.source.sha !== undefined
-                              ? {
-                                  kind: definition.source.kind,
-                                  repo: definition.source.repo,
-                                  sha: definition.source.sha,
-                                  event: definition.source.event,
-                                }
-                              : {
-                                  kind: definition.source.kind,
-                                  repo: definition.source.repo,
-                                  number: definition.source.number,
-                                  event: definition.source.event,
-                                },
+                                recipient,
+                              }))(publicReviewRequestSource(definition.source))
+                            : definition.source.kind === "githubIssueState"
+                              ? (({ kind, repo, number, event }) => ({
+                                  kind,
+                                  repo,
+                                  number,
+                                  event,
+                                }))(publicIssueSource(definition.source))
+                              : definition.source.kind === "githubCi" &&
+                                  definition.source.sha !== undefined
+                                ? {
+                                    kind: definition.source.kind,
+                                    repo: definition.source.repo,
+                                    sha: definition.source.sha,
+                                    event: definition.source.event,
+                                  }
+                                : {
+                                    kind: definition.source.kind,
+                                    repo: definition.source.repo,
+                                    number: definition.source.number,
+                                    event: definition.source.event,
+                                  },
         ...listedProgress(row),
       };
     });
@@ -1059,7 +1121,7 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, with source githubPullRequestComment new general comments there by everyone, bots or one user, with source githubIssueState one GitHub.com issue being closed or reopened, with source githubIssueComment new comments on one GitHub.com issue, open or closed, by everyone, bots or one user, with source githubReviewRequest review requests for the connected account or its teams on one GitHub.com repository's open pull requests, or with source githubActionsRun one GitHub.com Actions workflow run finishing, whatever its conclusion, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author, user or recipient filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, with source githubPullRequestComment new general comments there by everyone, bots or one user, with source githubIssueState one GitHub.com issue being closed or reopened, with source githubIssueComment new comments on one GitHub.com issue, open or closed, by everyone, bots or one user, with source githubReviewRequest review requests for the connected account or its teams on one GitHub.com repository's open pull requests, with source githubActionsRun one GitHub.com Actions workflow run finishing, whatever its conclusion, or with source githubActionsWorkflow later runs of one GitHub.com repository's workflow file finishing, failures or every completion, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author, user or recipient filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
     "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply comment bot issue comments review requested actions workflow run finished build event wake notify once continuous",
   parameters: {
@@ -1205,6 +1267,15 @@ const manage = defineAgentTool({
             "source",
             "name",
             "prompt",
+            "frequency",
+          ]),
+          variant("create", githubActionsWorkflowCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "workflowFile",
+            "event",
             "frequency",
           ]),
           variant("create", githubThreadReplyCreateFields, [

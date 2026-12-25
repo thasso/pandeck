@@ -27,6 +27,8 @@ import type { WorktreeRow } from "./db/worktreeStore.ts";
 import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
 import {
   githubActionsRun,
+  githubActionsWorkflow,
+  githubActionsWorkflowRunsPage,
   githubIssueComments,
   githubIssueState,
   githubPullRequestComments,
@@ -35,6 +37,7 @@ import {
   githubReviewRequests,
   githubTeamMembership,
   githubUserAccountId,
+  githubWorkflowRepository,
   hostingProviderFor,
   repositoryCapabilitiesFor,
   setGithubMergeWaitForTests,
@@ -130,17 +133,23 @@ const WRITE_TOOL_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
 /**
  * Ids added after Task-1450 that the pull-request provider sends: the reply
  * Watch's review comment pages and the comment Watch's username read, each
- * hit by its own flow below; and a write tool's id the provider now also
- * sends, the workflow run read (`githubActionsRun`).
+ * hit by its own flow below; a write tool's id the provider now also
+ * sends, the workflow run read (`githubActionsRun`); and the workflow
+ * Watch's file read and run pages (`githubActionsWorkflow`,
+ * `githubActionsWorkflowRunsPage`).
  */
 const LATER_PROVIDER_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
   "pulls.reviewComments",
   "graphql.watchUser",
   "actions.run",
+  "actions.workflow",
+  "actions.workflowRuns",
 ]);
 const refusals: string[] = [];
 /** Each admitted request: its repository path and whether it asked for the PAT. */
 const sent: Array<{ id: string; path: string; pat: boolean }> = [];
+/** Each admitted request's query string, as the edge rebuilt it. */
+const searches: string[] = [];
 const oidPaths: string[] = [];
 let login = "octo-user";
 /** When set, `/user/teams` answers under this login (an account switch). */
@@ -460,6 +469,8 @@ function github(match: GithubApiMatch, body: unknown): Answer {
       return [
         200,
         {
+          id: 4_001,
+          node_id: "R_kgDOFlows",
           full_name: "acme/web",
           default_branch: "main",
           allow_squash_merge: true,
@@ -724,6 +735,59 @@ function github(match: GithubApiMatch, body: unknown): Answer {
         },
       ];
     }
+    case "actions.workflow": {
+      const [, owner, repo, file] =
+        /^\/repos\/([^/]+)\/([^/]+)\/actions\/workflows\/([^/]+)$/.exec(
+          match.path,
+        )!;
+      return [
+        200,
+        {
+          id: 3_160,
+          node_id: "W_kwDOFlows",
+          name: "CI",
+          path: `.github/workflows/${file}`,
+          state: "active",
+          url: `https://api.github.com/repos/${owner}/${repo}/actions/workflows/3160`,
+        },
+      ];
+    }
+    case "actions.workflowRuns": {
+      const [, owner, repo] =
+        /^\/repos\/([^/]+)\/([^/]+)\/actions\/workflows\/3160\/runs$/.exec(
+          match.path,
+        )!;
+      // 150 runs, numbered 150 down to 1: 100 on page 1, 50 on page 2.
+      const from = (page - 1) * 100;
+      const rows = Array.from({ length: Math.min(100, 150 - from) }, (_, i) => {
+        const number = 150 - from - i;
+        return {
+          id: 7_000_000_000 + number,
+          node_id: `WFR_flows${number}`,
+          run_number: number,
+          run_attempt: 1,
+          status: "completed",
+          conclusion: "failure",
+          workflow_id: 3_160,
+          path: ".github/workflows/ci.yml",
+          html_url: `https://github.com/${owner}/${repo}/actions/runs/${7_000_000_000 + number}`,
+          repository: {
+            id: 4_001,
+            node_id: "R_kgDOFlows",
+            full_name: `${owner}/${repo}`,
+          },
+        };
+      });
+      return [
+        200,
+        { total_count: 150, workflow_runs: rows },
+        page === 1
+          ? {
+              link: `<https://api.github.com/repositories/4001/actions/workflows/3160/runs?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/4001/actions/workflows/3160/runs?per_page=100&page=2>; rel="last"`,
+            }
+          : {},
+      ];
+    }
     case "user.get":
     case "pulls.reviewCreate":
     case "pulls.commentReply":
@@ -775,6 +839,7 @@ beforeAll(async () => {
           path: match.path,
           pat: decoded.credential === "pat",
         });
+        searches.push(match.search);
         const [status, body, headers = {}] = github(match, decoded.body?.value);
         return {
           ok: true,
@@ -1584,6 +1649,95 @@ test("Actions run read: the one run GET passes the real edge on the App user rou
   ]);
 });
 
+test("workflow Watch: the repository read, the file read and both run pages pass the real edge on the App user route and the PAT-request route, exactly as sent; nothing else is read", async () => {
+  sent.length = 0;
+  searches.length = 0;
+  for (const [owner, repo, pat] of [
+    ["acme", "web", false],
+    ["gamma", "app", true],
+  ] as const) {
+    const config = githubConfigForRepo(owner, repo)!;
+    expect("gateway" in config && config.credential === "pat").toBe(pat);
+    const options = {
+      answeredBy: (principal: string) =>
+        githubAnswerIsFrom(config, principal, login),
+    };
+    if (!pat)
+      expect(
+        await githubWorkflowRepository(config, { owner, repo }, options),
+      ).toEqual({ repositoryId: 4_001, repositoryNodeId: "R_kgDOFlows" });
+    const locator = { owner, repo, file: "ci.yml" };
+    const workflow = await githubActionsWorkflow(config, locator, options);
+    expect(workflow).toEqual({
+      workflowId: 3_160,
+      workflowNodeId: "W_kwDOFlows",
+    });
+    const pins = {
+      repositoryId: 4_001,
+      repositoryNodeId: "R_kgDOFlows",
+      ...workflow,
+    };
+    const first = await githubActionsWorkflowRunsPage(
+      config,
+      locator,
+      pins,
+      1,
+      options,
+    );
+    const second = await githubActionsWorkflowRunsPage(
+      config,
+      locator,
+      pins,
+      2,
+      options,
+    );
+    expect([first.total, first.runs.length, first.next]).toEqual([
+      150,
+      100,
+      true,
+    ]);
+    expect([second.total, second.runs.length, second.next]).toEqual([
+      150,
+      50,
+      false,
+    ]);
+    expect([first.runs[0]!.runNumber, second.runs.at(-1)!.runNumber]).toEqual([
+      150, 1,
+    ]);
+  }
+  const runs = (owner: string, repo: string, pat: boolean) => ({
+    id: "actions.workflowRuns",
+    path: `/repos/${owner}/${repo}/actions/workflows/3160/runs`,
+    pat,
+  });
+  expect(sent).toEqual([
+    { id: "repo.get", path: "/repos/acme/web", pat: false },
+    {
+      id: "actions.workflow",
+      path: "/repos/acme/web/actions/workflows/ci.yml",
+      pat: false,
+    },
+    runs("acme", "web", false),
+    runs("acme", "web", false),
+    {
+      id: "actions.workflow",
+      path: "/repos/gamma/app/actions/workflows/ci.yml",
+      pat: true,
+    },
+    runs("gamma", "app", true),
+    runs("gamma", "app", true),
+  ]);
+  expect(searches).toEqual([
+    "",
+    "",
+    "per_page=100&page=1",
+    "per_page=100&page=2",
+    "",
+    "per_page=100&page=1",
+    "per_page=100&page=2",
+  ]);
+});
+
 // --- the verdict ------------------------------------------------------------
 
 test("no request was refused, and every allowlist id was hit", () => {
@@ -1595,13 +1749,15 @@ test("no request was refused, and every allowlist id was hit", () => {
     "pulls.reviewComments",
     "graphql.watchUser",
     "actions.run",
+    "actions.workflow",
+    "actions.workflowRuns",
   ]);
   expect(
     GITHUB_API_IDS.filter(
       (id) => !WRITE_TOOL_IDS.has(id) && !LATER_PROVIDER_IDS.has(id),
     ),
   ).toHaveLength(22);
-  expect(GITHUB_API_IDS).toHaveLength(22 + 16 + 3);
+  expect(GITHUB_API_IDS).toHaveLength(22 + 16 + 5);
   expect(
     GITHUB_API_IDS.filter((id) => !hits.has(id) && !WRITE_TOOL_IDS.has(id)),
   ).toEqual([]);
