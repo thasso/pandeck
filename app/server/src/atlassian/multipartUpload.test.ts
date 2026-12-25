@@ -4,6 +4,7 @@
  * per-piece copies for every input type (v07 Y1/Y2), and the owned lifecycle
  * (v05 W1) with the retention oracles and their control (v06 X1, v07 Y3).
  */
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import {
@@ -41,25 +42,53 @@ async function drain(
  * `executeAttachmentChange` built before P8a), with its boundary replaced by
  * `boundary`. Never derived from the new encoder.
  */
-async function formDataBody(
-  input: Omit<MultipartUploadInput, "sha256">,
+function formDataBody(
+  { bytes, ...metadata }: Omit<MultipartUploadInput, "sha256">,
   boundary: string,
-): Promise<Buffer> {
-  const form = new FormData();
-  form.append(
-    "file",
-    new Blob([new Uint8Array(input.bytes)], {
-      type: input.mediaType || "application/octet-stream",
-    }),
-    input.fileName,
+): Buffer {
+  // Use real Node even when Vitest is running inside Bun. Pass the file bytes
+  // as binary stdin, separate from the JSON form metadata.
+  const result = spawnSync(
+    process.versions.bun ? "node" : process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+        import { readFileSync } from "node:fs";
+        if (process.versions.bun) throw new Error("expected Node FormData");
+        const { mediaType, fileName, fields } = JSON.parse(process.argv[1]);
+        const form = new FormData();
+        form.append("file", new Blob([readFileSync(0)], {
+          type: mediaType || "application/octet-stream",
+        }), fileName);
+        for (const [name, value] of fields) form.append(name, value);
+        const response = new Response(form);
+        const boundary = /boundary=(.+)$/.exec(
+          response.headers.get("content-type") ?? "",
+        )?.[1];
+        if (!boundary) throw new Error("FormData answered no boundary");
+        process.stdout.write(boundary + "\\n");
+        process.stdout.write(Buffer.from(await response.arrayBuffer()));
+      `,
+      JSON.stringify(metadata),
+    ],
+    {
+      input: bytes,
+      maxBuffer: bytes.byteLength + MIB,
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        TMPDIR: process.env.TMPDIR,
+      },
+    },
   );
-  for (const [name, value] of input.fields) form.append(name, value);
-  const response = new Response(form);
-  const theirs = /boundary=(.+)$/.exec(
-    response.headers.get("content-type") ?? "",
-  )?.[1];
-  if (!theirs) throw new Error("FormData answered no boundary");
-  const raw = Buffer.from(await response.arrayBuffer());
+  if (result.error) throw result.error;
+  if (result.status !== 0)
+    throw new Error(`Node FormData failed: ${result.stderr.toString()}`);
+  const separator = result.stdout.indexOf(0x0a);
+  if (separator <= 0) throw new Error("FormData answered no boundary");
+  const theirs = result.stdout.subarray(0, separator).toString("latin1");
+  const raw = result.stdout.subarray(separator + 1);
   const parts: Buffer[] = [];
   let at = 0;
   for (;;) {
@@ -144,9 +173,7 @@ describe("byte equality with Node's FormData", () => {
     async (_name, { input }) => {
       const upload = multipartUpload({ ...input, sha256: sha256(input.bytes) });
       const { body } = await drain(upload);
-      expect(body.equals(await formDataBody(input, boundaryOf(upload)))).toBe(
-        true,
-      );
+      expect(body.equals(formDataBody(input, boundaryOf(upload)))).toBe(true);
       expect(upload.contentLength).toBe(body.byteLength);
       expect(upload.state).toBe("completed");
     },
@@ -239,9 +266,7 @@ describe("every file piece is a fresh copy", () => {
     expect(body.subarray(head, head + source.byteLength).equals(source)).toBe(
       true,
     );
-    expect(body.equals(await formDataBody(input, boundaryOf(upload)))).toBe(
-      true,
-    );
+    expect(body.equals(formDataBody(input, boundaryOf(upload)))).toBe(true);
   });
 });
 

@@ -147,7 +147,9 @@ test("100 MiB arrives whole with Content-Length framing, within 16 MiB live", as
       fields: [["minorEdit", "true"]],
     });
     contentLength = upload.contentLength;
-    // The transfer's own live figure: the source is part of the baseline.
+    // Include the pinned source in the live baseline. Bun accounts for its
+    // backing buffer only once materialized; keep the view in this scope.
+    void source.buffer;
     await settleGc();
     const live = process.memoryUsage();
     const liveBase = live.arrayBuffers + live.heapUsed;
@@ -224,6 +226,16 @@ interface PeerLog {
   response?: ServerResponse;
   contentType: string;
   bytes: Buffer[];
+  peerEnded?: Promise<void>;
+}
+
+function peerEnd(request: IncomingMessage): Promise<void> {
+  return new Promise((resolve) => {
+    request.socket.once("close", () => resolve());
+    request.once("end", () => resolve());
+    request.once("aborted", () => resolve());
+    request.once("error", () => resolve());
+  });
 }
 
 /** Answers `status` after the headers and 1 MiB, then stops reading. */
@@ -294,6 +306,7 @@ const SCENARIOS: Scenario[] = [
     handler: (log) => (request) => {
       log.request = request;
       log.contentType = request.headers["content-type"] ?? "";
+      log.peerEnded = peerEnd(request);
       request.pause();
     },
     outcome: (error) => {
@@ -384,12 +397,7 @@ describe("the shared executor's upload against a local peer", () => {
         // Resumed, the peer sees its connection end within 2 s and never a
         // closing boundary.
         const request = log.request!;
-        const ended = new Promise<void>((resolve) => {
-          request.socket.once("close", () => resolve());
-          request.once("end", () => resolve());
-          request.once("aborted", () => resolve());
-          request.once("error", () => resolve());
-        });
+        const ended = log.peerEnded ?? peerEnd(request);
         request.on("data", (chunk: Buffer) => log.bytes.push(chunk));
         request.resume();
         await expect(

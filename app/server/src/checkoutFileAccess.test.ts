@@ -83,9 +83,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       handle.close = () => {
         const hold = nativeClose.hold;
         nativeClose.hold = undefined;
-        if (!hold) return close();
+        if (!hold) return close.call(handle);
         hold.reached();
-        return hold.released.then(() => close());
+        return hold.released.then(() => close.call(handle));
       };
       return handle;
     },
