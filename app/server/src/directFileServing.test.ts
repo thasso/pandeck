@@ -125,6 +125,15 @@ beforeAll(async () => {
       track(res, handleFileGrantRequest(req, res, url));
       return;
     }
+    if (url.pathname === `/api/files${dir}/destroy-flush.bin`) {
+      // Model Bun's response-layer abort after writeHead on both runtimes.
+      // Closing the socket directly still behaves natively.
+      res.destroy = function () {
+        assert.equal(this.headersSent, true);
+        this.socket?.end("\r\n");
+        return this;
+      };
+    }
     track(res, handleDirectFileRequest(req, res, url, {}));
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -1114,6 +1123,16 @@ describe("open failures answer from the base branch", () => {
     failFileForTests(path, { phase: "open", code: "EACCES" });
     const { received } = rawRequest(`/api/files${path}`);
     assert.equal((await received).byteLength, 0);
+    await assertNothingLeaked();
+    assert.equal(fileFaultArmedForTests(path), false);
+  });
+
+  test("by absolute path: an open failure bypasses a response abort that flushes bytes", async () => {
+    const path = join(dir, "destroy-flush.bin");
+    writeFileSync(path, bytes);
+    failFileForTests(path, { phase: "open", code: "EACCES" });
+    const { received } = rawRequest(`/api/files${path}`);
+    assert.deepEqual(await received, Buffer.alloc(0));
     await assertNothingLeaked();
     assert.equal(fileFaultArmedForTests(path), false);
   });
