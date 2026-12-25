@@ -58,11 +58,11 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import https from "node:https";
-import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -71,6 +71,7 @@ import {
   issueLeafCertificate,
   loadOrCreateCa,
 } from "../packageProxy/certificateAuthority.ts";
+import { listenHandedHttps, onIncompleteRequestClose } from "./handedHttps.ts";
 
 export const FAKE_GITHUB_CLIENT = {
   clientId: "fake-github-client-id",
@@ -175,6 +176,8 @@ export interface SeenGithubRequest {
    */
   rawBodySha256?: string;
   rawBodyLength?: number;
+  /** Whether the complete message framing reached the socket tap. */
+  rawBodyComplete?: boolean;
   framing?: "chunked" | "length" | "none";
   /** git routes: whether the body ended; a cut upload is recorded false. */
   complete?: boolean;
@@ -433,7 +436,10 @@ class RawTap {
    * a message cut short takes everything that arrived.
    */
   take():
-    | Pick<SeenGithubRequest, "rawBodySha256" | "rawBodyLength" | "framing">
+    | Pick<
+        SeenGithubRequest,
+        "rawBodySha256" | "rawBodyLength" | "rawBodyComplete" | "framing"
+      >
     | undefined {
     const buf = Buffer.concat(this.chunks);
     const message = rawMessage(buf);
@@ -447,6 +453,7 @@ class RawTap {
     return {
       rawBodySha256: createHash("sha256").update(body).digest("hex"),
       rawBodyLength: body.length,
+      rawBodyComplete: message.end !== undefined,
       framing: message.framing,
     };
   }
@@ -505,7 +512,14 @@ function routeOf(hostField: string | undefined, method: string, path: string) {
   return "other";
 }
 
-export async function startGithubFake(): Promise<GithubFake> {
+export async function startGithubFake(
+  options: {
+    /** The raw pipelining test supplies its gate for Bun's handed parser. */
+    handedPipeline?: (parser: http.Server) => {
+      watch(socket: TLSSocket): void;
+    };
+  } = {},
+): Promise<GithubFake> {
   const ca = await loadOrCreateCa();
   // Bun's https.Server ignores SNICallback; one leaf must cover both names.
   const leaf = issueLeafCertificate(ca, WEB_HOST, [API_HOST]);
@@ -707,7 +721,7 @@ export async function startGithubFake(): Promise<GithubFake> {
     res: ServerResponse,
     path: string,
     basic: { login: string; password: string } | undefined,
-  ): true | undefined => {
+  ) => {
     const access = gitAccess({ path, basic } as SeenGithubRequest);
     if (!("dir" in access)) return undefined;
     const child = spawn(
@@ -718,14 +732,13 @@ export async function startGithubFake(): Promise<GithubFake> {
     const out: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stdin.on("error", () => {});
-    req.pipe(child.stdin);
-    // A cut upload: no synthetic end of input, whatever was forwarded.
-    req.once("close", () => {
-      if (!req.complete) child.kill("SIGKILL");
-    });
+    // A parser end alone is not proof of a whole upload. Only the complete
+    // wire message may give receive-pack EOF; a cut kills it instead.
+    req.pipe(child.stdin, { end: false });
+    let inputComplete = false;
     child.on("close", (code) => {
       fake.receivePackExits.push(code);
-      if (res.destroyed || !req.complete) return;
+      if (res.destroyed || !inputComplete) return;
       const body = Buffer.concat(out);
       if (code !== 0) {
         res.writeHead(500).end();
@@ -738,7 +751,16 @@ export async function startGithubFake(): Promise<GithubFake> {
       });
       res.end(body);
     });
-    return true;
+    return {
+      end() {
+        inputComplete = true;
+        child.stdin.end();
+      },
+      cut() {
+        req.unpipe(child.stdin);
+        child.kill("SIGKILL");
+      },
+    };
   };
   /** A git request's body, gzip decoded as git may send it. */
   const gitBody = (request: SeenGithubRequest): Buffer => {
@@ -1068,149 +1090,189 @@ export async function startGithubFake(): Promise<GithubFake> {
       if (gitRoot) rmSync(gitRoot, { recursive: true, force: true });
       gitRoot = undefined;
     },
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }).then(() => {
-        if (gitRoot) rmSync(gitRoot, { recursive: true, force: true });
-      }),
+    close: async () => {
+      await server.close();
+      if (gitRoot) rmSync(gitRoot, { recursive: true, force: true });
+    },
   };
 
   /** Each connection's raw bytes (`RawTap`). */
   const taps = new WeakMap<TLSSocket, RawTap>();
-  const server = https.createServer(
-    { key: leaf.keyPem, cert: leaf.certPem },
-    (req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      const path = req.url ?? "";
-      const method = req.method ?? "";
-      const host = req.headers.host;
-      const route: GithubRoute = routeOf(host, method, path);
-      const git = route.startsWith("git");
-      const authorization = req.headers.authorization;
-      const basicText =
-        typeof authorization === "string" && authorization.startsWith("Basic ")
-          ? Buffer.from(
-              authorization.slice("Basic ".length),
-              "base64",
-            ).toString("utf8")
-          : undefined;
-      const colon = basicText?.indexOf(":") ?? -1;
-      const basic =
-        basicText !== undefined && colon >= 0
-          ? {
-              login: basicText.slice(0, colon),
-              password: basicText.slice(colon + 1),
-            }
-          : undefined;
-      const tap = taps.get(req.socket as TLSSocket);
-      const gitRecord = (complete: boolean) => {
-        const bodyBytes = Buffer.concat(chunks);
-        return {
-          bodyBytes,
-          bodySha256: createHash("sha256").update(bodyBytes).digest("hex"),
-          ...tap?.take(),
-          complete,
-          basic,
-        };
+  const handle = (req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const path = req.url ?? "";
+    const method = req.method ?? "";
+    const host = req.headers.host;
+    const route: GithubRoute = routeOf(host, method, path);
+    const git = route.startsWith("git");
+    const authorization = req.headers.authorization;
+    const basicText =
+      typeof authorization === "string" && authorization.startsWith("Basic ")
+        ? Buffer.from(authorization.slice("Basic ".length), "base64").toString(
+            "utf8",
+          )
+        : undefined;
+    const colon = basicText?.indexOf(":") ?? -1;
+    const basic =
+      basicText !== undefined && colon >= 0
+        ? {
+            login: basicText.slice(0, colon),
+            password: basicText.slice(colon + 1),
+          }
+        : undefined;
+    const tap = taps.get(req.socket as TLSSocket);
+    const gitRecord = (ended: boolean) => {
+      const bodyBytes = Buffer.concat(chunks);
+      const rawBody = tap?.take();
+      return {
+        bodyBytes,
+        bodySha256: createHash("sha256").update(bodyBytes).digest("hex"),
+        ...rawBody,
+        complete: ended && rawBody?.rawBodyComplete === true,
+        basic,
       };
-      // An early responder or a streamed receive-pack owns the answer.
-      const early = git ? fake.early[route] : undefined;
-      let owned = early?.(req, res) === true;
-      const stream =
-        !owned && route === "gitReceivePack" && fake.streamReceivePack
-          ? streamedReceivePack(req, res, path, basic)
-          : undefined;
-      owned ||= stream !== undefined;
-      // A cut git upload is recorded, never answered.
-      let ended = false;
-      if (git)
-        req.once("close", () => {
-          if (ended) return;
-          seen.push({
-            route,
-            method,
-            path,
-            host,
-            servername: (req.socket as TLSSocket).servername,
-            headers: req.headers,
-            body: "",
-            form: {},
-            bearer: undefined,
-            ...gitRecord(false),
-            credential: credentialKind(basic?.password),
-          });
-        });
-      req.on("end", () => {
-        ended = true;
-        // Every message advances the connection's tap, a git one's records it.
-        if (!git) tap?.take();
-        const body = git ? "" : Buffer.concat(chunks).toString("utf8");
-        const request: SeenGithubRequest = {
-          route,
-          method,
-          path,
-          host,
-          servername: (req.socket as TLSSocket).servername,
-          headers: req.headers,
-          body,
-          form:
-            route === "token"
-              ? Object.fromEntries(new URLSearchParams(body))
-              : {},
-          bearer:
-            typeof authorization === "string" &&
-            authorization.startsWith("Bearer ")
-              ? authorization.slice("Bearer ".length)
-              : undefined,
-          ...(git ? gitRecord(true) : { basic }),
-        };
-        request.credential = credentialKind(
-          request.bearer ?? request.basic?.password,
-        );
-        seen.push(request);
-        const answer = {
-          raw: res,
-          status(code: number, payload?: unknown) {
-            if (res.destroyed) return;
-            if (payload === undefined) {
-              res.writeHead(code);
-              res.end();
-              return;
-            }
-            res.writeHead(code, { "content-type": "application/json" });
-            res.end(
-              typeof payload === "string" ? payload : JSON.stringify(payload),
-            );
-          },
-        };
-        const respond = (): void => {
-          const responder = script[route] ?? defaults[route];
-          if (fake.delayMs > 0)
-            setTimeout(() => responder(request, answer), fake.delayMs);
-          else responder(request, answer);
-        };
-        if (owned) return;
-        const held = holds.get(route);
-        if (held) {
-          holds.delete(route);
-          held.arrived();
-          void held.released.then(respond);
-        } else respond();
+    };
+    // An early responder or a streamed receive-pack owns the answer.
+    const early = git ? fake.early[route] : undefined;
+    let owned = early?.(req, res) === true;
+    const stream =
+      !owned && route === "gitReceivePack" && fake.streamReceivePack
+        ? streamedReceivePack(req, res, path, basic)
+        : undefined;
+    owned ||= stream !== undefined;
+    // A cut git upload is recorded, never answered. A handed request may
+    // miss its abort notification even when the real TLS connection ended.
+    let cut = false;
+    const recordCut = (body = gitRecord(false)) => {
+      cut = true;
+      stream?.cut();
+      seen.push({
+        route,
+        method,
+        path,
+        host,
+        servername: (req.socket as TLSSocket).servername,
+        headers: req.headers,
+        body: "",
+        form: {},
+        bearer: undefined,
+        ...body,
+        credential: credentialKind(basic?.password),
       });
-    },
-  );
-  // After the HTTP server's own listener, so a chunk reaches its parser first.
-  server.on("secureConnection", (socket: TLSSocket) => {
-    const tap = new RawTap();
-    taps.set(socket, tap);
-    socket.on("data", (chunk: Buffer) => tap.push(chunk));
-  });
-  await new Promise<void>((resolve) =>
-    server.listen(0, "127.0.0.1", () => resolve()),
-  );
-  fake.endpoint.connect.port = (server.address() as net.AddressInfo).port;
+    };
+    if (git) onIncompleteRequestClose(req, recordCut);
+    req.on("end", () => {
+      if (cut) return;
+      // Every message advances the connection's tap, a git one's records it.
+      const bodyCapture = git ? gitRecord(true) : undefined;
+      if (bodyCapture && !bodyCapture.complete) {
+        recordCut(bodyCapture);
+        return;
+      }
+      stream?.end();
+      if (!git) tap?.take();
+      const body = git ? "" : Buffer.concat(chunks).toString("utf8");
+      const request: SeenGithubRequest = {
+        route,
+        method,
+        path,
+        host,
+        servername: (req.socket as TLSSocket).servername,
+        headers: req.headers,
+        body,
+        form:
+          route === "token"
+            ? Object.fromEntries(new URLSearchParams(body))
+            : {},
+        bearer:
+          typeof authorization === "string" &&
+          authorization.startsWith("Bearer ")
+            ? authorization.slice("Bearer ".length)
+            : undefined,
+        ...(bodyCapture ?? { basic }),
+      };
+      request.credential = credentialKind(
+        request.bearer ?? request.basic?.password,
+      );
+      seen.push(request);
+      const answer = {
+        raw: res,
+        status(code: number, payload?: unknown) {
+          if (res.destroyed) return;
+          if (payload === undefined) {
+            res.writeHead(code);
+            res.end();
+            return;
+          }
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(
+            typeof payload === "string" ? payload : JSON.stringify(payload),
+          );
+        },
+      };
+      const respond = (): void => {
+        const responder = script[route] ?? defaults[route];
+        if (fake.delayMs > 0)
+          setTimeout(() => responder(request, answer), fake.delayMs);
+        else responder(request, answer);
+      };
+      if (owned) return;
+      const held = holds.get(route);
+      if (held) {
+        holds.delete(route);
+        held.arrived();
+        void held.released.then(respond);
+      } else respond();
+    });
+  };
+  const tlsOptions = { key: leaf.keyPem, cert: leaf.certPem };
+  const listen = async () => {
+    if (!process.versions.bun) {
+      // Preserve the native Node HTTPS socket and its original tap ordering.
+      const server = https.createServer(tlsOptions, handle);
+      server.on("secureConnection", (socket: TLSSocket) => {
+        const tap = new RawTap();
+        taps.set(socket, tap);
+        socket.on("data", (chunk: Buffer) => tap.push(chunk));
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      return {
+        port: (server.address() as AddressInfo).port,
+        close: () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          }),
+      };
+    }
+    // Observe the real TLS bytes without adding a reader, before the
+    // test's optional pipeline gate queues any of them.
+    const parser = http.createServer(handle);
+    const pipeline = options.handedPipeline?.(parser);
+    return listenHandedHttps(
+      parser,
+      { ...tlsOptions, allowHalfOpen: true },
+      {
+        secureConnection(socket) {
+          const tap = new RawTap();
+          taps.set(socket, tap);
+          pipeline?.watch(socket);
+          const emit = socket.emit as (
+            event: string | symbol,
+            ...args: unknown[]
+          ) => boolean;
+          socket.emit = function (event: string | symbol, ...args: unknown[]) {
+            if (event === "data" && Buffer.isBuffer(args[0])) tap.push(args[0]);
+            return emit.call(this, event, ...args);
+          };
+        },
+      },
+    );
+  };
+  const server = await listen();
+  fake.endpoint.connect.port = server.port;
   return fake;
 }

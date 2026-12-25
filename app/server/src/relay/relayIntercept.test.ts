@@ -11,12 +11,15 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import type http from "node:http";
-import https from "node:https";
+import http from "node:http";
 import net from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
+import {
+  listenHandedHttps,
+  onIncompleteRequestClose,
+} from "../test/handedHttps.ts";
 import { makeShortSocketDir } from "../test/shortSocketDir.ts";
 import {
   GATEWAY_REFUSAL_MARKER,
@@ -119,7 +122,72 @@ async function recordingEdge(): Promise<RecordingEdge> {
         check();
       }),
   };
-  const server = https.createServer(
+  // Use real TLS sockets at the request handler, including the verified
+  // peer certificate. A Bun https.Server's request socket lacks that API.
+  const parser = http.createServer((req, res) => {
+    if (req.url === "/relay/observations") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        let batch: ObservationBatch | undefined;
+        try {
+          batch = JSON.parse(
+            Buffer.concat(chunks).toString("utf8"),
+          ) as ObservationBatch;
+        } catch {
+          batch = undefined;
+        }
+        if (!Array.isArray(batch?.records) || !batch.records.length) {
+          edge.foreignIngest += 1;
+          res.writeHead(400, { "content-length": 0 });
+          res.end();
+          return;
+        }
+        edge.batches.push(batch);
+        const body = JSON.stringify({ ack: batch.records.at(-1)!.d });
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+        });
+        res.end(body);
+        for (const check of [...waiting]) check();
+      });
+      return;
+    }
+    const hash = createHash("sha256");
+    req.on("data", (chunk: Buffer) => hash.update(chunk));
+    if (req.url?.endsWith("/early")) {
+      // Answers before reading the upload, which still arrives.
+      res.writeHead(413, { "content-length": 5 });
+      res.end("early");
+    }
+    req.on("end", () => {
+      if (req.url?.endsWith("/early")) return;
+      const peer = (req.socket as tls.TLSSocket).getPeerCertificate();
+      edge.requests.push({
+        method: req.method ?? "",
+        url: req.url ?? "",
+        rawHeaders: [...req.rawHeaders],
+        bodySha256: hash.digest("hex"),
+        clientCn: [peer.subject?.CN].flat().join(","),
+      });
+      res.writeHead(200, {
+        "content-type": "text/plain",
+        "content-length": 8,
+      });
+      res.end("recorded");
+    });
+  });
+  // Loopback peer ports tell live connections apart; the latest one wins.
+  const byPeerPort = new Map<number | undefined, EdgeSocket>();
+  // Ahead of the handler, so a socket's first path is known when it answers.
+  parser.prependListener("request", (req: http.IncomingMessage) => {
+    const record = byPeerPort.get(req.socket.remotePort);
+    if (record && record.firstPath === undefined)
+      record.firstPath = req.url ?? "";
+  });
+  const server = await listenHandedHttps(
+    parser,
     {
       key: edgeTls.serverKeyPem,
       cert: edgeTls.serverCertPem,
@@ -127,83 +195,16 @@ async function recordingEdge(): Promise<RecordingEdge> {
       requestCert: true,
       rejectUnauthorized: true,
     },
-    (req, res) => {
-      if (req.url === "/relay/observations") {
-        const chunks: Buffer[] = [];
-        req.on("data", (chunk: Buffer) => chunks.push(chunk));
-        req.on("end", () => {
-          let batch: ObservationBatch | undefined;
-          try {
-            batch = JSON.parse(
-              Buffer.concat(chunks).toString("utf8"),
-            ) as ObservationBatch;
-          } catch {
-            batch = undefined;
-          }
-          if (!Array.isArray(batch?.records) || !batch.records.length) {
-            edge.foreignIngest += 1;
-            res.writeHead(400, { "content-length": 0 });
-            res.end();
-            return;
-          }
-          edge.batches.push(batch);
-          const body = JSON.stringify({ ack: batch.records.at(-1)!.d });
-          res.writeHead(200, {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(body),
-          });
-          res.end(body);
-          for (const check of [...waiting]) check();
-        });
-        return;
-      }
-      const hash = createHash("sha256");
-      req.on("data", (chunk: Buffer) => hash.update(chunk));
-      if (req.url?.endsWith("/early")) {
-        // Answers before reading the upload, which still arrives.
-        res.writeHead(413, { "content-length": 5 });
-        res.end("early");
-      }
-      req.on("end", () => {
-        if (req.url?.endsWith("/early")) return;
-        const peer = (req.socket as tls.TLSSocket).getPeerCertificate();
-        edge.requests.push({
-          method: req.method ?? "",
-          url: req.url ?? "",
-          rawHeaders: [...req.rawHeaders],
-          bodySha256: hash.digest("hex"),
-          clientCn: [peer.subject?.CN].flat().join(","),
-        });
-        res.writeHead(200, {
-          "content-type": "text/plain",
-          "content-length": 8,
-        });
-        res.end("recorded");
-      });
+    {
+      connection(socket) {
+        const record: EdgeSocket = { acceptedAt: performance.now() };
+        edge.sockets.push(record);
+        byPeerPort.set(socket.remotePort, record);
+      },
     },
   );
-  // Loopback peer ports tell live connections apart; the latest one wins.
-  const byPeerPort = new Map<number | undefined, EdgeSocket>();
-  server.on("connection", (socket: net.Socket) => {
-    const record: EdgeSocket = { acceptedAt: performance.now() };
-    edge.sockets.push(record);
-    byPeerPort.set(socket.remotePort, record);
-  });
-  // Ahead of the handler, so a socket's first path is known when it answers.
-  server.prependListener("request", (req: http.IncomingMessage) => {
-    const record = byPeerPort.get(req.socket.remotePort);
-    if (record && record.firstPath === undefined)
-      record.firstPath = req.url ?? "";
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  edge.port = (server.address() as net.AddressInfo).port;
-  open.push({
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  });
+  edge.port = server.port;
+  open.push(server);
   return edge;
 }
 
@@ -800,6 +801,7 @@ interface FakeUpstream {
   /** Requests whose answer is held (`/hold…`), first one first. */
   held: { req: http.IncomingMessage; res: http.ServerResponse }[];
   aborted: number;
+  cutBodies: { received: number; declared: string | undefined }[];
   /** TLS connections accepted: a reused one is not counted again. */
   connections: number;
 }
@@ -817,78 +819,74 @@ async function fakeUpstream(): Promise<FakeUpstream> {
     upgrades: [],
     held: [],
     aborted: 0,
+    cutBodies: [],
     connections: 0,
   };
   const fallback = upstreamCa.leafFor("claude.ai");
-  const server = https.createServer(
-    {
-      key: fallback.key,
-      cert: fallback.cert,
-      SNICallback: (name, callback) =>
-        callback(null, tls.createSecureContext(upstreamCa.leafFor(name))),
-    },
-    (req, res) => {
-      const servername = (req.socket as tls.TLSSocket).servername;
-      if (req.url === "/reset") {
-        req.socket.destroy();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("aborted", () => (upstream.aborted += 1));
-      req.on("close", () => {
-        if (!req.complete) upstream.aborted += 1;
+  const parser = http.createServer((req, res) => {
+    const servername = (req.socket as tls.TLSSocket).servername;
+    if (req.url === "/reset") {
+      req.socket.destroy();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    onIncompleteRequestClose(req, () => {
+      upstream.aborted += 1;
+      upstream.cutBodies.push({
+        received: chunks.reduce((bytes, chunk) => bytes + chunk.length, 0),
+        declared: req.headers["content-length"],
       });
-      if (req.url?.startsWith("/hold")) {
-        upstream.held.push({ req, res });
-        return;
-      }
-      if (req.url === "/early") {
-        // Answers before reading the upload, which still arrives.
+    });
+    if (req.url?.startsWith("/hold")) {
+      upstream.held.push({ req, res });
+      return;
+    }
+    if (req.url === "/early") {
+      // Answers before reading the upload, which still arrives.
+      res.writeHead(413, { "content-length": 5 });
+      res.end("early");
+      return;
+    }
+    if (req.url === "/pressure") {
+      // Answers a little later, never reading the upload: the relay's
+      // upload to it backs up.
+      setTimeout(() => {
         res.writeHead(413, { "content-length": 5 });
         res.end("early");
-        return;
-      }
-      if (req.url === "/pressure") {
-        // Answers a little later, never reading the upload: the relay's
-        // upload to it backs up.
-        setTimeout(() => {
-          res.writeHead(413, { "content-length": 5 });
-          res.end("early");
-        }, 50);
-        return;
-      }
-      if (req.url === "/early-close") {
-        // Answers before reading the upload, then closes its connection.
-        res.writeHead(413, { "content-length": 5, connection: "close" });
-        res.end("early");
-        return;
-      }
-      req.on("end", () => {
-        upstream.requests.push({
-          method: req.method ?? "",
-          url: req.url ?? "",
-          servername,
-          rawHeaders: [...req.rawHeaders],
-          body: Buffer.concat(chunks),
-        });
-        res.writeHead(200, [
-          "content-type",
-          "application/octet-stream",
-          "set-cookie",
-          "session=UPSTREAM-COOKIE; Secure; HttpOnly",
-          "set-cookie",
-          "second=2",
-          "x-upstream",
-          "one",
-          "content-length",
-          String(RESPONSE_BODY.length),
-        ]);
-        res.end(RESPONSE_BODY);
+      }, 50);
+      return;
+    }
+    if (req.url === "/early-close") {
+      // Answers before reading the upload, then closes its connection.
+      res.writeHead(413, { "content-length": 5, connection: "close" });
+      res.end("early");
+      return;
+    }
+    req.on("end", () => {
+      upstream.requests.push({
+        method: req.method ?? "",
+        url: req.url ?? "",
+        servername,
+        rawHeaders: [...req.rawHeaders],
+        body: Buffer.concat(chunks),
       });
-    },
-  );
-  server.on(
+      res.writeHead(200, [
+        "content-type",
+        "application/octet-stream",
+        "set-cookie",
+        "session=UPSTREAM-COOKIE; Secure; HttpOnly",
+        "set-cookie",
+        "second=2",
+        "x-upstream",
+        "one",
+        "content-length",
+        String(RESPONSE_BODY.length),
+      ]);
+      res.end(RESPONSE_BODY);
+    });
+  });
+  parser.on(
     "upgrade",
     (req: http.IncomingMessage, socket: net.Socket, head) => {
       socket.on("error", () => {});
@@ -924,16 +922,19 @@ async function fakeUpstream(): Promise<FakeUpstream> {
       socket.on("data", echo);
     },
   );
-  server.on("secureConnection", () => (upstream.connections += 1));
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  upstream.port = (server.address() as net.AddressInfo).port;
-  open.push({
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  });
+  // tls.Server selects the actual per-name leaf on both runtimes.
+  const server = await listenHandedHttps(
+    parser,
+    {
+      key: fallback.key,
+      cert: fallback.cert,
+      SNICallback: (name, callback) =>
+        callback(null, tls.createSecureContext(upstreamCa.leafFor(name))),
+    },
+    { secureConnection: () => (upstream.connections += 1) },
+  );
+  upstream.port = server.port;
+  open.push(server);
   return upstream;
 }
 
@@ -1345,6 +1346,7 @@ test("PR4: a client gone mid-upload aborts the upstream request; one failed clie
   while (!r.upstream.aborted && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(r.upstream.aborted >= 1, "the upstream request was cut");
+  assert.deepEqual(r.upstream.cutBodies, [{ received: 10, declared: "1000" }]);
 });
 
 test("PR4: no lifetime strands its reservation: after success, reset, abort, refused and accepted upgrades, two concurrent upgrades still fit the two free slots", async () => {

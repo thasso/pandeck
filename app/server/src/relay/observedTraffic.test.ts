@@ -160,6 +160,8 @@ async function observedHarness(options: {
   recorded?: (record: Observation) => void;
   /** Each request the inner server reads, before the relay forwards it. */
   inner?: (req: http.IncomingMessage) => void;
+  /** Keep the actual inbound socket's read counter visible to the oracle. */
+  handoff?: boolean;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "observed-traffic-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -219,7 +221,11 @@ async function observedHarness(options: {
   inner.on("upgrade", (req, socket: net.Socket, head: Buffer) =>
     observed.upgrade(req, socket, head, "claude.ai"),
   );
-  const innerPort = await listen(inner);
+  const innerPort = await listen(
+    options.handoff
+      ? net.createServer((socket) => inner.emit("connection", socket))
+      : inner,
+  );
   const recordFor = async (path: string) => {
     const deadline = Date.now() + 5000;
     for (;;) {
@@ -330,6 +336,8 @@ test("F007: an early answer during a backed-up upload records no more request by
         () => res.writeHead(413, { "content-length": 5 }).end("early"),
         50,
       ),
+    // A Bun listening http.Server reports zero on its request socket.
+    handoff: true,
     inner: (req) => (inbound = req.socket),
     recorded: () => (readAtRecord = inbound?.bytesRead),
   });

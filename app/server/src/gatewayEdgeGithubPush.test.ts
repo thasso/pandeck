@@ -47,7 +47,7 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { Readable, Transform, Writable } from "node:stream";
 import { setImmediate as immediate } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
@@ -278,16 +278,24 @@ function parseMessages(raw: Buffer, responses: boolean): Message[] {
 /**
  * A TCP hop in front of the relay's port that keeps every byte both ways, in
  * memory only, for the body oracle (F4). With `holdClientEnd`, git's FIN and
- * close never reach the relay: the relay's side stays open until the relay
- * (or the edge behind it) ends it, so only the edge's own bound can.
+ * close never reach the relay. The upload tail also waits for the relay's
+ * FIN, so the early answer arrives while the edge's upload is still open.
  */
 async function startHop(
   target: number,
   options: { holdClientEnd?: boolean } = {},
 ) {
-  const exchanges: { up: Buffer[]; down: Buffer[] }[] = [];
+  const exchanges: {
+    up: Buffer[];
+    down: Buffer[];
+    tailWaitedForFin: boolean;
+  }[] = [];
   const server = net.createServer({ allowHalfOpen: true }, (client) => {
-    const exchange = { up: [] as Buffer[], down: [] as Buffer[] };
+    const exchange = {
+      up: [] as Buffer[],
+      down: [] as Buffer[],
+      tailWaitedForFin: false,
+    };
     exchanges.push(exchange);
     const relay = net.connect({
       port: target,
@@ -296,7 +304,33 @@ async function startHop(
     });
     client.on("data", (chunk: Buffer) => exchange.up.push(chunk));
     relay.on("data", (chunk: Buffer) => exchange.down.push(chunk));
-    client.pipe(relay, { end: !options.holdClientEnd });
+    if (options.holdClientEnd) {
+      // Let the fake read its first MiB and answer, but never let the whole
+      // pack reach the edge before its answer. Backpressure holds the tail.
+      let prefixLeft = (3 * 1024 * 1024) / 2;
+      const tail = new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          if (relay.destroyed) return done();
+          if (relay.readableEnded) return done(null, chunk);
+          const prefix = Math.min(prefixLeft, chunk.length);
+          prefixLeft -= prefix;
+          if (prefix === chunk.length) return done(null, chunk);
+          if (prefix) this.push(chunk.subarray(0, prefix));
+          const fail = () => {
+            relay.off("end", release);
+            done();
+          };
+          const release = () => {
+            relay.off("close", fail);
+            exchange.tailWaitedForFin = true;
+            done(null, chunk.subarray(prefix));
+          };
+          relay.once("end", release);
+          relay.once("close", fail);
+        },
+      });
+      client.pipe(tail).pipe(relay, { end: false });
+    } else client.pipe(relay);
     relay.pipe(client);
     client.on("error", () => {
       if (!options.holdClientEnd) relay.destroy();
@@ -327,6 +361,7 @@ async function startHop(
       exchanges.map((one) => ({
         up: Buffer.concat(one.up),
         down: Buffer.concat(one.down),
+        tailWaitedForFin: one.tailWaitedForFin,
       })),
   };
 }
@@ -730,6 +765,8 @@ async function setUp(
     GIT_CONFIG_GLOBAL: globalConfig,
     GIT_TERMINAL_PROMPT: "0",
     GIT_ALLOW_PROTOCOL: "file:http",
+    // The real Git helper can run on Bun inside this scanned fixture HOME.
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
   };
   const git = (cwd: string, args: string[]) => gitRun(cwd, env, args);
   const gitOk = async (cwd: string, args: string[]) => {
@@ -1554,7 +1591,12 @@ test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no
   assert.doesNotMatch(result.stderr, RESET);
   assert.doesNotMatch(result.stderr, /transfer closed/i);
   assert.ok(early.endedAt !== undefined, "the fake answered and ended");
-  const answer = splitResponse(hop.exchanges().at(-1)!.down)!;
+  const main = hop.exchanges().at(-1)!;
+  assert.ok(
+    main.tailWaitedForFin,
+    "upload tail was held until the relay's FIN",
+  );
+  const answer = splitResponse(main.down)!;
   assert.equal(answer.status, 403);
   assert.deepEqual(answer.body, early.body);
   assert.equal(await f.bareRef("refs/heads/t2"), "");
@@ -1826,6 +1868,7 @@ test("D12: at a real receive-pack, a whole valid pack behind a malformed chunk l
     assert.ok(outcome.text.includes(GATEWAY_REFUSAL_MARKER), one.ref);
     const seen = receivePacks(f.fake).at(-1)!;
     assert.equal(seen.complete, false, one.ref);
+    assert.equal(seen.rawBodyComplete, false, one.ref);
     if (one.bad !== undefined)
       assert.ok(
         (seen.rawBodyLength ?? 0) <= one.bad,

@@ -65,12 +65,19 @@ import {
 import type { CodexRenewPort } from "./renewal.ts";
 import type { LoginDrivers, LoginRun } from "./vaultPort.ts";
 import { startVaultServer, type RunningVaultServer } from "./vaultServer.ts";
-import { selfSignedIdentity, type PinnedIdentity } from "./x509.ts";
+import {
+  edgeTlsFor,
+  issueClientCertificate,
+  selfSignedIdentity,
+  type PinnedIdentity,
+} from "./x509.ts";
 
 const root = makeShortSocketDir();
 let upstreams: FakeUpstreams;
 let vaultId: PinnedIdentity;
 let edgeId: PinnedIdentity;
+let vaultTrust: Pick<tls.ConnectionOptions, "ca" | "checkServerIdentity">;
+let clientCa: string;
 const open: { close(): unknown }[] = [];
 
 beforeAll(async () => {
@@ -78,11 +85,29 @@ beforeAll(async () => {
     claude: fakeClaudeStream("hi"),
     codex: fakeCodexStream("hello"),
   });
-  vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
-    "localhost",
-    "127.0.0.1",
-  ]);
-  edgeId = selfSignedIdentity("pandeck-gateway-edge", "client");
+  // Use real CA verification for raw connections instead of trusting a
+  // self-signed leaf as its own CA. The regular vault link still pins leaves.
+  const issuer = edgeTlsFor(["localhost", "127.0.0.1"], undefined);
+  vaultId = { keyPem: issuer.serverKeyPem, certPem: issuer.serverCertPem };
+  const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  edgeId = {
+    keyPem: key.privateKey.export({ format: "pem", type: "pkcs8" }) as string,
+    certPem: issueClientCertificate(
+      issuer,
+      "pandeck-gateway-edge",
+      key.publicKey,
+    ).certificatePem,
+  };
+  clientCa = issuer.caCertPem;
+  const vaultPin = new X509Certificate(vaultId.certPem).fingerprint256;
+  vaultTrust = {
+    ca: issuer.caCertPem,
+    checkServerIdentity: (host, peer) =>
+      tls.checkServerIdentity(host, peer) ??
+      (peer.fingerprint256 === vaultPin
+        ? undefined
+        : new Error("unexpected fixture vault certificate")),
+  };
 });
 
 afterEach(async () => {
@@ -509,8 +534,7 @@ test("an unpinned client or server certificate is refused", async () => {
   const bare = tls.connect({
     host: "127.0.0.1",
     port: v.port,
-    ca: vaultId.certPem,
-    checkServerIdentity: () => undefined,
+    ...vaultTrust,
   });
   bare.on("error", () => {});
   let received = 0;
@@ -632,8 +656,7 @@ async function rawEdge(port: number): Promise<tls.TLSSocket> {
     port,
     key: edgeId.keyPem,
     cert: edgeId.certPem,
-    ca: vaultId.certPem,
-    checkServerIdentity: () => undefined,
+    ...vaultTrust,
   });
   socket.on("error", () => {});
   socket.resume();
@@ -782,8 +805,7 @@ test("C3: no peer text from a malformed frame or unknown method reaches logs or 
     port: v.port,
     key: edgeId.keyPem,
     cert: edgeId.certPem,
-    ca: vaultId.certPem,
-    checkServerIdentity: () => undefined,
+    ...vaultTrust,
   });
   await new Promise((resolve) => tlsSocket.once("secureConnect", resolve));
   const connection = new WorkerConnection(socketEndpoint(tlsSocket), {
@@ -1565,15 +1587,20 @@ test("C5: dial, TLS and hello have deadlines; close stops a dial in flight", asy
   assert.equal(accepted, after, "no dial after close");
 
   // A vault that completes TLS and the handshake but never answers hello.
+  const edgePin = new X509Certificate(edgeId.certPem).fingerprint256;
   const mute = tls.createServer(
     {
       key: vaultId.keyPem,
       cert: vaultId.certPem,
-      ca: edgeId.certPem,
+      ca: clientCa,
       requestCert: true,
       rejectUnauthorized: true,
     },
     (socket) => {
+      if (!isPinnedPeer(socket, edgePin)) {
+        socket.destroy();
+        return;
+      }
       const connection = new WorkerConnection(socketEndpoint(socket), {
         protocol: GATEWAY_VAULT_PROTOCOL,
         handshake: { role: "server", admit: () => undefined },
@@ -1990,8 +2017,7 @@ test("C3: a connection accepted before a stop neither attaches nor is served aft
     socket: late,
     key: edgeId.keyPem,
     cert: edgeId.certPem,
-    ca: vaultId.certPem,
-    checkServerIdentity: () => undefined,
+    ...vaultTrust,
   });
   let answered = 0;
   upgraded.on("data", (chunk: Buffer) => (answered += chunk.length));

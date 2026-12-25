@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { createModelPipeline } from "../relay/modelPipeline.ts";
 import {
   FAKE_GITHUB_CODE,
   FAKE_GITHUB_USER,
@@ -32,7 +33,9 @@ let caFile: string;
 let runs = 0;
 
 beforeAll(async () => {
-  fake = await startGithubFake();
+  // Keep the pipelined requests in one TLS write. Bun's handed parser needs
+  // the relay's gate between messages; the fake still taps before that gate.
+  fake = await startGithubFake({ handedPipeline: createModelPipeline });
   dir = mkdtempSync(join(tmpdir(), "github-fake-git-test-"));
   mkdirSync(join(dir, "home"));
   // The fake's CA certificate: public material, no credential.
