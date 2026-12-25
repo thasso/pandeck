@@ -1,5 +1,176 @@
 {
   "bun": "1.4.2",
-  "causes": {},
-  "expected": []
+  "causes": {
+    "git-enotdir-node-pin": {
+      "kind": "runtime",
+      "text": "Bun throws ENOTDIR for the exact non-directory-ancestor statSync probe; Node returns undefined. The test pins Node behavior, while shipped Git-family code intentionally rejects ENOTDIR."
+    },
+    "relay-http10-no-host-1727": {
+      "kind": "product",
+      "task": 1727,
+      "text": "The deliberate Bun relay gate rejects the original HTTP/1.0 request without Host with 400 before dispatch, so the former relay-address fallback is not reached. Task-1727 tracks whether to align runtimes or keep this refusal."
+    },
+    "relay-drain-queued-refusal-1726": {
+      "kind": "product",
+      "task": 1726,
+      "text": "On Bun relay restart or shutdown, a request queued behind an active request on the same connection can be dropped instead of receiving a marked 503. It is not forwarded upstream and no refusal record is written. The user accepted this second Task-1726 defect, distinct from response truncation and possible false completion, until the fix lands."
+    },
+    "relay-drain-partial-connect-1728": {
+      "kind": "product",
+      "task": 1728,
+      "text": "On Bun, closing the model listener during active drain can close or reset a partial token-host CONNECT instead of returning a marked 503 and recording the refusal. The CONNECT is not dispatched. Task-1728 tracks this separately from Task-1726."
+    },
+    "handed-tls-pipelined-get-1720": {
+      "kind": "product",
+      "task": 1720,
+      "text": "When another request is pipelined after a download GET on the handed-TLS model port, Bun can truncate the first download body to zero bytes. The following request correctly stays undispatched."
+    },
+    "worktree-cleanup-symlink-dotdot-1724": {
+      "kind": "product",
+      "task": 1724,
+      "text": "The fixture reports unknown instead of unverified-copy. With dual-path symlink/.. aliasing, Bun can verify outside storage while Git resolves the inside backup; false preservation can permit removal of the only backup and branch. The user accepted this critical data-loss risk until the tracked fix."
+    },
+    "gateway-early-response-upload-1716": {
+      "kind": "product",
+      "task": 1716,
+      "text": "The early-response upload fixtures receive the answer but do not see the required usage record after sending the tail. The fresh machine hold depends on that record for release. Separate product-shaped controls show Bun can discard the upload tail, falsely record success and reuse a desynchronized origin connection."
+    },
+    "gitpush-destroy-end-order": {
+      "kind": "runtime",
+      "text": "In the exact local-refusal arm, Bun emits end after the socket has been destroyed, causing the extra fin stamp in whole,destroy,fin,release. The stamp is not evidence of a delivered FIN."
+    },
+    "gitpush-loop-order": {
+      "kind": "runtime",
+      "text": "Bun's I/O and timer order lets the 403 header and answer run before the due marker timer in this control. The failing arm does not exercise the Node timer-first ordering or establish the later cap bound."
+    },
+    "vault-peer-before-hello-1723": {
+      "kind": "product",
+      "task": 1723,
+      "text": "An authorized edge key can displace the healthy vault link before hello completes, causing availability loss. This is not credential disclosure or admission of an unpinned stranger."
+    },
+    "forward-finish-before-abort-1716": {
+      "kind": "product",
+      "task": 1716,
+      "text": "Bun reports writableFinished while local status 200/400/405/413/500 bytes are still queued behind a paused caller. These controls fail before abort. Separate delivery checks show completion can record the full byte count and status-derived outcome even though the caller closes before receiving the full answer."
+    },
+    "modelpipeline-socket-assigned": {
+      "kind": "runtime",
+      "text": "The ungated Node control's contained Bun child hits ERR_HTTP_SOCKET_ASSIGNED assigning the pipelined request, then the waiter times out. The shipped Bun relay enables the gate."
+    },
+    "model-lifecycle-untracked": {
+      "kind": "runtime",
+      "text": "With the product lifecycle disabled, Bun's native timeout tracking does not close the handed socket in either named control. Both fail at the absent head-close timestamp before the body-clock assertion."
+    },
+    "tls-name-constraint-error": {
+      "kind": "runtime",
+      "text": "Bun reports unsupported name-constraint type for the exact TLS certificate control, rather than the excluded-subtree violation expected by the Node-oriented assertion."
+    }
+  },
+  "expected": [
+    {
+      "file": "src/gitExec.test.ts",
+      "test": "Node pin: statSync without throwing answers undefined for ENOENT and ENOTDIR",
+      "cause": "git-enotdir-node-pin"
+    },
+    {
+      "file": "src/gatewayMachinePool.test.ts",
+      "test": "F004: a request without Host gets the relay's own edge address, as before",
+      "cause": "relay-http10-no-host-1727"
+    },
+    {
+      "file": "src/gatewayRelayReporting.test.ts",
+      "test": "T12 requests arriving on an active keep-alive socket during drain get the recorded marked 503",
+      "cause": "relay-drain-queued-refusal-1726"
+    },
+    {
+      "file": "src/gatewayRelayIntercept.test.ts",
+      "test": "T21a: a partial token-host CONNECT completed during an active stream drain gets one marked closing refusal",
+      "cause": "relay-drain-partial-connect-1728"
+    },
+    {
+      "file": "src/gatewayTools/mcpTransferRoute.test.ts",
+      "test": "a download GET on a handed-TLS server, the model port's shape (Task-1714) > a request pipelined after the GET is never dispatched",
+      "cause": "handed-tls-pipelined-get-1720"
+    },
+    {
+      "file": "src/worktrees/worktreeCleanupReport.test.ts",
+      "test": "excludes ignored local backups lost with the checkout, including aliases",
+      "cause": "worktree-cleanup-symlink-dotdot-1724"
+    },
+    {
+      "file": "src/gateway/forwardLifecycle.test.ts",
+      "test": "an early response waits for the full upload without delaying the reply",
+      "cause": "gateway-early-response-upload-1716"
+    },
+    {
+      "file": "src/gateway/forwardLifecycle.test.ts",
+      "test": "a fresh machine hold lasts through a pending upload, released at the record (completion)",
+      "cause": "gateway-early-response-upload-1716"
+    },
+    {
+      "file": "src/gateway/gitPushRoute.test.ts",
+      "test": "E-shape (D12): bad request framing after GitHub's answer started never cuts it: whole with byte parity, recorded complete, then the drain's FIN; after a local answer it is cut",
+      "cause": "gitpush-destroy-end-order"
+    },
+    {
+      "file": "src/gateway/gitPushRoute.test.ts",
+      "test": "E-race: GitHub's 403 at 0, 100 and 240 ms after the cap crossing wins; with the grace timer due in the same turn as the head, the setImmediate re-check still sees it; at 300 ms it is a local 413 within cap + 64 KiB",
+      "cause": "gitpush-loop-order"
+    },
+    {
+      "file": "src/gateway/vaultLink.test.ts",
+      "test": "an unpinned client or server certificate is refused",
+      "cause": "vault-peer-before-hello-1723"
+    },
+    {
+      "file": "src/gateway/forwardRecord.test.ts",
+      "test": "a local 200 answer ended under backpressure is failed if the caller aborts before finish",
+      "cause": "forward-finish-before-abort-1716"
+    },
+    {
+      "file": "src/gateway/forwardRecord.test.ts",
+      "test": "a local 400 answer ended under backpressure is failed if the caller aborts before finish",
+      "cause": "forward-finish-before-abort-1716"
+    },
+    {
+      "file": "src/gateway/forwardRecord.test.ts",
+      "test": "a local 405 answer ended under backpressure is failed if the caller aborts before finish",
+      "cause": "forward-finish-before-abort-1716"
+    },
+    {
+      "file": "src/gateway/forwardRecord.test.ts",
+      "test": "a local 413 answer ended under backpressure is failed if the caller aborts before finish",
+      "cause": "forward-finish-before-abort-1716"
+    },
+    {
+      "file": "src/gateway/forwardRecord.test.ts",
+      "test": "a local 500 answer ended under backpressure is failed if the caller aborts before finish",
+      "cause": "forward-finish-before-abort-1716"
+    },
+    {
+      "file": "src/relay/modelPipeline.test.ts",
+      "test": "modelPipeline (control, no gate): Node emits a pipelined request while the previous response runs",
+      "cause": "modelpipeline-socket-assigned"
+    },
+    {
+      "file": "src/relay/modelLifecycle.test.ts",
+      "test": "modelLifecycle (control, Node's tracking only): a fresh connection's head and request clocks start at its accept, not its first byte or the hand-on: held 600 ms by the sniff before the hand-on (F041, D35)",
+      "cause": "model-lifecycle-untracked"
+    },
+    {
+      "file": "src/relay/modelLifecycle.test.ts",
+      "test": "modelLifecycle (control, Node's tracking only): a fresh connection's head and request clocks start at its accept, not its first byte or the hand-on: silent 500 ms after connecting, then a stalled head and body (F041, D35)",
+      "cause": "model-lifecycle-untracked"
+    },
+    {
+      "file": "src/relay/relayReporting.test.ts",
+      "test": "new requests on an active keep-alive connection during drain get a marked closing refusal",
+      "cause": "relay-drain-queued-refusal-1726"
+    },
+    {
+      "file": "src/relay/interceptCa.test.ts",
+      "test": "T2: Node verifies leaves for the named domains and refuses other DNS names and an IP address by the CA's name constraints",
+      "cause": "tls-name-constraint-error"
+    }
+  ]
 }
