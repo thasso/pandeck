@@ -1268,6 +1268,7 @@ describe("Settings → Models path-addressed writes without a gateway (Task-1657
         hidden: [],
         order: [],
         compactionWindows: { [CLAUDE]: 150_000 },
+        compactionSummaryTokenCap: 32_000,
       },
     });
   };
@@ -1290,6 +1291,7 @@ describe("Settings → Models path-addressed writes without a gateway (Task-1657
       hidden: [CLAUDE],
       order: [GPT],
       compactionWindows: { [CLAUDE]: 150_000, [GPT]: 255_616 },
+      compactionSummaryTokenCap: 32_000,
     });
   });
 

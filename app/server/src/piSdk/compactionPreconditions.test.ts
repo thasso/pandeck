@@ -108,9 +108,12 @@ async function freshSession(name: string) {
 }
 
 /**
- * Record, on the real session, when pi emits `session_before_compact`, asks
- * for request auth, and calls the provider. Each provider call answers with
- * `answers.shift()`: a text, or `{ error }` as the provider's failure.
+ * Record, on the real session, when pi emits `session_before_compact` and
+ * when a summary reaches the provider. Turns answer through the agent's
+ * stream function; the bounded summaries (`boundedCompaction.ts`) through
+ * the session's model runtime, which also resolves their request auth. Each
+ * summary answers with `answers.shift()`: a text, or `{ error }` as the
+ * provider's failure.
  */
 function instrument(
   native: AgentSession,
@@ -118,8 +121,11 @@ function instrument(
 ) {
   const order: string[] = [];
   const internals = native as unknown as {
-    _extensionRunner: { emit(event: { type: string }): Promise<unknown> };
-    _getSummarizationRequestAuth(...args: unknown[]): Promise<unknown>;
+    _extensionRunner: {
+      emit(event: { type: string }): Promise<unknown>;
+      // This session's own registry: the profile's runtime is shared.
+      modelRegistry: { streamSimple: AgentSession["agent"]["streamFunction"] };
+    };
   };
   const runner = internals._extensionRunner;
   const emit = runner.emit.bind(runner);
@@ -127,15 +133,21 @@ function instrument(
     if (event.type === "session_before_compact") order.push("hook");
     return emit(event);
   };
-  const auth = internals._getSummarizationRequestAuth.bind(native);
-  internals._getSummarizationRequestAuth = (...args) => {
-    order.push("auth");
-    return auth(...args);
-  };
   native.setAutoRetryEnabled(false);
-  native.agent.streamFunction = (model) => {
+  native.agent.streamFunction = (model) =>
+    scriptedStream(model, "Scripted answer");
+  runner.modelRegistry.streamSimple = (model) => {
     order.push("provider");
-    const answer = answers.shift() ?? "Scripted answer";
+    return scriptedStream(model, answers.shift() ?? "Scripted summary");
+  };
+  return order;
+}
+
+function scriptedStream(
+  model: { api: string; provider: string; id: string },
+  answer: string | { error: string },
+) {
+  {
     const failed = typeof answer !== "string";
     const message: AssistantMessage = {
       role: "assistant",
@@ -159,8 +171,7 @@ function instrument(
       stream.end();
     });
     return stream;
-  };
-  return order;
+  }
 }
 
 /** Turns with history enough that pi has something to summarize. */
@@ -177,11 +188,11 @@ async function withHistory(
   order.splice(0);
 }
 
-/** The hook, then request auth, then only provider calls (one or more). */
-function assertHookAuthProvider(order: string[]) {
-  assert.deepEqual(order.slice(0, 3), ["hook", "auth", "provider"]);
+/** The hook, then only summary requests (one or more). */
+function assertHookProvider(order: string[]) {
+  assert.deepEqual(order.slice(0, 2), ["hook", "provider"]);
   assert.ok(
-    order.slice(3).every((step) => step === "provider"),
+    order.slice(2).every((step) => step === "provider"),
     order.join(", "),
   );
 }
@@ -214,13 +225,17 @@ test("pi refuses without a model before session_before_compact", async () => {
   assert.deepEqual(order, []);
 });
 
-test("pi compacts after session_before_compact, auth, then the provider; a repeat is refused before the hook", async () => {
+test("pi compacts after session_before_compact, then the bounded summary; a repeat is refused before the hook", async () => {
   const { pi, native } = await freshSession("Compacts");
   const order = instrument(native, []);
   await withHistory(pi, native, order);
   const outcome = await pi.engine.compact();
   assert.equal(outcome.kind, "compacted");
-  assertHookAuthProvider(order);
+  assertHookProvider(order);
+  const entry = native.sessionManager
+    .getEntries()
+    .findLast((e) => e.type === "compaction");
+  assert.equal(entry?.type === "compaction" && entry.fromHook, true);
   order.splice(0);
   assert.deepEqual(await pi.engine.compact(), {
     kind: "refused",
@@ -242,17 +257,18 @@ test("a summarization provider failure follows the hook and rejects as pi raised
       !(err instanceof HostCommandRefusalError) &&
       /Usage limit reached/.test(err.message),
   );
-  assertHookAuthProvider(order);
+  assertHookProvider(order);
 });
 
 test("request auth fails after the hook, so its refusal rejects as pi raised it and is not a local refusal", async () => {
   const { pi, native } = await freshSession("Auth fails");
   const order = instrument(native, []);
   await withHistory(pi, native, order);
+  // The registry resolves a summary's auth as it streams it.
   const internals = native as unknown as {
-    _getSummarizationRequestAuth(): Promise<unknown>;
+    _extensionRunner: { modelRegistry: { streamSimple(): never } };
   };
-  internals._getSummarizationRequestAuth = async () => {
+  internals._extensionRunner.modelRegistry.streamSimple = () => {
     order.push("auth");
     throw new Error("No API key found for openai-codex.");
   };

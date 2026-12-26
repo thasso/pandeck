@@ -2349,7 +2349,7 @@ async function piCompactFixture() {
       session.settingsManager.applyOverrides({
         compaction: { keepRecentTokens: 1 },
       });
-      session.agent.streamFunction = (model) => {
+      const scripted: AgentSession["agent"]["streamFunction"] = (model) => {
         providerCalls += 1;
         const answer = answers.shift() ?? "Answer";
         const failed = typeof answer !== "string";
@@ -2389,6 +2389,16 @@ async function piCompactFixture() {
         });
         return stream;
       };
+      session.agent.streamFunction = scripted;
+      // Bounded compaction summarizes through this session's own registry;
+      // the profile's model runtime is shared with other agents.
+      (
+        session as unknown as {
+          _extensionRunner: {
+            modelRegistry: { streamSimple: typeof scripted };
+          };
+        }
+      )._extensionRunner.modelRegistry.streamSimple = scripted;
       return opened;
     });
   const spyHealth = {

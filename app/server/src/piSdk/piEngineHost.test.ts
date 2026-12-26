@@ -433,6 +433,7 @@ test("the opener builds from the spec's start records and writes none of them", 
       ),
       persona: piPersonaOptions("developer", "default", conditions, agent),
       integrationGates: currentIntegrationToolGates(),
+      compactionSummaryTokenCap: 32_000,
       mode: "build",
     },
     ctx,
@@ -574,6 +575,7 @@ test("a staged engine committed under Plan activates no edit or write, and its l
     await engine.commitStaged({
       mode: "plan",
       integrationGates: currentIntegrationToolGates(),
+      compactionSummaryTokenCap: 32_000,
     });
     const native = nativePiSessionForTests(engine);
     const active = native.getActiveToolNames();

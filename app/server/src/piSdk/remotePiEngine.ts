@@ -260,6 +260,8 @@ function remotePiEngine(
     restoreCompactionWindow: (previous, reason) =>
       command("restoreCompactionWindow", [previous, reason]),
     setIntegrationGates: (gates) => command("setIntegrationGates", [gates]),
+    setCompactionSummaryTokenCap: (tokens) =>
+      command("setCompactionSummaryTokenCap", [tokens]),
     setToolMode: (mode) => command("setToolMode", [mode]),
     commitStaged: (options) => command("commitStaged", [options]),
     markToolUsed(name) {

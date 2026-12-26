@@ -23,6 +23,10 @@ import {
   createPiCompactionPreconditionsExtension,
   type PiCompactionPreconditions,
 } from "./compactionPreconditions.ts";
+import {
+  createPiBoundedCompactionExtension,
+  type PiBoundedCompactionState,
+} from "./boundedCompaction.ts";
 import { createPiOutputPolicyExtension } from "./outputPolicyExtension.ts";
 
 // Never discover ~/.pi resources/settings. Each loader receives its profile's
@@ -164,6 +168,8 @@ export async function buildPiEngineOptions(input: {
   persistOutput: PiOutputPersist;
   /** Set once a manual compaction passed pi's own preconditions. */
   compactionPreconditions: PiCompactionPreconditions;
+  /** The summary cap and failure state the bounded summaries share. */
+  boundedCompaction: PiBoundedCompactionState;
 }): Promise<AgentSessionOptions> {
   const { persona } = input;
   // The persona's tools from the registry the server's app-tool binding
@@ -186,6 +192,11 @@ export async function buildPiEngineOptions(input: {
       factory: createPiCompactionPreconditionsExtension(
         input.compactionPreconditions,
       ),
+      hidden: true,
+    },
+    {
+      name: "bounded-compaction",
+      factory: createPiBoundedCompactionExtension(input.boundedCompaction),
       hidden: true,
     },
   ];

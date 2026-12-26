@@ -75,6 +75,7 @@ import {
   type PiEngineTools,
 } from "./piEngine.ts";
 import { createPiBackgroundTools } from "./backgroundWorkExecutor.ts";
+import type { PiBoundedCompactionState } from "./boundedCompaction.ts";
 import type { PiCompactionPreconditions } from "./compactionPreconditions.ts";
 
 /** Which transcript an engine runs on. */
@@ -141,6 +142,12 @@ export interface PiEngineOpenSpec {
   persona: PiPersonaOptions;
   /** The session's stored compaction window: only a reopen has one. */
   compactionWindow?: number;
+  /**
+   * The compaction summary cap when the server resolved the open
+   * (`boundedCompaction.ts`). Later changes arrive as
+   * `setCompactionSummaryTokenCap`, like the integration gates.
+   */
+  compactionSummaryTokenCap: number;
   /**
    * The integration gates when the server resolved the open. The server
    * sends every later change (`setIntegrationGates`), including one that
@@ -217,6 +224,8 @@ interface PiEngineStarted {
   tools?: PiEngineTools;
   /** Absent only for a suite's stand-in session: compaction errors then rethrow. */
   compactionPreconditions?: PiCompactionPreconditions;
+  /** Absent only for a suite's stand-in session, which keeps pi's summaries. */
+  boundedCompaction?: PiBoundedCompactionState;
   notices: PiEngineOpenInfo["notices"];
 }
 
@@ -426,15 +435,17 @@ export async function openPiEngine(
       );
   }
   const { sm, cwd } = await openTranscript(spec);
-  const { session, tools, compactionPreconditions, notices } = await start(
-    spec,
-    ctx,
-    {
-      sm,
-      cwd,
-      ...(model ? { model } : {}),
-    },
-  );
+  const {
+    session,
+    tools,
+    compactionPreconditions,
+    boundedCompaction,
+    notices,
+  } = await start(spec, ctx, {
+    sm,
+    cwd,
+    ...(model ? { model } : {}),
+  });
   try {
     assertAccountServesStartedModel(spec.credentialProfileId, session);
     if (spec.canonicalize) canonicalizeCreatedPiSession(session);
@@ -445,7 +456,12 @@ export async function openPiEngine(
   }
   const sessionFile = session.sessionFile;
   return {
-    engine: localPiEngine(session, tools, compactionPreconditions),
+    engine: localPiEngine(
+      session,
+      tools,
+      compactionPreconditions,
+      boundedCompaction,
+    ),
     info: {
       sessionId: session.sessionId,
       ...(sessionFile !== undefined ? { sessionFile } : {}),
@@ -585,6 +601,10 @@ const startPiSession: PiEngineStart = async (spec, ctx, { sm, cwd, model }) => {
       );
   }
   const compactionPreconditions: PiCompactionPreconditions = { passed: false };
+  const boundedCompaction: PiBoundedCompactionState = {
+    tokenCap: spec.compactionSummaryTokenCap,
+    thresholdFailures: 0,
+  };
   const opts = await buildPiEngineOptions({
     kind,
     cwd,
@@ -595,6 +615,7 @@ const startPiSession: PiEngineStart = async (spec, ctx, { sm, cwd, model }) => {
     agent,
     persistOutput: ctx.persistOutput,
     compactionPreconditions,
+    boundedCompaction,
   });
   const activeSessionId = sm.getSessionId();
   // The engine's own Build/Plan copy; the server keeps it in step.
@@ -769,6 +790,7 @@ const startPiSession: PiEngineStart = async (spec, ctx, { sm, cwd, model }) => {
     session,
     tools: { activation, mode },
     compactionPreconditions,
+    boundedCompaction,
     notices,
   };
 };

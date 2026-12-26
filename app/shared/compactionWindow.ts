@@ -11,6 +11,18 @@
 export const COMPACTION_WINDOW_AGENT_FLOOR = 100_000;
 
 /**
+ * Bounds and default of `AppSettings.models.compactionSummaryTokenCap`: the
+ * most output tokens, reasoning included, one pi compaction summary request
+ * may use (`docs/compaction-window.md` "Summary budget"). The summary itself
+ * is asked to stay near a quarter of it.
+ */
+export const PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS = {
+  min: 4_096,
+  max: 128_000,
+  default: 32_000,
+} as const;
+
+/**
  * How a harness maps a window onto its engine, declared on its
  * `HarnessDescriptor`.
  *
@@ -19,8 +31,8 @@ export const COMPACTION_WINDOW_AGENT_FLOOR = 100_000;
  *   context window.
  * - `reserve`: the engine compacts when the context passes the model's window
  *   minus a reserve (pi), so the window is written as a per-model reserve. A
- *   lower window there also leaves a larger summary budget, which is the cost
- *   `summaryCostNote` tells the user about.
+ *   lower window there also compacts more often, each time with a summary
+ *   request, which is the cost `summaryCostNote` tells the user about.
  */
 export type CompactionWindowCapability =
   | { readonly mapping: "window"; readonly min: number; readonly max: number }

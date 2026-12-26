@@ -179,9 +179,11 @@ it("pi shows the summary-cost note in the editor", () => {
   expect(text()).toContain("Provider default");
   // Status shows only while a value is not yet applied.
   expect(text()).not.toContain("Applied");
-  expect(text()).not.toContain("compaction summaries");
+  expect(text()).not.toContain("each compaction writes a summary");
   openEditor();
-  expect(document.body.textContent).toContain("compaction summaries");
+  expect(document.body.textContent).toContain(
+    "each compaction writes a summary",
+  );
 });
 
 it("still clears a saved window when the model offers no range", () => {

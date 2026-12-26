@@ -29,11 +29,12 @@ import {
   currentIntegrationToolGates,
   isPlanModeToolAllowed,
   sameIntegrationGates,
-  type IntegrationToolGates,
 } from "../tools/toolPolicy.ts";
 import { remoteHiddenToolNames } from "../remoteTools.ts";
 import { noLongerOffered } from "../tools/gateway/remoteReadRules.ts";
 import { subscribeIntegrationToolChanges } from "../integrationToolChanges.ts";
+import { getSettings } from "../settings.ts";
+import { onSettingsChanged } from "../settingsService.ts";
 import { registerSessionToolExposure } from "../tools/sessionToolExposure.ts";
 import type { LiveListInfo } from "../sessions.ts";
 import { sessionRuntime } from "../session/runtimeInstance.ts";
@@ -68,7 +69,11 @@ import type {
   PiEngineOpenSpec,
   PiEngineStartRecords,
 } from "./piEngineHost.ts";
-import { freezePiEngineStart, resolvePiEngineStart } from "./piEngineStart.ts";
+import {
+  freezePiEngineStart,
+  resolvePiEngineStart,
+  type PiEngineStartFields,
+} from "./piEngineStart.ts";
 import { compatProviderFeed } from "./compatProviderFeed.ts";
 import { createPiHostedEngineFactory } from "./piEngineHosted.ts";
 import { serverPiModelPort } from "./piModelPort.ts";
@@ -232,6 +237,10 @@ class PiSessionStore {
   constructor() {
     // Every live engine applies the gates the server sends it; it reads none.
     subscribeIntegrationToolChanges(() => this.sendIntegrationGates());
+    // Likewise the compaction summary cap, a Models setting.
+    onSettingsChanged(({ sections }) => {
+      if (sections.includes("models")) this.sendCompactionSummaryTokenCap();
+    });
   }
 
   /**
@@ -371,7 +380,7 @@ class PiSessionStore {
       await this.discardRefused(id, opened.engine, {});
       throw err;
     }
-    return this.catchUpIntegrationGates(tracked, started.integrationGates);
+    return this.catchUpLiveSettings(tracked, started);
   }
 
   /**
@@ -498,9 +507,9 @@ class PiSessionStore {
       }
       this.sessionModes.set(id, mode);
       // Inside the shared open, so every owner of it waits for the catch-up.
-      return this.catchUpIntegrationGates(
+      return this.catchUpLiveSettings(
         this.track(kind, opened, profileId),
-        started.integrationGates,
+        started,
       );
     })();
     this.opening.set(canonical, open);
@@ -616,7 +625,7 @@ class PiSessionStore {
     }
     this.sessionModes.set(id, mode);
     return {
-      session: await this.catchUpIntegrationGates(
+      session: await this.catchUpLiveSettings(
         this.track(
           kind,
           opened,
@@ -625,7 +634,7 @@ class PiSessionStore {
           undefined,
           binding.bindingSeq,
         ),
-        started.integrationGates,
+        started,
       ),
       // What the open did, not what the plan expected: a transcript that was
       // gone started over, and gets the whole handoff.
@@ -830,29 +839,53 @@ class PiSessionStore {
       mode,
     });
     this.requireHost().sessionRowsChanged([live.sessionId]);
-    return this.catchUpIntegrationGates(live, started.integrationGates);
+    return this.catchUpLiveSettings(live, started);
   }
 
   /**
-   * Send a gate flip that landed while `live`'s open was in flight. Called
-   * with `track`'s result, so the comparison runs in the synchronous span
-   * that made the session live: a flip before it is caught here, one after it
-   * by {@link sendIntegrationGates}. A failed catch-up ends the session
-   * rather than leave it registered under stale gates.
+   * Send a gate flip or a summary-cap change that landed while `live`'s open
+   * was in flight. Called with `track`'s result, so the comparison runs in
+   * the synchronous span that made the session live: a change before it is
+   * caught here, one after it by {@link sendIntegrationGates} and
+   * {@link sendCompactionSummaryTokenCap}. A failed catch-up ends the session
+   * rather than leave it registered under stale settings.
    */
-  private async catchUpIntegrationGates(
+  private async catchUpLiveSettings(
     live: PiLiveSession,
-    openedWith: IntegrationToolGates,
+    openedWith: Pick<
+      PiEngineStartFields,
+      "integrationGates" | "compactionSummaryTokenCap"
+    >,
   ): Promise<PiLiveSession> {
-    const current = currentIntegrationToolGates();
-    if (sameIntegrationGates(openedWith, current)) return live;
+    const gates = currentIntegrationToolGates();
+    const cap = currentCompactionSummaryTokenCap();
+    const sendGates = !sameIntegrationGates(openedWith.integrationGates, gates);
+    const sendCap = openedWith.compactionSummaryTokenCap !== cap;
+    if (!sendGates && !sendCap) return live;
     try {
-      await live.engine.setIntegrationGates(current);
+      if (sendGates) await live.engine.setIntegrationGates(gates);
+      if (sendCap) await live.engine.setCompactionSummaryTokenCap(cap);
     } catch (err) {
       if (this.live.get(live.key) === live) this.evict(live.key);
       throw err;
     }
     return live;
+  }
+
+  /**
+   * Send the current compaction summary cap to every live engine, as
+   * {@link sendIntegrationGates} sends the gates.
+   */
+  private sendCompactionSummaryTokenCap(): void {
+    if (this.live.size === 0) return;
+    const tokens = currentCompactionSummaryTokenCap();
+    for (const ls of this.live.values())
+      ls.engine.setCompactionSummaryTokenCap(tokens).catch((err: unknown) => {
+        console.warn(
+          `[pi] sending the compaction summary cap to ${ls.key} failed:`,
+          err,
+        );
+      });
   }
 
   /**
@@ -982,6 +1015,7 @@ class PiSessionStore {
             await replacement.commitStaged({
               mode: this.sessionModes.get(id) ?? "build",
               integrationGates: currentIntegrationToolGates(),
+              compactionSummaryTokenCap: currentCompactionSummaryTokenCap(),
             });
           },
           // Touches nothing the resident engine owns.
@@ -1222,3 +1256,8 @@ registerInProcessEngineFactory(
     compat: compatProviderFeed,
   }),
 );
+
+/** The Models setting every live engine's compaction summaries are capped at. */
+function currentCompactionSummaryTokenCap(): number {
+  return getSettings().models.compactionSummaryTokenCap;
+}

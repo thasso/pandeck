@@ -1187,6 +1187,11 @@ switches (`sessionSwitching.handoffTokenCap`, Settings → Models, default 16,00
 tokens, 1,000–64,000) is an ordinary registry setting; the handoff it caps is
 `docs/session-runtime-switching.md` "Handoff".
 
+The output cap of a pi compaction summary (`models.compactionSummaryTokenCap`,
+Settings → Models, default 32,000 tokens, 4,096–128,000) is one too. Live pi
+sessions apply a change at their next compaction; `docs/compaction-window.md`
+"Summary budget" owns what it bounds.
+
 A fourth, `models_read`, lists the models each enabled, signed-in account
 offers, each with its `provider:modelId` key and whether the model picker shows
 it (not in `models.hidden`), plus the Personal Assistant's own model key. An

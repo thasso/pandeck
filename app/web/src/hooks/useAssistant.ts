@@ -10,6 +10,7 @@ import {
   NOTIFICATION_BACKGROUND_HOLD_MINUTES,
   DEFAULT_SESSION_PEER_PROMPT_REMINDER_LIMIT,
   MAX_OPEN_COMMENT_TARGETS,
+  PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS,
   isPersonalAssistantAgentType,
   projectSummaryOf,
   sessionListItemAtRest,
@@ -285,7 +286,12 @@ import {
 
 const defaultSettings: AppSettings = {
   projectsRoot: "~/projects",
-  models: { hidden: [], order: [], compactionWindows: {} },
+  models: {
+    hidden: [],
+    order: [],
+    compactionWindows: {},
+    compactionSummaryTokenCap: PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS.default,
+  },
   peerSpawnRuntimes: [],
   sessionPeerPromptMaxHops: DEFAULT_SESSION_PEER_PROMPT_MAX_HOPS,
   sessionPeerPromptReminderLimit: DEFAULT_SESSION_PEER_PROMPT_REMINDER_LIMIT,

@@ -17,6 +17,7 @@ test("a stale catalog cannot offer a reserved provider even if it is first in sa
         hidden: [],
         order: [modelKey(reserved), modelKey(upstream)],
         compactionWindows: {},
+        compactionSummaryTokenCap: 32_000,
       },
     }),
   ).toEqual([upstream]);
@@ -58,6 +59,7 @@ test("reserved models and hidden aliases are filtered before stable picker order
             modelKey(ordered),
           ],
           compactionWindows: {},
+          compactionSummaryTokenCap: 32_000,
         },
       },
     ),

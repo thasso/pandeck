@@ -174,7 +174,11 @@ function frozenSkillsDir(skillNames: readonly string[]): string {
  */
 export type PiEngineStartFields = Pick<
   PiEngineOpenSpec,
-  "start" | "skillsDir" | "persona" | "integrationGates"
+  | "start"
+  | "skillsDir"
+  | "persona"
+  | "integrationGates"
+  | "compactionSummaryTokenCap"
 > &
   Partial<Pick<PiEngineOpenSpec, "compactionWindow">>;
 
@@ -229,6 +233,8 @@ export async function resolvePiEngineStart(
     // Read last: `piStore` compares it with the gates once the session is
     // live and sends any flip that landed in between.
     integrationGates: currentIntegrationToolGates(),
+    // Also compared once the session is live (`piStore`).
+    compactionSummaryTokenCap: getSettings().models.compactionSummaryTokenCap,
     ...(compactionWindow !== undefined ? { compactionWindow } : {}),
   };
 }
@@ -276,5 +282,9 @@ export async function buildAgentOptions(
     agent,
     persistOutput: persistSessionOutput,
     compactionPreconditions: { passed: false },
+    boundedCompaction: {
+      tokenCap: getSettings().models.compactionSummaryTokenCap,
+      thresholdFailures: 0,
+    },
   });
 }

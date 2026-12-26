@@ -258,6 +258,7 @@ describe("the model windows apart from the model list (main #474)", () => {
       hidden: [],
       order: [],
       compactionWindows: { "claude-sdk:claude-sonnet-4-6": 150_000 },
+      compactionSummaryTokenCap: 32_000,
     },
   };
 

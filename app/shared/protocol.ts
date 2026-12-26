@@ -844,6 +844,12 @@ export interface ModelSettings {
    * An unlisted model starts on the provider default.
    */
   compactionWindows: Record<string, number>;
+  /**
+   * The most output tokens, reasoning included, one pi compaction summary may
+   * use ({@link PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS}). Read by every live
+   * pi session at its next compaction.
+   */
+  compactionSummaryTokenCap: number;
 }
 
 /**

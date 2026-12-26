@@ -1745,6 +1745,7 @@ describe("the new-session compaction window", () => {
           hidden: [],
           order: [],
           compactionWindows: { "claude-sdk:sonnet": 150_000 },
+          compactionSummaryTokenCap: 32_000,
         },
       },
     });

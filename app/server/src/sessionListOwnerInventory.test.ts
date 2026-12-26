@@ -90,8 +90,8 @@ const owners: Record<string, Owner> = {
       ),
       group(
         "nonprojected",
-        "catchUpIntegrationGates sendIntegrationGates",
-        "Integration gates are absent from LiveListInfo; a failed catch-up leaves through evict, which reports the removal.",
+        "catchUpLiveSettings sendIntegrationGates sendCompactionSummaryTokenCap",
+        "Integration gates and the compaction summary cap are absent from LiveListInfo; a failed catch-up leaves through evict, which reports the removal.",
       ),
       group(
         "nonprojected",

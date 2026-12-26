@@ -17,6 +17,7 @@
  * integration patch grows a field, that no descriptor covers. A page section
  * with no descriptors must say why in {@link SETTINGS_OUTSIDE_REGISTRY}.
  */
+import { PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS } from "./compactionWindow.ts";
 import { MEMORY_LEARNING_MODES, MEMORY_SETTINGS_LIMITS } from "./memory.ts";
 import {
   MAX_PEER_SPAWN_RUNTIMES,
@@ -401,6 +402,20 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
         'object of model key ("provider:modelId") to tokens; an unlisted model uses the provider default',
     },
     "shared",
+  ),
+  setting(
+    "models.compactionSummaryTokenCap",
+    "models",
+    "Compaction summary limit for pi sessions (tokens)",
+    {
+      kind: "integer",
+      min: PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS.min,
+      max: PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS.max,
+    },
+    "shared",
+    {
+      hint: "Most output tokens, reasoning included, one pi compaction summary may use. The summary aims for about a quarter of it. Live sessions use a change at their next compaction.",
+    },
   ),
   setting(
     "accountRouting.fiveHourUsedThreshold",
