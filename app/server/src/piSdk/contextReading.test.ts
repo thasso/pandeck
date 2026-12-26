@@ -202,3 +202,13 @@ test("an edit to an extension's custom message before the count takes off what i
     );
   }
 });
+
+test("an edit to an entry compaction already summarized away changes nothing", () => {
+  const manager = SessionManager.inMemory();
+  const memo = manager.appendCustomMessageEntry("memo", text(8_000), false);
+  const first = manager.appendMessage(user(400));
+  manager.appendCompaction("summary", first, 200_500);
+  manager.appendMessage(reply(9_000, 400));
+  manager.appendContextEdit(memo, null);
+  assert.equal(anchoredContextTokens({ sessionManager: manager }), 9_400);
+});

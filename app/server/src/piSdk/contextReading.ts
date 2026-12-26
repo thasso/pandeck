@@ -106,8 +106,14 @@ export function anchoredContextTokens(
 
   // Edits since the anchor to what it had counted, the anchor's own reply
   // included when an edit shrank it rather than omitting it (handled above).
+  // Only entries in the compaction-aware context count: the anchor follows the
+  // latest compaction, so what pi keeps before it now is what it kept then,
+  // and an entry summarized away was never part of the provider's count.
+  const projected = manager.buildSessionProjection().entries;
+  const inContext = new Set(projected.map(({ sourceEntry }) => sourceEntry.id));
   for (const [targetId, replacement] of after) {
     if (targetId === anchor.id && replacement === null) continue;
+    if (!inContext.has(targetId)) continue;
     const target = byId.get(targetId);
     const index = indexOf.get(targetId);
     if (!target || index === undefined || index > anchorAt) continue;
@@ -116,7 +122,6 @@ export function anchoredContextTokens(
   }
 
   // Messages after the anchor, as the projected context holds them.
-  const projected = manager.buildSessionProjection().entries;
   for (const { sourceEntry, messages } of projected) {
     if ((indexOf.get(sourceEntry.id) ?? -1) <= anchorAt) continue;
     for (const message of messages) tokens += estimateTokens(message);
