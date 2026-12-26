@@ -32,10 +32,6 @@ import {
   type SessionBeforeCompactEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import {
-  clampReasoning,
-  thinkingBudgetForLevel,
-} from "@earendil-works/pi-ai/api/simple-options";
 
 /** Threshold compactions that may fail in a row before they pause. */
 export const PI_THRESHOLD_COMPACTION_FAILURE_LIMIT = 2;
@@ -308,41 +304,86 @@ export async function boundedCompaction(
 }
 
 /**
- * Most output tokens and the reasoning effort of one summary request, so the
- * whole response, reasoning included, stays within the cap. Budget-thinking
- * adapters (Anthropic Messages without adaptive thinking, Bedrock) send
- * `maxTokens` plus the thinking budget, so there the budget is taken out of
- * the cap and pinned to at most half of it. Elsewhere `maxTokens` already
- * bounds the whole response.
+ * Most output tokens and the reasoning effort of one summary request. The cap
+ * bounds the whole response, reasoning included: most adapters send
+ * `maxTokens` as that ceiling, while pi-ai's budget-thinking ones (Anthropic
+ * Messages without adaptive thinking, Bedrock Claude without it) send
+ * `maxTokens` plus the thinking budget. Their request body is clamped back to
+ * the cap, with the budget at most half of it; any other body passes as it is.
  */
 function summaryOutputOptions(
   input: BoundedCompactionInput,
-): Pick<SummaryOptions, "maxTokens" | "reasoning" | "thinkingBudgets"> {
+): Pick<SummaryOptions, "maxTokens" | "reasoning" | "onPayload"> {
   const level = input.thinkingLevel;
-  if (!input.model.reasoning || !level || level === "off")
-    return { maxTokens: input.tokenCap };
-  const reasoning = level as NonNullable<SummaryOptions["reasoning"]>;
-  if (!addsThinkingBudget(input.model))
-    return { maxTokens: input.tokenCap, reasoning };
-  const budget = Math.min(
-    thinkingBudgetForLevel(reasoning),
-    Math.floor(input.tokenCap / 2),
-  );
+  const reasoning =
+    input.model.reasoning && level && level !== "off"
+      ? { reasoning: level as NonNullable<SummaryOptions["reasoning"]> }
+      : {};
   return {
-    maxTokens: input.tokenCap - budget,
-    reasoning,
-    thinkingBudgets: { [clampReasoning(reasoning)!]: budget },
+    maxTokens: input.tokenCap,
+    ...reasoning,
+    onPayload: (payload) => withinOutputCap(payload, input.tokenCap),
   };
 }
 
-/** Whether pi-ai adds a thinking budget on top of `maxTokens` for `model`. */
-function addsThinkingBudget(model: SummaryModel): boolean {
-  if (model.api === "bedrock-converse-stream") return true;
-  const compat = (model as { compat?: { forceAdaptiveThinking?: boolean } })
-    .compat;
-  return (
-    model.api === "anthropic-messages" && compat?.forceAdaptiveThinking !== true
-  );
+type PayloadRecord = Record<string, unknown>;
+
+function isPayloadRecord(value: unknown): value is PayloadRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The request body with its response ceiling at most `cap`, or `undefined` to
+ * send it unchanged. Reads the providers' own fields: Anthropic Messages'
+ * `max_tokens` and `thinking`, Bedrock Converse's `inferenceConfig.maxTokens`
+ * and `additionalModelRequestFields.thinking`.
+ */
+function withinOutputCap(payload: unknown, cap: number): unknown {
+  if (!isPayloadRecord(payload)) return undefined;
+  if (typeof payload.max_tokens === "number") {
+    if (payload.max_tokens <= cap) return undefined;
+    return {
+      ...payload,
+      max_tokens: cap,
+      ...thinkingWithin(payload.thinking, cap),
+    };
+  }
+  const inference = payload.inferenceConfig;
+  if (!isPayloadRecord(inference) || typeof inference.maxTokens !== "number")
+    return undefined;
+  if (inference.maxTokens <= cap) return undefined;
+  const extra = payload.additionalModelRequestFields;
+  return {
+    ...payload,
+    inferenceConfig: { ...inference, maxTokens: cap },
+    ...(isPayloadRecord(extra)
+      ? {
+          additionalModelRequestFields: {
+            ...extra,
+            ...thinkingWithin(extra.thinking, cap),
+          },
+        }
+      : {}),
+  };
+}
+
+/** A budget-based `thinking` block whose budget fits half the cap. */
+function thinkingWithin(
+  thinking: unknown,
+  cap: number,
+): { thinking?: PayloadRecord } {
+  if (
+    !isPayloadRecord(thinking) ||
+    thinking.type !== "enabled" ||
+    typeof thinking.budget_tokens !== "number"
+  )
+    return {};
+  return {
+    thinking: {
+      ...thinking,
+      budget_tokens: Math.min(thinking.budget_tokens, Math.floor(cap / 2)),
+    },
+  };
 }
 
 async function requestSummary(

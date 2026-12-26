@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { streamSimple as anthropicStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { streamSimple as bedrockStreamSimple } from "@earendil-works/pi-ai/api/bedrock-converse-stream";
 import { test } from "vitest";
 import {
   boundedCompaction,
@@ -134,47 +135,125 @@ function input(
   return { value, requests: scripted.requests };
 }
 
-test("a budget-thinking Anthropic model keeps reasoning inside the cap in the payload it sends", async () => {
-  const model = {
+/** A provider model on `api`, as pi's registry would hand it over. */
+function providerModel(api: string, provider: string, id: string, name = id) {
+  return {
     ...MODEL,
-    provider: "anthropic",
-    id: "claude-budget-test",
-    api: "anthropic-messages",
-    baseUrl: "https://anthropic.invalid",
+    provider,
+    id,
+    name,
+    api,
+    baseUrl: "https://provider.invalid",
     input: ["text"],
     contextWindow: 200_000,
     maxTokens: 64_000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   } as unknown as BoundedCompactionInput["model"];
-  const payloads: Array<{
-    max_tokens?: number;
-    thinking?: { budget_tokens?: number };
-  }> = [];
-  const capped = async (tokenCap: number) => {
-    const { value } = input([], {
-      model,
-      tokenCap,
-      // The adapter's own request body, stopped before it leaves.
-      stream: (m, c, o) =>
-        anthropicStreamSimple(m as never, c as never, {
-          ...o,
-          apiKey: "placeholder",
-          onPayload: (payload) => {
-            payloads.push(payload as (typeof payloads)[number]);
-            throw new Error("payload captured");
-          },
-        }),
-    });
-    await assert.rejects(boundedCompaction(value), /payload captured/);
-    return payloads.at(-1)!;
-  };
+}
+
+/**
+ * The request body pi-ai's real `adapter` would send for one summary at
+ * `tokenCap`, after the summary's own payload hook, stopped before it leaves.
+ */
+async function sentPayload(
+  adapter: typeof anthropicStreamSimple | typeof bedrockStreamSimple,
+  model: BoundedCompactionInput["model"],
+  tokenCap: number,
+): Promise<Record<string, unknown>> {
+  let sent: Record<string, unknown> | undefined;
+  const { value } = input([], {
+    model,
+    tokenCap,
+    stream: (m, c, o) =>
+      adapter(m as never, c as never, {
+        ...o,
+        apiKey: "placeholder",
+        onPayload: async (payload, hooked) => {
+          sent = ((await o?.onPayload?.(payload, hooked)) ?? payload) as Record<
+            string,
+            unknown
+          >;
+          throw new Error("payload captured");
+        },
+      }),
+  });
+  await assert.rejects(boundedCompaction(value), /payload captured/);
+  assert.ok(sent);
+  return sent;
+}
+
+test("a budget-thinking Anthropic model keeps reasoning inside the cap in the payload it sends", async () => {
+  const model = providerModel(
+    "anthropic-messages",
+    "anthropic",
+    "claude-budget-test",
+  );
   // pi alone would send 4,096 plus the 16,384 high budget.
-  const small = await capped(4_096);
+  const small = await sentPayload(anthropicStreamSimple, model, 4_096);
   assert.equal(small.max_tokens, 4_096);
-  assert.equal(small.thinking?.budget_tokens, 2_048);
-  const large = await capped(32_000);
+  assert.deepEqual(
+    (small.thinking as { budget_tokens?: number }).budget_tokens,
+    2_048,
+  );
+  const large = await sentPayload(anthropicStreamSimple, model, 32_000);
   assert.equal(large.max_tokens, 32_000);
-  assert.equal(large.thinking?.budget_tokens, 16_000);
+  assert.equal(
+    (large.thinking as { budget_tokens?: number }).budget_tokens,
+    16_000,
+  );
+  // Adaptive thinking adds no budget: the body is sent as pi-ai built it.
+  const adaptive = await sentPayload(
+    anthropicStreamSimple,
+    {
+      ...model,
+      compat: { forceAdaptiveThinking: true },
+    } as BoundedCompactionInput["model"],
+    32_000,
+  );
+  assert.equal(adaptive.max_tokens, 32_000);
+  assert.equal((adaptive.thinking as { type?: string }).type, "adaptive");
+});
+
+test("on Bedrock only budget-thinking Claude is clamped back to the cap; adaptive Claude and other families keep it", async () => {
+  const response = (payload: Record<string, unknown>) => ({
+    maxTokens: (payload.inferenceConfig as { maxTokens?: number }).maxTokens,
+    budget: (
+      payload.additionalModelRequestFields as
+        { thinking?: { budget_tokens?: number } } | undefined
+    )?.thinking?.budget_tokens,
+  });
+  const bedrock = (id: string) =>
+    providerModel("bedrock-converse-stream", "amazon-bedrock", id);
+  assert.deepEqual(
+    response(
+      await sentPayload(
+        bedrockStreamSimple,
+        bedrock("anthropic.claude-3-7-sonnet-20250219-v1:0"),
+        32_000,
+      ),
+    ),
+    { maxTokens: 32_000, budget: 16_000 },
+  );
+  assert.deepEqual(
+    response(
+      await sentPayload(
+        bedrockStreamSimple,
+        bedrock("anthropic.claude-sonnet-4-6"),
+        32_000,
+      ),
+    ),
+    { maxTokens: 32_000, budget: undefined },
+  );
+  assert.deepEqual(
+    response(
+      await sentPayload(
+        bedrockStreamSimple,
+        bedrock("amazon.nova-2-lite-v1:0"),
+        32_000,
+      ),
+    ),
+    { maxTokens: 32_000, budget: undefined },
+  );
 });
 
 test("a model whose output maximum is below the setting caps the summary at its maximum", async () => {
