@@ -252,6 +252,15 @@ range:
   writes the window for the new model.
 - `compaction.enabled: false` is never changed. The harness reports `disabled`
   and applies nothing.
+- **Context reading.** The engine's stats (`piSdk/contextReading.ts`) keep the
+  provider's last count: the last assistant after the latest compaction that
+  reports usage and did not error or abort, minus the estimated size of what
+  later context edits removed or shrank, plus an estimate of the messages after
+  it. pi alone discards the count after any context edit and estimates the whole
+  context from text, which read 217k where the provider read 270k. With no count
+  since the latest compaction pi's reading stands (unknown). This is the meter,
+  the per-turn `contextTokens` and the audit's `latestContext`; pi's own
+  compaction trigger is unchanged.
 - **Summary cost:** a lower window compacts more often, and each compaction is
   one more summary request. The window editor says so, in the inspector and in
   Settings.
