@@ -31,6 +31,15 @@ only at-rest protection. Runtime copies and backups made before credential
 isolation may need operator review and credential rotation
 (`docs/credential-distribution.md`).
 
+The disabled
+[Antigravity pilot](agent-harnesses.md#persistent-account-ownership-on-the-devbox)
+keeps its registry, ownership marker and CLI homes in a separate private tree.
+Do not seed previews or installations with it, sync it between hosts or use a
+restored or cloned copy for automatic adoption. A database backup alone grants
+no Antigravity account authority. A file-level backup containing that tree may
+contain CLI credentials as well as private identity tags; restrict access to it
+as you would the original profiles.
+
 ## Bun package
 
 `packages.<system>.personal-assistant` is the production package: a Linux Bun

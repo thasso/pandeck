@@ -25,31 +25,37 @@ function containedBy(root: ReturnType<typeof privateDirectory>, cli: string) {
   }
 }
 
-/** A host owns a private root exclusively and can issue each slot ID once. */
-export function bindAntigravitySlotPaths(
-  cliInput: string,
-  profileRoot: string,
-) {
-  let root: string;
-  let cli: string;
+export function canonicalAntigravityPaths(cliInput: string, rootInput: string) {
   try {
-    if (!isAbsolute(cliInput) || !isAbsolute(profileRoot)) throw new Error();
-    root = realpathSync.native(profileRoot);
-    cli = realpathSync.native(cliInput);
-    if (containedBy(privateDirectory(root), cli) || !statSync(cli).isFile())
+    if (!isAbsolute(cliInput) || !isAbsolute(rootInput)) throw new Error();
+    const profileRoot = realpathSync.native(rootInput);
+    const cli = realpathSync.native(cliInput);
+    if (
+      containedBy(privateDirectory(profileRoot), cli) ||
+      !statSync(cli).isFile()
+    )
       throw new Error();
     accessSync(cli, constants.X_OK);
+    return { cli, profileRoot };
   } catch {
     throw new Error("Invalid Antigravity local CLI or profile root.");
   }
+}
+
+export function antigravitySlotId(id: unknown): id is string {
+  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(id);
+}
+
+/** A host owns a private root exclusively and can issue each slot ID once. */
+export function bindAntigravitySlotPaths(cliInput: string, rootInput: string) {
+  const { cli, profileRoot: root } = canonicalAntigravityPaths(
+    cliInput,
+    rootInput,
+  );
   const issued = new Set<string>();
 
   return (id: string, fresh: boolean) => {
-    if (
-      typeof id !== "string" ||
-      !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
-      issued.has(id)
-    )
+    if (!antigravitySlotId(id) || issued.has(id))
       throw new Error("Invalid or already issued Antigravity local slot ID.");
     issued.add(id);
     const path = join(root, id);

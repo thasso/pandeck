@@ -582,9 +582,9 @@ Pandeck sees only the exit code, never terminal input or output. A successful
 exit must be followed by a fresh positive `login --status`. The parser accepts
 only the observed CLI 1.6.2 Google OAuth success and explicit empty-home result,
 with exact exit, channel and line shape. An offline exit or an unfamiliar
-response is unavailable, not signed out. The reported email is compared exactly
-in private memory; it is not an immutable OAuth subject. Diagnostics omit it,
-host paths and command output.
+response is unavailable, not signed out. The reported email is compared exactly;
+it is not an immutable OAuth subject. The ephemeral owner pins it only in
+memory. Diagnostics omit it, host paths and command output.
 
 An idle account can explicitly re-login in a fresh slot for the same identity.
 Only a verified replacement retires the old view. Within an owner's lifetime, a
@@ -615,12 +615,12 @@ independently.
 The underlying client opens or resumes one ACP v1 session per child with exact
 model and effort in default mode. It streams text and tool status, denies ACP
 permission requests, and bounds I/O, deadlines and shutdown. Resume handles are
-scoped to a fresh in-memory generation. A new local host is an explicit operator
-recovery step only after the old host and its children are known to have
-stopped. There is no automatic recovery. The owner must explicitly adopt the
-existing login, and old handles cannot resume. Turn counts and `usage --json`
-readings do not enter the app's usage cache; missing quota buckets are not login
-evidence.
+scoped to a fresh in-memory generation. For the ephemeral owner, a new local
+host is an explicit operator recovery step only after the old host and its
+children are known to have stopped. There is no automatic recovery. The owner
+must explicitly adopt the existing login, and old handles cannot resume. Turn
+counts and `usage --json` readings do not enter the app's usage cache; missing
+quota buckets are not login evidence.
 
 The pilot's internal `openInProcessAntigravity` uses the same in-process Worker
 as pi and Claude. Loading the module registers one dispatcher with no default
@@ -631,7 +631,7 @@ dispatcher spends the matching loan before calling the account owner and rejects
 it if its connection ended. The opener accepts only a resume handle it issued
 for that generation. Neither the opener nor the dispatcher launches the CLI
 directly. Only synthetic tests call this composition. Ordinary boot does not
-load it, and there is no production Worker registration, account persistence, or
+load it. There is no production Worker registration, account configuration or
 session recovery. The general Worker migration will move the harnesses together.
 
 The remote adapter supports ordinary text turns and Stop. It does not forward
@@ -651,6 +651,51 @@ native cleanup receipt before removing the channel. Disconnect retires the
 adapter without proving cleanup; it never redials or replays work. After
 confirmed release, the caller can explicitly resume in the same live account
 generation in a fresh child. This is not resume across an owner restart.
+
+### Persistent account ownership on the devbox
+
+`persistentAccounts.ts` is an internal, synthetic-tested owner for the broker
+host. It is not loaded by the application. Start with an existing empty 0700
+profile root for this installation under `DATA_DIR`. Explicitly initialize the
+registry, then provision fresh private slots offline with the owner closed.
+Reopening never creates a missing registry, discovers accounts or starts the
+CLI. Only explicit enrollment checks and records a preprovisioned login.
+
+The 0600 `.accounts.json` records logical account IDs, their current and retired
+slot IDs, a private salted equality tag of the exact observed email and whether
+the association is enabled. It never contains the email, credentials,
+conversation IDs or live generation keys. Keep the root and its metadata
+private. The tag only compares the CLI's reported email. It does not identify a
+stable OAuth subject or detect someone replacing a login in place. Never
+repurpose or copy a slot. To replace a login, provision a fresh slot and enroll
+it explicitly for the same identity. Even with the same email, old bindings to
+the previous slot remain invalid. Another account ID cannot claim a committed
+identity or slot, including a disabled one.
+
+A clean close preserves the association, not the live view. A later owner can
+resolve an enabled account only by naming its exact original slot. First use
+rechecks the saved identity before issuing a fresh generation; status, quota and
+Worker opens still check the login before use. Quiet failures to obtain status
+can be retried explicitly. Confirmed absence or drift durably disables the
+association. Disconnect disables it without a CLI call. Logout verifies first
+and commits the disable before asking the CLI to log out. An interrupted or
+failed logout leaves it disabled.
+
+The owner creates an exclusive `.owner` marker in the canonical root before
+reading or changing the registry. Close stops new admission and refuses to
+release while work or native cleanup is still pending. A leftover marker blocks
+reopening; age, PID and a later successful process receipt do not clear it. To
+recover offline, stop the owner and confirm that all its CLI groups are gone.
+Reconcile any uncertain registry write or unrecorded disable before removing the
+marker. If you cannot establish which account associations should still be
+allowed, leave the root blocked. There is no programmatic unlock. The next use
+still checks the login. See
+[backup and restore guidance](deployment.md#host-and-data).
+
+This restores account ownership only, on the original devbox. It does not add
+portable profiles, application session bindings or native conversation recovery.
+Restart never opens a conversation, resumes one, replays a prompt or falls back
+to another account. Old Worker resume handles stay invalid after restart.
 
 Before activation, verify two distinct real identities. Two homes signed into
 one identity are not that proof. Verify the official CLI on supported runtimes
