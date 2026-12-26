@@ -177,3 +177,28 @@ test("the stats carry the anchored reading and its share of the window", () => {
   assert.equal(usage?.contextWindow, 272_000);
   assert.equal(usage?.percent, (tokens / 272_000) * 100);
 });
+
+test("an edit to an extension's custom message before the count takes off what it removed", () => {
+  const custom = (chars: number) => ({
+    role: "custom",
+    customType: "memo",
+    content: text(chars),
+    display: false,
+    timestamp: 0,
+  });
+  for (const replacement of [null, { content: text(400) }]) {
+    const manager = SessionManager.inMemory();
+    manager.appendMessage(user(400));
+    const memo = manager.appendCustomMessageEntry("memo", text(8_000), false);
+    manager.appendMessage(reply(200_000, 500));
+    manager.appendContextEdit(memo, replacement);
+    const removed =
+      estimateTokens(custom(8_000) as never) -
+      (replacement ? estimateTokens(custom(400) as never) : 0);
+    assert.ok(removed > 1_500);
+    assert.equal(
+      anchoredContextTokens({ sessionManager: manager }),
+      200_500 - removed,
+    );
+  }
+});

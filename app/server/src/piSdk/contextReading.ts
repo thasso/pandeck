@@ -21,6 +21,7 @@
 import {
   calculateContextTokens,
   estimateTokens,
+  sessionEntryToContextMessages,
   type AgentSession,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
@@ -42,15 +43,23 @@ function isTrustedReading(entry: SessionEntry): entry is MessageEntry & {
   );
 }
 
-/** The model-context size of `message` as edited, or 0 when it is omitted. */
+/**
+ * The model-context size of `entry` (a message or an extension's custom
+ * message, as pi projects it) under `edit`, or 0 when the edit omits it.
+ */
 function estimated(
-  message: AgentMessage,
+  entry: SessionEntry,
   edit: { content: unknown } | null | undefined,
 ): number {
   if (edit === null) return 0;
-  return estimateTokens(
-    edit === undefined ? message : ({ ...message, ...edit } as AgentMessage),
-  );
+  let tokens = 0;
+  for (const message of sessionEntryToContextMessages(entry))
+    tokens += estimateTokens(
+      edit === undefined
+        ? message
+        : ({ ...message, content: edit.content } as AgentMessage),
+    );
+  return tokens;
 }
 
 /**
@@ -79,13 +88,12 @@ export function anchoredContextTokens(
     message: AssistantMessage;
   };
 
-  // Each message's edit as the provider saw it at the anchor, then as it is.
-  const byId = new Map<string, MessageEntry>();
+  // Each entry's edit as the provider saw it at the anchor, then as it is.
+  const byId = new Map(branch.map((entry) => [entry.id, entry]));
   const indexOf = new Map(branch.map((entry, i) => [entry.id, i]));
   const before = new Map<string, { content: unknown } | null>();
   const after = new Map<string, { content: unknown } | null>();
   branch.forEach((entry, i) => {
-    if (entry.type === "message") byId.set(entry.id, entry);
     if (entry.type !== "context_edit") return;
     (i < anchorAt ? before : after).set(entry.targetId, entry.replacement);
   });
@@ -104,8 +112,7 @@ export function anchoredContextTokens(
     const index = indexOf.get(targetId);
     if (!target || index === undefined || index > anchorAt) continue;
     const then = before.has(targetId) ? before.get(targetId) : undefined;
-    tokens -=
-      estimated(target.message, then) - estimated(target.message, replacement);
+    tokens -= estimated(target, then) - estimated(target, replacement);
   }
 
   // Messages after the anchor, as the projected context holds them.
