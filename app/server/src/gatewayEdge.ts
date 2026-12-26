@@ -701,6 +701,21 @@ export function webUser(
   };
 }
 
+/** `GatewayWebUsers.uniqueEmail` over one snapshot of the registry's users. */
+export function uniqueEmail(
+  users: GatewayUser[],
+  id: string,
+): string | undefined {
+  const email = users.find((user) => user.id === id)?.email;
+  if (email === undefined) return undefined;
+  const same = email.toLowerCase();
+  return users.some(
+    (user) => user.id !== id && user.email?.toLowerCase() === same,
+  )
+    ? undefined
+    : email;
+}
+
 /** A start the operator must fix (exit 2): not paired, a bad UI config. */
 export class EdgeStartRefusal extends Error {}
 
@@ -928,6 +943,7 @@ export async function startEdge(
           users: {
             signIn: (identity) => registry.signIn(identity),
             user: (id) => webUser(registry.user(id)),
+            uniqueEmail: (id) => uniqueEmail(registry.users(), id),
           },
           accounts: webAccounts(edge.userOperations),
           integrations: webIntegrations(

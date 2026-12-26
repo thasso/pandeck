@@ -95,7 +95,29 @@ export interface GatewayWebConfig {
    * answer 404. Read once at edge start.
    */
   mcpOAuth?: boolean;
+  /**
+   * Open Pandeck (AISYS-18): the Coder deployment the gateway finds, starts or
+   * creates the signed-in user's Pandeck workspace in. Absent, `/api/me` has
+   * no `pandeck` flag and `/api/pandeck/open` answers 404.
+   */
+  pandeck?: PandeckPreset;
 }
+
+export interface PandeckPreset {
+  /** Coder's access URL, `https://host[:port]`. */
+  coderUrl: string;
+  /** The Coder API token the gateway acts with; sent only to `coderUrl`, never to the page or a log. */
+  token: string;
+  /** The template a user's Pandeck workspace is created from and matched by. */
+  templateId: string;
+  /** The template's `coder_app` slug whose link and health the page uses. */
+  appSlug: string;
+}
+
+const PANDECK_KEYS = new Set(["coderUrl", "token", "templateId", "appSlug"]);
+/** Coder's app slug shape: lowercase, and never a number (an `s` after it), which Coder reads as a port. */
+const CODER_NAME = /^(?!\d+s?$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface ForgejoPreset {
   /** `https://host[:port][/path]`, normalized. */
@@ -500,6 +522,36 @@ function forgejoPreset(value: unknown): ForgejoPreset | undefined {
   return { baseUrl };
 }
 
+/**
+ * `pandeck`: all four keys and nothing else; the refusal names the field,
+ * never a value (the token among them).
+ */
+function pandeckPreset(value: unknown): PandeckPreset | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    refuse("pandeck must be an object");
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw))
+    if (!PANDECK_KEYS.has(key))
+      refuse("pandeck takes only coderUrl, token, templateId and appSlug");
+  const url = httpsUrl(raw.coderUrl, "pandeck.coderUrl");
+  if (url.href !== `${url.origin}/`)
+    refuse("pandeck.coderUrl must be https://host[:port] with no path");
+  const token = text(raw.token, "pandeck.token");
+  const templateId = text(raw.templateId, "pandeck.templateId");
+  if (!UUID.test(templateId)) refuse("pandeck.templateId must be a UUID");
+
+  const appSlug = text(raw.appSlug, "pandeck.appSlug");
+  if (!CODER_NAME.test(appSlug))
+    refuse("pandeck.appSlug must be a Coder app slug");
+  return {
+    coderUrl: url.origin,
+    token,
+    templateId: templateId.toLowerCase(),
+    appSlug,
+  };
+}
+
 function coderWorkspacePreset(value: unknown): { url: string } | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -614,6 +666,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     refuse("githubPersonalTokens must be true or false");
   const google = googlePreset(raw.google);
   const forgejo = forgejoPreset(raw.forgejo);
+  const pandeck = pandeckPreset(raw.pandeck);
   const context7 = raw.context7 === undefined ? false : raw.context7;
   if (typeof context7 !== "boolean") refuse("context7 must be true or false");
   const braveSearch = raw.braveSearch === undefined ? false : raw.braveSearch;
@@ -651,6 +704,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     braveSearch,
     tempo,
     mcpOAuth,
+    ...(pandeck ? { pandeck } : {}),
   };
 }
 

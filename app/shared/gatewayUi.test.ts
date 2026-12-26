@@ -29,6 +29,8 @@ import {
   decodeGatewayUiGoogleConnectStart,
   decodeGatewayUiMcpToken,
   decodeGatewayUiMe,
+  decodeGatewayUiPandeck,
+  decodeGatewayUiPandeckOpenRequest,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
   GATEWAY_UI_API_KEY_MAX_CHARS,
@@ -108,6 +110,59 @@ describe("gateway UI wire model", () => {
       email: "person@example.org",
       label: "Person",
     });
+  });
+
+  test("keeps the Open Pandeck flag only as true", () => {
+    const me = { userId: "u_abc", email: "p@example.org", label: "P" };
+    expect(decodeGatewayUiMe({ ...me, pandeck: true })).toEqual({
+      ...me,
+      pandeck: true,
+    });
+    expect(decodeGatewayUiMe({ ...me, pandeck: "true" })).toEqual(me);
+  });
+
+  test("Open Pandeck requires only the user id shown on the page and whether it polls", () => {
+    for (const poll of [false, true]) {
+      const request = { userId: "u_abc", poll };
+      expect(decodeGatewayUiPandeckOpenRequest(request)).toEqual(request);
+    }
+    const request = { userId: "u_abc", poll: false };
+    for (const value of [
+      null,
+      {},
+      { userId: "u_abc" },
+      { userId: 1, poll: false },
+      { userId: "", poll: false },
+      { userId: "x".repeat(257), poll: false },
+      { ...request, poll: "true" },
+      { ...request, owner: "bob" },
+    ])
+      expect(decodeGatewayUiPandeckOpenRequest(value)).toBeUndefined();
+  });
+
+  test("an Open Pandeck answer links only when ready, and only over https", () => {
+    const step = { workspaceId: "ws-1", workspaceName: "pandeck" };
+    const url = "https://pandeck--pandeck--p.apps.example.org/";
+    expect(decodeGatewayUiPandeck({ state: "ready", ...step, url })).toEqual({
+      state: "ready",
+      ...step,
+      url,
+    });
+    expect(
+      decodeGatewayUiPandeck({ state: "preparing", ...step, url }),
+    ).toEqual({ state: "preparing", ...step });
+    for (const value of [
+      { state: "ready", ...step },
+      { state: "ready", ...step, url: "javascript:alert(1)" },
+      { state: "ready", ...step, url: "http://p.example.org/" },
+      { state: "done", ...step, url },
+      { state: "preparing", workspaceId: "", workspaceName: "pandeck" },
+      { error: "pandeck_denied" },
+    ])
+      expect(
+        decodeGatewayUiPandeck(value),
+        JSON.stringify(value),
+      ).toBeUndefined();
   });
 
   test("rejects a body with a missing or non-string field", () => {

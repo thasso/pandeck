@@ -6681,7 +6681,37 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   keeping the id while browser approval stays the only way. No other key is
   taken (a Coder API token, for one, is refused), and the section is refused
   unless `oidc.issuer` is exactly `https://accounts.google.com`, since the users
-  a proof finds or creates are Google identities.
+  a proof finds or creates are Google identities. An optional
+  `"pandeck": {"coderUrl": "https://<coder>", "token": "<Coder API token>", "templateId": "<template UUID>", "appSlug": "<coder_app slug>"}`
+  (AISYS-18) turns on Open Pandeck ("Open Pandeck" below): all four keys and no
+  other, `coderUrl` an `https` origin without a path, `templateId` a UUID and
+  `appSlug` a lowercase Coder slug that is not a number (Coder reads `3000` or
+  `443s` as a port), each refused with a fixed text naming only the field. The
+  template needs a default for every parameter, an app of that slug with
+  `subdomain = true` and a health check, and the deployment a wildcard app host.
+
+  **Open Pandeck trust and rollout.** The edge holds a Coder token with write
+  access on behalf of admitted users. Anyone who controls the edge can act with
+  that token's permissions. Keep it in the protected UI config, separate from
+  the `coder` sign-in section. It goes only to `coderUrl`. It grants no model
+  access.
+
+  - Before enabling, verify the service role can find users by email, list all
+    their workspaces (check a known one), read the app host and create and start
+    workspaces for them. Limit its scope to the intended users. Confirm the
+    approved template, app health check and model account path. Check that
+    workspace owners can start without manually linking an external account.
+    Verify that Coder limits access to the personal app to its owner.
+  - Add `pandeck` and restart the edge. With an authorized test user, open
+    Pandeck, check the owner and template, get a model reply in a new chat
+    without Jira or Slack, then check reuse and restart under the same id.
+  - Keep `templateId` stable across template version updates. Plan a migration
+    before switching ids. An old `pandeck` workspace will no longer match but
+    still occupies the name (`pandeck_name_taken`). Preserve the user's data.
+  - Track token expiry. To rotate, replace the token in the protected config,
+    restart the edge, verify access and revoke the old token. To disable, remove
+    `pandeck`, restart and revoke the dedicated token. This leaves existing
+    workspaces intact.
 
 - **Allow rule.** Admitted only when `email_verified` is the boolean `true`,
   `email` is a string whose lowercased address is in `emails` or whose domain is
@@ -7286,6 +7316,80 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     The card names api.tempo.io as the token's only destination and asks for the
     scopes to view and manage worklogs and to view accounts. Log lines are
     `ui integration tempo: set|check|clear ok|refused (<code>)|failed user=<id>`.
+
+  - **Open Pandeck** (AISYS-18), only with the UI config's `pandeck` section:
+    `/api/me` then carries `pandeck: true` and the page shows its Pandeck card
+    first; without it `POST /api/pandeck/open` answers a signed-in page `404`
+    and Coder is never called. On every click, retry and poll the page sends
+    `{userId, poll}`: `userId` from the displayed `/api/me` result, which the
+    gateway only compares to the session user, and `poll` false on a click or
+    Try again, true on every later step of it. A malformed body returns
+    `400 bad_request`. If another tab signed in as a different user, the gateway
+    returns `409 session_changed` before calling Coder. The card stops polling
+    and asks the user to reload and check the account.
+
+    Only the session selects the user. The gateway finds that user in Coder by
+    the registry's email (from the validated sign-in) with
+    `GET /api/v2/users?q=email:<email>`, exactly one user with that email and
+    `active` or `dormant` (else `409 pandeck_no_account`; so is a Coder user
+    named `me`, since Coder reads `owner:me` as the token's own user and their
+    workspaces cannot be listed, and one whose username is 32 hex characters
+    other than their id, which Coder's app links read as a user id). A gateway
+    user without an email, or whose email another gateway user also holds (the
+    registry keys users by OIDC subject), is refused the same way before Coder
+    is asked; only this route reads that (`GatewayWebUsers.uniqueEmail`), and a
+    users port without it never opens Pandeck. The token must read every user's
+    workspaces, not only create and start them: Coder drops unreadable rows from
+    a list without an error, so a token that cannot read would miss an existing
+    workspace and create a second. One call is one step over Coder with the
+    config's token, every Coder call of the step under one 20 s deadline, and
+    answers `{state: "preparing"|"ready", workspaceId, workspaceName, url?}`:
+    the user's workspaces (`owner_id` the user's and `template_id` the
+    configured one, loaded lowercase, not deleting or deleted; two are
+    `409 pandeck_ambiguous`, never a pick) decide it. A user or workspace list
+    without its array or `count`, with fewer entries than its `count` or with an
+    entry that does not decode (an empty `owner_id` or `template_id`, or a user
+    of that email without its `id` or `username`, included) is
+    `503 pandeck_unreachable`, so nothing is created past a workspace Coder did
+    not show. Only a click (`poll: false`) starts or creates; a poll only reads,
+    so a workspace stopped, canceled, deleting or deleted while the page waits
+    is `409 pandeck_stopped`, never started or created again. None: one is
+    created as `pandeck` from the template (`preparing`); Coder's `409` for that
+    name re-reads the list and reuses ours, or is `409 pandeck_name_taken` (ours
+    still deleting, or a workspace of another template); a 5xx or no answer (two
+    creates that both passed Coder's name check, the loser's insert failing)
+    re-reads it once too and reuses ours, else stays `503 pandeck_unreachable`.
+    `stopped`: a start build for the same workspace at its latest build's
+    `template_version_id` (`preparing`), under the gateway's own Coder start
+    rules: a dormant workspace, or an outdated one whose template forces the
+    active version or that updates automatically, is `409 pandeck_not_startable`
+    before any write. `canceled`: `409 pandeck_needs_stop`, also before any
+    write. `pending`, `starting`, `stopping` or `canceling`: `preparing`.
+    `running`: `ready` only when the configured app is `healthy` on a connected
+    agent, with `url` the deployment's app host
+    (`GET /api/v2/applications/host`) whose `*` is the app's own
+    `subdomain_name`, its port kept (a host name over 253 characters or a label
+    over 63, which never resolves, is `409 pandeck_app_missing`); `initializing`
+    or `unhealthy` during startup and a disconnected agent each give
+    `preparing`. No such app, a path-based one, one without a health check
+    (`disabled`), or a workspace named 32 hex characters other than its id
+    (Coder's app link reads it as an id) is `409 pandeck_app_missing`. A
+    `failed` build gives `409 pandeck_build_failed` and needs operator
+    attention. A refused create or start (for example a missing parameter) gives
+    `409 pandeck_failed`. Coder's 401/403 `403 pandeck_denied`; no answer in
+    time, a 5xx or an answer that does not decode `503 pandeck_unreachable`.
+    Clicks for one user while one runs share its answer, as do polls; a click
+    never shares a poll's, which would drop its write. The fixed name keeps a
+    second gateway process, or a retry after a lost answer, from creating a
+    second workspace. Log lines are
+    `ui pandeck: preparing|ready|refused (<code>) user=<id>`; no email, token or
+    link. The page loads the card only when offered. Open Pandeck stays busy
+    during startup. After `preparing`, the card names the workspace and polls
+    every 5 s. Polling continues through `pandeck_unreachable` until the first
+    such error or `preparing` answer after 15 minutes. A late `ready` still
+    shows "Open your Pandeck" in a new tab. Refusals show fixed text with Try
+    again except when signed out, the account changed or the workspace build
+    failed.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
