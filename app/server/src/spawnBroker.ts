@@ -522,8 +522,19 @@ function startBroker(): BrokerState | undefined {
     pipeUsable: true,
     readiness: new Promise((resolve) => (reportReady = resolve)),
   };
+  const losePipes = (): void => {
+    state.pipeUsable = false;
+    state.pipeSlots.clear();
+    reportReady(false);
+    for (const pipe of state.pipes.values()) pipe.lost();
+    updateRef(state);
+  };
   const readyTimer = setTimeout(() => {
-    if (!state.ready) child.kill("SIGKILL");
+    if (state.ready) return;
+    // Do not wait for exit to settle piped readiness. A buffered ready frame
+    // may still reach the ordinary queue, but cannot restore piped authority.
+    losePipes();
+    child.kill("SIGKILL");
   }, READY_TIMEOUT_MS);
   readyTimer.unref();
 
@@ -559,13 +570,6 @@ function startBroker(): BrokerState | undefined {
       entry?.settle(reply);
     }
   });
-  const losePipes = (): void => {
-    state.pipeUsable = false;
-    state.pipeSlots.clear();
-    reportReady(false);
-    for (const pipe of state.pipes.values()) pipe.lost();
-    updateRef(state);
-  };
   let goneHandled = false;
   const onGone = (): void => {
     if (goneHandled) return;

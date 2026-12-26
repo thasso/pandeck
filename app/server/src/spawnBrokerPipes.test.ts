@@ -21,6 +21,7 @@ import {
   spawnBrokerPidForTests,
 } from "./spawnBroker.ts";
 import type { PipedReply } from "./spawnBrokerPipes.ts";
+import { PIPE_CHUNK_BYTES } from "./spawnBrokerPipesScript.ts";
 
 const deadline = () => AbortSignal.timeout(8_000);
 const cleanups: (() => Promise<void>)[] = [];
@@ -326,6 +327,150 @@ test("exchanges ordered bytes across pipe chunks without waiting for stdin EOF",
   });
   await f.removed(pid, "binary");
 }, 8_000);
+
+test("reports EOF after delayed credit drains the final burst on each pipe", async () => {
+  const f = fixture();
+  const broker = rawBroker(f.cwd);
+  await broker.next((m) => "ready" in m);
+  const name = "delayed-eof";
+  const prefixBytes = PIPE_CHUNK_BYTES + 17;
+  const spec = {
+    ...f.spec(name),
+    args: [
+      "-e",
+      String.raw`
+      require('node:fs').writeFileSync(process.argv[1], String(process.pid), { flag: 'wx' });
+      process.stdout.write(Buffer.alloc(${prefixBytes}, 65));
+      process.stderr.write(Buffer.alloc(${prefixBytes}, 66));
+      process.stdin.once('end', () => {
+        process.stdout.write('stdout ');
+        process.stdout.write('tail');
+        process.stderr.write('stderr ');
+        process.stderr.write('tail');
+      });
+      process.stdin.resume();
+    `,
+      name,
+    ],
+  };
+  const id = 1;
+  broker.send({ id, pipe: "open", spec });
+  const group = await broker.next((m) => "pipe" in m && m.pipe === "group");
+  if (!("pipe" in group) || group.pipe !== "group") throw new Error("No group");
+  broker.send({ id, pipe: "admit" });
+  const pipes = ["stdout", "stderr"] as const;
+  const credit = (which: (typeof pipes)[number]) =>
+    broker.send({ id, pipe: "credit", which });
+  const next = () =>
+    broker.next(
+      (m) =>
+        "pipe" in m && ["data", "eof", "groupGone", "done"].includes(m.pipe),
+    );
+  const chunks = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+  const bytes = { stdout: 0, stderr: 0 };
+  const tail = { stdout: "stdout tail", stderr: "stderr tail" };
+
+  for (const pipe of pipes) credit(pipe);
+  while (pipes.some((pipe) => bytes[pipe] < prefixBytes)) {
+    const m = await next();
+    if (!("pipe" in m) || m.pipe !== "data")
+      throw new Error("Prefix ended early");
+    const part = Buffer.from(m.data, "base64");
+    expect(part.length).toBeGreaterThan(0);
+    expect(part.length).toBeLessThanOrEqual(PIPE_CHUNK_BYTES);
+    chunks[m.which].push(part);
+    bytes[m.which] += part.length;
+    expect(bytes[m.which]).toBeLessThanOrEqual(prefixBytes);
+    if (bytes[m.which] < prefixBytes) credit(m.which);
+  }
+  // Child stdin EOF gates the final writes. Withhold more credit until the
+  // broker confirms exit and group disappearance, not a guessed delay.
+  broker.send({ id, pipe: "end" });
+  expect(await next()).toMatchObject({ pipe: "groupGone" });
+  for (const pipe of pipes) credit(pipe);
+
+  const eof = new Set<string>();
+  for (;;) {
+    const m = await next();
+    if (!("pipe" in m)) throw new Error("Missing piped reply");
+    if (m.pipe === "data") {
+      expect(eof.has(m.which)).toBe(false);
+      const part = Buffer.from(m.data, "base64");
+      expect(part.length).toBeGreaterThan(0);
+      chunks[m.which].push(part);
+      bytes[m.which] += part.length;
+      expect(bytes[m.which]).toBeLessThanOrEqual(
+        prefixBytes + tail[m.which].length,
+      );
+      if (bytes[m.which] < prefixBytes + tail[m.which].length) credit(m.which);
+    } else if (m.pipe === "eof") {
+      expect(bytes[m.which]).toBe(prefixBytes + tail[m.which].length);
+      expect(eof.has(m.which)).toBe(false);
+      eof.add(m.which);
+    } else if (m.pipe === "done") {
+      for (const [pipe, fill] of [
+        ["stdout", 65],
+        ["stderr", 66],
+      ] as const) {
+        expect(
+          Buffer.concat(chunks[pipe]).equals(
+            Buffer.concat([
+              Buffer.alloc(prefixBytes, fill),
+              Buffer.from(tail[pipe]),
+            ]),
+          ),
+        ).toBe(true);
+      }
+      expect({ eof: [...eof].sort(), receipt: m }).toMatchObject({
+        eof: ["stderr", "stdout"],
+        receipt: { quiet: true, failed: false, code: 0 },
+      });
+      break;
+    }
+  }
+  await f.removed(group.pid, name);
+  broker.groups.delete(group.pid);
+});
+
+test("withholding all output credit still fails quiet after the group exits", async () => {
+  const f = fixture();
+  const broker = rawBroker(f.cwd);
+  await broker.next((m) => "ready" in m);
+  const name = "undrained";
+  const spec = {
+    ...f.spec(name),
+    args: [
+      "-e",
+      String.raw`
+      require('node:fs').writeFileSync(process.argv[1], String(process.pid), { flag: 'wx' });
+      process.stdout.write('uncredited stdout');
+      process.stderr.write('uncredited stderr');
+    `,
+      name,
+    ],
+  };
+  const id = 1;
+  broker.send({ id, pipe: "open", spec });
+  const group = await broker.next((m) => "pipe" in m && m.pipe === "group");
+  if (!("pipe" in group) || group.pipe !== "group") throw new Error("No group");
+  broker.send({ id, pipe: "admit" });
+  const next = () =>
+    broker.next(
+      (m) =>
+        "pipe" in m &&
+        ["data", "eof", "exited", "groupGone", "done"].includes(m.pipe),
+    );
+  expect(await next()).toMatchObject({ pipe: "exited" });
+  expect(await next()).toMatchObject({ pipe: "groupGone" });
+  expect(await next()).toMatchObject({
+    pipe: "done",
+    quiet: false,
+    failed: false,
+    code: 0,
+  });
+  await f.removed(group.pid, name);
+  broker.groups.delete(group.pid);
+});
 
 test("stalled reader and writer stay bounded without blocking a sibling or ordinary exec", async () => {
   const f = fixture();

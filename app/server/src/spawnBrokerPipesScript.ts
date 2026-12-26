@@ -156,6 +156,9 @@ export const PIPE_HANDLER_SOURCE = String.raw`(function createPipes(require, sen
         if (!bytes) return;
         credit = false;
         emit('data', { which, data: bytes.toString('base64') });
+        // An exact-size read can empty an already-ended stream without
+        // emitting 'end'. Drive EOF observation without consuming more bytes.
+        if (!stream.readableLength) stream.read(0);
       }
       function end(normal) {
         if (ended) return;

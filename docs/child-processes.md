@@ -55,8 +55,11 @@ directly.
 ### Broker-only piped children
 
 The internal Antigravity pilot uses a different operation on the same JSONL
-pipes. Callers wait for broker readiness before launching. Piped children never
-fall back to a server fork and a request is never replayed on a new broker.
+pipes. Callers wait for broker readiness before launching. If the startup
+deadline expires, piped readiness fails even if the helper has not exited. A
+late startup reply cannot re-enable piped launches on that instance. Piped
+children never fall back to a server fork and a request is never replayed on a
+new broker.
 
 The broker spawns one detached group per invocation. Its leader starts a fixed
 bootstrap script and waits for one byte. The server records the group ID before
@@ -80,14 +83,16 @@ sending frees capacity immediately. At the limit, new piped launches fail
 without queuing. Ordinary broker requests do not use these slots.
 
 Quiet requires the leader to exit, its group to disappear and its pipes to
-settle. On cancellation the broker gives the group up to 150 ms after SIGTERM
-before SIGKILL. On leader exit it kills remaining group members and still drains
-the output. A lost broker or pipe makes the server kill any group it still
-records for the lost request. The broker also kills its detached groups on
-server pipe loss or orderly shutdown. These signals do not prove quiet if a
-receipt is missing. The pilot fences the slot in that case, also when a zombie
-keeps the group present past the deadline. This is separate from git's unbounded
-broker-group exit receipt. Neither mechanism is a sandbox.
+settle. For a normal exit, both output streams must deliver their data and
+report EOF, even if the group disappears first. On cancellation the broker gives
+the group up to 150 ms after SIGTERM before SIGKILL. On leader exit it kills
+remaining group members and still drains the output. A lost broker or pipe makes
+the server kill any group it still records for the lost request. The broker also
+kills its detached groups on server pipe loss or orderly shutdown. These signals
+do not prove quiet if a receipt is missing. The pilot fences the slot in that
+case, also when a zombie keeps the group present past the deadline. This is
+separate from git's unbounded broker-group exit receipt. Neither mechanism is a
+sandbox.
 
 ## Fewer spawns in the first place
 
