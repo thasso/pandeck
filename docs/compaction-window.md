@@ -273,11 +273,15 @@ extension's `session_before_compact` answer:
 - **Merge, not append.** An update rewrites the previous summary into one merged
   summary: duplicates merged, finished items one line each, superseded ones
   dropped. The prompt asks for about a quarter of the cap.
-- **Hard cap.** Each request sets `maxTokens` to
+- **Hard cap.** One summary response, reasoning included, uses at most
   `models.compactionSummaryTokenCap` (Settings → Models, default 32,000,
-  4,096–128,000), reasoning included. A summary that stops at the cap is never
-  saved. At about 50 output tokens a second the default keeps one request well
-  under the 900-second limit.
+  4,096–128,000), or the model's own output maximum when that is lower. pi-ai's
+  budget-thinking paths (Anthropic Messages and Bedrock Claude, each without
+  adaptive thinking) send `maxTokens` plus the thinking budget, so the summary's
+  payload hook clamps that request body back to the cap, with the budget at most
+  half of it. Any other request body is sent as pi-ai built it. A summary that
+  stops at the cap is never saved. At about 50 output tokens a second the
+  default keeps one request well under the 900-second limit.
 - **The session's effort.** The request reasons at the session's thinking level,
   as pi's own summaries do, through the session's own model runtime and request
   auth.

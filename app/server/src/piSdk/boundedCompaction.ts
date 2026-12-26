@@ -303,6 +303,89 @@ export async function boundedCompaction(
   };
 }
 
+/**
+ * Most output tokens and the reasoning effort of one summary request. The cap
+ * bounds the whole response, reasoning included: most adapters send
+ * `maxTokens` as that ceiling, while pi-ai's budget-thinking ones (Anthropic
+ * Messages without adaptive thinking, Bedrock Claude without it) send
+ * `maxTokens` plus the thinking budget. Their request body is clamped back to
+ * the cap, with the budget at most half of it; any other body passes as it is.
+ */
+function summaryOutputOptions(
+  input: BoundedCompactionInput,
+): Pick<SummaryOptions, "maxTokens" | "reasoning" | "onPayload"> {
+  const level = input.thinkingLevel;
+  const reasoning =
+    input.model.reasoning && level && level !== "off"
+      ? { reasoning: level as NonNullable<SummaryOptions["reasoning"]> }
+      : {};
+  return {
+    maxTokens: input.tokenCap,
+    ...reasoning,
+    onPayload: (payload) => withinOutputCap(payload, input.tokenCap),
+  };
+}
+
+type PayloadRecord = Record<string, unknown>;
+
+function isPayloadRecord(value: unknown): value is PayloadRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The request body with its response ceiling at most `cap`, or `undefined` to
+ * send it unchanged. Reads the providers' own fields: Anthropic Messages'
+ * `max_tokens` and `thinking`, Bedrock Converse's `inferenceConfig.maxTokens`
+ * and `additionalModelRequestFields.thinking`.
+ */
+function withinOutputCap(payload: unknown, cap: number): unknown {
+  if (!isPayloadRecord(payload)) return undefined;
+  if (typeof payload.max_tokens === "number") {
+    if (payload.max_tokens <= cap) return undefined;
+    return {
+      ...payload,
+      max_tokens: cap,
+      ...thinkingWithin(payload.thinking, cap),
+    };
+  }
+  const inference = payload.inferenceConfig;
+  if (!isPayloadRecord(inference) || typeof inference.maxTokens !== "number")
+    return undefined;
+  if (inference.maxTokens <= cap) return undefined;
+  const extra = payload.additionalModelRequestFields;
+  return {
+    ...payload,
+    inferenceConfig: { ...inference, maxTokens: cap },
+    ...(isPayloadRecord(extra)
+      ? {
+          additionalModelRequestFields: {
+            ...extra,
+            ...thinkingWithin(extra.thinking, cap),
+          },
+        }
+      : {}),
+  };
+}
+
+/** A budget-based `thinking` block whose budget fits half the cap. */
+function thinkingWithin(
+  thinking: unknown,
+  cap: number,
+): { thinking?: PayloadRecord } {
+  if (
+    !isPayloadRecord(thinking) ||
+    thinking.type !== "enabled" ||
+    typeof thinking.budget_tokens !== "number"
+  )
+    return {};
+  return {
+    thinking: {
+      ...thinking,
+      budget_tokens: Math.min(thinking.budget_tokens, Math.floor(cap / 2)),
+    },
+  };
+}
+
 async function requestSummary(
   input: BoundedCompactionInput,
   prompt: string,
@@ -318,16 +401,12 @@ async function requestSummary(
       },
     ],
   };
-  const level = input.thinkingLevel;
   const options: SummaryOptions = {
-    maxTokens: input.tokenCap,
+    ...summaryOutputOptions(input),
     signal: input.event.signal,
     // A one-off request: no cache writes, and its own routing id, as pi's.
     cacheRetention: "none",
     sessionId: randomUUID(),
-    ...(input.model.reasoning && level && level !== "off"
-      ? { reasoning: level as NonNullable<SummaryOptions["reasoning"]> }
-      : {}),
   };
   const response = await input.stream(input.model, context, options).result();
   if (response.stopReason === "error" || response.stopReason === "aborted")
