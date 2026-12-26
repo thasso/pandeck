@@ -79,7 +79,7 @@ const schema = {
       type: "array",
       items: { type: "string", enum: [...SECTIONS] },
       description:
-        "Optional sections to add to the summary: 'turns' (per-turn tokens, cost and context delta), 'contributors' (what the context is made of), 'tools' (definitions loaded, used, never used), 'toolResults' (the largest individual results, as sizes), 'contextJumps' (the biggest per-request context increases), 'events' (compactions, tool activations, failures). Ask for what the question needs; every section costs output.",
+        "Optional sections to add to the summary: 'turns' (per-turn tokens, cost and context delta), 'contributors' (what the context is made of), 'tools' (definitions loaded, used, never used), 'toolResults' (the largest individual results, as sizes), 'contextJumps' (the biggest per-request context increases), 'events' (compactions and failed compactions, tool activations, failures). Ask for what the question needs; every section costs output.",
     },
     maxTurns: {
       type: "number",
@@ -232,6 +232,9 @@ function project(
       failedToolResults: t.failedToolResults,
       failedRuns: t.failedRuns,
       compactions: t.compactions,
+      ...(t.compactionFailures
+        ? { compactionFailures: t.compactionFailures }
+        : {}),
       processedInputTokens: t.processedInputTokens,
       uncachedInputTokens: t.uncachedInputTokens,
       cacheReadTokens: t.cacheReadTokens,
@@ -242,6 +245,7 @@ function project(
         : {}),
       costUSD: round(t.costUSD),
       latestContext: t.latestContext,
+      ...(t.providerContext ? { providerContext: t.providerContext } : {}),
       elapsedMs: t.elapsedMs,
       ...(t.generationMs !== undefined ? { generationMs: t.generationMs } : {}),
       transcriptBytes: t.transcriptBytes,
@@ -270,7 +274,7 @@ function project(
         }
       : {}),
     contextNote:
-      "processedInputTokens is billed input summed over every request; latestContext is one prompt-side occupancy snapshot. Never add them.",
+      "processedInputTokens is billed input summed over every request; latestContext is the harness's prompt-side occupancy snapshot, providerContext the provider's last request after the latest compaction (what the model read; prefer it when they differ). Never add input and context.",
   };
 
   if (sections.has("contributors")) {

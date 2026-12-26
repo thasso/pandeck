@@ -768,7 +768,18 @@ export class PiLiveSession implements LiveSession {
         break;
       }
       case "compaction_end": {
-        if (event.errorMessage) this.notice("warning", event.errorMessage);
+        // An automatic compaction's failure is session state: a durable
+        // `provider.notice` in the transcript, as a provider retry is
+        // (`docs/messaging.md`), and what the session audit counts. A manual
+        // `/compact` reports its failure on its own card.
+        if (event.errorMessage && event.reason !== "manual")
+          this.providerNotice(
+            "warning",
+            event.errorMessage,
+            this.providerErrorInfo(event.errorMessage),
+            { phase: "compaction" },
+          );
+        else if (event.errorMessage) this.notice("warning", event.errorMessage);
         // Reset whenever compaction actually applied a result: not aborted, and a
         // result was produced. `willRetry` does NOT gate this — pi saves/applies the
         // compacted context BEFORE retrying the failed prompt, so `willRetry: true` is

@@ -206,7 +206,7 @@ interface AuditContext {
    * = the run's `uncached + cacheRead + cacheWrite`, the same fallback the
    * persisted stats use, which OVER-counts a multi-request tool loop.
    */
-  basis?: "reported" | "prompt-token-sum";
+  basis?: "reported" | "prompt-token-sum" | "provider-call";
 }
 
 interface AuditTotals extends AuditUsage {
@@ -222,8 +222,24 @@ interface AuditTotals extends AuditUsage {
   failedToolResults: number;
   /** Turns that ended in a provider error or an abort. */
   failedRuns: number;
+  /**
+   * Compactions that applied: the most either source shows, the app log's
+   * `/compact` cards or the per-call transcript's own compaction entries
+   * (pi's `compaction`, the Claude CLI's `compact_boundary`), which alone see
+   * automatic ones. A session that switched harness can undercount, never
+   * overcount.
+   */
   compactions: number;
+  /** Automatic compactions that failed (`provider.notice` phase `compaction`). */
+  compactionFailures: number;
   latestContext: AuditContext;
+  /**
+   * The prompt side of the provider's last request after the latest
+   * compaction, from the per-call transcript: what the model actually read.
+   * The harness's own snapshot (`latestContext`) can be an estimate — pi
+   * stops trusting usage after a context edit — so the two can differ.
+   */
+  providerContext?: AuditContext;
   /**
    * Cost in MICROS under the PER-ENTRY accumulation: each entry's `costUSD`
    * rounded, then summed as integers. This is what a pi session's persisted
@@ -387,7 +403,11 @@ interface ToolActivityReport {
 }
 
 type AuditEventKind =
-  "compaction" | "host-command" | "tool-activation" | "run-failure";
+  | "compaction"
+  | "compaction-failure"
+  | "host-command"
+  | "tool-activation"
+  | "run-failure";
 
 interface AuditEvent {
   kind: AuditEventKind;
@@ -724,6 +744,7 @@ interface LogScan {
   /** The last `contextWindowTokens` any run reported. */
   contextWindow?: number;
   compactions: number;
+  compactionFailures: number;
   malformed: number;
   drilldown?: DrilldownResult;
 }
@@ -797,6 +818,7 @@ function scanLog(
     perEngine: { runningUsdSum: 0, perRunMicros: 0, kinds: new Set() },
     usageBearingRuns: 0,
     compactions: 0,
+    compactionFailures: 0,
     malformed: 0,
   };
 
@@ -1049,6 +1071,18 @@ function scanLog(
       return "continue";
     }
 
+    if (row.type === "provider.notice" && row.phase === "compaction") {
+      const message = str(row.message) ?? "compaction failed";
+      scan.compactionFailures += 1;
+      scan.events.push({
+        kind: "compaction-failure",
+        turn: turn.index,
+        ...(createdAt ? { at: createdAt } : {}),
+        detail: message.length > 240 ? `${message.slice(0, 239)}…` : message,
+      });
+      return "continue";
+    }
+
     if (row.type === "command.result") {
       const card = isRecord(row.card) ? row.card : {};
       const name = str(row.name) ?? "command";
@@ -1135,11 +1169,29 @@ interface CallScan {
   /** Whether the transcript records a per-call cost at all. */
   costReported: boolean;
   malformed: number;
+  /** Compactions the transcript records, automatic ones included. */
+  compactions: number;
+  /** When the latest of them happened, when it carries a timestamp. */
+  lastCompactionAtMs?: number;
+}
+
+/** Count one transcript compaction entry into `scan`. */
+function noteCompaction(
+  scan: { compactions: number; lastCompactionAtMs?: number },
+  timestamp: string | undefined,
+): void {
+  scan.compactions += 1;
+  const at = timestamp ? Date.parse(timestamp) : Number.NaN;
+  if (!Number.isNaN(at))
+    scan.lastCompactionAtMs = Math.max(scan.lastCompactionAtMs ?? at, at);
 }
 
 /** pi's `native.jsonl`: one assistant message per provider call. */
 function scanPiNative(path: string): CallScan {
   const calls: ProviderCall[] = [];
+  const compacted: { compactions: number; lastCompactionAtMs?: number } = {
+    compactions: 0,
+  };
   let malformed = 0;
   forEachJsonlLine(path, 0, (line) => {
     const trimmed = line.trim();
@@ -1151,6 +1203,10 @@ function scanPiNative(path: string): CallScan {
       row = parsed;
     } catch {
       malformed += 1;
+      return "continue";
+    }
+    if (row.type === "compaction") {
+      noteCompaction(compacted, str(row.timestamp));
       return "continue";
     }
     if (row.type !== "message") return "continue";
@@ -1182,7 +1238,13 @@ function scanPiNative(path: string): CallScan {
     });
     return "continue";
   });
-  return { calls, resolvesCalls: true, costReported: true, malformed };
+  return {
+    calls,
+    resolvesCalls: true,
+    costReported: true,
+    malformed,
+    ...compacted,
+  };
 }
 
 /**
@@ -1193,6 +1255,9 @@ function scanPiNative(path: string): CallScan {
 function scanClaudeTranscript(path: string): CallScan {
   const calls: ProviderCall[] = [];
   const byRequest = new Map<string, ProviderCall>();
+  const compacted: { compactions: number; lastCompactionAtMs?: number } = {
+    compactions: 0,
+  };
   let malformed = 0;
   forEachJsonlLine(path, 0, (line) => {
     const trimmed = line.trim();
@@ -1206,7 +1271,12 @@ function scanClaudeTranscript(path: string): CallScan {
       malformed += 1;
       return "continue";
     }
-    if (row.type !== "assistant" || row.isSidechain === true) return "continue";
+    if (row.isSidechain === true) return "continue";
+    if (row.type === "system" && row.subtype === "compact_boundary") {
+      noteCompaction(compacted, str(row.timestamp));
+      return "continue";
+    }
+    if (row.type !== "assistant") return "continue";
     const message = isRecord(row.message) ? row.message : {};
     const raw = isRecord(message.usage) ? message.usage : {};
     const requestId = str(row.requestId);
@@ -1240,7 +1310,13 @@ function scanClaudeTranscript(path: string): CallScan {
   });
   // The CLI transcript records tokens but no cost; the app log's per-turn
   // `costUSD` stays the only cost source for a Claude session.
-  return { calls, resolvesCalls: true, costReported: false, malformed };
+  return {
+    calls,
+    resolvesCalls: true,
+    costReported: false,
+    malformed,
+    ...compacted,
+  };
 }
 
 function scanCallTranscript(
@@ -1252,7 +1328,46 @@ function scanCallTranscript(
     return scanClaudeTranscript(transcript.path);
   // `claude-sdk/<id>.json` holds whole turns, so it adds nothing the app log
   // does not already have; it is reported as not resolving calls.
-  return { calls: [], resolvesCalls: false, costReported: false, malformed: 0 };
+  return {
+    calls: [],
+    resolvesCalls: false,
+    costReported: false,
+    malformed: 0,
+    compactions: 0,
+  };
+}
+
+/**
+ * The prompt side of the transcript's last request after its latest
+ * compaction, when one exists: a request before a compaction no longer
+ * describes the context, and one without a timestamp cannot be placed.
+ */
+function lastProviderContext(
+  callScan: CallScan | undefined,
+  contextWindow: number | undefined,
+): AuditContext | undefined {
+  if (!callScan?.resolvesCalls) return undefined;
+  const after = callScan.lastCompactionAtMs;
+  for (let i = callScan.calls.length - 1; i >= 0; i--) {
+    const call = callScan.calls[i]!;
+    if (call.contextTokens <= 0) continue;
+    if (
+      callScan.compactions > 0 &&
+      (call.atMs === undefined || after === undefined || !(call.atMs > after))
+    )
+      return undefined;
+    return {
+      tokens: call.contextTokens,
+      ...(contextWindow ? { window: contextWindow } : {}),
+      ...(contextWindow
+        ? {
+            percent: Math.min(100, (call.contextTokens / contextWindow) * 100),
+          }
+        : {}),
+      basis: "provider-call",
+    };
+  }
+  return undefined;
 }
 
 /* ------------------------------ tool activity ----------------------------- */
@@ -1779,6 +1894,7 @@ export function auditSession(
       perEngine: { runningUsdSum: 0, perRunMicros: 0, kinds: new Set() },
       usageBearingRuns: 0,
       compactions: 0,
+      compactionFailures: 0,
       malformed: 0,
     };
     // Deliberately the error CODE, never the message: an ENOENT message
@@ -1841,6 +1957,16 @@ export function auditSession(
   }
   const contextWindow =
     scan.contextWindow ?? source.persistedUsage?.contextWindow;
+  const providerContext = lastProviderContext(callScan, contextWindow);
+  if (
+    providerContext?.tokens !== undefined &&
+    latestContext !== undefined &&
+    Math.abs(providerContext.tokens - latestContext) >
+      0.05 * providerContext.tokens
+  )
+    warnings.push(
+      `The harness's latest context reading (${latestContext}) differs from the provider's last request (${providerContext.tokens}); the provider figure is what the model read. pi estimates its reading after a context edit.`,
+    );
   // Requests whose timestamp is missing entirely cannot be placed in a turn;
   // they still count in the session total, so the gap is reported rather than
   // left to be discovered as per-turn rows that do not add up.
@@ -1859,7 +1985,9 @@ export function auditSession(
     toolResults: scan.toolResults.length,
     failedToolResults,
     failedRuns,
-    compactions: scan.compactions,
+    compactions: Math.max(scan.compactions, callScan?.compactions ?? 0),
+    compactionFailures: scan.compactionFailures,
+    ...(providerContext ? { providerContext } : {}),
     latestContext: {
       ...(latestContext !== undefined ? { tokens: latestContext } : {}),
       ...(contextWindow ? { window: contextWindow } : {}),

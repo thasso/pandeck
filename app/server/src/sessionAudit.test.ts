@@ -1,5 +1,8 @@
 import { applyPatch, type Patch } from "@assistant/shared";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "vitest";
 import {
@@ -344,6 +347,131 @@ describe("session audit provider calls", () => {
         ["turn", 3, 500],
         ["turn", 2, 100],
       ],
+    );
+  });
+});
+
+/** A copy of fixture file `name` with `lines` appended, in a fresh directory. */
+function fixtureWith(name: string, lines: object[]): string {
+  const path = join(mkdtempSync(join(tmpdir(), "session-audit-")), name);
+  const base = readFileSync(`${FIXTURE}${name}`, "utf8").replace(/\n*$/, "\n");
+  writeFileSync(
+    path,
+    base + lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
+  );
+  return path;
+}
+
+describe("session audit compactions", () => {
+  it("counts the automatic compactions only pi's transcript records", () => {
+    // The log holds one `/compact` card; pi's file holds it and two automatic
+    // compactions after the last request.
+    const native = fixtureWith("native.jsonl", [
+      { type: "compaction", id: "nc2", timestamp: "2026-07-01T10:03:10.000Z" },
+      { type: "compaction", id: "nc3", timestamp: "2026-07-01T10:03:20.000Z" },
+    ]);
+    const report = auditSession(
+      fixtureSource({ callTranscript: { source: "pi-native", path: native } }),
+    );
+    assert.equal(report.totals.compactions, 3);
+    // No request since the latest compaction: nothing describes the context.
+    assert.equal(report.totals.providerContext, undefined);
+  });
+
+  it("counts a Claude CLI compact_boundary", () => {
+    const transcript = fixtureWith("claude-transcript.jsonl", [
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        timestamp: "2026-07-01T10:03:10.000Z",
+      },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        isSidechain: true,
+        timestamp: "2026-07-01T10:03:11.000Z",
+      },
+    ]);
+    const report = auditSession(
+      fixtureSource({
+        callTranscript: { source: "claude-transcript", path: transcript },
+      }),
+    );
+    // The log's card and the boundary may be one compaction: never summed.
+    assert.equal(report.totals.compactions, 1);
+  });
+
+  it("counts failed automatic compactions and lists them as events", () => {
+    const log = fixtureWith("log.jsonl", [
+      {
+        type: "provider.notice",
+        seq: 10,
+        id: "pn1",
+        createdAt: "2026-07-01T10:03:08.000Z",
+        severity: "warning",
+        message:
+          "Auto-compaction failed: Summarization failed: upstream error after headers",
+        phase: "compaction",
+      },
+      {
+        type: "provider.notice",
+        seq: 11,
+        id: "pn2",
+        createdAt: "2026-07-01T10:03:09.000Z",
+        severity: "warning",
+        message: "Provider retry 1/3",
+      },
+    ]);
+    const report = auditSession(fixtureSource({ logPath: log }));
+    assert.equal(report.totals.compactionFailures, 1);
+    assert.deepEqual(report.events.at(-1), {
+      kind: "compaction-failure",
+      turn: 3,
+      at: "2026-07-01T10:03:08.000Z",
+      detail:
+        "Auto-compaction failed: Summarization failed: upstream error after headers",
+    });
+  });
+
+  it("reports the provider's last request after the latest compaction beside the harness reading", () => {
+    const report = auditSession(fixtureSource());
+    assert.deepEqual(report.totals.providerContext, {
+      tokens: 2010,
+      window: 200000,
+      percent: 1.005,
+      basis: "provider-call",
+    });
+    assert.ok(
+      !report.warnings.some((line) => line.includes("latest context reading")),
+    );
+  });
+
+  it("warns when pi's context estimate is far from what the provider read", () => {
+    // pi estimates after a context edit; the provider kept reading more.
+    const native = fixtureWith("native.jsonl", [
+      {
+        type: "message",
+        id: "n9",
+        timestamp: "2026-07-01T10:03:30.000Z",
+        message: {
+          role: "assistant",
+          content: [],
+          stopReason: "length",
+          usage: { input: 60, cacheRead: 2_640, cacheWrite: 0, output: 16 },
+        },
+      },
+    ]);
+    const report = auditSession(
+      fixtureSource({ callTranscript: { source: "pi-native", path: native } }),
+    );
+    assert.equal(report.totals.providerContext?.tokens, 2_700);
+    assert.equal(report.totals.latestContext.tokens, 2100);
+    assert.ok(
+      report.warnings.some((line) =>
+        line.includes(
+          "latest context reading (2100) differs from the provider's last request (2700)",
+        ),
+      ),
     );
   });
 });

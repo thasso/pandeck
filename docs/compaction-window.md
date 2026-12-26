@@ -292,7 +292,16 @@ extension's `session_before_compact` answer:
 - **Failure.** A failed summary cancels: pi would otherwise run its own,
   unbounded one. The engine reports the reason as pi reports its own failures:
   `compaction_end` carries "Auto-compaction failed: …" or "Context overflow
-  recovery failed: …", and `/compact` rejects with it.
+  recovery failed: …", and `/compact` rejects with it. An automatic failure is
+  kept in the transcript as a `provider.notice` warning with phase `compaction`,
+  as a provider retry is; a failed `/compact` shows it on its own card.
+- **Audit.** `session_audit` counts compactions from pi's `native.jsonl` (and
+  the Claude CLI's `compact_boundary`), which alone record automatic ones, and
+  failed ones from those notices. Beside the harness's context reading it
+  reports `providerContext`, the provider's last request after the latest
+  compaction: pi estimates its reading after a context edit (a continued failed
+  turn, dropped encrypted reasoning), which can be tens of thousands of tokens
+  short of what the model read.
 - **Pause.** After two failed threshold compactions in a row, threshold
   compaction pauses until the next prompt (pi's `input`) or a success.
   `/compact` and overflow recovery always run.
