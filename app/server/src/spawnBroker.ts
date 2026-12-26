@@ -434,6 +434,9 @@ interface BrokerState {
   pending: Map<number, Pending>;
   queued: Pending[];
   pipes: Map<number, BrokerPipedChild>;
+  // Reserved before send. A sent ID can outlive its handle, but not its
+  // terminal reply or transport. Only the live map counts for updateRef.
+  pipeSlots: Set<number>;
   pipeReaders: number;
   pipeUsable: boolean;
   readiness: Promise<boolean>;
@@ -514,6 +517,7 @@ function startBroker(): BrokerState | undefined {
     pending: new Map(),
     queued: [],
     pipes: new Map(),
+    pipeSlots: new Set(),
     pipeReaders: 0,
     pipeUsable: true,
     readiness: new Promise((resolve) => (reportReady = resolve)),
@@ -538,6 +542,7 @@ function startBroker(): BrokerState | undefined {
       const reply = JSON.parse(line) as
         PipedReply | (WireReply & { ready?: boolean });
       if ("pipe" in reply) {
+        if (reply.pipe === "done") state.pipeSlots.delete(reply.id);
         state.pipes.get(reply.id)?.receive(reply);
         continue;
       }
@@ -556,6 +561,7 @@ function startBroker(): BrokerState | undefined {
   });
   const losePipes = (): void => {
     state.pipeUsable = false;
+    state.pipeSlots.clear();
     reportReady(false);
     for (const pipe of state.pipes.values()) pipe.lost();
     updateRef(state);
@@ -992,7 +998,7 @@ export function brokerPipedChild(spec: PipedLaunch): BrokerPipedChild {
     !brokerEnabled() ||
     !state?.ready ||
     !state.pipeUsable ||
-    state.pipes.size >= PIPE_RUN_LIMIT ||
+    state.pipeSlots.size >= PIPE_RUN_LIMIT ||
     (process.platform !== "linux" && process.platform !== "darwin") ||
     typeof process.execve !== "function"
   )
@@ -1011,23 +1017,29 @@ export function brokerPipedChild(spec: PipedLaunch): BrokerPipedChild {
   )
     throw new Error("Piped process launch exceeds its limit.");
   const id = nextId++;
+  let sent = false;
   const child = new BrokerPipedChild(
     {
       send(message) {
         if (!state.pipeUsable || !state.pipes.has(id)) return;
         try {
-          stdin.write(`${JSON.stringify({ ...message, id })}\n`);
+          const frame = `${JSON.stringify({ ...message, id })}\n`;
+          // A write fault does not prove that no bytes reached the transport.
+          if (message.pipe === "open") sent = true;
+          stdin.write(frame);
         } catch {
           child.lost();
         }
       },
       release() {
         state.pipes.delete(id);
+        if (!sent) state.pipeSlots.delete(id);
         updateRef(state);
       },
     },
     launch,
   );
+  state.pipeSlots.add(id);
   state.pipes.set(id, child);
   updateRef(state);
   return child;

@@ -71,6 +71,14 @@ reader cannot stop traffic from the other pipe or another request. A write
 callback waits for the underlying child-pipe callback. Launch, pending writes,
 post-exit drain and cleanup have separate deadlines.
 
+Each broker instance allows up to 16 piped launches awaiting a terminal reply,
+including those that have already failed locally. Until the broker answers or
+its transport is lost, an abandoned send keeps only its request ID reserved. It
+holds no streams and does not keep the broker referenced. A late terminal reply
+frees capacity, but cannot make the failed launch quiet. Cancellation before
+sending frees capacity immediately. At the limit, new piped launches fail
+without queuing. Ordinary broker requests do not use these slots.
+
 Quiet requires the leader to exit, its group to disappear and its pipes to
 settle. On cancellation the broker gives the group up to 150 ms after SIGTERM
 before SIGKILL. On leader exit it kills remaining group members and still drains
