@@ -42,6 +42,7 @@ import type { IntegrationToolGates } from "../tools/toolPolicy.ts";
 import type { PiBoundedCompactionState } from "./boundedCompaction.ts";
 import type { PiCompactionPreconditions } from "./compactionPreconditions.ts";
 import { compactionWindowFor } from "./compactionWindow.ts";
+import { piSessionStats } from "./contextReading.ts";
 import { modelRegistry, type PiModel } from "./models.ts";
 import {
   prepareToolsForUserTurn,
@@ -413,7 +414,7 @@ export function localPiEngine(
     get thinkingLevel() {
       return session.thinkingLevel;
     },
-    stats: () => session.getSessionStats(),
+    stats: () => piSessionStats(session),
     contextMessageCount: () => session.messages.length,
     skills: () =>
       session.resourceLoader
@@ -542,7 +543,7 @@ export function localPiEngine(
     },
     async clearContext() {
       if (session.messages.length === 0) return { kind: "skipped" };
-      const tokensBefore = session.getSessionStats().contextUsage?.tokens;
+      const tokensBefore = piSessionStats(session).contextUsage?.tokens;
       session.sessionManager.resetLeaf();
       session.state.messages = [];
       return {
