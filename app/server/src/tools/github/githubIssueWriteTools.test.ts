@@ -441,7 +441,12 @@ describe("github_mutate_issue", () => {
     await expect(
       githubMutateIssueTool.execute(
         { repo: "acme/app", operation: "edit", number: 8, title: "New" },
-        { ...ctxFor(sessionId), signal: AbortSignal.abort() } as never,
+        {
+          ...ctxFor(sessionId),
+          signal: AbortSignal.abort(
+            new DOMException("This operation was aborted", "AbortError"),
+          ),
+        } as never,
       ),
     ).rejects.toHaveProperty("message", "This operation was aborted");
     expect(calls).toStrictEqual([readIssue]);

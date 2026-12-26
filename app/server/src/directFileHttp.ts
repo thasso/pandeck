@@ -324,9 +324,9 @@ export async function handleDirectFileRequest(
     signal: gone,
   }).catch(() => undefined);
   if (!file) {
-    // An open failure after the headers ends the response, as a stream's own
-    // open error does.
-    res.destroy();
+    // Abort the transport without flushing the prepared response. Bun's
+    // response.destroy() can write a bare CRLF after writeHead().
+    res.socket?.destroy();
     return;
   }
   try {

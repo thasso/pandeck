@@ -21,16 +21,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-  vi,
-} from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { ApprovalCard } from "@assistant/shared";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 
@@ -112,23 +103,16 @@ let server: Server;
 let peerBase = "";
 const nativeFetch = globalThis.fetch;
 
-beforeAll(async () => {
+let hostDir: string;
+let sessionId: string;
+let sessions = 0;
+beforeEach(async () => {
+  // Bun's closeAllConnections also stops the listener. Give each test its own.
   server = createServer(handle);
   await new Promise<void>((resolve) =>
     server.listen(0, "127.0.0.1", () => resolve()),
   );
   peerBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-});
-
-afterAll(async () => {
-  server.closeAllConnections();
-  await new Promise((resolve) => server.close(resolve));
-});
-
-let hostDir: string;
-let sessionId: string;
-let sessions = 0;
-beforeEach(() => {
   hostDir = mkdtempSync(join(tmpdir(), "drive-upload-loopback-"));
   sessionId = `drive-upload-loopback-${++sessions}`;
   stall = "none";
@@ -144,11 +128,14 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   setApprovalBroadcastForTests(null);
-  server.closeAllConnections();
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
   rmSync(hostDir, { recursive: true, force: true });
 });
 

@@ -11,6 +11,7 @@ import { installDeliveryTestScheduler } from "./test/deliveryScheduler.ts";
 import { setDeliveryWake } from "./deliveryWake.ts";
 import type { RuntimePromptDriver } from "./session/runtimePrompt.ts";
 import { spawnSync } from "node:child_process";
+import { serverSourceArgs, serverSourceEnv } from "./test/serverSourceChild.ts";
 import {
   appendFileSync,
   mkdirSync,
@@ -1690,16 +1691,25 @@ assert.equal(process.env.ASSISTANT_CONFIG, root + "/app.json");
 globalThis.fetch = async () => { throw new Error("external fetch denied"); };
 const [mode, scenario] = process.argv.slice(1);
 const journalPath = root + "/data/delegation-failure-journal.jsonl";
+let refusedRetirements = 0;
 if (mode === "crash" && scenario === "done-lost") {
   // The journal's retirement never reaches the disk; everything else does.
   const { createRequire, syncBuiltinESMExports } = await import("node:module");
   const fs = createRequire(import.meta.url)("node:fs");
   const append = fs.appendFileSync;
   fs.appendFileSync = function (path, data, ...rest) {
-    if (String(path) === journalPath && String(data).includes('"kind":"done"')) throw new Error("retirement refused");
+    if (String(path) === journalPath && String(data).includes('"kind":"done"')) {
+      refusedRetirements++;
+      throw new Error("retirement refused");
+    }
     return append.call(this, path, data, ...rest);
   };
-  syncBuiltinESMExports();
+  if (process.versions.bun) {
+    // Bun does not sync the named FS export with the CommonJS write above.
+    const builtin = { ...await import("node:fs") };
+    const { mock } = await import("bun:test");
+    mock.module("node:fs", () => ({ ...builtin, appendFileSync: fs.appendFileSync }));
+  } else syncBuiltinESMExports();
 }
 const src = process.env.DFN_SRC;
 const { DATA_DIR } = await import(src + "config.ts");
@@ -1780,6 +1790,7 @@ if (mode === "crash") {
       peerPromptStore.claimNext("Child", "d", 60000, t);
       peerPromptStore.markAdmitted(m.id, t);
       peerPromptStore.markAcknowledged(m.id, t);
+      if (scenario === "done-lost") assert.ok(refusedRetirements > 0, "the retirement append must actually be refused");
       process.exit(73);
     }
   }
@@ -1812,13 +1823,13 @@ if (mode === "crash") {
   function run(root: string, ...args: string[]) {
     return spawnSync(
       process.execPath,
-      ["--import", tsxLoader, "--input-type=module", "-e", script, ...args],
+      serverSourceArgs(tsxLoader, "--input-type=module", "-e", script, ...args),
       {
         cwd: join(root, "cwd"),
         encoding: "utf8",
         timeout: 60_000,
         maxBuffer: 4 * 1024 * 1024,
-        env: {
+        env: serverSourceEnv({
           PATH: process.env.PATH ?? "",
           NODE_ENV: "test",
           DFN_ROOT: root,
@@ -1827,7 +1838,7 @@ if (mode === "crash") {
           ASSISTANT_CWD: join(root, "cwd"),
           DATA_DIR: join(root, "data"),
           ASSISTANT_CONFIG: join(root, "app.json"),
-        },
+        }),
       },
     );
   }

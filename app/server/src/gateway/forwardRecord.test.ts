@@ -977,6 +977,7 @@ for (const [name, settleWait, reason] of releaseCases)
     if (reason === "ECONNRESET")
       assert.ok(
         entry!.reason === "ECONNRESET" ||
+          entry!.reason === "ERR_SOCKET_CLOSED" ||
           entry!.reason === "unreachable" ||
           entry!.reason === "EPIPE",
         entry!.reason,

@@ -6208,8 +6208,6 @@ async function dialAlpn(
   socket: tls.TLSSocket;
   text: () => string;
   closed: Promise<void>;
-  /** The edge's session ticket: its connection check has run (TLS 1.3). */
-  ticketed: Promise<unknown>;
 }> {
   const socket = tls.connect({
     host: "127.0.0.1",
@@ -6220,7 +6218,6 @@ async function dialAlpn(
     ...(alpn.length ? { ALPNProtocols: alpn } : {}),
   });
   open.push({ close: () => socket.destroy() });
-  const ticketed = new Promise((resolve) => socket.once("session", resolve));
   let text = "";
   socket.on("data", (chunk: Buffer) => (text += chunk.toString("latin1")));
   const closed = new Promise<void>((resolve) =>
@@ -6235,7 +6232,7 @@ async function dialAlpn(
     "model-port handshake",
   );
   socket.on("error", () => {});
-  return { socket, text: () => text, closed, ticketed };
+  return { socket, text: () => text, closed };
 }
 
 const pushPaths = (logs: string[]) =>
@@ -6338,21 +6335,31 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
   const logs: string[] = [];
   const gateway = await gatewayWithClients(undefined, logs);
   const identity = await enroll(gateway);
+  const admittedPush = async (client: Identity) => {
+    const connections = () => gateway.clients!.gitPush.connections();
+    const before = new Set(connections().map((entry) => entry.conn));
+    const push = await dialAlpn(gateway, client, [PUSH_ALPN]);
+    // Client secureConnect can precede server admission. Wait for the real
+    // push route to own this socket, not for a runtime-specific session event.
+    await vi.waitFor(
+      () => assert.ok(connections().some((entry) => !before.has(entry.conn))),
+      {
+        timeout: 2_000,
+      },
+    );
+    return push;
+  };
   // This edge's own revoke destroys the open push connection at once.
-  const cut = await dialAlpn(gateway, await enroll(gateway, "u2"), [PUSH_ALPN]);
+  const cut = await admittedPush(await enroll(gateway, "u2"));
   const other = [...gateway.clients!.registry.clients()].find(
     (client) => client.userId === "u2",
   )!;
-  await within(cut.ticketed, 2_000, "session ticket");
   gateway.clients!.registry.revoke(other.id);
   await cut.closed;
   assert.equal(cut.text(), "");
   // Revoked by another registry instance (the admin CLI) between the
   // handshake and the head: the head's admission recheck refuses it.
-  const push = await dialAlpn(gateway, identity, [PUSH_ALPN]);
-  // TLS 1.3: the client's secureConnect precedes the edge's connection
-  // check; the session ticket the edge sends with it says it has run.
-  await within(push.ticketed, 2_000, "session ticket");
+  const push = await admittedPush(identity);
   new ClientRegistry(stateDirs.get(gateway)!).revoke(identity.clientId);
   push.socket.write(pushInfo(relayId()));
   await push.closed;

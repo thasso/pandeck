@@ -187,23 +187,43 @@ describe("linkPiToolBinaries", () => {
       "tools-manager.js",
     );
     const script = `
-      import childProcess from "node:child_process";
-      import { syncBuiltinESMExports } from "node:module";
-      let spawns = 0;
-      const spawnSync = childProcess.spawnSync;
-      childProcess.spawnSync = (...args) => (spawns++, spawnSync(...args));
-      syncBuiltinESMExports();
       const { getToolPath } = await import(${JSON.stringify(toolsManager)});
-      const paths = [getToolPath("rg"), getToolPath("fd")];
-      console.log(JSON.stringify({ spawns, paths }));
+      console.log(JSON.stringify([getToolPath("rg"), getToolPath("fd")]));
     `;
-    const run = (agentDir: string) =>
-      JSON.parse(
-        execFileSync(process.execPath, ["--input-type=module", "-e", script], {
-          env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
-          encoding: "utf8",
-        }),
-      ) as { spawns: number; paths: string[] };
+    const log = join(f.root, "tool-lookups");
+    for (const name of ["rg", "fd"])
+      writeFileSync(
+        join(f.hostBin, name),
+        '#!/bin/sh\nprintf "%s\\n" "$0" >> "$LOOKUP_LOG"\n',
+      );
+    const run = (agentDir: string) => {
+      writeFileSync(log, "");
+      const paths = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            ...(process.versions.bun ? ["--no-env-file", "--no-install"] : []),
+            "--input-type=module",
+            "-e",
+            script,
+          ],
+          {
+            env: {
+              HOME: process.env.HOME,
+              TMPDIR: process.env.TMPDIR,
+              PATH: f.hostBin,
+              PI_CODING_AGENT_DIR: agentDir,
+              LOOKUP_LOG: log,
+            },
+            encoding: "utf8",
+          },
+        ),
+      ) as string[];
+      const spawns = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean).length;
+      return { spawns, paths };
+    };
 
     assert.deepEqual(run(f.agentDir), {
       spawns: 0,

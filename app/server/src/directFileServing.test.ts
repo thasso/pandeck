@@ -13,6 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { once } from "node:events";
 import {
   createServer,
@@ -123,6 +124,15 @@ beforeAll(async () => {
     if (url.pathname.startsWith("/api/file-grants/")) {
       track(res, handleFileGrantRequest(req, res, url));
       return;
+    }
+    if (url.pathname === `/api/files${dir}/destroy-flush.bin`) {
+      // Model Bun's response-layer abort after writeHead on both runtimes.
+      // Closing the socket directly still behaves natively.
+      res.destroy = function () {
+        assert.equal(this.headersSent, true);
+        this.socket?.end("\r\n");
+        return this;
+      };
     }
     track(res, handleDirectFileRequest(req, res, url, {}));
   });
@@ -715,8 +725,18 @@ describe("failures answer from the same branch (characterization)", () => {
 
   test("minting names what is wrong, in the words the route classifies", async () => {
     const missing = join(dir, "never.html");
+    const nativeMessage = await realpath(missing).then(
+      () => assert.fail("the fixture path must not exist"),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+        assert.ok(error.message.includes(missing));
+        return error.message;
+      },
+    );
     await assert.rejects(mintDocumentGrant(missing), {
-      message: `ENOENT: no such file or directory, realpath '${missing}'`,
+      code: "ENOENT",
+      message: nativeMessage,
     });
     await assert.rejects(mintDocumentGrant(dir, "file"), {
       message: `Not a file: ${dir}`,
@@ -1103,6 +1123,16 @@ describe("open failures answer from the base branch", () => {
     failFileForTests(path, { phase: "open", code: "EACCES" });
     const { received } = rawRequest(`/api/files${path}`);
     assert.equal((await received).byteLength, 0);
+    await assertNothingLeaked();
+    assert.equal(fileFaultArmedForTests(path), false);
+  });
+
+  test("by absolute path: an open failure bypasses a response abort that flushes bytes", async () => {
+    const path = join(dir, "destroy-flush.bin");
+    writeFileSync(path, bytes);
+    failFileForTests(path, { phase: "open", code: "EACCES" });
+    const { received } = rawRequest(`/api/files${path}`);
+    assert.deepEqual(await received, Buffer.alloc(0));
     await assertNothingLeaked();
     assert.equal(fileFaultArmedForTests(path), false);
   });

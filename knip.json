@@ -25,12 +25,20 @@
         "src/gateway/vaultMain.ts",
         "src/gateway/main.ts",
         "src/gateway/processFixture.ts",
+        "vitest.bun.config.ts",
+        "src/test/bunSuite/runner.ts",
+        "src/test/serverSourceSqlitePreload.ts",
+        "src/test/bunSuite/fixtures/*.fixture.ts",
+        "src/test/bunSuite/fixtures/setupFile.ts",
+        "src/test/bunSuite/fixtures/vitest.config.ts",
         "src/test/gatewayLinkFixture.ts",
         "src/test/multipartPeerFixture.ts",
         "src/codexRenewMain.ts",
         "src/claudeLoginMain.ts",
         "src/codexLoginMain.ts",
-        "src/relay/main.ts"
+        "src/relay/main.ts",
+        "src/relay/modelPipelineControl.ts",
+        "src/relay/modelPipelineControlFault.ts"
       ],
       "project": "src/**/*.ts",
       "ignoreBinaries": ["mkfifo"]

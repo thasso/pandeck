@@ -4,11 +4,12 @@
  * `missing`, and every other row keeps the answer it had.
  */
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, test, vi } from "vitest";
+import { test, vi } from "vitest";
 
 const tmp = mkdtempSync(join(tmpdir(), "worktree-cleanup-worker-"));
 process.env.ASSISTANT_CWD = tmp;
@@ -16,7 +17,9 @@ process.env.ASSISTANT_BACKGROUND_FETCH = "0";
 
 const { computeWorktreeCleanup } = await import("./worktreeCleanup.ts");
 const { createWorktree } = await import("./worktrees.ts");
-const { insertWorktree } = await import("../db/worktreeStore.ts");
+const { getWorktree, insertWorktree } = await import("../db/worktreeStore.ts");
+const { refreshGitStatusesForTests } = await import("./worktreeWatcher.ts");
+const { DEFAULT_WORKER_SIDE } = await import("../workers/placement.ts");
 const { projectStore } = await import("../db/projectStore.ts");
 const { scriptWorkerAnswersForTests } =
   await import("../test/workerAnswers.ts");
@@ -47,9 +50,6 @@ projectStore.put({
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 });
-
-let disarm = () => {};
-afterEach(() => disarm());
 
 function row(id: string, path: string): void {
   insertWorktree({
@@ -89,17 +89,41 @@ test("a Worker failure at one row's existence check makes only that row unknown"
   assert.equal(before[failing.id], "present");
   assert.equal(before[live.id], "present");
 
+  const failingRow = getWorktree(failing.id)!;
+  // Drive the repo watch's ref-batch status refresh without waiting for a
+  // native event. It uses the same Worker method and path as cleanup.
+  const scan = () =>
+    refreshGitStatusesForTests(DEFAULT_WORKER_SIDE, [failingRow], repoPath, [
+      join(repoPath, ".git", "refs", "heads", failingRow.branch!),
+    ]);
+  const cleanup = new AsyncLocalStorage<boolean>();
   const script = scriptWorkerAnswersForTests(FILE_METHODS.exists, [
-    { match: (request) => request.path === failing.path, action: "fail" },
+    {
+      // In-process protocol delivery inherits the request's async context.
+      // Only cleanup owns the fault, regardless of which request goes first.
+      match: (request) =>
+        cleanup.getStore() === true && request.path === failing.path,
+      action: "fail",
+    },
   ]);
-  disarm = script.disarm;
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   let after: Record<string, string | undefined>;
   let warnings: string[];
   try {
-    after = await kinds();
+    const [facts, statuses] = await Promise.allSettled([
+      cleanup.run(true, kinds),
+      scan(),
+    ]);
+    if (facts.status === "rejected") throw facts.reason;
+    if (statuses.status === "rejected") throw statuses.reason;
+    assert.ok(
+      statuses.value.get(failing.id)?.head,
+      "the independent scan read HEAD",
+    );
+    after = facts.value;
     warnings = warn.mock.calls.map((call) => call.map(String).join(" "));
   } finally {
+    script.disarm();
     warn.mockRestore();
   }
 
@@ -108,4 +132,15 @@ test("a Worker failure at one row's existence check makes only that row unknown"
   assert.deepEqual(warnings, [
     `[worktrees] cleanup facts for ${failing.id} failed: Scripted Worker failure for files.exists.`,
   ]);
+
+  const unscoped = scriptWorkerAnswersForTests(FILE_METHODS.exists, [
+    { match: (request) => request.path === failing.path, action: "fail" },
+  ]);
+  try {
+    await assert.rejects(scan, {
+      message: "Scripted Worker failure for files.exists.",
+    });
+  } finally {
+    unscoped.disarm();
+  }
 });

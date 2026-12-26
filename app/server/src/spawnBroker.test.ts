@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, vi } from "vitest";
+import { onTestFinished, test, vi } from "vitest";
 import {
   awaitGroupExit,
   brokerBoundedStdout,
@@ -142,31 +142,42 @@ async function runBrokerScriptThrowing(code: string, message: string) {
     const child = spawn(process.execPath, ["--require", preload, "-e", script]);
     let stdout = "";
     let stderr = "";
+    let markReady!: (value: boolean) => void;
+    const ready = new Promise<boolean>((resolve) => (markReady = resolve));
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("close", resolve);
+      child.once("error", reject);
+    });
+    child.stdin.on("error", () => undefined);
+    onTestFinished(() => {
+      if (!child.stdin.writableEnded) child.stdin.end();
+    });
     child.stdout.setEncoding("utf8").on("data", (data: string) => {
       stdout += data;
+      if (stdout.startsWith('{"ready":true}\n')) markReady(true);
     });
     child.stderr.setEncoding("utf8").on("data", (data: string) => {
       stderr += data;
     });
-    const exited = new Promise<number | null>((resolve) =>
-      child.on("exit", resolve),
-    );
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    child.stdin.on("error", () => undefined);
-    child.stdin.write(
-      `${JSON.stringify({
-        id: 1,
-        file: "sh",
-        args: ["-c", "echo alive"],
-        cwd: process.cwd(),
-        env: process.env,
-        maxBuffer: 1024,
-        encoding: "utf8",
-      })}\n`,
-    );
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    child.stdin.end();
-    return { exitCode: await exited, stdout, stderr };
+    // On a slow start, sending EOF on a timer from spawn can stop the broker
+    // before it can reply at all. Give the same 300 ms to answer after ready.
+    if (await Promise.race([ready, closed.then(() => false)])) {
+      child.stdin.write(
+        `${JSON.stringify({
+          id: 1,
+          file: "sh",
+          args: ["-c", "echo alive"],
+          cwd: process.cwd(),
+          env: process.env,
+          maxBuffer: 1024,
+          encoding: "utf8",
+        })}\n`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      child.stdin.end();
+    }
+    // The pipes can still hold output when the process exits.
+    return { exitCode: await closed, stdout, stderr };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

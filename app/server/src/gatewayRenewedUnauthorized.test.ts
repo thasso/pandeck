@@ -401,15 +401,27 @@ function codexAccessTag(file: string): string | undefined {
 
 test("1368 AC17 sibling: a renewal answered invalid_grant is the gateway's needs-login", async () => {
   renews = false;
+  let offReceipt = () => {};
   try {
     const claude = claudeAccount("AC17 Claude rejected");
     const codex = codexAccount("AC17 Codex rejected");
+    const pending = new Set([claude.id, codex.id]);
+    // The health follower runs first. HTTP usage completion isn't a receipt
+    // for the separately delivered credential status.
+    const received = new Promise<void>((resolve) => {
+      offReceipt = link.onCredentialStatus((id, needsLogin) => {
+        if (needsLogin === true && pending.delete(id) && pending.size === 0)
+          resolve();
+      });
+    });
+    onTestFinished(offReceipt);
     await readUsageSnapshot(claude.id, "claude", { force: true }).catch(
       () => {},
     );
     await readUsageSnapshot(codex.id, "openai-codex", { force: true }).catch(
       () => {},
     );
+    await received;
     for (const id of [claude.id, codex.id]) {
       assert.equal(state(id), "needs-login", `${id} needs a login`);
       assert.ok(reported.some(([seen, needs]) => seen === id && needs));
@@ -425,6 +437,7 @@ test("1368 AC17 sibling: a renewal answered invalid_grant is the gateway's needs
     assert.equal(facts.gatewayNeedsLogin, true, text);
     assert.equal(loginEnded(facts, true), true);
   } finally {
+    offReceipt();
     renews = true;
   }
 });

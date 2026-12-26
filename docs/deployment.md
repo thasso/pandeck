@@ -824,131 +824,153 @@ clients:
 
 ### Running the server suite under Bun
 
-There is no CI job for this yet. The run needs a per-test expected-failure
-comparison, because vitest cannot skip single tests by name from outside the
-file. The run takes under 3 minutes on a 24-core host. The recipe, from
-`app/server`, with this `vitest.bun.config.ts` beside `vitest.config.ts`:
+Run `pnpm run test:server:bun` from the repository root. Development and the
+standard Vitest gate use Node 24.22.3; production ships Bun 1.4.2. Use pnpm
+11.9.0 and the lockfile's Vitest and `@vitest/runner`, both 4.1.11. The manual
+Bun suite checks source compatibility with the production runtime. It does not
+replace the bundled install check or on-demand runtime probe above. A Bun CI job
+is tracked in [Task-1722](pa://task/1722).
 
-```ts
-import { fileURLToPath } from "node:url";
-import { defineConfig, mergeConfig } from "vitest/config";
-import base from "./vitest.config.ts";
+[`scripts/run-bun-server-suite.mjs`](../scripts/run-bun-server-suite.mjs) uses
+`app/server/vitest.bun.config.ts`, including its `node:sqlite` shim. The runner
+resolves `.#personal-assistant.bun` and the flake's pinned GCC runtime libraries
+through Nix by default. `BUN` can name that Bun executable and `GCC_LIB` its GCC
+`lib` directory when the outputs are already available. `LD_LIBRARY_PATH` lets
+the native watcher find libstdc++ in tests; the package uses an rpath. The
+runner creates a disposable temp directory with a nested `HOME` and a throwaway
+Git identity. It launches Bun without env files and only passes an allowlist of
+environment variables, not credentials, proxies or the user's Git config. Do not
+run Vitest under Bun with your real `HOME`. A runtime change to `HOME` is not
+sufficient for Bun's `os.homedir()`, and the setup rejects a launch `HOME`
+outside its temporary directory.
 
-export default mergeConfig(
-  base,
-  defineConfig({
-    resolve: {
-      alias: {
-        "node:sqlite": fileURLToPath(
-          new URL("../../scripts/bun-shims/node-sqlite.mjs", import.meta.url),
-        ),
-      },
-    },
-  }),
-);
-```
+The default is a full unfiltered run. The runner accepts `--shard=i/n`,
+`--maxWorkers=n`, `--manifest path`, `--report-only` and Vitest file filters as
+arguments after `pnpm run test:server:bun --`. Shards and filters only validate
+the files they dispatch. An expected test missing from a dispatched file is
+still an error. A full run also requires every expected file to be dispatched.
 
-```bash
-bun=$(nix build --no-link --print-out-paths .#personal-assistant.bun)
-gcc=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#stdenv.cc.cc.lib')
-home=$(mktemp -d)
-HOME="$home" git config --global user.name "Bun suite"
-HOME="$home" git config --global user.email bun-suite@invalid
-env -u NODE_ENV CI=true LD_LIBRARY_PATH="$gcc/lib" HOME="$home" \
-  "$bun/bin/bun" --bun ./node_modules/vitest/vitest.mjs run \
-  --config vitest.bun.config.ts
-```
+[`app/server/bun-expected-failures.json`](../app/server/bun-expected-failures.json)
+is the canonical list. Each entry gives the exact server-relative test path,
+full Vitest name including its suite prefix if any, and a cause ID. There are no
+wildcards or substring matches. Product causes name an approved Task; runtime
+entries are limited to the exact diagnostics they name. Do not list unknown
+failures.
 
-The fresh `HOME` is mandatory. Tests redirect `HOME` at runtime, which Bun's
-`os.homedir()` ignores (see above). Before `userHome.ts`, a run launched with
-the real `HOME` had `credentialProfiles.test.ts` overwrite the user's
-`~/.claude/.credentials.json`, and SDK paths can still reach real files that
-way. `src/test/setup.ts` refuses a Bun run whose launch `HOME` is not under the
-temp directory. The fresh `HOME` also needs a git identity, a throwaway one and
-never the user's: tests that commit through the server's git take the global
-identity, so without one 42 tests in 11 files fail with git's "Please tell me
-who you are", under Node as well as Bun.
+The checker compares the sequencer's dispatch with the lifecycle report and
+requires terminal module and test accounting. It checks the pinned versions,
+isolated fork workers, no retries, the recording sequencer and lifecycle runner.
+A listed test must reach its body with no earlier errors, fail there, and have
+no additional teardown errors. The runner calls the original Vitest callback
+unchanged. Because that callback also initializes fixtures, a private, read-only
+registry probe checks for registrations across the file. It reads map sizes, not
+fixture values, and never replaces fixtures or callbacks. No failure in a
+fixture-declaring file is eligible. Unknown registry shape or evidence fails
+closed.
 
-Run the `nix build` lines from the repository root. `.#personal-assistant.bun`
-is the package's own Bun 1.4.2; `nixpkgs#bun` would give the locked nixpkgs'
-1.3.13. `--inputs-from .` pins the flake's nixpkgs for libstdc++, and
-`LD_LIBRARY_PATH` lets the `@parcel/watcher` addon find it, which the package
-gives it through an rpath instead. Without it, 178 files fail to import.
-`src/test/setup.ts` sets its SQLite pragma from the `open` option, not `isOpen`:
-the adapter refuses `isOpen`, and reading it failed 3319 tests.
+An unlisted failure, a listed test that skips, a non-flaky expected failure that
+now passes, a stale identity, pending or missing results, init or hook failures,
+suite errors and unhandled errors all breach the verdict. Existing unrelated
+skips still count as skips. Vitest must exit normally and its status must agree
+with the report. A listed failure remains a failed test and can make Vitest
+exit 1. The wrapper's normal exit 0 means the suite comparison found no
+breaches, not that Vitest reported every test passing. `--report-only` can
+return 0 despite comparison breaches; inspect the Vitest exit and breaches, and
+never use that mode as an acceptance gate. The runner retains scratch artifacts
+when the comparison fails.
 
-On 29 Oct 2026 (0.63.0 plus Bun 1.4.2), Vitest reported 7350 of 7385 tests
-passed, 5 skipped, and 23 failed in 9 of 598 files, plus 15 unhandled errors.
-Those are Vitest's own totals. They are not a passing suite, and they do not
-account for everything that ran (the unhandled errors and the file with no
-outcome are below). All 23 named failures also failed under Bun 1.3.13, whose
-run stalls on `directFileServing.test.ts` timeouts and gives no totals. The
-1.3.13 failures that 1.4.2 fixed (`webStatic`, `packageProxy` CONNECT, and
-`worktrees` and `worktreeTracking` through `execFileSync`) pass, as do the
-`credentialProfiles` and `lsTool` `HOME` cases since `userHome.ts`. On 31 Oct
-2026, with the adapter's `exec` fix ([Task-1232](pa://task/1232)), a targeted
-run of `db/subagentRegistryDropMigration.test.ts` and
-`db/sqliteExecScripts.test.ts` passed all 84 tests; the full suite was not
-repeated, so the totals above still count those three 0097 failures, which are
-no longer on the list. A job must compare its named failures against exactly
-this list:
+Known production limits behind the exact entries:
 
-- `checkoutFileAccess.test.ts`, twelve cases: the test's `node:fs/promises` mock
-  calls the saved `handle.close` without its receiver, which Bun's `FileHandle`
-  needs and Node's does not.
-- `gitExec.test.ts` "Node pin: statSync without throwing answers undefined for
-  ENOENT and ENOTDIR": it pins Node's side; Bun throws `ENOTDIR`, and production
-  follows Bun (`docs/workers.md`).
-- `directFileServing.test.ts` "minting names what is wrong, in the words the
-  route classifies": Bun's `realpath` error names `lstat`.
-- `directFileServing.test.ts` "by absolute path: an open failure after the
-  headers ends the response with no body" and `workers/inProcessWorker.test.ts`
-  "a script that ran checkout and local git, and read a served file, exits on
-  its own": also fail under 1.3.13; cause not classified.
-- `skills/skillRuntimeMaterializer.test.ts` "reuses the sorted set …": the
-  test's own `readdir` is unsorted.
-- `piSdk/toolBinaries.test.ts` "stops pi's tool lookup from spawning once
-  linked": its child counts spawns by patching `child_process` with
-  `syncBuiltinESMExports`, which Bun ignores.
-- `db/cardStoresQueryPlan.test.ts`, both cases: the `EXPLAIN QUERY PLAN`
-  difference above.
+- [Task-1716](pa://task/1716) covers seven tests. Two early-response upload
+  tests under `gateway-early-response-upload-1716` miss the expected usage
+  record, on which the fresh machine hold's release depends. Separate controls
+  show the Bun gateway can drop the upload tail, record success and reuse a
+  desynchronized origin connection. Five local reply tests under
+  `forward-finish-before-abort-1716` see `writableFinished` before abort, while
+  bytes are still queued. A completion record can claim the full byte count and
+  status-derived outcome even if a paused caller closes before receiving the
+  full answer. The tests fail before their post-abort assertions. The separate
+  relay 413 discard test now checks the incomplete upload on the wire. That
+  relay path discards unread bytes and destroys the outbound request without
+  reading incoming `req.complete`; the new test does not establish that Bun's
+  native flag is fixed.
+- [Task-1720](pa://task/1720), `handed-tls-pipelined-get-1720`: on the
+  handed-TLS model port, a second pipelined request can cause the **first**
+  download body to truncate or arrive empty. The second request correctly stays
+  undispatched. Ordinary relay traffic serializes model requests, but direct
+  pipelined traffic can reach this path.
+- [Task-1721](pa://task/1721), `page-idle-destroy-misses-close-1721` (flaky): on
+  Bun, the real page idle destroy can arrive without a close event, so a stalled
+  reader's transfer permit and address stay held. In strict runs of the AC8
+  idle-cut test, 8 passed and 2 failed; the failing trace showed the socket
+  destroyed but never closed, no release and one address still reserved, while a
+  passing trace released at about 1.5 s. A destroyed socket or an empty queue is
+  not a real close. The user accepted this limitation in Task-1714's second PR;
+  Task-1721 owns the fix, which has not landed. A later failure of the same test
+  without an event trace is consistent with this mechanism but not individually
+  proven. The listing covers only that exact test; it is distinct from
+  transferTiming's F005 finding and [Task-1725](pa://task/1725), neither of
+  which is listed. As a flaky entry it may pass or fail without a comparison
+  breach; a skip, lifecycle, fixture or unknown error, or incomplete accounting
+  still blocks.
+- [Task-1723](pa://task/1723), `vault-peer-before-hello-1723`: an authorized
+  edge key can displace the healthy vault link before hello completes. This is
+  an availability loss, not credential disclosure or admission of an unpinned
+  stranger.
+- [Task-1724](pa://task/1724), `worktree-cleanup-symlink-dotdot-1724`: the user
+  explicitly accepted the **critical** data-loss risk until the tracked fix.
+  With a dual-path `symlink/..` alias, cleanup can incorrectly report
+  preservation and permit removal of the only backup and branch.
+- [Task-1726](pa://task/1726), `relay-drain-queued-refusal-1726`: the user
+  accepted a second defect until the fix lands. During Bun relay restart or
+  shutdown, a same-socket request queued behind an active request can be dropped
+  without a marked 503 or refusal record. It is not forwarded upstream. The two
+  entries do not establish the separate known risk of truncating an
+  already-started response and possibly recording it as complete; that risk has
+  no manifest entry of its own.
+- [Task-1727](pa://task/1727), `relay-http10-no-host-1727`: the deliberate Bun
+  gate refuses the original HTTP/1.0 request without Host with 400 before the
+  relay-address fallback. The Task tracks whether to align runtimes or keep the
+  refusal.
+- [Task-1728](pa://task/1728), `relay-drain-partial-connect-1728`: a partial
+  token-host CONNECT can close or reset during active drain without a marked 503
+  or refusal record. It is not dispatched. This is separate from the
+  queued-request drop in Task-1726.
+- [Task-1736](pa://task/1736), `gitpush-whole-pack-race-1736` (flaky): a cut
+  push whose whole pack was already forwarded may still update its ref upstream,
+  even though the edge answers the cut with a refusal.
+  `git receive-pack --stateless-rpc` applies a whole valid pack once it reads
+  the pack trailer, without waiting for stdin EOF; a direct Git 2.54.0 run
+  exited 0 after 22 ms with stdin still open and applied the ref. The edge
+  forwards chunk data with no Git-payload tail hold-back, so the gateway's cut
+  races Git's apply. The user explicitly accepted this behavior; there is no
+  product hold-back. The mechanism predates this branch and can occur on Node
+  and Bun. The accepted behavior is the race itself; what is wrong is the D12
+  test's claim that a cut request applies no ref, which Task-1736 corrects. The
+  identity failed at one head and passed twice at its parent, whose only change
+  had no functional path to it. As a flaky entry it may pass or fail without a
+  comparison breach; a skip, lifecycle, fixture or unknown error still blocks.
 
-That list is not the whole compatibility account. The 15 unhandled errors and
-one silent file come on top of it. They are accepted for the 1.4.2 upgrade as
-test-harness limitations, and the fixes are [Task-1233](pa://task/1233). This
-run predates the FileHandle guard (Bun runtime differences, above) and was not
-repeated with it; the guard is in the server's and broker's own handlers, which
-Vitest's workers do not install:
+The named runtime diagnostics cover the unshimmed Git stat probe
+(`git-enotdir-node-pin`), the raw Git route's post-destroy end and the marker
+ordering (`gitpush-destroy-end-order`, `gitpush-loop-order`), the parser and
+native deadline controls with production protections turned off
+(`modelpipeline-socket-assigned`, `model-lifecycle-untracked`), and the TLS
+verifier's diagnostic for IP name constraints (`tls-name-constraint-error`).
+These entries do not cover other tests of the same product paths.
 
-- Twelve errors are new on Bun 1.4.2:
-  `ERR_INVALID_STATE: A FileHandle object was closed during garbage collection`.
-  They come from the same `checkoutFileAccess.test.ts` mock as the twelve
-  failures above: its unbound `close` fails and leaves the handle open. Bun
-  1.3.13 leaves the handle open too, through 20 forced collections, but raises
-  nothing. Bun 1.4.2 closes it at collection and throws. A targeted 1.3.13 run
-  of that file raised none of them, so they are not errors carried over from
-  1.3.13. Collection timing sets the count; an isolated run of that one file
-  raised 13. Production's file reads keep the receiver. Under each runtime, 100
-  open, read and close cycles through `fileReads.ts` left no open descriptor or
-  live handle and raised no finalizer error. That does not prove production
-  never leaks a `FileHandle`. On 1.4.2 a leaked one raises this same uncaught
-  exception, which the packaged server and broker now log as a warning; whether
-  a production path can leak one is open in Task-1233.
-- Three errors are Vitest failing to format a test failure. Its source-map
-  reader takes a `sourceMappingURL` string inside tsx's register file for an
-  inline map and throws a JSON parse error. The same input fails the same way
-  under both Bun versions. The three blocks name no test or file, so not every
-  one can be traced to its own source. The only source traced so far is
-  `backgroundHandlingRestart.test.ts`, and a targeted run of it reproduces the
-  error. Its child process gets an explicit environment without
-  `LD_LIBRARY_PATH` and runs outside the Vitest `node:sqlite` alias. Under
-  1.3.13 the child stops early, on the missing `node:sqlite`. Under 1.4.2 it
-  gets further, fails to load `@parcel/watcher`, and the report of that failure
-  hits the parser error.
-- `backgroundHandlingRestart.test.ts` therefore has no named outcome under Bun.
-  The formatting failure hides whether it passed or failed, and it is the only
-  one of the 598 files with no test outcome in the verbose log. The 23 failures
-  do not count it.
+The Codex child deadline test observes the real spawn PID and verifies the same
+live OS identity just before SIGTERM. It requires the matching signaled exit and
+reap before the fail-closed answer, without waiting for child JS to write a PID.
+A startup exit and a no-op TERM followed by the normal SIGKILL grace cannot pass
+that check. The historical Bun startup latency remains unexplained and is
+tracked in [Task-1729](pa://task/1729), not the manifest.
+
+A historical inventory is not final-head acceptance. Task-1717 delivery requires
+the final Node suite, build and gates, real-suite negative and shard controls,
+independent paired review of every listed entry, and two consecutive full
+unfiltered Bun acceptances on the exact final head with complete terminal
+accounting and no unhandled errors.
 
 ### Diagnostics under Bun
 

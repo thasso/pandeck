@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { addAbortListener, once } from "node:events";
+import { addAbortListener } from "node:events";
 import {
   mkdtempSync,
   mkdirSync,
@@ -99,7 +99,11 @@ rl.on('line', (raw) => {
       process.stderr.write(sentinel.repeat(40000));
       if (scenario === 'init-stubborn') return;
       if (scenario === 'spawn-exit') { process.exitCode = 9; rl.close(); process.stdin.destroy(); return; }
-      if (scenario === 'stdout-eof') { process.stdout.end('partial-' + sentinel); return; }
+      if (scenario === 'stdout-eof') {
+        fs.writeSync(1, 'partial-' + sentinel);
+        fs.closeSync(1); // Close the OS pipe while the peer still reads stdin.
+        return;
+      }
       if (scenario === 'bad-json') { process.stdout.write(sentinel + '\n'); return; }
       if (scenario === 'bad-envelope') { send({ id: msg.id, result: {}, error: { code: 9, message: sentinel } }); return; }
       if (scenario === 'bad-encoding') { process.stdout.write(Buffer.from([0x22, 0xc3, 0x28, 0x22, 0x0a])); return; }
@@ -230,13 +234,31 @@ function testRig() {
   const cli = join(root, "peer.cjs");
   writeFileSync(cli, PEER);
   const children: ChildProcess[] = [];
+  const closedChildren = new Set<ChildProcess>();
+  const receipts = new Map<
+    ChildProcess,
+    Promise<[number | null, NodeJS.Signals | null]>
+  >();
+  function track(child: ChildProcess) {
+    children.push(child);
+    const closed = new Promise<[number | null, NodeJS.Signals | null]>(
+      (resolve) => {
+        child.once("close", (code, signal) => {
+          closedChildren.add(child);
+          resolve([code, signal ?? null]);
+        });
+      },
+    );
+    receipts.set(child, closed);
+    return closed;
+  }
   const launch = vi.fn<Launch>(({ file, args, cwd, env }) => {
     const child = spawn(process.execPath, [file, ...args], {
       cwd,
       env,
       stdio: "pipe",
     });
-    children.push(child);
+    void track(child);
     return child;
   });
   const exec = vi.fn<Exec>(
@@ -273,7 +295,7 @@ function testRig() {
             done();
           });
         });
-        children.push(child);
+        void track(child);
       }),
   );
 
@@ -319,17 +341,21 @@ function testRig() {
     try {
       await Promise.all(
         children.map(async (child) => {
-          if (child.exitCode !== null || child.signalCode !== null) return;
-          const receipt = once(child, "close");
-          child.kill("SIGKILL");
-          await receipt;
+          if (
+            !closedChildren.has(child) &&
+            child.pid !== undefined &&
+            child.exitCode === null &&
+            child.signalCode === null
+          )
+            child.kill("SIGKILL");
+          await receipts.get(child)!;
         }),
       );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }
-  return { children, launch, exec, fixture, cleanup };
+  return { children, track, launch, exec, fixture, cleanup };
 }
 
 let rig: ReturnType<typeof testRig>;
@@ -553,6 +579,8 @@ test.each([
 
 test("handles an actual spawn error without exposing executable diagnostics", async () => {
   const peer = rig.fixture("alpha");
+  let missing: ReturnType<typeof rig.track> | undefined;
+  let spawnError: Error | undefined;
   await expect(
     peer.profile.open(peer.options, ({ cwd, env }) => {
       const child = spawn(join(cwd, "does-not-exist"), [], {
@@ -560,11 +588,17 @@ test("handles an actual spawn error without exposing executable diagnostics", as
         env,
         stdio: "pipe",
       });
-      rig.children.push(child);
+      child.once("error", (error) => {
+        spawnError = error;
+      });
+      missing = rig.track(child);
       return child;
     }),
   ).rejects.toMatchObject({ message: "Antigravity ACP transport failed." });
-  exited();
+  expect(spawnError).toMatchObject({ code: "ENOENT" });
+  expect(await missing).toEqual([-2, null]);
+  expect(rig.children).toHaveLength(1);
+  expect(rig.children[0]!.pid).toBeUndefined();
 });
 
 test("rejects an unterminated frame at stdout EOF", async () => {

@@ -6,7 +6,8 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, test } from "vitest";
+import { Transform } from "node:stream";
+import { afterEach, test, vi } from "vitest";
 import { loadInterceptCa } from "./interceptCa.ts";
 import { createModelTraffic } from "./modelTraffic.ts";
 import {
@@ -41,19 +42,15 @@ async function listen(server: net.Server): Promise<number> {
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("F004 (backpressure, module level): an early answer during a large, backed-up upload settles at the answer's finish though the paused request never ends or closes; the real C5 slot is free for the next request", async () => {
+/** The raw accepted socket owns the read count, independently of HTTP completion flags. */
+async function pressureRig(answer: http.RequestListener) {
   const dir = mkdtempSync(join(tmpdir(), "observed-traffic-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const ca = loadInterceptCa(dir);
   let upstreamRequests = 0;
   const upstream = https.createServer(ca.leafFor("claude.ai"), (req, res) => {
     upstreamRequests += 1;
-    // Answers a little later, never reading the upload: it backs up.
-    if (req.url === "/pressure")
-      setTimeout(
-        () => res.writeHead(413, { "content-length": 5 }).end("early"),
-        50,
-      );
+    if (req.url === "/pressure") answer(req, res);
     else res.writeHead(200, { "content-length": 2 }).end("ok");
   });
   const upstreamPort = await listen(upstream);
@@ -91,26 +88,186 @@ test("F004 (backpressure, module level): an early answer during a large, backed-
     }),
     log: () => {},
   });
-  let paused: http.IncomingMessage | undefined;
+  let outbound: http.ClientRequest | undefined;
+  let outboundFinished = false;
+  let outboundErrored = false;
+  const request = https.request;
+  const watch = vi.spyOn(https, "request").mockImplementation((...args) => {
+    const result = request(...args);
+    const options: unknown = args[0];
+    if (
+      options &&
+      typeof options === "object" &&
+      "path" in options &&
+      options.path === "/pressure"
+    ) {
+      outbound = result;
+      result.once("finish", () => (outboundFinished = true));
+      result.once("error", () => (outboundErrored = true));
+    }
+    return result;
+  });
+  cleanups.push(() => watch.mockRestore());
+
+  let readUpload: ((req: http.IncomingMessage) => UploadAtAnswer) | undefined;
+  let atFinish: UploadAtAnswer | undefined;
+  let incoming: http.IncomingMessage | undefined;
   const inner = http.createServer((req, res) => {
-    if (req.url === "/pressure") paused = req;
+    if (req.url === "/pressure") {
+      incoming = req;
+      // Before forward's finish listener discards the upload and releases C5.
+      res.once("finish", () => (atFinish = readUpload?.(req)));
+    }
     observed.forward(req, res, "claude.ai");
   });
-  const innerPort = await listen(inner);
-
-  const client = net.connect(innerPort, "127.0.0.1");
-  client.on("error", () => {});
-  let response = "";
-  client.on("data", (chunk: Buffer) => (response += chunk.toString("latin1")));
-  client.write(
-    "POST /pressure HTTP/1.1\r\nHost: claude.ai\r\ncontent-length: 16777216\r\n\r\n",
+  // As in the relay and F007 below, hand HTTP a real net socket. Don't add a
+  // data listener or change either the HTTP parser's reads or its backpressure.
+  const innerPort = await listen(
+    net.createServer((socket) => inner.emit("connection", socket)),
   );
-  client.write(Buffer.alloc(8 * 1024 * 1024, 0x41));
-  const deadline = Date.now() + 5000;
-  while (!response.endsWith("\r\n\r\nearly") && Date.now() < deadline)
-    await pause(10);
-  assert.match(response, /^HTTP\/1\.1 413 /);
-  client.destroy();
+
+  const upload = async (
+    declared: number,
+    bytes: number,
+    holdAfter?: number,
+  ) => {
+    const head = `POST /pressure HTTP/1.1\r\nHost: claude.ai\r\ncontent-length: ${declared}\r\n\r\n`;
+    const headBytes = Buffer.byteLength(head);
+    let held: Buffer | undefined;
+    const port =
+      holdAfter === undefined
+        ? innerPort
+        : await listen(
+            net.createServer((source) => {
+              // Gate the upload on the wire, not on the HTTP parser. Retain the first
+              // real tail bytes we read, and leave the rest backpressured at this write.
+              let remaining = headBytes + holdAfter;
+              const target = net.connect(innerPort, "127.0.0.1");
+              const gate = new Transform({
+                transform(chunk: Buffer, _encoding, done) {
+                  if (chunk.length > remaining) {
+                    held = chunk.subarray(remaining);
+                    if (remaining) this.push(chunk.subarray(0, remaining));
+                    // No write acknowledgement until the fixture closes the gate.
+                    return;
+                  }
+                  remaining -= chunk.length;
+                  done(null, chunk);
+                },
+              });
+              source.on("close", () => {
+                gate.destroy();
+                target.destroy();
+              });
+              target.on("error", () => {});
+              target.on("close", () => source.destroy());
+              source.pipe(gate).pipe(target).pipe(source);
+            }),
+          );
+    const client = net.connect(port, "127.0.0.1");
+    cleanups.push(() => void client.destroy());
+    client.on("error", () => {});
+    readUpload = (req) => ({
+      declared: Number(req.headers["content-length"]),
+      bodyRead: req.socket.bytesRead - headBytes,
+      heldWireBytes: held?.length ?? 0,
+      clientQueued: client.writableLength,
+      requestBuffered: req.readableLength,
+      nativeComplete: req.complete,
+      outboundFinished,
+      outboundErrored,
+    });
+    let response = "";
+    client.on(
+      "data",
+      (chunk: Buffer) => (response += chunk.toString("latin1")),
+    );
+    client.write(head);
+    client.write(Buffer.alloc(bytes, 0x41));
+    const deadline = Date.now() + 5000;
+    while (!response.endsWith("\r\n\r\nearly") && Date.now() < deadline)
+      await pause(10);
+    assert.match(response, /^HTTP\/1\.1 413 /);
+    assert.ok(response.endsWith("\r\n\r\nearly"), "the whole 413 arrived");
+    assert.ok(atFinish, "the relay finished the 413");
+    assert.equal(atFinish.declared, declared);
+    return {
+      client,
+      atFinish,
+      deadline,
+      outbound,
+      nativeCompleteAtReceipt: incoming?.complete,
+    };
+  };
+  return {
+    innerPort,
+    records,
+    traffic,
+    upload,
+    upstreamRequests: () => upstreamRequests,
+  };
+}
+
+type UploadAtAnswer = {
+  declared: number;
+  bodyRead: number;
+  heldWireBytes: number;
+  clientQueued: number;
+  requestBuffered: number;
+  nativeComplete: boolean;
+  outboundFinished: boolean;
+  outboundErrored: boolean;
+};
+
+function assertPartialUpload(wire: UploadAtAnswer): void {
+  assert.ok(wire.bodyRead > 0, "body bytes reached the raw HTTP ingress");
+  assert.ok(
+    wire.bodyRead < wire.declared,
+    "the declared upload was incomplete at 413",
+  );
+  assert.ok(
+    wire.heldWireBytes > 0,
+    "physically received upload bytes were still held at 413",
+  );
+}
+
+test("F004 (backpressure, module level): an early answer during a large, backed-up upload settles at the answer's finish though the paused request never ends or closes; the real C5 slot is free for the next request", async ({
+  annotate,
+}) => {
+  const { innerPort, records, traffic, upload, upstreamRequests } =
+    await pressureRig((_req, res) => {
+      // Answers a little later, never reading the upload: it backs up.
+      setTimeout(
+        () => res.writeHead(413, { "content-length": 5 }).end("early"),
+        50,
+      );
+    });
+  const { client, atFinish, deadline, outbound, nativeCompleteAtReceipt } =
+    await upload(16777216, 8 * 1024 * 1024, 2 * 1024 * 1024);
+  await annotate(
+    JSON.stringify({
+      ...atFinish,
+      nativeCompleteAtReceipt,
+      outboundDestroyed: outbound?.destroyed,
+    }),
+    "partial upload at 413 finish",
+  );
+  assertPartialUpload(atFinish);
+  assert.equal(
+    atFinish.outboundFinished,
+    false,
+    "the origin upload had not finished",
+  );
+  assert.equal(
+    atFinish.outboundErrored,
+    false,
+    "the origin upload had not failed",
+  );
+  assert.equal(
+    outbound?.destroyed,
+    true,
+    "answer settlement destroyed the unfinished upstream request",
+  );
   while (
     !records.some((r) => "path" in r && r.path === "/pressure") &&
     Date.now() < deadline
@@ -123,7 +280,8 @@ test("F004 (backpressure, module level): an early answer during a large, backed-
     [413, "observed", undefined],
   );
   assert.ok(record.requestBytes > 0 && record.requestBytes < 16777216);
-  assert.equal(paused?.complete, false, "the upload never completed");
+  assert.equal(client.destroyed, false, "recorded before the client closed");
+  client.destroy();
   await pause(50);
 
   const next = await new Promise<number>((resolve, reject) =>
@@ -143,7 +301,37 @@ test("F004 (backpressure, module level): an early answer during a large, backed-
       .on("error", reject),
   );
   assert.equal(next, 200, "the slot was free");
-  assert.equal(upstreamRequests, 2);
+  assert.equal(upstreamRequests(), 2);
+  traffic.beginClose();
+  await traffic.drain(0);
+});
+
+test("F004 wire control: the partial-upload oracle rejects a completed upload answered with 413", async ({
+  annotate,
+}) => {
+  const length = 4096;
+  let upstreamBytes = 0;
+  const { traffic, upload } = await pressureRig((req, res) => {
+    req.on("data", (chunk: Buffer) => (upstreamBytes += chunk.length));
+    req.on("end", () =>
+      res.writeHead(413, { "content-length": 5 }).end("early"),
+    );
+  });
+  const { atFinish } = await upload(length, length);
+  assert.equal(upstreamBytes, length, "the origin received the complete body");
+  assert.equal(
+    atFinish.bodyRead,
+    length,
+    "the complete body crossed raw ingress",
+  );
+  assert.throws(() => assertPartialUpload(atFinish), {
+    code: "ERR_ASSERTION",
+    message: "the declared upload was incomplete at 413",
+  });
+  await annotate(
+    JSON.stringify({ ...atFinish, upstreamBytes }),
+    "complete upload rejected by partial oracle",
+  );
   traffic.beginClose();
   await traffic.drain(0);
 });
@@ -160,6 +348,8 @@ async function observedHarness(options: {
   recorded?: (record: Observation) => void;
   /** Each request the inner server reads, before the relay forwards it. */
   inner?: (req: http.IncomingMessage) => void;
+  /** Keep the actual inbound socket's read counter visible to the oracle. */
+  handoff?: boolean;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "observed-traffic-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -219,7 +409,11 @@ async function observedHarness(options: {
   inner.on("upgrade", (req, socket: net.Socket, head: Buffer) =>
     observed.upgrade(req, socket, head, "claude.ai"),
   );
-  const innerPort = await listen(inner);
+  const innerPort = await listen(
+    options.handoff
+      ? net.createServer((socket) => inner.emit("connection", socket))
+      : inner,
+  );
   const recordFor = async (path: string) => {
     const deadline = Date.now() + 5000;
     for (;;) {
@@ -330,6 +524,8 @@ test("F007: an early answer during a backed-up upload records no more request by
         () => res.writeHead(413, { "content-length": 5 }).end("early"),
         50,
       ),
+    // A Bun listening http.Server reports zero on its request socket.
+    handoff: true,
     inner: (req) => (inbound = req.socket),
     recorded: () => (readAtRecord = inbound?.bytesRead),
   });

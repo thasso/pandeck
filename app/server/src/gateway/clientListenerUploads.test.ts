@@ -458,6 +458,7 @@ test.each([
     const meta = entry(STAGE, "chart.png", source);
     const proposal = await prepare(connection, [meta]);
     const probe = armProbe();
+    void source.buffer;
     const baseline = await settledArrayBuffers();
 
     const uploadId = await openUpload(connection, [meta]);
@@ -550,6 +551,7 @@ test("W1 permit test (b): an early 200 holds the permit until the execution and 
   const meta = entry(STAGE, "chart.png", bytes);
   const proposal = await prepare(owner, [meta]);
   const probe = armProbe();
+  void bytes.buffer;
   const baseline = await settledArrayBuffers();
 
   const uploadId = await openUpload(owner, [meta]);
@@ -603,6 +605,8 @@ test("W1 permit test (d): a paused peer gets one POST, item 2 never starts, and 
   ];
   const proposal = await prepare(owner, metas);
   const probe = armProbe();
+  void one.buffer;
+  void two.buffer;
   const baseline = await settledArrayBuffers();
 
   const uploadId = await openUpload(owner, metas);

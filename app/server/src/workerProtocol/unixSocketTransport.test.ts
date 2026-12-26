@@ -249,13 +249,14 @@ test("a stale listing cannot publish below a live higher generation or touch the
   await leaveStaleUnixSocket(path);
   const claim = fileClaim(path);
   const module = new URL("./unixSocketTransport.ts", import.meta.url).href;
-  // Confine the one-shot stale directory read and builtin-export sync to a
-  // child. No parent/global mock, production seam, or fake kernel reservation.
+  // Confine the one-shot stale directory read to a child. No parent/global
+  // mock, production seam, or fake kernel reservation.
   const child = spawn(
     process.execPath,
     [
-      "--import",
-      "tsx",
+      ...(process.versions.bun
+        ? ["--no-env-file", "--no-install"]
+        : ["--import", "tsx"]),
       "--input-type=module",
       "-e",
       `
@@ -263,7 +264,6 @@ test("a stale listing cannot publish below a live higher generation or touch the
     import net from 'node:net';
     import { join } from 'node:path';
     import { syncBuiltinESMExports } from 'node:module';
-    import { listenUnixSocket } from ${JSON.stringify(module)};
     const [path, dir, identity] = process.argv.slice(1);
     const platform = Object.getOwnPropertyDescriptor(process, 'platform');
     const originalScan = fs.readdirSync;
@@ -290,15 +290,24 @@ test("a stale listing cannot publish below a live higher generation or touch the
       }
       const before = fs.lstatSync(path, {bigint: true});
       let injected = false;
-      fs.readdirSync = (target, ...options) => {
+      const scan = (target, ...options) => {
         if (target === dir && !injected) {
           injected = true;
           return ['claim.5'];
         }
         return Reflect.apply(originalScan, fs, [target, ...options]);
       };
-      syncBuiltinESMExports();
-      // Import/tsx initialization happened on the real platform already.
+      if (process.versions.bun) {
+        // Bun's syncBuiltinESMExports doesn't update the named binding.
+        const builtin = await import('node:fs');
+        const { mock } = await import('bun:test');
+        mock.module('node:fs', () => ({ ...builtin, readdirSync: scan }));
+      } else {
+        fs.readdirSync = scan;
+        syncBuiltinESMExports();
+      }
+      const { listenUnixSocket } = await import(${JSON.stringify(module)});
+      // Import/loader initialization happened on the real platform already.
       Object.defineProperty(process, 'platform', {value: 'darwin'});
       let error = '';
       try { unexpected = await listenUnixSocket(path, () => {}); }
@@ -308,8 +317,10 @@ test("a stale listing cannot publish below a live higher generation or touch the
         sameControl: before.dev === after.dev && before.ino === after.ino,
         names: originalScan(dir).sort()}) + '\\n');
     } finally {
-      fs.readdirSync = originalScan;
-      syncBuiltinESMExports();
+      if (!process.versions.bun) {
+        fs.readdirSync = originalScan;
+        syncBuiltinESMExports();
+      }
       Object.defineProperty(process, 'platform', platform);
       await unexpected?.close();
       for (const server of held) await new Promise(resolve => server.close(resolve));

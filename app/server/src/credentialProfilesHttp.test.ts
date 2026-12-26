@@ -27,6 +27,7 @@ import {
   WorkerMethodError,
 } from "./workerProtocol/connection.ts";
 import { socketEndpoint } from "./workerProtocol/unixSocketTransport.ts";
+import { serverSourceArgs, serverSourceEnv } from "./test/serverSourceChild.ts";
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, "127.0.0.1");
@@ -80,12 +81,12 @@ test("HTTP endpoint accounts CRUD, metadata, Test and origin edit persist separa
   try {
     child = spawn(
       process.execPath,
-      ["--import", "tsx", resolve("src/index.ts")],
+      serverSourceArgs("tsx", resolve("src/index.ts")),
       {
         cwd: resolve("."),
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
+        env: serverSourceEnv({
           PATH: process.env.PATH,
           HOME: home,
           LANG: "C.UTF-8",
@@ -98,7 +99,7 @@ test("HTTP endpoint accounts CRUD, metadata, Test and origin edit persist separa
           ASSISTANT_PORT: String(port),
           ASSISTANT_BACKGROUND_FETCH: "0",
           ASSISTANT_BACKGROUND_PR_SYNC: "0",
-        },
+        }),
       },
     );
     const ready = new Promise<void>((done, reject) => {
@@ -262,12 +263,12 @@ async function startClientProfileApp(tmp: string, token: string) {
   await new Promise<void>((done) => reservation.close(() => done()));
   const child = spawn(
     process.execPath,
-    ["--import", "tsx", resolve("src/index.ts")],
+    serverSourceArgs("tsx", resolve("src/index.ts")),
     {
       cwd: resolve("."),
       detached: true,
       stdio: "ignore",
-      env: {
+      env: serverSourceEnv({
         PATH: process.env.PATH,
         HOME: home,
         DATA_DIR: data,
@@ -281,7 +282,7 @@ async function startClientProfileApp(tmp: string, token: string) {
         ASSISTANT_GATEWAY_RELAY: `${join(tmp, "relay")},1`,
         ASSISTANT_BACKGROUND_FETCH: "0",
         ASSISTANT_BACKGROUND_PR_SYNC: "0",
-      },
+      }),
     },
   );
   return { child, port };
@@ -836,12 +837,12 @@ test("HTTP Clear the unfinished login: POST only, ok with the gateway off, refus
     // No ASSISTANT_GATEWAY: the switch stays off, so no gateway starts.
     child = spawn(
       process.execPath,
-      ["--import", "tsx", resolve("src/index.ts")],
+      serverSourceArgs("tsx", resolve("src/index.ts")),
       {
         cwd: resolve("."),
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
+        env: serverSourceEnv({
           PATH: process.env.PATH,
           ...isolated,
           PI_OFFLINE: "1",
@@ -854,7 +855,7 @@ test("HTTP Clear the unfinished login: POST only, ok with the gateway off, refus
           ASSISTANT_PORT: String(port),
           ASSISTANT_BACKGROUND_FETCH: "0",
           ASSISTANT_BACKGROUND_PR_SYNC: "0",
-        },
+        }),
       },
     );
     await new Promise<void>((done, reject) => {

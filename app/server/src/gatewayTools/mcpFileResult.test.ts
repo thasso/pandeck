@@ -23,6 +23,7 @@ import {
   writeSplicedFile,
   type Classified,
   type InlineLimits,
+  type SplicedBody,
 } from "./mcpFileResult.ts";
 import { createOutputHold, type WriterEvent } from "./fileBodyWriter.ts";
 import { retentionControl, settleGc } from "../test/forcedGc.ts";
@@ -520,6 +521,7 @@ function startWriter(
   res: FakeResponse,
   bytes: Uint8Array,
   signal = new AbortController().signal,
+  retainBody?: (body: SplicedBody) => void,
 ) {
   const events: WriterEvent[] = [];
   const hold = createOutputHold(res);
@@ -527,11 +529,17 @@ function startWriter(
   hold.onSettled(() => (released += 1));
   const exited = hold.writerStarted();
   let done = false;
-  const writing = writeSplicedFile(
-    res,
-    { status: 200, prefix: '{"a":"', suffix: '"}', bytes },
-    { signal, probe: (event) => events.push(event) },
-  ).finally(() => {
+  const body: SplicedBody = {
+    status: 200,
+    prefix: '{"a":"',
+    suffix: '"}',
+    bytes,
+  };
+  retainBody?.(body);
+  const writing = writeSplicedFile(res, body, {
+    signal,
+    probe: (event) => events.push(event),
+  }).finally(() => {
     exited();
     done = true;
   });
@@ -683,23 +691,32 @@ const EXITS: Exit[] = [
 ];
 
 /** The writer's bytes, made here so the test itself holds no reference. */
-function startOwned(res: FakeResponse, signal: AbortSignal, retain: boolean) {
+function startOwned(
+  res: FakeResponse,
+  signal: AbortSignal,
+  retain: boolean,
+  retainBody?: (body: SplicedBody) => void,
+) {
   const bytes = new Uint8Array(7 * MiB).fill(7);
   const view = retain ? bytes.subarray(7, 8) : undefined;
   return {
-    run: startWriter(res, bytes, signal),
+    run: startWriter(res, bytes, signal, retainBody),
     target: new WeakRef(bytes.buffer),
     view,
   };
 }
 
 /** Ends the writer by `exit`, then emits `close` as the socket would. */
-async function exitBy(exit: Exit, retain: boolean) {
+async function exitBy(
+  exit: Exit,
+  retain: boolean,
+  retainBody?: (body: SplicedBody) => void,
+) {
   const res = new FakeResponse();
   const controller = new AbortController();
   if (exit === "timer") vi.useFakeTimers();
   res.blocked = exit !== "finish";
-  const owned = startOwned(res, controller.signal, retain);
+  const owned = startOwned(res, controller.signal, retain, retainBody);
   const { run } = owned;
   if (exit === "timer") await vi.advanceTimersByTimeAsync(0);
   else await tick();
@@ -736,16 +753,38 @@ async function collected(target: WeakRef<ArrayBufferLike>): Promise<boolean> {
   return false;
 }
 
+async function assertCollected(
+  target: WeakRef<ArrayBufferLike>,
+): Promise<void> {
+  assert.equal(await collected(target), true, "the bytes were kept");
+}
+
 test("the retention control: a retained view stays visible to the oracle, a dropped one clears", async () => {
   const control = await retentionControl();
   assert.ok(control.retainedVisible, JSON.stringify(control));
   assert.ok(control.clearedAfterDrop, JSON.stringify(control));
+
+  // Simulate a leak of the writer's actual body, not a separate allocation.
+  const retained: { body?: SplicedBody } = {};
+  const { run, target } = await exitBy("finish", false, (body) => {
+    retained.body = body;
+  });
+  assert.ok(run.done());
+  assert.ok(run.events.includes("exited"));
+  await assert.rejects(assertCollected(target), {
+    code: "ERR_ASSERTION",
+    actual: false,
+    expected: true,
+    message: /^the bytes were kept/,
+  });
+  assert.ok(retained.body);
+  assert.equal(target.deref(), retained.body.bytes.buffer);
 });
 
 for (const exit of EXITS)
   test(`exit by ${exit}: the hold settles once after close, and then the bytes are collectable (Y1); a retained view keeps them`, async () => {
     const free = await exitBy(exit, false);
-    assert.equal(await collected(free.target), true, "the bytes were kept");
+    await assertCollected(free.target);
     const kept = await exitBy(exit, true);
     assert.equal(
       await collected(kept.target),

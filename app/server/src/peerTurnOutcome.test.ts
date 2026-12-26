@@ -12,6 +12,7 @@ import { installDeliveryTestScheduler } from "./test/deliveryScheduler.ts";
 import { setDeliveryWake } from "./deliveryWake.ts";
 import type { RuntimePromptDriver } from "./session/runtimePrompt.ts";
 import { spawnSync } from "node:child_process";
+import { serverSourceArgs, serverSourceEnv } from "./test/serverSourceChild.ts";
 import {
   mkdirSync,
   mkdtempSync,
@@ -1684,10 +1685,10 @@ closeDb();
 `;
     const child = spawnSync(
       process.execPath,
-      ["--import", tsxLoader, "--input-type=module", "-e", script],
+      serverSourceArgs(tsxLoader, "--input-type=module", "-e", script),
       {
         cwd: env.ASSISTANT_CWD,
-        env,
+        env: serverSourceEnv(env),
         encoding: "utf8",
         timeout: 60_000,
         maxBuffer: 1024 * 1024,
@@ -1965,13 +1966,13 @@ if (mode === "first") {
   function run(root: string, ...args: string[]) {
     return spawnSync(
       process.execPath,
-      ["--import", tsxLoader, "--input-type=module", "-e", script, ...args],
+      serverSourceArgs(tsxLoader, "--input-type=module", "-e", script, ...args),
       {
         cwd: join(root, "cwd"),
         encoding: "utf8",
         timeout: 120_000,
         maxBuffer: 4 * 1024 * 1024,
-        env: {
+        env: serverSourceEnv({
           PATH: process.env.PATH ?? "",
           NODE_ENV: "test",
           PTO_ROOT: root,
@@ -1980,7 +1981,7 @@ if (mode === "first") {
           ASSISTANT_CWD: join(root, "cwd"),
           DATA_DIR: join(root, "data"),
           ASSISTANT_CONFIG: join(root, "app.json"),
-        },
+        }),
       },
     );
   }

@@ -51,12 +51,21 @@ writeFileSync(
 );
 
 /** The project every session runs in, with its own context file. */
-const project = join(tmp, "project");
+const ancestor = join(tmp, "outer");
+const project = join(ancestor, "project");
+// Pi stops looking for ancestor project skills at the nearest .git marker.
+// Seed an outer skill to check that the fixture boundary excludes it.
+const outerSkill = join(ancestor, ".agents", "skills", "ancestor-skill");
+mkdirSync(outerSkill, { recursive: true });
+writeFileSync(
+  join(outerSkill, "SKILL.md"),
+  "---\nname: ancestor-skill\ndescription: Skill outside the fixture project\n---\n# Ancestor\n",
+);
 const contextFile = {
   path: join(project, "AGENTS.md"),
   content: "# Parity project\n\nKeep the fixture stable.\n",
 };
-mkdirSync(project, { recursive: true });
+mkdirSync(join(project, ".git"), { recursive: true });
 writeFileSync(contextFile.path, contextFile.content);
 
 await import("../hub.ts");

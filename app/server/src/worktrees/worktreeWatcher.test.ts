@@ -6,10 +6,16 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, vi } from "vitest";
+import { test, vi, type TestContext } from "vitest";
 import type { ServerMessage } from "@assistant/shared";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 
@@ -27,6 +33,7 @@ const {
   fireTreeRetriesForTests,
   gitDirIgnoreForTests,
   refreshGitStatusesForTests,
+  repoActivityForTests,
   removeWorktreeViewer,
   rescanSessionWorktree,
   setTreeWatchLimitsForTests,
@@ -913,66 +920,92 @@ test("linked-context include tracking is resolved by porcelain", async () => {
   await removeWorktree(record.id, { force: true, deleteBranch: true });
 });
 
+type WatchedWorktree = Awaited<ReturnType<typeof createWorktree>>;
+
+async function withWatchedWorktree(
+  name: string,
+  onTestFinished: TestContext["onTestFinished"],
+  run: (record: WatchedWorktree) => Promise<void>,
+): Promise<void> {
+  const creating = createWorktree({ projectId: "watch-proj", name });
+  let cleaning: Promise<void> | undefined;
+  const cleanup = () =>
+    (cleaning ??= creating.then(
+      async (record) => {
+        try {
+          removeWorktreeViewer(record.id);
+          await unregisterWorktree(record.id);
+        } finally {
+          await removeWorktree(record.id, { force: true, deleteBranch: true });
+        }
+      },
+      () => undefined, // Creation failed before the fixture acquired a record.
+    ));
+  // Also release the fixture if Vitest times out while the body is pending.
+  onTestFinished(cleanup);
+  const record = await creating;
+  try {
+    if (cleaning) return;
+    await registerWorktree(getWorktree(record.id)!);
+    if (!cleaning) await run(record);
+  } finally {
+    await cleanup();
+  }
+}
+
 test(
   "git-state tier detects commits; viewer tier pushes working-tree changes",
   { timeout: 30_000 },
-  async () => {
-    const record = await createWorktree({
-      projectId: "watch-proj",
-      name: "watched",
+  async ({ onTestFinished }) => {
+    await withWatchedWorktree("watched", onTestFinished, async (record) => {
+      const headChanges: Array<{ worktreeId: string; head: string }> = [];
+      onWorktreeGitStateChange((worktreeId, head) =>
+        headChanges.push({ worktreeId, head }),
+      );
+
+      // Viewer tier on (also exercises the refcount path).
+      await addWorktreeViewer(record.id);
+
+      // Working-tree edit → viewer tier pushes changes + status.
+      broadcasts.length = 0;
+      writeFileSync(join(record.path, "edit.txt"), "wip\n");
+      await waitFor(() =>
+        broadcasts.some(
+          (msg) =>
+            msg.type === "worktreeChanges" &&
+            msg.changes.worktreeId === record.id &&
+            msg.changes.files.some((f) => f.path === "edit.txt"),
+        ),
+      );
+      assert.ok(
+        broadcasts.some(
+          (msg) =>
+            msg.type === "worktreeStatus" &&
+            msg.status.worktreeId === record.id &&
+            msg.status.dirty,
+        ),
+      );
+
+      // Commit in the worktree → git-state tier fires the listener with the new head.
+      broadcasts.length = 0;
+      sh(record.path, "add", "-A");
+      sh(record.path, "commit", "-m", "watched commit");
+      const newHead = sh(record.path, "rev-parse", "HEAD").trim();
+      await waitFor(() =>
+        headChanges.some(
+          (change) =>
+            change.worktreeId === record.id && change.head === newHead,
+        ),
+      );
+      await waitFor(() =>
+        broadcasts.some(
+          (msg) =>
+            msg.type === "worktreeStatus" &&
+            msg.status.worktreeId === record.id &&
+            msg.status.ahead === 1,
+        ),
+      );
     });
-    const row = getWorktree(record.id)!;
-    await registerWorktree(row);
-
-    const headChanges: Array<{ worktreeId: string; head: string }> = [];
-    onWorktreeGitStateChange((worktreeId, head) =>
-      headChanges.push({ worktreeId, head }),
-    );
-
-    // Viewer tier on (also exercises the refcount path).
-    await addWorktreeViewer(record.id);
-
-    // Working-tree edit → viewer tier pushes changes + status.
-    broadcasts.length = 0;
-    writeFileSync(join(record.path, "edit.txt"), "wip\n");
-    await waitFor(() =>
-      broadcasts.some(
-        (msg) =>
-          msg.type === "worktreeChanges" &&
-          msg.changes.worktreeId === record.id &&
-          msg.changes.files.some((f) => f.path === "edit.txt"),
-      ),
-    );
-    assert.ok(
-      broadcasts.some(
-        (msg) =>
-          msg.type === "worktreeStatus" &&
-          msg.status.worktreeId === record.id &&
-          msg.status.dirty,
-      ),
-    );
-
-    // Commit in the worktree → git-state tier fires the listener with the new head.
-    broadcasts.length = 0;
-    sh(record.path, "add", "-A");
-    sh(record.path, "commit", "-m", "watched commit");
-    const newHead = sh(record.path, "rev-parse", "HEAD").trim();
-    await waitFor(() =>
-      headChanges.some(
-        (change) => change.worktreeId === record.id && change.head === newHead,
-      ),
-    );
-    await waitFor(() =>
-      broadcasts.some(
-        (msg) =>
-          msg.type === "worktreeStatus" &&
-          msg.status.worktreeId === record.id &&
-          msg.status.ahead === 1,
-      ),
-    );
-
-    await unregisterWorktree(record.id);
-    await removeWorktree(record.id, { force: true, deleteBranch: true });
   },
 );
 
@@ -1117,67 +1150,101 @@ function subscribesOf(
     .map((call) => (call[2] ?? {}) as { ignore?: string[] });
 }
 
+async function assertTreeWatchLingerAtCap(): Promise<void> {
+  const previous = setTreeWatchLimitsForTests({
+    lingerMs: 60_000,
+    maxWatches: 2,
+  });
+  const records = [];
+  for (const name of ["cap-a", "cap-b", "cap-c"])
+    records.push(await createWorktree({ projectId: "watch-proj", name }));
+  const [a, b, c] = records.map((record) => record.id) as [
+    string,
+    string,
+    string,
+  ];
+  const subscribe = vi.spyOn(parcelWatcher, "subscribe");
+  try {
+    await addWorktreeViewer(a);
+    removeWorktreeViewer(a);
+    assert.equal(await treeWatchLiveForTests(a), true, "a lingers");
+    await addWorktreeViewer(a);
+    assert.equal(
+      subscribesOf(subscribe, records[0]!.path).length,
+      1,
+      "coming back within the linger costs no second crawl",
+    );
+
+    await addWorktreeViewer(b);
+    await addWorktreeViewer(c);
+    assert.equal(
+      await treeWatchLiveForTests(a),
+      false,
+      "the least recently viewed tree yields its slot",
+    );
+    assert.equal(worktreeViewerRefs(a), 1, "and keeps its viewer");
+    assert.equal(await treeWatchLiveForTests(b), true);
+    assert.equal(await treeWatchLiveForTests(c), true);
+
+    // An idle tree ranks below every viewed one: a takes its slot back and
+    // c, with no slot to linger in, is dropped at once.
+    removeWorktreeViewer(c);
+    // c's slot frees once its release completes.
+    await waitForAsync(() => treeWatchLiveForTests(a));
+    assert.equal(await treeWatchLiveForTests(c), false);
+
+    removeWorktreeViewer(b);
+    assert.equal(await treeWatchLiveForTests(b), true, "b lingers");
+    endTreeLingersForTests();
+    assert.equal(
+      await treeWatchLiveForTests(b),
+      false,
+      "the linger ends the watch",
+    );
+    removeWorktreeViewer(a);
+  } finally {
+    subscribe.mockRestore();
+    setTreeWatchLimitsForTests(previous);
+    for (const id of [a, b, c])
+      await removeWorktree(id, { force: true, deleteBranch: true });
+  }
+}
+
 test(
   "tree watches linger past their last viewer under a hard cap",
   { timeout: 30_000 },
-  async () => {
-    const previous = setTreeWatchLimitsForTests({
-      lingerMs: 60_000,
-      maxWatches: 2,
-    });
-    const records = [];
-    for (const name of ["cap-a", "cap-b", "cap-c"])
-      records.push(await createWorktree({ projectId: "watch-proj", name }));
-    const [a, b, c] = records.map((record) => record.id) as [
-      string,
-      string,
-      string,
-    ];
-    const subscribe = vi.spyOn(parcelWatcher, "subscribe");
-    try {
-      await addWorktreeViewer(a);
-      removeWorktreeViewer(a);
-      assert.equal(await treeWatchLiveForTests(a), true, "a lingers");
-      await addWorktreeViewer(a);
-      assert.equal(
-        subscribesOf(subscribe, records[0]!.path).length,
-        1,
-        "coming back within the linger costs no second crawl",
-      );
+  assertTreeWatchLingerAtCap,
+);
 
-      await addWorktreeViewer(b);
-      await addWorktreeViewer(c);
-      assert.equal(
-        await treeWatchLiveForTests(a),
-        false,
-        "the least recently viewed tree yields its slot",
-      );
-      assert.equal(worktreeViewerRefs(a), 1, "and keeps its viewer");
-      assert.equal(await treeWatchLiveForTests(b), true);
-      assert.equal(await treeWatchLiveForTests(c), true);
+test(
+  "a failed watcher predecessor leaves no viewer competing with a capped linger",
+  { timeout: 30_000 },
+  async ({ onTestFinished }) => {
+    const failure = new Error("failed after acquiring a live viewer");
+    let predecessor: WatchedWorktree | undefined;
+    await assert.rejects(
+      withWatchedWorktree(
+        "failed-predecessor",
+        onTestFinished,
+        async (record) => {
+          predecessor = record;
+          await addWorktreeViewer(record.id);
+          assert.equal(worktreeViewerRefs(record.id), 1);
+          assert.equal(await treeWatchLiveForTests(record.id), true);
+          throw failure;
+        },
+      ),
+      (error) => error === failure,
+    );
 
-      // An idle tree ranks below every viewed one: a takes its slot back and
-      // c, with no slot to linger in, is dropped at once.
-      removeWorktreeViewer(c);
-      // c's slot frees once its release completes.
-      await waitForAsync(() => treeWatchLiveForTests(a));
-      assert.equal(await treeWatchLiveForTests(c), false);
-
-      removeWorktreeViewer(b);
-      assert.equal(await treeWatchLiveForTests(b), true, "b lingers");
-      endTreeLingersForTests();
-      assert.equal(
-        await treeWatchLiveForTests(b),
-        false,
-        "the linger ends the watch",
-      );
-      removeWorktreeViewer(a);
-    } finally {
-      subscribe.mockRestore();
-      setTreeWatchLimitsForTests(previous);
-      for (const id of [a, b, c])
-        await removeWorktree(id, { force: true, deleteBranch: true });
-    }
+    // Run the same capacity and linger assertions before the test's safety
+    // hook. An inherited viewer outranks b as soon as b drops its last viewer.
+    await assertTreeWatchLingerAtCap();
+    assert.ok(predecessor);
+    assert.equal(worktreeViewerRefs(predecessor.id), 0);
+    assert.equal(repoActivityForTests(predecessor.id), undefined);
+    assert.equal(getWorktree(predecessor.id)?.status, "removed");
+    assert.equal(existsSync(predecessor.path), false);
   },
 );
 
