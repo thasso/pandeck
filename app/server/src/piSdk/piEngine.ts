@@ -39,6 +39,7 @@ import type {
 } from "../harness.ts";
 import type { ToolSessionManager } from "../mcp/tool.ts";
 import type { IntegrationToolGates } from "../tools/toolPolicy.ts";
+import type { PiBoundedCompactionState } from "./boundedCompaction.ts";
 import type { PiCompactionPreconditions } from "./compactionPreconditions.ts";
 import { compactionWindowFor } from "./compactionWindow.ts";
 import { modelRegistry, type PiModel } from "./models.ts";
@@ -172,12 +173,19 @@ export interface PiEngineHandle {
    */
   setIntegrationGates(gates: IntegrationToolGates): Promise<void>;
   /**
-   * Publish a staged engine's tools under `mode` and `integrationGates`, after
-   * its swap is admitted.
+   * Set the output cap of the engine's compaction summaries
+   * (`boundedCompaction.ts`), read at its next compaction. The server sends
+   * every change of the setting.
+   */
+  setCompactionSummaryTokenCap(tokens: number): Promise<void>;
+  /**
+   * Publish a staged engine's tools under `mode` and `integrationGates`, and
+   * its summary cap, after its swap is admitted.
    */
   commitStaged(options: {
     mode: SessionMode;
     integrationGates: IntegrationToolGates;
+    compactionSummaryTokenCap: number;
   }): Promise<void>;
   /**
    * Note that one of the session's routed app tools is about to execute, from
@@ -296,6 +304,7 @@ export function localPiEngine(
   session: AgentSession,
   tools?: PiEngineTools,
   compactionPreconditions?: PiCompactionPreconditions,
+  boundedCompaction?: PiBoundedCompactionState,
 ): PiEngineHandle {
   const listeners: Array<(event: AgentSessionEvent) => void> = [];
   let retrySettingsBeforeSuppression:
@@ -345,6 +354,25 @@ export function localPiEngine(
         return event.willRetry && retrySettingsBeforeSuppression
           ? { ...event, willRetry: false }
           : event;
+      }
+      case "compaction_end": {
+        // A failed bounded summary cancels, which pi reports as aborted with
+        // no reason: report it the way pi reports its own failures. A manual
+        // compaction's reason is cleared by `compact()`, which rethrows it.
+        const failure = boundedCompaction?.failure;
+        if (!event.aborted || failure === undefined) return event;
+        if (event.reason !== "manual") boundedCompaction!.failure = undefined;
+        const prefix =
+          event.reason === "manual"
+            ? "Compaction failed"
+            : event.reason === "overflow"
+              ? "Context overflow recovery failed"
+              : "Auto-compaction failed";
+        return {
+          ...event,
+          aborted: false,
+          errorMessage: `${prefix}: ${failure}`,
+        };
       }
       default:
         return event;
@@ -498,6 +526,12 @@ export function localPiEngine(
           result: await session.compact(instructions),
         };
       } catch (err) {
+        const failure = boundedCompaction?.failure;
+        if (failure !== undefined) {
+          // The bounded summary cancelled: its reason, not pi's "Compaction cancelled".
+          boundedCompaction!.failure = undefined;
+          throw new Error(failure);
+        }
         if (!compactionPreconditions || compactionPreconditions.passed)
           throw err;
         return {
@@ -558,7 +592,12 @@ export function localPiEngine(
     async setIntegrationGates(gates) {
       tools?.activation.setIntegrationGates(gates);
     },
-    async commitStaged({ mode, integrationGates }) {
+    async setCompactionSummaryTokenCap(tokens) {
+      if (boundedCompaction) boundedCompaction.tokenCap = tokens;
+    },
+    async commitStaged({ mode, integrationGates, compactionSummaryTokenCap }) {
+      if (boundedCompaction)
+        boundedCompaction.tokenCap = compactionSummaryTokenCap;
       if (!tools) return;
       tools.mode.current = mode;
       tools.activation.register();

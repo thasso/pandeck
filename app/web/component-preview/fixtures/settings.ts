@@ -67,7 +67,12 @@ const agent = {
   credentialProfileId: "claude-default",
 };
 export const settingsFixture: AppSettings = {
-  models: { hidden: [], order: [], compactionWindows: {} },
+  models: {
+    hidden: [],
+    order: [],
+    compactionWindows: {},
+    compactionSummaryTokenCap: 32_000,
+  },
   permanentAssistant: {
     ...agent,
     name: "Personal Assistant",

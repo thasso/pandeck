@@ -252,9 +252,50 @@ range:
   writes the window for the new model.
 - `compaction.enabled: false` is never changed. The harness reports `disabled`
   and applies nothing.
-- **Summary cost:** pi also sizes its compaction summaries from the reserve. A
-  lower window means a larger reserve and longer, costlier summaries. The window
-  editor says so, in the inspector and in Settings.
+- **Summary cost:** a lower window compacts more often, and each compaction is
+  one more summary request. The window editor says so, in the inspector and in
+  Settings.
+
+### Summary budget
+
+pi's own summarizer cannot be bounded: since pi 1.4 a summary may use the
+model's whole output limit, and its update prompt keeps everything the previous
+summary said (earendil-works/pi#12242). Summaries grew with every compaction
+until one took longer than the Codex backend's 900-second stream limit; after
+that every compaction failed, and pi retried before each turn
+(earendil-works/pi#12483). Pandeck therefore writes pi's compaction summaries
+itself (`piSdk/boundedCompaction.ts`), from the hidden `bounded-compaction`
+extension's `session_before_compact` answer:
+
+- **Same compaction, other summary.** pi's preparation decides what is
+  summarized and kept (`keepRecentTokens`, the split turn), and the summary
+  keeps pi's structured format and split-turn layout.
+- **Merge, not append.** An update rewrites the previous summary into one merged
+  summary: duplicates merged, finished items one line each, superseded ones
+  dropped. The prompt asks for about a quarter of the cap.
+- **Hard cap.** Each request sets `maxTokens` to
+  `models.compactionSummaryTokenCap` (Settings → Models, default 32,000,
+  4,096–128,000), reasoning included. A summary that stops at the cap is never
+  saved. At about 50 output tokens a second the default keeps one request well
+  under the 900-second limit.
+- **The session's effort.** The request reasons at the session's thinking level,
+  as pi's own summaries do, through the session's own model runtime and request
+  auth.
+- **File lists.** The previous summary's `<read-files>`/`<modified-files>`
+  blocks are removed before it is sent and appended again after the new summary.
+  pi does not read `details` of a compaction an extension wrote (`fromHook`), so
+  the extension merges that entry's lists itself.
+- **Failure.** A failed summary cancels: pi would otherwise run its own,
+  unbounded one. The engine reports the reason as pi reports its own failures:
+  `compaction_end` carries "Auto-compaction failed: …" or "Context overflow
+  recovery failed: …", and `/compact` rejects with it.
+- **Pause.** After two failed threshold compactions in a row, threshold
+  compaction pauses until the next prompt (pi's `input`) or a success.
+  `/compact` and overflow recovery always run.
+- **Live cap.** The open spec carries the cap (`compactionSummaryTokenCap`), and
+  `piStore` sends every change of the Models section to each live engine
+  (`setCompactionSummaryTokenCap`), with the same open-to-live catch-up as the
+  integration gates. A staged account reopen gets it on commit.
 
 ## Inspector
 

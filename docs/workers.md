@@ -790,7 +790,9 @@ it.
   - Spec fields: `start` (prompt conditions, skill names and agent definition: a
     reopen's stored records, a new session's or fork's computed ones), `persona`
     (the persona's prompt and tool policy), `compactionWindow` (a reopen's
-    stored window) and `integrationGates` (the gates at resolution, read last).
+    stored window), `compactionSummaryTokenCap` (the Models setting,
+    `docs/compaction-window.md` "Summary budget") and `integrationGates` (the
+    gates at resolution, read last).
   - Freeze after open. A new session or fork freezes exactly its spec's `start`
     under the id the open minted, after a successful open and before `track`. A
     refused open or a failed freeze is undone (`discardRefused`): the id's tool
@@ -812,6 +814,9 @@ it.
     live. A failed catch-up evicts the session and rethrows. A staged
     replacement is sent nothing; its `commitStaged` carries the gates and mode
     read in the commit's own span.
+  - The compaction summary cap travels the same way: `piStore` sends
+    `setCompactionSummaryTokenCap(current)` on every Models settings write, the
+    same catch-up compares the spec's cap, and `commitStaged` carries it.
   - Mirrored tools. pi's `state` item carries the activation's tool state as
     JSON (native-loaded, used, usable and active names, load events, whether
     `find_tools` is present); the definition sizes cross once, in the open's

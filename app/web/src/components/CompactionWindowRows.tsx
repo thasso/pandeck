@@ -245,8 +245,8 @@ function DetailRow({
 }
 
 /**
- * pi sizes its compaction summaries from the reserve a window leaves, so a
- * lower window costs more per compaction; shown where the window is picked.
+ * A lower pi window compacts more often, and each compaction is a summary
+ * request; shown where the window is picked.
  */
 export function CompactionSummaryCostHint({
   harness,
@@ -259,8 +259,8 @@ export function CompactionSummaryCostHint({
     return null;
   return (
     <p className="text-xs text-muted-foreground">
-      A lower window leaves pi a larger reserve, which also sizes its compaction
-      summaries: each compaction writes a longer summary and costs more.
+      A lower window makes pi compact more often, and each compaction writes a
+      summary. Settings → Models caps how long one summary may be.
     </p>
   );
 }

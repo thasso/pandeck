@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS } from "@assistant/shared";
 import { afterEach, expect, it } from "vitest";
 import { writeAppShellCacheRecord } from "../lib/appShellCacheStore.ts";
 import { createInitialState } from "./useAssistant.ts";
@@ -27,5 +28,6 @@ it("a cache from before model compaction windows hydrates them empty", () => {
     hidden: ["p:x"],
     order: ["p:y"],
     compactionWindows: {},
+    compactionSummaryTokenCap: PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS.default,
   });
 });

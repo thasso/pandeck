@@ -58,6 +58,7 @@ import {
   isSafeEntryName,
   normalizeBackgroundWorkSettings,
   SESSION_HANDOFF_TOKEN_CAP_LIMITS,
+  PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS,
 } from "@assistant/shared";
 import {
   OPENAI_RESET_AUTO_REDEEM_LEAD_HOURS,
@@ -100,6 +101,7 @@ const DEFAULT_MODEL_SETTINGS: ModelSettings = {
   hidden: [],
   order: [],
   compactionWindows: {},
+  compactionSummaryTokenCap: PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS.default,
 };
 
 /**
@@ -109,7 +111,21 @@ const DEFAULT_MODEL_SETTINGS: ModelSettings = {
 function mergedModelSettings(
   ...layers: (Partial<ModelSettings> | undefined)[]
 ): ModelSettings {
-  return Object.assign({}, DEFAULT_MODEL_SETTINGS, ...layers) as ModelSettings;
+  const merged = Object.assign(
+    {},
+    DEFAULT_MODEL_SETTINGS,
+    ...layers,
+  ) as ModelSettings;
+  const { min, max } = PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS;
+  return {
+    ...merged,
+    compactionSummaryTokenCap: clampInt(
+      merged.compactionSummaryTokenCap,
+      min,
+      max,
+      PI_COMPACTION_SUMMARY_TOKEN_CAP_LIMITS.default,
+    ),
+  };
 }
 
 function normalizeAccountRoutingSettings(

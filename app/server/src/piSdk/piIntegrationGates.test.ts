@@ -62,7 +62,7 @@ const {
 } = await import("./piEngine.ts");
 const { answerNextInProcessWorkerCallForTests } =
   await import("../workers/inProcessWorker.ts");
-const { decodeEngineOpen, ENGINE_METHODS } =
+const { decodeEngineCommand, decodeEngineOpen, ENGINE_METHODS } =
   await import("../workerProtocol/engineMethods.ts");
 type PiEngineHandle = import("./piEngine.ts").PiEngineHandle;
 type PiEngineOpenSpec = import("./piEngineHost.ts").PiEngineOpenSpec;
@@ -281,6 +281,66 @@ test("a flip that lands while a new, forked or reopened session is opening is ca
     );
     await load(live.engine);
     assert.equal(active(live.engine), true, `${label}: find_tools loads it`);
+  }
+});
+
+test("a summary cap saved while the open's catch-up awaits its gate command is the cap the engine keeps", async () => {
+  const original = getSettings().models.compactionSummaryTokenCap;
+  const saveCap = (compactionSummaryTokenCap: number) =>
+    saveSettings({
+      models: { ...getSettings().models, compactionSummaryTokenCap },
+    });
+  // Every cap the Worker receives, in order; the gate command saves the
+  // newer cap, then lets the Worker take time over the gates.
+  const caps: unknown[] = [];
+  let holdGates: (() => Promise<void>) | undefined;
+  let stopped = false;
+  let unrecord: (() => void) | undefined;
+  const record = (): void => {
+    unrecord = answerNextInProcessWorkerCallForTests(
+      ENGINE_METHODS.command,
+      async (payload, signal, real) => {
+        if (!stopped) record();
+        const { command, args } = decodeEngineCommand(payload);
+        if (command === "setCompactionSummaryTokenCap")
+          caps.push((args as unknown[])[0]);
+        const hold = command === "setIntegrationGates" ? holdGates : undefined;
+        holdGates = undefined;
+        if (hold) await hold();
+        return real(payload, signal);
+      },
+    );
+  };
+  try {
+    setGithub(false);
+    await saveCap(20_000);
+    answerNextInProcessWorkerCallForTests(
+      ENGINE_METHODS.open,
+      async (payload, signal, real) => {
+        const answer = await real(payload, signal);
+        // Nothing is live yet: both reach the session only by catch-up.
+        setGithub(true);
+        await saveCap(16_000);
+        record();
+        return answer;
+      },
+    );
+    holdGates = async () => {
+      await saveCap(12_000);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    const live = await piStore.acquireNew("assistant", await chosen(), "off", {
+      cwd: tmp,
+      credentialProfileId: "openai-compatible",
+    });
+    lives.push(live);
+    await vi.waitFor(() => assert.ok(caps.includes(12_000)));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(caps, [16_000, 12_000]);
+  } finally {
+    stopped = true;
+    unrecord?.();
+    await saveCap(original);
   }
 });
 

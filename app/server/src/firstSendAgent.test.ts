@@ -704,6 +704,7 @@ test.each(["claude-sdk", "pi"] as const)(
         hidden: [],
         order: [],
         compactionWindows: { [`${provider}:${modelId}`]: 150_000 },
+        compactionSummaryTokenCap: 32_000,
       },
     });
     const liveSpy = vi.spyOn(hub, "getLiveById").mockImplementation(
@@ -754,7 +755,12 @@ test.each(["claude-sdk", "pi"] as const)(
     } finally {
       liveSpy.mockRestore();
       updateSettings({
-        models: { hidden: [], order: [], compactionWindows: {} },
+        models: {
+          hidden: [],
+          order: [],
+          compactionWindows: {},
+          compactionSummaryTokenCap: 32_000,
+        },
       });
     }
   },

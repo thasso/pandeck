@@ -168,6 +168,7 @@ export const ModelsHidden: Story = {
         hidden: ["openai-codex:gpt-5.4"],
         order: [],
         compactionWindows: { "claude-sdk:opus": 400_000 },
+        compactionSummaryTokenCap: 32_000,
       },
     },
   },

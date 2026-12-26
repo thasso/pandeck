@@ -301,6 +301,8 @@ export function hostPiEngine(
           args[0] as number | null,
           args[1] as string,
         );
+      case "setCompactionSummaryTokenCap":
+        return local.setCompactionSummaryTokenCap(args[0] as number);
       case "setIntegrationGates":
         return local.setIntegrationGates(
           args[0] as Parameters<PiEngineHandle["setIntegrationGates"]>[0],

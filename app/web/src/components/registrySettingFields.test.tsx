@@ -65,6 +65,8 @@ test("voice settings are claimed by their dedicated UI", () => {
     (d) => !CLAIMED_SETTING_PATHS.has(d.path),
   ).map((d) => d.path);
   expect(unclaimed).toEqual([
+    // Rendered from the registry below the compaction window rows.
+    "models.compactionSummaryTokenCap",
     "accountRouting.openAiResetAutoRedeemHours",
     "accountRouting.usageRefreshAfterRunMinutes",
     "sessionSwitching.handoffTokenCap",
