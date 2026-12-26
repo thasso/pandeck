@@ -469,17 +469,17 @@ overrides it. The seam:
   it is named here because it predates it.
 - **Provider retries and automatic compaction are session state**, not
   announcements to whoever happens to be viewing. They belong to the session's
-  own surface, and each already has one: a retry is a durable `provider.notice`
-  entry projected into the transcript, and an automatic compaction is the
-  context meter dropping, whenever the CLI reports `post_tokens` — the meter is
-  only corrected where the boundary carries the post-compaction count, and where
-  it does not the next request's own reading corrects it a turn later. Neither
-  raises a `notice` at all, and the broadcast is DROPPED rather than targeted.
-  Targeting could not have resolved them: a claim covers errors only (a warning
-  or an info has no in-place note to live in), so a targeted retry warning would
-  still be toasted, merely with a name in front. The untargeted copy also only
-  ever reached that session's own viewers — the people already looking at the
-  row that says it.
+  own surface, and each already has one: a retry, like a failed automatic pi
+  compaction, is a durable `provider.notice` entry projected into the
+  transcript, and an automatic compaction is the context meter dropping,
+  whenever the CLI reports `post_tokens` — the meter is only corrected where the
+  boundary carries the post-compaction count, and where it does not the next
+  request's own reading corrects it a turn later. Neither raises a `notice` at
+  all, and the broadcast is DROPPED rather than targeted. Targeting could not
+  have resolved them: a claim covers errors only (a warning or an info has no
+  in-place note to live in), so a targeted retry warning would still be toasted,
+  merely with a name in front. The untargeted copy also only ever reached that
+  session's own viewers — the people already looking at the row that says it.
 
 ## Enforcement
 

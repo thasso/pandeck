@@ -495,4 +495,31 @@ describe("model refused on the account", () => {
     assert.ok(h.events.some((event) => event.type === "runCompleted"));
     h.live.dispose();
   });
+
+  test("a failed automatic compaction is a durable compaction-phase provider notice; a manual one keeps its own card", () => {
+    const h = refusalHarness("pi-compaction-failed");
+    const failure =
+      "Auto-compaction failed: Summarization failed: upstream error after headers";
+    for (const reason of ["threshold", "overflow", "manual"])
+      h.emit({
+        type: "compaction_end",
+        reason,
+        aborted: false,
+        willRetry: false,
+        errorMessage: reason === "manual" ? "Compaction failed: x" : failure,
+      });
+    const notices = h.events.filter((event) => event.type === "providerNotice");
+    assert.deepEqual(
+      notices.map((event) =>
+        "message" in event && "phase" in event
+          ? [event.severity, event.message, event.phase]
+          : undefined,
+      ),
+      [
+        ["warning", failure, "compaction"],
+        ["warning", failure, "compaction"],
+      ],
+    );
+    h.live.dispose();
+  });
 });

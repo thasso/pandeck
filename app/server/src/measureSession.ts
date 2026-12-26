@@ -128,7 +128,7 @@ function totalsSection(report: SessionAuditReport): string[] {
     `| tool calls | ${num(t.toolCalls)} |`,
     `| tool results (failed) | ${num(t.toolResults)} (${num(t.failedToolResults)}) |`,
     `| failed/aborted turns | ${num(t.failedRuns)} |`,
-    `| compactions | ${num(t.compactions)} |`,
+    `| compactions (failed) | ${num(t.compactions)} (${num(t.compactionFailures)}) |`,
     `| processed input (billed) | ${num(t.processedInputTokens)} |`,
     `| uncached input | ${num(t.uncachedInputTokens)} |`,
     `| cache read | ${num(t.cacheReadTokens)} |`,
@@ -147,6 +147,11 @@ function totalsSection(report: SessionAuditReport): string[] {
               : ""
           }`
     } |`,
+    ...(t.providerContext?.tokens !== undefined
+      ? [
+          `| provider's last request | ${num(t.providerContext.tokens)}${t.providerContext.window ? ` / ${num(t.providerContext.window)} (${t.providerContext.percent?.toFixed(1)}%)` : ""} |`,
+        ]
+      : []),
     `| elapsed | ${duration(t.elapsedMs)} |`,
     `| generation time | ${t.generationMs === undefined ? "not recorded" : duration(t.generationMs)} |`,
     `| transcript bytes | ${bytes(t.transcriptBytes)} |`,
