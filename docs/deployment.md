@@ -899,6 +899,20 @@ Known production limits behind the exact entries:
   download body to truncate or arrive empty. The second request correctly stays
   undispatched. Ordinary relay traffic serializes model requests, but direct
   pipelined traffic can reach this path.
+- [Task-1721](pa://task/1721), `page-idle-destroy-misses-close-1721` (flaky): on
+  Bun, the real page idle destroy can arrive without a close event, so a stalled
+  reader's transfer permit and address stay held. In strict runs of the AC8
+  idle-cut test, 8 passed and 2 failed; the failing trace showed the socket
+  destroyed but never closed, no release and one address still reserved, while a
+  passing trace released at about 1.5 s. A destroyed socket or an empty queue is
+  not a real close. The user accepted this limitation in Task-1714's second PR;
+  Task-1721 owns the fix, which has not landed. A later failure of the same test
+  without an event trace is consistent with this mechanism but not individually
+  proven. The listing covers only that exact test; it is distinct from
+  transferTiming's F005 finding and [Task-1725](pa://task/1725), neither of
+  which is listed. As a flaky entry it may pass or fail without a comparison
+  breach; a skip, lifecycle, fixture or unknown error, or incomplete accounting
+  still blocks.
 - [Task-1723](pa://task/1723), `vault-peer-before-hello-1723`: an authorized
   edge key can displace the healthy vault link before hello completes. This is
   an availability loss, not credential disclosure or admission of an unpinned

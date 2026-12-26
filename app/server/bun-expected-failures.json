@@ -69,6 +69,11 @@
       "kind": "flaky",
       "task": 1736,
       "text": "git receive-pack --stateless-rpc can apply a whole valid pack once it has read the pack trailer, without stdin EOF: the requester's direct Git 2.54.0 run exited 0 after 22 ms with stdin still open and applied the ref. The edge forwards chunk data with no Git-payload tail hold-back, so once the whole pack is forwarded each D12 cut case races the gateway's cut against Git's apply, and the ref may land. The mechanism predates this branch (base 348a7bcc9) and can occur on Node and Bun; F030 and the branch's fake changes did not introduce it. The user explicitly accepted this behavior with no gateway tail hold-back; Task-1736 corrects the test's no-ref claim. Evidence: this exact test failed at one head and passed in two canonical runs at its parent, whose only change was codexChild.test.ts with no functional path to it."
+    },
+    "page-idle-destroy-misses-close-1721": {
+      "kind": "flaky",
+      "task": 1721,
+      "text": "On Bun, the real page idle destroy can arrive without a close event, so the transfer's permit and address stay held. Strict observations of this exact test were 8 passes and 2 failures: the failing trace had destroyed=true, closed=false, release=0 and one address still reserved, while the passing trace released at about 1.5 s. The user accepted this limitation in Task-1714 PR2's known limitations; Task-1721 owns the fix. The later failure at 687c2277 (0 !== 1, no event trace or test-file line) is consistent with this mechanism but not individually proven to be it. This is distinct from transferTiming's F005 and Task-1725."
     }
   },
   "expected": [
@@ -181,6 +186,11 @@
       "file": "src/gatewayEdgeGithubPush.test.ts",
       "test": "D12: at a real receive-pack, a whole valid pack behind a malformed chunk line (400), with no last chunk before git's FIN (502) or one byte short of its Content-Length (502) applies no ref; the same body whole lands its ref, also with git's FIN right after it (D17)",
       "cause": "gitpush-whole-pack-race-1736"
+    },
+    {
+      "file": "src/gatewayWeb/transferTiming.test.ts",
+      "test": "Task-1714 AC8: a reader stalled past the idle bound is cut, and the address and permit are released once",
+      "cause": "page-idle-destroy-misses-close-1721"
     }
   ]
 }
