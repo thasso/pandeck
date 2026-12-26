@@ -47,6 +47,12 @@ demand. Both are described below. A difference found only under Bun is fixed in
 the bundle or the server and covered by one of them. The whole server suite can
 also be run under Bun by hand (Running the server suite under Bun, below).
 
+The packaged runtime probe includes a synthetic piped child on the existing
+spawn broker. It checks ordered binary exchanges, including 4 MiB plus a
+newline, separate stderr and group cleanup of a SIGTERM-ignoring sibling. With
+the broker disabled, piped launch must refuse while an ordinary command still
+runs locally. This check imports no Antigravity code.
+
 `scripts/build-bun-server-bundle.mjs` owns the target layout. Nix installs pnpm
 dependencies against `pnpm-lock.yaml`, builds the web UI, and invokes that
 builder with Bun 1.4.2, exposed as `.#personal-assistant.bun`. The flake

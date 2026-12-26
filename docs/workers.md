@@ -873,10 +873,12 @@ it.
     uses these same methods on the shared in-process Worker without a lease. Its
     internal composition registers a dispatcher with no default account. Each
     open lends a bound account factory once, on a live connection. Only
-    synthetic tests use this composition; server boot does not load it. It adds
-    no launch path or persisted account or session state. Its private close
-    command waits for native cleanup. The caller still removes the channel if
-    quiet is unconfirmed. Connection loss alone is not a quiet receipt.
+    synthetic tests use this composition; server boot does not load it. The
+    adoption-only broker host runs the native pipes through the existing spawn
+    broker, not a second Worker or a server fork. Its private close command
+    waits for native cleanup. The caller still removes the channel if quiet is
+    unconfirmed, and the owner retires the view. Connection loss alone is not a
+    quiet receipt. No account or session state is persisted.
   - pi's items (`piSdk/piEngineHosted.ts`): `event`, each engine event after the
     engine's own policy; `disposition`, what the engine did with a `submit` or
     `continueFailedTurn`, before pi's first event of it; and `state`, after

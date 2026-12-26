@@ -1,6 +1,6 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { addAbortListener } from "node:events";
 import { isAbsolute, resolve, sep } from "node:path";
+import type { PipedChild } from "../pipedChild.ts";
 import type { antigravityCommand } from "./profile.ts";
 import { opaqueId } from "./protocol.ts";
 
@@ -25,7 +25,7 @@ export type AccountSlot = Readonly<{
   cli: string;
   home: string;
   workspace: string;
-  launch: (command: Command) => ChildProcessWithoutNullStreams;
+  launch: (command: Command) => PipedChild;
   exec: (
     command: Command & Limits & { readonly maxOutputBytes: number },
   ) => Promise<Captured>;

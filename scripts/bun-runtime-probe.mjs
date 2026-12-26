@@ -67,6 +67,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runInThisContext } from "node:vm";
+import { checkPipedBroker } from "./bun-piped-process-probe.mjs";
 import {
   checkoutFailureOf,
   checkoutFilesOn,
@@ -5088,6 +5089,7 @@ async function checkProcessState() {
 checkMigrationGuard();
 await checkManagedStdioFdReuse();
 await checkGit();
+await checkPipedBroker();
 await checkMaxBufferBound();
 await checkPackageProxyEnvironment();
 await checkWatcher();
