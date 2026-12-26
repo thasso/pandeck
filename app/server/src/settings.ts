@@ -18,6 +18,7 @@ import type {
   PrAgentSettings,
   SessionStatusSettings,
   PromptRefinementSettings,
+  PromptSuggestionSettings,
   SessionNamingSettings,
   SkillToggles,
   SpeechConversationSettings,
@@ -223,6 +224,12 @@ const DEFAULT_SESSION_STATUS_SETTINGS: SessionStatusSettings = {
 };
 
 const DEFAULT_PROMPT_REFINEMENT_SETTINGS: PromptRefinementSettings = {
+  ...DEFAULT_HELPER_MODEL,
+  thinkingLevel: "off",
+};
+
+const DEFAULT_PROMPT_SUGGESTION_SETTINGS: PromptSuggestionSettings = {
+  enabled: true,
   ...DEFAULT_HELPER_MODEL,
   thinkingLevel: "off",
 };
@@ -739,6 +746,10 @@ export function appSectionsFromStored(
       ...DEFAULT_PROMPT_REFINEMENT_SETTINGS,
       ...(stored.promptRefinement ?? {}),
     },
+    promptSuggestion: {
+      ...DEFAULT_PROMPT_SUGGESTION_SETTINGS,
+      ...(stored.promptSuggestion ?? {}),
+    },
     speechToText: normalizeSpeechToTextSettings(stored.speechToText),
     speechSynthesis: normalizeSpeechSynthesisSettings(stored.speechSynthesis),
     speechConversation: normalizeSpeechConversationSettings(
@@ -903,6 +914,9 @@ export function settingsAfterPatch(
       : {}),
     ...(patch.promptRefinement
       ? { promptRefinement: patch.promptRefinement }
+      : {}),
+    ...(patch.promptSuggestion
+      ? { promptSuggestion: patch.promptSuggestion }
       : {}),
     ...(patch.speechSynthesis
       ? {

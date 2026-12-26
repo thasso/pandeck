@@ -34,7 +34,9 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   are not rendered: no attachments, staged context, runtime strip, branches,
   context meter or Add comment, because a comment carries none of them. The
   trailing cluster then reads cancel, delete (an existing comment only) and
-  save, and Enter/Shift+Enter behave as they do for a prompt.
+  save, and Enter/Shift+Enter behave as they do for a prompt. An empty field can
+  offer a suggested next prompt, and the arrow keys recall earlier prompts
+  (`docs/prompt-suggestions.md`).
 - `ComposerLedge.tsx` is the composer's RESTING strip: a shelf on the card's top
   edge for session state that stays put while the conversation goes on, where
   `ChatDockPanel` is for a control opened on demand and dismissed. Inset like

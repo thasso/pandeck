@@ -3058,6 +3058,7 @@ function PromptRefinementSection({
   onWrite,
 }: AgentSectionProps) {
   const refinement = settings.promptRefinement;
+  const suggestion = settings.promptSuggestion;
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -3095,6 +3096,40 @@ function PromptRefinementSection({
           Markdown prompt.
         </FieldDescription>
 
+        {models.length === 0 && <NoModelsNote />}
+      </SettingsCard>
+
+      <h2 className="mt-8 text-sm font-semibold">Prompt suggestions</h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        After a reply, an empty composer offers a likely next prompt. Tab puts
+        it in the field to edit or send. A dedicated no-tool agent reads the
+        last few visible messages, once per reply and only for a chat you have
+        open.
+      </p>
+      <SettingsCard className="mt-6">
+        <PreferenceToggle
+          settingPath="promptSuggestion.enabled"
+          label="Suggest the next prompt"
+          checked={suggestion.enabled}
+          onChange={(enabled) =>
+            onWrite(leafWrites("promptSuggestion", { enabled }))
+          }
+        />
+        <AgentModelFields
+          settingSlot="promptSuggestion"
+          models={models}
+          provider={suggestion.provider}
+          modelId={suggestion.modelId}
+          thinkingLevel={suggestion.thinkingLevel}
+          credentialProfileId={suggestion.credentialProfileId}
+          modelLabel="Suggestion model"
+          onChange={(change) =>
+            onWrite(modelSlotWrites("promptSuggestion", change))
+          }
+        />
+        <FieldDescription>
+          When no account can run this model, the chat's own provider is used.
+        </FieldDescription>
         {models.length === 0 && <NoModelsNote />}
       </SettingsCard>
     </div>
