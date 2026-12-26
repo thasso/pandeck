@@ -33,6 +33,7 @@ const MODEL = {
   id: "gpt-test",
   api: "openai-codex-responses",
   reasoning: true,
+  maxTokens: 128_000,
 } as unknown as BoundedCompactionInput["model"];
 
 type Answer =
@@ -131,6 +132,15 @@ function input(
   };
   return { value, requests: scripted.requests };
 }
+
+test("a model whose output maximum is below the setting caps the summary at its maximum", async () => {
+  const { value, requests } = input(["## Goal\nParser fixed"], {
+    model: { ...MODEL, maxTokens: 8_192 },
+  });
+  await boundedCompaction(value);
+  assert.equal(requests[0]!.options.maxTokens, 8_192);
+  assert.match(requests[0]!.prompt, /under about 2,048 tokens/);
+});
 
 test("a first summary asks for the structured format under a quarter of the cap, capped and at the session's effort", async () => {
   const { value, requests } = input(["## Goal\nParser fixed"]);

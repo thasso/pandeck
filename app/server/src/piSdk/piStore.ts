@@ -863,8 +863,12 @@ class PiSessionStore {
     const sendCap = openedWith.compactionSummaryTokenCap !== cap;
     if (!sendGates && !sendCap) return live;
     try {
-      if (sendGates) await live.engine.setIntegrationGates(gates);
-      if (sendCap) await live.engine.setCompactionSummaryTokenCap(cap);
+      // Both leave before either await: a live update sent during the gate's
+      // round trip must reach the engine after this snapshot, not before it.
+      await Promise.all([
+        sendGates ? live.engine.setIntegrationGates(gates) : undefined,
+        sendCap ? live.engine.setCompactionSummaryTokenCap(cap) : undefined,
+      ]);
     } catch (err) {
       if (this.live.get(live.key) === live) this.evict(live.key);
       throw err;

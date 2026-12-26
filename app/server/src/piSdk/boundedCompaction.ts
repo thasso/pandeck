@@ -235,8 +235,15 @@ export interface BoundedCompactionInput {
  * reason when a summary fails, stops at the cap or the request is aborted.
  */
 export async function boundedCompaction(
-  input: BoundedCompactionInput,
+  options: BoundedCompactionInput,
 ): Promise<CompactionResult<PiBoundedCompactionDetails>> {
+  // The setting is global; a model with a smaller output maximum would reject
+  // it, and pi clamps a request only to the context space left.
+  const modelMax = options.model.maxTokens;
+  const input =
+    modelMax > 0 && modelMax < options.tokenCap
+      ? { ...options, tokenCap: modelMax }
+      : options;
   const { preparation, branchEntries, customInstructions } = input.event;
   const target = summaryTargetTokens(input.tokenCap);
   const focus = customInstructions
