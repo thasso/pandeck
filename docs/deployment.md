@@ -922,6 +922,20 @@ Known production limits behind the exact entries:
   token-host CONNECT can close or reset during active drain without a marked 503
   or refusal record. It is not dispatched. This is separate from the
   queued-request drop in Task-1726.
+- [Task-1736](pa://task/1736), `gitpush-whole-pack-race-1736` (flaky): a cut
+  push whose whole pack was already forwarded may still update its ref upstream,
+  even though the edge answers the cut with a refusal.
+  `git receive-pack --stateless-rpc` applies a whole valid pack once it reads
+  the pack trailer, without waiting for stdin EOF; a direct Git 2.54.0 run
+  exited 0 after 22 ms with stdin still open and applied the ref. The edge
+  forwards chunk data with no Git-payload tail hold-back, so the gateway's cut
+  races Git's apply. The user explicitly accepted this behavior; there is no
+  product hold-back. The mechanism predates this branch and can occur on Node
+  and Bun. The accepted behavior is the race itself; what is wrong is the D12
+  test's claim that a cut request applies no ref, which Task-1736 corrects. The
+  identity failed at one head and passed twice at its parent, whose only change
+  had no functional path to it. As a flaky entry it may pass or fail without a
+  comparison breach; a skip, lifecycle, fixture or unknown error still blocks.
 
 The named runtime diagnostics cover the unshimmed Git stat probe
 (`git-enotdir-node-pin`), the raw Git route's post-destroy end and the marker
