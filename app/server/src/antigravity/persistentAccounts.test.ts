@@ -11,6 +11,8 @@ import {
   inProcessWorkerEnginesForTests,
   inProcessWorkerQuiescentForTests,
 } from "../workers/inProcessWorker.ts";
+import { createAntigravityAccounts } from "./accounts.ts";
+import { createBrokerAntigravityHost } from "./brokerHost.ts";
 import {
   initializePersistentAntigravityAccounts as initialize,
   openPersistentAntigravityAccounts as acquire,
@@ -22,6 +24,7 @@ import { workerFixture } from "./workerFixture.ts";
 const io = vi.hoisted(() => ({
   rename: undefined as ((to: string) => void) | undefined,
   sync: undefined as ((fd: number) => void) | undefined,
+  afterStatusQuiet: undefined as (() => void) | undefined,
 }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof import("node:fs")>();
@@ -38,6 +41,44 @@ vi.mock("node:fs", async (load) => {
   };
 });
 
+// Abort after a real completed status capture and the real host's positive
+// quiet receipt, but before accounts.ts resumes from its own quiet check.
+vi.mock("./brokerHost.ts", async (load) => {
+  const actual = await load<typeof import("./brokerHost.ts")>();
+  return {
+    async createBrokerAntigravityHost(
+      paths: Parameters<typeof createBrokerAntigravityHost>[0],
+    ) {
+      const host = await actual.createBrokerAntigravityHost(paths);
+      return {
+        adoptSlot(id: string) {
+          const slot = host.adoptSlot(id);
+          let completedStatus = false;
+          return {
+            ...slot,
+            async exec(command: Parameters<typeof slot.exec>[0]) {
+              completedStatus = false;
+              const result = await slot.exec(command);
+              completedStatus = command.args.join(" ") === status;
+              return result;
+            },
+            async confirmQuiet(
+              limits: Parameters<typeof slot.confirmQuiet>[0],
+            ) {
+              const quiet = await slot.confirmQuiet(limits);
+              if (completedStatus && quiet) {
+                completedStatus = false;
+                io.afterStatusQuiet?.();
+              }
+              return quiet;
+            },
+          };
+        },
+      };
+    },
+  };
+});
+
 const select = { model: "exact-model", effort: "exact-effort" };
 const id = "logical-account";
 const original = "original";
@@ -46,7 +87,7 @@ const status = "login --status";
 const blocked = "requires offline reconciliation";
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
-  io.rename = io.sync = undefined;
+  io.rename = io.sync = io.afterStatusQuiet = undefined;
   const failures = [];
   for (const cleanup of cleanups.splice(0).reverse()) {
     try {
@@ -167,6 +208,10 @@ function fixture(bootstrap = true) {
         trace().flatMap(({ argv }) => (argv ? [argv.join(" ")] : [])),
       methods: () => trace().flatMap(({ method }) => (method ? [method] : [])),
       signOut: () => fs.writeFileSync(join(home, "signed-out"), ""),
+      restoreLogin() {
+        fs.rmSync(join(home, "signed-out"), { force: true });
+        configure();
+      },
     };
   };
   const file = join(profileRoot, ".accounts.json");
@@ -210,6 +255,17 @@ function failBeforeRename(file: string) {
   io.rename = (to) => {
     if (to === file) throw new Error("synthetic-private-diagnostic");
   };
+}
+
+function abortAfterStatusQuiet(count = 1, afterAbort?: () => void) {
+  const controller = new AbortController();
+  io.afterStatusQuiet = () => {
+    if (--count !== 0) return;
+    io.afterStatusQuiet = undefined;
+    controller.abort();
+    afterAbort?.();
+  };
+  return controller.signal;
 }
 
 function runOwnerProcess(root: string) {
@@ -466,6 +522,199 @@ test("rejects malformed, oversized and contradictory registry records before a p
   }
   expect(a.observations()).toEqual([status]);
 });
+
+const probeOperations = ["recovery", "status", "quota", "logout"] as const;
+
+async function probingOperation(
+  owner: ReturnType<typeof acquire>,
+  operation: (typeof probeOperations)[number],
+) {
+  if (operation === "recovery")
+    return (signal: AbortSignal) => owner.resolve(id, original, signal);
+  const view = await owner.resolve(id, original);
+  switch (operation) {
+    case "status":
+      return (signal: AbortSignal) => view.status(signal);
+    case "quota":
+      return (signal: AbortSignal) => view.readQuota({ signal });
+    case "logout":
+      return (signal: AbortSignal) => owner.logout(id, original, signal);
+  }
+}
+
+test.each(
+  probeOperations.flatMap(
+    (op) =>
+      [
+        [op, "signed out"],
+        [op, "identity changed"],
+      ] as const,
+  ),
+)(
+  "late abort during %s still persists completed %s evidence",
+  async (op, evidence) => {
+    const { f, a, owner } = await enrolled();
+    owner.close();
+    const fresh = acquire(f.paths);
+    const run = await probingOperation(fresh, op);
+    const before = a.trace().length;
+    if (evidence === "signed out") a.signOut();
+    else a.configure({ email: "different@example.test" });
+    const signal = abortAfterStatusQuiet();
+    const failure: unknown = await run(signal).catch((error: unknown) => error);
+    expect(signal.aborted).toBe(true);
+    const rows = a.trace().slice(before);
+    expect(rows.map(({ argv }) => argv?.join(" "))).toEqual([status]);
+    expect(groupPresent(rows[0]!.pid!)).toBe(false);
+    expect(JSON.parse(f.read()).accounts[0].enabled).toBe(false);
+    // Recovery records a signed-out slot without throwing, so the caller's
+    // abort is what it reports. The disable above is already committed.
+    const reported =
+      evidence === "identity changed"
+        ? "login identity changed"
+        : op === "recovery"
+          ? "account operation was aborted"
+          : "account is signed out";
+    expect(failure).toEqual(new Error(`Antigravity ${reported}.`));
+    fresh.close();
+    a.restoreLogin();
+    const successor = acquire(f.paths);
+    const checked = a.trace();
+    await expect(successor.resolve(id, original)).rejects.toThrow(
+      "unavailable",
+    );
+    expect(a.trace()).toEqual(checked);
+    successor.close();
+  },
+);
+
+test.each(
+  probeOperations.flatMap(
+    (op) =>
+      [
+        [op, "matching"],
+        [op, "offline"],
+      ] as const,
+  ),
+)(
+  "late abort during %s with %s evidence grants no authority or later effect",
+  async (op, evidence) => {
+    const { f, a, owner } = await enrolled();
+    owner.close();
+    const fresh = acquire(f.paths);
+    const run = await probingOperation(fresh, op);
+    const bytes = f.read();
+    const before = a.trace().length;
+    a.configure({ offline: evidence === "offline" });
+    const signal = abortAfterStatusQuiet();
+    await expect(run(signal)).rejects.toThrow("operation was aborted");
+    expect(signal.aborted).toBe(true);
+    expect(
+      a
+        .trace()
+        .slice(before)
+        .map(({ argv }) => argv?.join(" ")),
+    ).toEqual([status]);
+    expect(f.read()).toBe(bytes);
+    fresh.close();
+    a.restoreLogin();
+    const successor = acquire(f.paths);
+    expect(await successor.resolve(id, original)).toMatchObject({
+      profileKey: expect.any(String),
+    });
+    successor.close();
+  },
+);
+
+test("late abort while draining cannot bypass a failed required disable", async () => {
+  const { f, a, owner } = await enrolled();
+  owner.close();
+  const fresh = acquire(f.paths);
+  const bytes = f.read();
+  a.signOut();
+  const before = a.trace().length;
+  failBeforeRename(f.file);
+  const signal = abortAfterStatusQuiet(1, () => {
+    expect(() => fresh.close()).toThrow("owner is busy");
+  });
+  await expect(fresh.resolve(id, original, signal)).rejects.toThrow(
+    "Antigravity account registry could not be saved.",
+  );
+  expect(signal.aborted).toBe(true);
+  const rows = a.trace().slice(before);
+  expect(rows.map(({ argv }) => argv?.join(" "))).toEqual([status]);
+  expect(groupPresent(rows[0]!.pid!)).toBe(false);
+  expect(f.read()).toBe(bytes);
+  io.rename = undefined;
+  a.restoreLogin();
+  await expect(fresh.resolve(id, original)).rejects.toThrow(blocked);
+  expect(() => fresh.close()).toThrow(blocked);
+  expect(fs.existsSync(f.marker)).toBe(true);
+  expect(() => acquire(f.paths)).toThrow("ownership could not be acquired");
+  expect(a.trace().slice(before)).toEqual(rows);
+});
+
+test("late abort prevents publication of a verified replacement", async () => {
+  const {
+    f,
+    a,
+    owner,
+    extra: candidate,
+  } = await enrolled((f) => f.provision("candidate"));
+  const bytes = f.read();
+  const signal = abortAfterStatusQuiet();
+  await expect(owner.enroll(id, "candidate", signal)).rejects.toThrow(
+    "operation was aborted",
+  );
+  expect(signal.aborted).toBe(true);
+  expect(candidate.observations()).toEqual([status]);
+  expect(f.read()).toBe(bytes);
+  owner.close();
+  const successor = acquire(f.paths);
+  await expect(successor.resolve(id, "candidate")).rejects.toThrow(
+    "unavailable",
+  );
+  expect(await successor.resolve(id, original)).toMatchObject({
+    profileKey: expect.any(String),
+  });
+  expect(a.observations()).toEqual([status, status]);
+  successor.close();
+});
+
+test("abort after the logout confirmation probe leaves the committed disable intact", async () => {
+  const { f, a, owner } = await enrolled();
+  const signal = abortAfterStatusQuiet(2);
+  await expect(owner.logout(id, original, signal)).rejects.toThrow(
+    "logout was not confirmed",
+  );
+  expect(signal.aborted).toBe(true);
+  expect(a.observations()).toEqual([status, status, "logout", status]);
+  expect(JSON.parse(f.read()).accounts[0].enabled).toBe(false);
+  owner.close();
+  a.restoreLogin();
+  const successor = acquire(f.paths);
+  await expect(successor.resolve(id, original)).rejects.toThrow("unavailable");
+  expect(a.observations()).toEqual([status, status, "logout", status]);
+  successor.close();
+});
+
+test("ephemeral accounts still discard a probe cancelled during quiet", async () => {
+  const f = fixture();
+  const a = f.provision();
+  const host = await createBrokerAntigravityHost(f.paths);
+  const view = await createAntigravityAccounts().adopt(
+    id,
+    host.adoptSlot(original),
+  );
+  a.configure({ email: "different@example.test" });
+  const signal = abortAfterStatusQuiet();
+  await expect(view.status(signal)).rejects.toThrow("operation was aborted");
+  expect(signal.aborted).toBe(true);
+  a.restoreLogin();
+  expect(await view.status()).toBe("connected");
+  expect(a.observations()).toEqual([status, status, status]);
+});
+
 test("quiet cancelled and offline recovery are explicitly retryable without changing authority", async () => {
   const { f, a, owner } = await enrolled();
   owner.close();

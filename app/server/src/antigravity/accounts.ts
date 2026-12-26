@@ -51,6 +51,7 @@ function slotCommands(
     signal: AbortSignal | undefined,
     invoke: Parameters<typeof boundedCommand<T>>[2],
     failure: string,
+    keepCompletedReceipt = false,
   ): Promise<T> {
     let attempted = false;
     let result: T;
@@ -67,7 +68,7 @@ function slotCommands(
     } finally {
       if (attempted) await confirmQuiet();
     }
-    checkAbort(signal);
+    if (!keepCompletedReceipt) checkAbort(signal);
     return result;
   }
 
@@ -75,6 +76,7 @@ function slotCommands(
     args: string[],
     signal: AbortSignal | undefined,
     failure: string,
+    keepCompletedReceipt = false,
   ) {
     guard?.();
     const spec = antigravityCommand(cli, home, home, ...args);
@@ -89,14 +91,24 @@ function slotCommands(
         return result;
       },
       failure,
+      keepCompletedReceipt,
     );
   }
 
   async function probe(signal?: AbortSignal): Promise<string | null> {
+    // Only persistent status can carry conclusive evidence past a late abort.
+    // boundedCommand must still complete in time, and quiet must be confirmed.
+    // The caller records any invalidation before checking abort for new effects.
+    const keepCompletedReceipt = guard !== undefined;
     const email = observedEmail(
-      await captured(["login", "--status"], signal, statusUnavailable),
+      await captured(
+        ["login", "--status"],
+        signal,
+        statusUnavailable,
+        keepCompletedReceipt,
+      ),
     );
-    if (!guard) checkAbort(signal);
+    if (!keepCompletedReceipt || email === undefined) checkAbort(signal);
     if (email === undefined) throw new Error(statusUnavailable);
     return email;
   }
