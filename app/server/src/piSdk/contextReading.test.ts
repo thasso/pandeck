@@ -110,6 +110,32 @@ test("an edit after the count subtracts only what it removed, not the provider's
   assert.equal(tokens, 270_016 - shrunk);
 });
 
+test("an edit that shrinks the counted reply itself takes off what it removed", () => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage(user(400));
+  // Signed reasoning a recovery drops, keeping the reply's text.
+  const counted = {
+    ...reply(200_000, 1_500, "stop", 400),
+    content: [
+      { type: "thinking", thinking: text(4_000), thinkingSignature: "sig" },
+      { type: "text", text: text(400) },
+    ],
+  } as Message;
+  const countedId = manager.appendMessage(counted);
+  const kept = [{ type: "text" as const, text: text(400) }];
+  manager.appendContextEdit(countedId, { content: kept });
+  const failed = reply(0, 0, "error");
+  manager.appendMessage(failed);
+  const removed =
+    estimateTokens(counted as never) -
+    estimateTokens({ ...counted, content: kept } as never);
+  assert.ok(removed > 900);
+  assert.equal(
+    anchoredContextTokens({ sessionManager: manager }),
+    201_500 - removed + estimateTokens(failed as never),
+  );
+});
+
 test("an errored or aborted reply is no count to anchor on", () => {
   const manager = SessionManager.inMemory();
   manager.appendMessage(user(400));

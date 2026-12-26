@@ -96,12 +96,13 @@ export function anchoredContextTokens(
   let tokens =
     after.get(anchor.id) === null ? promptSide : calculateContextTokens(usage);
 
-  // Edits since the anchor to what it had already counted.
+  // Edits since the anchor to what it had counted, the anchor's own reply
+  // included when an edit shrank it rather than omitting it (handled above).
   for (const [targetId, replacement] of after) {
-    if (targetId === anchor.id) continue;
+    if (targetId === anchor.id && replacement === null) continue;
     const target = byId.get(targetId);
     const index = indexOf.get(targetId);
-    if (!target || index === undefined || index >= anchorAt) continue;
+    if (!target || index === undefined || index > anchorAt) continue;
     const then = before.has(targetId) ? before.get(targetId) : undefined;
     tokens -=
       estimated(target.message, then) - estimated(target.message, replacement);
