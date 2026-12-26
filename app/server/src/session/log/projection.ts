@@ -156,6 +156,7 @@ export function projectForClient(
         ...(entry.hidden ? { hidden: true } : {}),
         ...(entry.delivery ? { delivery: entry.delivery } : {}),
         ...(entry.peerPrompt ? { peerPrompt: entry.peerPrompt } : {}),
+        ...(entry.skillCommand ? { skillCommand: entry.skillCommand } : {}),
         content: entry.content,
       };
     case "assistant":

@@ -67,6 +67,7 @@ function fixtureState(): UIState {
       appearance: {},
       models: { hidden: [], order: [] },
       speechToText: { enabled: false },
+      promptSuggestion: { enabled: true },
       speechConversation: {},
       speechSynthesis: {},
     },

@@ -205,6 +205,7 @@ export function entriesToDisplayMessages(
             role: "user",
             blocks,
             promptOrigin: entry.origin,
+            ...(entry.skillCommand ? { skillCommand: entry.skillCommand } : {}),
             ...(entry.delivery ? { promptDelivery: entry.delivery } : {}),
             createdAt: entry.createdAt,
             // Fork anchors travel as OUR entry id, never a native one: the

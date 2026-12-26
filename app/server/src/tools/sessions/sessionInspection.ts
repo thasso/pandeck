@@ -53,6 +53,8 @@ export interface IncludeOptions {
   includeThinking: boolean;
   includeToolCalls: boolean;
   includeToolResults: boolean;
+  /** Skip prompts the transcript hides (host handoffs), which nobody typed. */
+  excludeHidden?: boolean;
 }
 
 export function includeOptions(params: {
@@ -831,6 +833,7 @@ function collectRingBufferFromPosition(
       return "continue";
     }
     if (row === null) return "continue";
+    if (include.excludeHidden && row.hidden === true) return "continue";
     for (const r of recordsForRow(row, lineIndex)) {
       if (!passesInclude(r, include)) continue;
       if (ring.length >= limit) {

@@ -79,6 +79,12 @@ export function listSettingsModelSlots(
       slot: settings.promptRefinement,
     },
     {
+      key: "promptSuggestion",
+      label: "Prompt suggestion",
+      section: "refinement",
+      slot: settings.promptSuggestion,
+    },
+    {
       key: "worktrees.namingAgent",
       label: "Worktree naming agent",
       section: "worktrees",

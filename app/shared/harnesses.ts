@@ -37,6 +37,14 @@ export interface HarnessDescriptor {
     readonly modelId: string;
   };
   /**
+   * This engine's small model, for a helper that runs on the session's own
+   * engine; without one, the helper runs the session's model.
+   */
+  readonly smallModel?: {
+    readonly provider: string;
+    readonly modelId: string;
+  };
+  /**
    * Which background-work backends a session on this harness may own, as a
    * capability rather than an engine name. Claude background work executes
    * inside the retained query that issued it and is addressed through that
@@ -73,6 +81,7 @@ export const HARNESSES: Readonly<Record<Harness, HarnessDescriptor>> = {
     availability: "executable",
     modelProvider: CLAUDE_SDK_PROVIDER,
     defaultModel: { provider: CLAUDE_SDK_PROVIDER, modelId: "sonnet" },
+    smallModel: { provider: CLAUDE_SDK_PROVIDER, modelId: "haiku" },
     backgroundWorkBackends: ["claude-query", "server-task"],
     // The CLI's `autoCompactWindow` schema and env clamp.
     compactionWindow: { mapping: "window", min: 100_000, max: 1_000_000 },

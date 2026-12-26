@@ -122,11 +122,19 @@ function harnessed(
       .flatMap((e) =>
         e.content.flatMap((b) => (b.type === "text" ? [b.text] : [])),
       );
-  return { runtime, driver, prompts, userTexts };
+  const userSkills = () =>
+    runtime
+      .get(sessionId)!
+      .getSnapshot()
+      .entries.flatMap((e) =>
+        e.role === "user" ? [e.skillCommand ?? null] : [],
+      );
+  return { runtime, driver, prompts, userTexts, userSkills };
 }
 
 test("a skill turn sends the native command and args, its context beside them", async () => {
-  const { runtime, driver, prompts, userTexts } = harnessed("sess-skill");
+  const { runtime, driver, prompts, userTexts, userSkills } =
+    harnessed("sess-skill");
   await promptRuntimeSessionWithRuntime(runtime, driver, "/alpha  the parser", {
     clientRequestId: "s1",
     skillInvocation: { name: "alpha", args: "the parser" },
@@ -152,6 +160,8 @@ test("a skill turn sends the native command and args, its context beside them", 
     assert.equal(prompts[1]!.options?.[key], undefined);
 
   assert.deepEqual(userTexts(), ["/alpha  the parser", "plain"]);
+  // The browser tells an invoked skill from typed text by this.
+  assert.deepEqual(userSkills(), ["alpha", null]);
 });
 
 test("a skill turn's deferred fact rides its context and settles by the run's outcome", async () => {

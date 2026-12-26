@@ -473,6 +473,14 @@ test("indexed deltas agree at every prefix, including historical results with re
       metadata: { private: true },
       providerMessageId: "inline",
     },
+    {
+      type: "message",
+      role: "user",
+      id: "skill",
+      origin: { kind: "human" },
+      skillCommand: "review",
+      content: [{ type: "text", text: "/review it" }],
+    },
     result("early"),
     assistant("first-call", taskCall, { ...taskCall, name: "bash" }),
     result("first-result"),
@@ -522,6 +530,8 @@ test("indexed deltas agree at every prefix, including historical results with re
   expect(corrected).toMatchObject({ forkable: true });
   expect(corrected).not.toHaveProperty("providerTurnEndId");
   expect(corrected).not.toHaveProperty("providerMessageId");
+  const [skill] = l.clientTimelineDelta("skill");
+  expect(skill).toMatchObject({ skillCommand: "review" });
   const [hidden] = l.clientTimelineDelta("hidden");
   expect(hidden).toMatchObject({ hidden: true });
   for (const field of [

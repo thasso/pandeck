@@ -66,6 +66,9 @@ only binding rules; everything else lives here.
 - `session-naming.md` — how a session gets its title: automatic first naming and
   `/rename`, which reruns the naming agent over the recent conversation with the
   user's guidance first, mid-turn and without a harness.
+- `prompt-suggestions.md` — the composer's suggested next prompt (one helper for
+  every engine, when it is asked for, what it reads and costs, how it goes
+  stale) and Arrow Up/Down through the user's earlier prompts.
 - `session-status.md` — the Status tab's card: what a session is for, what
   happened and what is still open, written on request by a no-tool agent from a
   digest of the session and the current state of the Tasks, PRs and sessions it

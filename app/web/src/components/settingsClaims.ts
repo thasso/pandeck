@@ -65,6 +65,11 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "promptRefinement.modelId",
   "promptRefinement.thinkingLevel",
   "promptRefinement.credentialProfileId",
+  "promptSuggestion.enabled",
+  "promptSuggestion.provider",
+  "promptSuggestion.modelId",
+  "promptSuggestion.thinkingLevel",
+  "promptSuggestion.credentialProfileId",
   // dictation
   "speechToText.enabled",
   "speechToText.modelId",

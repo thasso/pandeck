@@ -133,6 +133,15 @@ describe("projection shape", () => {
     ]);
   });
 
+  it("carries the skill a prompt invoked, and nothing for a plain slash", () => {
+    const messages = entriesToDisplayMessages([
+      user("u1", "/review it", { skillCommand: "review" }),
+      user("u2", "/commit"),
+    ]);
+    expect(messages[0]?.skillCommand).toBe("review");
+    expect(messages[1]).not.toHaveProperty("skillCommand");
+  });
+
   it("preserves a Watch's comment locators without changing the user-configured prompt", () => {
     const origin = {
       kind: "watch" as const,

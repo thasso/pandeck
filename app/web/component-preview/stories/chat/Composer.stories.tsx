@@ -31,7 +31,20 @@ type State =
   | "dictation"
   | "runtimePending"
   | "runtimeEngineSwitch"
-  | "runtimeArgument";
+  | "runtimeArgument"
+  | "suggestion";
+const suggestionTarget = { sessionId: chatSession.sessionId, replyId: "reply" };
+/** Answers the one request the suggestion story makes; there is no server. */
+function stubSuggestion() {
+  const original = window.fetch;
+  window.fetch = async (input, init) =>
+    String(input).endsWith("/api/prompt/suggest")
+      ? Response.json({ suggestion: "yes, push it and open the PR" })
+      : original(input, init);
+  return () => {
+    window.fetch = original;
+  };
+}
 /** `/model`, as the server registers it (`slashCommands.ts`). */
 const modelCommand = {
   name: "model",
@@ -158,6 +171,7 @@ function ComposerPreview({
         actions={chatActions}
         draft={{ sessionId: chatSession.sessionId, token: 1, text }}
         draftAutoFocus={false}
+        {...(state === "suggestion" ? { suggestionTarget } : {})}
         inertPlaceholder={
           state === "inert" ? "Connect an account to start chatting" : undefined
         }
@@ -202,6 +216,16 @@ export const RuntimeEngineSwitchPhone = {
 /** `/model` completing its argument from every model, this engine's first. */
 export const RuntimeArgument = {
   args: { state: "runtimeArgument" },
+} satisfies Story;
+/** The next prompt offered after a reply. */
+export const Suggestion = {
+  args: { state: "suggestion" },
+  beforeEach: stubSuggestion,
+} satisfies Story;
+export const SuggestionPhone = {
+  args: { frameWidth: 390, state: "suggestion" },
+  beforeEach: stubSuggestion,
+  globals: { viewport: { value: "paPhone", isRotated: false } },
 } satisfies Story;
 export const Phone = {
   args: { frameWidth: 390, state: "typed" },
