@@ -6,6 +6,7 @@
  * Worker, is pinned in `compactionPreconditions.test.ts`.
  */
 import assert from "node:assert/strict";
+import { streamSimple as anthropicStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { test } from "vitest";
 import {
   boundedCompaction,
@@ -132,6 +133,49 @@ function input(
   };
   return { value, requests: scripted.requests };
 }
+
+test("a budget-thinking Anthropic model keeps reasoning inside the cap in the payload it sends", async () => {
+  const model = {
+    ...MODEL,
+    provider: "anthropic",
+    id: "claude-budget-test",
+    api: "anthropic-messages",
+    baseUrl: "https://anthropic.invalid",
+    input: ["text"],
+    contextWindow: 200_000,
+    maxTokens: 64_000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  } as unknown as BoundedCompactionInput["model"];
+  const payloads: Array<{
+    max_tokens?: number;
+    thinking?: { budget_tokens?: number };
+  }> = [];
+  const capped = async (tokenCap: number) => {
+    const { value } = input([], {
+      model,
+      tokenCap,
+      // The adapter's own request body, stopped before it leaves.
+      stream: (m, c, o) =>
+        anthropicStreamSimple(m as never, c as never, {
+          ...o,
+          apiKey: "placeholder",
+          onPayload: (payload) => {
+            payloads.push(payload as (typeof payloads)[number]);
+            throw new Error("payload captured");
+          },
+        }),
+    });
+    await assert.rejects(boundedCompaction(value), /payload captured/);
+    return payloads.at(-1)!;
+  };
+  // pi alone would send 4,096 plus the 16,384 high budget.
+  const small = await capped(4_096);
+  assert.equal(small.max_tokens, 4_096);
+  assert.equal(small.thinking?.budget_tokens, 2_048);
+  const large = await capped(32_000);
+  assert.equal(large.max_tokens, 32_000);
+  assert.equal(large.thinking?.budget_tokens, 16_000);
+});
 
 test("a model whose output maximum is below the setting caps the summary at its maximum", async () => {
   const { value, requests } = input(["## Goal\nParser fixed"], {

@@ -32,6 +32,10 @@ import {
   type SessionBeforeCompactEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import {
+  clampReasoning,
+  thinkingBudgetForLevel,
+} from "@earendil-works/pi-ai/api/simple-options";
 
 /** Threshold compactions that may fail in a row before they pause. */
 export const PI_THRESHOLD_COMPACTION_FAILURE_LIMIT = 2;
@@ -303,6 +307,44 @@ export async function boundedCompaction(
   };
 }
 
+/**
+ * Most output tokens and the reasoning effort of one summary request, so the
+ * whole response, reasoning included, stays within the cap. Budget-thinking
+ * adapters (Anthropic Messages without adaptive thinking, Bedrock) send
+ * `maxTokens` plus the thinking budget, so there the budget is taken out of
+ * the cap and pinned to at most half of it. Elsewhere `maxTokens` already
+ * bounds the whole response.
+ */
+function summaryOutputOptions(
+  input: BoundedCompactionInput,
+): Pick<SummaryOptions, "maxTokens" | "reasoning" | "thinkingBudgets"> {
+  const level = input.thinkingLevel;
+  if (!input.model.reasoning || !level || level === "off")
+    return { maxTokens: input.tokenCap };
+  const reasoning = level as NonNullable<SummaryOptions["reasoning"]>;
+  if (!addsThinkingBudget(input.model))
+    return { maxTokens: input.tokenCap, reasoning };
+  const budget = Math.min(
+    thinkingBudgetForLevel(reasoning),
+    Math.floor(input.tokenCap / 2),
+  );
+  return {
+    maxTokens: input.tokenCap - budget,
+    reasoning,
+    thinkingBudgets: { [clampReasoning(reasoning)!]: budget },
+  };
+}
+
+/** Whether pi-ai adds a thinking budget on top of `maxTokens` for `model`. */
+function addsThinkingBudget(model: SummaryModel): boolean {
+  if (model.api === "bedrock-converse-stream") return true;
+  const compat = (model as { compat?: { forceAdaptiveThinking?: boolean } })
+    .compat;
+  return (
+    model.api === "anthropic-messages" && compat?.forceAdaptiveThinking !== true
+  );
+}
+
 async function requestSummary(
   input: BoundedCompactionInput,
   prompt: string,
@@ -318,16 +360,12 @@ async function requestSummary(
       },
     ],
   };
-  const level = input.thinkingLevel;
   const options: SummaryOptions = {
-    maxTokens: input.tokenCap,
+    ...summaryOutputOptions(input),
     signal: input.event.signal,
     // A one-off request: no cache writes, and its own routing id, as pi's.
     cacheRetention: "none",
     sessionId: randomUUID(),
-    ...(input.model.reasoning && level && level !== "off"
-      ? { reasoning: level as NonNullable<SummaryOptions["reasoning"]> }
-      : {}),
   };
   const response = await input.stream(input.model, context, options).result();
   if (response.stopReason === "error" || response.stopReason === "aborted")
