@@ -24,7 +24,21 @@ const signedOut = "Antigravity account is signed out.";
 const changedIdentity = "Antigravity login identity changed.";
 const busyMessage = "Antigravity account is busy.";
 
-function slotCommands(slot: AccountSlot, fence: () => void) {
+// The persistent owner supplies one policy per scoped adoption attempt. The
+// default owner keeps its original, entirely in-memory lifetime and admission.
+type AdoptionPolicy = {
+  guard: () => void;
+  enter: () => () => void;
+  observe: (email: string | null) => void;
+  invalidate: () => void;
+  fence: () => void;
+};
+
+function slotCommands(
+  slot: AccountSlot,
+  fence: () => void,
+  guard?: () => void,
+) {
   const { cli, home, exec, privateLogin } = slot;
   async function confirmQuiet() {
     if (await confirmedQuiet(slot)) return;
@@ -62,6 +76,7 @@ function slotCommands(slot: AccountSlot, fence: () => void) {
     signal: AbortSignal | undefined,
     failure: string,
   ) {
+    guard?.();
     const spec = antigravityCommand(cli, home, home, ...args);
     return run(
       CHECK_MS,
@@ -81,7 +96,7 @@ function slotCommands(slot: AccountSlot, fence: () => void) {
     const email = observedEmail(
       await captured(["login", "--status"], signal, statusUnavailable),
     );
-    checkAbort(signal);
+    if (!guard) checkAbort(signal);
     if (email === undefined) throw new Error(statusUnavailable);
     return email;
   }
@@ -127,7 +142,7 @@ function slotCommands(slot: AccountSlot, fence: () => void) {
 }
 
 /** One owner per trusted coordinator. No persistence or ambient host access. */
-export function createAntigravityAccounts() {
+export function createAntigravityAccounts(policy?: AdoptionPolicy) {
   const usedSlots = new Set<string>();
   const busy = new Set<string>();
   const current = new Map<string, { email: string }>();
@@ -163,16 +178,22 @@ export function createAntigravityAccounts() {
 
     function enter() {
       requireCurrent();
-      return acquire(accountId);
+      return policy ? policy.enter() : acquire(accountId);
+    }
+
+    function invalidate() {
+      current.delete(accountId);
+      policy?.invalidate();
     }
 
     async function verify(signal?: AbortSignal) {
       const email = await commands.probe(signal);
-      checkAbort(signal);
       if (email !== generation.email) {
-        current.delete(accountId);
+        invalidate();
         throw new Error(email === null ? signedOut : changedIdentity);
       }
+      checkAbort(signal);
+      policy?.guard();
     }
 
     return Object.freeze({
@@ -182,6 +203,7 @@ export function createAntigravityAccounts() {
         try {
           await verify(signal);
           checkAbort(signal);
+          policy?.guard();
           return "connected" as const;
         } finally {
           release();
@@ -218,6 +240,7 @@ export function createAntigravityAccounts() {
               ...(signal !== undefined ? { signal } : {}),
             },
             (command) => {
+              policy?.guard();
               attempted = true;
               return launch(command);
             },
@@ -237,14 +260,20 @@ export function createAntigravityAccounts() {
           function dispose() {
             return (disposing ??= disposeAndConfirm());
           }
-          if (signal?.aborted) {
-            await session.dispose();
+          try {
             checkAbort(signal);
+            policy?.guard();
+          } catch (error) {
+            await session.dispose();
+            throw error;
           }
           handedOff = true;
           return Object.freeze({
             handle: session.handle,
-            prompt: session.prompt,
+            prompt: (...args: Parameters<typeof session.prompt>) => {
+              policy?.guard();
+              return session.prompt(...args);
+            },
             dispose,
           });
         } finally {
@@ -267,6 +296,7 @@ export function createAntigravityAccounts() {
           try {
             result = await profile.readQuota(
               async (command) => {
+                policy?.guard();
                 attempted = true;
                 const receipt = await exec(command);
                 if (!withinOutputLimit(receipt, command.maxOutputBytes))
@@ -282,6 +312,7 @@ export function createAntigravityAccounts() {
             if (attempted) await commands.confirmQuiet();
           }
           checkAbort(signal);
+          policy?.guard();
           return result;
         } finally {
           release();
@@ -297,7 +328,8 @@ export function createAntigravityAccounts() {
         try {
           await verify(signal);
           checkAbort(signal);
-          current.delete(accountId);
+          policy?.guard();
+          invalidate();
           await commands.logout(signal);
           if (signal?.aborted)
             throw new Error("Antigravity logout was not confirmed.");
@@ -316,6 +348,10 @@ export function createAntigravityAccounts() {
   ) {
     if (!opaqueId(accountId))
       throw new Error("Invalid Antigravity account ID.");
+    if (interactive && policy)
+      throw new Error(
+        "Antigravity persistent slots do not support private login.",
+      );
     checkAbort(signal);
     const release = acquire(accountId);
     try {
@@ -329,10 +365,15 @@ export function createAntigravityAccounts() {
       usedSlots.add(slot.isolationId);
 
       let generation: { email: string } | undefined;
-      const commands = slotCommands(slot, () => {
-        if (generation && current.get(accountId) === generation)
-          current.delete(accountId);
-      });
+      const commands = slotCommands(
+        slot,
+        () => {
+          if (generation && current.get(accountId) === generation)
+            current.delete(accountId);
+          policy?.fence();
+        },
+        policy?.guard,
+      );
       let email = await commands.probe(signal);
       if (interactive) {
         if (email !== null)
@@ -340,7 +381,9 @@ export function createAntigravityAccounts() {
         await commands.privateSignIn(signal);
         email = await commands.probe(signal);
       }
+      policy?.observe(email);
       checkAbort(signal);
+      policy?.guard();
       if (email === null) throw new Error(signedOut);
       const expected = identities.get(accountId);
       if (expected !== undefined && email !== expected)

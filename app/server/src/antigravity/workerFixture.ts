@@ -11,9 +11,18 @@ const cwd = process.cwd();
 const env = Object.keys(process.env);
 const trace = (value) =>
   fs.appendFileSync(path.join(home, "trace"), JSON.stringify(value) + "\n");
-trace({ argv, cwd, env, pid: process.pid, parent: process.ppid });
+trace({ argv, cwd, env, home, pid: process.pid, parent: process.ppid });
 assert.deepEqual(env, ["HOME"]);
 const signedOut = path.join(home, "signed-out");
+const afterRelease = (marker, callback) => {
+  const confirm = () => {
+    if (!fs.existsSync(path.join(home, marker))) return;
+    watcher.close();
+    callback();
+  };
+  const watcher = fs.watch(home, confirm);
+  confirm();
+};
 if (config.capture && argv[0] !== "acp") {
   const write = (pipe, bytes) => pipe.write(Buffer.alloc(bytes, 113));
   write(process.stdout, config.capture.stdout);
@@ -37,18 +46,30 @@ if (argv[0] === "usage") {
 if (argv[0] === "logout") {
   assert.deepEqual(argv, ["logout"]);
   assert.equal(cwd, home);
-  fs.writeFileSync(signedOut, "");
+  const logout = () => {
+    if (config.failedLogout) process.exitCode = 1;
+    else fs.writeFileSync(signedOut, "");
+  };
+  if (config.holdLogout) afterRelease("release-logout", logout);
+  else logout();
   return;
 }
 if (argv[0] === "login") {
   assert.deepEqual(argv, ["login", "--status"]);
   assert.equal(cwd, home);
-  if (fs.existsSync(signedOut)) {
-    process.stderr.write("Error: not signed in; run 'agy login' to sign in\n");
-    process.exitCode = 1;
-    return;
-  }
-  process.stdout.write("Signed in as " + config.email + " (Google OAuth).\n");
+  const status = () => {
+    if (config.offline) {
+      process.stderr.write("synthetic-private-diagnostic\n");
+      process.exitCode = 1;
+    } else if (fs.existsSync(signedOut)) {
+      process.stderr.write("Error: not signed in; run 'agy login' to sign in\n");
+      process.exitCode = 1;
+    } else {
+      process.stdout.write("Signed in as " + config.email + " (Google OAuth).\n");
+    }
+  };
+  if (config.holdStatus) afterRelease("release-status", status);
+  else status();
   return;
 }
 assert.deepEqual(argv, ["acp", "--disable-telemetry", "--process-per-session"]);
@@ -99,15 +120,6 @@ const chunk = (text, id = sessionId) =>
       },
     },
   });
-const afterRelease = (marker, callback) => {
-  const confirm = () => {
-    if (!fs.existsSync(path.join(home, marker))) return;
-    watcher.close();
-    callback();
-  };
-  const watcher = fs.watch(home, confirm);
-  confirm();
-};
 const readline = require("node:readline").createInterface({
   input: process.stdin,
 });
