@@ -15,7 +15,7 @@
  * built-ins so the helper needs no file of its own in either package: the
  * broker is `process.execPath -e <script>`.
  *
- * A request that reached a broker which then died is rejected as an execution
+ * An ordinary request that reached a broker which then died is rejected as an execution
  * failure — it may or may not have run, and only the caller can decide whether
  * to retry — but only after the broker's process group is sent SIGKILL, so
  * nothing it started keeps running once the caller moves on. Requests queued before
@@ -35,12 +35,25 @@
  * child's pid. A member SIGKILL cannot end (uninterruptible sleep) holds it
  * indefinitely, failing closed, with one warning after
  * {@link GROUP_EXIT_WARN_MS}.
+ *
+ * The broker-only piped operation has its own lifecycle and group receipts.
+ * It never enters the ordinary handler or its fallback.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { runInThisContext } from "node:vm";
 import { COLLECTED_FILE_HANDLE_SOURCE } from "./collectedFileHandle.ts";
+import {
+  BrokerPipedChild,
+  type PipedLaunch,
+  type PipedReply,
+} from "./spawnBrokerPipes.ts";
+import {
+  PIPE_HANDLER_SOURCE,
+  PIPE_LAUNCH_BYTES,
+  PIPE_RUN_LIMIT,
+} from "./spawnBrokerPipesScript.ts";
 
 /** How long a cancelled child with an exit receipt has before SIGKILL. */
 const EXIT_ESCALATION_MS = 2_000;
@@ -283,7 +296,7 @@ const ignoreCollectedFileHandle = ${COLLECTED_FILE_HANDLE_SOURCE};
 process.on("uncaughtException", (err) => {
   if (ignoreCollectedFileHandle(err, "spawn broker")) return;
   console.error("Uncaught exception in the spawn broker:", err);
-  process.exit(1);
+  shutdown(1);
 });
 // The server's lowered oom_score_adj is its own: the broker, and so every
 // process it starts, goes back to neutral (childOomScore.ts).
@@ -307,22 +320,37 @@ function collectSoon() {
   }, ${BROKER_COLLECT_DELAY_MS});
   collection.unref();
 }
-const handle = ${HANDLER_SOURCE}(require, (m) => {
+function send(m) {
   process.stdout.write(JSON.stringify(m) + "\n");
   collectSoon();
-});
+}
+const handle = ${HANDLER_SOURCE}(require, send);
+const pipes = ${PIPE_HANDLER_SOURCE}(require, send);
+let closing = false;
+function shutdown(code) {
+  closing = true;
+  pipes.shutdown(code);
+}
 let pending = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (data) => {
+  if (closing) return;
   pending += data;
   for (let at = pending.indexOf("\n"); at >= 0; at = pending.indexOf("\n")) {
     const line = pending.slice(0, at);
     pending = pending.slice(at + 1);
-    if (line) handle(JSON.parse(line));
+    if (!line) continue;
+    const message = JSON.parse(line);
+    if (message.pipe !== undefined) pipes.handle(message);
+    else handle(message);
   }
 });
-// The server went away: nothing can read our answers any more.
-process.stdin.on("end", () => process.exit(0));
+// The server went away: no more admission and no reader for our answers.
+process.stdin.on("end", () => shutdown(0));
+process.stdin.on("error", () => shutdown(1));
+process.stdout.on("error", () => shutdown(1));
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"])
+  process.on(signal, () => shutdown(0));
 process.stdout.write(JSON.stringify({ ready: true }) + "\n");
 `;
 
@@ -400,14 +428,17 @@ const READY_TIMEOUT_MS = 10_000;
 const RETRY_AFTER_FAILURE_MS = 60_000;
 
 let nextId = 1;
-let broker:
-  | {
-      child: ChildProcess;
-      ready: boolean;
-      pending: Map<number, Pending>;
-      queued: Pending[];
-    }
-  | undefined;
+interface BrokerState {
+  child: ChildProcess;
+  ready: boolean;
+  pending: Map<number, Pending>;
+  queued: Pending[];
+  pipes: Map<number, BrokerPipedChild>;
+  pipeReaders: number;
+  pipeUsable: boolean;
+  readiness: Promise<boolean>;
+}
+let broker: BrokerState | undefined;
 let brokerFailedAt = 0;
 let localHandle: ((message: WireRequest) => void) | undefined;
 const localPending = new Map<number, (reply: WireReply) => void>();
@@ -447,13 +478,25 @@ function setRef(child: ChildProcess, busy: boolean): void {
   }
 }
 
-function startBroker(): typeof broker {
+function updateRef(state: BrokerState): void {
+  setRef(
+    state.child,
+    !!(
+      state.pending.size ||
+      state.queued.length ||
+      state.pipes.size ||
+      state.pipeReaders
+    ),
+  );
+}
+
+function startBroker(): BrokerState | undefined {
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
   let child: ChildProcess;
   try {
-    // Its own process group, which every child it starts inherits: if the
-    // broker dies, the group is how its still-running children are found.
+    // Ordinary children inherit its group. A piped child has a separate,
+    // registered group so cancelling one does not kill its siblings.
     child = spawn(process.execPath, ["-e", BROKER_SCRIPT], {
       stdio: ["pipe", "pipe", "inherit"],
       env,
@@ -464,11 +507,16 @@ function startBroker(): typeof broker {
     return undefined;
   }
   child.unref();
-  const state = {
+  let reportReady!: (ready: boolean) => void;
+  const state: BrokerState = {
     child,
     ready: false,
-    pending: new Map<number, Pending>(),
-    queued: [] as Pending[],
+    pending: new Map(),
+    queued: [],
+    pipes: new Map(),
+    pipeReaders: 0,
+    pipeUsable: true,
+    readiness: new Promise((resolve) => (reportReady = resolve)),
   };
   const readyTimer = setTimeout(() => {
     if (!state.ready) child.kill("SIGKILL");
@@ -487,21 +535,37 @@ function startBroker(): typeof broker {
       const line = buffered.slice(0, at);
       buffered = buffered.slice(at + 1);
       if (!line) continue;
-      const reply = JSON.parse(line) as WireReply & { ready?: boolean };
+      const reply = JSON.parse(line) as
+        PipedReply | (WireReply & { ready?: boolean });
+      if ("pipe" in reply) {
+        state.pipes.get(reply.id)?.receive(reply);
+        continue;
+      }
       if (reply.ready) {
         state.ready = true;
+        reportReady(state.pipeUsable);
         clearTimeout(readyTimer);
         for (const entry of state.queued.splice(0)) write(state, entry);
         continue;
       }
       const entry = state.pending.get(reply.id);
       state.pending.delete(reply.id);
-      if (state.pending.size === 0) setRef(child, false);
+      updateRef(state);
       entry?.settle(reply);
     }
   });
+  const losePipes = (): void => {
+    state.pipeUsable = false;
+    reportReady(false);
+    for (const pipe of state.pipes.values()) pipe.lost();
+    updateRef(state);
+  };
+  let goneHandled = false;
   const onGone = (): void => {
+    if (goneHandled) return;
+    goneHandled = true;
     clearTimeout(readyTimer);
+    losePipes();
     if (broker === state) broker = undefined;
     if (!state.ready) brokerFailedAt = Date.now();
     // A child the broker started outlives it. Before an in-flight request is
@@ -534,7 +598,11 @@ function startBroker(): typeof broker {
   };
   child.once("exit", onGone);
   child.once("error", onGone);
-  child.stdin?.on("error", () => undefined);
+  child.stdin?.on("error", losePipes);
+  child.stdin?.once("close", losePipes);
+  child.stdout?.on("error", losePipes);
+  child.stdout?.once("end", losePipes);
+  child.stdout?.once("close", losePipes);
   setRef(child, false);
   return state;
 }
@@ -774,6 +842,7 @@ function cancel(id: number): void {
     const index = broker.queued.findIndex((entry) => entry.message.id === id);
     if (index >= 0) {
       const [entry] = broker.queued.splice(index, 1);
+      updateRef(broker);
       entry?.settle({
         id,
         error: { code: "ABORT_ERR", message: "The operation was aborted" },
@@ -892,6 +961,76 @@ export async function brokerBoundedStdout(
 export function startSpawnBroker(): void {
   if (!brokerEnabled() || broker) return;
   broker = startBroker();
+}
+
+/** Wait for the current broker, or start it within the ordinary backoff. */
+export async function pipedSpawnBrokerReady(): Promise<boolean> {
+  if (
+    !brokerEnabled() ||
+    (process.platform !== "linux" && process.platform !== "darwin") ||
+    typeof process.execve !== "function" ||
+    (!broker && Date.now() - brokerFailedAt < RETRY_AFTER_FAILURE_MS)
+  )
+    return false;
+  broker ??= startBroker();
+  const state = broker;
+  if (!state?.pipeUsable) return false;
+  state.pipeReaders++;
+  updateRef(state);
+  try {
+    return (await state.readiness) && state === broker && state.pipeUsable;
+  } finally {
+    state.pipeReaders--;
+    updateRef(state);
+  }
+}
+
+/** A synchronous pending handle on a ready broker. Never runs in the VM. */
+export function brokerPipedChild(spec: PipedLaunch): BrokerPipedChild {
+  const state = broker;
+  if (
+    !brokerEnabled() ||
+    !state?.ready ||
+    !state.pipeUsable ||
+    state.pipes.size >= PIPE_RUN_LIMIT ||
+    (process.platform !== "linux" && process.platform !== "darwin") ||
+    typeof process.execve !== "function"
+  )
+    throw new Error("Piped process broker unavailable.");
+  const { stdin } = state.child;
+  if (!stdin) throw new Error("Piped process broker unavailable.");
+  const { file, cwd, home, args } = spec;
+  if (args.length > 128)
+    throw new Error("Piped process launch exceeds its limit.");
+  let characters = file.length + cwd.length + home.length;
+  for (const arg of args) characters += arg.length;
+  const launch = { file, cwd, home, args: [...args] };
+  if (
+    characters > PIPE_LAUNCH_BYTES ||
+    Buffer.byteLength(JSON.stringify(launch)) > PIPE_LAUNCH_BYTES
+  )
+    throw new Error("Piped process launch exceeds its limit.");
+  const id = nextId++;
+  const child = new BrokerPipedChild(
+    {
+      send(message) {
+        if (!state.pipeUsable || !state.pipes.has(id)) return;
+        try {
+          stdin.write(`${JSON.stringify({ ...message, id })}\n`);
+        } catch {
+          child.lost();
+        }
+      },
+      release() {
+        state.pipes.delete(id);
+        updateRef(state);
+      },
+    },
+    launch,
+  );
+  state.pipes.set(id, child);
+  updateRef(state);
+  return child;
 }
 
 /** Test seam: the script every broker process runs (`node -e`). */

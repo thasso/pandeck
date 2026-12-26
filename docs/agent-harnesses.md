@@ -550,22 +550,23 @@ next turn until the user changes or resets it. It never runs the old target. See
 Antigravity's registration is unavailable. It does not use the internal ACP
 client or account library in `app/server/src/antigravity/`. The pilot has no
 production callers. Its `localHost.ts` is a standalone Node execution option for
-Linux and macOS, outside the server's request path. It is not a fallback for
-managed accounts. Production CLI ownership on the shared Worker and packaged Bun
-compatibility are separate work.
+Linux and macOS, outside the server's request path. It is not a fallback.
+`brokerHost.ts` is the pilot's adoption-only host for the shared Worker. It uses
+the existing spawn broker on Linux and macOS. It does not create slots, run
+interactive login or start the CLI directly.
 
 The trusted operator supplies the absolute path to the installed official CLI
 and an existing private profile root intended for `DATA_DIR`. One local host and
 one account owner use that root, with no competing writer. The host resolves
-both paths and checks that the executable is outside the root. It creates
-private `<slot-id>/{home,work}` directories exclusively or adopts existing
-private directories explicitly. Slot IDs are single lowercase segments, not
-emails or account IDs. Adoption rejects symlinks below the root. A slot ID is
-never reissued by the same host, even after failure. The adapter does not read,
-copy, sync or delete stored credentials, inject provider tokens, or pool
-subscriptions. A separate `HOME` prevents accidental profile mix-ups. It is not
-a sandbox or keyring boundary. The local credentials are accessible to same-user
-and root-equivalent processes.
+both paths and checks that the executable is outside the root. The standalone
+host can create private `<slot-id>/{home,work}` directories exclusively. Both
+hosts can adopt existing private directories explicitly. Slot IDs are single
+lowercase segments, not emails or account IDs. Adoption rejects symlinks below
+the root. A slot ID is never reissued by the same host, even after failure. The
+adapter does not read, copy, sync or delete stored credentials, inject provider
+tokens, or pool subscriptions. A separate `HOME` prevents accidental profile
+mix-ups. It is not a sandbox or keyring boundary. The local credentials are
+accessible to same-user and root-equivalent processes.
 
 Every command uses a replacement `HOME`-only environment and no shell. ACP runs
 in the synthetic workspace; status, login, logout and quota run in the home. No
@@ -601,12 +602,15 @@ minutes for private login) and bounds captured output on each pipe. It fails
 rather than returning a truncated receipt. Each invocation has its own process
 group. The host confirms leader exit and group disappearance, including when a
 remaining member holds a pipe. Cleanup is bounded; failure to confirm quiet
-fences the slot in that host. This covers cooperative children that stay in the
-group, not processes that leave it. Even an unreaped zombie can prevent a quiet
-receipt. The owner refuses concurrent operations for the same account, including
-while setup fails or a cancelled command exits. An open session holds admission
-between turns and after Stop, until awaited disposal and host cleanup. Different
-accounts with distinct slots can proceed independently.
+fences the slot in that host. For the broker host, the server records the group
+before it authorizes the target to run. Missing broker receipts fence the slot
+and retire its connected view even if a cleanup signal succeeded. This covers
+children that stay in the group, not processes that leave it. Even an unreaped
+zombie can prevent a quiet receipt. The owner refuses concurrent operations for
+the same account, including while setup fails or a cancelled command exits. An
+open session holds admission between turns and after Stop, until awaited
+disposal and host cleanup. Different accounts with distinct slots can proceed
+independently.
 
 The underlying client opens or resumes one ACP v1 session per child with exact
 model and effort in default mode. It streams text and tool status, denies ACP
@@ -649,11 +653,13 @@ confirmed release, the caller can explicitly resume in the same live account
 generation in a fresh child. This is not resume across an owner restart.
 
 Before activation, verify two distinct real identities. Two homes signed into
-one identity are not that proof. Define production placement, Bun compatibility,
-account/session admission and restart ownership. Enforce host, workspace,
-configuration, native-tool and MCP approval policy outside this client. ACP
-denial covers only actions that ask for permission, and the pilot has no app MCP
-correlation or production spawn path.
+one identity are not that proof. Verify the official CLI on supported runtimes
+and define production account/session admission and restart ownership. Enforce
+host, workspace, configuration, native-tool and MCP approval policy outside this
+client. ACP denial covers only actions that ask for permission, and the pilot
+has no app MCP correlation. If the server and broker both die, a group does not
+confirm quiet, or a program leaves its group, the operator must confirm cleanup
+before adopting in a new host.
 
 ## Status
 

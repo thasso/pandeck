@@ -11,11 +11,43 @@ const cwd = process.cwd();
 const env = Object.keys(process.env);
 const trace = (value) =>
   fs.appendFileSync(path.join(home, "trace"), JSON.stringify(value) + "\n");
-trace({ argv, cwd, env, pid: process.pid });
+trace({ argv, cwd, env, pid: process.pid, parent: process.ppid });
 assert.deepEqual(env, ["HOME"]);
+const signedOut = path.join(home, "signed-out");
+if (config.capture && argv[0] !== "acp") {
+  const write = (pipe, bytes) => pipe.write(Buffer.alloc(bytes, 113));
+  write(process.stdout, config.capture.stdout);
+  write(process.stderr, config.capture.stderr);
+  return;
+}
+if (argv[0] === "usage") {
+  assert.deepEqual(argv, ["usage", "--json"]);
+  assert.equal(cwd, home);
+  if (config.stallQuota) {
+    process.on('SIGTERM', () => {});
+    setInterval(() => {}, 1_000);
+    return;
+  }
+  process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage",
+    data: { groups: [{ name: config.group, buckets: [{
+      id: "synthetic", window: "day", remaining_fraction: 0.75,
+    }] }] } } }));
+  return;
+}
+if (argv[0] === "logout") {
+  assert.deepEqual(argv, ["logout"]);
+  assert.equal(cwd, home);
+  fs.writeFileSync(signedOut, "");
+  return;
+}
 if (argv[0] === "login") {
   assert.deepEqual(argv, ["login", "--status"]);
   assert.equal(cwd, home);
+  if (fs.existsSync(signedOut)) {
+    process.stderr.write("Error: not signed in; run 'agy login' to sign in\n");
+    process.exitCode = 1;
+    return;
+  }
   process.stdout.write("Signed in as " + config.email + " (Google OAuth).\n");
   return;
 }
@@ -67,6 +99,15 @@ const chunk = (text, id = sessionId) =>
       },
     },
   });
+const afterRelease = (marker, callback) => {
+  const confirm = () => {
+    if (!fs.existsSync(path.join(home, marker))) return;
+    watcher.close();
+    callback();
+  };
+  const watcher = fs.watch(home, confirm);
+  confirm();
+};
 const readline = require("node:readline").createInterface({
   input: process.stdin,
 });
@@ -86,10 +127,12 @@ readline.on("line", (raw) => {
   switch (method) {
     case "initialize":
       assert.deepEqual(params, { protocolVersion: 1, clientCapabilities: {} });
-      result(id, {
+      const initialized = () => result(id, {
         protocolVersion: 1,
         agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
       });
+      if (config.holdInitialize) afterRelease("release-initialize", initialized);
+      else initialized();
       return;
     case "session/new":
     case "session/resume": {
@@ -181,7 +224,8 @@ readline.on("line", (raw) => {
     case "session/close":
       assert.deepEqual(params, { sessionId });
       assert.equal(turn, undefined);
-      result(id, {});
+      if (config.holdClose) afterRelease("release-close", () => result(id, {}));
+      else result(id, {});
       return;
     default:
       assert.fail("Unexpected synthetic ACP call");

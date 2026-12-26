@@ -1,6 +1,6 @@
 import { duration, record } from "./protocol.ts";
 
-const MAX_OUTPUT = 1024 * 1024;
+export const QUOTA_CAPTURE_BYTES = 1024 * 1024;
 
 type Bucket = {
   id: string;
@@ -106,7 +106,11 @@ export async function readQuota(
   if (signal.aborted) throw failed();
   let result: Awaited<ReturnType<typeof exec>>;
   try {
-    result = await exec({ signal, timeoutMs, maxOutputBytes: MAX_OUTPUT });
+    result = await exec({
+      signal,
+      timeoutMs,
+      maxOutputBytes: QUOTA_CAPTURE_BYTES,
+    });
   } catch {
     throw failed();
   }
@@ -114,7 +118,7 @@ export async function readQuota(
     signal.aborted ||
     result.exitCode !== 0 ||
     !Buffer.isBuffer(result.stdout) ||
-    result.stdout.length > MAX_OUTPUT
+    result.stdout.length > QUOTA_CAPTURE_BYTES
   ) {
     throw failed();
   }

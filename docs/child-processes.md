@@ -15,10 +15,9 @@ WebSocket message and health check waited behind them.
 
 ## The spawn broker
 
-`app/server/src/spawnBroker.ts` is one small, long-lived helper process. The
-server writes one JSON line per request (program, arguments, cwd, full
-environment, optional stdin, output limit) and reads one back; the helper runs
-the same `execFile`/`spawn` call the server used to make, so exit codes, error
+`app/server/src/spawnBroker.ts` starts one small, long-lived helper process. For
+an ordinary command, the server writes one JSON line and reads one back. The
+helper runs the same `execFile` or `spawn` call as before, so exit codes, error
 codes and truncation keep their meaning. Cancelling a request kills its child.
 In a process of the production server's size, 60 git calls stalled the event
 loop for at most 0.8 ms through the broker, against 266 ms per call forked
@@ -32,11 +31,11 @@ directly.
 - Each request carries the caller's environment (`childProcessEnv()`, which adds
   the package proxy's bundle to `process.env`), so later changes to either reach
   children exactly as before (`docs/package-proxy.md`).
-- Unavailable broker: requests that never reached it run in-process through the
-  same handler; a request the broker accepted and then lost is an execution
-  failure, because only the caller may decide to retry a mutation. The broker
-  runs in its own process group, and that group is sent SIGKILL before any
-  in-flight request is answered, so no child it started keeps writing once a
+- Unavailable broker: ordinary requests that never reached it run in-process
+  through the same handler. A request the broker accepted and then lost is an
+  execution failure, because only the caller may decide to retry a mutation. The
+  broker runs in its own process group, and that group is sent SIGKILL before
+  any in-flight request is answered, so no child it started keeps writing once a
   caller releases its repo lock. A request with an exit receipt (the Worker's
   checkout git) is answered only once that group has exited (`docs/workers.md`,
   "Failure and restart: broker death"); every other request fails at once. A
@@ -49,9 +48,38 @@ directly.
   (`docs/deployment.md#bun-package`). The tests run it on Node. In the package,
   synchronous spawns go through a `child_process` shim, because Bun would
   otherwise start them with the environment from before the boot scrub.
-- `gitExec.ts` is the broker's first client and the only one today. Claude
-  sessions fork once per run to start the CLI (its tools are the CLI's own
-  children); pi runs agent commands in-process and still forks per command.
+- `gitExec.ts` uses the ordinary command path. Claude sessions fork once per run
+  to start the CLI (its tools are the CLI's own children); pi runs agent
+  commands in-process and still forks per command.
+
+### Broker-only piped children
+
+The internal Antigravity pilot uses a different operation on the same JSONL
+pipes. Callers wait for broker readiness before launching. Piped children never
+fall back to a server fork and a request is never replayed on a new broker.
+
+The broker spawns one detached group per invocation. Its leader starts a fixed
+bootstrap script and waits for one byte. The server records the group ID before
+it authorizes that byte. The bootstrap then replaces itself with the executable
+in the bound directory and with only `HOME` in the environment. The PID and
+process group stay the same. No target stdin reaches the pipe ahead of the
+marker. A bootstrap refusal uses exit status 125, which this operation treats as
+a failure even if the target returns it itself.
+
+Each output pipe has separate credit for binary chunks up to 64 KiB. A stalled
+reader cannot stop traffic from the other pipe or another request. A write
+callback waits for the underlying child-pipe callback. Launch, pending writes,
+post-exit drain and cleanup have separate deadlines.
+
+Quiet requires the leader to exit, its group to disappear and its pipes to
+settle. On cancellation the broker gives the group up to 150 ms after SIGTERM
+before SIGKILL. On leader exit it kills remaining group members and still drains
+the output. A lost broker or pipe makes the server kill any group it still
+records for the lost request. The broker also kills its detached groups on
+server pipe loss or orderly shutdown. These signals do not prove quiet if a
+receipt is missing. The pilot fences the slot in that case, also when a zombie
+keeps the group present past the deadline. This is separate from git's unbounded
+broker-group exit receipt. Neither mechanism is a sandbox.
 
 ## Fewer spawns in the first place
 

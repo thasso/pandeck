@@ -1,5 +1,5 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
+import type { PipedChild } from "../pipedChild.ts";
 import { opaqueId } from "./protocol.ts";
 import { readQuota } from "./quota.ts";
 import { openAcpSession } from "./session.ts";
@@ -10,7 +10,7 @@ type Command = Readonly<{
   cwd: string;
   env: Readonly<{ HOME: string }>;
 }>;
-type Launch = (command: Command) => ChildProcessWithoutNullStreams;
+type Launch = (command: Command) => PipedChild;
 type RunQuota = Parameters<typeof readQuota>[1];
 type Exec = (
   command: Command & Parameters<RunQuota>[0],

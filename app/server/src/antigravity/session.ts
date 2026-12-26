@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import type { PipedChild } from "../pipedChild.ts";
 import { addAbortListener } from "node:events";
 import { duration, malformed, opaqueId, record } from "./protocol.ts";
 import { AcpStdio, frameLimitError, MAX_FRAME } from "./stdio.ts";
@@ -146,7 +146,7 @@ export function acpDeadlines(deadlines: OpenOptions["deadlines"]) {
 export async function openAcpSession(
   profileKey: string,
   options: OpenOptions,
-  launch: (cwd: string) => ChildProcessWithoutNullStreams,
+  launch: (cwd: string) => PipedChild,
 ) {
   const { cwd, model, effort, resume, signal, deadlines } = options;
   const resumeId = resume?.sessionId;

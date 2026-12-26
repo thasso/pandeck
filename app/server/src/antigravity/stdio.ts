@@ -1,5 +1,5 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { Buffer } from "node:buffer";
+import type { PipedChild } from "../pipedChild.ts";
 import { malformed, record } from "./protocol.ts";
 
 export const MAX_FRAME = 4 * 1024 * 1024;
@@ -60,7 +60,7 @@ export class AcpStdio {
   private queuedBytes = 0;
 
   constructor(
-    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly child: PipedChild,
     private readonly controlMs: number,
     private readonly graceMs: number,
     private readonly incoming: (
