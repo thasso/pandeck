@@ -17,6 +17,7 @@ import {
   type GithubActionsRunWatchSource,
   type GithubActionsWorkflowWatchSource,
   type GithubReviewWatchSource,
+  type GmailThreadReplyWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
   type WatchDetail,
@@ -102,6 +103,16 @@ import type {
   GithubWorkflowCompletion,
   GithubWorkflowCursor,
 } from "../watches/watchGithubActionsWorkflowScan.ts";
+import {
+  gmailClaimsOwed,
+  gmailStatus,
+  publicGmailProgress,
+  publicGmailSettings,
+  publicGmailSource,
+  savedGmailBatch,
+  savedGmailState,
+} from "../watches/watchGmailState.ts";
+import type { GmailWatchBinding } from "../gmailWatchContract.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
@@ -225,9 +236,18 @@ export type GithubActionsRunWatchCursor = { actionsRun: { attempt: number } };
 export type GithubActionsWorkflowWatchCursor = {
   actionsWorkflow: GithubWorkflowCursor;
 };
+/**
+ * A Gmail thread reply Watch's progress (`docs/watches.md`): every message
+ * ID it has seen in its thread, excluded and nonmatching ones included,
+ * ascending, at most 1,000 over its life. Its own key, so it is never read
+ * as another kind's. Private: never in a summary, detail, card, history,
+ * log or prompt.
+ */
+export type GmailThreadReplyWatchCursor = { gmailSeen: string[] };
 export type WatchCursor =
   | JiraWatchCursor
   | SlackWatchCursor
+  | GmailThreadReplyWatchCursor
   | GithubWatchCursor
   | GithubCiWatchCursor
   | GithubReviewWatchCursor
@@ -391,9 +411,39 @@ export type GithubActionsWorkflowWatchDefinition = DefinitionSettings & {
   actionsWorkflowPin: GithubWorkflowPins;
 };
 
+/**
+ * A Gmail thread reply Watch's definition: its source (thread and optional
+ * sender filter), Once or Continuous, and the private account binding
+ * (`authority`) every read must prove again. Private, like the other
+ * pins: never in a summary, detail, card, history, log or prompt.
+ */
+export type GmailThreadReplyWatchDefinition = DefinitionSettings & {
+  source: GmailThreadReplyWatchSource;
+  authority: GmailWatchBinding;
+};
+
+/**
+ * The facts a Gmail Watch's owed match was made under, written with it and
+ * dropped when it settles (`savedGmailState`): its batch, check time and
+ * count, the new qualifying message IDs, the thread, filter, frequency,
+ * account binding and target session. Private; never shown.
+ */
+export type GmailWatchOwed = {
+  batchId: string;
+  matchedAtMs: number;
+  count: number;
+  ids: string[];
+  threadId: string;
+  senderEmail?: string;
+  frequency: WatchSummary["frequency"];
+  binding: GmailWatchBinding;
+  sessionId: string;
+};
+
 export type WatchDefinition =
   | JiraWatchDefinition
   | SlackWatchDefinition
+  | GmailThreadReplyWatchDefinition
   | GithubWatchDefinition
   | GithubCiWatchDefinition
   | GithubReviewWatchDefinition
@@ -437,6 +487,13 @@ type Progress = Pick<
    * never shown, the match names up to three.
    */
   actionsWorkflowOwed?: GithubWorkflowCompletion[];
+  /**
+   * A Gmail Watch's own session, stamped at creation and kept by every
+   * write, as for an Actions run Watch (`savedGmailState`). Private.
+   */
+  gmailSessionId?: string;
+  /** A Gmail Watch's owed match evidence ({@link GmailWatchOwed}). */
+  gmailOwed?: GmailWatchOwed;
 };
 
 export interface WatchRecord {
@@ -556,6 +613,26 @@ export type GithubActionsWorkflowWatchRecord = WatchRecord & {
   definition: GithubActionsWorkflowWatchDefinition;
   progress: Progress & { cursor: GithubActionsWorkflowWatchCursor };
 };
+
+/**
+ * A Gmail thread reply Watch's record. Its saved state is typed but
+ * unchecked: every consumer reads it strictly (`watchGmailState.ts`) first.
+ */
+export type GmailThreadReplyWatchRecord = WatchRecord & {
+  definition: GmailThreadReplyWatchDefinition;
+  progress: Progress & { cursor: GmailThreadReplyWatchCursor };
+};
+
+/**
+ * A Gmail Watch, by its source alone: its check and delivery read the
+ * saved state strictly and fail only it. Never a GitHub, Jira or Slack
+ * Watch, so it never falls to their arms.
+ */
+export function isGmailWatch(
+  row: WatchRecord,
+): row is GmailThreadReplyWatchRecord {
+  return row.definition.source.kind === "gmailThreadReply";
+}
 
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
@@ -756,6 +833,12 @@ const actionsRunEvidence = new WeakSet<object>();
  */
 const actionsWorkflowEvidence = new WeakSet<object>();
 
+/**
+ * Stand-in definitions whose stored record carried Gmail Watch evidence
+ * ({@link gmailMarked}) that the stand-in drops with its binding.
+ */
+const gmailEvidence = new WeakSet<object>();
+
 /** A plain object, or undefined: what a restore left needn't be one. */
 function objectOf(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -830,6 +913,22 @@ function actionsWorkflowMarked(
 }
 
 /**
+ * Whether a saved progress carries a Gmail Watch's own evidence, whatever
+ * its value: its cursor marker (`gmailSeen`), its session binding
+ * (`gmailSessionId`) or its owed evidence (`gmailOwed`). Only that kind
+ * writes any of them; its definition's `authority` is a shared name, so
+ * never evidence.
+ */
+function gmailMarked(_definition: unknown, progress: unknown): boolean {
+  const saved = objectOf(progress) ?? {};
+  return (
+    Object.hasOwn(objectOf(saved.cursor) ?? {}, "gmailSeen") ||
+    Object.hasOwn(saved, "gmailSessionId") ||
+    Object.hasOwn(saved, "gmailOwed")
+  );
+}
+
+/**
  * A stored row as a Watch record. An issue or issue comment Watch whose
  * source, definition or progress can't be read (lost, not an object, naming
  * another or no kind, or JSON that doesn't parse) is still read, so it can't
@@ -852,8 +951,10 @@ function actionsWorkflowMarked(
  * one only when neither issue nor review request evidence survives beside
  * it. So is a workflow Watch ({@link actionsWorkflowMarked},
  * `savedActionsWorkflowState`), its stand-in one only when no issue, review
- * request or Actions run evidence survives beside it. Damage that names
- * none of these reads as before.
+ * request or Actions run evidence survives beside it. A Gmail Watch is
+ * read the same way ({@link gmailMarked}, `savedGmailState`), its stand-in
+ * one only when no GitHub pinned evidence survives beside it. Damage that
+ * names none of these reads as before.
  */
 function record(row: Row): WatchRecord {
   const base = {
@@ -877,6 +978,8 @@ function record(row: Row): WatchRecord {
   const runMarker = actionsRunMarked(savedDefinition, savedProgress);
   const workflowNamed = kind === "githubActionsWorkflow";
   const workflowMarker = actionsWorkflowMarked(savedDefinition, savedProgress);
+  const gmailNamed = kind === "gmailThreadReply";
+  const gmailMarker = gmailMarked(savedDefinition, savedProgress);
   const cursor = objectOf(savedProgress?.cursor) ?? {};
   const stateMarker = Object.hasOwn(cursor, "issueState");
   const commentMarker = commentMarked(savedProgress);
@@ -890,9 +993,11 @@ function record(row: Row): WatchRecord {
   const requests = requestNamed || requestMarker;
   const runs = runNamed || runMarker;
   const workflows = workflowNamed || workflowMarker;
+  const gmails = gmailNamed || gmailMarker;
   if (
-    (!issue && !requests && !runs && !workflows) ||
-    ((named || requestNamed || runNamed || workflowNamed) && savedProgress)
+    (!issue && !requests && !runs && !workflows && !gmails) ||
+    ((named || requestNamed || runNamed || workflowNamed || gmailNamed) &&
+      savedProgress)
   )
     return {
       ...base,
@@ -905,7 +1010,7 @@ function record(row: Row): WatchRecord {
         : JSON.parse(row.progress_json)) as Progress,
     };
   let standIn = savedDefinition as unknown as WatchDefinition;
-  if (!named && !requestNamed && !runNamed && !workflowNamed) {
+  if (!named && !requestNamed && !runNamed && !workflowNamed && !gmailNamed) {
     // Its settings shown as stored scalars; never its pins or a locator.
     const {
       source: _source,
@@ -924,7 +1029,9 @@ function record(row: Row): WatchRecord {
             ? "githubReviewRequest"
             : runs
               ? "githubActionsRun"
-              : "githubActionsWorkflow"
+              : workflows
+                ? "githubActionsWorkflow"
+                : "gmailThreadReply"
           : commentMarker && !stateMarker
             ? "githubIssueComment"
             : "githubIssueState",
@@ -933,6 +1040,7 @@ function record(row: Row): WatchRecord {
     unreadable.add(standIn);
     if (runs) actionsRunEvidence.add(standIn);
     if (workflows) actionsWorkflowEvidence.add(standIn);
+    if (gmails) gmailEvidence.add(standIn);
   }
   // Its progress, readable or not, is never written from this record.
   const saved = (savedProgress ?? {}) as Progress;
@@ -976,7 +1084,9 @@ function activeUnexpiredCount(now: number): number {
   const rows = getDb()
     .prepare(`SELECT * FROM session_watches WHERE state = 'active' AND ${LIVE}`)
     .all() as unknown as Row[];
-  return rows.filter((row) => !watchExpired(record(row), now)).length;
+  return rows
+    .map(record)
+    .filter((row) => gmailTargetAgrees(row) && !watchExpired(row, now)).length;
 }
 
 function due(now: number): WatchRecord[] {
@@ -988,7 +1098,7 @@ function due(now: number): WatchRecord[] {
       .all(now) as unknown as Row[]
   )
     .map(record)
-    .filter((row) => !hasPending(row));
+    .filter((row) => gmailTargetAgrees(row) && !hasPending(row));
 }
 
 function insert(
@@ -1003,11 +1113,18 @@ function insert(
 ): string {
   return write((touched) => {
     const db = getDb();
-    const { total, own } = db
-      .prepare(
-        `SELECT count(*) AS total, count(CASE WHEN session_id = ? THEN 1 END) AS own FROM session_watches WHERE ${LIVE}`,
-      )
-      .get(sessionId) as { total: number; own: number };
+    const { total } = db
+      .prepare(`SELECT count(*) AS total FROM session_watches WHERE ${LIVE}`)
+      .get() as { total: number };
+    // Every stored Watch counts toward the total; a session is charged only
+    // for its own.
+    const own = (
+      db
+        .prepare(
+          `SELECT * FROM session_watches WHERE session_id = ? AND ${LIVE}`,
+        )
+        .all(sessionId) as unknown as Row[]
+    ).filter(storedTargetAgrees).length;
     if (total >= MAX_WATCHES || own >= MAX_PER_SESSION)
       throw new WatchCapacityError(
         "Watch limit reached. Remove an existing Watch first.",
@@ -1056,6 +1173,24 @@ function createSlack(
       ? threadTs
       : clock;
   return insert(sessionId, definition, { ts }, now);
+}
+
+/**
+ * Internal only: the caller proved the account and read the thread at
+ * admission; `cursor` is that silent baseline, every visible ID. Nothing is
+ * owed at creation. The session binding is stamped here, its one write.
+ */
+function createGmail(
+  sessionId: string,
+  definition: GmailThreadReplyWatchDefinition,
+  cursor: GmailThreadReplyWatchCursor,
+  now: number,
+  nextCheckAtMs: number,
+): string {
+  return insert(sessionId, definition, cursor, now, {
+    nextCheckAtMs,
+    progress: { cursor, gmailSessionId: sessionId, lastCheckedAtMs: now },
+  });
 }
 
 /**
@@ -1136,7 +1271,9 @@ function createGithub(
  * (`savedActionsWorkflowState`, `issueStatus`). A record of another kind
  * carrying review request, Actions run or workflow evidence
  * ({@link reviewRequestMarked}, {@link actionsRunMarked},
- * {@link actionsWorkflowMarked}) records nothing.
+ * {@link actionsWorkflowMarked}) records nothing. A Gmail Watch is recorded
+ * the same way (`savedGmailState`, `gmailStatus`), and a record of another
+ * kind carrying Gmail evidence ({@link gmailMarked}) records nothing.
  */
 function recordHistory(
   id: string,
@@ -1151,6 +1288,7 @@ function recordHistory(
   const reviewRequests = source.kind === "githubReviewRequest";
   const actionsRun = source.kind === "githubActionsRun";
   const actionsWorkflow = source.kind === "githubActionsWorkflow";
+  const gmail = source.kind === "gmailThreadReply";
   const states = [saved, ...(before ? [before] : [])];
   if (
     (!reviewRequests &&
@@ -1164,7 +1302,9 @@ function recordHistory(
     (!actionsWorkflow &&
       states.some((state) =>
         actionsWorkflowMarked(state.definition, state.progress),
-      ))
+      )) ||
+    (!gmail &&
+      states.some((state) => gmailMarked(state.definition, state.progress)))
   )
     return;
   if (
@@ -1174,60 +1314,68 @@ function recordHistory(
       issueComments ||
       reviewRequests ||
       actionsRun ||
-      actionsWorkflow) &&
+      actionsWorkflow ||
+      gmail) &&
     states.some(
       (state) =>
         "error" in
-        (actionsWorkflow
-          ? savedActionsWorkflowState(
+        (gmail
+          ? savedGmailState(
               state as Pick<
-                GithubActionsWorkflowWatchRecord,
+                GmailThreadReplyWatchRecord,
                 "sessionId" | "state" | "definition"
               > & { progress: unknown },
             )
-          : actionsRun
-            ? savedActionsRunState(
+          : actionsWorkflow
+            ? savedActionsWorkflowState(
                 state as Pick<
-                  GithubActionsRunWatchRecord,
+                  GithubActionsWorkflowWatchRecord,
                   "sessionId" | "state" | "definition"
                 > & { progress: unknown },
               )
-            : reviewRequests
-              ? savedReviewRequestState(
+            : actionsRun
+              ? savedActionsRunState(
                   state as Pick<
-                    GithubReviewRequestWatchRecord,
-                    "state" | "definition"
+                    GithubActionsRunWatchRecord,
+                    "sessionId" | "state" | "definition"
                   > & { progress: unknown },
                 )
-              : issueComments
-                ? savedIssueCommentState(
+              : reviewRequests
+                ? savedReviewRequestState(
                     state as Pick<
-                      GithubIssueCommentWatchRecord,
+                      GithubReviewRequestWatchRecord,
                       "state" | "definition"
                     > & { progress: unknown },
                   )
-                : issue
-                  ? savedIssueState(
+                : issueComments
+                  ? savedIssueCommentState(
                       state as Pick<
-                        GithubIssueWatchRecord,
+                        GithubIssueCommentWatchRecord,
                         "state" | "definition"
-                      > & {
-                        progress: unknown;
-                      },
+                      > & { progress: unknown },
                     )
-                  : resolution
-                    ? savedThreadResolutionState(
+                  : issue
+                    ? savedIssueState(
                         state as Pick<
-                          GithubThreadResolutionWatchRecord,
+                          GithubIssueWatchRecord,
                           "state" | "definition"
-                        > & { progress: unknown },
+                        > & {
+                          progress: unknown;
+                        },
                       )
-                    : savedPullRequestCommentState(
-                        state as Pick<
-                          GithubPullRequestCommentWatchRecord,
-                          "state" | "definition"
-                        > & { progress: unknown },
-                      )),
+                    : resolution
+                      ? savedThreadResolutionState(
+                          state as Pick<
+                            GithubThreadResolutionWatchRecord,
+                            "state" | "definition"
+                          > & { progress: unknown },
+                        )
+                      : savedPullRequestCommentState(
+                          state as Pick<
+                            GithubPullRequestCommentWatchRecord,
+                            "state" | "definition"
+                          > & { progress: unknown },
+                        )),
     )
   )
     return;
@@ -1244,11 +1392,14 @@ function recordHistory(
             issueComments ||
             reviewRequests ||
             actionsRun ||
-            actionsWorkflow) &&
+            actionsWorkflow ||
+            gmail) &&
           progress.delivery
         ? comments
           ? pullRequestCommentStatus(progress.delivery)
-          : issueStatus(progress.delivery)
+          : gmail
+            ? gmailStatus(progress.delivery)
+            : issueStatus(progress.delivery)
         : progress.delivery;
   const batch = progress.lastMatch;
   if (!batch) return;
@@ -1261,7 +1412,8 @@ function recordHistory(
     source.kind === "githubIssueComment" ||
     reviewRequests ||
     actionsRun ||
-    actionsWorkflow
+    actionsWorkflow ||
+    gmail
   ) {
     // Before any lookup: a restored ID no check writes isn't even bindable.
     if (
@@ -1297,11 +1449,13 @@ function recordHistory(
                           batch,
                           "pending",
                         )
-                      : !savedActionsWorkflowBatch(
-                          saved.definition,
-                          batch,
-                          "pending",
-                        )
+                      : gmail
+                        ? !savedGmailBatch(saved.definition, batch, "pending")
+                        : !savedActionsWorkflowBatch(
+                            saved.definition,
+                            batch,
+                            "pending",
+                          )
     )
       return;
     if (batch.id === previous) {
@@ -1490,10 +1644,15 @@ function actionsRunTargetAgrees(row: WatchRecord): boolean {
  * Progress without a workflow Watch's frozen evidence of an owed match
  * (`actionsWorkflowOwed`): what every write that settles or expires that
  * match saves, since the evidence lives exactly as long as the match is
- * owed. Other kinds never carry it.
+ * owed, and the same for a Gmail Watch's (`gmailOwed`). Other kinds never
+ * carry either.
  */
 export function withoutOwedEvidence(progress: Progress): Progress {
-  const { actionsWorkflowOwed: _owed, ...rest } = progress;
+  const {
+    actionsWorkflowOwed: _owed,
+    gmailOwed: _gmailOwed,
+    ...rest
+  } = progress;
   return rest;
 }
 
@@ -1541,12 +1700,81 @@ function actionsWorkflowTargetAgrees(row: WatchRecord): boolean {
 }
 
 /**
+ * The one rule for Gmail damage, as for workflows: a Gmail Watch (or a
+ * stand-in for one) whose saved state isn't exactly what its kind writes
+ * (`savedGmailState`), or any other record still carrying that kind's own
+ * binding or markers ({@link gmailMarked}), whatever its value and whatever
+ * its kind says. Such evidence only ever refuses: the record is never
+ * polled, delivered, settled, edited or resumed, and its progress is never
+ * rewritten. It never makes the record a Gmail Watch.
+ */
+export function gmailDamaged(row: WatchRecord): boolean {
+  return isGmailWatch(row)
+    ? "error" in
+        savedGmailState(
+          row as Pick<
+            GmailThreadReplyWatchRecord,
+            "sessionId" | "state" | "definition"
+          > & { progress: unknown },
+        )
+    : gmailMarked(row.definition, row.progress);
+}
+
+/**
+ * Whether a record belongs to the session its row names, as far as Gmail
+ * evidence can tell. One with any, whatever its kind says, needs the session
+ * binding its create stamped, naming exactly that session, and no owed
+ * evidence naming another. A record that fails is nobody's: neither ID is
+ * trusted over the other, so no session is looked up, shown or charged for
+ * it, no list, digest or count has it as a member, and nothing writes or
+ * removes it. True for any record without Gmail evidence.
+ */
+export function gmailTargetAgrees(row: WatchRecord): boolean {
+  const progress = objectOf(row.progress);
+  if (
+    objectOf(objectOf(row.definition)?.source)?.kind !== "gmailThreadReply" &&
+    !gmailMarked(row.definition, progress) &&
+    !gmailEvidence.has(row.definition)
+  )
+    return true;
+  const binding = progress?.gmailSessionId;
+  const owed = objectOf(progress?.gmailOwed);
+  return (
+    typeof binding === "string" &&
+    binding !== "" &&
+    binding === row.sessionId &&
+    (!owed ||
+      !Object.hasOwn(owed, "sessionId") ||
+      owed.sessionId === row.sessionId)
+  );
+}
+
+/**
+ * {@link gmailTargetAgrees} for a stored row that may not even parse: one
+ * that doesn't carries no Gmail evidence, and reads as it always has.
+ */
+function storedTargetAgrees(row: Row): boolean {
+  let saved: WatchRecord;
+  try {
+    saved = record(row);
+  } catch {
+    return true;
+  }
+  return gmailTargetAgrees(saved);
+}
+
+/**
  * Whether an agent may take a record as a Watch of the session its row
- * names: no Actions run or workflow evidence disagrees
- * ({@link actionsRunTargetAgrees}, {@link actionsWorkflowTargetAgrees}).
+ * names: no Actions run, workflow or Gmail evidence disagrees
+ * ({@link actionsRunTargetAgrees}, {@link actionsWorkflowTargetAgrees},
+ * {@link gmailTargetAgrees}).
  */
 export function sessionBoundTargetAgrees(row: WatchRecord): boolean {
-  return actionsRunTargetAgrees(row) && actionsWorkflowTargetAgrees(row);
+  return (
+    actionsRunTargetAgrees(row) &&
+    actionsWorkflowTargetAgrees(row) &&
+    gmailTargetAgrees(row)
+  );
 }
 
 /**
@@ -1554,18 +1782,20 @@ export function sessionBoundTargetAgrees(row: WatchRecord): boolean {
  * crossed another write (pause/resume, an edit, expiry or removal) fails.
  */
 function save(before: WatchRecord, after: WatchRecord): boolean {
+  if (!gmailTargetAgrees(before)) return false;
   // An unreadable record's progress stays as stored: only its own object
   // passes, and nothing derived from it is ever written. So does progress
   // with damaged issue comment evidence, whatever its kind: a pause,
   // deferral or expiry passes its own object, kept in SQL as stored, never
   // serialized again (a number past JSON's range would change, deep nesting
   // would throw). Damaged review request or Actions run evidence is kept
-  // the same way, and so is damaged workflow evidence.
+  // the same way, and so is damaged workflow or Gmail evidence.
   const damaged =
     issueCommentsDamaged(before) ||
     reviewRequestsDamaged(before) ||
     actionsRunDamaged(before) ||
-    actionsWorkflowDamaged(before);
+    actionsWorkflowDamaged(before) ||
+    gmailDamaged(before);
   const kept =
     unreadable.has(after.progress) ||
     (damaged && after.progress === before.progress);
@@ -1600,7 +1830,7 @@ function saveDefinition(
   before: WatchRecord,
   definition: WatchDefinition,
 ): boolean {
-  if (watchStoredUnreadably(before)) return false;
+  if (watchStoredUnreadably(before) || !gmailTargetAgrees(before)) return false;
   return write((touched) => {
     const saved =
       getDb()
@@ -1633,7 +1863,8 @@ function tombstone(ids: readonly string[], touched: Set<string>): void {
 function remove(id: string, sessionId: string): boolean {
   return write((touched) => {
     const row = get(id);
-    if (!row || row.sessionId !== sessionId) return false;
+    if (!row || row.sessionId !== sessionId || !gmailTargetAgrees(row))
+      return false;
     tombstone([id], touched);
     return true;
   });
@@ -1642,7 +1873,9 @@ function remove(id: string, sessionId: string): boolean {
 function removeForSession(sessionId: string): void {
   write((touched) =>
     tombstone(
-      forSession(sessionId).map((row) => row.id),
+      forSession(sessionId)
+        .filter(gmailTargetAgrees)
+        .map((row) => row.id),
       touched,
     ),
   );
@@ -1674,7 +1907,8 @@ export function watchExpired(row: WatchRecord, now: number): boolean {
       isGithubIssueCommentWatch(row) ||
       isGithubReviewRequestWatch(row) ||
       isGithubActionsRunWatch(row) ||
-      isGithubActionsWorkflowWatch(row)) &&
+      isGithubActionsWorkflowWatch(row) ||
+      isGmailWatch(row)) &&
     !savedMs(expiry)
   )
     return false;
@@ -1713,7 +1947,9 @@ export function hasPending(row: WatchRecord): boolean {
               ? actionsRunClaimsOwed(row.progress)
               : isGithubActionsWorkflowWatch(row)
                 ? actionsWorkflowClaimsOwed(row.progress)
-                : watchHasPendingMatch(row.progress);
+                : isGmailWatch(row)
+                  ? gmailClaimsOwed(row.progress)
+                  : watchHasPendingMatch(row.progress);
 }
 
 /**
@@ -1724,14 +1960,16 @@ export function hasPending(row: WatchRecord): boolean {
  * does a pull request comment Watch (`savedPullRequestCommentState`). Other
  * kinds keep their own checks. Review request damage, whatever the
  * record's kind ({@link reviewRequestsDamaged}), leaves none either, and
- * so does Actions run damage ({@link actionsRunDamaged}) and workflow
- * damage ({@link actionsWorkflowDamaged}).
+ * so does Actions run damage ({@link actionsRunDamaged}), workflow
+ * damage ({@link actionsWorkflowDamaged}) and Gmail damage
+ * ({@link gmailDamaged}).
  */
 export function usableProgress(row: WatchRecord): Progress | undefined {
   if (
     reviewRequestsDamaged(row) ||
     actionsRunDamaged(row) ||
-    actionsWorkflowDamaged(row)
+    actionsWorkflowDamaged(row) ||
+    gmailDamaged(row)
   )
     return undefined;
   if (isGithubThreadResolutionWatch(row))
@@ -1861,6 +2099,12 @@ function publicMatch(
       batch,
       delivery === "keep" ? "history" : "pending",
     );
+  if (source.kind === "gmailThreadReply")
+    return savedGmailBatch(
+      definition,
+      batch,
+      delivery === "keep" ? "history" : "pending",
+    );
   const { id, count, matchedAtMs } = batch;
   const facts =
     typeof id === "string" &&
@@ -1878,6 +2122,7 @@ function publicMatch(
     reviewRequests?: unknown;
     actionsRun?: unknown;
     actionsWorkflow?: unknown;
+    gmailThread?: unknown;
   };
   if (
     foreign.reviews !== undefined ||
@@ -1888,7 +2133,8 @@ function publicMatch(
     foreign.issueComments !== undefined ||
     foreign.reviewRequests !== undefined ||
     foreign.actionsRun !== undefined ||
-    foreign.actionsWorkflow !== undefined
+    foreign.actionsWorkflow !== undefined ||
+    foreign.gmailThread !== undefined
   )
     return;
   const ref: unknown = batch.pullRequest;
@@ -1926,6 +2172,7 @@ function publicProgress(
   if (isGithubActionsRunWatch(row)) return publicActionsRunProgress(row);
   if (isGithubActionsWorkflowWatch(row))
     return publicActionsWorkflowProgress(row);
+  if (isGmailWatch(row)) return publicGmailProgress(row);
   const { definition, progress } = row;
   const lastMatch =
     progress.lastMatch && publicMatch(definition, progress.lastMatch, "drop");
@@ -1957,7 +2204,9 @@ function summaryOf(row: WatchRecord): WatchSummary {
         ? publicActionsRunSettings(definition)
         : source.kind === "githubActionsWorkflow"
           ? publicActionsWorkflowSettings(definition)
-          : definition;
+          : source.kind === "gmailThreadReply"
+            ? publicGmailSettings(definition)
+            : definition;
   return {
     id,
     sessionId,
@@ -1977,37 +2226,46 @@ function summaryOf(row: WatchRecord): WatchSummary {
               channelId: source.channelId,
               threadTs: source.threadTs,
             }
-          : source.kind === "githubCi"
-            ? source.number !== undefined
-              ? { kind: source.kind, repo: source.repo, number: source.number }
-              : { kind: source.kind, repo: source.repo, sha: source.sha }
-            : source.kind === "githubReviewThreadReply"
-              ? publicThreadReplyLocator(source)
-              : source.kind === "githubReviewThreadResolved"
-                ? publicThreadResolutionLocator(source)
-                : source.kind === "githubPullRequestComment"
-                  ? // Its pull request alone, never its author filter.
-                    publicPullRequestCommentLocator(source)
-                  : source.kind === "githubIssueState"
-                    ? publicIssueLocator(source)
-                    : source.kind === "githubIssueComment"
-                      ? // Its issue alone, never its author filter.
-                        publicIssueCommentLocator(source)
-                      : source.kind === "githubReviewRequest"
-                        ? // Its repository alone, never its recipient.
-                          publicReviewRequestLocator(source)
-                        : source.kind === "githubActionsRun"
-                          ? // Its repository and run ID, never its pins.
-                            publicActionsRunSource(source)
-                          : source.kind === "githubActionsWorkflow"
-                            ? // Its repository, file and filter, never its pins.
-                              publicActionsWorkflowSource(source)
-                            : // A pull request state or review Watch: its pull request.
-                              {
-                                kind: source.kind,
-                                repo: source.repo,
-                                number: source.number,
-                              },
+          : source.kind === "gmailThreadReply"
+            ? // Its thread alone, never its sender filter.
+              (({ kind, threadId }) => ({ kind, threadId }))(
+                publicGmailSource(source, false),
+              )
+            : source.kind === "githubCi"
+              ? source.number !== undefined
+                ? {
+                    kind: source.kind,
+                    repo: source.repo,
+                    number: source.number,
+                  }
+                : { kind: source.kind, repo: source.repo, sha: source.sha }
+              : source.kind === "githubReviewThreadReply"
+                ? publicThreadReplyLocator(source)
+                : source.kind === "githubReviewThreadResolved"
+                  ? publicThreadResolutionLocator(source)
+                  : source.kind === "githubPullRequestComment"
+                    ? // Its pull request alone, never its author filter.
+                      publicPullRequestCommentLocator(source)
+                    : source.kind === "githubIssueState"
+                      ? publicIssueLocator(source)
+                      : source.kind === "githubIssueComment"
+                        ? // Its issue alone, never its author filter.
+                          publicIssueCommentLocator(source)
+                        : source.kind === "githubReviewRequest"
+                          ? // Its repository alone, never its recipient.
+                            publicReviewRequestLocator(source)
+                          : source.kind === "githubActionsRun"
+                            ? // Its repository and run ID, never its pins.
+                              publicActionsRunSource(source)
+                            : source.kind === "githubActionsWorkflow"
+                              ? // Its repository, file and filter, never its pins.
+                                publicActionsWorkflowSource(source)
+                              : // A pull request state or review Watch: its pull request.
+                                {
+                                  kind: source.kind,
+                                  repo: source.repo,
+                                  number: source.number,
+                                },
     frequency,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
     ...publicProgress(row),
@@ -2016,17 +2274,17 @@ function summaryOf(row: WatchRecord): WatchSummary {
 
 function summary(id: string): WatchSummary | undefined {
   const row = get(id);
-  return row && summaryOf(row);
+  return row && gmailTargetAgrees(row) ? summaryOf(row) : undefined;
 }
 
 function list(): WatchSummary[] {
-  return all().map(summaryOf);
+  return all().filter(gmailTargetAgrees).map(summaryOf);
 }
 
 /** The prompt, filters and bounded history of one live Watch. */
 function detail(id: string): WatchDetail | null {
   const row = get(id);
-  if (!row) return null;
+  if (!row || !gmailTargetAgrees(row)) return null;
   const history = (
     getDb()
       .prepare(
@@ -2041,7 +2299,8 @@ function detail(id: string): WatchDetail | null {
       row.definition.source.kind === "githubIssueComment" ||
       row.definition.source.kind === "githubReviewRequest" ||
       row.definition.source.kind === "githubActionsRun" ||
-      row.definition.source.kind === "githubActionsWorkflow"
+      row.definition.source.kind === "githubActionsWorkflow" ||
+      row.definition.source.kind === "gmailThreadReply"
         ? parsed(entry.entry_json)
         : { value: JSON.parse(entry.entry_json) as unknown };
     const match =
@@ -2094,7 +2353,13 @@ function detail(id: string): WatchDetail | null {
                         ...publicActionsWorkflowSettings(definition),
                         source: publicActionsWorkflowSource(definition.source),
                       }
-                    : { ...definition, prompt: definition.reaction.prompt };
+                    : definition.source.kind === "gmailThreadReply"
+                      ? {
+                          ...publicGmailSettings(definition),
+                          // The authorized detail: its filter included.
+                          source: publicGmailSource(definition.source, true),
+                        }
+                      : { ...definition, prompt: definition.reaction.prompt };
   return {
     id,
     version: row.version,
@@ -2107,29 +2372,36 @@ function detail(id: string): WatchDetail | null {
   };
 }
 
-/** `{revision, live}` for exactly these ids, tombstones included (not live). */
+/**
+ * `{revision, live}` for exactly these ids. A tombstone isn't live, and nor
+ * is a Watch no session can claim ({@link gmailTargetAgrees}): both leave
+ * the topic as a delete at their stored revision, as {@link summary},
+ * {@link list} and {@link digest} leave them out.
+ */
 function revisionsFor(
   ids: readonly string[],
 ): Map<string, { revision: number; live: boolean }> {
-  const read = getDb().prepare(
-    "SELECT revision, deleted_at_ms FROM session_watches WHERE id = ?",
-  );
+  const read = getDb().prepare("SELECT * FROM session_watches WHERE id = ?");
   const out = new Map<string, { revision: number; live: boolean }>();
   for (const id of ids) {
     const row = read.get(id) as
-      { revision: number; deleted_at_ms: number | null } | undefined;
+      (Row & { deleted_at_ms: number | null }) | undefined;
     if (row)
-      out.set(id, { revision: row.revision, live: row.deleted_at_ms === null });
+      out.set(id, {
+        revision: row.revision,
+        live: row.deleted_at_ms === null && storedTargetAgrees(row),
+      });
   }
   return out;
 }
 
 function digest(): StateDigestEntry[] {
-  return getDb()
-    .prepare(
-      `SELECT id, revision FROM session_watches WHERE ${LIVE} ORDER BY id`,
-    )
-    .all() as unknown as StateDigestEntry[];
+  const rows = getDb()
+    .prepare(`SELECT * FROM session_watches WHERE ${LIVE} ORDER BY id`)
+    .all() as unknown as Row[];
+  return rows
+    .filter(storedTargetAgrees)
+    .map(({ id, revision }) => ({ id, revision }));
 }
 
 export const watchStore = {
@@ -2141,6 +2413,7 @@ export const watchStore = {
   create,
   createSlack,
   createGithub,
+  createGmail,
   save,
   saveDefinition,
   remove,

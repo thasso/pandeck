@@ -23,11 +23,13 @@ import {
   isGithubSourceWatch,
   isGithubThreadReplyWatch,
   isGithubThreadResolutionWatch,
+  isGmailWatch,
   isJiraWatch,
   isSlackWatch,
   reviewRequestsDamaged,
   actionsRunDamaged,
   actionsWorkflowDamaged,
+  gmailDamaged,
   sessionBoundTargetAgrees,
   usableProgress,
   watchStore,
@@ -99,6 +101,15 @@ import {
   savedActionsWorkflowState,
 } from "./watchGithubActionsWorkflow.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
+import { GmailWatchError, gmailWatchFailure } from "../gmailWatchRead.ts";
+import { identifyGmailWatch } from "./watchGmail.ts";
+import {
+  gmailBindingOf,
+  GMAIL_WATCH_TEXTS,
+  publicGmailSettings,
+  publicGmailSource,
+  savedGmailState,
+} from "./watchGmailState.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
 export type AgentWatchOperation =
@@ -174,7 +185,14 @@ function snapshot(
                         ...publicActionsWorkflowSettings(definition),
                         source: publicActionsWorkflowSource(definition.source),
                       }
-                    : { ...definition, prompt: definition.reaction.prompt };
+                    : definition.source.kind === "gmailThreadReply"
+                      ? {
+                          // The exact settings reviewed: the sender filter
+                          // too, never the account binding.
+                          ...publicGmailSettings(definition),
+                          source: publicGmailSource(definition.source, true),
+                        }
+                      : { ...definition, prompt: definition.reaction.prompt };
   const state = row ? effectiveWatchState(row, now) : "active";
   // A damaged discussion resolution, pull request comment, issue or issue
   // comment Watch owes nothing it could deliver.
@@ -266,7 +284,9 @@ export async function proposeWatchChange(
           isGithubActionsRunWatch(stored) ||
           actionsRunDamaged(stored) ||
           isGithubActionsWorkflowWatch(stored) ||
-          actionsWorkflowDamaged(stored)))
+          actionsWorkflowDamaged(stored) ||
+          isGmailWatch(stored) ||
+          gmailDamaged(stored)))
     )
       assertUsableWatch(operation, stored);
     if (input.operation === "update") {
@@ -293,7 +313,8 @@ export async function proposeWatchChange(
       // a damaged definition is never copied into its approval.
       ...((isGithubReviewRequestWatch(stored) ||
         isGithubActionsRunWatch(stored) ||
-        isGithubActionsWorkflowWatch(stored)) &&
+        isGithubActionsWorkflowWatch(stored) ||
+        isGmailWatch(stored)) &&
       (operation === "update" || operation === "resume")
         ? { reviewedDefinition: stored.definition }
         : {}),
@@ -350,7 +371,9 @@ function assertTarget(
  * run Watch is held the same way: its resume reads no run, and its evidence
  * on any kind (`actionsRunDamaged`) refuses an edit or resume. So does a
  * workflow Watch's (`savedActionsWorkflowState`, `actionsWorkflowDamaged`):
- * its resume reads no workflow and moves neither cursor nor hold.
+ * its resume reads no workflow and moves neither cursor nor hold. So does a
+ * Gmail Watch's (`savedGmailState`, `gmailDamaged`): its resume proves only
+ * the account, reads no thread and never takes a new baseline.
  */
 function assertUsableWatch(
   operation: WatchChangeApprovalBody["operation"],
@@ -382,10 +405,14 @@ function assertUsableWatch(
     (isGithubActionsWorkflowWatch(row) &&
       (operation === "update" || operation === "resume") &&
       "error" in savedActionsWorkflowState(row)) ||
+    (isGmailWatch(row) &&
+      (operation === "update" || operation === "resume") &&
+      "error" in savedGmailState(row)) ||
     ((operation === "update" || operation === "resume") &&
       (reviewRequestsDamaged(row) ||
         actionsRunDamaged(row) ||
-        actionsWorkflowDamaged(row)))
+        actionsWorkflowDamaged(row) ||
+        gmailDamaged(row)))
   )
     throw new Error(new WatchGithubError("progress").message);
 }
@@ -407,7 +434,12 @@ function assertReviewedWatch(
     throw new Error(
       "This Watch changed after the proposal. Ask for the change again.",
     );
-  if (!isJiraWatch(row) && !isSlackWatch(row) && !isGithubSourceWatch(row))
+  if (
+    !isJiraWatch(row) &&
+    !isSlackWatch(row) &&
+    !isGithubSourceWatch(row) &&
+    !isGmailWatch(row)
+  )
     throw new Error("This Watch's source is not supported.");
   if (row.definition.source.kind !== body.settings.source.kind)
     throw new Error(
@@ -422,9 +454,11 @@ function assertReviewedWatch(
     (isGithubReviewRequestWatch(row) ||
       isGithubActionsRunWatch(row) ||
       isGithubActionsWorkflowWatch(row) ||
+      isGmailWatch(row) ||
       body.settings.source.kind === "githubReviewRequest" ||
       body.settings.source.kind === "githubActionsRun" ||
-      body.settings.source.kind === "githubActionsWorkflow") &&
+      body.settings.source.kind === "githubActionsWorkflow" ||
+      body.settings.source.kind === "gmailThreadReply") &&
     (body.operation === "update" || body.operation === "resume") &&
     !isDeepStrictEqual(context.reviewedDefinition, row.definition)
   )
@@ -492,6 +526,40 @@ async function assertResumeConnection(
       throw reason(error);
     }
   }
+  if (isGmailWatch(row)) {
+    // Checked with the row (`assertUsableWatch`): a damaged binding is
+    // never proven, so a resume never adopts today's account.
+    if ("error" in savedGmailState(row))
+      throw new Error(GMAIL_WATCH_TEXTS.progress);
+    let refused: { error: unknown } | undefined;
+    const demand = () => {
+      if (!beforeDispatch) return true;
+      try {
+        beforeDispatch();
+        return true;
+      } catch (error) {
+        refused ??= { error };
+        return false;
+      }
+    };
+    try {
+      // The account only: no thread read, cursor or new baseline.
+      const live = await identifyGmailWatch({
+        expected: gmailBindingOf(row.definition.authority),
+        signal: AbortSignal.timeout(45_000),
+        demand,
+      });
+      if (!live.isCurrent()) throw new GmailWatchError("identity_changed");
+      // The proven connection, kept to the write.
+      return () => {
+        if (!live.isCurrent())
+          throw new Error(new GmailWatchError("identity_changed").message);
+      };
+    } catch (error) {
+      if (refused) throw refused.error;
+      throw new Error(gmailWatchFailure(error).message);
+    }
+  }
   if (isSlackWatch(row)) {
     try {
       const live = await connectSlackWatch({
@@ -537,6 +605,7 @@ const PINNED_SOURCES: ReadonlySet<string> = new Set([
   "githubReviewRequest",
   "githubActionsRun",
   "githubActionsWorkflow",
+  "gmailThreadReply",
 ]);
 
 /**
@@ -556,7 +625,8 @@ function reviewRequestChange(cards: Array<ApprovalCard | undefined>): boolean {
       (!!row &&
         (isGithubReviewRequestWatch(row) ||
           isGithubActionsRunWatch(row) ||
-          isGithubActionsWorkflowWatch(row)))
+          isGithubActionsWorkflowWatch(row) ||
+          isGmailWatch(row)))
     );
   });
 }
@@ -619,7 +689,8 @@ async function executeWatchChange(
       settings.source.kind === "githubIssueComment" ||
       settings.source.kind === "githubReviewRequest" ||
       settings.source.kind === "githubActionsRun" ||
-      settings.source.kind === "githubActionsWorkflow");
+      settings.source.kind === "githubActionsWorkflow" ||
+      settings.source.kind === "gmailThreadReply");
   const assertAllowed = () => {
     assertAuthorized();
     if (
@@ -753,27 +824,36 @@ async function executeWatchChange(
                             recipient: source.recipient,
                             start: source.start.kind,
                           }
-                        : source.kind === "slackThreadReply"
+                        : source.kind === "gmailThreadReply"
                           ? {
                               ...common,
                               source: source.kind,
-                              channelId: source.channelId,
-                              threadTs: source.threadTs,
-                              ...(source.actorUserId
-                                ? { actorUserId: source.actorUserId }
-                                : {}),
-                              start: source.start.kind,
+                              threadId: source.threadId,
+                              ...(source.senderEmail === undefined
+                                ? {}
+                                : { senderEmail: source.senderEmail }),
                             }
-                          : {
-                              ...common,
-                              issueKey: source.issueKey,
-                              ...(source.authorAccountId
-                                ? { authorAccountId: source.authorAccountId }
-                                : {}),
-                              ...(source.start.kind === "afterComment"
-                                ? { afterCommentId: source.start.commentId }
-                                : {}),
-                            },
+                          : source.kind === "slackThreadReply"
+                            ? {
+                                ...common,
+                                source: source.kind,
+                                channelId: source.channelId,
+                                threadTs: source.threadTs,
+                                ...(source.actorUserId
+                                  ? { actorUserId: source.actorUserId }
+                                  : {}),
+                                start: source.start.kind,
+                              }
+                            : {
+                                ...common,
+                                issueKey: source.issueKey,
+                                ...(source.authorAccountId
+                                  ? { authorAccountId: source.authorAccountId }
+                                  : {}),
+                                ...(source.start.kind === "afterComment"
+                                  ? { afterCommentId: source.start.commentId }
+                                  : {}),
+                              },
       assertAllowed,
       binding,
     );

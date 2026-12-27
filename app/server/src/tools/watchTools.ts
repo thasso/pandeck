@@ -34,6 +34,7 @@ import {
   isGithubReviewRequestWatch,
   isGithubActionsRunWatch,
   isGithubActionsWorkflowWatch,
+  isGmailWatch,
   isGithubPullRequestCommentWatch,
   isGithubThreadResolutionWatch,
   sessionBoundTargetAgrees,
@@ -77,6 +78,11 @@ import {
   publicActionsWorkflowSettings,
   publicActionsWorkflowSource,
 } from "../watches/watchGithubActionsWorkflow.ts";
+import {
+  publicGmailProgress,
+  publicGmailSettings,
+  publicGmailSource,
+} from "../watches/watchGmailState.ts";
 
 const WATCH_ID = /^[a-f\d-]{36}$/;
 const STATES = ["active", "paused", "completed", "expired"] as const;
@@ -497,6 +503,31 @@ const githubActionsWorkflowCreateFields = {
       "failures: an attempt concluding failure, timed_out or startup_failure. completed: any conclusion, cancelled and skipped included. Setup is silent: attempts already finished never match, and unfinished runs among the newest 100 are followed. Later checks read the newest 100 runs and page deeper for new runs back to the last checkpoint and for followed unfinished runs, at most 1,000 runs. A rerun of a run last seen finished is picked up only within the newest 100; once followed, a run's latest attempt matches when it finishes, even deeper or after a newer attempt replaced it. GitHub can replace attempts between checks, so some can be missed. Checked about every 5 minutes.",
   },
 };
+const gmailCreateFields = {
+  ...editFields,
+  frequency: {
+    type: "string",
+    enum: FREQUENCIES,
+    description:
+      "once: prompts for the first check that finds a new qualifying message, then ends. continuous: prompts once per check that finds any, counting all of them.",
+  },
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "gmailThreadReply" },
+  threadId: {
+    type: "string",
+    minLength: 1,
+    maxLength: 256,
+    description:
+      "The exact Gmail API thread ID on the connected Google account (letters, digits, - or _), never a link or search. Setup is silent: messages already in the thread never match. Drafts, sent, spam and trash never count; archived replies do. Checked about every 3 minutes, at most 1,000 messages over the Watch's life.",
+  },
+  senderEmail: {
+    type: "string",
+    minLength: 1,
+    maxLength: 320,
+    description:
+      "Optional single email address the From header must name. From is not proof of who sent a message. Omit to count every qualifying message.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -587,6 +618,28 @@ function createRequest(
         ),
         // The one start: requests pending at setup count.
         start: "includeCurrent",
+      },
+    };
+  }
+  if (fields.source === "gmailThreadReply") {
+    exact(fields, ["operation", ...Object.keys(gmailCreateFields)]);
+    // Passed as given: the create trims outer spaces and refuses anything
+    // else that isn't one exact thread ID or sender address.
+    if (typeof fields.threadId !== "string" || fields.threadId.length > 256)
+      throw new Error("threadId must be a Gmail thread ID.");
+    const sender = fields.senderEmail;
+    if (
+      sender !== undefined &&
+      (typeof sender !== "string" || sender.length > 320)
+    )
+      throw new Error("senderEmail must be one email address.");
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "gmailThreadReply",
+        threadId: fields.threadId,
+        ...(sender === undefined ? {} : { senderEmail: sender }),
       },
     };
   }
@@ -959,7 +1012,9 @@ function listedProgress(row: WatchRecord) {
                 ? publicActionsRunProgress(row)
                 : isGithubActionsWorkflowWatch(row)
                   ? publicActionsWorkflowProgress(row)
-                  : row.progress;
+                  : isGmailWatch(row)
+                    ? publicGmailProgress(row)
+                    : row.progress;
   return {
     lastCheckedAtMs,
     checkFailed: checkError !== undefined,
@@ -1048,11 +1103,13 @@ const read = defineAgentTool({
             ? listedSettings(publicActionsRunSettings(definition))
             : definition.source.kind === "githubActionsWorkflow"
               ? listedSettings(publicActionsWorkflowSettings(definition))
-              : {
-                  name: definition.name,
-                  frequency: definition.frequency,
-                  expiresAtMs: definition.expiresAtMs,
-                }),
+              : definition.source.kind === "gmailThreadReply"
+                ? listedSettings(publicGmailSettings(definition))
+                : {
+                    name: definition.name,
+                    frequency: definition.frequency,
+                    expiresAtMs: definition.expiresAtMs,
+                  }),
         source:
           definition.source.kind === "jiraComment"
             ? {
@@ -1066,45 +1123,52 @@ const read = defineAgentTool({
                   channelId: definition.source.channelId,
                   threadTs: definition.source.threadTs,
                 }
-              : definition.source.kind === "githubReviewThreadReply"
-                ? publicThreadReplyLocator(definition.source)
-                : definition.source.kind === "githubReviewThreadResolved"
-                  ? publicThreadResolutionLocator(definition.source)
-                  : definition.source.kind === "githubPullRequestComment"
-                    ? publicPullRequestCommentLocator(definition.source)
-                    : definition.source.kind === "githubIssueComment"
-                      ? publicIssueCommentLocator(definition.source)
-                      : definition.source.kind === "githubActionsRun"
-                        ? publicActionsRunSource(definition.source)
-                        : definition.source.kind === "githubActionsWorkflow"
-                          ? publicActionsWorkflowSource(definition.source)
-                          : definition.source.kind === "githubReviewRequest"
-                            ? (({ kind, repo, recipient }) => ({
-                                kind,
-                                repo,
-                                recipient,
-                              }))(publicReviewRequestSource(definition.source))
-                            : definition.source.kind === "githubIssueState"
-                              ? (({ kind, repo, number, event }) => ({
+              : definition.source.kind === "gmailThreadReply"
+                ? // Its thread alone, never its sender filter.
+                  (({ kind, threadId }) => ({ kind, threadId }))(
+                    publicGmailSource(definition.source, false),
+                  )
+                : definition.source.kind === "githubReviewThreadReply"
+                  ? publicThreadReplyLocator(definition.source)
+                  : definition.source.kind === "githubReviewThreadResolved"
+                    ? publicThreadResolutionLocator(definition.source)
+                    : definition.source.kind === "githubPullRequestComment"
+                      ? publicPullRequestCommentLocator(definition.source)
+                      : definition.source.kind === "githubIssueComment"
+                        ? publicIssueCommentLocator(definition.source)
+                        : definition.source.kind === "githubActionsRun"
+                          ? publicActionsRunSource(definition.source)
+                          : definition.source.kind === "githubActionsWorkflow"
+                            ? publicActionsWorkflowSource(definition.source)
+                            : definition.source.kind === "githubReviewRequest"
+                              ? (({ kind, repo, recipient }) => ({
                                   kind,
                                   repo,
-                                  number,
-                                  event,
-                                }))(publicIssueSource(definition.source))
-                              : definition.source.kind === "githubCi" &&
-                                  definition.source.sha !== undefined
-                                ? {
-                                    kind: definition.source.kind,
-                                    repo: definition.source.repo,
-                                    sha: definition.source.sha,
-                                    event: definition.source.event,
-                                  }
-                                : {
-                                    kind: definition.source.kind,
-                                    repo: definition.source.repo,
-                                    number: definition.source.number,
-                                    event: definition.source.event,
-                                  },
+                                  recipient,
+                                }))(
+                                  publicReviewRequestSource(definition.source),
+                                )
+                              : definition.source.kind === "githubIssueState"
+                                ? (({ kind, repo, number, event }) => ({
+                                    kind,
+                                    repo,
+                                    number,
+                                    event,
+                                  }))(publicIssueSource(definition.source))
+                                : definition.source.kind === "githubCi" &&
+                                    definition.source.sha !== undefined
+                                  ? {
+                                      kind: definition.source.kind,
+                                      repo: definition.source.repo,
+                                      sha: definition.source.sha,
+                                      event: definition.source.event,
+                                    }
+                                  : {
+                                      kind: definition.source.kind,
+                                      repo: definition.source.repo,
+                                      number: definition.source.number,
+                                      event: definition.source.event,
+                                    },
         ...listedProgress(row),
       };
     });
@@ -1121,9 +1185,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, with source githubPullRequestComment new general comments there by everyone, bots or one user, with source githubIssueState one GitHub.com issue being closed or reopened, with source githubIssueComment new comments on one GitHub.com issue, open or closed, by everyone, bots or one user, with source githubReviewRequest review requests for the connected account or its teams on one GitHub.com repository's open pull requests, with source githubActionsRun one GitHub.com Actions workflow run finishing, whatever its conclusion, or with source githubActionsWorkflow later runs of one GitHub.com repository's workflow file finishing, failures or every completion, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author, user or recipient filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, with source githubCi the CI outcome of an open pull request's head or one commit, with source githubPullRequestReview new reviews on one open GitHub.com pull request, with source githubReviewThreadReply new replies to one inline review discussion there, with source githubReviewThreadResolved that discussion's resolution, with source githubPullRequestComment new general comments there by everyone, bots or one user, with source githubIssueState one GitHub.com issue being closed or reopened, with source githubIssueComment new comments on one GitHub.com issue, open or closed, by everyone, bots or one user, with source githubReviewRequest review requests for the connected account or its teams on one GitHub.com repository's open pull requests, with source githubActionsRun one GitHub.com Actions workflow run finishing, whatever its conclusion, with source githubActionsWorkflow later runs of one GitHub.com repository's workflow file finishing, failures or every completion, or with source gmailThreadReply new messages in one Gmail thread on the connected Google account, optionally from one sender, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack, GitHub or Gmail. Create defaults to this session. The source, author, user, sender or recipient filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply comment bot issue comments review requested actions workflow run finished build event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit review approved changes requested discussion thread reply comment bot issue comments review requested actions workflow run finished build gmail email thread reply event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -1267,6 +1331,13 @@ const manage = defineAgentTool({
             "source",
             "name",
             "prompt",
+            "frequency",
+          ]),
+          variant("create", gmailCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "threadId",
             "frequency",
           ]),
           variant("create", githubActionsWorkflowCreateFields, [

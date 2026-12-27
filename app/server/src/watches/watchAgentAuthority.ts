@@ -41,16 +41,16 @@ export function agentWatchTarget(
 }
 
 /**
- * An existing Watch an agent may read or manage: its row's session is an
- * available target, and an Actions run or workflow Watch's binding agrees
- * with that session ({@link sessionBoundTargetAgrees}). Anything else is not
- * found.
+ * An existing Watch an agent may read or manage: an Actions run, workflow or
+ * Gmail Watch's binding agrees with its row's session
+ * ({@link sessionBoundTargetAgrees}), checked before that session is looked
+ * up, and the session is an available target. Anything else is not found.
  */
 export function assertAgentWatch(caller: SessionMeta, row: WatchRecord) {
+  if (!sessionBoundTargetAgrees(row)) throw new Error("Watch not found.");
   try {
     agentWatchTarget(caller, row.sessionId);
   } catch {
     throw new Error("Watch not found.");
   }
-  if (!sessionBoundTargetAgrees(row)) throw new Error("Watch not found.");
 }
