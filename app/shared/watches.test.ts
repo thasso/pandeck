@@ -39,6 +39,11 @@ import {
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
+  GMAIL_WATCH_SEEN_MAX,
+  gmailThreadMatchRef,
+  gmailWatchSender,
+  gmailWatchThreadId,
+  isGmailThreadId,
   isGithubPullRequestChangeEvent,
   GITHUB_GRAPHQL_INT_MAX,
   isGithubThreadPullNumber,
@@ -956,6 +961,167 @@ describe("GitHub Actions workflow match refs", () => {
     ).toBeUndefined();
     expect(
       githubReviewRequestMatchRef({ ...ref(), reviewRequests: [] }),
+    ).toBeUndefined();
+  });
+});
+
+describe("Gmail thread Watch helpers", () => {
+  it("takes one exact Gmail API thread ID, trimming outer spaces only", () => {
+    expect(gmailWatchThreadId("18c2f0a1b2c3d4e5")).toBe("18c2f0a1b2c3d4e5");
+    expect(gmailWatchThreadId("  thread_A-9  ")).toBe("thread_A-9");
+    expect(gmailWatchThreadId("a".repeat(128))).toBe("a".repeat(128));
+    for (const bad of [
+      "",
+      "   ",
+      "a".repeat(129),
+      "thread id",
+      "https://mail.google.com/mail/u/0/#inbox/18c2f0a1b2c3d4e5",
+      "in:inbox from:a@b.co",
+      "18c2f0a1/b2",
+      "\t18c2f0a1",
+      "18c2f0a1\n",
+      "18c2f0a1\u0000",
+      " 18c2f0a1",
+      "18c2f0a1　",
+      18,
+      undefined,
+      null,
+    ])
+      expect(gmailWatchThreadId(bad)).toBeUndefined();
+    // Overlength input is refused whole, never cut to a valid prefix.
+    expect(gmailWatchThreadId(`${" ".repeat(200)}abc${" ".repeat(53)}`)).toBe(
+      "abc",
+    );
+    expect(
+      gmailWatchThreadId(`${" ".repeat(200)}abc${" ".repeat(54)}`),
+    ).toBeUndefined();
+    expect(isGmailThreadId(" abc")).toBe(false);
+    expect(isGmailThreadId("abc")).toBe(true);
+  });
+
+  it("takes one plain sender address as its lowercased canonical form", () => {
+    expect(gmailWatchSender("Alex.Doe+qa@Example.COM")).toBe(
+      "alex.doe+qa@example.com",
+    );
+    expect(gmailWatchSender("  a@b.co ")).toBe("a@b.co");
+    expect(gmailWatchSender(`${"l".repeat(64)}@example.com`)).toBe(
+      `${"l".repeat(64)}@example.com`,
+    );
+    for (const bad of [
+      "",
+      "a@b",
+      "@b.co",
+      "a@",
+      "a@@b.co",
+      "a@b@c.co",
+      "Alex <a@b.co>",
+      "a@b.co, c@d.co",
+      "a b@c.co",
+      ".a@b.co",
+      "a..b@c.co",
+      "a@-b.co",
+      "a@b-.co",
+      "a@b..co",
+      "ä@b.co",
+      "a@bü.co",
+      "\ta@b.co",
+      "a@b.co\r\n",
+      `${"l".repeat(65)}@example.com`,
+      `a@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(61)}`,
+      `a@${"d".repeat(64)}.co`,
+      42,
+      undefined,
+    ])
+      expect(gmailWatchSender(bad)).toBeUndefined();
+    expect(
+      gmailWatchSender(
+        `a@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(60)}`,
+      ),
+    ).toHaveLength(254);
+    expect(gmailWatchSender(` a@b.co${" ".repeat(313)}`)).toBe("a@b.co");
+    expect(gmailWatchSender(` a@b.co${" ".repeat(314)}`)).toBeUndefined();
+  });
+});
+
+describe("Gmail thread match refs", () => {
+  const ref = (count: unknown = 2) => ({
+    count,
+    gmailThread: { kind: "gmailThreadReply", threadId: "18c2f0a1b2c3d4e5" },
+  });
+
+  it("returns a fresh copy of the thread alone for a count up to 1,000", () => {
+    const match = ref();
+    const read = gmailThreadMatchRef(match);
+    expect(read).toEqual({
+      kind: "gmailThreadReply",
+      threadId: "18c2f0a1b2c3d4e5",
+    });
+    expect(read).not.toBe(match.gmailThread);
+    expect(gmailThreadMatchRef(ref(1))).toBeDefined();
+    expect(gmailThreadMatchRef(ref(GMAIL_WATCH_SEEN_MAX))).toBeDefined();
+  });
+
+  it("refuses a bad count, extra, missing or invalid keys and any other ref kind", () => {
+    for (const count of [0, -1, 1.5, GMAIL_WATCH_SEEN_MAX + 1, "2", null])
+      expect(gmailThreadMatchRef(ref(count))).toBeUndefined();
+    expect(gmailThreadMatchRef({ gmailThread: ref().gmailThread })).toBe(
+      undefined,
+    );
+    for (const gmailThread of [
+      undefined,
+      null,
+      [],
+      { kind: "gmailThreadReply" },
+      { kind: "gmailThreadReply", threadId: "bad id" },
+      { kind: "slackThreadReply", threadId: "abc" },
+      { kind: "gmailThreadReply", threadId: "abc", messageId: "m1" },
+      { kind: "gmailThreadReply", threadId: "abc", senderEmail: "a@b.co" },
+    ])
+      expect(gmailThreadMatchRef({ count: 1, gmailThread })).toBeUndefined();
+    for (const other of [
+      "comments",
+      "replies",
+      "pullRequest",
+      "ci",
+      "reviews",
+      "threadReplies",
+      "threadResolution",
+      "prComments",
+      "issue",
+      "issueComments",
+      "reviewRequests",
+      "actionsRun",
+      "actionsWorkflow",
+    ])
+      expect(gmailThreadMatchRef({ ...ref(), [other]: [] })).toBeUndefined();
+    // And the other kinds' readers refuse a Gmail ref mixed into theirs.
+    const run = {
+      count: 1,
+      actionsRun: {
+        kind: "githubActionsRun",
+        repo: "acme/web",
+        runId: 1,
+        attempt: 1,
+        conclusion: "failure",
+        current: false,
+      },
+    };
+    const requests = {
+      count: 1,
+      reviewRequests: {
+        kind: "githubReviewRequest",
+        repo: "acme/web",
+        recipient: "me",
+        numbers: [1],
+        current: false,
+      },
+    };
+    expect(githubActionsRunMatchRef(run)).toBeDefined();
+    expect(githubReviewRequestMatchRef(requests)).toBeDefined();
+    const gmailThread = ref().gmailThread;
+    expect(githubActionsRunMatchRef({ ...run, gmailThread })).toBeUndefined();
+    expect(
+      githubReviewRequestMatchRef({ ...requests, gmailThread }),
     ).toBeUndefined();
   });
 });

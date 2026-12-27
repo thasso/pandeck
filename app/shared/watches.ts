@@ -19,6 +19,7 @@ export interface SlackThreadWatchSource {
 export type WatchSource =
   | JiraWatchSource
   | SlackThreadWatchSource
+  | GmailThreadReplyWatchSource
   | GithubPullRequestWatchSource
   | GithubCiWatchSource
   | GithubReviewWatchSource
@@ -703,6 +704,7 @@ const WATCH_REF_KEYS = [
   "reviewRequests",
   "actionsRun",
   "actionsWorkflow",
+  "gmailThread",
 ] as const;
 
 const REVIEW_REQUEST_REF_KEYS = [
@@ -1219,6 +1221,120 @@ export function slackThreadHref(
   return `${path}${replyTs.replace(".", "")}?thread_ts=${threadTs}&cid=${channelId}`;
 }
 
+/**
+ * A Gmail thread reply Watch (`docs/watches.md`): one exact Gmail API thread
+ * ID on the connected Google account and, optionally, one From address a
+ * qualifying message must carry. The filter matches a header, it never
+ * proves who sent the message.
+ */
+export interface GmailThreadReplyWatchSource {
+  kind: "gmailThreadReply";
+  threadId: string;
+  /** One canonical address, lowercase ({@link gmailWatchSender}). */
+  senderEmail?: string;
+}
+
+/** A Gmail API thread or message ID exactly as Watches accept it. */
+export const GMAIL_THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** At most this many distinct messages a Gmail Watch sees over its life. */
+export const GMAIL_WATCH_SEEN_MAX = 1_000;
+
+export function isGmailThreadId(value: unknown): value is string {
+  return typeof value === "string" && GMAIL_THREAD_ID.test(value);
+}
+
+const GMAIL_LOCAL_ATOM = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+$/;
+const GMAIL_DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
+/** Outer U+0020 spaces only, one scan from each end. */
+function trimOuterSpaces(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 0x20) start++;
+  while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
+  return value.slice(start, end);
+}
+
+/**
+ * A typed thread ID, or undefined: any control character refuses it before
+ * outer spaces are trimmed, then it must be one exact Gmail API ID. Never a
+ * link, a search or a message's web address.
+ */
+export function gmailWatchThreadId(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 256) return;
+  if (/\p{Cc}/u.test(value)) return;
+  const id = trimOuterSpaces(value);
+  return isGmailThreadId(id) ? id : undefined;
+}
+
+/**
+ * A typed sender filter as its canonical address, or undefined: one ASCII
+ * dot-atom address with one `@`, at most 64 local and 254 total characters
+ * and at least two DNS labels, lowercased, plus tags and dots kept. Any
+ * control character refuses it before outer spaces are trimmed. The server
+ * applies the same rule (`gmailWatchContract.ts`); no name, list or alias.
+ */
+export function gmailWatchSender(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 320) return;
+  if (/\p{Cc}/u.test(value)) return;
+  const address = trimOuterSpaces(value);
+  if (address.length > 254) return;
+  const at = address.indexOf("@");
+  if (at < 1 || at !== address.lastIndexOf("@")) return;
+  const local = address.slice(0, at);
+  const labels = address.slice(at + 1).split(".");
+  if (
+    local.length > 64 ||
+    !local.split(".").every((part) => GMAIL_LOCAL_ATOM.test(part)) ||
+    labels.length < 2 ||
+    !labels.every((label) => GMAIL_DNS_LABEL.test(label))
+  )
+    return;
+  return address.toLowerCase();
+}
+
+/** What a Gmail match names: its thread alone, never a message. */
+export interface GmailThreadReplyEventRef {
+  kind: "gmailThreadReply";
+  threadId: string;
+}
+
+/**
+ * A Gmail match's ref exactly as a check writes it, or undefined: only
+ * `gmailThread` among the ref kinds, a ref with exactly `kind` and a valid
+ * `threadId`, and a whole `count` from 1 to {@link GMAIL_WATCH_SEEN_MAX}. A
+ * fresh copy, never the input: imported chat origins and restored rows may
+ * hold anything.
+ */
+export function gmailThreadMatchRef(
+  match: unknown,
+): GmailThreadReplyEventRef | undefined {
+  if (!match || typeof match !== "object" || Array.isArray(match)) return;
+  const fields = match as Record<string, unknown>;
+  if (
+    WATCH_REF_KEYS.some(
+      (key) => key !== "gmailThread" && fields[key] !== undefined,
+    )
+  )
+    return;
+  const ref = fields.gmailThread;
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const saved = ref as Record<string, unknown>;
+  const { count } = fields;
+  if (
+    !exactly(saved, ["kind", "threadId"]) ||
+    saved.kind !== "gmailThreadReply" ||
+    !isGmailThreadId(saved.threadId) ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > GMAIL_WATCH_SEEN_MAX
+  )
+    return;
+  return { kind: "gmailThreadReply", threadId: saved.threadId };
+}
+
 export interface JiraCommentRef {
   kind: "jiraComment";
   site: string;
@@ -1307,6 +1423,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -1322,6 +1439,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -1337,6 +1455,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -1352,6 +1471,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /**
@@ -1371,6 +1491,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /**
@@ -1390,6 +1511,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /** One observed resolution; its batch's `count` is always 1. */
@@ -1406,6 +1528,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /**
@@ -1425,6 +1548,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /** One observed close or reopen; its batch's `count` is always 1. */
@@ -1441,6 +1565,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /**
@@ -1451,6 +1576,7 @@ export type WatchEventRefs =
       reviewRequests?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
       comments?: never;
       replies?: never;
       pullRequest?: never;
@@ -1476,11 +1602,13 @@ export type WatchEventRefs =
       issueComments?: never;
       actionsRun?: never;
       actionsWorkflow?: never;
+      gmailThread?: never;
     }
   | {
       /** The one completion observed; its batch's `count` is always 1. */
       actionsRun: GithubActionsRunEventRef;
       actionsWorkflow?: never;
+      gmailThread?: never;
       comments?: never;
       replies?: never;
       pullRequest?: never;
@@ -1511,6 +1639,28 @@ export type WatchEventRefs =
       issueComments?: never;
       reviewRequests?: never;
       actionsRun?: never;
+      gmailThread?: never;
+    }
+  | {
+      /**
+       * One check's new qualifying messages in one Gmail thread: the thread
+       * alone, with how many on the batch. Never a message ID, sender,
+       * subject or text.
+       */
+      gmailThread: GmailThreadReplyEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
+      threadReplies?: never;
+      threadResolution?: never;
+      prComments?: never;
+      issue?: never;
+      issueComments?: never;
+      reviewRequests?: never;
+      actionsRun?: never;
+      actionsWorkflow?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -1545,6 +1695,7 @@ export interface WatchSummary {
   source:
     | Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">
     | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">
+    | Pick<GmailThreadReplyWatchSource, "kind" | "threadId">
     | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">
     | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget)
     | Pick<GithubReviewWatchSource, "kind" | "repo" | "number">
@@ -1846,9 +1997,22 @@ export type GithubActionsWorkflowWatchCreate = WatchCreateSettings & {
   event: GithubActionsWorkflowEvent;
 };
 
+/**
+ * A Gmail thread reply Watch on the connected Google account: one exact
+ * Gmail API thread ID and an optional single From address. Never a link,
+ * search, label or the account itself.
+ */
+export interface GmailThreadReplyWatchCreate extends WatchCreateSettings {
+  source: "gmailThreadReply";
+  threadId: string;
+  /** Omitted for any sender; present, it must be one address. */
+  senderEmail?: string;
+}
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
+  | GmailThreadReplyWatchCreate
   | GithubPullRequestWatchCreate
   | GithubCiWatchCreate
   | GithubReviewWatchCreate
