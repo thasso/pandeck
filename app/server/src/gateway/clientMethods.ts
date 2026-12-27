@@ -325,6 +325,14 @@ import {
   type SlackWatchRequest,
 } from "../slackWatchContract.ts";
 import {
+  GMAIL_WATCH_MAX_ANSWER_BYTES,
+  GMAIL_WATCH_MAX_REQUEST_BYTES,
+  isGmailWatchAnswer,
+  isGmailWatchRequest,
+  type GmailWatchAnswer,
+  type GmailWatchRequest,
+} from "../gmailWatchContract.ts";
+import {
   WorkerMethodError,
   type ConnectionProtocol,
 } from "../workerProtocol/connection.ts";
@@ -390,9 +398,11 @@ import type {
  * (Task-1652) the settings profile methods and `settings.events`; 1.20 adds
  * `slack.watch`, the server-only Slack thread read; 1.21 (Task-1687) adds
  * opt-in tool card payloads; 1.22 (Task-1695) adds the owner-bound `coder.api`.
- * 1.23 (Task-1696) adds `scheduleWake.*`. Every 1.x peer connects.
+ * 1.23 (Task-1696) adds `scheduleWake.*`; 1.24 adds `gmail.watch`, the
+ * server-only Gmail thread metadata read. Every 1.x peer connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.23";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.24";
+export const GMAIL_WATCH_MINOR = 24;
 export const SCHEDULE_WAKE_MINOR = 23;
 export const CODER_API_MINOR = 22;
 export const TOOL_CARD_PAYLOAD_MINOR = 21;
@@ -500,6 +510,8 @@ export const CLIENT_METHODS = {
   compatSave: "compat.save",
   jiraApi: "jira.api",
   slackWatch: "slack.watch",
+  /** 1.24. */
+  gmailWatch: "gmail.watch",
   keyedApi: "keyed.api",
   tempoApi: "tempo.api",
   coderApi: "coder.api",
@@ -2220,6 +2232,30 @@ export function decodeSlackWatchRequest(payload: Payload): SlackWatchRequest {
 export function decodeSlackWatchAnswer(payload: Payload): SlackWatchAnswer {
   if (hasOtherStreams(payload) || !isSlackWatchAnswer(payload.json))
     throw new Error("Invalid Slack Watch answer");
+  return payload.json;
+}
+
+/** `gmail.watch` (1.24): the closed request, at most 4 KiB serialized, no stream. */
+export function decodeGmailWatchRequest(payload: Payload): GmailWatchRequest {
+  if (
+    hasOtherStreams(payload) ||
+    !isGmailWatchRequest(payload.json) ||
+    Buffer.byteLength(JSON.stringify(payload.json)) >
+      GMAIL_WATCH_MAX_REQUEST_BYTES
+  )
+    invalid("Gmail Watch request");
+  return payload.json;
+}
+
+/** The closed answer, at most 256 KiB serialized, no stream. */
+export function decodeGmailWatchAnswer(payload: Payload): GmailWatchAnswer {
+  if (
+    hasOtherStreams(payload) ||
+    !isGmailWatchAnswer(payload.json) ||
+    Buffer.byteLength(JSON.stringify(payload.json)) >
+      GMAIL_WATCH_MAX_ANSWER_BYTES
+  )
+    throw new Error("Invalid Gmail Watch answer");
   return payload.json;
 }
 

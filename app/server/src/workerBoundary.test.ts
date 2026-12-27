@@ -485,6 +485,8 @@ const GATEWAY_ALLOWED = new Set([
   "privateJsonFile.ts",
   // The import-free closed request and answer for slack.watch.
   "slackWatchContract.ts",
+  // The import-free closed request and answer for gmail.watch.
+  "gmailWatchContract.ts",
   "workerProtocol/codec.ts",
   "workerProtocol/connection.ts",
   "workerProtocol/inProcessTransport.ts",
@@ -798,6 +800,9 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "errors.ts",
   "gitCheckStatus.ts",
   "gmailArchive.ts",
+  // The Gmail Watch contract and its shared metadata read (gmail.watch).
+  "gmailWatchContract.ts",
+  "gmailWatchRead.ts",
   "googleAnswerShapes.ts",
   "googleApi.ts",
   "googleAttachmentRead.ts",

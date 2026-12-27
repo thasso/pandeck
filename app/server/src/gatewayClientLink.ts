@@ -107,10 +107,12 @@ import {
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
   SLACK_WATCH_MINOR,
+  GMAIL_WATCH_MINOR,
   TOOL_CARD_PAYLOAD_MINOR,
   TOOLS_CHANGED_MINOR,
   decodeJiraApiAnswer,
   decodeSlackWatchAnswer,
+  decodeGmailWatchAnswer,
   decodeKeyedApiAnswer,
   decodeTempoApiAnswer,
   FileAnswerRefusal,
@@ -186,6 +188,7 @@ import {
 } from "./remoteIntegrations.ts";
 import { installRemoteJiraPort } from "./remoteJira.ts";
 import { installSlackWatchPort } from "./watches/slackWatchPort.ts";
+import { installGmailWatchPort } from "./watches/gmailWatchPort.ts";
 import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
 import {
   createRemoteCoderPorts,
@@ -1327,6 +1330,33 @@ export function startGatewayClientLink(
       }
     },
   });
+  const uninstallGmailWatch = installGmailWatchPort({
+    peer: () =>
+      connection &&
+      (gatewayClientSpeaks(connection.peerVersion, GMAIL_WATCH_MINOR)
+        ? connection
+        : "unsupported"),
+    async call(peer, request, signal) {
+      const opened = connection;
+      if (!opened || opened !== peer) return { ok: false, code: "unavailable" };
+      if (!gatewayClientSpeaks(opened.peerVersion, GMAIL_WATCH_MINOR))
+        return { ok: false, code: "unsupported" };
+      try {
+        return decodeGmailWatchAnswer(
+          await opened.request(
+            CLIENT_METHODS.gmailWatch,
+            encodeClientMessage(request),
+            signal,
+          ),
+        );
+      } catch {
+        return {
+          ok: false,
+          code: signal.aborted ? "cancelled" : "unavailable",
+        };
+      }
+    },
+  });
   const uninstallJira = installRemoteJiraPort({
     available: () =>
       !!connection &&
@@ -2054,6 +2084,7 @@ export function startGatewayClientLink(
       uninstallGatewayStatus();
       uninstallJira();
       uninstallSlackWatch();
+      uninstallGmailWatch();
       uninstallKeyed();
       uninstallTempo();
       github.uninstall();

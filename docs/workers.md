@@ -2139,7 +2139,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.23`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.24`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2154,32 +2154,33 @@ path above.
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
   profile methods and `settings.events`, Task-1652, 1.20 `slack.watch`, the
   internal Slack Watch thread read, 1.21 opt-in tool card payloads, Task-1687,
-  1.22 the typed `coder.api`, Task-1695, and 1.23 the
-  [Schedule wake protocol](#schedule-wake-protocol), Task-1696. A peer of any
-  1.x connects). The edge and Pandeck's link speak 1.23. The relay's git
-  credential helper (`relay/gitCredential.ts`) deliberately announces 1.12: it
-  makes one `github.credential` request and answers no gateway request, so
-  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
-  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
-  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
-  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
-  fragment, trailing slash or API suffix), or `null` when the edge has no
-  instance. Older edges omit it. The other methods include `accounts.list` and
-  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
-  server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below. From 1.16, `accounts.update {accountId, name?, enabled?}`
-  answers `{}` and edits a login or compatible account owned by the
-  certificate's user. It requires a name or an enabled state and rejects extra
-  keys, including `userId`. The edge trims the name, collapses whitespace and
-  keeps at most 80 characters, refusing an empty name. Omitted metadata and the
-  endpoint revision are unchanged. From 1.18 the update also takes `enterprise?`
-  (a boolean) and `priority?` (a safe integer), and it requires at least one of
-  the four fields. `accounts.list` and `accounts.changed` give a 1.18 peer every
-  login and compatible account's `enterprise` and `priority`; an older peer's
-  list carries neither. Pandeck rejects a list whose values have the wrong type
-  and keeps its previous mirror.
+  1.22 the typed `coder.api`, Task-1695, 1.23 the
+  [Schedule wake protocol](#schedule-wake-protocol), Task-1696, and 1.24
+  `gmail.watch`, the internal Gmail Watch thread read. A peer of any 1.x
+  connects). The edge and Pandeck's link speak 1.24. The relay's git credential
+  helper (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
+  `github.credential` request and answers no gateway request, so announcing 1.13
+  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
+  needs. On the worker protocol's framing, `client.hello {}` answers
+  `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
+  Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
+  trailing slash or API suffix), or `null` when the edge has no instance. Older
+  edges omit it. The other methods include `accounts.list` and the gateway's
+  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
+  requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below. From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`
+  and edits a login or compatible account owned by the certificate's user. It
+  requires a name or an enabled state and rejects extra keys, including
+  `userId`. The edge trims the name, collapses whitespace and keeps at most 80
+  characters, refusing an empty name. Omitted metadata and the endpoint revision
+  are unchanged. From 1.18 the update also takes `enterprise?` (a boolean) and
+  `priority?` (a safe integer), and it requires at least one of the four fields.
+  `accounts.list` and `accounts.changed` give a 1.18 peer every login and
+  compatible account's `enterprise` and `priority`; an older peer's list carries
+  neither. Pandeck rejects a list whose values have the wrong type and keeps its
+  previous mirror.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -4093,6 +4094,28 @@ use the typed `coder.api` client method below.
   through answer settlement. No `/mcp` method, tool listing or model port offers
   this route, and older peers never receive it. See
   [Slack Watch reads](slack.md#internal-slack-watch-reads).
+- **Internal Gmail Watch reads** (`gmail.watch`, 1.24). The client link sends
+  either identity or one exact thread read with the saved binding and an
+  optional canonical sender. It never sends a Gmail path, URL, query, scope,
+  token or registry user, and the closed codec rejects extra fields, streams and
+  requests over 4 KiB. The edge applies the registry user's Pandeck
+  `google_gmail_read` exposure before touching the vault, checks it again at
+  dispatch and on return, and reads only that user's unexpired `google-oauth`
+  view with a granted Gmail area. Identity answers a private binding derived
+  from the vault's OIDC subject, never the display email, and makes no Gmail
+  call. A thread read compares the binding before Gmail access and never uses it
+  to select a credential. After the metadata read the edge reads the view again
+  and discards the result if the token or subject changed, it expired, or Gmail
+  or the exposure was lost. The answer carries only the binding, the request's
+  kind, thread and sender, and at most 1,000 distinct message IDs with a
+  qualifying flag each, under 256 KiB, or a closed failure code (`rate_limited`
+  may carry a `Retry-After` of 1–3,600 seconds). The edge holds at most four
+  requests per client through answer settlement, with a 15-second deadline.
+  Pandeck bounds the whole operation at 60 s and drops a result when the peer,
+  listing, integration port or Google toggle changed. No `/mcp` method, tool
+  listing or model port offers this route; an older peer gets `unsupported`
+  without vault access, and the link never sends it one. See
+  [Gmail Watch reads](google-read-tools.md#internal-gmail-watch-reads).
 - **Tool card payloads** (`tools.call`, 1.21). The client link sends
   `cardPayload: true` beside `name` and `args` only when the caller asks and the
   edge handshake is at least 1.21. The listener honors it only from a client at
