@@ -36,7 +36,7 @@ import {
   type ContextInfo,
   type EntrySummary,
   type ModelOption,
-  type Harness,
+  type SavedHarness,
   type PromptAttachment,
   type AgentType,
   type SpeechToTextStatus,
@@ -766,7 +766,7 @@ export function slashState(
   commands: SlashCommandInfo[],
   skills: readonly ComposerSkill[],
   agentType: AgentType | undefined,
-  harness: Harness | undefined,
+  harness: SavedHarness | undefined,
   runtimeArguments?: (name: RuntimeCommandName) => RuntimeArgumentOption[],
 ): SlashState {
   if (!text.startsWith("/") || text.startsWith("//") || text.includes("\n")) {
@@ -879,7 +879,7 @@ export function resolveSlashSubmit(
   commands: SlashCommandInfo[],
   context: {
     agentType?: AgentType;
-    harness?: Harness;
+    harness?: SavedHarness;
     streaming: boolean;
     attachmentCount: number;
     commentCount: number;

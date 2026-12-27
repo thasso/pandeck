@@ -9,6 +9,7 @@ import type {
 } from "@assistant/shared";
 import type { RunProgress } from "@assistant/shared/session";
 import { sessionListMessage } from "./test/sessionTopic.ts";
+import { persistentStore } from "./lib/persistentStore.ts";
 
 /**
  * The running turn's progress line in the real app: it follows the runtime's
@@ -78,6 +79,7 @@ async function settle(frames = 4): Promise<void> {
 
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
   ScenarioSocket.instances = [];
   vi.stubGlobal("WebSocket", ScenarioSocket);
   vi.stubGlobal("ResizeObserver", NoopObserver);
@@ -170,6 +172,7 @@ function snapshot(
     agentType?: string;
     runProgress?: RunProgress;
     state?: Record<string, unknown>;
+    entryRole?: "user" | "assistant";
   } = {},
 ): ServerMessage {
   return {
@@ -193,7 +196,7 @@ function snapshot(
           seq: 1,
           createdAt: new Date(1_700_000_000_000).toISOString(),
           type: "message",
-          role: "user",
+          role: options.entryRole ?? "user",
           origin: { kind: "human" },
           content: [{ type: "text", text: `prompt for ${id}` }],
         },
@@ -235,6 +238,116 @@ async function open(
   await settle();
   return socket;
 }
+
+it.each([false, true])(
+  "keeps saved history readable on reconnect without a composer (phone=%s)",
+  async (phone) => {
+    const prefs = persistentStore();
+    const storedPrefs = prefs.getItem("assistant.prefs");
+    prefs.setItem(
+      "assistant.prefs",
+      JSON.stringify({ layoutMode: phone ? "mobile" : "desktop" }),
+    );
+    try {
+      const saved = snapshot(SESSION_A, {
+        entryRole: "assistant",
+        state: {
+          harness: "antigravity",
+          pendingRuntime: {
+            model: { provider: "claude-sdk", id: "sonnet" },
+            thinkingLevel: "off",
+            account: { kind: "automatic" },
+            setBy: "user",
+          },
+        },
+      });
+      const socket = await open(`/sessions/${SESSION_A}`, saved);
+      expect(document.documentElement.dataset.layout).toBe(
+        phone ? "mobile" : "desktop",
+      );
+      const reason = "Antigravity is not available in Pandeck yet.";
+      const expectReadOnly = () => {
+        expect(container!.textContent).toContain(`prompt for ${SESSION_A}`);
+        expect(container!.textContent).toContain(reason);
+        expect(container!.querySelector("textarea")).toBeNull();
+        expect(container!.querySelector('button[title="Model"]')).toBeNull();
+        expect(
+          document.querySelector(
+            'button[aria-label^="Write a message"], button[aria-label="Continue your message"], button[aria-label="Compose message"]',
+          ),
+        ).toBeNull();
+        expect(
+          document.querySelector('button[aria-label="Send message"]'),
+        ).toBeNull();
+      };
+      expectReadOnly();
+      await act(async () => {
+        socket.receive(saved);
+        for (const key of ["Enter", "/"])
+          document.dispatchEvent(
+            new KeyboardEvent("keydown", { key, bubbles: true }),
+          );
+      });
+      expectReadOnly();
+      expect(
+        socket.sent.some(({ type }) =>
+          [
+            "prompt",
+            "harnessSend",
+            "runSlashCommand",
+            "setPendingRuntime",
+          ].includes(type),
+        ),
+      ).toBe(false);
+      await act(async () => {
+        window.history.pushState({ navIndex: 1 }, "", `/sessions/${SESSION_B}`);
+        window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+      });
+      await settle(1);
+      await act(async () => socket.receive(snapshot(SESSION_B)));
+      await settle();
+      expect(container!.textContent).toContain(`prompt for ${SESSION_B}`);
+      expect(container!.textContent).not.toContain(reason);
+      if (phone) {
+        // If the supported composer rests in the dock, open it first. It may
+        // already be expanded after a navigation that requested input focus.
+        const compose = document.querySelector<HTMLButtonElement>(
+          'button[aria-label^="Write a message"], button[aria-label="Continue your message"]',
+        );
+        if (compose) await act(async () => compose.click());
+      }
+      const editor = document.querySelector<HTMLTextAreaElement>("textarea");
+      expect(editor).not.toBeNull();
+      expect(editor!.closest("[inert]")).toBeNull();
+      const set = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      await act(async () => {
+        set.call(editor, "Independent supported send");
+        editor!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () =>
+        editor!.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(socket.sent).toContainEqual(
+        expect.objectContaining({
+          type: "prompt",
+          text: "Independent supported send",
+        }),
+      );
+    } finally {
+      if (storedPrefs === null) prefs.removeItem("assistant.prefs");
+      else prefs.setItem("assistant.prefs", storedPrefs);
+    }
+  },
+);
 
 const progressLine = () =>
   container!.querySelector<HTMLElement>("[data-run-progress]");

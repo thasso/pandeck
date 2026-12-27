@@ -4,6 +4,7 @@ import {
   type Harness,
   harnessForModelProvider,
   isHarness,
+  savedHarnessDriveRefusal,
   unavailableHarnessReason,
   type ModelOption,
   type PromptAttachment,
@@ -245,11 +246,17 @@ export function reviewHandoffSessionTarget(input: {
  */
 export function firstPromptRuntimeSelection(
   session:
-    Pick<SessionState, "model" | "thinkingLevel" | "mode"> | null | undefined,
+    | (Pick<SessionState, "model" | "thinkingLevel" | "mode"> &
+        Partial<Pick<SessionState, "harness">>)
+    | null
+    | undefined,
   staged?: { harness: Harness; provider?: string | undefined } | null,
 ): NewSessionRuntimeDefaults | { refused: string } {
   const harness = harnessForModelProvider(session?.model?.provider);
   const unavailable =
+    (session?.harness !== undefined
+      ? savedHarnessDriveRefusal(session.harness)
+      : undefined) ??
     unavailableHarnessReason(staged?.harness, staged?.provider) ??
     unavailableHarnessReason(harness);
   if (!isHarness(harness) || unavailable)

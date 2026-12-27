@@ -12,7 +12,7 @@
  * stream marked `done` (live `toolEnd` arrived before the durable result) renders
  * with its spinner already stopped.
  */
-import type { DisplayBlock, DisplayMessage, Harness } from "./protocol.ts";
+import type { DisplayBlock, DisplayMessage, SavedHarness } from "./protocol.ts";
 import type { AgentContentBlock, StreamingEntry } from "./session/index.ts";
 import type { ClientTimelineEntry, HostCommandCard } from "./runtimeEvents.ts";
 
@@ -67,7 +67,7 @@ export interface DisplayProjectionOptions {
    * offers an action the server then refuses. Absent keeps the SDK rule, which
    * is what the anchor-blind callers (turn stats, message counts) want.
    */
-  harness?: Harness;
+  harness?: SavedHarness;
 }
 
 /** Build the client-facing message list from durable timeline entries + in-flight streams. */

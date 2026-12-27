@@ -14,6 +14,7 @@
  *
  * Neither writes anything.
  */
+import { isHarness } from "@assistant/shared";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DATA_DIR } from "./config.ts";
@@ -121,6 +122,8 @@ function callTranscriptFor(
   transcript?: { source: AuditCallSource; path: string };
   warning?: string;
 } {
+  if (!isHarness(harness))
+    return { warning: "This saved engine has no native audit reader." };
   if (harness === "pi") {
     const path = piFile();
     if (existsSync(path)) return { transcript: { source: "pi-native", path } };
@@ -157,12 +160,14 @@ export function resolveAuditSource(
   // native id, and (Claude) the account whose profile holds it.
   const binding = sessionStore.activeBinding(meta.id);
   const harness = binding?.harness ?? meta.harness;
-  const projectsDir = claudeProjectsDirFor(
-    "credentialProfilesRoot" in options
-      ? options.credentialProfilesRoot
-      : CREDENTIAL_PROFILES_ROOT,
-    binding ? binding.credentialProfileId : meta.credentialProfileId,
-  );
+  const projectsDir = isHarness(harness)
+    ? claudeProjectsDirFor(
+        "credentialProfilesRoot" in options
+          ? options.credentialProfilesRoot
+          : CREDENTIAL_PROFILES_ROOT,
+        binding ? binding.credentialProfileId : meta.credentialProfileId,
+      )
+    : undefined;
   const calls = callTranscriptFor(
     meta.id,
     harness,
@@ -239,15 +244,18 @@ export function resolveAuditSourceFromDataDir(
       `Session ${id} is not a user session (${row.scope}) and is not inspectable.`,
     );
 
-  const projectsDir = claudeProjectsDirFor(
-    "credentialProfilesRoot" in options
-      ? options.credentialProfilesRoot
-      : join(dataDir, "credential-profiles"),
-    row.credentialProfileId,
-  );
+  const { harness } = row;
+  const projectsDir = isHarness(harness)
+    ? claudeProjectsDirFor(
+        "credentialProfilesRoot" in options
+          ? options.credentialProfilesRoot
+          : join(dataDir, "credential-profiles"),
+        row.credentialProfileId,
+      )
+    : undefined;
   const calls = callTranscriptFor(
     id,
-    row.harness,
+    harness,
     row.providerSessionId,
     dataDir,
     projectsDir,
@@ -263,7 +271,7 @@ export function resolveAuditSourceFromDataDir(
     sessionId: id,
     meta: {
       title: row.title,
-      harness: row.harness,
+      harness,
       agentType: row.agentType,
       createdAtMs: row.createdAtMs,
       updatedAtMs: row.updatedAtMs,

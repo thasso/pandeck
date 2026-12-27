@@ -73,6 +73,14 @@ harness.**
   browser — announces it through `subscribeHarnessOpened`, so every connection
   showing that session from storage upgrades too.
 
+A saved Antigravity session in user scope can be read under the usual persona
+and route gates. Its view remains detached: the app log supplies the transcript,
+and neither loading nor reattaching looks for a native file or profile. Its
+snapshot and history ranges omit hidden prompt bodies while retaining their
+entry positions. Both chats show the reason in place of the composer, including
+on mobile. Queues keep their existing work, but a view or wake cannot offer it
+to an engine.
+
 `buildSessionState(sessionId, facts)` in `app/server/src/sessionState.ts` owns
 state assembly. It composes the existing per-domain projections, including
 Tasks, queues, peers, skills and worktree status. `HarnessDriver.nativeFacts()`

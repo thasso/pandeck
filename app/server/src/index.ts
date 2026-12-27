@@ -136,6 +136,7 @@ import {
 } from "./harnesses/gatewayPorts.ts";
 import { claudeLoginDriver } from "./claudeLoginDriver.ts";
 import { harnessRegistry } from "./harnesses/registry.ts";
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import { stampSwitchedBindingRuns } from "./harnesses/engineSwitch.ts";
 import {
   createGoogleOAuthStartUrl,
@@ -468,8 +469,10 @@ function isPromptQueueDriver(
 async function acquirePromptDriver(
   sessionId: string,
 ): Promise<RuntimePromptDriver | undefined> {
+  if (sessionDriveRefusal(sessionId)) return undefined;
   const candidate =
     hub.getLiveById(sessionId) ?? (await hub.acquireById(sessionId));
+  if (sessionDriveRefusal(sessionId)) return undefined;
   return candidate &&
     "createRuntimeAdapter" in candidate &&
     "canSteer" in candidate

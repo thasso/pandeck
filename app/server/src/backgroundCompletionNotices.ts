@@ -37,6 +37,7 @@ import {
   type BackgroundWorkItem,
 } from "./db/backgroundWorkStore.ts";
 import { sessionStore } from "./db/sessionStore.ts";
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import { sessionArtifactFile } from "./mcp/toolGroups/packRuntime.ts";
 import {
   SessionBusyError,
@@ -564,7 +565,7 @@ function recoveryRefusal(sessionId: string): string | undefined {
     return "The session no longer exists.";
   if (meta.archivedAt !== undefined)
     return "The session is archived; restore it first.";
-  return undefined;
+  return sessionDriveRefusal(sessionId);
 }
 
 /** The oldest interrupted facts of a session, as the user's commands name them. */

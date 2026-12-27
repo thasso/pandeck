@@ -130,11 +130,13 @@ test("turning the join off reads no transcript at all", () => {
   );
 });
 
-test("a data dir from before account bindings reads its sessions as the default's", () => {
-  const dataDir = mkdtempSync(join(tmpdir(), "audit-old-schema-"));
-  try {
-    const db = new DatabaseSync(join(dataDir, "app.sqlite3"));
-    db.exec(`
+test.each(["claude-sdk", "antigravity"] as const)(
+  "offline audit with no account column reads %s without migrating",
+  (harness) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "audit-old-schema-"));
+    try {
+      const db = new DatabaseSync(join(dataDir, "app.sqlite3"));
+      db.exec(`
       CREATE TABLE session_index (id TEXT PRIMARY KEY, title TEXT, harness TEXT,
         agent_type TEXT, model TEXT, provider TEXT, provider_session_id TEXT,
         thinking_level TEXT, created_at_ms INTEGER, updated_at_ms INTEGER,
@@ -144,22 +146,37 @@ test("a data dir from before account bindings reads its sessions as the default'
       CREATE TABLE session_prompt_conditions (session_id TEXT, conditions_json TEXT);
       CREATE TABLE links (from_type TEXT, from_id TEXT, relation TEXT,
         to_type TEXT, to_id TEXT);
-      INSERT INTO session_index (id, title, harness, agent_type,
-        provider_session_id, created_at_ms, updated_at_ms, scope, message_count)
-        VALUES ('old', 'Old', 'claude-sdk', 'developer', 'old-provider', 1, 1,
-          'user', 0);
     `);
-    db.close();
-    const path = transcriptUnder(
-      join(dataDir, "credential-profiles"),
-      "claude-default",
-      "old-provider",
-    );
-    assert.deepEqual(
-      resolveAuditSourceFromDataDir("old", dataDir).callTranscript,
-      { source: "claude-transcript", path },
-    );
-  } finally {
-    rmSync(dataDir, { recursive: true, force: true });
-  }
-});
+      db.prepare(
+        `INSERT INTO session_index (id, title, harness, agent_type,
+      provider_session_id, created_at_ms, updated_at_ms, scope, message_count)
+      VALUES ('old', 'Old', ?, 'developer', 'old-provider', 1, 1, 'user', 0)`,
+      ).run(harness);
+      db.close();
+      const path = transcriptUnder(
+        join(dataDir, "credential-profiles"),
+        "claude-default",
+        "old-provider",
+      );
+      const source = resolveAuditSourceFromDataDir("old", dataDir);
+      assert.equal(source.meta.harness, harness);
+      assert.equal(
+        source.logPath,
+        join(dataDir, "sessions", "old", "log.jsonl"),
+      );
+      if (harness === "antigravity") {
+        assert.equal(source.callTranscript, undefined);
+        assert.deepEqual(source.warnings, [
+          "This saved engine has no native audit reader.",
+        ]);
+      } else {
+        assert.deepEqual(source.callTranscript, {
+          source: "claude-transcript",
+          path,
+        });
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  },
+);

@@ -11,7 +11,7 @@
  */
 import type { RunEngine } from "../session/log/rawEntry.ts";
 import { activeEngine } from "./activeEngine.ts";
-import type { Harness } from "@assistant/shared";
+import { isHarness, type SavedHarness } from "@assistant/shared";
 import { legacyDefaultProfileId } from "../credentialProfiles.ts";
 import type {
   ClaudeUsageSnapshot,
@@ -36,11 +36,11 @@ import {
  * 25); without one the session's active binding answers.
  */
 export function usageProfileForSession(
-  session: { harness: Harness; credentialProfileId?: string } | undefined,
+  session: { harness: SavedHarness; credentialProfileId?: string } | undefined,
   run?: RunEngine,
 ): string | null {
   const engine = run ?? (session ? activeEngine(session) : undefined);
-  if (!engine) return null;
+  if (!engine || !isHarness(engine.harness)) return null;
   return (
     engine.credentialProfileId ??
     legacyDefaultProfileId(

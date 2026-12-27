@@ -4,15 +4,18 @@ import { join } from "node:path";
 import {
   THINKING_LEVELS,
   isCodingAgentType,
+  isHarness,
   pendingSessionOutcome,
   type AgentType,
   type Harness,
+  type SavedHarness,
   type SessionAttentionKind,
   type SessionForkOrigin,
   type SessionListItem,
   type SessionTaskProgress,
 } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
+import { sessionViewRefusal } from "./harnesses/availability.ts";
 import { curatedModelOption } from "./harnesses/curatedModels.ts";
 import { hasPendingAgentQuestion } from "./tools/core/questionTool.ts";
 import { pendingApprovalSessionIds } from "./pendingApprovals.ts";
@@ -274,12 +277,14 @@ function normalizeThinkingLevel(
  * an id no alias covers is passed through as stored rather than guessed.
  */
 function sessionModel(
-  harness: Harness,
+  harness: SavedHarness,
   provider: string | undefined,
   modelId: string | undefined,
 ): SessionListItem["model"] | undefined {
   if (!modelId) return undefined;
-  const option = curatedModelOption(harness, modelId);
+  const option = isHarness(harness)
+    ? curatedModelOption(harness, modelId)
+    : undefined;
   if (option)
     return { provider: option.provider, id: option.id, name: option.name };
   if (!provider) return undefined;
@@ -555,7 +560,14 @@ export function listSessions(
     const key = row.id;
     const archived = row.archivedAt !== undefined;
     seen.add(key);
-    const l = liveByKey.get(key);
+    const { harness } = activeEngine(row);
+    const executable = isHarness(harness);
+    if (
+      !executable &&
+      sessionViewRefusal(harness, row.agentType, row.scope, row.deletedAt)
+    )
+      continue;
+    const l = executable ? liveByKey.get(key) : undefined;
     const nativeMessageCount = Math.max(row.messageCount, l?.messageCount ?? 0);
     // A metadata claim happens at runtime creation, before the first prompt. It
     // is a locator/security record, not evidence that a conversation exists.
@@ -578,9 +590,8 @@ export function listSessions(
     const worktreeId = worktreeBySession.get(key);
     const pullRequest = pullRequestBySession.get(key);
     const taskProgressValue = taskSessionIndex.progress.get(key);
-    const engine = activeEngine(row);
     const modelValue =
-      l?.model ?? sessionModel(engine.harness, row.provider, row.model);
+      l?.model ?? sessionModel(harness, row.provider, row.model);
     const thinkingLevelValue =
       l?.thinkingLevel ?? normalizeThinkingLevel(row.thinkingLevel);
     const projectIdValue = projectBySession.get(key);
@@ -591,7 +602,7 @@ export function listSessions(
       id: row.id,
       scope: row.scope,
       file: sessionRefFile(activeNativeRef(row)),
-      harness: engine.harness,
+      harness,
       agentType: row.agentType,
       title: l?.title ?? row.title,
       ...(l?.titleGenerationPending || isRetitlingSession(row.id)
@@ -617,7 +628,7 @@ export function listSessions(
       ...(thinkingLevelValue !== undefined
         ? { thinkingLevel: thinkingLevelValue }
         : {}),
-      ...(row.credentialProfileId
+      ...(executable && row.credentialProfileId
         ? { credentialProfileId: row.credentialProfileId }
         : {}),
       ...(row.pendingRuntime ? { pendingRuntime: row.pendingRuntime } : {}),

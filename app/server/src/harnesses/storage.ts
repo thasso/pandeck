@@ -5,7 +5,11 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { Harness } from "@assistant/shared";
+import {
+  isHarness,
+  savedHarnessDriveRefusal,
+  type Harness,
+} from "@assistant/shared";
 import { CLAUDE_SDK_STORE_DIR, piNativeFile } from "../sessionStorage.ts";
 import type { ActiveNativeRef } from "./activeEngine.ts";
 
@@ -52,18 +56,24 @@ function piFile(ref: ActiveNativeRef): string {
 
 /** The `file` a session's ref and list item carry, for its active binding. */
 export function sessionRefFile(ref: ActiveNativeRef): string {
-  return storage[ref.harness].refFile(ref);
+  return isHarness(ref.harness)
+    ? storage[ref.harness].refFile(ref)
+    : ref.sessionId;
 }
 
 /** The active binding engine's own transcript, when one is on disk. */
 export function engineTranscript(ref: ActiveNativeRef): string | undefined {
-  return storage[ref.harness].transcript(ref);
+  return isHarness(ref.harness)
+    ? storage[ref.harness].transcript(ref)
+    : undefined;
 }
 
 /** Whether a session can be reopened from disk, and why not when it cannot. */
 export function storedSessionState(
   ref: ActiveNativeRef,
 ): { stored: true } | { stored: false; reason: string } {
+  if (!isHarness(ref.harness))
+    return { stored: false, reason: savedHarnessDriveRefusal(ref.harness)! };
   const engine = storage[ref.harness];
   return engine.stored(ref)
     ? { stored: true }

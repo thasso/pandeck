@@ -32,6 +32,7 @@ import {
   type SessionRuntimeChooser,
 } from "@assistant/shared";
 import { activeEngine } from "./harnesses/activeEngine.ts";
+import { assertSessionDrive } from "./harnesses/sessionDrive.ts";
 import { pickAccount } from "./accountRouter.ts";
 import { AutomaticTurnsHeldError } from "./automaticTurnHold.ts";
 import {
@@ -271,12 +272,14 @@ export async function setSessionPendingRuntime(
       options.authorize?.();
       const row = sessionStore.get(sessionId);
       if (!row) throw new Error("Session does not exist or was deleted.");
+      assertSessionDrive(sessionId);
       const next = await pendingTarget(row, change, setBy);
       // Admission (`applyPendingRuntime`) is the one writer outside this
       // queue. When it spent the selection meanwhile, the session now runs
       // that target: compute again from there.
       const latest = sessionStore.get(sessionId);
       if (!latest) throw new Error("Session does not exist or was deleted.");
+      assertSessionDrive(sessionId);
       if (!samePendingRuntime(latest.pendingRuntime, row.pendingRuntime)) {
         if (attempt < SET_ATTEMPTS) continue;
         throw new Error(
@@ -409,6 +412,7 @@ export async function clearSessionPendingRuntime(
   await serialized(sessionId, async () => {
     const row = sessionStore.get(sessionId);
     if (!row) throw new Error("Session does not exist or was deleted.");
+    assertSessionDrive(sessionId);
     if (row.pendingRuntime) sessionStore.setPendingRuntime(sessionId, null);
   });
   await announce(sessionId);
@@ -598,6 +602,7 @@ export async function applyPendingRuntime(
   ensureLive: () => ReturnType<SessionRuntime["createSession"]>,
 ): Promise<AppliedPendingRuntime | undefined> {
   const id = driver.sessionId;
+  assertSessionDrive(id);
   const row = sessionStore.get(id);
   const pending = row?.pendingRuntime;
   if (!row || !pending) return undefined;
@@ -613,6 +618,7 @@ export async function applyPendingRuntime(
   if (unavailable) throw couldNot(unavailable);
   const source = boundAccount(row, driver);
   const unchanged = () => {
+    assertSessionDrive(id);
     if (!samePendingRuntime(sessionStore.get(id)?.pendingRuntime, pending))
       throw new PendingRuntimeHeldError(
         id,
@@ -670,6 +676,7 @@ export async function applyPendingRuntime(
     notice = `Switched from ${source.name} to ${target.name} — chosen by ${pending.setBy === "coordinator" ? "its coordinating session" : "you"}.`;
   }
 
+  unchanged();
   const live = ensureLive();
   try {
     const selected = driver.modelSelection?.();
@@ -678,6 +685,7 @@ export async function applyPendingRuntime(
       await live.setModel(pending.model);
     }
     if (driver.modelSelection?.().thinkingLevel !== pending.thinkingLevel) {
+      unchanged();
       admit();
       await live.setReasoning(pending.thinkingLevel);
     }
@@ -734,6 +742,7 @@ export async function applyPendingRuntime(
       if (refusal) throw couldNot(refusal, profile);
     },
     commit: () => {
+      assertSessionDrive(id);
       // Compare-and-clear: only the selection this turn applied is spent.
       if (!samePendingRuntime(sessionStore.get(id)?.pendingRuntime, pending))
         return;
@@ -982,6 +991,7 @@ export async function pendingSwitchHandoffTokens(
 ): Promise<number | null> {
   const row = sessionStore.get(sessionId);
   if (!row) throw new Error("Session does not exist or was deleted.");
+  assertSessionDrive(sessionId);
   const pending = row.pendingRuntime;
   if (!pending) return null;
   const harness = executableHarnessForModelProvider(pending.model.provider);
@@ -995,6 +1005,7 @@ export async function pendingSwitchHandoffTokens(
       : (await resolveEngineAccount(row, pending)).target;
   const { bindingSwitchWouldResume } =
     await import("./harnesses/engineSwitch.ts");
+  assertSessionDrive(sessionId);
   const resumed = await bindingSwitchWouldResume(
     sessionId,
     harness,

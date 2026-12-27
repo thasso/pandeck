@@ -6,6 +6,7 @@
  */
 import {
   HARNESSES,
+  isHarness,
   sessionCompactionWindowState,
   type SessionCompactionWindow,
 } from "@assistant/shared";
@@ -19,6 +20,7 @@ export function storedCompactionWindowInputs(
   meta: Pick<SessionMeta, "harness" | "provider" | "model">,
 ): { contextWindow?: number; underlyingReserve?: number } {
   const { harness } = activeEngine(meta);
+  if (!isHarness(harness)) return {};
   const capability = HARNESSES[harness].compactionWindow;
   const contextWindow = storedSessionModelOption(
     harness,
@@ -44,14 +46,13 @@ export function storedCompactionWindowState(
     | "compactionWindowNote"
   >,
 ): SessionCompactionWindow | undefined {
-  return sessionCompactionWindowState(
-    HARNESSES[activeEngine(meta).harness].compactionWindow,
-    {
-      stored: meta.compactionWindow,
-      note: meta.compactionWindowNote,
-      ...storedCompactionWindowInputs(meta),
-    },
-  );
+  const { harness } = activeEngine(meta);
+  if (!isHarness(harness)) return undefined;
+  return sessionCompactionWindowState(HARNESSES[harness].compactionWindow, {
+    stored: meta.compactionWindow,
+    note: meta.compactionWindowNote,
+    ...storedCompactionWindowInputs(meta),
+  });
 }
 
 const locks = new Map<string, Promise<unknown>>();

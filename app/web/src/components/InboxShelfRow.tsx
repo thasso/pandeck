@@ -1,5 +1,5 @@
 import { ArchiveRestore, RotateCcw } from "lucide-react";
-import type { SessionListItem } from "@assistant/shared";
+import { isHarness, type SessionListItem } from "@assistant/shared";
 import { relativeAge } from "../lib/relativeTime.ts";
 import type { RowDensity } from "../lib/rowDensity.ts";
 import { sessionDelivery } from "../lib/sessionDelivery.ts";
@@ -93,7 +93,10 @@ export function InboxShelfRow({
         } else if (e.key.toLowerCase() === "e") {
           e.preventDefault();
           onArchive();
-        } else if (e.key === "#" || e.key === "Delete") {
+        } else if (
+          (e.key === "#" || e.key === "Delete") &&
+          isHarness(session.harness)
+        ) {
           e.preventDefault();
           onDelete();
         }

@@ -51,6 +51,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isHarness } from "@assistant/shared";
 import type { AgentType } from "@assistant/shared";
 import { readClaudeSdkRecord } from "./claudeSdk/claudeSdkRecords.ts";
 import { DATA_DIR } from "./config.ts";
@@ -842,8 +843,8 @@ export function measureTaskOverhead(
         .all(options.sinceMs ?? 0) as unknown as SessionRow[];
 
       for (const row of rows) {
-        const harness: OverheadHarness =
-          row.harness === "pi" ? "pi" : "claude-sdk";
+        const { harness } = row;
+        if (!isHarness(harness)) continue;
         const scanned = scanSession(row, harness, dataDir, transcripts);
         if (!scanned) {
           if (harness === "pi") coverage.piWithoutTranscript += 1;

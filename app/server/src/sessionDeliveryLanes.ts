@@ -1,3 +1,4 @@
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import {
   agentHandoffOwed,
   agentHandoffUnavailable,
@@ -106,10 +107,12 @@ export function sessionDeliveryLanes(
   reminder: DeliveryLane<PromptQueueDriver>;
   deferOnDecline: Readonly<Record<string, readonly string[]>>;
   settleEarlierDeliveries(sessionId: string): Promise<void>;
+  driveRefusal: typeof sessionDriveRefusal;
 } {
   const { deliver, settleEarlierDeliveries } = createDeliver();
   return {
     settleEarlierDeliveries,
+    driveRefusal: sessionDriveRefusal,
     // Keep the old queue-to-peer deferral without lane-owned cross-yields.
     // A paused/failed queue no longer owes; other lanes keep their policy.
     // Scheduled prompts yield to a queue that still owes work the same way.

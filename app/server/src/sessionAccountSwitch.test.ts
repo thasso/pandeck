@@ -1298,9 +1298,11 @@ function markers(s: ReturnType<typeof setup>): string[] {
 /** The model a session that is not loaded names, as its stored row holds it. */
 function stored(s: ReturnType<typeof setup>, account: string) {
   const model = offers.get(account)!;
+  const { harness } = sessionStore.get(s.id)!;
+  assert(harness === "pi" || harness === "claude-sdk");
   sessionStore.upsert({
     id: s.id,
-    harness: sessionStore.get(s.id)!.harness,
+    harness,
     agentType: "assistant",
     provider: model.provider,
     model: model.id,

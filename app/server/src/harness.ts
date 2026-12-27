@@ -13,6 +13,7 @@ import type {
   DisplayMessage,
   Harness,
   ModelOption,
+  SavedHarness,
   SessionForkOrigin,
   ServerMessage,
   SessionMode,
@@ -140,10 +141,12 @@ export interface Viewer {
  * {@link sessionId}; for pi this is the pi session id — we do NOT mint a
  * distinct uuid for pi sessions).
  */
-export interface HarnessDriver extends SyntheticToolHost {
+export interface HarnessDriver<
+  H extends SavedHarness = SavedHarness,
+> extends SyntheticToolHost {
   readonly kind: AgentType;
-  /** Which engine runs this session (pi / claude-sdk). */
-  readonly harness: Harness;
+  /** The saved session's engine. A detached view need not have an executable engine. */
+  readonly harness: H;
   /** Which persona/toolset this session emulates (independent of harness). */
   readonly agentType: AgentType;
   /** Our session id (equals {@link sessionId}; for pi this is the pi id). */
@@ -180,7 +183,8 @@ export interface HarnessDriver extends SyntheticToolHost {
  * method. Prompts still go through the runtime prompt facade, never straight
  * to the session, so run-state and durable logs stay authoritative.
  */
-export interface LiveSession extends HarnessDriver, RuntimePromptDriver {
+export interface LiveSession
+  extends HarnessDriver<Harness>, RuntimePromptDriver {
   readonly live: true;
   abort(): void | Promise<void>;
   setThinkingLevel(level: ThinkingLevel): void | Promise<void>;
@@ -235,7 +239,7 @@ export interface LiveSession extends HarnessDriver, RuntimePromptDriver {
 
 /** Native identity/configuration, with no live part for a storage-only view. */
 export interface SessionNativeFacts {
-  harness: Harness;
+  harness: SavedHarness;
   agentType: AgentType;
   /** Projection persona, including ViewSession's fallback for old stored rows. */
   kind: AgentType;

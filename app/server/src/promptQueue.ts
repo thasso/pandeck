@@ -50,6 +50,10 @@ import {
   readSessionAttachmentBytes,
 } from "./sessionAttachments.ts";
 import { SessionBusyError } from "./session/runtime/index.ts";
+import {
+  assertSessionDrive,
+  sessionDriveRefusal,
+} from "./harnesses/sessionDrive.ts";
 import { wakeSessionDelivery } from "./deliveryWake.ts";
 import {
   promptRuntimeSession,
@@ -174,6 +178,7 @@ export function queuePrompt(
     note?: string;
   } = {},
 ): void {
+  assertSessionDrive(sessionId);
   // The bytes go where every other prompt attachment already waits; the row
   // keeps only what the tray renders and the send needs to read them back.
   const attachments: QueuedPromptAttachment[] = (input.attachments ?? []).map(
@@ -208,6 +213,7 @@ export function queuePromptOnce(
   text: string,
   clientRequestId: string,
 ): { sessionId: string; queuedId: string } {
+  assertSessionDrive(sessionId);
   const result = promptQueueStore.appendOnce(
     { id: randomUUID(), sessionId, text },
     clientRequestId,
@@ -265,6 +271,7 @@ export function clearPromptQueue(sessionId: string): void {
  * then the whole idle chain runs in its usual order, this queue included.
  */
 export function resumePromptQueue(sessionId: string): void {
+  assertSessionDrive(sessionId);
   promptQueueStore.setPaused(sessionId, false);
   // "Send next" vouches for the NEXT row only; a later one with its own note
   // holds the queue again when its turn comes.
@@ -287,6 +294,7 @@ export function pausePromptQueueForStop(sessionId: string): void {
 
 /** The user sent a message of their own: the queue follows it again. */
 export function resumePromptQueueForHumanPrompt(sessionId: string): void {
+  if (sessionDriveRefusal(sessionId)) return;
   if (!promptQueueStore.isPaused(sessionId)) return;
   promptQueueStore.setPaused(sessionId, false);
   publish(sessionId);
@@ -301,6 +309,7 @@ export async function sendQueuedPromptNow(
   sessionId: string,
   id: string,
 ): Promise<void> {
+  assertSessionDrive(sessionId);
   const item = promptQueueStore.get(sessionId, id);
   if (!item) return;
   const driver = host?.live(sessionId);
@@ -377,7 +386,12 @@ async function drainOnce(
   shouldStart: () => boolean,
   driver: QueueDriver,
 ): Promise<void> {
-  if (!promptQueueHasPriority(sessionId) || !shouldStart()) return;
+  if (
+    sessionDriveRefusal(sessionId) ||
+    !promptQueueHasPriority(sessionId) ||
+    !shouldStart()
+  )
+    return;
   const head = promptQueueStore.list(sessionId)[0];
   if (!head || sending.has(head.id)) return;
   // From here the row is the send's: no await separates reading it from

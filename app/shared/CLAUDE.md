@@ -4,8 +4,8 @@
   not full reads. Document targets name their source; a worktree path without
   `view=diff` means ordinary file view; shared parsing never trusts HTTP
   origins.
-- Use explicit unions and additive capability flags. Engine bindings name only
-  executable harnesses, not every registration.
+- Use explicit unions and additive capability flags. Read `SavedHarness`;
+  execute only `Harness`. Registration grants neither.
 - A Task is the USER's object, so an agent's write to it stays visible and
   reversible. An agent's `done`/`todo` is APPLIED and its claim recorded as
   `TaskSummary.statusSuggestion` (`done` or `todo`, no third value) with `to`

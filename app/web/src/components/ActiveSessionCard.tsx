@@ -57,6 +57,7 @@ import { sessionDelivery } from "../lib/sessionDelivery.ts";
 import { AGENT_TYPE_DISPLAY } from "./agentTypeDisplay.ts";
 import { SessionDeliveryMark } from "./SessionDeliveryMark.tsx";
 import { IntegratedBadge } from "./IntegratedBadge.tsx";
+import { isHarness } from "@assistant/shared";
 import { SessionTitleRow } from "./SessionTitleRow.tsx";
 import { SessionStatusIcon } from "./SessionStatusBadge.tsx";
 import { identityLabel } from "./SessionRow.tsx";
@@ -400,7 +401,10 @@ function ActiveSessionCardImpl({
         } else if (e.key.toLowerCase() === "e") {
           e.preventDefault();
           onArchive(session.id, !session.archived);
-        } else if (e.key === "#" || e.key === "Delete") {
+        } else if (
+          (e.key === "#" || e.key === "Delete") &&
+          isHarness(session.harness)
+        ) {
           e.preventDefault();
           onDelete(session.id);
         }

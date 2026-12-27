@@ -11,11 +11,12 @@ import {
   isHarness,
   isSessionPeerTurnCap,
   modelKey,
+  savedHarnessDriveRefusal,
   unavailableHarnessReason,
 } from "@assistant/shared";
 import type {
   AgentType,
-  Harness,
+  SavedHarness,
   SessionMode,
   ThinkingLevel,
 } from "@assistant/shared";
@@ -46,17 +47,24 @@ import {
 } from "../worktrees/sessionCwd.ts";
 import { broadcastWorktreeEdgeChange } from "../worktrees/worktrees.ts";
 import { harnessRegistry } from "./registry.ts";
+import { assertSessionDrive } from "./sessionDrive.ts";
 
 /** Why a session cannot run under an id another engine holds. */
-export function sessionIdTakenMessage(id: string, holder: Harness): string {
-  return `Session ${id} belongs to the ${holder} harness.`;
+export function sessionIdTakenMessage(
+  id: string,
+  holder: SavedHarness,
+): string {
+  return (
+    savedHarnessDriveRefusal(holder) ??
+    `Session ${id} belongs to the ${holder} harness.`
+  );
 }
 
 /** Another engine already holds the id a Claude session was to run under. */
 export class SessionIdTakenError extends Error {
   constructor(
     readonly sessionId: string,
-    readonly holder: Harness,
+    readonly holder: SavedHarness,
   ) {
     super(sessionIdTakenMessage(sessionId, holder));
     this.name = "SessionIdTakenError";
@@ -202,6 +210,7 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
     throw new Error("Peer turn cap must be an integer from 1 to 16.");
   if (spec.harness === "claude-sdk") {
     const id = spec.id ?? randomUUID();
+    assertSessionDrive(id);
     // Resolved first: from the ownership check below to the session's
     // registration nothing yields, so no other engine can take the id in
     // between, and a refusal comes before anything is written for it.

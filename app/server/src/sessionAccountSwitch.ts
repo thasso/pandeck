@@ -14,6 +14,7 @@ import {
 import { assertSessionAccountSwitch } from "./sessionAccount.ts";
 import { sessionClaudePin } from "./harnesses/curatedModels.ts";
 import { sessionStore } from "./db/sessionStore.ts";
+import { assertSessionDrive } from "./harnesses/sessionDrive.ts";
 import type { RuntimePromptDriver } from "./session/runtimePrompt.ts";
 import type {
   LiveRuntimeSession,
@@ -95,6 +96,7 @@ export async function moveOffDisabledAccount(
   driver: RuntimePromptDriver,
   admit: () => void,
 ): Promise<{ notice: string; usable: () => void } | undefined> {
+  assertSessionDrive(driver.sessionId);
   const source = driver.credentialProfileId
     ? credentialProfileById(driver.credentialProfileId)
     : undefined;
@@ -168,6 +170,7 @@ export async function moveOffDisabledAccount(
     eligible,
   });
   const usable = () => {
+    assertSessionDrive(driver.sessionId);
     const profile = credentialProfileById(target.id);
     const row = sessionStore.get(driver.id);
     if (
@@ -206,6 +209,7 @@ export async function switchIdleSessionAccount(
     eligible: () => void;
   },
 ): Promise<void> {
+  assertSessionDrive(driver.sessionId);
   if (!driver.switchAccount)
     throw new Error("This session cannot switch accounts.");
   const enterprise = move.requiresEnterprise
@@ -214,6 +218,7 @@ export async function switchIdleSessionAccount(
   await driver.switchAccount(
     move.targetId,
     () => {
+      assertSessionDrive(driver.sessionId);
       move.admit();
       assertSessionAccountSwitch(
         driver.id,

@@ -51,6 +51,7 @@ import { planTurnHintFor } from "./planHint.ts";
 import { sessionSkills, skillUserInvocable } from "../sessionSkills.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import { assertSetupSessionOpen } from "../onboarding.ts";
+import { assertSessionDrive } from "../harnesses/sessionDrive.ts";
 import { sessionRanGuidedSetup } from "../promptConditions.ts";
 import { credentialProfileById } from "../credentialProfiles.ts";
 import {
@@ -160,6 +161,7 @@ export function ensureRuntimeSessionWithRuntime(
   runtime: SessionRuntime,
   driver: RuntimePromptDriver,
 ): ReturnType<SessionRuntime["createSession"]> {
+  assertSessionDrive(driver.sessionId);
   // Binding a released instance would leave the runtime session wrapping a
   // disposed harness, and every later prompt would reuse it.
   if (driver.released)
@@ -174,6 +176,7 @@ export function ensureRuntimeSessionWithRuntime(
       live,
       driver,
       () => {
+        assertSessionDrive(driver.sessionId);
         assertSessionWorktreePresent(driver.sessionId);
         assertNotFinishedSetup(driver.sessionId);
         assertTurnAllowed(driver.sessionId, undefined);
@@ -402,6 +405,7 @@ export async function beginRuntimeProviderTurn(
   driver: RuntimePromptDriver,
   origin: PromptOrigin,
 ): Promise<() => void> {
+  assertSessionDrive(driver.sessionId);
   assertAccountRecoveryAdmission(driver.sessionId);
   assertSessionWorktreePresent(driver.sessionId);
   assertNotFinishedSetup(driver.sessionId);
@@ -410,7 +414,9 @@ export async function beginRuntimeProviderTurn(
   const releaseAdmission = sessionRuntime.admitPrompt(driver.sessionId);
   try {
     await decideSessionCheckout(driver.sessionId);
+    assertSessionDrive(driver.sessionId);
     await sessionSkills(driver.sessionId, driver.agentType);
+    assertSessionDrive(driver.sessionId);
     assertTurnAllowed(driver.sessionId, undefined);
     assertAccountRecoveryAdmission(driver.sessionId);
     assertSessionEnterpriseAccount(driver);
@@ -455,6 +461,7 @@ async function deliverWithRuntime(
   const { admit, accountRecovery, accountPolicy, ...options } = facadeOptions;
   const exactAccount = accountPolicy === "exact" && !options.steerOnly;
   const assertRecoveryAdmission = () => {
+    assertSessionDrive(driver.sessionId);
     // Keep the idle edge reserved without blocking a genuine steer into the
     // admitted continuation. Both owners must still consider that run live.
     if (
@@ -493,6 +500,7 @@ async function deliverWithRuntime(
     // Presence from this run's own Worker check, under the lease: a refusal
     // still precedes the runtime session and every append.
     await decideSessionCheckout(driver.sessionId);
+    assertSessionDrive(driver.sessionId);
     // The lifecycle backstop for every prompt mouth. Creation paths freeze
     // eagerly where they know a session is new; this covers reopen/resume and
     // the first post-upgrade start of a legacy coding session. It happens before

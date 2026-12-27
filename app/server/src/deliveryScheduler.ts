@@ -10,6 +10,7 @@ export interface DeliverySession {
 export type DeliveryResult = "none" | "turn" | "steer" | "deferred";
 type DeliveryAdmissionFailure =
   | "shutdown"
+  | "engine-unavailable"
   | "held"
   | "released"
   | "not-promptable"
@@ -51,6 +52,8 @@ interface DeliverySchedulerOptions<Session extends DeliverySession> {
   live(sessionId: string): Session | undefined;
   acquire(sessionId: string): Promise<Session | undefined>;
   held(sessionId: string): boolean;
+  /** Saved binding cannot drive, even with a resident or a pending selection. */
+  driveRefusal?(sessionId: string): string | undefined;
   shutdown(): boolean;
   reportError(sessionId: string, lane: string, error: unknown): void;
 }
@@ -71,36 +74,41 @@ export function createDeliveryScheduler<Session extends DeliverySession>(
     const canSteer = session?.canSteer ?? false;
     const shutdown = options.shutdown();
     const held = options.held(sessionId);
+    const unavailable = Boolean(options.driveRefusal?.(sessionId));
     const failure: DeliveryAdmissionFailure | undefined = shutdown
       ? "shutdown"
-      : held
-        ? "held"
-        : !session
-          ? "not-promptable"
-          : session.released
-            ? "released"
-            : running && !canSteer
-              ? "running"
-              : undefined;
+      : unavailable
+        ? "engine-unavailable"
+        : held
+          ? "held"
+          : !session
+            ? "not-promptable"
+            : session.released
+              ? "released"
+              : running && !canSteer
+                ? "running"
+                : undefined;
     return {
       session,
       running,
       canSteer,
       shutdown,
       held,
+      unavailable,
       failure,
       admissible: failure === undefined,
     };
   }
 
   async function pass(sessionId: string, endedRunId?: string): Promise<void> {
+    if (options.driveRefusal?.(sessionId)) return;
     // Idle edges precede prompt settlement. A fresh pass must not reuse an
     // earlier fenced drain. Running joinable offers must not wait for the turn
     // they may steer. Read shared state only after the wait, including Stop.
     if (!options.live(sessionId)?.isRunning)
       await options.settleEarlierDeliveries(sessionId);
     let state = sharedChecks(sessionId, options.live(sessionId));
-    if (state.shutdown) return;
+    if (state.shutdown || state.unavailable) return;
     // Approval executors require an idle session, but run even under Stop.
     if (!state.running) {
       try {
@@ -112,7 +120,7 @@ export function createDeliveryScheduler<Session extends DeliverySession>(
     // The pre-pass can resume a driver, or Stop/shutdown can land while it
     // awaits. Do not carry its earlier live/running snapshot into admission.
     state = sharedChecks(sessionId, options.live(sessionId));
-    if (state.shutdown || state.held) return;
+    if (state.shutdown || state.held || state.unavailable) return;
     let session = state.session;
     const withReminder = reminders.delete(sessionId);
     // Reminders never open a harness of their own.
@@ -141,11 +149,13 @@ export function createDeliveryScheduler<Session extends DeliverySession>(
         failure = { kind: "error", reason };
       }
       state = sharedChecks(sessionId, session);
+      if (state.unavailable) return;
       if (failure) {
         // Failure hooks cannot admit work. Keep their lane-owned accounting,
         // including Stop/shutdown guards, even if admission changed in acquire.
         options.reportError(sessionId, "acquire", failure.reason);
         for (const lane of owed) {
+          if (options.driveRefusal?.(sessionId)) return;
           try {
             await lane.unavailable?.(sessionId, failure);
           } catch (error) {
@@ -241,12 +251,13 @@ export function createDeliveryScheduler<Session extends DeliverySession>(
      * may owe indefinitely after that. A held session owes nothing deliverable.
      */
     owes(sessionId: string): boolean {
-      if (options.held(sessionId)) return false;
+      if (options.held(sessionId) || options.driveRefusal?.(sessionId))
+        return false;
       return options.lanes.some((lane) => lane.owes(sessionId));
     },
     /** Only real idle edges, Resume and the reminder's own re-offer call this. */
     offerReminders(sessionId: string, endedRunId?: string): Promise<void> {
-      reminders.add(sessionId);
+      if (!options.driveRefusal?.(sessionId)) reminders.add(sessionId);
       return wake(sessionId, endedRunId);
     },
     /** Ordered within a session, with no cross-session wait. No boot reminders. */

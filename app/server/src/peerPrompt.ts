@@ -42,6 +42,10 @@ import {
 } from "@assistant/shared";
 import { notifySessionBlocked } from "./webPush.ts";
 import { sessionStore } from "./db/sessionStore.ts";
+import {
+  assertSessionDrive,
+  sessionDriveRefusal,
+} from "./harnesses/sessionDrive.ts";
 import { directPeerChildStore } from "./db/directPeerChildStore.ts";
 import {
   delegationFailureNoticeStore,
@@ -252,6 +256,7 @@ export async function sendPeerPrompt(
     throw new Error("Cannot send a peer prompt to the current session.");
 
   const target = await resolvePromptableTarget(input.targetSessionId);
+  assertSessionDrive(target.id);
   const taskLabel = resolveTaskLabel(input.taskId);
 
   // Routing chooses the conversation/chain (reads only). The closed-chain
@@ -681,6 +686,7 @@ export async function sendQueuedPeerPromptNow(
   recipientId: string,
   key: string,
 ): Promise<void> {
+  assertSessionDrive(recipientId);
   if (deliveryStopped) return;
   // The user chose this message: like "Send next" in their own queue, that
   // resumes a stopped session — the Stop that stood as they chose, never one
@@ -688,6 +694,7 @@ export async function sendQueuedPeerPromptNow(
   const resume = captureHumanResume(recipientId);
   await withExplicitRecipientAuthority(recipientId, async () => {
     if (deliveryStopped) return;
+    assertSessionDrive(recipientId);
     const row = undeliveredByKey(recipientId, key);
     if (!row || row.status === "dispatching") return;
     let expiresAt: number | null | undefined;
@@ -699,8 +706,10 @@ export async function sendQueuedPeerPromptNow(
       expiresAt = row.responseRequested ? Date.now() + RESPONSE_TTL_MS : null;
     }
     const hub = await getHub();
+    assertSessionDrive(recipientId);
     const live =
       hub.getLiveById(recipientId) ?? (await hub.acquireById(recipientId));
+    assertSessionDrive(recipientId);
     if (!isRuntimePromptDriver(live))
       throw new Error("That session could not be resumed.");
     const steer = live.isRunning;
@@ -888,6 +897,7 @@ async function resolvePromptableTarget(
     throw new Error(
       `Session ${targetSessionId} is archived; restore it before sending a peer prompt.`,
     );
+  assertSessionDrive(meta.id);
   const runtime = await runtimeStateFor(meta.id);
   const resumable = resumableState(meta, runtime);
   if (!resumable.resumable) {
@@ -1232,6 +1242,7 @@ export function drainRecipient(
   recipientId: string,
   admission?: PeerLaneAdmission,
 ): Promise<void> {
+  if (sessionDriveRefusal(recipientId)) return Promise.resolve();
   if (!admission) {
     reofferInterruptionNotice(recipientId);
     wakeSessionDelivery(recipientId);

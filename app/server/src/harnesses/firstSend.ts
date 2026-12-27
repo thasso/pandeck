@@ -41,6 +41,7 @@ import {
   sessionIdTakenMessage,
 } from "./create.ts";
 import { harnessRegistry } from "./registry.ts";
+import { sessionDriveRefusal } from "./sessionDrive.ts";
 
 /** A first send: the `harnessSend` the client opens a session with. */
 export type FirstSendRequest = Extract<ClientMessage, { type: "harnessSend" }>;
@@ -306,6 +307,8 @@ async function firstSendAccount(
 
 /** A Claude send names its id, so one another engine holds is refused. */
 function claudeOwnershipRefusal(id: string): FirstSendRefusal | undefined {
+  const refusal = sessionDriveRefusal(id);
+  if (refusal) return { message: refusal, onSession: true };
   const holder = harnessRegistry.otherHolder(id, "claude-sdk");
   return holder
     ? {

@@ -391,9 +391,9 @@ test("a second Stop and a release with nothing held are no-ops", () => {
 
 /**
  * `connection.ts` binds a server at import, so its Stop is asserted on the
- * source, like the idle-chain wiring: the hold is persisted from the viewed id
- * BEFORE the awaited harness upgrade and the abort, so a delivery waiting on
- * the stopped turn's idle edge can never read the session as unheld.
+ * source, like the idle-chain wiring. Stop refuses saved-only sessions first.
+ * For supported sessions it persists the hold before the harness upgrade or
+ * abort, so a delivery waiting on the stopped turn's idle edge sees the hold.
  */
 test("Stop persists the hold before anything is awaited or aborted", () => {
   const source = readFileSync(
@@ -402,7 +402,7 @@ test("Stop persists the hold before anything is awaited or aborted", () => {
   );
   assert.match(
     source,
-    /case "abort": \{(?:\s*\/\/[^\n]*)*\s*const stopped = this\.viewing\?\.sessionId;\s*if \(stopped\) holdAutomaticTurns\(stopped\);(?:\s*\/\/[^\n]*)*\s*return this\.withViewedSession\(\(driver, view\) => \{\s*if \(driver\.isRunning\) pausePromptQueueForStop\(driver\.sessionId\);\s*return view\?\.abort\(\);/,
+    /case "abort": \{(?:\s*\/\/[^\n]*)*\s*const stopped = this\.viewing\?\.sessionId;\s*if \(stopped && !this\.guardSessionDrive\(stopped\)\) return;\s*if \(stopped\) holdAutomaticTurns\(stopped\);(?:\s*\/\/[^\n]*)*\s*return this\.withViewedSession\(\(driver, view\) => \{\s*if \(driver\.isRunning\) pausePromptQueueForStop\(driver\.sessionId\);\s*return view\?\.abort\(\);/,
   );
 });
 
@@ -429,14 +429,18 @@ test("a typed message captures its resume authority before anything is awaited",
     join(dirname(fileURLToPath(import.meta.url)), "connection.ts"),
     "utf8",
   );
-  // The capture is the case's first statement; synchronous checks may follow
-  // it, but nothing is awaited before the driver is acquired.
-  const prompt =
-    /case "prompt": \{(?:\s*\/\/[^\n]*)*\s*const resumeHold = this\.viewing\s*\?\s*captureHumanResume\(this\.viewing\.sessionId\)\s*:\s*undefined;([\s\S]*?)const driver = await this\.ensureViewingDriver\(\);/.exec(
-      source,
+  // Match only the prompt block, ending at its same-indent closing brace.
+  const prompt = /^( +)case "prompt": \{([\s\S]*?)^\1\}/m.exec(source)?.[2];
+  assert.ok(prompt, "the prompt case exists");
+  const beforeDriver =
+    /^(?:\s*\/\/[^\n]*)*\s*const resumeHold = this\.viewing\s*\?\s*captureHumanResume\(this\.viewing\.sessionId\)\s*:\s*undefined;([\s\S]*?)\n[ \t]*const driver = await this\.ensureViewingDriver\(skillRefusal\);/.exec(
+      prompt,
     );
-  assert.ok(prompt, "the prompt case opens by capturing resume authority");
-  assert.doesNotMatch(prompt[1]!, /\bawait\b/);
+  assert.ok(
+    beforeDriver,
+    "capture resume authority first and acquire the driver with the correlated refusal",
+  );
+  assert.doesNotMatch(beforeDriver[1]!, /\bawait\b/);
 });
 
 // Stop can reach the server after the run already completed and its result

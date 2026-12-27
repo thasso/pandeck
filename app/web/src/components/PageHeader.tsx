@@ -8,7 +8,7 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
-import type { AgentType, Harness } from "@assistant/shared";
+import type { AgentType, SavedHarness } from "@assistant/shared";
 import { useCommentActuation } from "./review/CommentActuation.tsx";
 import {
   primarySlotShowsReview,
@@ -300,7 +300,7 @@ function PageHeaderMenu({
  */
 export function sessionHeaderIcon(
   variant: "session" | "context",
-  identity: { harness?: Harness; agentType?: AgentType } | undefined,
+  identity: { harness?: SavedHarness; agentType?: AgentType } | undefined,
 ): { icon: ReactNode; iconTone: PageHeaderIconTone } {
   if (variant === "context")
     return { icon: <ClipboardList size={16} />, iconTone: "accent" };

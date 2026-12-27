@@ -70,7 +70,7 @@ const HARNESS_READ_EXEMPT =
 const HARNESS_READS: Record<string, number> = {
   "backgroundWork/policy.ts": 3,
   "checkPromptBudgets.ts": 1,
-  "connection.ts": 12,
+  "connection.ts": 9,
   "firstSendFlow.ts": 1,
   "measurePrompts.ts": 3,
   "measureSession.ts": 1,
@@ -80,16 +80,15 @@ const HARNESS_READS: Record<string, number> = {
   "promptQueue.ts": 1,
   "pullRequestReviewJobRunner.ts": 4,
   "sessionAudit.ts": 5,
-  "sessionAuditSources.ts": 4,
-  "sessionState.ts": 2,
-  "sessions.ts": 2,
-  "taskOverhead.ts": 2,
+  "sessionAuditSources.ts": 2,
+  "sessionState.ts": 1,
+  "taskOverhead.ts": 1,
   "tools/backgroundTasksTools.ts": 2,
   "tools/knowledge/knowledgeBaseTools.ts": 1,
   "tools/library/libraryTools.ts": 1,
   "tools/sessions/sessionAuditTool.ts": 1,
   "validateClientMessage.ts": 4,
-  "viewSession.ts": 3,
+  "viewSession.ts": 1,
 };
 
 const PROJECTION_COLUMNS =

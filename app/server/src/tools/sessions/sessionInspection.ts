@@ -10,6 +10,7 @@
  */
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { activeEngine, activeNativeRef } from "../../harnesses/activeEngine.ts";
+import { savedHarnessDriveRefusal } from "@assistant/shared";
 import { storedSessionState } from "../../harnesses/storage.ts";
 import { sessionStore, type SessionMeta } from "../../db/sessionStore.ts";
 import { canonicalSessionLogPath } from "../../sessionStorage.ts";
@@ -396,6 +397,8 @@ export function resumableState(
   meta: SessionMeta,
   runtime: RuntimeState,
 ): { resumable: boolean; reason?: string } {
+  const refusal = savedHarnessDriveRefusal(activeEngine(meta).harness);
+  if (refusal) return { resumable: false, reason: refusal };
   if (runtime !== "not_loaded") return { resumable: true };
   const stored = storedSessionState(activeNativeRef(meta));
   return stored.stored

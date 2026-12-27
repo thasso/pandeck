@@ -6,7 +6,7 @@ import {
   SendHorizontal,
   Sparkles,
 } from "lucide-react";
-import type { SessionListItem } from "@assistant/shared";
+import { isHarness, type SessionListItem } from "@assistant/shared";
 import { EdgeSheet } from "../common/EdgeSheet.tsx";
 import { ErrorNote, PaneLoading } from "../common/load.tsx";
 import { ListRow } from "../common/ListRow.tsx";
@@ -68,7 +68,8 @@ function openingTarget(
   const byId = new Map(sessions.map((session) => [session.id, session]));
   for (const item of suggested) {
     const session = byId.get(item.sessionId);
-    if (session && inAttention(session)) return session.id;
+    if (session && isHarness(session.harness) && inAttention(session))
+      return session.id;
   }
   return NEW;
 }
@@ -192,7 +193,7 @@ export function SessionTargetSheet({
     const picks: { session: SessionListItem; detail?: string }[] = [];
     for (const item of suggested) {
       const session = byId.get(item.sessionId);
-      if (!session) continue;
+      if (!session || !isHarness(session.harness)) continue;
       if (shown(session))
         picks.push({
           session,
@@ -203,7 +204,8 @@ export function SessionTargetSheet({
     const recent = offerOthers
       ? sessions
           .filter((session) => {
-            if (suggestedIds.has(session.id)) return false;
+            if (suggestedIds.has(session.id) || !isHarness(session.harness))
+              return false;
             if (shown(session)) return true;
             countHidden(session);
             return false;

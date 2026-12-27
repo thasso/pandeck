@@ -32,6 +32,7 @@ import {
   type ApprovalCard,
   type ApprovalResolutionEdits,
   HARNESSES,
+  isHarness,
   unavailableHarnessReason,
   type ModelOption,
   type SessionSpawnApprovalBody,
@@ -160,8 +161,9 @@ export function fallbackRuntimeOf(
   meta: SessionMeta | undefined,
 ): SpawnFallbackRuntime | undefined {
   if (!meta?.model) return undefined;
-  const provider =
-    HARNESSES[activeEngine(meta).harness].modelProvider ?? meta.provider;
+  const { harness } = activeEngine(meta);
+  if (!isHarness(harness)) return undefined;
+  const provider = HARNESSES[harness].modelProvider ?? meta.provider;
   if (!provider) return undefined;
   return {
     provider,

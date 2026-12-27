@@ -110,15 +110,17 @@ included:
 - every session in a worktree whose row was inserted, updated or removed, and
   the owners of background hosts that changed;
 - the live engines' map entries: a pi or Claude session that opens or leaves
-  memory overlays the persisted row, so both stores touch it. Pi model/thinking
-  commands await the engine's effect, then synchronously report the row before
-  the command resolves. Native callbacks are write boundaries too: pi's
-  `message_end` exposes a newly appended native message count before the next
-  tool/provider step. Claude reports canonical appends (including steers
-  accepted by a command-lifecycle callback) and observed model changes without
-  waiting for a later terminal persist. Clearing Pi's live naming indicator is
-  itself a write, even if native title persistence then rejects before its
-  callback. Automatic naming logs that rejection and stops the indicator.
+  memory can overlay an executable row, so both stores touch it. Saved-only
+  ownership takes precedence over either live source, including for rows not in
+  the requested slice. Pi model/thinking commands await the engine's effect,
+  then synchronously report the row before the command resolves. Native
+  callbacks are write boundaries too: pi's `message_end` exposes a newly
+  appended native message count before the next tool/provider step. Claude
+  reports canonical appends (including steers accepted by a command-lifecycle
+  callback) and observed model changes without waiting for a later terminal
+  persist. Clearing Pi's live naming indicator is itself a write, even if native
+  title persistence then rejects before its callback. Automatic naming logs that
+  rejection and stops the indicator.
 
 Test-owned clears follow the same contract: removing direct-child membership
 reports the removed children, dropping hold tickets reports the held siblings,
