@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerMessage } from "@assistant/shared";
 import type { WatchSummary } from "@assistant/shared/watches";
 import { useAssistant, type UIState } from "../hooks/useAssistant.ts";
@@ -1518,6 +1518,299 @@ it("sends a workflow Watch with its repository, file and filter, offering Contin
   expect(bySuffix<HTMLInputElement>("wf-repo")!.value).toBe(" acme/web ");
   expect(bySuffix<HTMLInputElement>("wf-file")!.value).toBe(" deploy.yml ");
   expect(bySuffix<HTMLSelectElement>("wf-event")!.value).toBe("completed");
+});
+
+it("sends a Gmail Watch with its exact thread and optional sender, refusing bad fields in place, keeping raw pastes unclipped and its draft across sources", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const source = bySuffix<HTMLSelectElement>("source")!;
+  expect(
+    [...source.options].find((option) => option.value === "gmail")?.textContent,
+  ).toBe("Gmail thread messages");
+  select("source", "gmail");
+  expect(
+    [...bySuffix<HTMLSelectElement>("frequency")!.options].map(
+      (option) => option.value,
+    ),
+  ).toEqual(["once", "continuous"]);
+  expect(form.textContent).toContain(
+    "messages already in the thread never count",
+  );
+  expect(form.textContent).toContain("for one new message, then ends");
+  const thread = bySuffix<HTMLInputElement>("gm-thread")!;
+  const sender = bySuffix<HTMLInputElement>("gm-sender")!;
+  // No native clipping: an overlong paste reaches validation whole.
+  expect(thread.hasAttribute("maxlength")).toBe(false);
+  expect(sender.hasAttribute("maxlength")).toBe(false);
+  expect(sender.type).toBe("text");
+  named("name")!.value = "QA reply";
+  named("prompt")!.value = "Answer QA.";
+  const pasted = `${"a".repeat(128)}${"b".repeat(200)}`;
+  pasteInto(thread, pasted);
+  expect(thread.value).toBe(pasted);
+  const longSender = `qa@example.com${" ".repeat(400)}`;
+  pasteInto(sender, longSender);
+  expect(sender.value).toBe(longSender);
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(thread.getAttribute("aria-invalid")).toBe("true");
+  expect(thread.getAttribute("aria-describedby")).toMatch(
+    /gm-threadId-error .*gm-thread-help$/,
+  );
+  expect(form.textContent).toContain("Not a link or search");
+  typeInto(sender, "");
+  typeInto(thread, "https://mail.google.com/mail/u/0/#inbox/18c2f0a1");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  typeInto(thread, " 18c2f0a1b2c3d4e5 ");
+  expect(thread.getAttribute("aria-invalid")).toBeNull();
+  typeInto(sender, "QA <qa@example.com>");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(sender.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("Enter one email address");
+  typeInto(sender, "qa@example.com\t");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  typeInto(sender, " QA@Example.com ");
+  select("frequency", "continuous");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "gmailThreadReply",
+    name: "QA reply",
+    threadId: "18c2f0a1b2c3d4e5",
+    senderEmail: "qa@example.com",
+    frequency: "continuous",
+    prompt: "Answer QA.",
+  });
+  typeInto(sender, "   ");
+  select("frequency", "once");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(2);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "gmailThreadReply",
+    name: "QA reply",
+    threadId: "18c2f0a1b2c3d4e5",
+    frequency: "once",
+    prompt: "Answer QA.",
+  });
+  // Each source keeps its own draft.
+  typeInto(sender, " qa@example.com");
+  select("source", "workflow");
+  expect(bySuffix("gm-thread")).toBeNull();
+  select("source", "gmail");
+  expect(bySuffix<HTMLInputElement>("gm-thread")!.value).toBe(
+    " 18c2f0a1b2c3d4e5 ",
+  );
+  expect(bySuffix<HTMLInputElement>("gm-sender")!.value).toBe(
+    " qa@example.com",
+  );
+});
+
+describe("raw text put into a Gmail Watch's fields", () => {
+  const THREAD = "18c2f0a1b2c3d4e5";
+  const SENDER = "qa@example.org";
+  const field = (name: "thread" | "sender") =>
+    document.querySelector<HTMLInputElement>(`[id$="-gm-${name}"]`)!;
+
+  /**
+   * Pastes or drops over the whole field as a browser does: the page hears
+   * the raw text first, and unless it takes over, the field gets it without
+   * its line breaks, which is all `input` ever shows.
+   */
+  function put(
+    how: "paste" | "drop",
+    input: HTMLInputElement,
+    text: string,
+  ): boolean {
+    const event = new Event(how, { bubbles: true, cancelable: true });
+    Object.defineProperty(
+      event,
+      how === "paste" ? "clipboardData" : "dataTransfer",
+      { value: { getData: () => text, files: [], types: ["text/plain"] } },
+    );
+    input.select();
+    act(() => void input.dispatchEvent(event));
+    if (event.defaultPrevented) return false;
+    typeInto(input, text.replace(/[\r\n]/g, ""));
+    return true;
+  }
+
+  function open(): void {
+    render([]);
+    act(() => button("Add Watch").click());
+    chooseSource("gmail");
+    const form = document.querySelector("form")!;
+    for (const [name, value] of [
+      ["name", "QA reply"],
+      ["prompt", "Answer QA."],
+    ] as const)
+      (form.elements.namedItem(name) as HTMLInputElement).value = value;
+  }
+
+  function chooseSource(value: string): void {
+    const source =
+      document.querySelector<HTMLSelectElement>('[id$="-source"]')!;
+    act(() => {
+      source.value = value;
+      source.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  const submit = () =>
+    act(() => {
+      document
+        .querySelector("form")!
+        .dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
+    });
+
+  /** The text a screen reader gives the field beside its label. */
+  const described = (input: HTMLInputElement) =>
+    (input.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ");
+
+  function expectRefused(input: HTMLInputElement): void {
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(described(input)).toContain("line break");
+  }
+
+  const sentWith = (fields: Record<string, unknown>) =>
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "create",
+      sessionId: "session-1",
+      source: "gmailThreadReply",
+      name: "QA reply",
+      frequency: "once",
+      prompt: "Answer QA.",
+      ...fields,
+    });
+
+  describe.each(["paste", "drop"] as const)("by %s", (how) => {
+    it.each([
+      ["only a line break", "\r\n"],
+      ["an address and a line break", "other@example.org\n"],
+      ["two lines", "a@example.org\r\nb@example.org"],
+      ["another control character", "other@example.org\u0000"],
+    ])(
+      "%s over a sender never sends a Watch without it, until the sender is put right",
+      (_name, text) => {
+        open();
+        typeInto(field("thread"), THREAD);
+        typeInto(field("sender"), SENDER);
+        put(how, field("sender"), text);
+        submit();
+        expect(changeWatch).not.toHaveBeenCalled();
+        expect(field("sender").value).toBe(SENDER);
+        expectRefused(field("sender"));
+        expect(field("thread").getAttribute("aria-invalid")).toBeNull();
+        // The same address again is an answer, though the field looks the same.
+        expect(put(how, field("sender"), SENDER)).toBe(true);
+        expect(field("sender").getAttribute("aria-invalid")).toBeNull();
+        submit();
+        expect(changeWatch).toHaveBeenCalledTimes(1);
+        sentWith({ threadId: THREAD, senderEmail: SENDER });
+      },
+    );
+
+    it("a line break in a thread ID is never dropped, and typing puts it right", () => {
+      open();
+      put(how, field("thread"), `${THREAD}\n`);
+      submit();
+      expect(changeWatch).not.toHaveBeenCalled();
+      expectRefused(field("thread"));
+      typeInto(field("thread"), THREAD);
+      expect(field("thread").getAttribute("aria-invalid")).toBeNull();
+      submit();
+      sentWith({ threadId: THREAD });
+    });
+
+    it("into an empty sender it still blocks, until the sender is deliberately left empty", () => {
+      open();
+      typeInto(field("thread"), THREAD);
+      put(how, field("sender"), `${SENDER}\r\n`);
+      submit();
+      submit();
+      expect(changeWatch).not.toHaveBeenCalled();
+      expect(field("sender").value).toBe("");
+      expectRefused(field("sender"));
+      act(
+        () =>
+          void field("sender").dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }),
+          ),
+      );
+      expect(field("sender").getAttribute("aria-invalid")).toBeNull();
+      submit();
+      expect(changeWatch).toHaveBeenCalledTimes(1);
+      sentWith({ threadId: THREAD });
+    });
+
+    it("each field keeps its own refusal, through the other's correction and a switch of source", () => {
+      open();
+      put(how, field("thread"), `${THREAD}\r\n`);
+      put(how, field("sender"), `${SENDER}\n`);
+      expectRefused(field("thread"));
+      expectRefused(field("sender"));
+      typeInto(field("thread"), THREAD);
+      expect(field("thread").getAttribute("aria-invalid")).toBeNull();
+      expectRefused(field("sender"));
+      chooseSource("workflow");
+      chooseSource("gmail");
+      expect(field("thread").value).toBe(THREAD);
+      expectRefused(field("sender"));
+      submit();
+      expect(changeWatch).not.toHaveBeenCalled();
+      typeInto(field("sender"), SENDER);
+      submit();
+      sentWith({ threadId: THREAD, senderEmail: SENDER });
+    });
+
+    it("control: one line goes in as it is, padded or too long, and can be edited", () => {
+      open();
+      expect(put(how, field("thread"), ` ${THREAD} `)).toBe(true);
+      expect(put(how, field("sender"), `  ${SENDER} `)).toBe(true);
+      expect(field("sender").value).toBe(`  ${SENDER} `);
+      submit();
+      sentWith({ threadId: THREAD, senderEmail: SENDER });
+      const long = "a".repeat(400);
+      expect(put(how, field("thread"), long)).toBe(true);
+      expect(field("thread").value).toBe(long);
+      submit();
+      expect(changeWatch).toHaveBeenCalledTimes(1);
+      expect(field("thread").getAttribute("aria-invalid")).toBe("true");
+      typeInto(field("thread"), THREAD);
+      expect(put(how, field("sender"), "   ")).toBe(true);
+      submit();
+      expect(changeWatch).toHaveBeenCalledTimes(2);
+      sentWith({ threadId: THREAD });
+    });
+  });
 });
 
 /** Opens the create form on an Actions run Watch, in the given mode. */

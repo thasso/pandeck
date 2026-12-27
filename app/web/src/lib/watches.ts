@@ -22,6 +22,9 @@ import {
   githubWatchRepo,
   githubWatchSha,
   githubWatchStartAllowed,
+  gmailWatchSender,
+  gmailWatchThreadId,
+  isGmailThreadId,
   isGithubIssueWatchNumber,
   isGithubThreadPullNumber,
   isGithubThreadResolutionPullNumber,
@@ -38,6 +41,7 @@ import {
   type GithubActionsRunWatchCreate,
   type GithubActionsWorkflowEvent,
   type GithubActionsWorkflowWatchCreate,
+  type GmailThreadReplyWatchCreate,
   type GithubCiEventRef,
   type GithubCiWatchCreate,
   type GithubCiWatchEvent,
@@ -273,6 +277,10 @@ export function watchSourceLabel(source: WatchSummary["source"]): string {
       isGithubActionsWorkflowFile(source.workflowFile)
       ? `Workflow ${source.workflowFile} in ${source.repo}`
       : "Workflow with an unreadable saved locator";
+  if (source.kind === "gmailThreadReply")
+    return isGmailThreadId(source.threadId)
+      ? `Gmail thread ${source.threadId}`
+      : "Gmail thread with an unreadable saved ID";
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -779,6 +787,7 @@ export function githubThreadReplyMatchRefs(
     reviewRequests,
     actionsRun,
     actionsWorkflow,
+    gmailThread,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -787,6 +796,7 @@ export function githubThreadReplyMatchRefs(
     reviewRequests !== undefined ||
     actionsRun !== undefined ||
     actionsWorkflow !== undefined ||
+    gmailThread !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -928,6 +938,7 @@ export function githubThreadResolutionMatchRef(
     reviewRequests,
     actionsRun,
     actionsWorkflow,
+    gmailThread,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -936,6 +947,7 @@ export function githubThreadResolutionMatchRef(
     reviewRequests !== undefined ||
     actionsRun !== undefined ||
     actionsWorkflow !== undefined ||
+    gmailThread !== undefined ||
     comments !== undefined ||
     replies !== undefined ||
     pullRequest !== undefined ||
@@ -1098,6 +1110,7 @@ const MATCH_REF_KEYS = [
   "reviewRequests",
   "actionsRun",
   "actionsWorkflow",
+  "gmailThread",
 ] as const;
 
 /**
@@ -1325,6 +1338,7 @@ export function githubIssueMatchRef(
     reviewRequests,
     actionsRun,
     actionsWorkflow,
+    gmailThread,
     count,
   } = match as Record<string, unknown>;
   if (
@@ -1340,6 +1354,7 @@ export function githubIssueMatchRef(
     reviewRequests !== undefined ||
     actionsRun !== undefined ||
     actionsWorkflow !== undefined ||
+    gmailThread !== undefined ||
     count !== 1 ||
     !issue ||
     typeof issue !== "object" ||
@@ -1683,4 +1698,49 @@ export function githubActionsWorkflowWatchFields(
     workflowFile,
     event: draft.event,
   };
+}
+
+/**
+ * The rules every Gmail Watch surface states (`docs/watches.md`): a silent
+ * setup, what counts, the From filter's limits, the 1,000-message bound and
+ * the check interval.
+ */
+export const GMAIL_THREAD_RULES =
+  "Creating the Watch prompts nothing: messages already in the thread never count. Gmail is checked about every three minutes on the connected Google account. A new message counts once, including an archived reply; drafts, sent mail, spam and trash never count, and a message seen once never counts later, even if its labels change. A sender filter matches the From header’s address exactly, which doesn’t prove who sent the message; a From header the app can’t read doesn’t count for it. The Watch follows at most 1,000 messages over its life; after that its checks fail and you can create a new Watch. A paused Watch isn’t checked; after you resume it, the next check catches up. The prompt never includes the subject, text or sender.";
+
+/** The Gmail fields of the create form, exactly as typed or pasted. */
+export interface GmailThreadWatchDraft {
+  threadId: string;
+  senderEmail: string;
+}
+
+/**
+ * The Gmail create fields a draft gives, or the first field that can't be
+ * sent and why: one exact Gmail API thread ID, never a link or search, and
+ * an optional single sender address, left out when blank. Only outer
+ * spaces are trimmed; a control character refuses the field. The server
+ * applies the same rules again.
+ */
+export function gmailThreadWatchFields(
+  draft: GmailThreadWatchDraft,
+):
+  | Pick<GmailThreadReplyWatchCreate, "source" | "threadId" | "senderEmail">
+  | { error: string; field: "threadId" | "senderEmail" } {
+  const threadId = gmailWatchThreadId(draft.threadId);
+  if (!threadId)
+    return {
+      field: "threadId",
+      error:
+        "Enter the Gmail thread ID exactly: letters, digits, - or _, like 18c2f0a1b2c3d4e5. Not a link or search.",
+    };
+  if (!/[^ ]/.test(draft.senderEmail))
+    return { source: "gmailThreadReply", threadId };
+  const senderEmail = gmailWatchSender(draft.senderEmail);
+  if (!senderEmail)
+    return {
+      field: "senderEmail",
+      error:
+        "Enter one email address, like name@example.com, or leave the sender empty.",
+    };
+  return { source: "gmailThreadReply", threadId, senderEmail };
 }

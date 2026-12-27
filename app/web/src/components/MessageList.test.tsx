@@ -1983,6 +1983,86 @@ describe("MessageList prompt origins", () => {
     }
   });
 
+  it("states a Gmail match only from a valid origin, as its thread and count with no link, sender or message, else a neutral Watch row in every label and the expanded row", () => {
+    const origin = {
+      kind: "watch" as const,
+      watchId: "w1",
+      eventId: "b1",
+      name: "QA reply",
+      count: 2,
+      gmailThread: {
+        kind: "gmailThreadReply" as const,
+        threadId: "18c2f0a1b2c3d4e5",
+      },
+    };
+    const prompt = "Answer QA.";
+    const open = (fields: Record<string, unknown>) => {
+      act(() => root.unmount());
+      ({ container, root } = mount());
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: prompt }],
+        promptOrigin: { ...origin, ...fields } as typeof origin,
+      });
+      const toggle = container.querySelector<HTMLElement>(
+        "[data-activity-toggle]",
+      )!;
+      const collapsed = {
+        label: toggle.getAttribute("aria-label"),
+        title: container.querySelector("span[title]")?.getAttribute("title"),
+      };
+      act(() => toggle.click());
+      const panel = container.querySelector("div.border-l")!;
+      return {
+        ...collapsed,
+        heading: panel.querySelector("p")?.textContent,
+        text: panel.textContent,
+        links: panel.querySelectorAll("a[href]").length,
+      };
+    };
+
+    const shown = open({});
+    expect(shown.label).toBe(`Gmail Watch: QA reply: ${prompt}`);
+    expect(shown.title).toBe("Gmail Watch: QA reply");
+    expect(shown.heading).toBe("Gmail Watch: QA reply");
+    expect(shown.text).toContain(
+      "Gmail thread 18c2f0a1b2c3d4e5: 2 new messages",
+    );
+    expect(shown.links).toBe(0);
+    expect(open({ count: 1 }).text).toContain(": 1 new message");
+
+    for (const fields of [
+      { count: 0 },
+      { count: 1_001 },
+      { count: "2" },
+      { gmailThread: null },
+      { gmailThread: { kind: "gmailThreadReply", threadId: "bad id" } },
+      {
+        gmailThread: {
+          ...origin.gmailThread,
+          senderEmail: "qa@example.com",
+        },
+      },
+      { gmailThread: { ...origin.gmailThread, messageId: "m1" } },
+      { gmailThread: { ...origin.gmailThread, kind: "slackThreadReply" } },
+      { replies: [] },
+    ]) {
+      const neutral = open(fields);
+      expect([fields, neutral.label, neutral.title, neutral.heading]).toEqual([
+        fields,
+        `Watch: QA reply: ${prompt}`,
+        "Watch: QA reply",
+        "Watch: QA reply",
+      ]);
+      expect([fields, neutral.text]).toEqual([
+        fields,
+        `Watch: QA reply${prompt}`,
+      ]);
+      expect(neutral.text).not.toContain("qa@example.com");
+    }
+  });
+
   it("states a workflow batch only from a valid origin, linking up to three runs with how many more, else a neutral Watch row in every label and the expanded row", () => {
     const run = (
       runNumber: number,

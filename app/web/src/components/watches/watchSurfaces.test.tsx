@@ -337,6 +337,17 @@ const workflowRunHref = (n: number) =>
   `https://github.com/acme/web/actions/runs/${9_000_000_000 + n}`;
 const workflowHref = "https://github.com/acme/web/actions/workflows/deploy.yml";
 
+const gmailSource = {
+  kind: "gmailThreadReply",
+  threadId: "18c2f0a1b2c3d4e5",
+} as const;
+const gmailMatch = {
+  id: "gmail-batch",
+  count: 3,
+  matchedAtMs: 42,
+  gmailThread: { kind: "gmailThreadReply", threadId: "18c2f0a1b2c3d4e5" },
+};
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -892,6 +903,47 @@ describe("the Watches page", () => {
       ]);
       expect(container.querySelector('a[href*="/actions/runs/"]')).toBeNull();
       expect(text()).not.toContain("Run #");
+    }
+  });
+
+  it("identifies a Gmail Watch by its thread and shows its last match as a count, never a link, sender or message", () => {
+    renderPage([
+      summary({
+        id: "w1",
+        source: gmailSource,
+        frequency: "continuous",
+        lastMatch: gmailMatch as unknown as typeof runMatch,
+      }),
+    ]);
+    expect(text()).toContain("Gmail thread 18c2f0a1b2c3d4e5");
+    expect(text()).toContain("3 new messages");
+    expect(container.querySelector('a[href*="mail.google"]')).toBeNull();
+    for (const lastMatch of [
+      { ...gmailMatch, count: 0 },
+      { ...gmailMatch, count: 1_001 },
+      {
+        ...gmailMatch,
+        gmailThread: {
+          ...gmailMatch.gmailThread,
+          senderEmail: "qa@example.com",
+        },
+      },
+      {
+        ...gmailMatch,
+        gmailThread: { kind: "gmailThreadReply", threadId: "x y" },
+      },
+      { ...gmailMatch, actionsRun: runRef },
+    ]) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: gmailSource,
+          frequency: "continuous",
+          lastMatch: lastMatch as unknown as typeof runMatch,
+        }),
+      ]);
+      expect(text()).not.toContain("new message");
+      expect(text()).not.toContain("qa@example.com");
     }
   });
 
@@ -1779,6 +1831,42 @@ describe("a Watch's detail", () => {
     });
     expect(text()).toContain("Unreadable saved locator");
     expect(container.querySelector('a[href*="/actions/runs/"]')).toBeNull();
+  });
+
+  it("shows a Gmail Watch's thread, sender, start and rules with its history, offering Once and Continuous and an immutable source", () => {
+    renderDetail({
+      watch: summary({
+        id: "w1",
+        source: gmailSource,
+        frequency: "continuous",
+      }),
+      detail: ready(
+        detailOf("w1", {
+          source: { ...gmailSource, senderEmail: "qa@example.com" },
+          frequency: "continuous",
+          history: [gmailMatch as unknown as typeof runMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Gmail thread");
+    expect(text()).toContain("18c2f0a1b2c3d4e5");
+    expect(text()).toContain("Senderqa@example.com");
+    expect(text()).toContain("With messages first seen after it was created");
+    expect(text()).toContain(
+      "The thread, sender filter and starting point can't be changed",
+    );
+    expect(text()).toContain("at most 1,000 messages over its life");
+    expect(text()).toContain("3 new messages");
+    expect(container.querySelector("a[href]:not([href^='/'])")).toBeNull();
+    const frequency = container.querySelector<HTMLSelectElement>(
+      'select[id$="-frequency"]',
+    );
+    expect(
+      frequency && [...frequency.options].map((option) => option.value),
+    ).toEqual(["once", "continuous"]);
+    // No field edits the thread or sender.
+    for (const input of container.querySelectorAll("input"))
+      expect(input.value).not.toContain("18c2f0a1b2c3d4e5");
   });
 
   it("shows a workflow Watch's workflow, filter, start and observation rules with its history, offering Once and Continuous", () => {

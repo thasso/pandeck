@@ -46,6 +46,7 @@ import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
 import {
   githubActionsRunMatchRef,
   githubActionsWorkflowMatchRef,
+  gmailThreadMatchRef,
   githubReviewRequestMatchRef,
 } from "@assistant/shared/watches";
 import { WatchMatchLinks } from "./watches/WatchStatus.tsx";
@@ -627,6 +628,12 @@ const UserMessage = memo(function UserMessage({
     watch?.actionsWorkflow !== undefined
       ? (githubActionsWorkflowMatchRef(watch) ?? null)
       : undefined;
+  // Gmail facts likewise: the thread ID and count exactly as a check writes
+  // them, never a message or sender, or a neutral Watch row (null).
+  const gmailThread =
+    watch?.gmailThread !== undefined
+      ? (gmailThreadMatchRef(watch) ?? null)
+      : undefined;
   const peerPromptBlock = message.blocks.find((b) => b.kind === "peerPrompt");
   const backgroundWorkPresentation =
     origin?.kind === "system" && origin.presentation?.kind === "background-work"
@@ -752,7 +759,12 @@ const UserMessage = memo(function UserMessage({
           </p>
           {reviewRequests === null ||
           actionsRun === null ||
-          actionsWorkflow === null ? null : watch && actionsWorkflow ? (
+          actionsWorkflow === null ||
+          gmailThread === null ? null : watch && gmailThread ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && actionsWorkflow ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>
                 {watch.count === 1
@@ -966,10 +978,11 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
         !githubReviewRequestMatchRef(origin)) ||
       (origin.actionsRun !== undefined && !githubActionsRunMatchRef(origin)) ||
       (origin.actionsWorkflow !== undefined &&
-        !githubActionsWorkflowMatchRef(origin))
+        !githubActionsWorkflowMatchRef(origin)) ||
+      (origin.gmailThread !== undefined && !gmailThreadMatchRef(origin))
     )
       return `Watch: ${origin.name}`;
-    return `${origin.issue !== undefined ? "GitHub issue" : origin.actionsRun !== undefined ? "GitHub Actions run" : origin.actionsWorkflow !== undefined ? "GitHub Actions workflow" : origin.reviewRequests !== undefined ? "GitHub review request" : origin.issueComments !== undefined ? "GitHub issue comment" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+    return `${origin.gmailThread !== undefined ? "Gmail" : origin.issue !== undefined ? "GitHub issue" : origin.actionsRun !== undefined ? "GitHub Actions run" : origin.actionsWorkflow !== undefined ? "GitHub Actions workflow" : origin.reviewRequests !== undefined ? "GitHub review request" : origin.issueComments !== undefined ? "GitHub issue comment" : origin.threadResolution !== undefined ? "GitHub discussion resolution" : origin.prComments !== undefined ? "GitHub pull request comment" : origin.threadReplies !== undefined ? "GitHub review discussion" : origin.reviews !== undefined ? "GitHub review" : origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   }
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";

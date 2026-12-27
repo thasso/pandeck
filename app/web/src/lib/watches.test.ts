@@ -69,6 +69,8 @@ import {
   GITHUB_ACTIONS_WORKFLOW_RULES,
   githubActionsWorkflowEventLabel,
   githubActionsWorkflowWatchFields,
+  GMAIL_THREAD_RULES,
+  gmailThreadWatchFields,
 } from "./watches.ts";
 
 function summary(
@@ -1705,6 +1707,118 @@ describe("githubActionsWorkflowWatchFields", () => {
         count: 1,
         threadReplies: [],
         actionsWorkflow,
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe("gmailThreadWatchFields", () => {
+  it("sends the exact thread ID and canonical sender, omitting a blank sender", () => {
+    expect(
+      gmailThreadWatchFields({
+        threadId: " 18c2f0a1b2c3d4e5 ",
+        senderEmail: "  QA+watch@Example.COM ",
+      }),
+    ).toEqual({
+      source: "gmailThreadReply",
+      threadId: "18c2f0a1b2c3d4e5",
+      senderEmail: "qa+watch@example.com",
+    });
+    for (const senderEmail of ["", "   "])
+      expect(gmailThreadWatchFields({ threadId: "abc", senderEmail })).toEqual({
+        source: "gmailThreadReply",
+        threadId: "abc",
+      });
+  });
+
+  it("refuses each bad field in place, never shortening or trimming past outer spaces", () => {
+    for (const threadId of [
+      "",
+      "https://mail.google.com/mail/u/0/#inbox/18c2f0a1b2c3d4e5",
+      "in:inbox",
+      "18c2 f0a1",
+      "18c2f0a1\t",
+      " 18c2f0a1",
+      "a".repeat(129),
+      `${" ".repeat(250)}abc${" ".repeat(10)}`,
+    ])
+      expect(
+        gmailThreadWatchFields({ threadId, senderEmail: "" }),
+      ).toMatchObject({ field: "threadId", error: expect.any(String) });
+    for (const senderEmail of [
+      "QA <qa@example.com>",
+      "qa@example.com, b@example.com",
+      "qa@localhost",
+      "\tqa@example.com",
+      "qa@example.com\n",
+      "\t",
+      `${"a".repeat(65)}@example.com`,
+      `qa@example.com${" ".repeat(310)}`,
+    ])
+      expect(
+        gmailThreadWatchFields({ threadId: "abc", senderEmail }),
+      ).toMatchObject({ field: "senderEmail", error: expect.any(String) });
+  });
+
+  it("labels the source by thread and states the observation rules", () => {
+    expect(
+      watchSourceLabel({ kind: "gmailThreadReply", threadId: "abc" }),
+    ).toBe("Gmail thread abc");
+    expect(
+      watchSourceLabel({ kind: "gmailThreadReply", threadId: "bad id" }),
+    ).not.toContain("bad id");
+    for (const rule of [
+      "Creating the Watch prompts nothing: messages already in the thread never count",
+      "three minutes",
+      "including an archived reply",
+      "drafts, sent mail, spam and trash never count",
+      "a message seen once never counts later, even if its labels change",
+      "doesn’t prove who sent the message",
+      "at most 1,000 messages over its life",
+      "the next check catches up",
+      "never includes the subject, text or sender",
+    ])
+      expect(GMAIL_THREAD_RULES).toContain(rule);
+  });
+
+  it("every sibling refuses a match carrying a Gmail ref", () => {
+    const gmailThread = {
+      kind: "gmailThreadReply",
+      threadId: "abc",
+    } as const;
+    expect(
+      githubIssueMatchRef({
+        count: 1,
+        issue: {
+          kind: "githubIssueState",
+          repo: "acme/web",
+          number: 7,
+          event: "closed",
+          current: false,
+        },
+        gmailThread,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubThreadReplyMatchRefs({ count: 1, threadReplies: [], gmailThread }),
+    ).toBeUndefined();
+    expect(
+      githubThreadResolutionMatchRef({
+        count: 1,
+        threadResolution: {
+          kind: "githubReviewThreadResolved",
+          repo: "acme/web",
+          number: 7,
+          rootCommentId: 9,
+        },
+        gmailThread,
+      }),
+    ).toBeUndefined();
+    expect(
+      githubPullRequestCommentMatchRefs({
+        count: 1,
+        prComments: [],
+        gmailThread,
       }),
     ).toBeUndefined();
   });

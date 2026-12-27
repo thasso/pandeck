@@ -10,6 +10,7 @@ import {
   githubIssueHref,
   githubPullRequestHref,
   githubReviewCommentHref,
+  isGmailThreadId,
   jiraIssueHref,
   slackThreadHref,
 } from "@assistant/shared/watches";
@@ -40,6 +41,7 @@ import {
   githubThreadReplyLocator,
   githubThreadResolutionLocator,
   githubWatchLocator,
+  GMAIL_THREAD_RULES,
   WATCH_FREQUENCY_LABEL,
   WATCH_STATE_LABEL,
 } from "../lib/watches.ts";
@@ -83,6 +85,9 @@ const ACTIONS_RUN_RESUME =
 
 const ACTIONS_WORKFLOW_RESUME =
   "Resuming continues from where the Watch stopped. The next check, up to 1,000 runs deep, counts new runs that finished during the pause and the latest attempt of runs it was following, even beyond the newest 100. A rerun of a run it last saw finished is picked up only while that run is among the newest 100. A match already owed stays owed. It does not restore an archived session.";
+
+const GMAIL_RESUME =
+  "Resuming compares the next check with the messages the Watch has already seen, so a message that arrived during the pause still counts. It does not restore an archived session.";
 
 const SLACK_RESUME =
   "Resuming catches up from the existing checkpoint, including replies posted during the pause. It does not restore an archived session.";
@@ -132,6 +137,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const requests = source.kind === "githubReviewRequest";
   const run = source.kind === "githubActionsRun";
   const workflow = source.kind === "githubActionsWorkflow";
+  const gmail = source.kind === "gmailThreadReply";
   // Only a saved repository and file a create could have written link.
   const workflowReadable =
     source.kind === "githubActionsWorkflow" &&
@@ -140,7 +146,7 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const pinned = ci && source.sha !== undefined;
   // A review request Watch names a repository, not one page to link.
   const sourceHref =
-    source.kind === "githubReviewRequest"
+    source.kind === "githubReviewRequest" || source.kind === "gmailThreadReply"
       ? undefined
       : source.kind === "githubIssueState" ||
           source.kind === "githubIssueComment"
@@ -183,147 +189,161 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
                         : jiraIssueHref(source.site, source.issueKey);
   // A pinned commit shows its full SHA: the reviewed target is exact.
   const sourceText =
-    source.kind === "githubReviewRequest"
-      ? source.repo || "Unreadable saved repository"
-      : source.kind === "githubIssueState" ||
-          source.kind === "githubIssueComment"
-        ? (githubIssueLocator(source) ?? "Unreadable saved locator")
-        : source.kind === "githubPullRequestComment"
-          ? (githubPullRequestCommentLocator(source) ??
-            "Unreadable saved locator")
-          : source.kind === "githubReviewThreadResolved"
-            ? (githubThreadResolutionLocator(source) ??
-              "Unreadable saved locator")
-            : source.kind === "githubReviewThreadReply"
-              ? (githubThreadReplyLocator(source) ?? "Unreadable saved locator")
-              : source.kind === "githubCi"
-                ? source.sha !== undefined
-                  ? `${source.repo}@${source.sha}`
-                  : `${source.repo}#${source.number}, its head at each check`
-                : source.kind === "githubPullRequestState" ||
-                    source.kind === "githubPullRequestReview"
-                  ? githubWatchLocator(source)
-                  : slack
-                    ? `${source.channelId} / ${source.threadTs}`
-                    : run
-                      ? githubActionsRunLocator(source)
-                        ? `${source.repo} run ${source.runId}`
-                        : "Unreadable saved locator"
-                      : source.kind === "githubActionsWorkflow"
-                        ? workflowReadable
-                          ? `${source.workflowFile} in ${source.repo}`
-                          : "Unreadable saved locator"
-                        : `${source.site} / ${source.issueKey}`;
-  const filter =
-    source.kind === "githubReviewRequest"
-      ? (GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[source.recipient] ??
-        "Unknown recipient")
-      : source.kind === "githubIssueState"
-        ? (githubIssueEventLabel(source.event) ?? "Unknown event")
-        : source.kind === "githubPullRequestComment" ||
+    source.kind === "gmailThreadReply"
+      ? isGmailThreadId(source.threadId)
+        ? source.threadId
+        : "Unreadable saved thread"
+      : source.kind === "githubReviewRequest"
+        ? source.repo || "Unreadable saved repository"
+        : source.kind === "githubIssueState" ||
             source.kind === "githubIssueComment"
-          ? githubCommentAuthorsLabel(source)
-          : source.kind === "githubReviewThreadResolved"
-            ? "Resolved, by anyone"
-            : source.kind === "githubReviewThreadReply"
-              ? "Direct replies by other accounts"
-              : source.kind === "githubCi"
-                ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "Unknown outcome")
-                : source.kind === "githubPullRequestState"
-                  ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "Unknown event")
-                  : source.kind === "githubPullRequestReview"
-                    ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ??
-                      "Unknown event")
+          ? (githubIssueLocator(source) ?? "Unreadable saved locator")
+          : source.kind === "githubPullRequestComment"
+            ? (githubPullRequestCommentLocator(source) ??
+              "Unreadable saved locator")
+            : source.kind === "githubReviewThreadResolved"
+              ? (githubThreadResolutionLocator(source) ??
+                "Unreadable saved locator")
+              : source.kind === "githubReviewThreadReply"
+                ? (githubThreadReplyLocator(source) ??
+                  "Unreadable saved locator")
+                : source.kind === "githubCi"
+                  ? source.sha !== undefined
+                    ? `${source.repo}@${source.sha}`
+                    : `${source.repo}#${source.number}, its head at each check`
+                  : source.kind === "githubPullRequestState" ||
+                      source.kind === "githubPullRequestReview"
+                    ? githubWatchLocator(source)
                     : slack
-                      ? (source.actorUserId ?? "Any other Slack user")
+                      ? `${source.channelId} / ${source.threadTs}`
                       : run
-                        ? "Finished, whatever the conclusion"
+                        ? githubActionsRunLocator(source)
+                          ? `${source.repo} run ${source.runId}`
+                          : "Unreadable saved locator"
                         : source.kind === "githubActionsWorkflow"
-                          ? (githubActionsWorkflowEventLabel(source.event) ??
-                            "Unknown filter")
-                          : (source.authorAccountId ??
-                            "Any other Jira account");
-  const start = requests
+                          ? workflowReadable
+                            ? `${source.workflowFile} in ${source.repo}`
+                            : "Unreadable saved locator"
+                          : `${source.site} / ${source.issueKey}`;
+  const filter =
+    source.kind === "gmailThreadReply"
+      ? (source.senderEmail ?? "Any sender")
+      : source.kind === "githubReviewRequest"
+        ? (GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[source.recipient] ??
+          "Unknown recipient")
+        : source.kind === "githubIssueState"
+          ? (githubIssueEventLabel(source.event) ?? "Unknown event")
+          : source.kind === "githubPullRequestComment" ||
+              source.kind === "githubIssueComment"
+            ? githubCommentAuthorsLabel(source)
+            : source.kind === "githubReviewThreadResolved"
+              ? "Resolved, by anyone"
+              : source.kind === "githubReviewThreadReply"
+                ? "Direct replies by other accounts"
+                : source.kind === "githubCi"
+                  ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "Unknown outcome")
+                  : source.kind === "githubPullRequestState"
+                    ? (GITHUB_WATCH_EVENT_LABEL[source.event] ??
+                      "Unknown event")
+                    : source.kind === "githubPullRequestReview"
+                      ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ??
+                        "Unknown event")
+                      : slack
+                        ? (source.actorUserId ?? "Any other Slack user")
+                        : run
+                          ? "Finished, whatever the conclusion"
+                          : source.kind === "githubActionsWorkflow"
+                            ? (githubActionsWorkflowEventLabel(source.event) ??
+                              "Unknown filter")
+                            : (source.authorAccountId ??
+                              "Any other Jira account");
+  const start = gmail
     ? operation === "create"
-      ? "Including requests already pending when approved"
+      ? "Messages first seen after approval"
       : "From the original creation"
-    : reviews
+    : requests
       ? operation === "create"
-        ? "Reviews first seen after approval"
+        ? "Including requests already pending when approved"
         : "From the original creation"
-      : thread
+      : reviews
         ? operation === "create"
-          ? "Replies first seen after approval"
+          ? "Reviews first seen after approval"
           : "From the original creation"
-        : resolution
+        : thread
           ? operation === "create"
-            ? "Resolutions first seen after approval"
+            ? "Replies first seen after approval"
             : "From the original creation"
-          : issue
-            ? source.start.kind === "includeCurrent"
-              ? operation === "create"
-                ? "Including an issue already closed when approved"
-                : "Included an issue already closed at creation"
-              : operation === "create"
-                ? "Changes first seen after approval"
-                : "From the original creation"
-            : comments || issueComments
-              ? operation === "create"
-                ? "Comments first seen after approval"
-                : "From the original creation"
-              : github || ci
-                ? source.start.kind === "includeCurrent"
-                  ? ci
-                    ? "Including the outcome when approved"
-                    : "Including the state when approved"
-                  : operation === "create"
-                    ? "From approval"
-                    : "From the original creation"
-                : slack
-                  ? source.start.kind === "afterRoot"
-                    ? "After the thread root, including existing replies"
+          : resolution
+            ? operation === "create"
+              ? "Resolutions first seen after approval"
+              : "From the original creation"
+            : issue
+              ? source.start.kind === "includeCurrent"
+                ? operation === "create"
+                  ? "Including an issue already closed when approved"
+                  : "Included an issue already closed at creation"
+                : operation === "create"
+                  ? "Changes first seen after approval"
+                  : "From the original creation"
+              : comments || issueComments
+                ? operation === "create"
+                  ? "Comments first seen after approval"
+                  : "From the original creation"
+                : github || ci
+                  ? source.start.kind === "includeCurrent"
+                    ? ci
+                      ? "Including the outcome when approved"
+                      : "Including the state when approved"
                     : operation === "create"
                       ? "From approval"
                       : "From the original creation"
-                  : run
-                    ? operation === "create"
-                      ? "Including a run already finished when approved"
-                      : "From the original creation"
-                    : workflow
-                      ? operation === "create"
-                        ? "Runs finished after approval"
+                  : slack
+                    ? source.start.kind === "afterRoot"
+                      ? "After the thread root, including existing replies"
+                      : operation === "create"
+                        ? "From approval"
                         : "From the original creation"
-                      : source.start.kind === "afterComment"
-                        ? `After comment ${source.start.commentId}`
-                        : operation === "create"
-                          ? "From creation"
-                          : "From the original creation";
+                    : run
+                      ? operation === "create"
+                        ? "Including a run already finished when approved"
+                        : "From the original creation"
+                      : workflow
+                        ? operation === "create"
+                          ? "Runs finished after approval"
+                          : "From the original creation"
+                        : source.start.kind === "afterComment"
+                          ? `After comment ${source.start.commentId}`
+                          : operation === "create"
+                            ? "From creation"
+                            : "From the original creation";
   const expiry = (ms: number | undefined) =>
     ms === undefined ? "No expiry" : formatWatchTime(ms);
   const effect =
-    operation === "resume" && workflow
-      ? ACTIONS_WORKFLOW_RESUME
-      : operation === "resume" && run
-        ? ACTIONS_RUN_RESUME
-        : operation === "resume" && requests
-          ? REVIEW_REQUEST_RESUME
-          : operation === "resume" && reviews
-            ? REVIEW_RESUME
-            : operation === "resume" && thread
-              ? THREAD_RESUME
-              : operation === "resume" && resolution
-                ? RESOLUTION_RESUME
-                : operation === "resume" && (comments || issueComments)
-                  ? COMMENT_RESUME
-                  : operation === "resume" && issue
-                    ? ISSUE_RESUME
-                    : operation === "resume" && ci
-                      ? CI_RESUME
-                      : operation === "resume" && github
-                        ? GITHUB_RESUME
-                        : slack && operation === "resume"
-                          ? SLACK_RESUME
-                          : EFFECT[operation];
+    operation === "resume" && gmail
+      ? GMAIL_RESUME
+      : operation === "resume" && workflow
+        ? ACTIONS_WORKFLOW_RESUME
+        : operation === "resume" && run
+          ? ACTIONS_RUN_RESUME
+          : operation === "resume" && requests
+            ? REVIEW_REQUEST_RESUME
+            : operation === "resume" && reviews
+              ? REVIEW_RESUME
+              : operation === "resume" && thread
+                ? THREAD_RESUME
+                : operation === "resume" && resolution
+                  ? RESOLUTION_RESUME
+                  : operation === "resume" && (comments || issueComments)
+                    ? COMMENT_RESUME
+                    : operation === "resume" && issue
+                      ? ISSUE_RESUME
+                      : operation === "resume" && ci
+                        ? CI_RESUME
+                        : operation === "resume" && github
+                          ? GITHUB_RESUME
+                          : slack && operation === "resume"
+                            ? SLACK_RESUME
+                            : EFFECT[operation];
   return (
     <div className="flex flex-col gap-2">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -342,27 +362,29 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         </Fact>
         <Fact
           label={
-            requests
-              ? "Repository"
-              : thread || resolution
-                ? operation === "create"
-                  ? "Original comment (requested)"
-                  : "Original comment"
-                : ci
-                  ? pinned
-                    ? "Commit"
-                    : "Followed pull request"
-                  : issue || issueComments
-                    ? "Issue"
-                    : github || reviews || comments
-                      ? "Pull request"
-                      : slack
-                        ? "Slack thread"
-                        : run
-                          ? "Actions run"
-                          : workflow
-                            ? "Workflow"
-                            : "Jira issue"
+            gmail
+              ? "Gmail thread"
+              : requests
+                ? "Repository"
+                : thread || resolution
+                  ? operation === "create"
+                    ? "Original comment (requested)"
+                    : "Original comment"
+                  : ci
+                    ? pinned
+                      ? "Commit"
+                      : "Followed pull request"
+                    : issue || issueComments
+                      ? "Issue"
+                      : github || reviews || comments
+                        ? "Pull request"
+                        : slack
+                          ? "Slack thread"
+                          : run
+                            ? "Actions run"
+                            : workflow
+                              ? "Workflow"
+                              : "Jira issue"
           }
         >
           {sourceHref ? (
@@ -380,23 +402,25 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         </Fact>
         <Fact
           label={
-            requests
-              ? "Requested from"
-              : thread
-                ? "Replies"
-                : comments || issueComments
-                  ? "Comment authors"
-                  : ci
-                    ? "Outcome"
-                    : github || reviews || resolution || issue
-                      ? "Event"
-                      : slack
-                        ? "Slack user filter"
-                        : run
-                          ? "Outcome"
-                          : workflow
-                            ? "Prompt on"
-                            : "Author filter"
+            gmail
+              ? "Sender filter"
+              : requests
+                ? "Requested from"
+                : thread
+                  ? "Replies"
+                  : comments || issueComments
+                    ? "Comment authors"
+                    : ci
+                      ? "Outcome"
+                      : github || reviews || resolution || issue
+                        ? "Event"
+                        : slack
+                          ? "Slack user filter"
+                          : run
+                            ? "Outcome"
+                            : workflow
+                              ? "Prompt on"
+                              : "Author filter"
           }
         >
           {filter}
@@ -446,6 +470,14 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
           {GITHUB_REVIEW_EVENT_HELP[source.event]} Approving reads the pull
           request&apos;s reviews as the starting point; the pull request must be
           open. {GITHUB_REVIEW_RULES} It grants no authority to merge or reply.
+        </p>
+      ) : null}
+      {operation === "create" && gmail ? (
+        <p>
+          Approving reads the thread on the connected Google account; its
+          existing messages become the starting point. Otherwise nothing is
+          created. {GMAIL_THREAD_RULES} It grants no authority to read, send,
+          label or archive mail.
         </p>
       ) : null}
       {operation === "create" && thread ? (
