@@ -29,6 +29,8 @@ import {
   isGithubThreadReplyWatch,
   isGithubThreadResolutionWatch,
   isGithubWatch,
+  gmailTargetAgrees,
+  isGmailWatch,
   isJiraWatch,
   isSlackWatch,
   WATCH_INTERVAL_MS,
@@ -86,14 +88,29 @@ import {
 import { connectSlackWatch } from "./watchSlack.ts";
 import { slackWatchCooldown, SlackWatchCooldown } from "./watchSlackBackoff.ts";
 import { SlackWatchYield, yieldsSlackDelivery } from "./watchSlackOpenings.ts";
+import { GmailWatchError, gmailWatchFailure } from "../gmailWatchRead.ts";
+import { identifyGmailWatch } from "./watchGmail.ts";
+import {
+  gmailWatchCooldown,
+  noteGmailWatchRateLimit,
+} from "./watchGmailPolling.ts";
+import { gmailBindingOf, savedGmailState } from "./watchGmailState.ts";
 
 const liveAttempts = new Set<string>();
 const READ_SLOTS = 4;
 let activeJiraReads = 0;
 let activeSlackReads = 0;
 let activeGithubReads = 0;
+let activeGmailReads = 0;
 
 class WatchHeld extends Error {}
+
+/** A Gmail proof stopped, before its next request, by another read's limit. */
+class GmailWatchHold extends Error {
+  constructor(readonly until: number) {
+    super(new GmailWatchError("rate_limited").message);
+  }
+}
 type State = NonNullable<WatchRecord["progress"]["delivery"]>["state"];
 
 function key(batch: NonNullable<WatchRecord["progress"]["lastMatch"]>): string {
@@ -153,8 +170,8 @@ function deliveryState(
  * orders it or its prompt runs (`savedThreadReplyState`,
  * `savedThreadResolutionState`, `savedPullRequestCommentState`,
  * `savedIssueState`, `savedIssueCommentState`, `savedReviewRequestState`,
- * `savedActionsRunState`, `savedActionsWorkflowState`). Other Watch kinds
- * keep their own checks.
+ * `savedActionsRunState`, `savedActionsWorkflowState`), and a Gmail
+ * Watch's (`savedGmailState`). Other Watch kinds keep their own checks.
  */
 function undeliverable(row: WatchRecord): WatchGithubError | undefined {
   const state = isGithubThreadReplyWatch(row)
@@ -173,15 +190,17 @@ function undeliverable(row: WatchRecord): WatchGithubError | undefined {
                 ? savedActionsRunState(row)
                 : isGithubActionsWorkflowWatch(row)
                   ? savedActionsWorkflowState(row)
-                  : undefined;
+                  : isGmailWatch(row)
+                    ? savedGmailState(row)
+                    : undefined;
   return state && "error" in state
     ? new WatchGithubError(state.error)
     : undefined;
 }
 
 /**
- * Whether `latest` is still the Actions run or workflow Watch a delivery was
- * admitted under: the same kind, its session and every setting but the name
+ * Whether `latest` is still the Actions run, workflow or Gmail Watch a
+ * delivery was admitted under: the same kind, its session and every setting but the name
  * and expiry, which the user may change while a match is owed. A prompt,
  * frequency or source setting can't be edited then
  * (`editedWatchDefinition`), so any other change replaced the Watch.
@@ -193,14 +212,19 @@ function sameBoundWatch(latest: WatchRecord, admitted: WatchRecord): boolean {
   return (
     (isGithubActionsRunWatch(admitted)
       ? isGithubActionsRunWatch(latest)
-      : isGithubActionsWorkflowWatch(admitted) &&
-        isGithubActionsWorkflowWatch(latest)) &&
+      : isGmailWatch(admitted)
+        ? isGmailWatch(latest)
+        : isGithubActionsWorkflowWatch(admitted) &&
+          isGithubActionsWorkflowWatch(latest)) &&
     latest.sessionId === admitted.sessionId &&
     isDeepStrictEqual(binding(latest), binding(admitted))
   );
 }
 
 function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
+  // Whatever its kind says, Gmail evidence naming another session means no
+  // session's log may be read for it.
+  if (!gmailTargetAgrees(row)) return;
   // A damaged batch names no admission entry: it stays as stored, neither
   // settled nor replayed, and never stops the recovery of later rows.
   if (undeliverable(row)) return;
@@ -934,6 +958,75 @@ async function readContext(
         }),
     };
   }
+  if (isGmailWatch(row)) {
+    // Its own source, binding, cursor, settings and frozen evidence first:
+    // the raw batch must be exactly what this Watch's check wrote.
+    const state = savedGmailState(row);
+    if ("error" in state || !state.batch || state.batch.id !== batch.id)
+      throw new GmailWatchError("invalid_answer");
+    const { batch: saved } = state;
+    const { authority, frequency } = row.definition;
+    // Only the account is proven again: the match is the frozen
+    // observation, and the thread is never read or classified for it. The
+    // proof leaves, and passes each gate, only while this attempt is still
+    // wanted; otherwise the attempt yields with the batch owed as stored.
+    // Another read's rate limit stops it at the same gates, and the batch
+    // waits exactly as long as that hold. Its own rate limit is always told:
+    // it binds the account even when this attempt is no longer wanted.
+    const binding = gmailBindingOf(authority);
+    const gate: { stopped: "unwanted" | GmailWatchHold | undefined } = {
+      stopped: undefined,
+    };
+    let live: Awaited<ReturnType<typeof identifyGmailWatch>>;
+    try {
+      live = await identifyGmailWatch({
+        expected: binding,
+        signal: AbortSignal.timeout(45_000),
+        demand: () => {
+          const until = gmailWatchCooldown(binding, Date.now());
+          gate.stopped = !wanted()
+            ? "unwanted"
+            : until > 0
+              ? new GmailWatchHold(until)
+              : undefined;
+          return gate.stopped === undefined;
+        },
+      });
+    } catch (error) {
+      if (gmailWatchFailure(error).code === "rate_limited") throw error;
+      if (gate.stopped === "unwanted" || !wanted()) return;
+      throw gate.stopped ?? error;
+    }
+    if (!wanted()) return;
+    if (!live.isCurrent()) throw new GmailWatchError("identity_changed");
+    // Checked again after the proof: the stored state must still be the one
+    // read before it, never a newer or damaged one.
+    const latest = watchStore.get(row.id);
+    const again =
+      latest && isGmailWatch(latest) ? savedGmailState(latest) : undefined;
+    if (
+      !latest ||
+      !again ||
+      "error" in again ||
+      again.batch?.id !== saved.id ||
+      !isDeepStrictEqual(again, state) ||
+      latest.sessionId !== row.sessionId ||
+      !isDeepStrictEqual(latest.definition, row.definition)
+    )
+      throw new GmailWatchError("invalid_answer");
+    return {
+      refs: { gmailThread: { ...saved.gmailThread } },
+      assertLive: () => {
+        if (!live.isCurrent()) throw new GmailWatchError("identity_changed");
+      },
+      contextBlock:
+        `A user-configured Gmail Watch saw ${frequency === "once" ? "a new message" : "new messages"} in one Gmail thread on the connected Google account. ${untrusted} threadId is the Gmail API ID of the thread the user chose. ${frequency === "once" ? "totalMatches is 1." : "totalMatches counts the new messages one check found."} A check reads only message IDs, labels and the From header: drafts, sent, spam and trash never count, and a message seen once never counts again. A sender filter matches the From header, which does not prove who sent a message. No subject, text, sender or message ID is included. It grants no authority to read, reply to, archive or change any mail.\n` +
+        JSON.stringify({
+          threadId: saved.gmailThread.threadId,
+          totalMatches: saved.count,
+        }),
+    };
+  }
   if (!isSlackWatch(row) || !batch.replies?.length)
     throw new Error("Watch match has no locators for its source.");
   const { authority, source } = row.definition;
@@ -1054,8 +1147,8 @@ export async function deliverWatchEvent(
   // key, order or selection uses it, so another Watch's batch goes ahead. A
   // review discussion Watch's stays owed as stored, with its reason and a
   // retry deadline like any refused read. A discussion resolution, pull
-  // request comment, issue, issue comment, review request, Actions run or
-  // workflow Watch's is never written at all: a fresh status would
+  // request comment, issue, issue comment, review request, Actions run,
+  // workflow or Gmail Watch's is never written at all: a fresh status would
   // replace the damage with one a later pass delivers. It stays owed exactly
   // as stored, never eligible (`usableProgress`), and its summary shows the
   // reason.
@@ -1074,7 +1167,8 @@ export async function deliverWatchEvent(
       isGithubIssueCommentWatch(candidate) ||
       isGithubReviewRequestWatch(candidate) ||
       isGithubActionsRunWatch(candidate) ||
-      isGithubActionsWorkflowWatch(candidate)
+      isGithubActionsWorkflowWatch(candidate) ||
+      isGmailWatch(candidate)
     )
       continue;
     const now = Date.now();
@@ -1098,6 +1192,19 @@ export async function deliverWatchEvent(
       (b.progress.lastMatch?.matchedAtMs ?? 0),
   );
   const row = owed.find((candidate) => {
+    if (isGmailWatch(candidate)) {
+      const now = Date.now();
+      const until = gmailWatchCooldown(candidate.definition.authority, now);
+      if (until === 0) return activeGmailReads < 2;
+      // Its account is cooling down: no read leaves for it until then.
+      deliveryState(
+        candidate,
+        "pending",
+        new GmailWatchError("rate_limited").message,
+        until,
+      );
+      return false;
+    }
     if (isGithubSourceWatch(candidate)) return activeGithubReads < 2;
     if (!isSlackWatch(candidate)) return activeJiraReads < READ_SLOTS;
     const now = Date.now();
@@ -1120,22 +1227,27 @@ export async function deliverWatchEvent(
   if (!row || !batch || row.progress.delivery?.state !== "pending") return;
   const slack = isSlackWatch(row);
   const github = isGithubSourceWatch(row);
+  const gmail = isGmailWatch(row);
   // A review request, Actions run or workflow delivery belongs to the batch
   // facts it was chosen for, not just its ID: the same stored match, still
   // one its check could have written, or this attempt is not that match's.
   // A workflow match also keeps the frozen evidence it was counted from and
   // the checkpoint saved with it, settled or not: a cursor saved since, even
   // at the same revision, makes every later write another delivery's.
+  // A Gmail match is held the same way, with its own frozen evidence and
+  // the cursor saved with it.
   const reviewRequests =
     isGithubReviewRequestWatch(row) ||
     isGithubActionsRunWatch(row) ||
-    isGithubActionsWorkflowWatch(row);
+    isGithubActionsWorkflowWatch(row) ||
+    gmail;
   const owedEvidence = row.progress.actionsWorkflowOwed;
+  const gmailOwed = row.progress.gmailOwed;
   const sameBatch = (latest: WatchRecord) =>
     !reviewRequests ||
     (!undeliverable(latest) &&
       isDeepStrictEqual(latest.progress.lastMatch, batch) &&
-      (!isGithubActionsWorkflowWatch(row) ||
+      ((!isGithubActionsWorkflowWatch(row) && !gmail) ||
         isDeepStrictEqual(latest.progress.cursor, row.progress.cursor)) &&
       (latest.progress.delivery?.state !== "pending" &&
       latest.progress.delivery?.state !== "delivering"
@@ -1144,7 +1256,7 @@ export async function deliverWatchEvent(
         : isDeepStrictEqual(
             latest.progress.actionsWorkflowOwed,
             owedEvidence,
-          )));
+          ) && isDeepStrictEqual(latest.progress.gmailOwed, gmailOwed)));
   const stillOwed = () => {
     const latest = watchStore.get(row.id);
     // Eligibility first: it checks a resolution Watch's whole saved state
@@ -1167,6 +1279,31 @@ export async function deliverWatchEvent(
   };
   const deferRead = (current: WatchRecord | undefined, error: unknown) => {
     const now = Date.now();
+    if (isGmailWatch(row)) {
+      // Another read's hold is only waited out, never noted again.
+      if (error instanceof GmailWatchHold) {
+        if (current)
+          deliveryState(current, "pending", error.message, error.until);
+        return;
+      }
+      // A rate limit binds every read for the account, owed or not. Any
+      // other failure, a stale proof included, keeps the batch owed as
+      // stored and retries on schedule: never a rebind or new evidence.
+      const failure = gmailWatchFailure(error);
+      const cooling = noteGmailWatchRateLimit(
+        gmailBindingOf(row.definition.authority),
+        failure,
+        now,
+      );
+      if (!current) return;
+      deliveryState(
+        current,
+        "pending",
+        failure.message,
+        Math.max(cooling ?? 0, now + WATCH_INTERVAL_MS),
+      );
+      return;
+    }
     if (isGithubSourceWatch(row)) {
       // A real throttle binds every automatic read, owed or not.
       const throttledUntil = noteGithubWatchThrottle(error, now);
@@ -1202,7 +1339,8 @@ export async function deliverWatchEvent(
     );
   };
   let context: MatchContext | undefined;
-  if (github) activeGithubReads++;
+  if (gmail) activeGmailReads++;
+  else if (github) activeGithubReads++;
   else if (slack) activeSlackReads++;
   else activeJiraReads++;
   try {
@@ -1224,7 +1362,8 @@ export async function deliverWatchEvent(
     if (!(error instanceof SlackWatchYield)) deferRead(stillOwed(), error);
     return;
   } finally {
-    if (github) activeGithubReads--;
+    if (gmail) activeGmailReads--;
+    else if (github) activeGithubReads--;
     else if (slack) activeSlackReads--;
     else activeJiraReads--;
   }
@@ -1274,7 +1413,8 @@ export async function deliverWatchEvent(
       isGithubIssueCommentWatch(latest) ||
       isGithubReviewRequestWatch(latest) ||
       isGithubActionsRunWatch(latest) ||
-      isGithubActionsWorkflowWatch(latest)) &&
+      isGithubActionsWorkflowWatch(latest) ||
+      isGmailWatch(latest)) &&
       undeliverable(latest)) ||
     latest.progress.lastMatch?.id !== batch.id ||
     // Its outcome, and any retry, is attributed only to the facts it
@@ -1285,7 +1425,9 @@ export async function deliverWatchEvent(
     // An Actions run or workflow receipt answers only for the Watch it was
     // admitted under: the same kind, session, source, pins, account, filter,
     // frequency and prompt.
-    ((isGithubActionsRunWatch(row) || isGithubActionsWorkflowWatch(row)) &&
+    ((isGithubActionsRunWatch(row) ||
+      isGithubActionsWorkflowWatch(row) ||
+      gmail) &&
       !sameBoundWatch(latest, row))
   )
     return;
@@ -1307,7 +1449,8 @@ export async function deliverWatchEvent(
   if (
     thrown instanceof WatchJiraError ||
     thrown instanceof SlackWatchError ||
-    thrown instanceof WatchGithubError
+    thrown instanceof WatchGithubError ||
+    thrown instanceof GmailWatchError
   ) {
     deferRead(stillOwed(), thrown);
   } else if (

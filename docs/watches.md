@@ -1,18 +1,18 @@
 # Session Watches
 
 A Watch checks an exact Jira issue, Slack thread, GitHub pull request, GitHub
-commit, GitHub issue, GitHub Actions run or GitHub Actions workflow and prompts
-the existing session when it finds a match. To add a Watch, open a session's
-inspector and choose **Watches → Add Watch**, then pick Jira issue comments,
-Slack thread replies, GitHub pull request state, GitHub CI outcome, GitHub pull
-request reviews, GitHub review discussion replies, GitHub review discussion
-resolution, GitHub pull request comments, a GitHub issue being closed or
-reopened, GitHub issue comments, GitHub review requests in one repository, one
-GitHub Actions run finishing or the runs of one GitHub Actions workflow
-finishing. The inspector shows the last check, newest batch of matches, errors
-and delivery status. It also lets you pause, resume or remove a Watch. All
-Watches across sessions are on the Watches page; see
-[Managing Watches](#managing-watches). Agents can
+commit, GitHub issue, GitHub Actions run, GitHub Actions workflow or Gmail
+thread and prompts the existing session when it finds a match. To add a Watch,
+open a session's inspector and choose **Watches → Add Watch**, then pick Jira
+issue comments, Slack thread replies, GitHub pull request state, GitHub CI
+outcome, GitHub pull request reviews, GitHub review discussion replies, GitHub
+review discussion resolution, GitHub pull request comments, a GitHub issue being
+closed or reopened, GitHub issue comments, GitHub review requests in one
+repository, one GitHub Actions run finishing, the runs of one GitHub Actions
+workflow finishing or new messages in one Gmail thread. The inspector shows the
+last check, newest batch of matches, errors and delivery status. It also lets
+you pause, resume or remove a Watch. All Watches across sessions are on the
+Watches page; see [Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
 
@@ -1226,6 +1226,115 @@ runs it followed, even beyond the newest 100; a rerun of a run last seen
 finished is picked up only while that run is among the newest 100. A paused
 Watch is not checked.
 
+## Gmail thread replies
+
+A Gmail Watch prompts the session when new messages arrive in one thread on the
+connected Google account
+([Google](google-read-tools.md#internal-gmail-watch-reads)). To add one, choose
+**Gmail thread messages** in the create form and enter the **Gmail thread ID**,
+the exact Gmail API ID the Gmail tools return (`18c2f0a1b2c3d4e5`: letters,
+digits, `-` or `_`, at most 128), never a link, search or message ID. **Sender
+(optional)** takes one plain address; the Watch saves it lowercased and counts
+only messages whose `From` header has that exact address. There is no name,
+list, alias, recipient or user filter. Only outer spaces are trimmed: a control
+character, a display name or a second address is refused in place, and the form
+never clips a paste, so an overlong value is refused rather than cut to a valid
+prefix. A browser drops line breaks from text pasted or dropped into a one-line
+field, which could empty the sender and widen the Watch to everyone. So the form
+reads the raw text first: with a line break or other control character none of
+it goes in, the field keeps its value, says why, and blocks creation until it is
+edited, even back to the same value. Backspace or Delete in an empty field
+leaves it deliberately empty. Each field keeps its own refusal through a switch
+of source. The browser, socket decoder, agent tool and server apply the same
+rules before any read. The form keeps its own draft. Once prompts for one new
+message, then completes. Continuous prompts once per check that finds new
+messages, counting them (1 to 999), until the Watch is paused, removed or
+expires. The thread and sender never change after creation; an edit may change
+the name, prompt, run setting and expiry.
+
+Setup is silent: creation, and execution of an approved create, proves the
+account and reads the thread's message IDs without `From`, saving every visible
+ID, drafts and spam included, as the baseline. After that a message counts the
+first time a check sees its ID and it qualifies: not a draft, sent, spam or
+trash message, and, with a sender, from that address. An archived reply counts.
+A message seen once, qualifying or not, never counts later, even after its
+labels change, and a message that disappears stays seen. A sender filter matches
+the `From` header, which does not prove who sent a message. The cursor is the
+sorted lifetime union of every ID the Watch has seen, at most 1,000: a thread
+already past 1,000 refuses setup, and a check that would exceed it fails with
+the fixed limit text, keeps the cursor and owes nothing. Create a new Watch to
+keep watching such a thread. A read that names no message is an invalid answer,
+never a baseline, so the cursor always holds at least one ID, and always more
+than a match counts.
+
+Gmail is checked about every three minutes. Watches on the same account binding,
+thread and sender share each read, whatever their sessions; a different sender
+or account reads apart, and each Watch judges the shared answer by its own
+cursor and run setting. A check reads only message IDs, labels and, with a
+sender, the `From` header, never subject, text or attachments. A read is sent
+only while some Watch of its group is still unchanged and due; a Watch paused,
+removed, moved, expired or owing a match during the read commits nothing from
+it. The reader's binding must still be current after the read, or nothing is
+committed. A rate limit (`429` or Gmail quota) holds every Gmail Watch read for
+that account, checks and deliveries alike, until its `Retry-After` (at most an
+hour, 15 minutes when none is named) and backs off the failed Watches past it. A
+rate limit answering a delivery's or check's read holds the account even when
+the Watch was paused or removed meanwhile; a read cancelled without that answer
+holds nothing. A delivery checks for the hold again before each of its requests
+and before it prompts, so one that begins during its proof stops it: the match
+stays owed, shows the rate limit text and is tried again exactly when the hold
+ends, without extending it. A busy reader or cancelled read fails no one and
+leaves the Watch due. Any other failure keeps the cursor, shows its fixed text
+and backs off from three minutes, doubling to an hour. A transient
+`identity_changed` or `unavailable` answer can reflect token rotation; the Watch
+keeps its binding and progress and retries on schedule, never rebaselining or
+adopting another account.
+
+A proposal proves the account and reads the thread without `From`; its card
+shows the thread and exact sender and pins the account binding on the server,
+never on the card. Execution, by click or grant, proves that binding again and
+reads the thread again as the baseline, so messages that arrived while the card
+waited never count; another account, the same account through another mode, a
+deleted thread or a changed card creates nothing. Each read re-checks the
+approval's authority before it leaves and when it answers. Delivery proves only
+the account binding, never reading the thread, and admits the batch once
+(`watch:<batch ID>`). The batch freezes the matched IDs, count, thread, sender,
+run setting, binding and session, so an owed match delivers exactly what was
+seen. The prompt's marked untrusted context names only the thread ID and the
+number of new messages; the transcript, list and history show the same. No
+subject, text, sender or message ID reaches the prompt, summary, list, history
+or origin, and the Watch grants no authority to read, reply to, label or archive
+mail. The sender appears only in the Watch's settings (its detail, the agent's
+read of one Watch) and the approval card. A Once Watch completes when its
+delivery settles.
+
+The session binding, fences and damage rules follow
+[Actions runs](#github-actions-runs). Creation stamps the Watch's own session
+into its private progress. A delivery prompts only under the session,
+definition, frozen evidence and cursor it was chosen for; changed evidence, even
+at the same revision, leaves the row as stored. Saved state is validated
+strictly: a malformed binding, thread or sender, an unsorted, repeated or
+overlong cursor, an empty one, one with no more IDs than the last match counts,
+extra keys, owed evidence that disagrees with its batch, definition or cursor,
+or owed evidence on a Watch not pending is damage. These rules catch impossible
+state, not every plausible substitution. A damaged Watch shows the fixed
+progress text, is never read for, repaired or delivered, and other Watches keep
+their checks. Resume proves the account only and continues from the saved
+cursor: messages that arrived during the pause count on the next check. A paused
+Watch is not checked.
+
+The row's session and the binding stamped into its progress must agree before
+either is used. When they differ, or the binding is missing or malformed, or
+owed evidence names another session, the Watch is nobody's: neither ID is
+trusted, whatever else is damaged and whatever source the row names. It leaves
+every list, count and page like a deleted one, and agents, users, saved cards
+and session deletion all find nothing. No session is looked up for it, and
+nothing checks, delivers, expires, rewrites or removes it, so the saved row
+stays as it was. It still counts toward the 200 Watches in total, but not toward
+a session's 20, and doesn't keep a session from being archived. If the two agree
+again, the Watch is back. Other damage under an agreeing binding stays visible
+and can still be paused or removed, by the user, an agent, or with its session.
+
 ## Watch for replies
 
 When an approved Jira card has posted a comment, that comment's row offers
@@ -1480,10 +1589,10 @@ expiry or rewrite the delivery history; the sweep records expiry and drops
 unadmitted delivery. Hidden and deleted targets do not appear in these tools.
 The Personal Assistant itself cannot be a Watch target; it must name an eligible
 existing session when creating one. An ordinary session cannot read or manage
-enterprise-only Watches, and an Actions run or workflow Watch belongs to its
-row's session only while its private session binding agrees (see GitHub Actions
-runs). Enterprise-derived creates, edits and resumes can target only sessions
-that require enterprise routing.
+enterprise-only Watches, and an Actions run, workflow or Gmail Watch belongs to
+its row's session only while its private session binding agrees (see GitHub
+Actions runs and Gmail thread replies). Enterprise-derived creates, edits and
+resumes can target only sessions that require enterprise routing.
 
 `watch_manage` proposes one create, edit, pause, resume or removal per call. A
 create without a target uses the calling session. An operation on an existing
@@ -1586,18 +1695,23 @@ execution never count. It proves the account and reads the repository, the
 workflow and its first page before proposing, pins the route, account,
 repository ID and node ID and workflow ID and node ID, and at execution accepts
 only them and reads the workflow and its first page again as the baseline
-([GitHub Actions workflows](#github-actions-workflows)). A review request,
-Actions run or workflow Watch change executes only the approval record as it was
-authorized: its caller session, kind, executing status, card and private
+([GitHub Actions workflows](#github-actions-workflows)). A Gmail create names
+`source: "gmailThreadReply"` with `threadId` and an optional `senderEmail`, Once
+or Continuous, no start: messages in the thread at execution never count. It
+proves the account and reads the thread before proposing, pins the account
+binding, and at execution accepts only it and reads the thread again as the
+baseline ([Gmail thread replies](#gmail-thread-replies)). A review request,
+Actions run, workflow or Gmail Watch change executes only the approval record as
+it was authorized: its caller session, kind, executing status, card and private
 context, compared before any read and at every guard
 ([Approvals](approvals.md)). An edit or resume also needs the Watch's definition
 to be the one the proposal reviewed, kept privately on the card; a pause or
 removal copies no definition, so it stays available however the saved definition
-is damaged. Resume rechecks the Watch's own Jira, Slack or GitHub account before
-enabling it. An edit, pause or removal needs no Jira, Slack or GitHub call and
-never changes the source or its authority. An approval, read or comment in one
-integration never authorizes a Watch on another. None of these operations writes
-to Jira, Slack or GitHub.
+is damaged. Resume rechecks the Watch's own Jira, Slack, GitHub or Google
+account before enabling it. An edit, pause or removal needs no Jira, Slack,
+GitHub or Gmail call and never changes the source or its authority. An approval,
+read or comment in one integration never authorizes a Watch on another. None of
+these operations writes to Jira, Slack, GitHub or Gmail.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.
