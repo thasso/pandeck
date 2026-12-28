@@ -171,6 +171,13 @@ const failedOwner =
   "Antigravity account owner requires offline reconciliation.";
 const closed = "Antigravity account owner is closing or closed.";
 const ineligible = "Antigravity saved binding is unavailable.";
+const saveFailed = "Antigravity session could not be saved.";
+
+// SQLite TEXT binding can replace lone UTF-16 surrogates. Keep this check
+// local to the pilot: the JSON account registry can represent them exactly.
+function sqliteOpaqueId(value: unknown): value is string {
+  return opaqueId(value) && value.isWellFormed();
+}
 
 function copySelection(input: Selection): Selection {
   const fields = shape(input, ["accountId", "slotId", "model", "effort"]);
@@ -179,10 +186,10 @@ function copySelection(input: Selection): Selection {
     throw new Error(invalidOpen);
   const { accountId, slotId, model, effort } = fields;
   if (
-    !opaqueId(accountId) ||
+    !sqliteOpaqueId(accountId) ||
     !antigravitySlotId(slotId) ||
-    !opaqueId(model) ||
-    !opaqueId(effort)
+    !sqliteOpaqueId(model) ||
+    !sqliteOpaqueId(effort)
   )
     throw new Error(invalidOpen);
   return { accountId, slotId, model, effort };
@@ -198,12 +205,12 @@ function eligibleBinding(id: string): SavedBinding {
   }
   if (
     !saved ||
-    !opaqueId(saved.nativeId) ||
-    !opaqueId(saved.accountId) ||
+    !sqliteOpaqueId(saved.nativeId) ||
+    !sqliteOpaqueId(saved.accountId) ||
     !antigravitySlotId(saved.slotId) ||
-    !opaqueId(saved.model) ||
-    !opaqueId(saved.effort) ||
-    !opaqueId(saved.installation) ||
+    !sqliteOpaqueId(saved.model) ||
+    !sqliteOpaqueId(saved.effort) ||
+    !sqliteOpaqueId(saved.installation) ||
     !Number.isSafeInteger(saved.createdAt) ||
     saved.createdAt < 0
   )
@@ -421,6 +428,7 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
           check,
           accepted(nativeId) {
             if (saved) return;
+            if (!sqliteOpaqueId(nativeId)) throw new Error(saveFailed);
             const binding = {
               accountId,
               slotId,
@@ -438,7 +446,7 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
             } catch {
               // Native creation is not reversible here. Close the opened adapter
               // without claiming that the CLI rolled back the new conversation.
-              throw new Error("Antigravity session could not be saved.");
+              throw new Error(saveFailed);
             }
           },
         },
@@ -463,7 +471,7 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     async resumeConversation(appId: string, signal?: AbortSignal) {
       guard();
       checkAbort(signal);
-      if (!opaqueId(appId)) throw new Error(ineligible);
+      if (!sqliteOpaqueId(appId)) throw new Error(ineligible);
       const saved = eligibleBinding(appId);
       return openConversation(appId, saved, signal, saved);
     },

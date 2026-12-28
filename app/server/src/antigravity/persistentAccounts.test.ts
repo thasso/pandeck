@@ -844,15 +844,27 @@ test("pilot accepts only new selections or a known eligible app id; archive and 
     { ...pilotSelection, nativeId },
     { ...pilotSelection, slotId: "../relative" },
     { ...pilotSelection, model: "" },
+    { ...pilotSelection, model: "model-\ud800" },
     { ...pilotSelection, effort: "\0" },
+    { ...pilotSelection, effort: "effort-\udc00" },
   ])
     await expect(owner.createConversation(invalid)).rejects.toThrow(
       "Invalid Antigravity engine open",
     );
-  for (const invalid of [nativeId, "not-an-app-id", "", "\0"])
+  for (const invalid of [nativeId, "not-an-app-id"])
     await expect(owner.resumeConversation(invalid)).rejects.toThrow(
       "saved binding is unavailable",
     );
+  const lookup = vi.spyOn(sessionStore, "readAntigravityBinding");
+  try {
+    for (const invalid of ["", "\0", "app-\ud800", "app-\udc00"])
+      await expect(owner.resumeConversation(invalid)).rejects.toThrow(
+        "saved binding is unavailable",
+      );
+    expect(lookup).not.toHaveBeenCalled();
+  } finally {
+    lookup.mockRestore();
+  }
   const db = getDb();
   for (const [damage, restore] of [
     [
@@ -1110,6 +1122,118 @@ test.each(["before Worker dispatch", "at native dispatch"] as const)(
         .slice(before)
         .map(({ method }) => method),
     ).toEqual(["session/close"]);
+    expectNoGroups(a.trace());
+  },
+);
+
+test("a legacy registry account id remains readable but cannot be used for a pilot binding", async () => {
+  const f = fixture();
+  const a = f.provision();
+  const accountId = "legacy-\ud800";
+  const owner = acquire(f.paths);
+  try {
+    await owner.enroll(accountId, original);
+  } finally {
+    owner.close();
+  }
+  const registry = f.read();
+  const before = a.trace();
+  const successor = acquire(f.paths);
+  try {
+    expect(successor.configured()).toEqual([
+      { accountId, slotId: original, enabled: true },
+    ]);
+    await expect(
+      successor.createConversation({ ...pilotSelection, accountId }),
+    ).rejects.toThrow("Invalid Antigravity engine open");
+    expect(a.trace()).toEqual(before);
+    expect(f.read()).toBe(registry);
+  } finally {
+    successor.close();
+  }
+});
+
+test.each([
+  ["high", "high-native-\ud800"],
+  ["low", "low-native-\udc00"],
+])(
+  "a lone %s surrogate in the native id leaves no saved pilot authority",
+  async (kind, nativeId) => {
+    const { f, a, owner } = await enrolled();
+    cleanups.push(() => owner.close());
+    f.worker();
+    a.configure({ nativeId });
+    const durable = () => ({
+      sessions: getDb()
+        .prepare(
+          "SELECT id, provider_session_id FROM session_index ORDER BY id",
+        )
+        .all(),
+      bindings: getDb()
+        .prepare(
+          "SELECT * FROM session_engine_binding ORDER BY session_id, seq",
+        )
+        .all(),
+      revisions: getDb()
+        .prepare("SELECT * FROM session_list_revisions ORDER BY session_id")
+        .all(),
+      nextRevision: getDb()
+        .prepare(
+          "SELECT next_id FROM sequences WHERE entity_type = 'session_list_revision'",
+        )
+        .get(),
+    });
+    const before = durable();
+    const published = vi.fn();
+    const unsubscribe = sessionStore.subscribeLiveness(published);
+    let failure: unknown;
+    try {
+      const opened = await owner.createConversation(pilotSelection);
+      await opened.adapter.dispose();
+    } catch (error) {
+      failure = error;
+    } finally {
+      unsubscribe();
+    }
+    closeDb();
+    expect(durable()).toEqual(before);
+    expect(failure).toEqual(
+      new Error("Antigravity session could not be saved."),
+    );
+    expect(published).not.toHaveBeenCalled();
+    expect(a.methods()).toEqual([
+      "initialize",
+      "session/new",
+      "session/set_config_option",
+      "session/set_config_option",
+      "session/close",
+    ]);
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
+    expectNoGroups(a.trace());
+
+    // Reuse the same account and slot. The literal replacement character, an
+    // astral character and the original spacing must survive creation and reopen.
+    const validId = ` ${kind}-native-🚀-�-e\u0301 `;
+    a.configure({ nativeId: validId });
+    const created = await owner.createConversation(pilotSelection);
+    await created.adapter.dispose();
+    closeDb();
+    expect(sessionStore.readAntigravityBinding(created.appId)?.nativeId).toBe(
+      validId,
+    );
+    const reopened = await owner.resumeConversation(created.appId);
+    try {
+      expect(reopened.adapter.getBinding().nativeId).toBe(validId);
+    } finally {
+      await reopened.adapter.dispose();
+    }
+    expect(
+      a
+        .trace()
+        .filter(({ method }) => method === "session/resume")
+        .map(({ params }) => params?.sessionId),
+    ).toEqual([validId]);
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
     expectNoGroups(a.trace());
   },
 );
