@@ -8,12 +8,17 @@ import {
   valueAtPath,
   type SettingDescriptor,
 } from "@assistant/shared/settingsRegistry";
-import { deliverAgentHandoff } from "./agentHandoffs.ts";
+import {
+  deliverAgentHandoff,
+  enqueueAgentHandoff,
+  type AgentHandoffInput,
+} from "./agentHandoffs.ts";
 import {
   credentialProfileSummaryById,
   subscribeCredentialProfileChanges,
 } from "./credentialProfiles.ts";
 import { errorText } from "./errors.ts";
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import {
   approvalsForSession,
   pendingApprovalSessionIds,
@@ -172,6 +177,21 @@ registerApprovalExecutor("settingsInput", {
   },
 });
 
+async function deliverSettingsOutcome(
+  sessionId: string,
+  outcomePrompt: string,
+): Promise<void> {
+  const handoff: AgentHandoffInput = {
+    sessionId,
+    text: outcomePrompt,
+    origin: { kind: "system", source: "approval-decision" },
+  };
+  // Ownership may have changed during resolution. The decision already exists;
+  // preserve it without waking a session that cannot take it.
+  if (sessionDriveRefusal(sessionId)) enqueueAgentHandoff(handoff);
+  else await deliverAgentHandoff(handoff);
+}
+
 /**
  * Approve every pending connection card a settings write has satisfied, and
  * hand the outcome to its session. Runs on every write; the OAuth callbacks
@@ -201,11 +221,7 @@ async function resolveConnectedCards(
     try {
       const { outcomePrompt } = await resolveApproval(card.id, "approved");
       if (outcomePrompt)
-        await deliverAgentHandoff({
-          sessionId: card.sessionId,
-          text: outcomePrompt,
-          origin: { kind: "system", source: "approval-decision" },
-        });
+        await deliverSettingsOutcome(card.sessionId, outcomePrompt);
     } catch (err) {
       console.warn(
         `[settings] connecting ${descriptor.path} did not resolve its card:`,
@@ -251,11 +267,7 @@ async function reconcileSignInCards(): Promise<void> {
     try {
       const { outcomePrompt } = await resolveApproval(card.id, "approved");
       if (outcomePrompt)
-        await deliverAgentHandoff({
-          sessionId: card.sessionId,
-          text: outcomePrompt,
-          origin: { kind: "system", source: "approval-decision" },
-        });
+        await deliverSettingsOutcome(card.sessionId, outcomePrompt);
     } catch (err) {
       console.warn(
         `[settings] a signed-in account did not resolve card ${card.id}:`,

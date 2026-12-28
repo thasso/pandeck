@@ -69,6 +69,9 @@ harness.**
   suspended on ANY await, including an already-settled one; a handler that
   checked, awaited and then re-read `this.runtimeView` applied the reader's
   model choice to the session they had moved to.
+- A question response leaves the question pending and sends one error to the
+  original session if the driver cannot reopen, the owner cannot run, or the
+  view changes during the open. It never submits or resumes in the next view.
 - Whoever opens the harness — a queued peer message, a workflow step, another
   browser — announces it through `subscribeHarnessOpened`, so every connection
   showing that session from storage upgrades too.

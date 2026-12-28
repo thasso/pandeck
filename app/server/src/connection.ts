@@ -3467,10 +3467,17 @@ export class Connection implements Viewer {
       // in a way a composer note or a toast does not. A second copy would also
       // be the worse-written one — the card's reason names both branches.
       const fail = (reason: string) => {
-        recordRebaseHandoff(cardId, { ok: false, reason }, actionToken);
+        recordRebaseHandoff(card.id, { ok: false, reason }, actionToken);
       };
-      const view = await hub.acquireById(card.sessionId);
-      const driver = view ? this.asRuntimePromptDriver(view) : undefined;
+      let driver: LiveSession | undefined;
+      try {
+        assertSessionDrive(card.sessionId);
+        driver = await hub.acquireById(card.sessionId);
+        assertSessionDrive(card.sessionId);
+      } catch (err) {
+        fail(errorText(err));
+        return;
+      }
       if (!driver) {
         fail("that session is not available.");
         return;
@@ -3495,7 +3502,7 @@ export class Connection implements Viewer {
         // already carrying out invites a second click.
         outcomeRef: {
           kind: PULL_REQUEST_REBASE_OUTCOME,
-          id: cardId,
+          id: card.id,
           token: actionToken,
         },
       }).catch((err) => fail(errorText(err)));
@@ -3762,16 +3769,32 @@ export class Connection implements Viewer {
   private async onRespondToQuestion(
     response: AgentQuestionResponse,
   ): Promise<void> {
+    const id = this.viewing?.sessionId;
+    const ticket = this.viewRequestSeq;
+    const refuse = (message: string) =>
+      this.send({
+        type: "error",
+        message,
+        ...(id ? { target: { type: "session", id } } : {}),
+      });
     try {
-      if (!this.viewing)
-        throw new Error("No active session for question response.");
-      const id = this.viewing.sessionId;
-      if (!this.guardSessionDrive(id)) return;
-      const driver = await this.ensureViewingDriver();
-      if (!driver || this.viewing?.sessionId !== id) return;
-      if (!this.guardSessionDrive(id)) return;
+      if (!id) throw new Error("No active session for question response.");
+      // An unavailable owner can already explain why the open returned no
+      // driver. Keep that reason without also sending the generic open error.
+      let openRefusal: string | undefined;
+      const driver = await this.ensureViewingDriver((message) => {
+        openRefusal = message;
+      });
+      if (openRefusal) return refuse(openRefusal);
+      if (!this.guardSessionDrive(id, refuse)) return;
+      const viewing = this.viewing;
+      if (!this.viewRequestIsCurrent(ticket) || viewing?.sessionId !== id)
+        throw new Error(
+          "The viewed session changed before the answer could be submitted.",
+        );
+      if (!driver) throw new Error("Active session cannot be prompted.");
       const { resumePrompt } = submitAgentQuestionResponse(id, response);
-      this.viewing.broadcastState();
+      viewing.broadcastState();
       if (resumePrompt) {
         void deliverAgentHandoff({
           sessionId: id,
@@ -3789,10 +3812,7 @@ export class Connection implements Viewer {
         );
       }
     } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to submit question responses: ${errorText(err)}`,
-      });
+      refuse(`Failed to submit question responses: ${errorText(err)}`);
     }
   }
 

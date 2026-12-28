@@ -1823,7 +1823,11 @@ a branch another surface just merged and deleted.
   `worktreeSync` aborted the rebase and restored the branch) hands the work to
   the session's agent through `promptRuntimeSession`, steering when it is
   running. A dirty or diverged main checkout is reported as itself, never
-  dressed up as a conflict.
+  dressed up as a conflict. The deterministic action does not require the
+  session's engine. After a conflict, if the original session cannot run or its
+  driver cannot be reopened, the card records the failed handoff in
+  `actionError`. The action token prevents a late result from replacing a newer
+  action's state.
 
   A handoff moves the work OFF the card, which the card has to say: the action
   is finished (`busyAction` cleared, the watcher polling again) while the rebase
