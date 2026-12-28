@@ -1,10 +1,27 @@
+import { randomUUID } from "node:crypto";
+import { automaticTurnsHeld } from "../automaticTurnHold.ts";
+import { sessionStore } from "../db/sessionStore.ts";
+import type { WorkerConnection } from "../workerProtocol/connection.ts";
+import type { HostedEngineFactory } from "../workerProtocol/engineMethods.ts";
+import {
+  ensureInProcessWorker,
+  registerInProcessEngineFactory,
+} from "../workers/inProcessWorker.ts";
 import { checkAbort } from "./accountHost.ts";
 import { openAccountRegistry } from "./accountRegistry.ts";
 import { createAntigravityAccounts } from "./accounts.ts";
 import { createBrokerAntigravityHost } from "./brokerHost.ts";
-import { openInProcessAntigravity } from "./inProcess.ts";
+import { createAntigravityHostedFactory } from "./hostedEngine.ts";
 import { opaqueId } from "./protocol.ts";
+import { openAntigravityAdapter } from "./remoteAdapter.ts";
 import { antigravitySlotId, canonicalAntigravityPaths } from "./slotPaths.ts";
+import {
+  ANTIGRAVITY,
+  decodeOpenSpec,
+  shape,
+  type OpenSpec,
+  type ResumeHandle,
+} from "./workerContract.ts";
 
 type Paths = Readonly<{ cli: string; profileRoot: string }>;
 type Registry = ReturnType<typeof openAccountRegistry>;
@@ -12,13 +29,199 @@ type Association = ReturnType<Registry["associations"]>[number];
 type NativeView = Awaited<
   ReturnType<ReturnType<typeof createAntigravityAccounts>["adopt"]>
 >;
-type WorkerOptions = Parameters<typeof openInProcessAntigravity>[1];
+type WorkerView = Pick<NativeView, "profileKey" | "open">;
+type WorkerOptions = Pick<OpenSpec, "model" | "effort" | "resume">;
+type SavedBinding = NonNullable<
+  ReturnType<typeof sessionStore.readAntigravityBinding>
+>;
+type Selection = Readonly<{
+  accountId: string;
+  slotId: string;
+  model: string;
+  effort: string;
+}>;
+
+type PilotAttempt = {
+  signal: AbortSignal | undefined;
+  check: () => void;
+  accepted: (nativeId: string) => void;
+};
+
+const invalidOpen = "Invalid Antigravity engine open.";
+const issuedResumes = new WeakSet<ResumeHandle>();
+const loans = new Map<
+  string,
+  {
+    connection: WorkerConnection;
+    selection: OpenSpec;
+    factory: HostedEngineFactory;
+    admit?: () => void;
+  }
+>();
+
+// Register once without an account or connection. The Worker can spend only a
+// connection-bound, single-use loan. Persisted authority stays in this module.
+registerInProcessEngineFactory(ANTIGRAVITY, async (input, host) => {
+  const envelope = shape(input, ["openId", "selection"]);
+  const openId = envelope?.openId;
+  if (host.gateway !== undefined || typeof openId !== "string")
+    throw new Error(invalidOpen);
+  const loan = loans.get(openId);
+  const selection = decodeOpenSpec(envelope?.selection);
+  if (
+    !loan ||
+    loan.connection.isEnded ||
+    !selection ||
+    selection.profileKey !== loan.selection.profileKey ||
+    selection.model !== loan.selection.model ||
+    selection.effort !== loan.selection.effort ||
+    selection.resume?.sessionId !== loan.selection.resume?.sessionId
+  )
+    throw new Error(invalidOpen);
+  loans.delete(openId);
+  loan.admit?.();
+  return loan.factory(selection, host);
+});
+
+/** Internal generation-local opens still require an exact issued handle. */
+export async function openInProcessAntigravity(
+  view: WorkerView,
+  options: WorkerOptions,
+) {
+  const fields = shape(options, ["model", "effort"], ["resume"]);
+  if (!fields) throw new Error(invalidOpen);
+  const hasResume = Object.hasOwn(fields, "resume");
+  // Inherited authority is neither an own handle nor a request to start new.
+  if (!hasResume && "resume" in fields) throw new Error(invalidOpen);
+  const resume = hasResume ? fields.resume : undefined;
+  const selection = decodeOpenSpec({
+    profileKey: view.profileKey,
+    model: fields.model,
+    effort: fields.effort,
+    ...(hasResume ? { resume } : {}),
+  });
+  if (!selection || (hasResume && !issuedResumes.has(resume as ResumeHandle)))
+    throw new Error(invalidOpen);
+  return (await dispatch(view, selection)).opened;
+}
+
+async function dispatch(
+  view: WorkerView,
+  selection: OpenSpec,
+  attempt?: PilotAttempt,
+) {
+  const { profileKey, open } = view;
+  const openId = randomUUID();
+  const connection = ensureInProcessWorker();
+  const admit =
+    attempt &&
+    (() => {
+      if (connection.isEnded) throw new Error(invalidOpen);
+      attempt.check();
+    });
+  const factory = createAntigravityHostedFactory({
+    profileKey,
+    open:
+      attempt && admit
+        ? (options) =>
+            open({
+              ...options,
+              checkAdmission: admit,
+              ...(attempt.signal !== undefined
+                ? { signal: attempt.signal }
+                : {}),
+            })
+        : open,
+  });
+  loans.set(openId, {
+    connection,
+    selection,
+    factory,
+    ...(admit ? { admit } : {}),
+  });
+  try {
+    const opened = await openAntigravityAdapter(
+      connection,
+      selection,
+      openId,
+      admit,
+    );
+    if (attempt) {
+      try {
+        admit?.();
+        attempt.accepted(opened.resume.sessionId);
+        admit?.();
+      } catch (error) {
+        await opened.adapter.dispose();
+        throw error;
+      }
+    }
+    issuedResumes.add(opened.resume);
+    return { opened, connection };
+  } finally {
+    // Failures before dispatch expire the loan too. It is already unusable
+    // on connection loss, even while the sent request awaits quiescence.
+    loans.delete(openId);
+  }
+}
 
 const unavailable = "Antigravity account association is unavailable.";
 const busyMessage = "Antigravity account owner is busy.";
 const failedOwner =
   "Antigravity account owner requires offline reconciliation.";
 const closed = "Antigravity account owner is closing or closed.";
+const ineligible = "Antigravity saved binding is unavailable.";
+
+function copySelection(input: Selection): Selection {
+  const fields = shape(input, ["accountId", "slotId", "model", "effort"]);
+  const prototype: unknown = fields && Object.getPrototypeOf(fields);
+  if (!fields || (prototype !== Object.prototype && prototype !== null))
+    throw new Error(invalidOpen);
+  const { accountId, slotId, model, effort } = fields;
+  if (
+    !opaqueId(accountId) ||
+    !antigravitySlotId(slotId) ||
+    !opaqueId(model) ||
+    !opaqueId(effort)
+  )
+    throw new Error(invalidOpen);
+  return { accountId, slotId, model, effort };
+}
+
+function eligibleBinding(id: string): SavedBinding {
+  let saved: SavedBinding | undefined;
+  try {
+    saved = sessionStore.readAntigravityBinding(id);
+    if (automaticTurnsHeld(id)) throw new Error(ineligible);
+  } catch {
+    throw new Error(ineligible);
+  }
+  if (
+    !saved ||
+    !opaqueId(saved.nativeId) ||
+    !opaqueId(saved.accountId) ||
+    !antigravitySlotId(saved.slotId) ||
+    !opaqueId(saved.model) ||
+    !opaqueId(saved.effort) ||
+    !opaqueId(saved.installation) ||
+    !Number.isSafeInteger(saved.createdAt) ||
+    saved.createdAt < 0
+  )
+    throw new Error(ineligible);
+  return saved;
+}
+
+function sameBinding(a: SavedBinding, b: SavedBinding) {
+  return (
+    a.createdAt === b.createdAt &&
+    a.nativeId === b.nativeId &&
+    a.accountId === b.accountId &&
+    a.slotId === b.slotId &&
+    a.installation === b.installation &&
+    a.model === b.model &&
+    a.effort === b.effort
+  );
+}
 
 /** Explicit bootstrap of an existing empty root. Provision slots after this returns. */
 export function initializePersistentAntigravityAccounts({
@@ -82,9 +285,11 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     slotId: string,
     observe: (email: string | null) => void,
     signal?: AbortSignal,
+    checkAdmission?: () => void,
   ) {
     const host = await createBrokerAntigravityHost(paths);
     guard();
+    checkAdmission?.();
     const accounts = createAntigravityAccounts({
       guard,
       enter: () => {
@@ -103,26 +308,30 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
 
   function connected(row: Association, native: NativeView) {
     const { accountId, slotId } = row;
+    async function withWorkerOpen<T>(open: () => Promise<T>): Promise<T> {
+      guard();
+      requireAssociation(accountId, slotId);
+      if (checking || busy.has(accountId)) throw new Error(busyMessage);
+      // Hold admission until the loan settles, even if it is never spent.
+      // Once spent, the native open independently holds it through cleanup.
+      workerOpens++;
+      try {
+        return await open();
+      } finally {
+        workerOpens--;
+      }
+    }
     return {
       slotId,
+      native,
+      withWorkerOpen,
       logout: native.logout,
       view: Object.freeze({
         profileKey: native.profileKey,
         status: native.status,
         readQuota: native.readQuota,
-        async open(options: WorkerOptions) {
-          guard();
-          requireAssociation(accountId, slotId);
-          if (checking || busy.has(accountId)) throw new Error(busyMessage);
-          // Hold admission until the loan settles, even if it is never spent.
-          // Once spent, the native open independently holds it through cleanup.
-          workerOpens++;
-          try {
-            return await openInProcessAntigravity(native, options);
-          } finally {
-            workerOpens--;
-          }
-        },
+        open: (options: WorkerOptions) =>
+          withWorkerOpen(() => openInProcessAntigravity(native, options)),
       }),
     };
   }
@@ -131,9 +340,11 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     accountId: string,
     expectedSlot: string,
     signal?: AbortSignal,
+    checkAdmission?: () => void,
   ) {
     guard();
     checkAbort(signal);
+    checkAdmission?.();
     const row = requireAssociation(accountId, expectedSlot);
     const existing = live.get(accountId);
     if (existing?.slotId === expectedSlot) return existing;
@@ -151,8 +362,10 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
           }
         },
         signal,
+        checkAdmission,
       );
       guard();
+      checkAdmission?.();
       const binding = connected(row, native);
       live.set(accountId, binding);
       return binding;
@@ -161,7 +374,99 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     }
   }
 
+  async function openConversation(
+    appId: string,
+    selection: Selection,
+    signal: AbortSignal | undefined,
+    saved?: SavedBinding,
+  ) {
+    const { accountId, slotId, model, effort } = selection;
+    const { installation } = registry;
+    // Compare before resolveLive can even probe. Same names or email in a
+    // different root or a replacement slot grant no continuation authority.
+    if (saved && saved.installation !== installation)
+      throw new Error(ineligible);
+    let bound = saved;
+    let generation: Awaited<ReturnType<typeof resolveLive>> | undefined;
+    const check = () => {
+      guard();
+      checkAbort(signal);
+      requireAssociation(accountId, slotId);
+      if (generation && live.get(accountId) !== generation)
+        throw new Error(unavailable);
+      if (bound && !sameBinding(bound, eligibleBinding(appId)))
+        throw new Error(ineligible);
+    };
+    check();
+    const resolved = await resolveLive(accountId, slotId, signal, check);
+    generation = resolved;
+    check();
+    const { native } = resolved;
+    const { profileKey } = native;
+    // Private to this exact verified generation. No caller can mint this
+    // selection, and the normal resume WeakSet check is unchanged.
+    const { opened, connection } = await resolved.withWorkerOpen(() =>
+      dispatch(
+        native,
+        {
+          profileKey,
+          model,
+          effort,
+          ...(saved
+            ? { resume: { profileKey, sessionId: saved.nativeId } }
+            : {}),
+        },
+        {
+          signal,
+          check,
+          accepted(nativeId) {
+            if (saved) return;
+            const binding = {
+              accountId,
+              slotId,
+              installation,
+              model,
+              effort,
+              nativeId,
+            };
+            try {
+              const createdAt = sessionStore.createAntigravitySession(
+                appId,
+                binding,
+              );
+              bound = { ...binding, createdAt };
+            } catch {
+              // Native creation is not reversible here. Close the opened adapter
+              // without claiming that the CLI rolled back the new conversation.
+              throw new Error("Antigravity session could not be saved.");
+            }
+          },
+        },
+      ),
+    );
+    // withWorkerOpen and dispatch each awaited. A last validation closes the
+    // small hand-off window between their return and this owner returning.
+    try {
+      if (connection.isEnded) throw new Error(invalidOpen);
+      check();
+    } catch (error) {
+      await opened.adapter.dispose();
+      throw error;
+    }
+    return { appId, adapter: opened.adapter };
+  }
+
   return Object.freeze({
+    async createConversation(input: Selection, signal?: AbortSignal) {
+      return openConversation(randomUUID(), copySelection(input), signal);
+    },
+    async resumeConversation(appId: string, signal?: AbortSignal) {
+      guard();
+      checkAbort(signal);
+      if (!opaqueId(appId)) throw new Error(ineligible);
+      const saved = eligibleBinding(appId);
+      return openConversation(appId, saved, signal, saved);
+    },
     configured() {
       return Object.freeze(
         registry

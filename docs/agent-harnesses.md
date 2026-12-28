@@ -483,10 +483,11 @@ Four layers, each depending only on the ones below it:
 `HARNESSES` table and the unavailable Antigravity registration. The executable
 entries declare capabilities, including their background-work backends and
 compaction window mapping (`compaction-window.md`). Only those entries can
-execute or be chosen by writers. Read contracts also recognize a saved
-Antigravity binding. No ordinary writer, SQL migration or activation ships with
-that read support. Claude declares the creation default `claude-sdk/sonnet`;
-otherwise admission uses `DEFAULT_HELPER_MODEL` when no model was selected.
+execute or be chosen by ordinary writers. Read contracts also recognize a saved
+Antigravity binding. The disabled internal pilot can persist one for a new
+conversation; it does not make the registration executable. Claude declares the
+creation default `claude-sdk/sonnet`; otherwise admission uses
+`DEFAULT_HELPER_MODEL` when no model was selected.
 
 `harnessForModelProvider` looks up exact fixed picker providers, including the
 reserved `antigravity`, and defaults absent or other upstream providers to pi.
@@ -633,11 +634,12 @@ account. For each unleased open, a trusted caller lends the factory bound to its
 connected view. The private payload carries a single-use open ID, the in-memory
 generation, exact model and effort, and an optional native resume handle. The
 dispatcher spends the matching loan before calling the account owner and rejects
-it if its connection ended. The opener accepts only a resume handle it issued
-for that generation. Neither the opener nor the dispatcher launches the CLI
-directly. Only synthetic tests call this composition. Ordinary boot does not
-load it. There is no production Worker registration, account configuration or
-session recovery. The general Worker migration will move the harnesses together.
+it if its connection ended. The ordinary opener accepts only an exact resume
+handle it issued for that generation. The persistent owner can authorize one
+private loan from the saved binding, without issuing a caller-supplied native
+handle. Neither path launches the CLI directly. Only synthetic tests call this
+composition. Ordinary boot does not load it, and there is no production Worker
+registration or account configuration.
 
 The remote adapter supports ordinary text turns and Stop. It does not forward
 native tool calls, permission requests or chunk IDs to the app as tools,
@@ -654,8 +656,8 @@ a newly admitted prompt that was never sent. This closes the transcript, not the
 native process. The separate explicit close still waits for the account owner's
 native cleanup receipt before removing the channel. Disconnect retires the
 adapter without proving cleanup; it never redials or replays work. After
-confirmed release, the caller can explicitly resume in the same live account
-generation in a fresh child. This is not resume across an owner restart.
+confirmed release, the ordinary opener can explicitly resume in the same live
+account generation in a fresh child.
 
 ### Persistent account ownership on the devbox
 
@@ -697,10 +699,35 @@ allowed, leave the root blocked. There is no programmatic unlock. The next use
 still checks the login. See
 [backup and restore guidance](deployment.md#host-and-data).
 
-This restores account ownership only, on the original devbox. It does not add
-portable profiles, application session bindings or native conversation recovery.
-Restart never opens a conversation, resumes one, replays a prompt or falls back
-to another account. Old Worker resume handles stay invalid after restart.
+### Explicit native continuation in the disabled pilot
+
+`createConversation` verifies the named enabled account and slot, opens a new
+native conversation, verifies exact model, effort and default mode, then
+persists the returned native id with a new Pandeck id. `resumeConversation`
+takes only that Pandeck id. The live row and its first active binding must still
+agree, and a Stop hold must be absent. The owner compares the installation and
+exact enabled slot before it probes the login. Another initialized root or a
+replacement slot is not the original profile, even with the same email. Copying
+the whole private tree or a login replacement indistinguishable to the CLI is
+outside this check. Do not copy or repurpose that tree.
+
+The owner issues a fresh generation after a clean restart. It verifies login
+again before ACP launch even with a cached view, then sends `session/resume`
+with the saved native id and verifies the saved model, effort and default mode.
+An omitted id echo is allowed by ACP; a conflicting echo is not. This checks
+what the CLI reports; it cannot detect silent substitution the CLI never
+reports. The saved binding is unchanged. Pending app selections are neither
+applied nor cleared. The owner checks eligibility through setup and before any
+new prompt; revoked authority never grants a replacement open. If local
+persistence fails after creation, the opened adapter is closed without claiming
+a native rollback.
+
+Both operations stop at returning a verified adapter. Restart, reads and wakes
+start no native work. No prompt or interrupted turn is replayed, no history is
+sent to ACP, and no new conversation is substituted on failure. Old Worker
+resume handles stay invalid after restart. A disk-backed synthetic test verifies
+continuation through the existing Worker and broker; it is not an activation or
+a live provider result.
 
 Before activation, verify two distinct real identities. Two homes signed into
 one identity are not that proof. Verify the official CLI on supported runtimes

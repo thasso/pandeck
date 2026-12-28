@@ -74,7 +74,9 @@ if (argv[0] === "login") {
 }
 assert.deepEqual(argv, ["acp", "--disable-telemetry", "--process-per-session"]);
 assert.equal(cwd, config.workspace);
-const sessionId = "synthetic-native-session";
+const sessionId = config.nativeId ?? "synthetic-native-session";
+const nativeFile = path.join(home, "synthetic-native.json");
+const readNative = () => JSON.parse(fs.readFileSync(nativeFile, "utf8"));
 const send = (msg) =>
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const result = (id, value) => send({ id, result: value });
@@ -99,7 +101,7 @@ let model = "default-model";
 let effort = "default-effort";
 const settings = () => [
   select("mode", "default", "default"),
-  select("model", model, "default-model", "exact-model"),
+  select("model", model, "default-model", ...(config.missingModel ? [] : ["exact-model"])),
   select("thought_level", effort, "default-effort", "exact-effort"),
 ];
 let turn;
@@ -141,7 +143,9 @@ readline.on("line", (raw) => {
       assert.deepEqual(params, { protocolVersion: 1, clientCapabilities: {} });
       const initialized = () => result(id, {
         protocolVersion: 1,
-        agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+        agentCapabilities: { sessionCapabilities: {
+          close: {}, ...(config.missingResume ? {} : { resume: {} }),
+        } },
       });
       if (config.holdInitialize) afterRelease("release-initialize", initialized);
       else initialized();
@@ -155,8 +159,18 @@ readline.on("line", (raw) => {
         _meta: { antigravity: { turnUsage: true } },
         ...(resume ? { sessionId: params.sessionId } : {}),
       });
-      if (resume && (params.sessionId !== sessionId || config.rejectResume)) fail(id);
-      else result(id, { sessionId, configOptions: settings() });
+      if (resume && (params.sessionId !== sessionId || config.rejectResume)) {
+        fail(id);
+        return;
+      }
+      if (config.diskResume) {
+        if (resume) assert.equal(readNative().sessionId, params.sessionId);
+        else fs.writeFileSync(nativeFile, JSON.stringify({ sessionId }), { flag: "wx" });
+      }
+      const echo = resume && config.resumeEcho === "omitted" ? {} : {
+        sessionId: resume && config.resumeEcho === "conflicting" ? "wrong-native-id" : sessionId,
+      };
+      result(id, { ...echo, configOptions: settings() });
       return;
     }
     case "session/set_config_option":
@@ -179,7 +193,20 @@ readline.on("line", (raw) => {
       assert.equal(typeof text, "string");
       assert.equal(turn, undefined);
       turn = { id, text };
-      if (text === "deny") {
+      if (config.diskResume) {
+        if (text.startsWith("remember ")) {
+          assert.equal(readNative().code, undefined);
+          const code = text.slice("remember ".length);
+          fs.writeFileSync(nativeFile, JSON.stringify({ sessionId, code }));
+          chunk("Stored " + code);
+        } else {
+          assert.equal(text, "recall the earlier code");
+          const { code } = readNative();
+          assert.equal(typeof code, "string");
+          chunk("Recovered " + code);
+        }
+        finish("end_turn", { inputTokens: 7, outputTokens: 2 });
+      } else if (text === "deny") {
         send({
           id: "deny-me",
           method: "session/request_permission",

@@ -254,7 +254,13 @@ export function openAccountRegistry(root: string, initialize: boolean) {
     throw error;
   }
 
+  // A root discriminator, not a path or a reusable login equality tag.
+  const installation = createHash("sha256")
+    .update("pandeck:antigravity:installation:v1\0")
+    .update(state.salt)
+    .digest("hex");
   return {
+    installation,
     associations: () => state.accounts,
     tag: (email: string) =>
       createHash("sha256")

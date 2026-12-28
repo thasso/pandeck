@@ -156,9 +156,9 @@ would cost more than it is worth.
   `0047_session_scope.sql` added the column with
   `CHECK (scope IN ('user', 'internal', 'subagent'))`. The PA subagent registry
   is gone, and current code recognizes only `user` and `internal`
-  (`SessionScope` in `app/shared/protocol.ts`). Tightening the CHECK would mean
-  rebuilding `session_index`, which is deliberately out of scope. A row that
-  still carries `subagent` reads as `internal` through
+  (`SessionScope` in `app/shared/protocol.ts`). Migration 0117 keeps this CHECK
+  and the old values unchanged while widening the saved harness CHECK. A row
+  that still carries `subagent` reads as `internal` through
   `sessionScopeOrFailClosed`. It stays out of every default projection, and a
   claim for any other scope throws. A later `upsert` of that row writes the
   normalized `internal` back.

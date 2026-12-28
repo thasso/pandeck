@@ -49,6 +49,7 @@ export async function openAntigravityAdapter(
   connection: WorkerConnection,
   selection: OpenSpec,
   sharedOpenId?: string,
+  checkAdmission?: () => void,
 ): Promise<{
   adapter: PromptableAdapter;
   resume: ResumeHandle;
@@ -101,7 +102,12 @@ export async function openAntigravityAdapter(
       await closeEngine(channel, 1).catch(() => undefined);
     throw new Error(OPEN_FAILED);
   }
-  const remote = remoteAdapter(channel, resume.sessionId, spec.model);
+  const remote = remoteAdapter(
+    channel,
+    resume.sessionId,
+    spec.model,
+    checkAdmission,
+  );
   sink = remote.sink;
   return { adapter: remote.adapter, resume };
 }
@@ -140,6 +146,7 @@ function remoteAdapter(
   channel: EngineChannel,
   nativeId: string,
   model: string,
+  checkAdmission?: () => void,
 ) {
   const listeners = new Set<(event: AdapterEvent) => void>();
   let commandId = 0;
@@ -274,6 +281,18 @@ function remoteAdapter(
           stopReason: "error",
           errorMessage: "Antigravity requires an ordinary text prompt.",
         };
+      }
+      try {
+        checkAdmission?.();
+      } catch {
+        const reason = "Antigravity session authority is unavailable.";
+        retired = reason;
+        try {
+          await dispose();
+        } catch {
+          return { stopReason: "error", errorMessage: NOT_RELEASED };
+        }
+        return { stopReason: "error", errorMessage: reason };
       }
       const turn: Turn = {
         run: ++run,

@@ -387,11 +387,10 @@ fresh one. A binding a switch started on Claude also records its usage base
 
 - **Projection.** `session_index`'s `harness`, `provider`,
   `provider_session_id`, `model`, `thinking_level` and `credential_profile_id`
-  are the active binding's projection. Only `sessionStore.upsert`, failover's
-  `switchCredentialProfile` and the harness switch's `switchEngineBinding` write
-  them, and each writes the binding in the same transaction, so the row always
-  equals the active binding. Nothing else writes either
-  (`engineBindingBoundary.test.ts`).
+  are the active binding's projection. `sessionStore.upsert`, failover's
+  `switchCredentialProfile`, the harness switch's `switchEngineBinding` and the
+  disabled pilot's first insert are the only projection writers. Each writes the
+  binding in the same transaction (`engineBindingBoundary.test.ts`).
 - **Native id.** Claude's is the SDK session id (`provider_session_id`, absent
   until the first query). pi's is the app id for every pi binding, a session's
   first or a later one: a later pi binding reopens the transcript the app id
@@ -399,7 +398,9 @@ fresh one. A binding a switch started on Claude also records its usage base
   stored pi session's transcript resolves through its binding (`piSessionFile`);
   `canonicalPiSessionPath` derives it from the app id only where no row exists
   yet (a fresh session, rowless recovery). A pi binding whose native id differs
-  from the app id is refused.
+  from the app id is refused. The pilot stores the exact verified native ACP id,
+  distinct from the generated Pandeck id. Ordinary native-ref reads never expose
+  the pilot's id.
 - **One accessor.** Capability readers ask `activeEngine(...)`
   (`harnesses/activeEngine.ts`) what a session runs on, and native-ref readers
   `activeNativeRef(...)`; readers holding only an id use
@@ -421,9 +422,23 @@ fresh one. A binding a switch started on Claude also records its usage base
 Check the saved source before driving or switching. An unavailable source still
 owns the app id, even if a stale driver or a proposed executable target also
 names it. Refuse before routing accounts, opening a driver or claiming queued
-work. The app can show saved Antigravity history, but the current SQL checks and
-ordinary writers still accept only pi and Claude. There is no Antigravity
-migration or activation in this change.
+work. Ordinary binding writers still accept only pi and Claude.
+
+Migration 0117 widens the two saved harness checks for Antigravity and preserves
+existing rows, binding history, foreign keys and indexes. Only the disabled
+pilot can insert the additional binding kind. It writes one new user-scope
+assistant chat and its first binding, stamping the list revision in the same
+transaction. A duplicate app id or provider/native id fails the insert. It never
+updates a previous owner. The three private binding columns name the logical
+account, original slot and opaque installation discriminator. Neither row uses
+an app credential profile. No path, email, registry salt, credential or live
+generation key is stored there.
+
+Only the pilot reads the private columns. Explicit reopen reads the eligible row
+and its matching active binding together, then verifies current ownership and
+exact native settings. It does not switch, restamp or end a binding, apply
+pending selections, unarchive, or grant app drive. See
+[explicit native continuation](agent-harnesses.md#explicit-native-continuation-in-the-disabled-pilot).
 
 Only the harness switch ends a binding and starts the next:
 `sessionStore.switchEngineBinding` is its commit, one transaction that ends the
