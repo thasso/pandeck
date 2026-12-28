@@ -5027,15 +5027,16 @@ export class Connection implements Viewer {
   ): Promise<void> {
     const viewableId = permanentAssistantViewableId();
     // A hidden retained panel can cancel a reopen before its snapshot arrives.
-    const ticket = this.claimViewRequest(viewableId);
-    // Reading the singleton is a read: when it already exists as a stored
-    // Personal Assistant session, show it from storage instead of waiting for
-    // its harness to open (`viewSession.ts`). Only creation and legacy-binding
-    // repair take the slow path.
-    const view = viewableId
-      ? hub.viewById(viewableId)
-      : await hub.acquireById(await permanentAssistantSessionId());
+    const ticket = this.claimViewRequest(viewableId ?? undefined);
+    // A stored Personal Assistant opens from storage. Only creation and
+    // supported binding repair need acquisition; null is an inaccessible
+    // saved-only owner, not a missing binding.
+    const id =
+      viewableId === undefined
+        ? await permanentAssistantSessionId()
+        : viewableId;
     if (!this.viewRequestIsCurrent(ticket)) return;
+    const view = id === null ? undefined : hub.viewById(id);
     if (!view) {
       this.send({
         type: "error",

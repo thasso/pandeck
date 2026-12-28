@@ -81,6 +81,15 @@ entry positions. Both chats show the reason in place of the composer, including
 on mobile. Queues keep their existing work, but a view or wake cannot offer it
 to an engine.
 
+This also applies to `/assistant` when the bound Personal Assistant has a
+saved-only engine. Opening it uses that bound session's app log. An inaccessible
+binding shows no history and does not create a replacement. Engine acquisition
+refuses before probing the native directory or abandoning the binding. The
+Assistant's separate intake does not claim queued items on startup, wake or
+Resume while the binding cannot run. A Slack request can still enter durable
+intake without lifting a Stop. An explicit Personal Assistant settings change
+still rotates the singleton.
+
 `buildSessionState(sessionId, facts)` in `app/server/src/sessionState.ts` owns
 state assembly. It composes the existing per-domain projections, including
 Tasks, queues, peers, skills and worktree status. `HarnessDriver.nativeFacts()`

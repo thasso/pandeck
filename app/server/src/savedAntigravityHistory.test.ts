@@ -7,7 +7,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, afterEach, expect, test, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, test, vi } from "vitest";
 import type {
   ClientMessage,
   ServerMessage,
@@ -15,13 +15,24 @@ import type {
 } from "@assistant/shared";
 import type { SessionMeta } from "./db/sessionStore.ts";
 import type { SessionEngineBinding } from "./db/sessionEngineBinding.ts";
+import type { PermanentAssistantDelivery } from "./permanentAssistant.ts";
 import { parseServerFrame } from "./test/serverFrames.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "saved-engine-history-"));
 process.env.ASSISTANT_CWD = tmp;
 process.env.DATA_DIR = join(tmp, "data");
 
-const { closeDb } = await import("./db/index.ts");
+const { closeDb, getDb } = await import("./db/index.ts");
+const assistant = await import("./permanentAssistant.ts");
+const { permanentAssistantStore } =
+  await import("./db/permanentAssistantStore.ts");
+const create = await import("./harnesses/create.ts");
+const slots = await import("./settingsModelSlots.ts");
+const settings = await import("./settings.ts");
+const hold = await import("./automaticTurnHold.ts");
+const { memoryScheduler } = await import("./memory/memoryScheduler.ts");
+const { seedLegacyDefaultAccounts } =
+  await import("./test/legacyDefaultAccounts.ts");
 const { sessionStore } = await import("./db/sessionStore.ts");
 const { Connection } = await import("./connection.ts");
 const { hub } = await import("./hub.ts");
@@ -191,6 +202,234 @@ function snapshot(sent: ServerMessage[]) {
   expect(msg).toBeDefined();
   return msg!;
 }
+
+describe("the saved-only Personal Assistant singleton", () => {
+  async function bind(id: string, extra: Partial<SessionMeta> = {}) {
+    await seedLegacyDefaultAccounts();
+    const app = settings.getSettings();
+    vi.spyOn(settings, "getSettings").mockReturnValue({
+      ...app,
+      claudeSdk: { ...app.claudeSdk, enabled: true },
+      permanentAssistant: {
+        ...app.permanentAssistant,
+        provider: "claude-sdk",
+        modelId: "sonnet",
+      },
+    });
+    const stored = history(id, { agentType: "personal-assistant", ...extra });
+    permanentAssistantStore.setSessionId(id);
+    const cwd = vi.spyOn(harnessRegistry, "cwdForSession");
+    const route = vi.spyOn(slots, "accountForSlot");
+    const flush = vi
+      .spyOn(memoryScheduler, "flushBeforeReset")
+      .mockResolvedValue();
+    const replacement = vi
+      .spyOn(create, "createSession")
+      .mockImplementation(failEffect);
+    return {
+      ...stored,
+      expectPreserved() {
+        expect(permanentAssistantStore.sessionId()).toBe(id);
+        expect(flush).not.toHaveBeenCalled();
+        expect(route).not.toHaveBeenCalled();
+        expect(replacement).not.toHaveBeenCalled();
+        expect(cwd).not.toHaveBeenCalled();
+        expect(readFileSync(stored.path, "utf8")).toBe(stored.before);
+      },
+    };
+  }
+
+  afterEach(async () => {
+    await vi.waitUntil(() => assistant.permanentAssistantIsBusy() === false);
+    assistant.stopPermanentAssistant();
+    permanentAssistantStore.clearSessionId();
+    getDb().prepare("DELETE FROM permanent_assistant_queue").run();
+  });
+
+  test("opens the bound archived history and refuses direct web intake", async () => {
+    const id = "saved-pa-open";
+    const saved = await bind(id, { archivedAt: 3 });
+    const acquire = vi.spyOn(hub, "acquireById").mockImplementation(failEffect);
+    const { connection, sent } = connect();
+    await connection.handle({ type: "openPermanentAssistant" });
+    const frame = snapshot(sent);
+    expect(frame.state).toMatchObject({
+      sessionId: id,
+      harness: "antigravity",
+      agentType: "personal-assistant",
+    });
+    expect(frame.state).not.toHaveProperty("sessionFile");
+    expect(JSON.stringify(frame)).toContain("Visible second");
+    expect(JSON.stringify(frame)).not.toContain("Hidden sentinel");
+    const navigationFrames = sent.filter(
+      (message) =>
+        message.type === "snapshot" ||
+        message.type === "permanentAssistantOpened" ||
+        message.type === "error",
+    );
+    expect(navigationFrames).toEqual([
+      expect.objectContaining({
+        type: "snapshot",
+        state: expect.objectContaining({
+          sessionId: id,
+          harness: "antigravity",
+        }),
+      }),
+      expect.objectContaining({
+        type: "permanentAssistantOpened",
+        state: expect.objectContaining({
+          sessionId: id,
+          harness: "antigravity",
+        }),
+      }),
+    ]);
+    await connection.handle({
+      type: "prompt",
+      text: "Do not queue",
+      clientRequestId: "saved-pa-direct",
+    });
+    expect(sent.at(-1)).toMatchObject({
+      type: "error",
+      message: refusal,
+      failedPromptClientRequestId: "saved-pa-direct",
+      target: { type: "session", id },
+    });
+    expect(permanentAssistantStore.find("web:saved-pa-direct")).toBeUndefined();
+    expect(acquire).not.toHaveBeenCalled();
+    saved.expectPreserved();
+  });
+
+  test.each<Partial<SessionMeta>>([
+    { scope: "internal" },
+    { deletedAt: 3 },
+    { agentType: "assistant" },
+  ])("does not expose or replace an inaccessible binding %j", async (extra) => {
+    const saved = await bind("saved-pa-inaccessible", extra);
+    const { connection, sent } = connect();
+    await connection.handle({ type: "openPermanentAssistant" });
+    expect(sent).toEqual([
+      {
+        type: "error",
+        message: "The Personal Assistant session is not available.",
+      },
+    ]);
+    saved.expectPreserved();
+  });
+
+  test("acquisition refuses the owner before probing or replacing it", async () => {
+    const saved = await bind("saved-pa-acquire");
+    const acquire = vi.spyOn(hub, "acquireById").mockImplementation(failEffect);
+    await expect(assistant.permanentAssistantSessionId()).rejects.toThrow(
+      refusal,
+    );
+    expect(acquire).not.toHaveBeenCalled();
+    saved.expectPreserved();
+  });
+
+  test("startup, intake wakes and Resume leave saved-only work queued and uncharged", async () => {
+    const id = "saved-pa-queue";
+    const saved = await bind(id);
+    const events = vi.fn<(delivery: PermanentAssistantDelivery) => void>();
+    const unsubscribe = assistant.subscribePermanentAssistant(events);
+    try {
+      const old = permanentAssistantStore.enqueue({
+        dedupeKey: "old-web",
+        source: "web",
+        text: "Already queued",
+      });
+      assistant.startPermanentAssistant();
+      await vi.waitFor(() =>
+        expect(assistant.permanentAssistantIsBusy()).toBe(false),
+      );
+      const { connection, sent } = connect();
+      await connection.handle({ type: "resumePromptQueue", sessionId: id });
+      expect(sent.at(-1)).toMatchObject({ type: "error", message: refusal });
+      assistant.resumePermanentAssistantIntake(id);
+      await vi.waitFor(() =>
+        expect(assistant.permanentAssistantIsBusy()).toBe(false),
+      );
+      expect(permanentAssistantStore.find(old.dedupeKey)).toEqual(old);
+      expect(events).not.toHaveBeenCalled();
+      expect(hold.automaticTurnsHeld(id)).toBe(false);
+
+      // Slack enters here after awaiting its placeholder. Accept the durable
+      // intake without spending the captured authority or sending either item.
+      hold.holdAutomaticTurns(id);
+      const resumeHold = assistant.capturePermanentAssistantResume();
+      expect(resumeHold).toMatchObject({ sessionId: id });
+      const slack = assistant.enqueuePermanentAssistant(
+        {
+          dedupeKey: "new-slack",
+          source: "slack",
+          text: "Durable Slack intake",
+        },
+        resumeHold ? { resumeHold } : {},
+      );
+      await vi.waitFor(() =>
+        expect(assistant.permanentAssistantIsBusy()).toBe(false),
+      );
+      expect(permanentAssistantStore.find(slack.dedupeKey)).toEqual(slack);
+      expect(permanentAssistantStore.find(old.dedupeKey)).toEqual(old);
+      expect(events.mock.calls.map(([delivery]) => delivery.state)).toEqual([
+        "queued",
+      ]);
+      expect(hold.automaticTurnsHeld(id)).toBe(true);
+      saved.expectPreserved();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("an owner becoming unavailable during acquisition is not returned or charged", async () => {
+    const id = "saved-pa-changing";
+    const saved = await bind(id);
+    saved.setVisible(false);
+    sessionStore.upsert({
+      id,
+      harness: "claude-sdk",
+      agentType: "personal-assistant",
+    });
+    const supportedCwd = join(tmp, "data", "personal-assistant");
+    vi.mocked(harnessRegistry.cwdForSession).mockReturnValue(supportedCwd);
+    let release!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const acquire = vi
+      .spyOn(hub, "acquireById")
+      .mockImplementation(async () => {
+        await opening;
+        return new ClaudeSdkSession(id, {
+          seam: failEffect,
+          agentType: "personal-assistant",
+        });
+      });
+    const item = permanentAssistantStore.enqueue({
+      dedupeKey: "changing",
+      source: "slack",
+      text: "Stay queued",
+    });
+    const events = vi.fn();
+    const unsubscribe = assistant.subscribePermanentAssistant(events);
+    try {
+      assistant.startPermanentAssistant();
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledWith(id));
+      const inFlight = assistant.permanentAssistantSessionId();
+      saved.setVisible(true);
+      release();
+      await expect(inFlight).rejects.toThrow(refusal);
+      await vi.waitFor(() =>
+        expect(assistant.permanentAssistantIsBusy()).toBe(false),
+      );
+      expect(permanentAssistantStore.find(item.dedupeKey)).toEqual(item);
+      expect(events).not.toHaveBeenCalled();
+      expect(permanentAssistantStore.sessionId()).toBe(id);
+    } finally {
+      release();
+      unsubscribe();
+    }
+  });
+});
 
 test("lists, deep links, and reattaches to the canonical log without opening a native record", async () => {
   const id = "antigravity-view";
