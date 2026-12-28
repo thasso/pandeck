@@ -34,6 +34,7 @@ import {
   type AccountModelOption,
   type AccountPickPreviewResult,
   accountServesModel,
+  isHarness,
   type AgentType,
   clampThinkingLevelForModel,
   claudeSdkModelOption,
@@ -214,6 +215,7 @@ import {
 import type { BacklogState } from "./hooks/useBacklog.ts";
 import { UserTimeZoneContext } from "./hooks/useUserTimeZone.ts";
 import {
+  chatDriveRefusal,
   isOptimisticHarness,
   startedModelDisabled,
 } from "./lib/sessionCapabilities.ts";
@@ -2517,6 +2519,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const displaySessionListItem = displayCurrentId
     ? state.sessions.find((session) => session.id === displayCurrentId)
     : undefined;
+  const displayDriveRefusal = chatDriveRefusal(
+    displaySession,
+    displaySessionListItem,
+  );
 
   // Primary-nav selection. On mobile the nav bar lives on the browser screen, so
   // picking a section stays in the browser: it navigates to that section's index
@@ -2698,6 +2704,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const confirmDeleteSession = useCallback(
     (id: string): void => {
       const target = sessionListRef.current.sessions.find((s) => s.id === id);
+      if (chatDriveRefusal(target)) return;
       const label = target?.title ? `“${target.title}”` : "this session";
       void dialogs
         .confirm({
@@ -2707,7 +2714,13 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           danger: true,
         })
         .then((confirmed) => {
-          if (confirmed) deleteSession(id);
+          if (
+            confirmed &&
+            !chatDriveRefusal(
+              sessionListRef.current.sessions.find((s) => s.id === id),
+            )
+          )
+            deleteSession(id);
         });
     },
     [deleteSession, dialogs],
@@ -2866,7 +2879,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const promptRenameSession = useCallback(
     (id: string): void => {
       const target = sessionListRef.current.sessions.find((s) => s.id === id);
-      if (!target) return;
+      if (!target || chatDriveRefusal(target)) return;
       // As with `confirmDeleteSession`: a `() => void` slot, and the ask
       // settles rather than rejecting.
       void dialogs
@@ -2876,7 +2889,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           defaultValue: target.title,
         })
         .then((title) => {
-          if (title && title !== target.title) renameSession(id, title);
+          if (
+            title &&
+            title !== target.title &&
+            !chatDriveRefusal(
+              sessionListRef.current.sessions.find((s) => s.id === id),
+            )
+          )
+            renameSession(id, title);
         });
     },
     [dialogs, renameSession],
@@ -4421,6 +4441,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       trayKey: string,
       target: SendCommentsTarget,
     ): Promise<string | null> => {
+      const refusal =
+        target.kind === "existing"
+          ? chatDriveRefusal(
+              sessionListRef.current.sessions.find(
+                (row) => row.id === target.sessionId,
+              ),
+            )
+          : undefined;
+      if (refusal) return refusal;
       const moved = await moveTrayToOutbox(
         trayKey,
         target.kind === "existing"
@@ -4469,6 +4498,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       comments: readonly PendingChatComment[],
       clientRequestId: string,
     ): Promise<CommentSendResult> => {
+      const refusal = chatDriveRefusal(
+        sessionListRef.current.sessions.find((row) => row.id === sessionId),
+      );
+      if (refusal) return { ok: false, error: refusal };
       const result = await sendCommentsToSession({
         trayKey,
         sessionId,
@@ -4499,6 +4532,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         startWorktreeReviewDraft(worktreeId, commentIds);
         return;
       }
+      if (
+        chatDriveRefusal(
+          sessionListRef.current.sessions.find(
+            (row) => row.id === target.sessionId,
+          ),
+        )
+      )
+        return;
       const claims = isReviewSetSelection(
         state.worktreeComments[worktreeId] ?? [],
         commentIds,
@@ -4673,7 +4714,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const currentThinkingLevel = displaySession?.thinkingLevel ?? "off";
   // The displayed session's harness/agentType (server-populated, or staged on the
   // optimistic session). Defaults to a fresh pi assistant on the new-chat landing.
-  const displayHarness: Harness = displaySession?.harness ?? "pi";
+  const displayHarness =
+    displaySession?.harness ?? displaySessionListItem?.harness ?? "pi";
   const displayAgentType: AgentType = displaySession?.agentType ?? "assistant";
   // On the new-chat landing, show the agent-type picker in the Composer top-left.
   // It stays visible for a staged (optimistic) non-pi session too — staging a
@@ -5219,6 +5261,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     () => ({
       ...actions,
       setModel: (provider, id) => {
+        if (displayDriveRefusal) return;
         const harness = executableHarnessForModelProvider(provider);
         if (!harness) return;
         // A started session changes from its next turn: the pick becomes its
@@ -5285,6 +5328,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         actions.setModel(provider, id);
       },
       setThinkingLevel: (level) => {
+        if (displayDriveRefusal || !isHarness(displayHarness)) return;
         if (runtimeHasStarted && displayCurrentId) {
           actions.setPendingRuntime(displayCurrentId, { thinkingLevel: level });
           return;
@@ -5316,6 +5360,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         }
       },
       setSessionMode: (mode) => {
+        if (displayDriveRefusal || !isHarness(displayHarness)) return;
         // Staged: mode is client state until the first send creates the
         // session. Live: the server record is authoritative and echoes back
         // through the session state broadcast.
@@ -5349,6 +5394,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       runtimeHasStarted,
       displayCurrentId,
       displayHarness,
+      displayDriveRefusal,
       currentThinkingLevel,
       startStagedSession,
       pendingStart,
@@ -5408,7 +5454,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    */
   const draftId = (pendingStart ?? stagedStart)?.id;
   const draftRuntime =
-    "refused" in firstPromptRuntime
+    displayDriveRefusal || "refused" in firstPromptRuntime
       ? null
       : ({
           ...(draftId !== undefined && draftId !== "pending-pi-session"
@@ -5456,9 +5502,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // The account the shown session runs on: fixed at its first prompt, the
   // staged pick before that. The inspector's Profile and the composer's
   // runtime line both state it.
-  const displayCredentialProfileId =
-    displaySessionListItem?.credentialProfileId ??
-    (!runtimeHasStarted ? credentialProfileId : undefined);
+  const displayCredentialProfileId = displayDriveRefusal
+    ? undefined
+    : (displaySessionListItem?.credentialProfileId ??
+      (!runtimeHasStarted ? credentialProfileId : undefined));
   const displayCredentialProfile = credentialProfiles.find(
     (item) => item.id === displayCredentialProfileId,
   );
@@ -5820,6 +5867,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // required worktree — or one whose worktree disappeared — must never reach
     // the server (which would reject it).
     if (
+      displayDriveRefusal ||
+      routeSessionPending ||
       reviewCheckoutPending ||
       newSessionNeedsWorktree ||
       credentialProfileSendBlockedReason ||
@@ -6304,7 +6353,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     () =>
       sessionRuntimeControl({
         sessionId: displayCurrentId,
-        started: runtimeHasStarted && runtimeListed,
+        started: !displayDriveRefusal && runtimeHasStarted && runtimeListed,
         harness: displayHarness,
         model: displaySession?.model,
         thinkingLevel: displaySession?.thinkingLevel,
@@ -6321,6 +6370,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       displayCurrentId,
       runtimeHasStarted,
       runtimeListed,
+      displayDriveRefusal,
       displayHarness,
       displaySession?.model,
       displaySession?.thinkingLevel,
@@ -6428,6 +6478,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   });
   const { queuePrompt, sessionCanSteer } = chat;
   const chatCommentSelection = chat.commentSelection;
+  useEffect(() => {
+    if (!chat.driveRefusal) return;
+    setComposerVisible(false);
+    setDictationRequest(null);
+  }, [chat.driveRefusal]);
 
   const runNavAction = useCallback(
     (action: NavAction) => {
@@ -6766,6 +6821,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // `fill`s: the field has to be as wide as what the clusters leave, and a row whose
     // width changed between states would read as a different bar.
     if (sessionScreen) {
+      if (displayDriveRefusal) return { back };
       return {
         back,
         // Dictation happens inside the field now, so the row keeps its controls
@@ -6864,6 +6920,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     openSession,
     cycleTaskStatus,
     displayStreaming,
+    displayDriveRefusal,
     sessionCanSteer,
     queuePrompt,
     composerDraft,
@@ -7580,15 +7637,17 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           return blocked ? { settleBlockedReason: blocked } : {};
         })()
       : {}),
-    onRename: displaySessionListItem
-      ? () => promptRenameSession(displaySessionListItem.id)
-      : undefined,
+    onRename:
+      displaySessionListItem && !displayDriveRefusal
+        ? () => promptRenameSession(displaySessionListItem.id)
+        : undefined,
     onArchive: displaySessionListItem
       ? () => archiveSession(displaySessionListItem.id)
       : undefined,
-    onDelete: displaySessionListItem
-      ? () => confirmDeleteSession(displaySessionListItem.id)
-      : undefined,
+    onDelete:
+      displaySessionListItem && !displayDriveRefusal
+        ? () => confirmDeleteSession(displaySessionListItem.id)
+        : undefined,
     onOpenWorktreeChanges: displayWorktreeId
       ? () => navigate(worktreePath(displayWorktreeId, "changes"))
       : undefined,
@@ -7607,7 +7666,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // Mirrors the composer's /review guards: something to review, and never
     // while the agent is streaming (a second agent on a live working tree).
     onReviewWork:
-      displayHasUserPrompt && !displayStreaming
+      displayHasUserPrompt && !displayStreaming && !displayDriveRefusal
         ? () => {
             const error = startReviewSessionForSession();
             if (error) showToast(error);
@@ -7912,11 +7971,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         // same one the composer's pickers show.
         model={
           displaySession?.model ??
-          (runtimeHasStarted ? undefined : defaultNewSessionModel)
+          (runtimeHasStarted || displayDriveRefusal
+            ? undefined
+            : defaultNewSessionModel)
         }
         thinkingLevel={
           displaySession?.thinkingLevel ??
-          (runtimeHasStarted ? undefined : defaultNewSessionThinking)
+          (runtimeHasStarted || displayDriveRefusal
+            ? undefined
+            : defaultNewSessionThinking)
         }
         sessions={state.sessions}
         projects={projects}
@@ -7944,7 +8007,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         onStartSessionInWorktree={startSessionInWorktree}
         onRemoveWorktree={requestRemoveWorktree}
         compactionRows={
-          displaySession?.harness && displaySession.compactionWindow ? (
+          !displayDriveRefusal && displaySession?.compactionWindow ? (
             <CompactionWindowRows
               sessionId={displaySession.sessionId}
               harness={displaySession.harness}
@@ -7954,7 +8017,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 actions.setCompactionWindow(displaySession.sessionId, tokens)
               }
             />
-          ) : stagedStart &&
+          ) : !displayDriveRefusal &&
+            stagedStart &&
             optimisticModel &&
             offersNewSessionWindow({
               started: runtimeHasStarted,

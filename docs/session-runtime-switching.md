@@ -418,6 +418,13 @@ fresh one. A binding a switch started on Claude also records its usage base
   read-only connection and derive a pi file from the app id, which every pi
   binding's native id equals.
 
+Check the saved source before driving or switching. An unavailable source still
+owns the app id, even if a stale driver or a proposed executable target also
+names it. Refuse before routing accounts, opening a driver or claiming queued
+work. The app can show saved Antigravity history, but the current SQL checks and
+ordinary writers still accept only pi and Claude. There is no Antigravity
+migration or activation in this change.
+
 Only the harness switch ends a binding and starts the next:
 `sessionStore.switchEngineBinding` is its commit, one transaction that ends the
 active binding (refusing unless it is still the one the switch started from),

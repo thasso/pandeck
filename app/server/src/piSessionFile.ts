@@ -4,7 +4,11 @@
  * A session without a binding (no row yet: a fresh pi session before its first
  * message, or a rowless transcript) is its own native id.
  */
-import type { Harness } from "@assistant/shared";
+import {
+  isHarness,
+  savedHarnessDriveRefusal,
+  type Harness,
+} from "@assistant/shared";
 import {
   activeBinding,
   type SessionEngineBinding,
@@ -13,7 +17,11 @@ import { piNativeFile } from "./sessionStorage.ts";
 
 export function piSessionFile(appId: string): string {
   const binding = activeBinding(appId);
-  const nativeId = binding ? PI_NATIVE_ID[binding.harness](binding) : undefined;
+  const harness = binding?.harness;
+  if (harness && !isHarness(harness))
+    throw new Error(savedHarnessDriveRefusal(harness));
+  const nativeId =
+    binding && harness ? PI_NATIVE_ID[harness](binding) : undefined;
   return piNativeFile(appId, nativeId ?? appId);
 }
 

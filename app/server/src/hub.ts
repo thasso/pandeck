@@ -1,10 +1,14 @@
-import type { BroadcastTopic, ServerMessage } from "@assistant/shared";
 import {
   isCodingAgentType,
+  isHarness,
   isOpenAiCompatibleModelProvider,
+  type BroadcastTopic,
+  type ServerMessage,
 } from "@assistant/shared";
+import { sessionStore } from "./db/sessionStore.ts";
+import { activeEngine } from "./harnesses/activeEngine.ts";
 import { archivedSessionCount, type SessionListOptions } from "./sessions.ts";
-import type { HarnessDriver, Viewer } from "./harness.ts";
+import type { HarnessDriver, LiveSession, Viewer } from "./harness.ts";
 import { sessionRuntime } from "./session/runtimeInstance.ts";
 import { subscribeHarnessOpened } from "./session/runtimePrompt.ts";
 import { viewSessionById } from "./viewSession.ts";
@@ -453,7 +457,7 @@ class SessionHub {
    * nothing holds the session or its row is tombstoned, or when a pi session
    * has no native transcript to reopen from.
    */
-  async acquireById(id: string): Promise<HarnessDriver | undefined> {
+  async acquireById(id: string): Promise<LiveSession | undefined> {
     return harnessRegistry.acquireById(id);
   }
 
@@ -468,7 +472,10 @@ class SessionHub {
    * row (an optimistic id, or one already deleted).
    */
   viewById(id: string): HarnessDriver | undefined {
-    return this.getLiveById(id) ?? viewSessionById(id);
+    const row = sessionStore.getIncludingDeleted(id);
+    if (row && !isHarness(activeEngine(row).harness))
+      return viewSessionById(id, row);
+    return this.getLiveById(id) ?? (row ? viewSessionById(id, row) : undefined);
   }
 
   /**
@@ -476,7 +483,7 @@ class SessionHub {
    * across both engines (`harnesses/registry.ts`), without loading or reopening
    * anything. Undefined if the session isn't currently live in memory.
    */
-  getLiveById(id: string): HarnessDriver | undefined {
+  getLiveById(id: string): LiveSession | undefined {
     return harnessRegistry.residentById(id);
   }
 

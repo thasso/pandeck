@@ -53,6 +53,7 @@ export interface AttachDeps {
   buildState: () => SessionState;
   buildContextInfo?: () => ContextInfo;
   timelineCache?: TimelineCacheDescriptor;
+  historyOnly?: boolean;
 }
 
 /**
@@ -82,6 +83,7 @@ export function attachRuntimeView(
   const transport = new RuntimeTransport(sessionId, session, viewer, {
     buildState: deps.buildState,
     buildContextInfo: deps.buildContextInfo ?? (() => session.contextInfo()),
+    ...(deps.historyOnly ? { historyOnly: true } : {}),
     ...(deps.timelineCache !== undefined
       ? { timelineCache: deps.timelineCache }
       : {}),
@@ -95,9 +97,11 @@ export function attachRuntimeView(
       driver
         ? promptRuntimeSessionWithRuntime(runtime, driver, text, options)
         : refuseDetached(),
-    abort: () => session.abort(),
-    setModel: (model) => session.setModel(model),
-    setReasoning: (level) => session.setReasoning(level),
+    abort: () => (deps.historyOnly ? refuseDetached() : session.abort()),
+    setModel: (model) =>
+      deps.historyOnly ? refuseDetached() : session.setModel(model),
+    setReasoning: (level) =>
+      deps.historyOnly ? refuseDetached() : session.setReasoning(level),
     setLiveBodySubscriptions: (keys) =>
       transport.setLiveBodySubscriptions(keys),
     detach: () => {

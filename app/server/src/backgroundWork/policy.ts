@@ -18,7 +18,7 @@
  */
 import type {
   BackgroundWorkBackend,
-  Harness,
+  SavedHarness,
   SessionScope,
 } from "@assistant/shared";
 import { activeEngine } from "../harnesses/activeEngine.ts";
@@ -50,7 +50,7 @@ export interface BackgroundWorkOwnerEvidence {
    * it can supervise at all. Absent only when there is no session row, where
    * the `exists` branch answers first.
    */
-  harness?: Harness;
+  harness?: SavedHarness;
 }
 
 export type BackgroundWorkOwnerEligibility =

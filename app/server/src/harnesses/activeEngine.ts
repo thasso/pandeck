@@ -13,12 +13,12 @@
  * `harnessRegistry.engineOf`; history readers use the engine a run recorded on
  * its `run.started` marker (`RunEngine`, `session/log/rawEntry.ts`).
  */
-import type { Harness } from "@assistant/shared";
+import { isHarness, type SavedHarness } from "@assistant/shared";
 import { nativeSessionIdFor } from "../db/sessionEngineBinding.ts";
 
 /** What the active binding says about the engine. */
-export interface ActiveEngine {
-  harness: Harness;
+export interface ActiveEngine<H extends SavedHarness = SavedHarness> {
+  harness: H;
   provider?: string;
   model?: string;
   thinkingLevel?: string;
@@ -26,15 +26,17 @@ export interface ActiveEngine {
 }
 
 /** A session row, resident driver, ref or wire state: anything naming it. */
-type EngineSource = {
-  readonly harness: Harness;
+type EngineSource<H extends SavedHarness> = {
+  readonly harness: H;
   readonly provider?: string;
   readonly model?: string;
   readonly thinkingLevel?: string;
   readonly credentialProfileId?: string | undefined;
 };
 
-export function activeEngine(source: EngineSource): ActiveEngine {
+export function activeEngine<H extends SavedHarness>(
+  source: EngineSource<H>,
+): ActiveEngine<H> {
   return {
     harness: source.harness,
     ...(typeof source.provider === "string"
@@ -52,7 +54,7 @@ export function activeEngine(source: EngineSource): ActiveEngine {
 
 /** The engine's own id for a session, read off its active binding. */
 export interface ActiveNativeRef {
-  harness: Harness;
+  harness: SavedHarness;
   /** Our id. */
   sessionId: string;
   /** The engine's id; absent for a Claude session before its first query. */
@@ -62,13 +64,15 @@ export interface ActiveNativeRef {
 /** The active binding's native ref, from a metadata row's projection. */
 export function activeNativeRef(row: {
   id: string;
-  harness: Harness;
+  harness: SavedHarness;
   providerSessionId?: string;
 }): ActiveNativeRef {
-  const native = nativeSessionIdFor(row.id, {
-    harness: row.harness,
-    providerSessionId: row.providerSessionId ?? null,
-  });
+  const native = isHarness(row.harness)
+    ? nativeSessionIdFor(row.id, {
+        harness: row.harness,
+        providerSessionId: row.providerSessionId ?? null,
+      })
+    : undefined;
   return {
     harness: row.harness,
     sessionId: row.id,

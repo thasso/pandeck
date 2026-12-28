@@ -24,7 +24,10 @@ import {
   samePendingRuntime,
   sessionModeOrDefault,
   sessionScopeOrFailClosed,
+  isHarness,
+  isSavedHarness,
   type Harness,
+  type SavedHarness,
   type SessionForkOrigin,
   type SessionInterruptedRun,
   type SessionMode,
@@ -133,7 +136,7 @@ export interface SessionMeta {
   /** Whose session this is; only `user` rows reach a default projection. */
   scope: SessionScope;
   purpose: string;
-  harness: Harness;
+  harness: SavedHarness;
   agentType: AgentType;
   title: string;
   createdAt: number;
@@ -269,7 +272,7 @@ interface DbSessionRow {
   id: string;
   scope: string;
   purpose: string;
-  harness: Harness;
+  harness: string;
   agent_type: AgentType;
   title: string;
   created_at_ms: number;
@@ -333,6 +336,8 @@ function continueChoicesField(raw: string | null): {
 }
 
 function fromRow(row: DbSessionRow): SessionMeta {
+  if (!isSavedHarness(row.harness))
+    throw new Error("Unrecognized saved session engine.");
   const forkOriginValue = parseForkOrigin(row.fork_origin_json);
   const attentionValue = attentionFromRow(row);
   return {
@@ -517,6 +522,8 @@ function upsert(input: SessionUpsert): boolean {
       throw new Error("Peer turn cap must be an integer from 1 to 16.");
     const prev = rawRow(input.id);
     if (prev?.deleted_at_ms) return false; // never resurrect a removed session
+    if (!isHarness(input.harness) || (prev && !isHarness(prev.harness)))
+      return false;
     const now = Date.now();
     const pick = <T>(
       next: T | undefined,
@@ -533,6 +540,7 @@ function upsert(input: SessionUpsert): boolean {
     // fields but never rewrites the projection: only the switch itself moves
     // a session between engines (`docs/session-runtime-switching.md` "Engine
     // bindings").
+    const previousHarness = prev?.harness;
     const foreign =
       prev !== undefined &&
       (prev.harness !== input.harness ||
@@ -540,36 +548,37 @@ function upsert(input: SessionUpsert): boolean {
           input.bindingSeq !== activeBinding(input.id)?.seq));
     // The active engine binding's projection, merged once and written to both
     // the row and the binding in one transaction (`sessionEngineBinding.ts`).
-    const binding: ActiveBindingFields = foreign
-      ? {
-          harness: prev.harness,
-          provider: prev.provider,
-          providerSessionId: prev.provider_session_id,
-          model: prev.model,
-          thinkingLevel: prev.thinking_level,
-          credentialProfileId: prev.credential_profile_id,
-        }
-      : {
-          harness: input.harness,
-          provider:
-            input.provider !== undefined
-              ? input.provider
-              : (prev?.provider ?? null),
-          providerSessionId:
-            input.providerSessionId !== undefined
-              ? input.providerSessionId
-              : (prev?.provider_session_id ?? null),
-          model:
-            input.model !== undefined ? input.model : (prev?.model ?? null),
-          thinkingLevel:
-            input.thinkingLevel !== undefined
-              ? input.thinkingLevel
-              : (prev?.thinking_level ?? null),
-          // Ordinary metadata refreshes cannot change the current account.
-          // Live failover uses switchCredentialProfile's compare-and-set.
-          credentialProfileId:
-            prev?.credential_profile_id ?? input.credentialProfileId ?? null,
-        };
+    const binding: ActiveBindingFields =
+      foreign && previousHarness !== undefined && isHarness(previousHarness)
+        ? {
+            harness: previousHarness,
+            provider: prev.provider,
+            providerSessionId: prev.provider_session_id,
+            model: prev.model,
+            thinkingLevel: prev.thinking_level,
+            credentialProfileId: prev.credential_profile_id,
+          }
+        : {
+            harness: input.harness,
+            provider:
+              input.provider !== undefined
+                ? input.provider
+                : (prev?.provider ?? null),
+            providerSessionId:
+              input.providerSessionId !== undefined
+                ? input.providerSessionId
+                : (prev?.provider_session_id ?? null),
+            model:
+              input.model !== undefined ? input.model : (prev?.model ?? null),
+            thinkingLevel:
+              input.thinkingLevel !== undefined
+                ? input.thinkingLevel
+                : (prev?.thinking_level ?? null),
+            // Ordinary metadata refreshes cannot change the current account.
+            // Live failover uses switchCredentialProfile's compare-and-set.
+            credentialProfileId:
+              prev?.credential_profile_id ?? input.credentialProfileId ?? null,
+          };
     const createdAt = prev?.created_at_ms ?? input.createdAt ?? now;
     // A foreign engine's figures describe only its own native stretch, so its
     // title, activity and message count stay as they are. The active engine
@@ -1735,7 +1744,8 @@ function list(
  * live in-memory sources that merge into the session list (the pi store, the
  * Claude SDK store). Those know nothing about scope, so without this a running
  * `internal` session would ride into the sidebar past the store's own
- * `WHERE scope = 'user'`.
+ * `WHERE scope = 'user'`. A saved-only owner must not reappear as a live row,
+ * even if its own history is not part of this slice.
  *
  * The same gate answers for ARCHIVE state, since the default projection reads
  * unarchived rows only ({@link list} with `excludeArchived`): a live runtime
@@ -1763,12 +1773,13 @@ function liveDefaultScopeGate(
   try {
     const rows = getDb()
       .prepare(
-        `SELECT id, scope, archived_at_ms FROM session_index
+        `SELECT id, scope, harness, archived_at_ms FROM session_index
            WHERE id IN (${ids.map(() => "?").join(", ")})`,
       )
       .all(...(ids as never[])) as Array<{
       id: string;
       scope: string;
+      harness: string;
       archived_at_ms: number | null;
     }>;
     const outside = new Set(
@@ -1776,6 +1787,7 @@ function liveDefaultScopeGate(
         .filter(
           (row) =>
             sessionScopeOrFailClosed(row.scope) !== "user" ||
+            !isHarness(row.harness) ||
             (!opts.includeArchived && row.archived_at_ms !== null),
         )
         .map((row) => row.id),

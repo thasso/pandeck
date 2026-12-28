@@ -21,6 +21,7 @@ import {
   type ThinkingLevel,
 } from "@assistant/shared";
 import { activeEngine } from "./harnesses/activeEngine.ts";
+import { assertSessionDrive } from "./harnesses/sessionDrive.ts";
 import { isSubscriptionAccountModel } from "@assistant/shared/accountHealth";
 import { gatherAccountCandidate } from "./accountRouter.ts";
 import { readAccountBench, readAccountHealth } from "./accountHealth.ts";
@@ -88,6 +89,7 @@ function moveSource(sessionId: string): {
   if (!row) throw new Error("Session does not exist or was deleted.");
   if (row.scope !== "user")
     throw new Error("Only a user session can move to another account.");
+  assertSessionDrive(sessionId);
   const source = row.credentialProfileId
     ? credentialProfileById(row.credentialProfileId)
     : undefined;
@@ -272,7 +274,9 @@ async function accountMoveRefusal(
 export async function sessionSelection(
   row: SessionMeta,
 ): Promise<MoveSelection | undefined> {
+  assertSessionDrive(row.id);
   const driver = await host().resident(row.id);
+  assertSessionDrive(row.id);
   if (driver?.modelSelection) return driver.modelSelection();
   const model = storedSessionModelOption(
     activeEngine(row).harness,
@@ -355,8 +359,10 @@ async function crossKindChoices(sessionId: string): Promise<
 > {
   const row = sessionStore.get(sessionId);
   if (!row) throw new Error("Session does not exist or was deleted.");
+  if (row.scope !== "user") return undefined;
+  assertSessionDrive(sessionId);
   const pending = row.pendingRuntime;
-  if (!pending || row.scope !== "user") return undefined;
+  if (!pending) return undefined;
   if (unavailableHarnessReason(undefined, pending.model.provider))
     return { accounts: [], boundEligible: false };
   const source = row.credentialProfileId

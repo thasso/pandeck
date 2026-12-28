@@ -11,7 +11,7 @@
 import type {
   AppSettings,
   CredentialProfileProvider,
-  Harness,
+  SavedHarness,
   ModelOption,
 } from "@assistant/shared";
 import {
@@ -19,6 +19,7 @@ import {
   claudeVersionName,
   executableHarnessForModelProvider,
   isClaudeExactVersion,
+  isHarness,
   unavailableHarnessReason,
 } from "@assistant/shared";
 import {
@@ -365,7 +366,7 @@ export async function accountLacksModel(
 
 /** {@link storedSessionModelOption} for a binding-shaped record. */
 export function storedBindingModelOption(end: {
-  harness?: Harness | undefined;
+  harness?: SavedHarness | undefined;
   provider?: string | undefined;
   model?: string | undefined;
 }): ModelOption | undefined {
@@ -376,11 +377,16 @@ export function storedBindingModelOption(end: {
 
 /** The display option of the model a stored session names, when it is known. */
 export function storedSessionModelOption(
-  harness: Harness | undefined,
+  harness: SavedHarness | undefined,
   provider: string | undefined,
   modelId: string | undefined,
 ): ModelOption | undefined {
-  if (!harness || !modelId || unavailableHarnessReason(harness, provider))
+  if (
+    !harness ||
+    !isHarness(harness) ||
+    !modelId ||
+    unavailableHarnessReason(harness, provider)
+  )
     return undefined;
   if (harness === "claude-sdk") return curatedModelOption(harness, modelId);
   if (!provider) return undefined;

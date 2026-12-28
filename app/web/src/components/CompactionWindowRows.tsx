@@ -8,7 +8,7 @@ import {
   harnessForModelProvider,
   modelCompactionWindowRange,
   isHarness,
-  type Harness,
+  type SavedHarness,
   type RegisteredHarness,
   type SessionCompactionWindow,
 } from "@assistant/shared";
@@ -49,12 +49,13 @@ export function CompactionWindowRows({
   onSave,
 }: {
   sessionId: string;
-  harness: Harness;
+  harness: SavedHarness;
   window: SessionCompactionWindow;
   edit?: CompactionWindowEdit | undefined;
   onSave?: ((tokens: number | null) => string | void) | undefined;
 }) {
   const [refusal, setRefusal] = useState<string | null>(null);
+  if (!isHarness(harness)) return null;
   const available = window.range
     ? { range: window.range }
     : { unavailable: window.unavailable ?? "No range is known." };

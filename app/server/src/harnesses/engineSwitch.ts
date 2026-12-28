@@ -42,6 +42,7 @@ import {
   raiseEngineSwitchFence,
 } from "./engineSwitchFence.ts";
 import { harnessRegistry } from "./registry.ts";
+import { assertSessionDrive } from "./sessionDrive.ts";
 
 /** What the session runs on after the switch. */
 export interface EngineSwitchTarget {
@@ -263,8 +264,13 @@ export async function prepareEngineSwitch(
   sessionId: string,
   target: EngineSwitchTarget,
   pending: SessionPendingRuntime,
-  admit: () => void,
+  admitTurn: () => void,
 ): Promise<PreparedEngineSwitch> {
+  const admit = () => {
+    assertSessionDrive(sessionId);
+    admitTurn();
+  };
+  assertSessionDrive(sessionId);
   const unavailable = unavailableHarnessReason(
     target.harness,
     target.model.provider,
@@ -298,6 +304,13 @@ export async function prepareEngineSwitch(
     active = sessionStore.activeBinding(sessionId);
     if (!row || !active)
       throw new Error("Session does not exist or was deleted.");
+    const sourceHarness = active.harness;
+    if (!isHarness(sourceHarness))
+      throw new Error(
+        unavailableHarnessReason(sourceHarness) ??
+          "The saved engine cannot run.",
+      );
+    assertSessionDrive(sessionId);
     if (
       active.harness === target.harness &&
       !changesAccountKind(active, target)
@@ -308,7 +321,7 @@ export async function prepareEngineSwitch(
     const plan = await planResume(row, target);
     transfer = plan.transfer;
     admit();
-    await release(active.harness, sessionId, admit);
+    await release(sourceHarness, sessionId, admit);
     admit();
     // The target writes as the binding the commit starts: until then its
     // writes are foreign, and the binding it leaves stays as it is.
@@ -353,7 +366,13 @@ export async function prepareEngineSwitch(
       throw new Error("The engine switch lost its fence.");
     if (!sessionStore.get(sessionId))
       throw new Error("The session was deleted while it switched.");
-    if (sessionStore.activeBinding(sessionId)?.seq !== source.seq)
+    assertSessionDrive(sessionId);
+    const current = sessionStore.activeBinding(sessionId);
+    if (
+      current?.seq !== source.seq ||
+      current.harness !== source.harness ||
+      !isHarness(source.harness)
+    )
       throw new Error("The session's engine changed while it switched.");
     if (residentOn(target.harness, sessionId) !== driver)
       throw new Error("The new engine let the session go while it switched.");

@@ -21,7 +21,12 @@ import type {
   SpeechSynthesisStatus,
 } from "./speechSynthesis.ts";
 export * from "./speechSynthesis.ts";
-import { CLAUDE_SDK_PROVIDER, type Harness } from "./harnesses.ts";
+import {
+  CLAUDE_SDK_PROVIDER,
+  isHarness,
+  type Harness,
+  type SavedHarness,
+} from "./harnesses.ts";
 import type { OpenAiCompatibleThinkingFormat } from "./openAiCompatibleValidation.ts";
 import type {
   SessionCompactionWindow,
@@ -2161,8 +2166,9 @@ export interface SlashCommandInfo {
 export function slashCommandApplies(
   cmd: SlashCommandInfo,
   agentType: AgentType | undefined,
-  harness: Harness | undefined,
+  harness: SavedHarness | undefined,
 ): boolean {
+  if (harness !== undefined && !isHarness(harness)) return false;
   if (agentType && !cmd.agentTypes.includes(agentType)) return false;
   if (harness && cmd.harnesses && !cmd.harnesses.includes(harness))
     return false;
@@ -2353,8 +2359,8 @@ export interface SessionListItem {
    * infer scope from anything else on the row.
    */
   scope?: SessionScope;
-  /** Which engine runs this session (pi / claude-sdk). */
-  harness: Harness;
+  /** Which engine owns the saved session, whether or not it can run. */
+  harness: SavedHarness;
   /** Which persona/toolset this session emulates, independent of harness. */
   agentType: AgentType;
   title: string;
@@ -5460,8 +5466,8 @@ export interface BackgroundHandlingRef {
 export interface SessionState {
   sessionId: string;
   sessionFile?: string;
-  /** Which engine runs this session (pi / claude-sdk). */
-  harness: Harness;
+  /** Which engine owns the saved session, whether or not it can run. */
+  harness: SavedHarness;
   /** Which persona/toolset this session emulates, independent of harness. */
   agentType: AgentType;
   /** If this session was forked, the source session/message for UI back-links. */

@@ -10,7 +10,7 @@
  * before any reply carries it again.
  */
 import { statSync } from "node:fs";
-import { ACCOUNT_KINDS, type Harness } from "@assistant/shared";
+import { ACCOUNT_KINDS, type SavedHarness } from "@assistant/shared";
 import { credentialProfileById } from "./credentialProfiles.ts";
 import type { SessionEngineBinding } from "./db/sessionEngineBinding.ts";
 import { sessionStore } from "./db/sessionStore.ts";
@@ -102,7 +102,7 @@ function resumedContextTokens(
 
 /** The engine a switch leaves or joins, as the handoff names and sizes it. */
 interface SwitchEnd {
-  harness?: Harness | undefined;
+  harness?: SavedHarness | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   credentialProfileId?: string | undefined;

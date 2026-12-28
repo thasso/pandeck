@@ -7,7 +7,14 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
-import type { AgentType, Harness } from "@assistant/shared";
+import {
+  isHarness,
+  savedHarnessDriveRefusal,
+  type AgentType,
+  type Harness,
+  type SavedHarness,
+} from "@assistant/shared";
+import { assertSessionDrive, sessionDriveRefusal } from "./sessionDrive.ts";
 import { claudeSdkStore } from "../claudeSdk/claudeSdkStore.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import { activeEngine } from "./activeEngine.ts";
@@ -141,9 +148,10 @@ const sessions: Record<Harness, HarnessSessions> = {
     // where the install has one, in the cwd of its own worktree check,
     // acquired in the continuation that compared it.
     open: async (id) =>
-      withCheckedCheckout(id, undefined, (checkout) =>
-        claudeSdkStore.acquire(id, {}, checkout),
-      ),
+      withCheckedCheckout(id, undefined, (checkout) => {
+        assertSessionDrive(id);
+        return claudeSdkStore.acquire(id, {}, checkout);
+      }),
     cwd: (id) => {
       const stat = statSync(join(CLAUDE_SDK_STORE_DIR, `${id}.json`), {
         throwIfNoEntry: false,
@@ -166,9 +174,11 @@ const sessions: Record<Harness, HarnessSessions> = {
       if (!claudeSdkStore.exists(id)) throw new Error("session not found.");
       const session =
         claudeSdkStore.get(id) ??
-        (await withCheckedCheckout(id, undefined, (checkout) =>
-          claudeSdkStore.acquire(id, {}, checkout),
-        ));
+        (await withCheckedCheckout(id, undefined, (checkout) => {
+          assertSessionDrive(id);
+          return claudeSdkStore.acquire(id, {}, checkout);
+        }));
+      assertSessionDrive(id);
       session.setTitle(title);
     },
     // Tombstones the id and deletes its record and native transcript.
@@ -220,12 +230,15 @@ function registrationRefusal(
   harness: Harness,
   forSwitch: boolean,
 ): Error | undefined {
-  if (residentElsewhere(id, harness)) return new SessionHeldElsewhereError(id);
-  if (sessionStore.getIncludingDeleted(id)?.deletedAt !== undefined)
+  const row = sessionStore.getIncludingDeleted(id);
+  if (row?.deletedAt !== undefined)
     return new Error(`Session ${id} was deleted; it cannot be opened.`);
+  const bound = row && activeEngine(row).harness;
+  const refusal = bound && savedHarnessDriveRefusal(bound);
+  if (refusal) return new Error(refusal);
+  if (residentElsewhere(id, harness)) return new SessionHeldElsewhereError(id);
   if (forSwitch) return undefined;
   if (isSwitchingEngines(id)) return engineSwitchRefusal(id);
-  const bound = boundEngine(id);
   return bound !== undefined && bound !== harness
     ? new SessionHeldElsewhereError(id)
     : undefined;
@@ -236,12 +249,12 @@ function registrationRefusal(
  * row (whose binding columns are that binding's projection); undefined without
  * a row.
  */
-function boundEngine(id: string): Harness | undefined {
+function boundEngine(id: string): SavedHarness | undefined {
   const row = sessionStore.get(id);
   return row ? activeEngine(row).harness : undefined;
 }
 
-function engineOf(id: string): Harness | undefined {
+function engineOf(id: string): SavedHarness | undefined {
   return (
     boundEngine(id) ??
     ROWLESS_ORDER.find((harness) => sessions[harness].storedWithoutRow(id))
@@ -305,10 +318,11 @@ export const harnessRegistry = {
     id: string,
     harness: Harness,
     { onDisk = true }: { onDisk?: boolean } = {},
-  ): Harness | undefined {
+  ): SavedHarness | undefined {
+    const bound = boundEngine(id);
+    if (bound && !isHarness(bound)) return bound;
     const resident = residentElsewhere(id, harness);
     if (resident) return resident;
-    const bound = boundEngine(id);
     if (bound) return bound !== harness ? bound : undefined;
     if (!onDisk) return undefined;
     // Without a row, the disk decides as `acquireById` would: Claude's record
@@ -346,15 +360,18 @@ export const harnessRegistry = {
     since: number,
   ): InterruptedTurnEvidence | undefined {
     const harness = boundEngine(id);
-    return harness ? sessions[harness].interruptedTurn(id, since) : undefined;
+    return harness && isHarness(harness)
+      ? sessions[harness].interruptedTurn(id, since)
+      : undefined;
   },
 
   /** Probe cwd before opening, so a singleton can retire an unusable session. */
   cwdForSession(id: string): string | undefined {
+    if (sessionDriveRefusal(id)) return undefined;
     const resident = residentInMemory(id);
     if (resident) return resident.commitWorkflowContext().cwd ?? CWD;
     const holder = engineOf(id);
-    return holder ? sessions[holder].cwd(id) : undefined;
+    return holder && isHarness(holder) ? sessions[holder].cwd(id) : undefined;
   },
 
   /**
@@ -371,6 +388,12 @@ export const harnessRegistry = {
   async acquireById(id: string): Promise<LiveSession | undefined> {
     // Busy, not absent: the caller tries again once the switch lifts its fence.
     if (isSwitchingEngines(id)) throw engineSwitchRefusal(id);
+    const record = sessionStore.getIncludingDeleted(id);
+    // A deleted session stays deleted; unavailable ownership also precedes residency.
+    if (record?.deletedAt !== undefined) return undefined;
+    const harness = record && activeEngine(record).harness;
+    if (harness && !isHarness(harness))
+      throw new Error(savedHarnessDriveRefusal(harness));
     // A fresh pi session may be resident before its first prompt creates a
     // transcript or metadata row, so a singleton or system session can be
     // viewed as soon as it is created.
@@ -378,17 +401,16 @@ export const harnessRegistry = {
       const resident = sessions[harness].getForDrive(id);
       if (resident) return resident;
     }
-    // A deleted session stays deleted: whatever an engine still has on disk
-    // for it is not a rowless session to recover.
-    if (sessionStore.getIncludingDeleted(id)?.deletedAt !== undefined)
-      return undefined;
-    const record = sessionStore.get(id);
-    if (record)
-      return sessions[activeEngine(record).harness].open(id, record.agentType);
-    const holder = ROWLESS_ORDER.find((harness) =>
-      sessions[harness].storedWithoutRow(id),
+    const holder =
+      harness ??
+      ROWLESS_ORDER.find((engine) => sessions[engine].storedWithoutRow(id));
+    if (!holder) return undefined;
+    const driver = await sessions[holder].open(
+      id,
+      record?.agentType ?? "developer",
     );
-    return holder ? sessions[holder].open(id, "developer") : undefined;
+    assertSessionDrive(id);
+    return driver;
   },
 
   /**
@@ -403,6 +425,7 @@ export const harnessRegistry = {
     if (!trimmed) throw new Error("Session title cannot be empty.");
     if (trimmed.length > 120)
       throw new Error("Session title must be 120 characters or fewer.");
+    assertSessionDrive(ref.id);
     await sessions[ref.harness].rename(ref, trimmed);
   },
 
@@ -419,6 +442,7 @@ export const harnessRegistry = {
   async remove(ref: SessionRef & { harness: Harness }): Promise<void> {
     // Read before the engine's removal: a tombstoned row keeps its bindings,
     // but nothing here should depend on that ordering.
+    assertSessionDrive(ref.id);
     const bound = sessionStore.bindings(ref.id);
     await sessions[ref.harness].remove(ref);
     // EVERY other engine, not only those a committed binding names: a switch
@@ -476,8 +500,8 @@ export const harnessRegistry = {
    * Why a session its engine has on disk cannot be opened, so a reader is told
    * instead of shown nothing. May throw while reading the record.
    */
-  unopenableReason(harness: Harness, id: string): string | undefined {
-    return sessions[harness].unopenable(id);
+  unopenableReason(harness: SavedHarness, id: string): string | undefined {
+    return isHarness(harness) ? sessions[harness].unopenable(id) : undefined;
   },
 
   /**
@@ -498,11 +522,14 @@ export const harnessRegistry = {
     entryId: string,
     imageIndex: number,
   ): Promise<{ data: Buffer; mimeType: string } | undefined> {
-    return piStore.resolvePiImage(agentType, sessionId, entryId, imageIndex);
+    return sessionDriveRefusal(sessionId)
+      ? Promise.resolve(undefined)
+      : piStore.resolvePiImage(agentType, sessionId, entryId, imageIndex);
   },
 
   /** The resident session that owns a browser runtime, as its listing shows it. */
   browserRuntimeOwner(sessionId: string): BrowserRuntimeOwner | undefined {
+    if (sessionDriveRefusal(sessionId)) return undefined;
     const session = residentInMemory(sessionId);
     if (!session) return undefined;
     const { sessionFile, sessionTitle } = session;

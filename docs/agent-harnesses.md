@@ -15,6 +15,9 @@ describes the architecture they produced, and "Status" records the steps.
   "Engine bindings"), projected onto the session row. A session starts on one
   harness; a runtime switch the user or a coordinator chooses (Task-1485) moves
   it to the other under a new binding.
+- **Saved harness** (`SavedHarness`): an explicitly recognized engine binding
+  identity. It includes Antigravity for app-log history. An unavailable saved
+  engine still owns its id, so execution cannot fall back to another engine.
 - **Registered harness** (`RegisteredHarness`): a known identity and its
   availability. Registration alone does not grant an engine binding, an account,
   or a model offer.
@@ -479,8 +482,10 @@ Four layers, each depending only on the ones below it:
 `REGISTERED_HARNESSES` in `app/shared/harnesses.ts` contains the executable
 `HARNESSES` table and the unavailable Antigravity registration. The executable
 entries declare capabilities, including their background-work backends and
-compaction window mapping (`compaction-window.md`). Only those entries can own
-session bindings. Claude declares the creation default `claude-sdk/sonnet`;
+compaction window mapping (`compaction-window.md`). Only those entries can
+execute or be chosen by writers. Read contracts also recognize a saved
+Antigravity binding. No ordinary writer, SQL migration or activation ships with
+that read support. Claude declares the creation default `claude-sdk/sonnet`;
 otherwise admission uses `DEFAULT_HELPER_MODEL` when no model was selected.
 
 `harnessForModelProvider` looks up exact fixed picker providers, including the

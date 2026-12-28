@@ -18,6 +18,8 @@
  */
 import {
   HARNESSES,
+  isHarness,
+  savedHarnessDriveRefusal,
   compactionWindowRange,
   compactionWindowUserRefusal,
   spawnCompactionWindow,
@@ -103,7 +105,9 @@ async function setNow(
     );
   const meta = sessionStore.get(sessionId);
   if (!meta) return refused("The session was not found.");
-  const capability = HARNESSES[activeEngine(meta).harness].compactionWindow;
+  const { harness } = activeEngine(meta);
+  if (!isHarness(harness)) return refused(savedHarnessDriveRefusal(harness)!);
+  const capability = HARNESSES[harness].compactionWindow;
   if (!capability)
     return refused("This session's harness has no compaction window.");
   const live = residentLive(sessionId);

@@ -1133,7 +1133,10 @@ or `oauth` setting and ends the turn (`app/server/src/settingsInput.ts`,
 
 The card has no grant key, so "approve for session" never covers it. Asking
 again for the same setting supersedes the earlier card. Claude and OpenAI
-accounts sign in through the same card in `signIn` mode (see Accounts).
+accounts sign in through the same card in `signIn` mode (see Accounts). An
+automatically approved Connect or Sign in card still settles if its original
+session cannot run. Its hidden outcome waits in that session's durable handoff
+queue, without waking the engine, spending a delivery attempt or clearing Stop.
 
 ## Accounts
 

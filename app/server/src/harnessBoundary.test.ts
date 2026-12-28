@@ -109,7 +109,7 @@ const HARNESS_LITERAL_EXCEPTIONS: Record<string, number> = {
   "promptInventory.ts": 4,
   "sessionAudit.ts": 4,
   "sessionAuditSources.ts": 1,
-  "taskOverhead.ts": 4,
+  "taskOverhead.ts": 3,
 };
 
 /**

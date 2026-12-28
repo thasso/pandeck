@@ -5,7 +5,13 @@
  * The caller keeps what is not the engine's: resolving the session, the
  * persona guard, the view and what the client is told.
  */
-import type { AgentType, Harness } from "@assistant/shared";
+import {
+  isHarness,
+  savedHarnessDriveRefusal,
+  type AgentType,
+  type Harness,
+} from "@assistant/shared";
+import { assertSessionDrive, sessionDriveRefusal } from "./sessionDrive.ts";
 import { claudeSdkStore } from "../claudeSdk/claudeSdkStore.ts";
 import { claudeTranscriptHolder } from "../claudeSdk/profileSessionStore.ts";
 import type { SessionEngineBinding } from "../db/sessionEngineBinding.ts";
@@ -69,13 +75,16 @@ export function prepareFork(
   harness: Harness,
   request: ForkRequest,
 ): PreparedFork {
+  const refusal = sessionDriveRefusal(request.id);
+  if (refusal) return { refusal };
   const owner = owningBinding(request);
-  const prepared = owner
-    ? engines[owner.binding.harness]({ ...request, ...owner })
-    : engines[harness](request);
+  const engine = owner?.binding.harness ?? harness;
+  if (!isHarness(engine)) return { refusal: savedHarnessDriveRefusal(engine)! };
+  const prepared = engines[engine](owner ? { ...request, ...owner } : request);
   if ("refusal" in prepared) return prepared;
   return {
     fork: async () => {
+      assertSessionDrive(request.id);
       // Capture, admit and hold without yielding to removal. Main still links
       // but is never held; a checkout that is already removed does neither.
       const edge = worktreeIdForSession(request.id);

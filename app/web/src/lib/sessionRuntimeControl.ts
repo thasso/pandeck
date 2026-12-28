@@ -9,12 +9,14 @@ import {
   accountKindForModelProvider,
   accountServesModel,
   harnessForModelProvider,
+  isHarness,
   isSubscriptionAccountKind,
   unavailableHarnessReason,
   type CredentialProfileProvider,
   type CredentialProfileSummary,
   type Harness,
   type ModelOption,
+  type SavedHarness,
   type SessionAccountMoveTarget,
   type SessionPendingRuntime,
   type SessionRuntimeChange,
@@ -50,7 +52,7 @@ export function crossesEngines(
 export function sessionRuntimeControl(input: {
   sessionId: string | undefined;
   started: boolean;
-  harness: Harness;
+  harness: SavedHarness;
   model: { provider: string; id: string; name?: string } | undefined;
   thinkingLevel: ThinkingLevel | undefined;
   pending: SessionPendingRuntime | undefined;
@@ -72,7 +74,7 @@ export function sessionRuntimeControl(input: {
   };
 }): SessionRuntimeControl | undefined {
   const { sessionId, harness, account, actions } = input;
-  if (!sessionId || !input.started) return undefined;
+  if (!sessionId || !input.started || !isHarness(harness)) return undefined;
   // This engine's models first, then the ones a switch moves to.
   const models = input.models
     .filter((model) => !unavailableHarnessReason(undefined, model.provider))

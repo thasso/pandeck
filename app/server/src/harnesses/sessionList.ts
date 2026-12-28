@@ -4,6 +4,7 @@
  * SDK's in-process sessions join as a live source of their own. The hub owns
  * when the list is rebuilt and who hears it; this owns what it holds.
  */
+import { isHarness } from "@assistant/shared";
 import { claudeSdkStore } from "../claudeSdk/claudeSdkStore.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import { pendingApprovalSessionIds } from "../pendingApprovals.ts";
@@ -48,6 +49,10 @@ export function mergedSessionList(
   for (const sdk of sdkSessions) {
     const sdkKey = sdk.id;
     if (!sdkAllowed(sdkKey)) continue;
+    const idx = byId.get(sdkKey);
+    const stored = idx === undefined ? undefined : merged[idx];
+    // The projected binding is authoritative over a resident list item.
+    if (stored && !isHarness(stored.harness)) continue;
     const item = sdk.listItem(
       sessionStore.getReadAt(sdkKey),
       approvals,
@@ -61,7 +66,6 @@ export function mergedSessionList(
       sessionRuntime.isRunning(sdkKey) || Boolean(item.isStreaming);
     if (sessionStore.isArchived(sdkKey)) item.archived = true;
     if (item.archived && !opts.includeArchived) continue;
-    const idx = byId.get(item.id);
     if (idx === undefined) {
       byId.set(item.id, merged.length);
       merged.push(item);

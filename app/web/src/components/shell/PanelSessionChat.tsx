@@ -193,7 +193,8 @@ export function PanelSessionChat({
 
   const started = state.messages.some((message) => message.role === "user");
   const account = credentialProfiles.find(
-    (profile) => profile.id === sessionRow?.credentialProfileId,
+    (profile) =>
+      !chat.driveRefusal && profile.id === sessionRow?.credentialProfileId,
   );
   // The bound account's models, once its list is known; none listed reads as
   // unknown, so the server's refusal stays the only gate then.

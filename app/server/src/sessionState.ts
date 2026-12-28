@@ -1,6 +1,7 @@
 /** App-owned SessionState projection from identity and native facts. */
 import {
   HARNESSES,
+  isHarness,
   isCodingAgentType,
   sessionCompactionWindowState,
   type SessionState,
@@ -145,27 +146,32 @@ export function buildSessionState(
     () => findOriginTask(sessionId),
     undefined,
   );
-  const toolExposureValue = toolExposureFor(sessionId, facts);
+  const harness = facts.harness;
+  const executable = isHarness(harness);
+  const toolExposureValue = executable
+    ? toolExposureFor(sessionId, facts)
+    : undefined;
   const coding = isCodingAgentType(facts.kind);
   // A view can outlive a stored-window change. Never use its captured setting.
   const stored = sessionStore.getIncludingDeleted(sessionId);
   const visibleStored = stored?.deletedAt === undefined ? stored : undefined;
   const window = facts.live?.compactionWindow;
-  const compactionWindowValue = facts.live
-    ? sessionCompactionWindowState(HARNESSES[facts.harness].compactionWindow, {
-        stored: stored?.compactionWindow,
-        note: stored?.compactionWindowNote,
-        ...window,
-      })
-    : visibleStored
-      ? storedCompactionWindowState(visibleStored)
-      : undefined;
+  const compactionWindowValue =
+    executable && facts.live
+      ? sessionCompactionWindowState(HARNESSES[harness].compactionWindow, {
+          stored: stored?.compactionWindow,
+          note: stored?.compactionWindowNote,
+          ...window,
+        })
+      : visibleStored
+        ? storedCompactionWindowState(visibleStored)
+        : undefined;
   return {
     sessionId,
     ...(facts.sessionFile !== undefined
       ? { sessionFile: facts.sessionFile }
       : {}),
-    harness: facts.harness,
+    harness,
     agentType: facts.agentType,
     ...(facts.forkOrigin !== undefined ? { forkOrigin: facts.forkOrigin } : {}),
     ...(facts.model !== undefined ? { model: facts.model } : {}),
@@ -219,7 +225,8 @@ export function buildSessionState(
       : {}),
     ...(agentValue !== undefined ? { agent: agentValue } : {}),
     ...(coding ? { artifacts: listSessionArtifacts(sessionId) } : {}),
-    ...(facts.kind === "workshop" &&
+    ...(executable &&
+    facts.kind === "workshop" &&
     pendingPostReloadContinuationValue !== undefined
       ? { pendingPostReloadContinuation: pendingPostReloadContinuationValue }
       : {}),

@@ -12,16 +12,30 @@ import {
   accountServesModel,
   harnessForModelProvider,
   isHarness,
+  savedHarnessDriveRefusal,
   type AgentType,
   type CredentialProfileProvider,
   type Harness,
   type ModelOption,
+  type SavedHarness,
 } from "@assistant/shared";
 
 /** The subset of a session needed to derive its UI capabilities. */
 interface SessionCaps {
-  harness?: Harness;
+  harness?: SavedHarness;
   agentType?: AgentType;
+}
+
+/** An unavailable saved owner is not a new-session draft. */
+export function chatDriveRefusal(
+  ...sources: ({ harness?: SavedHarness | undefined } | null | undefined)[]
+): string | undefined {
+  for (const source of sources) {
+    if (source?.harness === undefined) continue;
+    const reason = savedHarnessDriveRefusal(source.harness);
+    if (reason) return reason;
+  }
+  return undefined;
 }
 
 /**
@@ -31,7 +45,11 @@ interface SessionCaps {
  * is not an interactive planning surface.
  */
 export function hasModeAxis(s: SessionCaps): boolean {
-  return Boolean(s.agentType && s.agentType !== "workflow-coordinator");
+  return Boolean(
+    !chatDriveRefusal(s) &&
+    s.agentType &&
+    s.agentType !== "workflow-coordinator",
+  );
 }
 
 /**
@@ -48,7 +66,7 @@ export function hasModeAxis(s: SessionCaps): boolean {
  */
 export function startedModelDisabled(
   session: {
-    harness: Harness | undefined;
+    harness: SavedHarness | undefined;
     started: boolean;
     /** The bound account, when known. */
     account: { id: string; provider: CredentialProfileProvider } | undefined;
@@ -58,7 +76,7 @@ export function startedModelDisabled(
   model: Pick<ModelOption, "provider" | "id">,
 ): boolean {
   const harness = harnessForModelProvider(model.provider);
-  if (!isHarness(harness)) return true;
+  if (!isHarness(harness) || chatDriveRefusal(session)) return true;
   if (!session.started) return false;
   if (session.harness !== harness) return true;
   switch (session.harness) {

@@ -247,6 +247,37 @@ for (const bound of ["openai-compatible-0123456789ab", "default"]) {
   });
 }
 
+it("retains the transcript without mounting the composer for a saved-only engine", async () => {
+  const state = fixtureState();
+  state.session = {
+    ...SESSION,
+    harness: "antigravity",
+    pendingRuntime: {
+      model: { provider: "claude-sdk", id: "sonnet" },
+      thinkingLevel: "off",
+      account: { kind: "automatic" },
+      setBy: "user",
+    },
+  };
+  await render(true, state, true);
+  expect(container.querySelector("[data-testid=transcript]")).not.toBeNull();
+  expect(container.textContent).toContain(
+    "Antigravity is not available in Pandeck yet.",
+  );
+  expect(seen.composer).toBeNull();
+  expect(seen.transcript).not.toBeNull();
+  expect(seen.transcript?.onForkMessage).toBeUndefined();
+  await act(async () =>
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    ),
+  );
+  expect(actions.prompt).not.toHaveBeenCalled();
+  expect(actions.createDraftSession).not.toHaveBeenCalled();
+  await render(true, fixtureState(), true);
+  expect(seen.composer).not.toBeNull();
+});
+
 it("lays the transcript in a flex column, the contract of its scroller", async () => {
   await render();
   const transcript = container.querySelector("[data-testid=transcript]");

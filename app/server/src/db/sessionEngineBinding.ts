@@ -11,7 +11,13 @@
  * (`docs/session-runtime-switching.md` "Engine bindings"). Nothing else writes
  * this table, except {@link stampBindingRun} naming the run that began it.
  */
-import type { Harness } from "@assistant/shared";
+import {
+  isHarness,
+  isSavedHarness,
+  savedHarnessDriveRefusal,
+  type Harness,
+  type SavedHarness,
+} from "@assistant/shared";
 import { getDb } from "./index.ts";
 
 /** One engine binding of a session. */
@@ -19,7 +25,7 @@ export interface SessionEngineBinding {
   sessionId: string;
   /** 1 for the session's first binding; each later one is the next integer. */
   seq: number;
-  harness: Harness;
+  harness: SavedHarness;
   credentialProfileId?: string;
   /** Model provider as the row stores it (`claude` for a Claude session). */
   provider?: string;
@@ -132,7 +138,7 @@ export interface ActiveBindingFields {
 interface DbBindingRow {
   session_id: string;
   seq: number;
-  harness: Harness;
+  harness: string;
   credential_profile_id: string | null;
   provider: string | null;
   model: string | null;
@@ -153,6 +159,8 @@ function withUsageBase(usageBase: UsageCounters | undefined): {
 }
 
 function fromRow(row: DbBindingRow): SessionEngineBinding {
+  if (!isSavedHarness(row.harness))
+    throw new Error("Unrecognized saved engine binding.");
   return {
     sessionId: row.session_id,
     seq: row.seq,
@@ -299,6 +307,9 @@ export function startNextBinding(
   usageBase: UsageCounters | null,
   at: number,
 ): void {
+  const active = activeBinding(sessionId);
+  if (active && !isHarness(active.harness))
+    throw new Error(savedHarnessDriveRefusal(active.harness));
   const db = getDb();
   const ended = db
     .prepare(

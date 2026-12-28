@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
 
 const { DATA_DIR } = await import("./config.ts");
@@ -205,6 +206,50 @@ function claudeCall(requestId: string, toolName: string): string {
     },
   });
 }
+
+test("offline overhead never counts an unavailable binding as Claude", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "saved-engine-overhead-"));
+  try {
+    const db = new DatabaseSync(join(dataDir, "app.sqlite3"));
+    try {
+      db.exec(`
+        CREATE TABLE session_index (id, harness, agent_type, created_at_ms,
+          provider_session_id, deleted_at_ms);
+        CREATE TABLE links (from_type, from_id, relation, to_type, to_id);
+        CREATE TABLE tasks (created_by, created_at_ms, completed_at_ms,
+          deleted_at_ms, status_suggestion_at_ms, status_suggestion_to, status);
+        CREATE TABLE task_comments (author_kind, task_id, author_session_id);
+        CREATE TABLE task_status_events (actor_kind, from_status, to_status, at_ms);
+        INSERT INTO session_index VALUES ('saved-id', 'antigravity', 'developer', ${BEFORE_MS}, 'colliding-provider', NULL);
+      `);
+    } finally {
+      db.close();
+    }
+    const dir = join(
+      dataDir,
+      "credential-profiles",
+      "synthetic",
+      "claude",
+      "projects",
+      "workspace",
+    );
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "colliding-provider.jsonl"),
+      `${claudeCall("call", "mcp__pa__task_read")}\n`,
+    );
+    const report = measureTaskOverhead({
+      dataDir,
+      beforeEndMs: BEFORE_MS + 1,
+      afterStartMs: AFTER_MS,
+    });
+    assert.deepEqual(report.sessions, []);
+    assert.equal(report.coverage.claudeWithTranscript, 0);
+    assert.equal(report.coverage.claudeUnreadable, 0);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 test("Claude CLI transcripts are read from every account under the data dir, never from HOME", () => {
   const stamp = Date.now();

@@ -45,6 +45,10 @@ import {
   type HumanResumeToken,
 } from "./automaticTurnHold.ts";
 import { errorText } from "./errors.ts";
+import {
+  assertSessionDrive,
+  sessionDriveRefusal,
+} from "./harnesses/sessionDrive.ts";
 import { wakeSessionDelivery } from "./deliveryWake.ts";
 import {
   agentHandoffStore,
@@ -201,6 +205,7 @@ function removeRow(id: number): boolean {
 export async function deliverAgentHandoff(
   input: AgentHandoffInput,
 ): Promise<AgentHandoffOutcome> {
+  assertSessionDrive(input.sessionId);
   const { driver } = input;
   // A running session behind a provider that cannot steer has nothing to try:
   // the attempt would append nothing and throw, so it goes straight to the
@@ -242,6 +247,7 @@ export async function deliverAgentHandoff(
       if (appended || !(err instanceof SessionBusyError)) throw err;
     }
   }
+  assertSessionDrive(input.sessionId);
   queueHandoff(input);
   return "queued";
 }
@@ -287,6 +293,7 @@ export function drainAgentHandoffs(
   sessionId: string,
   admission?: { driver: RuntimePromptDriver; shouldStart(): boolean },
 ): Promise<void> {
+  if (sessionDriveRefusal(sessionId)) return Promise.resolve();
   // Delete-only recovery owns no admission. It must work even when no prompt
   // debt remains for the scheduler to offer, or a Stop holds automatic turns.
   if (!clearDeliveredRows(sessionId)) return Promise.resolve();
@@ -303,7 +310,7 @@ async function drainSessionOnce(
 ): Promise<void> {
   const { driver, shouldStart } = admission;
   for (;;) {
-    if (!shouldStart()) return;
+    if (sessionDriveRefusal(sessionId) || !shouldStart()) return;
     if (!clearDeliveredRows(sessionId)) return;
     const row = agentHandoffStore.next(sessionId);
     if (!row) return;
@@ -317,6 +324,7 @@ export function agentHandoffUnavailable(sessionId: string): void {
   // This is failure accounting, not admission of a new delivery.
   if (
     deliveryStopped ||
+    sessionDriveRefusal(sessionId) ||
     !clearDeliveredRows(sessionId) ||
     automaticTurnsHeld(sessionId)
   )

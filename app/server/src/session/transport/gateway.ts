@@ -44,6 +44,7 @@ import {
   timelineRangeIsRenderable,
   timelineWindowStart,
   type ClientRuntimeEvent,
+  type ClientTimelineEntry,
 } from "@assistant/shared/runtime";
 import {
   toolCardReadsInput,
@@ -73,6 +74,8 @@ export interface RuntimeTransportDeps {
   buildContextInfo: () => ContextInfo;
   /** Browser-persisted timeline RANGE offered for a tail-only snapshot. */
   timelineCache?: TimelineCacheDescriptor;
+  /** Inspect a saved log without inheriting the activity of a stale live adapter. */
+  historyOnly?: boolean;
 }
 
 /** A frame waiting in the batch window, with the key later frames merge into. */
@@ -152,6 +155,15 @@ function jsonLength(value: unknown): number {
   }
 }
 
+/** Preserve entry indexes and anchors, but don't send the body of a hidden prompt. */
+export function historyOnlyEntry(
+  entry: ClientTimelineEntry,
+): ClientTimelineEntry {
+  return entry.type === "message" && entry.role === "user" && entry.hidden
+    ? { ...entry, content: [] }
+    : entry;
+}
+
 export class RuntimeTransport {
   private unsubscribe: (() => void) | undefined;
   private queue: QueuedFrame[] = [];
@@ -177,8 +189,12 @@ export class RuntimeTransport {
   /** Subscribe THEN snapshot (race-safe), and send the atomic native snapshot. */
   attach(): void {
     // Subscribe first so no event fires in the gap before the snapshot.
-    this.unsubscribe = this.session.subscribe((event) => this.relay(event));
+    const historyOnly = this.deps.historyOnly;
+    if (!historyOnly)
+      this.unsubscribe = this.session.subscribe((event) => this.relay(event));
     const snap = this.session.getSnapshot();
+    const timelineForViewer = (entries: ClientTimelineEntry[]) =>
+      historyOnly ? entries.map(historyOnlyEntry) : entries;
     // The chat-load payload is lazily projected once, then sent either as the
     // append-only tail after a browser-persisted range, or — with no usable
     // anchor — as a WINDOW of the most recent entries. A long session is
@@ -204,7 +220,7 @@ export class RuntimeTransport {
     // before a delta can answer it). Everything earlier is present, counted and
     // summed, but carries no blocks — see `SessionLog.clientTimelineForSnapshot`.
     let projected = this.session.clientTimelineForSnapshot(offer?.startIndex);
-    let fullTimeline = projected.timeline;
+    let fullTimeline = timelineForViewer(projected.timeline);
     // A MATCHING range is not enough either: the renderability floor applies to
     // an accepted anchor exactly as it does to the budget walk (Task 450). A
     // browser that cached an unrenderable range — all orphan tool results, e.g.
@@ -239,7 +255,7 @@ export class RuntimeTransport {
       !timelineRangeIsRenderable(fullTimeline, renderStart, fullTimeline.length)
     ) {
       projected = this.session.clientTimelineForSnapshot(0);
-      fullTimeline = projected.timeline;
+      fullTimeline = timelineForViewer(projected.timeline);
       renderStart = base ? base.startIndex : timelineWindowStart(fullTimeline);
     }
     const sendStart = base ? base.startIndex + base.entryCount : renderStart;
@@ -251,7 +267,7 @@ export class RuntimeTransport {
       state: this.buildMetadataState(),
       snapshot: {
         sessionId: this.sessionId,
-        runState: snap.runState,
+        runState: historyOnly ? "idle" : snap.runState,
         timeline: fullTimeline.slice(sendStart),
         timelineStart: sendStart,
         totalEntryCount: fullTimeline.length,
@@ -265,8 +281,10 @@ export class RuntimeTransport {
             ? base
             : describeTimelineRange(fullTimeline, renderStart),
         ...(seed ? { turnStatsSeed: seed } : {}),
-        streaming: snap.streaming.map((stream) => this.projectStream(stream)),
-        ...(snap.progress ? { progress: snap.progress } : {}),
+        streaming: historyOnly
+          ? []
+          : snap.streaming.map((stream) => this.projectStream(stream)),
+        ...(!historyOnly && snap.progress ? { progress: snap.progress } : {}),
       },
       contextInfo: this.deps.buildContextInfo(),
     });
@@ -288,6 +306,7 @@ export class RuntimeTransport {
    * (a stream that already became durable, a foreign session's id) is ignored.
    */
   setLiveBodySubscriptions(keys: readonly LiveBodyKey[]): void {
+    if (this.deps.historyOnly) return;
     // Anything queued was projected under the OLD demand; it goes first so the
     // snapshot below is what the viewer applies last.
     this.flush();

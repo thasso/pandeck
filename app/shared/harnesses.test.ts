@@ -12,7 +12,10 @@ import {
   harnessForModelProvider,
   harnessSupportsBackgroundWorkBackend,
   isHarness,
+  isSavedHarness,
+  modelCompactionWindowRange,
   registeredHarness,
+  savedHarnessDriveRefusal,
   unavailableHarnessReason,
   type Harness,
 } from "./harnesses.ts";
@@ -55,6 +58,32 @@ test("exactly two executable harnesses and one unavailable registration", () => 
   expect(unavailableHarnessReason("antigravity", CLAUDE_SDK_PROVIDER)).toBe(
     "Antigravity is not available in Pandeck yet.",
   );
+});
+
+test("saved binding identity never uses the model-provider fallback", () => {
+  for (const id of HARNESS_IDS) {
+    expect(isSavedHarness(id)).toBe(true);
+    expect(savedHarnessDriveRefusal(id)).toBeUndefined();
+  }
+  expect(isSavedHarness("antigravity")).toBe(true);
+  expect(savedHarnessDriveRefusal("antigravity")).toBe(
+    "Antigravity is not available in Pandeck yet.",
+  );
+  expect(modelCompactionWindowRange({ provider: "antigravity" })).toEqual({
+    unavailable: savedHarnessDriveRefusal("antigravity"),
+  });
+  expect(registeredHarness("antigravity")).not.toHaveProperty("defaultModel");
+  for (const other of [
+    null,
+    "claude",
+    "google-antigravity",
+    "Antigravity",
+    "__proto__",
+    "constructor",
+    "toString",
+    "openai-compatible-0123456789ab",
+  ])
+    expect(isSavedHarness(other)).toBe(false);
 });
 
 test("Claude owns its picker provider; unreserved upstream providers belong to pi", () => {

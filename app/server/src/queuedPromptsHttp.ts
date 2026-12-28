@@ -14,6 +14,7 @@ import type {
 } from "@assistant/shared";
 import { sessionStore } from "./db/sessionStore.ts";
 import { errorText } from "./errors.ts";
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import {
   readJsonBody,
   sendJson as json,
@@ -77,6 +78,11 @@ export async function handleQueuedPromptsApi(
     json(req, res, headers, 404, {
       error: "That session cannot take queued messages.",
     });
+    return;
+  }
+  const refusal = sessionDriveRefusal(sessionId);
+  if (refusal) {
+    json(req, res, headers, 409, { error: refusal });
     return;
   }
   try {

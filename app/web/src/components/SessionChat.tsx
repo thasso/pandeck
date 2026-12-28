@@ -138,7 +138,14 @@ export function SessionChat({
     onScheduleChangeCardShown(true);
     return () => onScheduleChangeCardShown(false);
   }, [scheduleCardShown, onScheduleChangeCardShown]);
-  const composerEl = !showComposer ? null : (
+  const composerEl = !showComposer ? null : chat.driveRefusal ? (
+    <div
+      role="status"
+      className="mx-auto w-full max-w-3xl px-4 py-2 text-sm text-muted-foreground"
+    >
+      {chat.driveRefusal}
+    </div>
+  ) : (
     <>
       {chat.worktreeMissing ? (
         <SessionWorktreeMissingBanner
@@ -178,7 +185,7 @@ export function SessionChat({
   // Only a chat that can send for its session can create its Watch; a
   // read-only preview neither offers nor opens one.
   const watchReply =
-    showComposer && chat.watchReply ? (
+    showComposer && !chat.driveRefusal && chat.watchReply ? (
       <WatchReplyDialog {...chat.watchReply} />
     ) : null;
   const transcriptProps = showComposer

@@ -50,6 +50,7 @@ import { commentDocumentLabel } from "../lib/chatCommentPrompt.ts";
 import { createClientId } from "../lib/clientId.ts";
 import { dataOf } from "../lib/loadState.ts";
 import { failureOnViewedSession } from "../lib/messageAnnounce.ts";
+import { chatDriveRefusal } from "../lib/sessionCapabilities.ts";
 import { visibleSessionDraft } from "../lib/newSessionRuntime.ts";
 import { applyPeerPromptCardOverridesToMessages } from "../lib/peerPromptCardOverrides.ts";
 import {
@@ -330,6 +331,7 @@ export function useSessionChat({
   const { setMessageFocus, revealChatComment } = focus;
   const pinTranscriptToBottom = transcriptPin.pinToBottom;
   const sessionId = session?.sessionId;
+  const driveRefusal = chatDriveRefusal(session, sessionRow);
   // A Jira card's **Watch for replies** and a merge card's **Watch the
   // resulting build**: offered only by a user session's chat, for its own
   // cards, on this connection (`docs/watches.md`).
@@ -337,14 +339,14 @@ export function useSessionChat({
     useState<WatchShortcutSeed | null>(null);
   const watchReplies = useMemo<WatchRepliesOffer | undefined>(
     () =>
-      surface === "session" && sessionId
+      !driveRefusal && surface === "session" && sessionId
         ? {
             sessionId,
             open: setWatchReplySeed,
             openMergedBuild: setWatchReplySeed,
           }
         : undefined,
-    [surface, sessionId],
+    [driveRefusal, surface, sessionId],
   );
   const closeWatchReply = useCallback(() => setWatchReplySeed(null), []);
   // Switching away drops the open form: coming back never reopens it.
@@ -429,10 +431,10 @@ export function useSessionChat({
   );
   const forkMessage = useCallback(
     (entryId: string, position: "before" | "at") => {
-      if (!forkSourceSessionId) return;
+      if (driveRefusal || !forkSourceSessionId) return;
       onForkSession(forkSourceSessionId, entryId, position);
     },
-    [onForkSession, forkSourceSessionId],
+    [onForkSession, forkSourceSessionId, driveRefusal],
   );
 
   // Resend a prompt into the SAME session: it lands in the composer for the user
@@ -733,7 +735,8 @@ export function useSessionChat({
   );
   // The user's own queue (`promptQueue.ts`) belongs to an ordinary session on
   // screen; the permanent Assistant queues its intake on its own.
-  const queueSessionId = surface === "session" ? session?.sessionId : undefined;
+  const queueSessionId =
+    !driveRefusal && surface === "session" ? sessionId : undefined;
   const sendPromptQueue = actions.promptQueue;
   const removeHeldInput = actions.removeHeldInput;
   const shownPromptQueue = queueSessionId ? session?.promptQueue : undefined;
@@ -893,7 +896,7 @@ export function useSessionChat({
   const shownQueuedPeers = queueSessionId
     ? session?.queuedPeerPrompts
     : undefined;
-  const sessionCanSteer = Boolean(session?.canSteer);
+  const sessionCanSteer = !driveRefusal && Boolean(session?.canSteer);
   const shownBackgroundUpdates = session?.queuedBackgroundUpdates ?? 0;
   const shownUnhandledBackground = session?.unhandledBackgroundUpdates ?? 0;
   // The exact updates Recover and Dismiss act on: what the user was shown.
@@ -1134,14 +1137,14 @@ export function useSessionChat({
       value: skillEntries,
     };
 
-  const worktreeMissing = Boolean(session?.worktreeMissing);
+  const worktreeMissing = !driveRefusal && Boolean(session?.worktreeMissing);
   const sendToSession = useCallback(
     (text: string, attachments: PromptAttachment[] = []) => {
-      if (worktreeMissing) return;
+      if (worktreeMissing || driveRefusal) return;
       pinTranscriptToBottom();
       actions.prompt(text, attachments);
     },
-    [actions, pinTranscriptToBottom, worktreeMissing],
+    [actions, pinTranscriptToBottom, worktreeMissing, driveRefusal],
   );
   // `runtimeCommands` is rebuilt whenever App rebuilds the Runtime control:
   // another session's change, an account projection or an estimate refresh.
@@ -1151,6 +1154,7 @@ export function useSessionChat({
   runtimeCommandsRef.current = runtimeCommands;
   const runClientSlashCommand = useCallback(
     (name: string, rawArgs: string): string | null => {
+      if (driveRefusal) return driveRefusal;
       if (name === "review" && onReviewCommand) return onReviewCommand(rawArgs);
       if (isRuntimeCommand(name)) {
         const commands = runtimeCommandsRef.current;
@@ -1176,7 +1180,7 @@ export function useSessionChat({
       }
       return `/${name} is not available here.`;
     },
-    [actions, sessionId, onReviewCommand],
+    [actions, sessionId, onReviewCommand, driveRefusal],
   );
   const hasRuntimeCommands = runtimeCommands !== undefined;
   const offersAccount =
@@ -1260,7 +1264,13 @@ export function useSessionChat({
   function continueOfferOf() {
     const lastError = sessionRow?.lastError;
     const choices = lastError?.continueOn;
-    if (failureShownElsewhere || !sessionId || !lastError || !choices?.length)
+    if (
+      driveRefusal ||
+      failureShownElsewhere ||
+      !sessionId ||
+      !lastError ||
+      !choices?.length
+    )
       return null;
     const outcomeRevision = sessionRow?.outcomeAttention?.revision ?? 0;
     return {
@@ -1278,7 +1288,8 @@ export function useSessionChat({
 
   return {
     sessionId,
-    commentSelection: chatCommentSelection,
+    driveRefusal,
+    commentSelection: driveRefusal ? null : chatCommentSelection,
     queuePrompt,
     sessionCanSteer,
     worktreeMissing,
@@ -1293,7 +1304,7 @@ export function useSessionChat({
     continueOffer: continueOfferOf(),
     taskLiveSource: host.taskLiveSource,
     composer: {
-      onSend: onSend ?? sendToSession,
+      onSend: driveRefusal ? noop : (onSend ?? sendToSession),
       ...(queuePrompt ? { onQueue: queuePrompt } : {}),
       onAbort: abortRun,
       streaming,
@@ -1339,7 +1350,9 @@ export function useSessionChat({
       chatComments,
       commentDraft: chatCommentDraft,
       onCommentDraftChange: setChatCommentDraft,
-      onCommentSelectionChange: onChatCommentSelectionChange,
+      onCommentSelectionChange: driveRefusal
+        ? undefined
+        : onChatCommentSelectionChange,
       sessionStreaming: streaming,
       runProgress: state.runProgress,
       queuedPeerCount: session?.queuedPeerPrompts?.length ?? 0,
@@ -1350,14 +1363,22 @@ export function useSessionChat({
       sessions,
       view: host.view,
       models,
-      onAcceptCommitDryRun: actions.acceptCommitDryRun,
-      ...(canCreateDrafts
-        ? { onCreateDraftSession: actions.createDraftSession }
+      ...(!driveRefusal
+        ? {
+            onAcceptCommitDryRun: actions.acceptCommitDryRun,
+            onForkMessage: forkMessage,
+            onResendPrompt: resendPrompt,
+            onResolveApproval: actions.resolveApproval,
+            onChoosePullRequestTask: actions.choosePullRequestTask,
+            onPullRequestCardAction: runPullRequestCardAction,
+            onRespondToQuestion: respondToQuestion,
+            ...(canCreateDrafts
+              ? { onCreateDraftSession: actions.createDraftSession }
+              : {}),
+          }
         : {}),
       defaultModel: session?.model,
       defaultThinkingLevel: session?.thinkingLevel,
-      onForkMessage: forkMessage,
-      onResendPrompt: resendPrompt,
       onOpenSession,
       onOpenTask: host.onOpenTask,
       onOpenBackgroundWork: host.onOpenBackgroundWork,
@@ -1366,7 +1387,6 @@ export function useSessionChat({
       onOpenWorktree: host.onOpenWorktree,
       onApplyTaskStatusSuggestion: applyTaskStatusSuggestion,
       onWithdrawPeerRequest: withdrawPeerRequest,
-      onResolveApproval: actions.resolveApproval,
       approvalGrants,
       onRevokeApprovalGrant: actions.revokeApprovalGrant,
       accountModels: host.accountModels,
@@ -1374,11 +1394,8 @@ export function useSessionChat({
       onRetryAccountModels: host.onRetryAccountModels,
       agentLibrary: host.agentLibrary,
       projectNames: host.projectNames,
-      onChoosePullRequestTask: actions.choosePullRequestTask,
-      onPullRequestCardAction: runPullRequestCardAction,
       pendingQuestions: session?.pendingQuestions,
       answeredQuestions: session?.answeredQuestions,
-      onRespondToQuestion: respondToQuestion,
       onLoadTimelineBlock: actions.loadTimelineBlock,
       onLiveBodyDemand: actions.setLiveBodyDemand,
       hasOlderMessages,

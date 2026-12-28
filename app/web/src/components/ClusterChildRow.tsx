@@ -8,6 +8,7 @@ import {
 } from "../lib/sessionInbox.ts";
 import { relativeAge } from "../lib/relativeTime.ts";
 import type { RowDensity } from "../lib/rowDensity.ts";
+import { isHarness } from "@assistant/shared";
 import { SessionTitleRow } from "./SessionTitleRow.tsx";
 import { ListRow } from "./common/ListRow.tsx";
 import { identityLabel } from "./SessionRow.tsx";
@@ -144,7 +145,11 @@ function ClusterChildRowImpl({
         } else if (e.key.toLowerCase() === "e" && onArchive) {
           e.preventDefault();
           onArchive(session.id, !session.archived);
-        } else if ((e.key === "#" || e.key === "Delete") && onDelete) {
+        } else if (
+          (e.key === "#" || e.key === "Delete") &&
+          onDelete &&
+          isHarness(session.harness)
+        ) {
           e.preventDefault();
           onDelete(session.id);
         }

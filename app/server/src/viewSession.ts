@@ -26,10 +26,10 @@ import type {
   AgentType,
   ContextInfo,
   DisplayMessage,
-  Harness,
+  SavedHarness,
   SessionMode,
-  ThinkingLevel,
 } from "@assistant/shared";
+import { isHarness, isThinkingLevel } from "@assistant/shared";
 import { sessionStore, type SessionMeta } from "./db/sessionStore.ts";
 import type { HarnessDriver, SessionNativeFacts, Viewer } from "./harness.ts";
 import type {
@@ -39,6 +39,7 @@ import type {
 import { storedSessionModelOption } from "./harnesses/models.ts";
 import { activeEngine, activeNativeRef } from "./harnesses/activeEngine.ts";
 import { engineTranscript } from "./harnesses/storage.ts";
+import { sessionViewRefusal } from "./harnesses/availability.ts";
 import { DetachedSessionError } from "./session/adapters/detached.ts";
 import { sessionRuntime } from "./session/runtimeInstance.ts";
 import { buildSessionState } from "./sessionState.ts";
@@ -59,7 +60,7 @@ function kindOf(meta: SessionMeta): AgentType {
 export class ViewSession implements HarnessDriver {
   readonly live = false;
   readonly kind: AgentType;
-  readonly harness: Harness;
+  readonly harness: SavedHarness;
   readonly agentType: AgentType;
   readonly id: string;
   readonly key: string;
@@ -73,7 +74,7 @@ export class ViewSession implements HarnessDriver {
     this.sessionId = meta.id;
     this.harness = activeEngine(meta).harness;
     this.kind = kindOf(meta);
-    this.agentType = meta.agentType as AgentType;
+    this.agentType = meta.agentType;
     this.sessionFile = engineTranscript(activeNativeRef(meta));
   }
 
@@ -114,18 +115,21 @@ export class ViewSession implements HarnessDriver {
   }
 
   nativeFacts(): SessionNativeFacts {
+    const { harness } = activeEngine(this);
     return {
-      harness: this.harness,
+      harness,
       agentType: this.agentType,
       kind: this.kind,
       sessionFile: this.sessionFile,
       forkOrigin: this.meta.forkOrigin,
       model: storedSessionModelOption(
-        this.harness,
+        harness,
         this.meta.provider,
         this.meta.model,
       ),
-      thinkingLevel: (this.meta.thinkingLevel ?? "off") as ThinkingLevel,
+      thinkingLevel: isThinkingLevel(this.meta.thinkingLevel)
+        ? this.meta.thinkingLevel
+        : "off",
       mode: this.meta.mode,
     };
   }
@@ -175,7 +179,16 @@ export class ViewSession implements HarnessDriver {
  * metadata row names it. Callers that need to DRIVE the session must acquire
  * its harness instead (`hub.acquireById`).
  */
-export function viewSessionById(id: string): ViewSession | undefined {
-  const meta = sessionStore.get(id);
-  return meta ? new ViewSession(meta) : undefined;
+export function viewSessionById(
+  id: string,
+  meta = sessionStore.get(id),
+): ViewSession | undefined {
+  if (!meta || meta.deletedAt !== undefined) return undefined;
+  const { harness } = activeEngine(meta);
+  if (
+    !isHarness(harness) &&
+    sessionViewRefusal(harness, meta.agentType, meta.scope)
+  )
+    return undefined;
+  return new ViewSession(meta);
 }

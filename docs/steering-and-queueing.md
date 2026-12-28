@@ -155,6 +155,11 @@ comments to an existing session is the one caller
 
 ### Delivery scheduler
 
+A saved-only engine's binding blocks its pass before approvals, acquisition or
+lane claims, even if a driver is still resident. Recheck after awaits before
+admission or charging acquisition failures. Keep existing work queued; this
+refusal does not create a Stop hold or spend a delivery attempt.
+
 `deliveryScheduler.ts` owns one admission gate per session. Producers call
 `wake(sessionId)` without delivery content. Real idle transitions optionally
 carry `endedRunId`, captured before the runtime closes the run. Reservation

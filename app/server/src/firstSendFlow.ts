@@ -21,6 +21,7 @@ import {
   type WorktreeProvisionDisplay,
 } from "@assistant/shared";
 import { isAgentAvailable } from "./agents.ts";
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import { errorText } from "./errors.ts";
 import {
   firstSendEngine,
@@ -208,7 +209,9 @@ export async function runFirstSend(
 ): Promise<LiveSession | undefined> {
   // The engine the send asks for: a wire ref, not a stored session's.
   const harness = msg.harness;
-  const unavailable = unavailableHarnessReason(harness, msg.modelProvider);
+  const unavailable =
+    unavailableHarnessReason(harness, msg.modelProvider) ??
+    sessionDriveRefusal(msg.id);
   if (unavailable) {
     host.refuse({ message: unavailable, onSession: true });
     return undefined;
@@ -242,6 +245,11 @@ export async function runFirstSend(
   }
   const staged = await host.stagedWorktree(msg.worktreeId);
   if (staged === undefined) return undefined;
+  const refusal = sessionDriveRefusal(msg.id);
+  if (refusal) {
+    host.refuse({ message: refusal, onSession: true });
+    return undefined;
+  }
   // "+ New worktree": provision BEFORE creating the session, so the session is
   // born with the right cwd. A failure ends the send here — no session, no turn.
   const provisioned = staged ? null : await host.provisionWorktree(msg);
@@ -264,6 +272,11 @@ export async function runFirstSend(
     return undefined;
   }
   const { live, ref } = created;
+  const lateRefusal = sessionDriveRefusal(live.sessionId);
+  if (lateRefusal) {
+    host.refuse({ message: lateRefusal, onSession: true });
+    return undefined;
+  }
   host.created(live, provisioned?.provision);
   // The staged Task/Project/knowledge context: its links, and what the agent
   // sees of it.

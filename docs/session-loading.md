@@ -69,9 +69,29 @@ harness.**
   suspended on ANY await, including an already-settled one; a handler that
   checked, awaited and then re-read `this.runtimeView` applied the reader's
   model choice to the session they had moved to.
+- A question response leaves the question pending and sends one error to the
+  original session if the driver cannot reopen, the owner cannot run, or the
+  view changes during the open. It never submits or resumes in the next view.
 - Whoever opens the harness — a queued peer message, a workflow step, another
   browser — announces it through `subscribeHarnessOpened`, so every connection
   showing that session from storage upgrades too.
+
+A saved Antigravity session in user scope can be read under the usual persona
+and route gates. Its view remains detached: the app log supplies the transcript,
+and neither loading nor reattaching looks for a native file or profile. Its
+snapshot and history ranges omit hidden prompt bodies while retaining their
+entry positions. Both chats show the reason in place of the composer, including
+on mobile. Queues keep their existing work, but a view or wake cannot offer it
+to an engine.
+
+This also applies to `/assistant` when the bound Personal Assistant has a
+saved-only engine. Opening it uses that bound session's app log. An inaccessible
+binding shows no history and does not create a replacement. Engine acquisition
+refuses before probing the native directory or abandoning the binding. The
+Assistant's separate intake does not claim queued items on startup, wake or
+Resume while the binding cannot run. A Slack request can still enter durable
+intake without lifting a Stop. An explicit Personal Assistant settings change
+still rotates the singleton.
 
 `buildSessionState(sessionId, facts)` in `app/server/src/sessionState.ts` owns
 state assembly. It composes the existing per-domain projections, including

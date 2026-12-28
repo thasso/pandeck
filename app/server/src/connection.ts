@@ -12,7 +12,9 @@ import {
   parseSlashLine,
   isOrdinarilyCreatableAgentType,
   isClaudeSdkModel,
+  isHarness,
   HARNESSES,
+  type SavedHarness,
   SESSION_MODES,
   unavailableHarnessReason,
   type AgentType,
@@ -133,7 +135,14 @@ import {
 } from "./harness.ts";
 import { randomUUID } from "node:crypto";
 import { createSession } from "./harnesses/create.ts";
-import { existingSessionRefusal } from "./harnesses/availability.ts";
+import {
+  existingSessionRefusal,
+  sessionViewRefusal,
+} from "./harnesses/availability.ts";
+import {
+  assertSessionDrive,
+  sessionDriveRefusal,
+} from "./harnesses/sessionDrive.ts";
 import { prepareFork } from "./harnesses/fork.ts";
 import { setSessionCompactionWindow } from "./sessionCompactionWindow.ts";
 import { handoffEngine } from "./harnesses/handoffSession.ts";
@@ -157,6 +166,7 @@ import {
   attachRuntimeView as attachRuntimeViewToTransport,
   type RuntimeBackedView,
 } from "./session/attach.ts";
+import { historyOnlyEntry } from "./session/transport/gateway.ts";
 import {
   ensureRuntimeSessionWithRuntime as ensureRuntimeSession,
   promptRuntimeSession,
@@ -543,6 +553,13 @@ export function isRunStartingMessage(msg: ClientMessage): boolean {
  * attaches/detaches — the underlying agent run lives on in the hub, so no
  * in-flight work is lost.
  */
+interface SessionRef {
+  harness: SavedHarness;
+  kind: AgentType;
+  file?: string;
+  scope?: "user";
+}
+
 interface InitialSessionRoute {
   /** OUR session id from a deep link `/sessions/<id>`. */
   sessionId: string;
@@ -762,9 +779,7 @@ export class Connection implements Viewer {
       // persona availability). `guardSessionRef` also emits an error message, but
       // on the initial load we stay silent and simply fall through, so inline the
       // predicate instead.
-      const gated =
-        ref !== undefined &&
-        existingSessionRefusal(ref.harness, ref.kind) !== undefined;
+      const gated = ref !== undefined && this.viewRefusal(ref) !== undefined;
       if (!gated) {
         const view = hub.viewById(route.sessionId);
         // Deep-linked too: the read mark waits for the dwell (armed in `init`
@@ -864,13 +879,12 @@ export class Connection implements Viewer {
           : undefined;
         // A `/<skill>` invocation is checked before any effect: it is the typed
         // line itself, and it carries nothing else.
+        const viewedId = this.viewing?.sessionId;
         const skillRefusal = (message: string): void =>
           this.send({
             type: "error",
             message,
-            ...(this.viewing
-              ? { target: { type: "session", id: this.viewing.sessionId } }
-              : {}),
+            ...(viewedId ? { target: { type: "session", id: viewedId } } : {}),
             ...(msg.clientRequestId !== undefined
               ? { failedPromptClientRequestId: msg.clientRequestId }
               : {}),
@@ -895,7 +909,7 @@ export class Connection implements Viewer {
             );
           skillInvocation = { name: msg.skill, args: line.rawArgs };
         }
-        const viewedId = this.viewing?.sessionId;
+        if (viewedId && !this.guardSessionDrive(viewedId, skillRefusal)) return;
         // The Assistant queue checks the saved profile before acquiring a
         // driver. Queue intake must not open the viewed binding first.
         if (viewedId && isPermanentAssistantSession(viewedId)) {
@@ -928,8 +942,9 @@ export class Connection implements Viewer {
           );
           return;
         }
-        const driver = await this.ensureViewingDriver();
-        if (!driver) return;
+        const driver = await this.ensureViewingDriver(skillRefusal);
+        if (!driver || !this.guardSessionDrive(driver.sessionId, skillRefusal))
+          return;
         // A session whose worktree is gone would run in the app CWD — the wrong
         // repository. Refuse before anything is linked, attached or appended.
         if (!this.guardMissingWorktree(driver.sessionId)) return;
@@ -947,6 +962,7 @@ export class Connection implements Viewer {
           agentType: driver.agentType,
           sessionId: driver.sessionId,
         });
+        if (!this.guardSessionDrive(driver.sessionId, skillRefusal)) return;
         attachments.push(...staged.attachments);
         if (stagedContext.kind === "task" && staged.taskId) {
           this.viewing?.broadcastState();
@@ -1044,6 +1060,7 @@ export class Connection implements Viewer {
         // awaited, so neither the turn's idle edge nor a delivery that was
         // already waiting on it can start another (`automaticTurnHold.ts`).
         const stopped = this.viewing?.sessionId;
+        if (stopped && !this.guardSessionDrive(stopped)) return;
         if (stopped) holdAutomaticTurns(stopped);
         // Aborting needs the harness this view may not have opened yet; a
         // detached session has nothing running, so the upgrade is what makes
@@ -1611,7 +1628,9 @@ export class Connection implements Viewer {
         type: "timelineRange",
         sessionId,
         beforeSeq,
-        entries: range?.entries ?? [],
+        entries: sessionDriveRefusal(sessionId)
+          ? (range?.entries ?? []).map(historyOnlyEntry)
+          : (range?.entries ?? []),
         timelineStart: range?.timelineStart ?? 0,
         totalEntryCount: range?.totalEntryCount ?? 0,
         ...(range?.turnStatsSeed ? { turnStatsSeed: range.turnStatsSeed } : {}),
@@ -1780,18 +1799,19 @@ export class Connection implements Viewer {
   private async handleFirstSend(msg: FirstSendRequest): Promise<void> {
     const harness = msg.harness;
     const unavailable = unavailableHarnessReason(harness, msg.modelProvider);
-    // A switched-off executable engine's ordinary sends are ignored outright.
-    if (!unavailable && firstSendEngine(harness).disabled()) return;
     // Reject a bad id before ANY side effect, even where the engine mints the
     // session's own: the message shape stays constrained.
     if (!isSafeId(msg.id)) {
       this.rejectBadId();
       return;
     }
-    if (unavailable) {
-      this.refuseFirstSend(msg, { message: unavailable, onSession: true });
+    const refusal = sessionDriveRefusal(msg.id) ?? unavailable;
+    if (refusal) {
+      this.refuseFirstSend(msg, { message: refusal, onSession: true });
       return;
     }
+    // A switched-off executable engine's ordinary sends are ignored outright.
+    if (firstSendEngine(harness).disabled()) return;
     let ticket: ReturnType<Connection["claimViewRequest"]> | undefined;
     const live = await runFirstSend(msg, {
       // The client is already on this session's surface: the send commits
@@ -2948,8 +2968,9 @@ export class Connection implements Viewer {
         if (worktreeIdForSession(target.sessionId) !== canonicalId) {
           throw new Error("That session does not run in this worktree.");
         }
-        const view = await hub.acquireById(target.sessionId);
-        driver = view ? this.asRuntimePromptDriver(view) : undefined;
+        assertSessionDrive(target.sessionId);
+        driver = await hub.acquireById(target.sessionId);
+        assertSessionDrive(target.sessionId);
         if (!driver) throw new Error("That session is not available.");
       } else {
         if (!isOrdinarilyCreatableAgentType(target.agentType))
@@ -3291,6 +3312,8 @@ export class Connection implements Viewer {
     grantInheritable: boolean,
   ): Promise<void> {
     try {
+      const current = approvalForId(approvalId);
+      if (current && !this.guardSessionDrive(current.sessionId)) return;
       const { card, outcomePrompt } = await resolveApproval(
         approvalId,
         decision,
@@ -3358,6 +3381,7 @@ export class Connection implements Viewer {
         throw new Error("Pull request card not found or already resolved.");
       if (before.status !== "choosing-task")
         throw new Error(`This pull request card is already ${before.status}.`);
+      if (!this.guardSessionDrive(before.sessionId)) return;
       const updated = await finalizePullRequestCard(cardId, taskId);
       const live = this.viewing;
       const driver =
@@ -3443,10 +3467,17 @@ export class Connection implements Viewer {
       // in a way a composer note or a toast does not. A second copy would also
       // be the worse-written one — the card's reason names both branches.
       const fail = (reason: string) => {
-        recordRebaseHandoff(cardId, { ok: false, reason }, actionToken);
+        recordRebaseHandoff(card.id, { ok: false, reason }, actionToken);
       };
-      const view = await hub.acquireById(card.sessionId);
-      const driver = view ? this.asRuntimePromptDriver(view) : undefined;
+      let driver: LiveSession | undefined;
+      try {
+        assertSessionDrive(card.sessionId);
+        driver = await hub.acquireById(card.sessionId);
+        assertSessionDrive(card.sessionId);
+      } catch (err) {
+        fail(errorText(err));
+        return;
+      }
       if (!driver) {
         fail("that session is not available.");
         return;
@@ -3471,7 +3502,7 @@ export class Connection implements Viewer {
         // already carrying out invites a second click.
         outcomeRef: {
           kind: PULL_REQUEST_REBASE_OUTCOME,
-          id: cardId,
+          id: card.id,
           token: actionToken,
         },
       }).catch((err) => fail(errorText(err)));
@@ -3541,6 +3572,7 @@ export class Connection implements Viewer {
           return;
         }
 
+        if (!this.guardSessionDrive(viewing.sessionId)) return;
         const cmd = findSlashCommand(name);
         if (!cmd) throw new Error(`Unknown slash command: /${name}`);
         // Client-executed commands (e.g. /review) are handled entirely in the
@@ -3608,6 +3640,15 @@ export class Connection implements Viewer {
     if (!this.resolveSessionRef(sessionId)) {
       this.send({ type: "error", message: "Unknown session.", target });
       return;
+    }
+    if (
+      msg.type === "queuePrompt" ||
+      msg.type === "sendQueuedPromptNow" ||
+      msg.type === "resumePromptQueue" ||
+      msg.type === "sendQueuedPeerPromptNow" ||
+      msg.type === "recoverBackgroundUpdates"
+    ) {
+      if (!this.guardSessionDrive(sessionId)) return;
     }
     // Background updates a turn did not finish handling belong to any
     // session, the permanent Assistant's included.
@@ -3728,14 +3769,32 @@ export class Connection implements Viewer {
   private async onRespondToQuestion(
     response: AgentQuestionResponse,
   ): Promise<void> {
+    const id = this.viewing?.sessionId;
+    const ticket = this.viewRequestSeq;
+    const refuse = (message: string) =>
+      this.send({
+        type: "error",
+        message,
+        ...(id ? { target: { type: "session", id } } : {}),
+      });
     try {
-      if (!this.viewing)
-        throw new Error("No active session for question response.");
-      const driver = await this.ensureViewingDriver();
+      if (!id) throw new Error("No active session for question response.");
+      // An unavailable owner can already explain why the open returned no
+      // driver. Keep that reason without also sending the generic open error.
+      let openRefusal: string | undefined;
+      const driver = await this.ensureViewingDriver((message) => {
+        openRefusal = message;
+      });
+      if (openRefusal) return refuse(openRefusal);
+      if (!this.guardSessionDrive(id, refuse)) return;
+      const viewing = this.viewing;
+      if (!this.viewRequestIsCurrent(ticket) || viewing?.sessionId !== id)
+        throw new Error(
+          "The viewed session changed before the answer could be submitted.",
+        );
       if (!driver) throw new Error("Active session cannot be prompted.");
-      const id = this.viewing.sessionId;
       const { resumePrompt } = submitAgentQuestionResponse(id, response);
-      this.viewing.broadcastState();
+      viewing.broadcastState();
       if (resumePrompt) {
         void deliverAgentHandoff({
           sessionId: id,
@@ -3753,10 +3812,7 @@ export class Connection implements Viewer {
         );
       }
     } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to submit question responses: ${errorText(err)}`,
-      });
+      refuse(`Failed to submit question responses: ${errorText(err)}`);
     }
   }
 
@@ -4403,8 +4459,9 @@ export class Connection implements Viewer {
    */
   private refuseStartedRuntimeConfig(): boolean {
     const sessionId = this.viewing?.sessionId;
-    if (!sessionId || (sessionStore.get(sessionId)?.messageCount ?? 0) === 0)
-      return false;
+    if (!sessionId) return false;
+    if (!this.guardSessionDrive(sessionId)) return true;
+    if ((sessionStore.get(sessionId)?.messageCount ?? 0) === 0) return false;
     this.send({
       type: "error",
       target: { type: "session", id: sessionId },
@@ -4553,7 +4610,10 @@ export class Connection implements Viewer {
         modelId: selection.model?.id,
         thinkingLevel: selection.thinkingLevel,
         requiresEnterprise,
-        credentialProfileId: parent?.credentialProfileId,
+        credentialProfileId:
+          parent && isHarness(activeEngine(parent).harness)
+            ? parent.credentialProfileId
+            : undefined,
       },
       { inheritedPin: true },
     );
@@ -4942,7 +5002,15 @@ export class Connection implements Viewer {
     timelineCache?: TimelineCacheDescriptor,
   ): Promise<void> {
     const ref = this.resolveSessionRef(id);
-    if (ref && !this.guardSessionRef(ref)) return;
+    const refusal = ref && this.viewRefusal(ref);
+    if (refusal) {
+      this.send({
+        type: "error",
+        message: refusal,
+        target: { type: "session", id },
+      });
+      return;
+    }
     this.claimViewRequest(id);
     // SYNCHRONOUS: reading a session needs its log and its metadata row, not
     // its harness (`viewSession.ts`). Nothing is awaited between the claim and
@@ -4979,15 +5047,16 @@ export class Connection implements Viewer {
   ): Promise<void> {
     const viewableId = permanentAssistantViewableId();
     // A hidden retained panel can cancel a reopen before its snapshot arrives.
-    const ticket = this.claimViewRequest(viewableId);
-    // Reading the singleton is a read: when it already exists as a stored
-    // Personal Assistant session, show it from storage instead of waiting for
-    // its harness to open (`viewSession.ts`). Only creation and legacy-binding
-    // repair take the slow path.
-    const view = viewableId
-      ? hub.viewById(viewableId)
-      : await hub.acquireById(await permanentAssistantSessionId());
+    const ticket = this.claimViewRequest(viewableId ?? undefined);
+    // A stored Personal Assistant opens from storage. Only creation and
+    // supported binding repair need acquisition; null is an inaccessible
+    // saved-only owner, not a missing binding.
+    const id =
+      viewableId === undefined
+        ? await permanentAssistantSessionId()
+        : viewableId;
     if (!this.viewRequestIsCurrent(ticket)) return;
+    const view = id === null ? undefined : hub.viewById(id);
     if (!view) {
       this.send({
         type: "error",
@@ -5016,6 +5085,7 @@ export class Connection implements Viewer {
     // Draining is durable/self-broadcasting; delivery no longer emits a notice.
     // It takes an ID, not a driver: a session opened for READING has none, and
     // the drain acquires one itself only when something is actually queued.
+    if (sessionDriveRefusal(sessionId)) return;
     try {
       await drainRecipient(sessionId);
     } catch (err) {
@@ -5058,7 +5128,10 @@ export class Connection implements Viewer {
           modelId: carried.model?.id,
           thinkingLevel: carried.thinkingLevel,
           requiresEnterprise,
-          credentialProfileId: parent?.credentialProfileId,
+          credentialProfileId:
+            parent && isHarness(activeEngine(parent).harness)
+              ? parent.credentialProfileId
+              : undefined,
         },
         { inheritedPin: true },
       );
@@ -5099,6 +5172,9 @@ export class Connection implements Viewer {
   private async onDeleteSession(id: string): Promise<void> {
     const ref = this.resolveSessionRef(id);
     if (!ref) return; // unknown/optimistic id — nothing persisted to delete.
+    if (!this.guardSessionDrive(id)) return;
+    const harness = activeEngine(ref).harness;
+    if (!isHarness(harness)) return;
     // Deleting the viewed session is a leave, but one that claims nothing until
     // the delete is known to happen (`hub.clearSessionViews` below): a blocked
     // or no-op delete views nothing, and a load acquiring meanwhile — arrived
@@ -5174,7 +5250,7 @@ export class Connection implements Viewer {
     // cleanup below, is pi's transcript removal; Claude deletes its record at
     // once and its native transcript in the background.
     const removal = harnessRegistry.remove({
-      harness: ref.harness,
+      harness,
       id,
       agentType: ref.kind,
       file: resolved,
@@ -5359,6 +5435,7 @@ export class Connection implements Viewer {
     const { sessionId, requestId } = msg;
     try {
       if (!isSafeId(sessionId)) throw new Error("Invalid session id.");
+      assertSessionDrive(sessionId);
       const unavailable = unavailableHarnessReason(
         undefined,
         msg.model.provider,
@@ -5541,8 +5618,8 @@ export class Connection implements Viewer {
       });
       return;
     }
+    if (!this.guardSessionDrive(id) || !this.guardSessionRef(ref)) return;
     const { harness, kind, file } = ref;
-    if (!this.guardSessionRef(ref)) return;
     // Forking creates a new session with the parent's persona. Existing
     // server-owned sessions may be viewed, but only their dedicated runtime
     // paths may create another one.
@@ -5625,7 +5702,7 @@ export class Connection implements Viewer {
       });
       return;
     }
-    if (!this.guardSessionRef(ref)) return;
+    if (!this.guardSessionDrive(id) || !this.guardSessionRef(ref)) return;
     // The user's own title beats a `/rename` still generating one.
     cancelSessionRetitle(id);
     try {
@@ -5673,7 +5750,7 @@ export class Connection implements Viewer {
       });
       return;
     }
-    if (!this.guardSessionRef(ref)) return;
+    if (!this.guardSessionDrive(id) || !this.guardSessionRef(ref)) return;
     try {
       await retitleSession({
         sessionId: id,
@@ -5704,17 +5781,18 @@ export class Connection implements Viewer {
    * driver so a not-yet-persisted session (e.g. a pi bootstrap before its first
    * prompt) still resolves.
    */
-  private resolveSessionRef(
-    id: string,
-  ): { harness: Harness; kind: AgentType; file?: string } | undefined {
-    const record = sessionStore.get(id);
+  private resolveSessionRef(id: string): SessionRef | undefined {
+    const record = sessionStore.getIncludingDeleted(id);
     if (record) {
-      const kind: AgentType = record.agentType;
-      return {
-        harness: activeEngine(record).harness,
-        kind,
-        file: sessionRefFile(activeNativeRef(record)),
-      };
+      const { harness } = activeEngine(record);
+      const kind = record.agentType;
+      if (!isHarness(harness)) {
+        if (record.deletedAt !== undefined || record.scope !== "user")
+          return undefined;
+        return { harness, kind, scope: record.scope };
+      }
+      if (record.deletedAt === undefined)
+        return { harness, kind, file: sessionRefFile(activeNativeRef(record)) };
     }
     const live = hub.getLiveById(id);
     if (live)
@@ -5748,7 +5826,7 @@ export class Connection implements Viewer {
    */
   private unopenableSession(
     id: string,
-    ref: { harness: Harness } | undefined,
+    ref: { harness: SavedHarness } | undefined,
   ): Extract<ServerMessage, { type: "error" }> | undefined {
     if (!ref) return undefined;
     let reason: string | undefined;
@@ -5793,10 +5871,29 @@ export class Connection implements Viewer {
    * existing-session availability. Internal personas remain loadable even though
    * ordinary client creation rejects them.
    */
-  private guardSessionRef(ref: { harness: Harness; kind: AgentType }): boolean {
-    const refusal = existingSessionRefusal(ref.harness, ref.kind);
+  private viewRefusal(ref: SessionRef): string | undefined {
+    return sessionViewRefusal(activeEngine(ref).harness, ref.kind, ref.scope);
+  }
+
+  private guardSessionRef(
+    ref: SessionRef,
+  ): ref is SessionRef & { harness: Harness } {
+    const harness = activeEngine(ref).harness;
+    if (!isHarness(harness)) return false;
+    const refusal = existingSessionRefusal(harness, ref.kind);
     if (!refusal) return true;
     this.send({ type: "error", message: refusal });
+    return false;
+  }
+
+  private guardSessionDrive(
+    id: string,
+    refuse = (message: string) =>
+      this.send({ type: "error", message, target: { type: "session", id } }),
+  ): boolean {
+    const reason = sessionDriveRefusal(id);
+    if (!reason) return true;
+    refuse(reason);
     return false;
   }
 
@@ -5894,14 +5991,17 @@ export class Connection implements Viewer {
    * its backing could not be reopened. Callers must treat that as a refusal
    * rather than prompting something else.
    */
-  private async ensureViewingDriver(): Promise<LiveSession | undefined> {
+  private async ensureViewingDriver(
+    refuse?: (message: string) => void,
+  ): Promise<LiveSession | undefined> {
     const viewing = this.viewing;
-    if (!viewing) return undefined;
+    if (!viewing || !this.guardSessionDrive(viewing.sessionId, refuse))
+      return undefined;
     const ready = this.asRuntimePromptDriver(viewing);
     // A released driver (its engine let the session go, as a switch does)
     // reopens through the registry like a storage-backed view.
     if (ready && !ready.released) return ready;
-    return this.openHarnessFor(viewing.sessionId);
+    return this.openHarnessFor(viewing.sessionId, refuse);
   }
 
   /**
@@ -5918,15 +6018,23 @@ export class Connection implements Viewer {
    */
   private async openHarnessFor(
     sessionId: string,
+    refuse?: (message: string) => void,
   ): Promise<LiveSession | undefined> {
-    const live = await hub.acquireById(sessionId);
-    const driver = live ? this.asRuntimePromptDriver(live) : undefined;
+    if (!this.guardSessionDrive(sessionId, refuse)) return undefined;
+    let driver: LiveSession | undefined;
+    try {
+      driver = await hub.acquireById(sessionId);
+    } catch (error) {
+      if (!this.guardSessionDrive(sessionId, refuse)) return undefined;
+      throw error;
+    }
+    if (!this.guardSessionDrive(sessionId, refuse)) return undefined;
     // The RUNTIME session has to take the harness too, not just this view: the
     // transport drives abort/model/thinking through it, and one still bound to
     // the detached adapter refuses them all. Prompting reaches the same seam
     // through the prompt facade; every other command reaches it here.
     if (driver) ensureRuntimeSession(sessionRuntime, driver);
-    if (live) this.upgradeViewingDriver(live);
+    if (driver) this.upgradeViewingDriver(driver);
     return driver;
   }
 
@@ -5962,7 +6070,12 @@ export class Connection implements Viewer {
     )
       return;
     const driver = this.viewing;
-    if (!driver || driver.sessionId !== sessionId) return;
+    if (
+      !driver ||
+      driver.sessionId !== sessionId ||
+      !this.guardSessionDrive(sessionId)
+    )
+      return;
     await act(driver, this.runtimeView);
   }
 
@@ -6000,7 +6113,12 @@ export class Connection implements Viewer {
     // switched engines is driven by another instance under the same id.
     if (!viewing || viewing === driver) return;
     if (viewing.live && !viewing.released) return;
-    if (viewing.sessionId !== driver.sessionId || this.disposed) return;
+    if (
+      viewing.sessionId !== driver.sessionId ||
+      this.disposed ||
+      sessionDriveRefusal(driver.sessionId)
+    )
+      return;
     if (this.engineStateViewer)
       this.engineStateViewer.live.removeViewer(this.engineStateViewer.viewer);
     this.engineStateViewer = undefined;
@@ -6121,6 +6239,7 @@ export class Connection implements Viewer {
         // must then report what THAT driver says.
         buildState: () => this.stateFor(this.viewSource(live)),
         buildContextInfo: () => this.viewSource(live).contextInfo(),
+        ...(sessionDriveRefusal(live.id) ? { historyOnly: true } : {}),
         ...(timelineCache !== undefined ? { timelineCache } : {}),
       },
     );
@@ -6195,6 +6314,7 @@ export class Connection implements Viewer {
    * turns it into a model handle afterwards.
    */
   private viewedModelSelection(): ViewedModelSelection {
+    if (this.viewing && sessionDriveRefusal(this.viewing.sessionId)) return {};
     if (isLiveSession(this.viewing)) {
       const { model, thinkingLevel } = this.viewing.modelSelection();
       return {
@@ -6207,9 +6327,11 @@ export class Connection implements Viewer {
     const meta = this.viewing
       ? sessionStore.get(this.viewing.sessionId)
       : undefined;
-    const provider = meta
-      ? (HARNESSES[activeEngine(meta).harness].modelProvider ?? meta.provider)
-      : undefined;
+    const harness = meta && activeEngine(meta).harness;
+    const provider =
+      harness && isHarness(harness)
+        ? (HARNESSES[harness].modelProvider ?? meta?.provider)
+        : undefined;
     return {
       ...(provider &&
       meta?.model &&

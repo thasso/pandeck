@@ -199,6 +199,24 @@ it("selects nothing, and refuses Send, once the search hides the pick", () => {
   expect(onSend).toHaveBeenCalledWith("beta", "");
 });
 
+it("never offers saved-only engines as handoff targets, even in All", () => {
+  const active = session({ id: "Readable active", harness: "antigravity" });
+  const archived = session({
+    id: "Readable archived",
+    harness: "antigravity",
+    archived: true,
+  });
+  render({
+    sessions: [active, archived, session({ id: "Executable" })],
+    suggested: [{ sessionId: active.id }, { sessionId: archived.id }],
+  });
+  act(() => button("All")!.click());
+  expect(
+    radios().map((row) => row.textContent?.trim().split(/\s/)[0]),
+  ).not.toContain("Readable");
+  expect(radio("Executable")).toBeDefined();
+});
+
 it("counts only what the scope hides, not what the search hides", () => {
   render({
     sessions: [

@@ -8,6 +8,7 @@
  * that queue: a held or busy session keeps it queued, in order, until its idle
  * edge or the user's Resume (`automaticTurnHold.ts`), instead of failing it.
  */
+import { sessionDriveRefusal } from "./harnesses/sessionDrive.ts";
 import { drainAgentHandoffs, enqueueAgentHandoff } from "./agentHandoffs.ts";
 
 /** One origin for every path, so the transcript labels it the same way. */
@@ -24,6 +25,7 @@ export async function deliverPostReloadContinuation(
     origin: { kind: "system", source: POST_RELOAD_CONTINUATION_SOURCE },
     visible: true,
   });
+  if (sessionDriveRefusal(continuation.sessionId)) return;
   await reopen();
   await drainAgentHandoffs(continuation.sessionId);
 }

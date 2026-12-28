@@ -14,10 +14,7 @@ import {
 } from "./compactionWindow.ts";
 import type { BackgroundWorkBackend } from "./protocol.ts";
 
-/**
- * Which engine actually runs a session. Only executable harnesses can own an
- * engine binding.
- */
+/** An engine Pandeck can execute. A saved binding may outlive that ability. */
 export type Harness = "pi" | "claude-sdk";
 
 /** The model-picker provider every Claude SDK model carries. */
@@ -86,6 +83,26 @@ const antigravity = {
   label: "Antigravity",
   reason: "Antigravity is not available in Pandeck yet.",
 } as const;
+
+/** Binding identities the app can read, independent of registration. */
+export type SavedHarness = Harness | typeof antigravity.id;
+
+export function isSavedHarness(value: unknown): value is SavedHarness {
+  return (
+    typeof value === "string" && (isHarness(value) || value === antigravity.id)
+  );
+}
+
+/** A binding's identity, never its pending selection, decides if it can run. */
+export function savedHarnessDriveRefusal(
+  harness: SavedHarness,
+): string | undefined {
+  if (isHarness(harness)) return undefined;
+  return (
+    unavailableHarnessReason(harness) ??
+    "This session's engine is not available in Pandeck."
+  );
+}
 
 type RegisteredHarnessDescriptor = HarnessDescriptor | typeof antigravity;
 export type RegisteredHarness = RegisteredHarnessDescriptor["id"];
