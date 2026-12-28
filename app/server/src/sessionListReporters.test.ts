@@ -589,6 +589,7 @@ const CLASSIFIED: Record<
       proposalSnapshot: "read",
       createApproval: "projected-write",
       resolveApproval: "projected-write",
+      rejectApprovals: "projected-write",
       approvalGrantsForSession: "read",
       approvalGrantsPayload: "read",
       // Grants affect future auto-approval admission, not existing list rows.

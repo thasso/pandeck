@@ -45,7 +45,11 @@ const noStops = new Set<string>();
 function ComposerLedges({ open }: { open: boolean }) {
   return (
     <>
-      <PendingApprovalsLedge cards={pendingApprovals} onRevealApproval={noop} />
+      <PendingApprovalsLedge
+        cards={pendingApprovals}
+        onRevealApproval={noop}
+        onRejectApprovals={noop}
+      />
       <SpawnedSessionsLedge
         sessionId="root"
         view={spawnedSessionsView({

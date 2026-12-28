@@ -94,6 +94,7 @@ const actions = {
   createDraftSession: vi.fn(),
   setTopics: vi.fn(),
   resolveApproval: vi.fn(),
+  rejectApprovals: vi.fn(),
   respondToQuestion: vi.fn(),
   revealApproval: vi.fn(),
 } as unknown as AssistantActions;

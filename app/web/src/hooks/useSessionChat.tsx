@@ -660,14 +660,24 @@ export function useSessionChat({
   const pendingApprovalsLedgeKey = pendingApprovalsKey(pendingApprovals);
   const pendingApprovalsLedge = useMemo(
     () =>
-      pendingApprovals.length > 0 ? (
+      ledgeSessionId && pendingApprovals.length > 0 ? (
         <PendingApprovalsLedge
+          // Another session's strip starts folded.
+          key={ledgeSessionId}
           cards={pendingApprovals}
           onRevealApproval={actions.revealApproval}
+          onRejectApprovals={(ids) =>
+            actions.rejectApprovals(ledgeSessionId, ids)
+          }
         />
       ) : undefined,
     // oxlint-disable-next-line react/exhaustive-deps -- `pendingApprovalsLedgeKey` IS the strip's visible content of `pendingApprovals` (`lib/approvalCards.ts`); depending on the array would rebuild the strip on every snapshot
-    [pendingApprovalsLedgeKey, actions.revealApproval],
+    [
+      ledgeSessionId,
+      pendingApprovalsLedgeKey,
+      actions.revealApproval,
+      actions.rejectApprovals,
+    ],
   );
   const pendingQuestions =
     surface === "session" ? session?.pendingQuestions : undefined;

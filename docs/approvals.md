@@ -373,10 +373,22 @@ both described in `messaging.md` ("The agent is blocked on the user"):
 
 - The composer's `PendingApprovalsLedge` names every card the viewed session is
   waiting on and jumps to it. A covered card (`autoApproved`) waits on nobody,
-  so the strip leaves it out.
+  so the strip leaves it out. It names three and folds the rest behind "Show N
+  more waiting"; "Show less" folds them again.
 - Each proposing tool's result ends with `approvalCardReference(card)`, a
   `pa://approval/<id>` link the agent puts in its reply. It renders with the
   card's live status and opens the card through the same jump.
+
+## Rejecting several cards
+
+With two or more cards waiting, the strip offers "Reject all" behind a
+confirmation. There is no "Approve all": approving needs the card's body read.
+
+`rejectApprovals` carries the ids the strip held when the user pressed it, so a
+card proposed while the confirmation was open stays pending. The server rejects
+those still pending in that session and leaves alone any already decided or with
+a decision in flight. The agent gets one outcome prompt naming them all: one per
+card would start one turn per card.
 
 ## Session grants
 

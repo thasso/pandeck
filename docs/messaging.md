@@ -369,7 +369,8 @@ tool call that proposed it — splitting the turn there when the call sits insid
 it (`app/shared/cardPlacement.ts`) — so anything the agent says afterwards
 pushes it up the transcript. While an approval card is pending, the composer's
 ledge names it (`PendingApprovalsLedge`), and a tap jumps to the card and
-flashes it. The strip only finds the card: Approve and Reject stay on the card.
+flashes it. The strip finds the card: Approve and Reject stay on the card. For a
+pile-up it also offers "Reject all" (`approvals.md`, "Rejecting several cards").
 Each proposing tool's result also hands the agent a `pa://approval/<id>` link to
 its card, so "approve this" in the agent's reply is a link to the card, showing
 the card's live status. Both reach the card the same way, through a

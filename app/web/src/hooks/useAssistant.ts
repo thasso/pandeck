@@ -8607,6 +8607,8 @@ export interface AssistantActions {
     forSession?: boolean,
     grantInheritable?: boolean,
   ) => void;
+  /** Reject these waiting cards of one session; the agent is told once. */
+  rejectApprovals: (sessionId: string, approvalIds: string[]) => void;
   /** Withdraw one of a session's "Approve for session" grants. */
   revokeApprovalGrant: (sessionId: string, key: string) => void;
   /**
@@ -11637,6 +11639,8 @@ export function useAssistant({
           ...(forSession ? { forSession: true } : {}),
           ...(forSession && grantInheritable ? { grantInheritable: true } : {}),
         }),
+      rejectApprovals: (sessionId, approvalIds) =>
+        send({ type: "rejectApprovals", sessionId, approvalIds }),
       revokeApprovalGrant: (sessionId, key) =>
         send({ type: "revokeApprovalGrant", sessionId, key }),
       grantApprovalForSession: (sessionId, key, inheritable) =>

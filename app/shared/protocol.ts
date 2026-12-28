@@ -9043,6 +9043,12 @@ export type ClientMessage =
       forSession?: boolean;
       grantInheritable?: boolean;
     }
+  /**
+   * Reject several of one session's waiting cards at once: the ones the user was
+   * shown, so a card proposed since is never answered unseen. A listed card that
+   * no longer waits is left as it is. The agent hears of them in one prompt.
+   */
+  | { type: "rejectApprovals"; sessionId: string; approvalIds: string[] }
   /** Withdraw one session approval grant; later cards wait for a click again. */
   | { type: "revokeApprovalGrant"; sessionId: string; key: string }
   /**

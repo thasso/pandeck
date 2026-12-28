@@ -2030,6 +2030,7 @@ const REGISTRY = defineRegistry({
     { edits: OBJECT, forSession: BOOLEAN, grantInheritable: BOOLEAN },
     validateResolveApproval,
   ),
+  rejectApprovals: fields({ sessionId: STRING, approvalIds: STRING_ARRAY }),
   revokeApprovalGrant: fields({ sessionId: STRING, key: STRING }),
   setSessionRequiresEnterprise: fields({ sessionId: STRING }),
   listSessionAccountMoveTargets: fields({
