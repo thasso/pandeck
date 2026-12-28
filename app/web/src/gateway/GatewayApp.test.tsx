@@ -150,11 +150,17 @@ test("Open Pandeck sends the displayed user on click, retry and every poll", asy
     expect(card.querySelector("a")?.href).toBe(url);
     expect(open).toHaveBeenCalledTimes(4);
     // The click and the retry may start or create; the polls only read.
+    const click = { userId: me.userId, poll: false };
+    const poll = {
+      userId: me.userId,
+      poll: true,
+      workspaceId: workspace.workspaceId,
+    };
     expect(open.mock.calls.map(([, request]) => request)).toEqual(
-      [false, false, true, true].map((poll) =>
+      [click, click, poll, poll].map((body) =>
         expect.objectContaining({
           method: "POST",
-          body: JSON.stringify({ userId: me.userId, poll }),
+          body: JSON.stringify(body),
         }),
       ),
     );

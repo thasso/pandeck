@@ -258,6 +258,8 @@ export function gatewayDevApi(): Plugin {
               workspaceId: "ws-dev",
               workspaceName: "pandeck",
             };
+            if (request.poll && request.workspaceId !== workspace.workspaceId)
+              return json(res, 409, { error: "pandeck_stopped" });
             return json(
               res,
               200,

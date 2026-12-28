@@ -9,15 +9,16 @@
  * template, the link from the app's `subdomain_name` and the deployment's
  * app host. Nothing is guessed from the email or a URL pattern.
  *
- * Duplicates: clicks (or polls) for one user while one runs share its answer,
- * and the fixed name `WORKSPACE_NAME` makes Coder refuse a second create (a
- * retry after a lost answer, another gateway process): with a 409, or a 500
+ * Concurrent clicks for one user share their answer, as do that user's polls
+ * of the same workspace. The fixed name `WORKSPACE_NAME` makes Coder refuse
+ * a second create (a retry or another gateway process) with a 409, or a 500
  * when both passed its name check and the second insert lost. Either re-reads
  * and reuses. One step's Coder calls share one deadline below the socket's.
  */
 import type {
   GatewayUiPandeck,
   GatewayUiPandeckRefusal,
+  GatewayUiPandeckStep,
 } from "@assistant/shared/gatewayUi";
 import type { PandeckPreset } from "./config.ts";
 
@@ -32,7 +33,7 @@ export interface PandeckLauncher {
    * One step for the user with this (registry, sign-in verified) email; a
    * `poll` never writes to Coder.
    */
-  open(email: string, poll: boolean): Promise<GatewayUiPandeck>;
+  open(email: string, step: GatewayUiPandeckStep): Promise<GatewayUiPandeck>;
 }
 
 /** Under the 30 s socket bound the route holds while a step runs. */
@@ -229,6 +230,7 @@ export function createPandeckLauncher(
   const eligible = async (
     signal: AbortSignal,
     user: { id: string; username: string },
+    expectedId?: string,
   ): Promise<Workspace | undefined> => {
     const answer = await coder(
       signal,
@@ -255,6 +257,9 @@ export function createPandeckLauncher(
         String(ws.template_id).toLowerCase() === preset.templateId &&
         !["deleting", "deleted"].includes(workspaceOf(ws)!.status),
     );
+    // A replacement may have the same name. Only a fresh click can select it.
+    if (expectedId !== undefined && !found.some((ws) => ws.id === expectedId))
+      return undefined;
     if (found.length > 1) throw new PandeckRefusal("pandeck_ambiguous");
     return found.length === 0 ? undefined : workspaceOf(found[0]);
   };
@@ -318,8 +323,7 @@ export function createPandeckLauncher(
   };
 
   /**
-   * One step: start a stopped workspace (the click only; a poll's wait ends),
-   * wait on a busy one, link a running one.
+   * Only a click can start a stopped workspace. A poll never writes.
    */
   const advance = async (
     signal: AbortSignal,
@@ -344,10 +348,19 @@ export function createPandeckLauncher(
           throw new PandeckRefusal("pandeck_failed");
         return answer(ws);
       }
-      case "pending":
-      case "starting":
+      case "pending": {
+        const transition = record(ws.row.latest_build)?.transition;
+        if (!poll && transition === "delete")
+          throw new PandeckRefusal("pandeck_deleting");
+        if (!poll && transition === "stop")
+          throw new PandeckRefusal("pandeck_stopping");
+        return answer(ws);
+      }
       case "stopping":
       case "canceling":
+        if (!poll) throw new PandeckRefusal("pandeck_stopping");
+        return answer(ws);
+      case "starting":
         return answer(ws);
       case "failed":
         throw new PandeckRefusal("pandeck_build_failed");
@@ -358,13 +371,17 @@ export function createPandeckLauncher(
 
   const launch = async (
     email: string,
-    poll: boolean,
+    step: GatewayUiPandeckStep,
   ): Promise<GatewayUiPandeck> => {
     const signal = AbortSignal.timeout(STEP_DEADLINE_MS);
     const user = await coderUser(signal, email);
-    const existing = await eligible(signal, user);
-    if (existing) return advance(signal, existing, poll);
-    if (poll) throw new PandeckRefusal("pandeck_stopped");
+    const existing = await eligible(
+      signal,
+      user,
+      step.poll ? step.workspaceId : undefined,
+    );
+    if (existing) return advance(signal, existing, step.poll);
+    if (step.poll) throw new PandeckRefusal("pandeck_stopped");
     let created;
     try {
       created = await coder(
@@ -399,14 +416,17 @@ export function createPandeckLauncher(
   };
 
   return {
-    open(email, poll) {
-      // A click never shares a poll's answer, which would drop its write.
-      const key = `${poll ? "poll" : "click"} ${email.toLowerCase()}`;
+    open(email, step) {
+      // Separate clicks from polls and independent waits in different tabs.
+      const key = JSON.stringify([
+        email.toLowerCase(),
+        step.poll ? step.workspaceId : null,
+      ]);
       const running = inFlight.get(key);
       if (running) return running;
-      const step = launch(email, poll).finally(() => inFlight.delete(key));
-      inFlight.set(key, step);
-      return step;
+      const pending = launch(email, step).finally(() => inFlight.delete(key));
+      inFlight.set(key, pending);
+      return pending;
     },
   };
 }

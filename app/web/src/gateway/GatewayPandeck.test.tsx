@@ -13,7 +13,12 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mount } from "../test/mount.tsx";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { GatewayPage } from "./GatewayPage.tsx";
-import { GatewayPandeck, MAX_WAIT_MS, POLL_MS } from "./GatewayPandeck.tsx";
+import {
+  GatewayPandeck,
+  type GatewayPandeckProps,
+  MAX_WAIT_MS,
+  POLL_MS,
+} from "./GatewayPandeck.tsx";
 
 const PREPARING: GatewayUiPandeck = {
   state: "preparing",
@@ -25,6 +30,8 @@ const READY: GatewayUiPandeck = {
   state: "ready",
   url: "https://pandeck--pandeck--alice.apps.example.test/",
 };
+const CLICK = { poll: false };
+const POLL = { poll: true, workspaceId: PREPARING.workspaceId };
 
 const text = () => document.body.textContent ?? "";
 const button = (label: string) =>
@@ -43,7 +50,7 @@ async function tick(ms = POLL_MS) {
 
 test("click (under StrictMode): waiting while preparing, then the link once ready, in a new tab", async () => {
   const open = vi
-    .fn<(poll: boolean) => Promise<GatewayUiPandeck>>()
+    .fn<GatewayPandeckProps["open"]>()
     .mockResolvedValueOnce(PREPARING)
     .mockResolvedValueOnce(PREPARING)
     .mockResolvedValueOnce(READY);
@@ -73,25 +80,46 @@ test("click (under StrictMode): waiting while preparing, then the link once read
   await tick(POLL_MS * 3);
   expect(open).toHaveBeenCalledTimes(3);
   // Only the click may start or create; every later step is a poll.
-  expect(open.mock.calls).toEqual([[false], [true], [true]]);
+  expect(open.mock.calls).toEqual([[CLICK], [POLL], [POLL]]);
 });
 
 test("a poll that finds the workspace stopped or deleted ends the wait; only Try again starts it again", async () => {
   const open = vi
-    .fn<(poll: boolean) => Promise<GatewayUiPandeck>>()
+    .fn<GatewayPandeckProps["open"]>()
     .mockResolvedValueOnce(PREPARING)
     .mockRejectedValueOnce(new GatewayApiError(409, "pandeck_stopped"))
     .mockResolvedValueOnce(READY);
   mount(<GatewayPandeck open={open} />);
   await click("Open Pandeck");
   await tick(POLL_MS * 3);
-  expect(open.mock.calls).toEqual([[false], [true]]);
+  expect(open.mock.calls).toEqual([[CLICK], [POLL]]);
   expect(text()).toContain("stopped or deleted before it was ready");
   expect(link()).toBeNull();
   await click("Try again");
-  expect(open.mock.calls).toEqual([[false], [true], [false]]);
+  expect(open.mock.calls).toEqual([[CLICK], [POLL], [CLICK]]);
   expect(link()!.href).toBe(READY.url);
 });
+
+test.each([
+  ["pandeck_stopping", "workspace is stopping or its build is being canceled"],
+  ["pandeck_deleting", "workspace is queued for deletion"],
+] as const)(
+  "a click refused with %s explains the wait without polling until Try again",
+  async (code, message) => {
+    const open = vi
+      .fn<GatewayPandeckProps["open"]>()
+      .mockRejectedValueOnce(new GatewayApiError(409, code))
+      .mockResolvedValueOnce(READY);
+    mount(<GatewayPandeck open={open} />);
+    await click("Open Pandeck");
+    expect(text()).toContain(message);
+    await tick(POLL_MS * 3);
+    expect(open.mock.calls).toEqual([[CLICK]]);
+    await click("Try again");
+    expect(open.mock.calls).toEqual([[CLICK], [CLICK]]);
+    expect(link()!.href).toBe(READY.url);
+  },
+);
 
 test("a refused create or start can be retried", async () => {
   let answer!: (value: GatewayUiPandeck) => void;

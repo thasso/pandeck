@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   GatewayUiError,
   GatewayUiPandeck,
+  GatewayUiPandeckStep,
 } from "@assistant/shared/gatewayUi";
 import { ExternalLink } from "lucide-react";
 import { ErrorNote } from "../components/common/load.tsx";
@@ -18,8 +19,7 @@ import { Button } from "../components/ui/button.tsx";
 import { GatewayApiError } from "./gatewayApi.ts";
 
 export interface GatewayPandeckProps {
-  /** `poll`: a later step of the same click, which must not start or create. */
-  open: (poll: boolean) => Promise<GatewayUiPandeck>;
+  open: (step: GatewayUiPandeckStep) => Promise<GatewayUiPandeck>;
 }
 
 export const POLL_MS = 5_000;
@@ -47,6 +47,10 @@ const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
     "The devbox service could not create or start your workspace. Try again, or ask the gateway's operator.",
   pandeck_not_startable:
     "Your Pandeck workspace cannot be started from here: it is dormant, or a start would update it. Ask the gateway's operator.",
+  pandeck_stopping:
+    "Your Pandeck workspace is stopping or its build is being canceled. Wait for this to finish, then try again.",
+  pandeck_deleting:
+    "Your Pandeck workspace is queued for deletion. Try again after it has been deleted.",
   pandeck_needs_stop:
     "The last build of your Pandeck workspace was canceled. Stop the workspace in Coder, then try again.",
   pandeck_stopped:
@@ -90,9 +94,9 @@ export function GatewayPandeck({ open }: GatewayPandeckProps) {
     running.current = true;
     setView({ kind: "preparing" });
     const startedAt = Date.now();
-    let waiting = false;
+    let request: GatewayUiPandeckStep = { poll: false };
     const step = (): void => {
-      open(waiting).then(
+      open(request).then(
         (answer) => {
           if (!mounted.current) return;
           if (answer.state === "ready") {
@@ -100,7 +104,8 @@ export function GatewayPandeck({ open }: GatewayPandeckProps) {
             setView({ kind: "ready", answer });
             return;
           }
-          waiting = true;
+          if (!request.poll)
+            request = { poll: true, workspaceId: answer.workspaceId };
           setView({ kind: "preparing", workspaceName: answer.workspaceName });
           poll();
         },
@@ -108,7 +113,7 @@ export function GatewayPandeck({ open }: GatewayPandeckProps) {
           if (!mounted.current) return;
           const code = err instanceof GatewayApiError ? err.code : undefined;
           // Only repeat a poll, never an unanswered first click.
-          if (waiting && code === "pandeck_unreachable") {
+          if (request.poll && code === "pandeck_unreachable") {
             poll();
             return;
           }

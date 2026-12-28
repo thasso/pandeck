@@ -544,7 +544,8 @@ export function GatewayApp({
         pandeck={
           page.kind === "signedIn"
             ? {
-                open: (poll) => openPandeck({ userId: page.me.userId, poll }),
+                open: (step) =>
+                  openPandeck({ userId: page.me.userId, ...step }),
               }
             : undefined
         }

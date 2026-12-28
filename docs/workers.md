@@ -6373,6 +6373,8 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   template needs a default for every parameter, an app of that slug with
   `subdomain = true` and a health check, and the deployment a wildcard app host.
 
+  Open Pandeck requires Coder 2.37.0 or later for the `email:` user filter.
+
   **Open Pandeck trust and rollout.** The edge holds a Coder token with write
   access on behalf of admitted users. Anyone who controls the edge can act with
   that token's permissions. Keep it in the protected UI config, separate from
@@ -6988,13 +6990,14 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   - **Open Pandeck** (AISYS-18), only with the UI config's `pandeck` section:
     `/api/me` then carries `pandeck: true` and the page shows its Pandeck card
     first; without it `POST /api/pandeck/open` answers a signed-in page `404`
-    and Coder is never called. On every click, retry and poll the page sends
-    `{userId, poll}`: `userId` from the displayed `/api/me` result, which the
-    gateway only compares to the session user, and `poll` false on a click or
-    Try again, true on every later step of it. A malformed body returns
-    `400 bad_request`. If another tab signed in as a different user, the gateway
-    returns `409 session_changed` before calling Coder. The card stops polling
-    and asks the user to reload and check the account.
+    and Coder is never called. Open Pandeck and Try again send
+    `{userId, poll: false}`. Each later poll sends
+    `{userId, poll: true, workspaceId}` with the ID from that click's first
+    response. The gateway compares `userId` from the displayed `/api/me` result
+    to the session user. A malformed body returns `400 bad_request`. If another
+    tab signed in as a different user, the gateway returns `409 session_changed`
+    before calling Coder. The card stops polling and asks the user to reload and
+    check the account.
 
     Only the session selects the user. The gateway finds that user in Coder by
     the registry's email (from the validated sign-in) with
@@ -7013,8 +7016,10 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     config's token, every Coder call of the step under one 20 s deadline, and
     answers `{state: "preparing"|"ready", workspaceId, workspaceName, url?}`:
     the user's workspaces (`owner_id` the user's and `template_id` the
-    configured one, loaded lowercase, not deleting or deleted; two are
-    `409 pandeck_ambiguous`, never a pick) decide it. A user or workspace list
+    configured one, loaded lowercase, not deleting or deleted) decide it. If the
+    polled ID is absent from these matches, the wait ends with
+    `409 pandeck_stopped` even if one or more replacements exist. Otherwise
+    multiple matches give `409 pandeck_ambiguous`. A user or workspace list
     without its array or `count`, with fewer entries than its `count` or with an
     entry that does not decode (an empty `owner_id` or `template_id`, or a user
     of that email without its `id` or `username`, included) is
@@ -7032,7 +7037,12 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     rules: a dormant workspace, or an outdated one whose template forces the
     active version or that updates automatically, is `409 pandeck_not_startable`
     before any write. `canceled`: `409 pandeck_needs_stop`, also before any
-    write. `pending`, `starting`, `stopping` or `canceling`: `preparing`.
+    write. A click during `stopping`, `canceling` or a queued stop (`pending`
+    with `latest_build.transition` set to `stop`) returns `409 pandeck_stopping`
+    without a write. A queued deletion (`pending` with `latest_build.transition`
+    set to `delete`) returns `409 pandeck_deleting` on a click, also without a
+    write. Polls still answer `preparing` in these states. Other `pending`
+    builds and `starting` answer `preparing` on both clicks and polls.
     `running`: `ready` only when the configured app is `healthy` on a connected
     agent, with `url` the deployment's app host
     (`GET /api/v2/applications/host`) whose `*` is the app's own
@@ -7046,10 +7056,10 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     attention. A refused create or start (for example a missing parameter) gives
     `409 pandeck_failed`. Coder's 401/403 `403 pandeck_denied`; no answer in
     time, a 5xx or an answer that does not decode `503 pandeck_unreachable`.
-    Clicks for one user while one runs share its answer, as do polls; a click
-    never shares a poll's, which would drop its write. The fixed name keeps a
-    second gateway process, or a retry after a lost answer, from creating a
-    second workspace. Log lines are
+    Concurrent clicks for one user share their answer. Polls share an answer
+    only for the same user and workspace ID. The fixed name keeps a second
+    gateway process, or a retry after a lost answer, from creating a second
+    workspace. Log lines are
     `ui pandeck: preparing|ready|refused (<code>) user=<id>`; no email, token or
     link. The page loads the card only when offered. Open Pandeck stays busy
     during startup. After `preparing`, the card names the workspace and polls

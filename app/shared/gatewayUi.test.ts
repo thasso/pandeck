@@ -121,12 +121,11 @@ describe("gateway UI wire model", () => {
     expect(decodeGatewayUiMe({ ...me, pandeck: "true" })).toEqual(me);
   });
 
-  test("Open Pandeck requires only the user id shown on the page and whether it polls", () => {
-    for (const poll of [false, true]) {
-      const request = { userId: "u_abc", poll };
-      expect(decodeGatewayUiPandeckOpenRequest(request)).toEqual(request);
-    }
+  test("Open Pandeck requires a workspace id only on polls", () => {
     const request = { userId: "u_abc", poll: false };
+    const poll = { userId: request.userId, poll: true, workspaceId: "ws-1" };
+    for (const valid of [request, poll])
+      expect(decodeGatewayUiPandeckOpenRequest(valid)).toEqual(valid);
     for (const value of [
       null,
       {},
@@ -135,6 +134,12 @@ describe("gateway UI wire model", () => {
       { userId: "", poll: false },
       { userId: "x".repeat(257), poll: false },
       { ...request, poll: "true" },
+      { ...request, poll: true },
+      { ...request, workspaceId: "ws-1" },
+      { ...poll, workspaceId: "" },
+      { ...poll, workspaceId: 1 },
+      { ...poll, workspaceId: "x".repeat(257) },
+      { ...poll, owner: "bob" },
       { ...request, owner: "bob" },
     ])
       expect(decodeGatewayUiPandeckOpenRequest(value)).toBeUndefined();

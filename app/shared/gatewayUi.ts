@@ -71,9 +71,10 @@ export interface GatewayUiError {
  * Why Open Pandeck did not answer a workspace: no Coder user has the signed-in
  * email, two of the user's workspaces match, a workspace of the configured name
  * is not one of them, a create or start was refused, the workspace may not be
- * started here (dormant, an update it would force), a canceled build needs a
- * stop first, a poll found it stopped or deleted, its build failed, the app is
- * missing, Coder refused the gateway, or Coder did not answer.
+ * started here (dormant, an update it would force), deletion is queued, a stop
+ * or cancellation is in progress, a canceled build needs a stop first, a poll
+ * found it stopped or deleted, its build failed, the app is missing, Coder
+ * refused the gateway, or Coder did not answer.
  */
 export type GatewayUiPandeckRefusal =
   | "pandeck_no_account"
@@ -81,6 +82,8 @@ export type GatewayUiPandeckRefusal =
   | "pandeck_name_taken"
   | "pandeck_failed"
   | "pandeck_not_startable"
+  | "pandeck_stopping"
+  | "pandeck_deleting"
   | "pandeck_needs_stop"
   | "pandeck_stopped"
   | "pandeck_build_failed"
@@ -88,15 +91,14 @@ export type GatewayUiPandeckRefusal =
   | "pandeck_denied"
   | "pandeck_unreachable";
 
-/**
- * The user shown on the page, which the gateway only compares to the session,
- * and whether this is a poll after the click's answer: a poll only reads and
- * never starts or creates a workspace.
- */
-export interface GatewayUiPandeckOpenRequest {
+/** Only a click may write. Polls stay on the workspace returned by that click. */
+export type GatewayUiPandeckStep =
+  { poll: false } | { poll: true; workspaceId: string };
+
+/** The gateway only compares the displayed user to the session. */
+export type GatewayUiPandeckOpenRequest = GatewayUiPandeckStep & {
   userId: string;
-  poll: boolean;
-}
+};
 
 /**
  * `POST /api/pandeck/open`, only where the page config has a `pandeck`
@@ -1199,13 +1201,18 @@ export function decodeGatewayUiMe(value: unknown): GatewayUiMe | undefined {
 export function decodeGatewayUiPandeckOpenRequest(
   value: unknown,
 ): GatewayUiPandeckOpenRequest | undefined {
-  if (!isRecord(value) || Object.keys(value).length !== 2) return undefined;
-  const { userId, poll } = value;
-  return typeof userId === "string" &&
-    userId.length > 0 &&
-    userId.length <= 256 &&
-    typeof poll === "boolean"
-    ? { userId, poll }
+  if (!isRecord(value)) return undefined;
+  const { userId, poll, workspaceId } = value;
+  if (typeof userId !== "string" || !userId || userId.length > 256)
+    return undefined;
+  const keys = Object.keys(value).length;
+  if (poll === false && keys === 2) return { userId, poll };
+  return poll === true &&
+    keys === 3 &&
+    typeof workspaceId === "string" &&
+    workspaceId.length > 0 &&
+    workspaceId.length <= 256
+    ? { userId, poll, workspaceId }
     : undefined;
 }
 
