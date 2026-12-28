@@ -66,33 +66,37 @@ describe("PendingApprovalsLedge", () => {
     const buttons = mount([card(1), card(2)], reveal);
 
     expect(buttons.map((button) => button.textContent)).toEqual([
+      "2 approvals waiting",
+      "Reject all",
       "ApproveMerge #1 into mainShow card",
       "ApproveMerge #2 into mainShow card",
-      "Reject all",
     ]);
-    act(() => buttons[1]!.click());
+    act(() => buttons[3]!.click());
     expect(reveal).toHaveBeenCalledWith("appr_2");
   });
 
-  it("folds a pile-up behind one line that names every card once opened", () => {
+  it("folds every card into one line, and starts a pile-up that way", () => {
+    const names = () =>
+      [...container!.querySelectorAll("button")].map((b) => b.textContent);
+    const header = () => container!.querySelector("button")!;
+
+    mount([card(1), card(2)], vi.fn());
+    expect(header().getAttribute("aria-expanded")).toBe("true");
+    act(() => header().click());
+    expect(names()).toEqual(["2 approvals waiting", "Reject all"]);
+    expect(header().getAttribute("aria-expanded")).toBe("false");
+    act(() => root!.unmount());
+    container!.remove();
+
     const reveal = vi.fn();
-    const buttons = mount(
-      [card(1), card(2), card(3), card(4), card(5)],
-      reveal,
-    );
-
-    expect(buttons).toHaveLength(5);
-    expect(buttons[3]!.textContent).toBe("Show 2 more waiting");
-    act(() => buttons[3]!.click());
-
-    const opened = [...container!.querySelectorAll("button")];
-    expect(opened).toHaveLength(7);
-    act(() => opened[4]!.click());
+    mount([1, 2, 3, 4, 5].map(card), reveal);
+    expect(names()).toEqual(["5 approvals waiting", "Reject all"]);
+    act(() => header().click());
+    expect(names()).toHaveLength(7);
+    act(() => [...container!.querySelectorAll("button")].at(-1)!.click());
     expect(reveal).toHaveBeenCalledWith("appr_5");
-
-    expect(opened[5]!.textContent).toBe("Show less");
-    act(() => opened[5]!.click());
-    expect(container!.querySelectorAll("button")).toHaveLength(5);
+    act(() => header().click());
+    expect(names()).toHaveLength(2);
   });
 
   it("rejects every waiting card, folded ones too, once confirmed", async () => {
@@ -118,6 +122,6 @@ describe("PendingApprovalsLedge", () => {
 
   it("leaves a single card to its own buttons", () => {
     mount([card(1)], vi.fn());
-    expect(buttonNamed("Reject all")).toHaveLength(0);
+    expect(container!.querySelectorAll("button")).toHaveLength(1);
   });
 });

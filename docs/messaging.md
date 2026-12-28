@@ -368,15 +368,16 @@ Inside the session, the card itself has to be found too. It is anchored at the
 tool call that proposed it — splitting the turn there when the call sits inside
 it (`app/shared/cardPlacement.ts`) — so anything the agent says afterwards
 pushes it up the transcript. While an approval card is pending, the composer's
-ledge names it (`PendingApprovalsLedge`), and a tap jumps to the card and
-flashes it. The strip finds the card: Approve and Reject stay on the card. For a
-pile-up it also offers "Reject all" (`approvals.md`, "Rejecting several cards").
-Each proposing tool's result also hands the agent a `pa://approval/<id>` link to
-its card, so "approve this" in the agent's reply is a link to the card, showing
-the card's live status. Both reach the card the same way, through a
-`resolveTimelineAnchor` with an `approval` target. The server answers with the
-card's row id (`approval-<id>`) and the index of the turn that proposed it, so a
-windowed transcript loads back far enough to show the card.
+ledge names it (`PendingApprovalsLedge`; several fold to a counted line), and a
+tap jumps to the card and flashes it. The strip finds the card: Approve and
+Reject stay on the card. For a pile-up it also offers "Reject all"
+(`approvals.md`, "Rejecting several cards"). Each proposing tool's result also
+hands the agent a `pa://approval/<id>` link to its card, so "approve this" in
+the agent's reply is a link to the card, showing the card's live status. Both
+reach the card the same way, through a `resolveTimelineAnchor` with an
+`approval` target. The server answers with the card's row id (`approval-<id>`)
+and the index of the turn that proposed it, so a windowed transcript loads back
+far enough to show the card.
 
 A session can hold several pending question flows at once (at most eight), for
 example a driver relaying decisions from several children in one turn. Each flow

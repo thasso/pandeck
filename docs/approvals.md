@@ -373,8 +373,9 @@ both described in `messaging.md` ("The agent is blocked on the user"):
 
 - The composer's `PendingApprovalsLedge` names every card the viewed session is
   waiting on and jumps to it. A covered card (`autoApproved`) waits on nobody,
-  so the strip leaves it out. It names three and folds the rest behind "Show N
-  more waiting"; "Show less" folds them again.
+  so the strip leaves it out. Two or more cards sit under an "N approvals
+  waiting" header that folds them all to that line; more than three start
+  folded.
 - Each proposing tool's result ends with `approvalCardReference(card)`, a
   `pa://approval/<id>` link the agent puts in its reply. It renders with the
   card's live status and opens the card through the same jump.

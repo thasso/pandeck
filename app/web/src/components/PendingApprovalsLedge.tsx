@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { ArrowDown, ChevronDown, ChevronUp, ShieldAlert } from "lucide-react";
+import {
+  ArrowDown,
+  ChevronDown,
+  ChevronRight,
+  ShieldAlert,
+} from "lucide-react";
 import type { ApprovalCard } from "@assistant/shared";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,11 +17,9 @@ import {
 import { useDialogs } from "./common/dialogs.tsx";
 
 /**
- * How many pending cards the strip names before folding the rest behind
- * "Show N more". A session rarely holds more than one — a proposing tool ends
- * the agent's turn — so the bound only keeps a pile-up from growing the
- * composer's shelf; opening the fold names every card, in a box that scrolls
- * in place, and "Show less" folds it again.
+ * How many pending cards the strip lists on its own. A session rarely holds more
+ * than one — a proposing tool ends the agent's turn — so a longer pile-up starts
+ * folded to its one-line header, never growing the composer's shelf unasked.
  */
 const PENDING_APPROVALS_LEDGE_LIMIT = 3;
 
@@ -53,9 +56,13 @@ export function PendingApprovalsLedge({
   onRejectApprovals,
 }: PendingApprovalsLedgeProps) {
   const dialogs = useDialogs();
-  const [showAll, setShowAll] = useState(false);
-  const shown = showAll ? cards : cards.slice(0, PENDING_APPROVALS_LEDGE_LIMIT);
-  const foldable = cards.length > PENDING_APPROVALS_LEDGE_LIMIT;
+  /** What the user chose; until then, the number of cards decides. */
+  const [choice, setChoice] = useState<boolean | null>(null);
+  // A single card is one line already: it gets no header and never folds.
+  const single = cards.length === 1;
+  const open =
+    single || (choice ?? cards.length <= PENDING_APPROVALS_LEDGE_LIMIT);
+  const Chevron = open ? ChevronDown : ChevronRight;
   const rejectAll = async () => {
     const ids = cards.map((card) => card.id);
     const confirmed = await dialogs.confirm({
@@ -67,67 +74,66 @@ export function PendingApprovalsLedge({
   };
   return (
     <div data-pending-approvals-ledge className="min-w-0">
-      <div className="flex max-h-72 min-w-0 flex-col overflow-y-auto">
-        {shown.map((card) => (
-          <Item
-            key={card.id}
-            size="xs"
-            render={
-              <button
-                type="button"
-                onClick={() => onRevealApproval(card.id)}
-                aria-label={`Show the approval card “${card.title}”`}
-                title={card.summary ?? card.title}
-              />
-            }
-          >
-            <ItemMedia variant="icon">
-              <ShieldAlert className="text-warning" />
-            </ItemMedia>
-            <ItemContent className="min-w-0">
-              <ItemTitle className="w-full">
-                <span className="text-warning">
-                  {/* A settings-input card asks for a value, not a yes. */}
-                  {card.body.kind === "settingsInput" ? "Enter" : "Approve"}
-                </span>
-                <span className="truncate font-normal">{card.title}</span>
-              </ItemTitle>
-            </ItemContent>
-            <ItemActions className="text-muted-foreground">
-              Show card
-              <ArrowDown className="size-3.5" />
-            </ItemActions>
-          </Item>
-        ))}
-      </div>
-      {cards.length > 1 ? (
-        // Outside the scrolling list, so neither is ever scrolled away.
+      {single ? null : (
         <div className="flex items-center">
-          {foldable ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-expanded={showAll}
-              onClick={() => setShowAll((value) => !value)}
-            >
-              {showAll ? (
-                <ChevronUp aria-hidden="true" />
-              ) : (
-                <ChevronDown aria-hidden="true" />
-              )}
-              {showAll
-                ? "Show less"
-                : `Show ${cards.length - shown.length} more waiting`}
-            </Button>
-          ) : null}
           <Button
             variant="ghost"
             size="sm"
-            className="ml-auto"
+            // As the other strips' headers: square, filled under Button's
+            // transparent border. Warning: every card here waits on the user.
+            className="min-w-0 flex-1 justify-start rounded-none bg-clip-border text-sm text-warning"
+            aria-expanded={open}
+            onClick={() => setChoice(!open)}
+          >
+            <ShieldAlert aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate text-left">
+              {cards.length} approvals waiting
+            </span>
+            <Chevron aria-hidden="true" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="rounded-none bg-clip-border"
             onClick={() => void rejectAll()}
           >
             Reject all
           </Button>
+        </div>
+      )}
+      {open ? (
+        <div className="flex max-h-72 min-w-0 flex-col overflow-y-auto">
+          {cards.map((card) => (
+            <Item
+              key={card.id}
+              size="xs"
+              render={
+                <button
+                  type="button"
+                  onClick={() => onRevealApproval(card.id)}
+                  aria-label={`Show the approval card “${card.title}”`}
+                  title={card.summary ?? card.title}
+                />
+              }
+            >
+              <ItemMedia variant="icon">
+                <ShieldAlert className="text-warning" />
+              </ItemMedia>
+              <ItemContent className="min-w-0">
+                <ItemTitle className="w-full">
+                  <span className="text-warning">
+                    {/* A settings-input card asks for a value, not a yes. */}
+                    {card.body.kind === "settingsInput" ? "Enter" : "Approve"}
+                  </span>
+                  <span className="truncate font-normal">{card.title}</span>
+                </ItemTitle>
+              </ItemContent>
+              <ItemActions className="text-muted-foreground">
+                Show card
+                <ArrowDown className="size-3.5" />
+              </ItemActions>
+            </Item>
+          ))}
         </div>
       ) : null}
     </div>
