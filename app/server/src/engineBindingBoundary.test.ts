@@ -3,7 +3,7 @@
  * bindings"). A session's engine is its ACTIVE BINDING; these pins keep new
  * code from growing around it before the cross-harness switch lands:
  *
- * - only the three `sessionStore` binding writers write `session_index`'s six
+ * - only `sessionStore` binding writers write `session_index`'s six
  *   projection columns, and only `db/sessionEngineBinding.ts` writes the
  *   binding table, so the row always equals the active binding;
  * - the pi transcript is derived from the app id (`canonicalPiSessionPath`)
@@ -27,18 +27,46 @@ const SRC_ROOT = dirname(fileURLToPath(import.meta.url));
 /**
  * SQL strings writing a projection column of `session_index`: the upsert's
  * INSERT, the failover CAS's two account updates and the harness switch's
- * projection of its new binding.
+ * projection of its new binding, plus the disabled pilot's first-row insert.
  */
-const PROJECTION_WRITERS: Record<string, number> = { "db/sessionStore.ts": 4 };
+const PROJECTION_WRITERS: Record<string, number> = { "db/sessionStore.ts": 5 };
 
 /**
  * SQL strings writing `session_engine_binding`, its own module only: the
  * write-through's update and insert, the failover account update, and the
- * harness switch's end, insert and first-run stamp.
+ * harness switch's end, insert and first-run stamp, plus the disabled pilot's
+ * first-binding insert.
  */
 const BINDING_WRITERS: Record<string, number> = {
-  "db/sessionEngineBinding.ts": 6,
+  "db/sessionEngineBinding.ts": 7,
 };
+
+const PILOT_BINDING_NAMES = new Set([
+  "createAntigravitySession",
+  "readAntigravityBinding",
+  "insertAntigravityBinding",
+]);
+
+function misplacedPilotBindingAccess(rel: string, source: string): string[] {
+  if (
+    rel === "db/sessionStore.ts" ||
+    rel === "db/sessionEngineBinding.ts" ||
+    rel === "antigravity/persistentAccounts.ts"
+  )
+    return [];
+  const found = new Set<string>();
+  const parsed = parseSync(rel, source, { lang: "ts", sourceType: "module" });
+  assert.deepEqual(
+    parsed.errors.map((error) => error.message),
+    [],
+  );
+  walk(parsed.program as unknown as AstNode, (node) => {
+    const name = node.type === "Identifier" ? node.name : literalText(node);
+    if (typeof name === "string" && PILOT_BINDING_NAMES.has(name))
+      found.add(name);
+  });
+  return [...found];
+}
 
 /**
  * Where the pi transcript path is derived from the app id instead of the
@@ -225,11 +253,11 @@ function measure(
   return actual;
 }
 
-test("only the three sessionStore binding writers write session_index's projection columns", () => {
+test("only sessionStore binding writers write session_index's projection columns", () => {
   assert.deepEqual(
     measure((counts) => counts.projectionWrites),
     PROJECTION_WRITERS,
-    "harness, provider, provider_session_id, model, thinking_level and credential_profile_id are the active binding's projection: write them through sessionStore.upsert, switchCredentialProfile or switchEngineBinding, which write the binding in the same transaction",
+    "The six projection columns and active binding must be written together by sessionStore.",
   );
 });
 
@@ -237,6 +265,26 @@ test("only db/sessionEngineBinding.ts writes the binding table", () => {
   assert.deepEqual(
     measure((counts) => counts.bindingWrites),
     BINDING_WRITERS,
+  );
+});
+
+test("only the disabled persistent pilot calls its private binding seam", () => {
+  assert.deepEqual(
+    modules().flatMap(({ rel, source }) =>
+      misplacedPilotBindingAccess(rel, source).map((name) => `${rel}: ${name}`),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    misplacedPilotBindingAccess(
+      "connection.ts",
+      `
+      const { createAntigravitySession: insert } = sessionStore;
+      sessionStore["readAntigravityBinding"](id);
+      insert(id, binding);
+    `,
+    ),
+    ["createAntigravitySession", "readAntigravityBinding"],
   );
 });
 

@@ -114,5 +114,6 @@
   "0113_watch_management.sql": "0017a135659f76073d52d5985a67b0c533b16b8c20e43821122fc6c82c1040e6",
   "0114_slack_watch_quota.sql": "6c953bb7623496e27e3a6eef1cea5d5258bee876ba3393444574316938d1431b",
   "0115_pull_request_review_jobs.sql": "276017d6080b7f4efbdbe3559cb5246d0ba4ff524da783f178335c6a83d41b7f",
-  "0116_worktree_purpose.sql": "7eb97dcd518e07ba609fec0e69f4e60ff81de59cba3f7d86e4d8ac491ba6b0a8"
+  "0116_worktree_purpose.sql": "7eb97dcd518e07ba609fec0e69f4e60ff81de59cba3f7d86e4d8ac491ba6b0a8",
+  "0117_antigravity_session_binding.sql": "d931462467cc59375c83b5f78da2ca8347ecec2385bafea456dab44a35f29ddf"
 }

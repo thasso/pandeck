@@ -12,6 +12,8 @@ type OpenOptions = {
   effort: string;
   resume?: ResumeHandle;
   signal?: AbortSignal;
+  /** Private in-process pilot guard. Never serialized or used to gate cleanup. */
+  checkAdmission?: () => void;
   deadlines?: {
     setupMs?: number;
     turnMs?: number;
@@ -148,7 +150,8 @@ export async function openAcpSession(
   options: OpenOptions,
   launch: (cwd: string) => PipedChild,
 ) {
-  const { cwd, model, effort, resume, signal, deadlines } = options;
+  const { cwd, model, effort, resume, signal, deadlines, checkAdmission } =
+    options;
   const resumeId = resume?.sessionId;
   if (resume && (resume.profileKey !== profileKey || !opaqueId(resumeId))) {
     throw new Error("Invalid Antigravity resume binding.");
@@ -314,6 +317,7 @@ export async function openAcpSession(
     if (typeof text !== "string")
       throw new Error("Antigravity requires a text prompt.");
     if (Buffer.byteLength(text) > MAX_FRAME) throw frameLimitError();
+    checkAdmission?.();
     const turn: Turn = { onEvent, stopping: false };
     active = turn;
     try {
@@ -375,6 +379,7 @@ export async function openAcpSession(
   async function select(configId: string, value: string): Promise<void> {
     if (isChoice(config, configId, value)) return;
     if (!config.get(configId)?.values.has(value)) throw exactSettingsError();
+    checkAdmission?.();
     await stdio.request(
       "session/set_config_option",
       { sessionId, configId, value },
@@ -408,6 +413,7 @@ export async function openAcpSession(
     );
     if (resumeId && !resumeSupported)
       throw new Error("Antigravity CLI does not support session resume.");
+    checkAdmission?.();
     await stdio.request(
       resumeId ? "session/resume" : "session/new",
       {

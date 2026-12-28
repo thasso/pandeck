@@ -5,9 +5,8 @@
  * Exactly one binding per session row is active. `session_index`'s six binding
  * columns (`harness`, `provider`, `provider_session_id`, `model`,
  * `thinking_level`, `credential_profile_id`) are that binding's PROJECTION:
- * only `sessionStore.upsert`, `sessionStore.switchCredentialProfile` and
- * `sessionStore.switchEngineBinding` write them, each with this table in the
- * same transaction, so the two never disagree
+ * only the binding writers in `sessionStore` write them, each with this table
+ * in the same transaction, so the two never disagree
  * (`docs/session-runtime-switching.md` "Engine bindings"). Nothing else writes
  * this table, except {@link stampBindingRun} naming the run that began it.
  */
@@ -135,6 +134,68 @@ export interface ActiveBindingFields {
   providerSessionId: string | null;
 }
 
+/** Private inputs from the disabled pilot, never an app credential profile. */
+export interface AntigravityFirstBinding {
+  nativeId: string;
+  model: string;
+  effort: string;
+  accountId: string;
+  slotId: string;
+  installation: string;
+}
+
+/** Write only as part of the pilot's first session-row transaction. */
+export function insertAntigravityBinding(
+  id: string,
+  binding: AntigravityFirstBinding,
+  at: number,
+): void {
+  getDb()
+    .prepare(
+      `INSERT INTO session_engine_binding (
+         session_id, seq, harness, provider, model, thinking_level, native_session_id,
+         created_at_ms, antigravity_account_id, antigravity_slot_id, antigravity_installation
+       ) VALUES (?, 1, 'antigravity', 'antigravity', ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      id,
+      binding.model,
+      binding.effort,
+      binding.nativeId,
+      at,
+      binding.accountId,
+      binding.slotId,
+      binding.installation,
+    );
+}
+
+/** Read only an eligible row and its matching first active binding together. */
+export function readAntigravityBinding(
+  id: string,
+): (AntigravityFirstBinding & { createdAt: number }) | undefined {
+  const row = getDb()
+    .prepare(
+      `SELECT b.native_session_id AS nativeId, b.model, b.thinking_level AS effort,
+              b.antigravity_account_id AS accountId, b.antigravity_slot_id AS slotId,
+              b.antigravity_installation AS installation, b.created_at_ms AS createdAt
+       FROM session_index AS s
+       JOIN session_engine_binding AS b ON b.session_id = s.id
+       WHERE s.id = ? AND s.deleted_at_ms IS NULL AND s.scope = 'user'
+         AND s.purpose = 'chat' AND s.agent_type = 'assistant' AND s.mode = 'build'
+         AND s.requires_enterprise = 0 AND s.harness = 'antigravity'
+         AND s.provider = 'antigravity' AND s.credential_profile_id IS NULL
+         AND b.seq = 1 AND b.ended_at_ms IS NULL AND b.harness = s.harness
+         AND b.provider = s.provider AND b.credential_profile_id IS NULL
+         AND b.native_session_id = s.provider_session_id AND b.native_session_id <> s.id
+         AND b.model = s.model AND b.thinking_level = s.thinking_level
+         AND b.created_at_ms = s.created_at_ms AND b.started_seq = 0
+         AND b.started_run_id IS NULL AND b.resumed_seq IS NULL AND b.usage_base IS NULL
+         AND NOT EXISTS (SELECT 1 FROM session_engine_binding WHERE session_id = s.id AND seq <> 1)`,
+    )
+    .get(id) as (AntigravityFirstBinding & { createdAt: number }) | undefined;
+  return row && { ...row };
+}
+
 interface DbBindingRow {
   session_id: string;
   seq: number;
@@ -194,6 +255,8 @@ export function nativeSessionIdFor(
   sessionId: string,
   fields: Pick<ActiveBindingFields, "harness" | "providerSessionId">,
 ): string | null {
+  if (!isHarness(fields.harness))
+    throw new Error("Unavailable target engine binding.");
   return NATIVE_SESSION_ID[fields.harness](sessionId, fields.providerSessionId);
 }
 
@@ -217,6 +280,7 @@ export function syncActiveBinding(
 ): void {
   const db = getDb();
   const native = nativeSessionIdFor(sessionId, fields);
+  assertExecutableBinding(sessionId);
   const updated = db
     .prepare(
       `UPDATE session_engine_binding
@@ -255,11 +319,18 @@ export function syncActiveBinding(
   );
 }
 
+function assertExecutableBinding(sessionId: string): void {
+  const active = activeBinding(sessionId);
+  if (active && !isHarness(active.harness))
+    throw new Error(savedHarnessDriveRefusal(active.harness));
+}
+
 /** Account-only write-through for the failover CAS. */
 export function syncActiveBindingAccount(
   sessionId: string,
   credentialProfileId: string,
 ): void {
+  assertExecutableBinding(sessionId);
   getDb()
     .prepare(
       "UPDATE session_engine_binding SET credential_profile_id = ? WHERE session_id = ? AND ended_at_ms IS NULL",
@@ -307,9 +378,9 @@ export function startNextBinding(
   usageBase: UsageCounters | null,
   at: number,
 ): void {
-  const active = activeBinding(sessionId);
-  if (active && !isHarness(active.harness))
-    throw new Error(savedHarnessDriveRefusal(active.harness));
+  if (!isHarness(fields.harness))
+    throw new Error("Unavailable target engine binding.");
+  assertExecutableBinding(sessionId);
   const db = getDb();
   const ended = db
     .prepare(
@@ -352,7 +423,7 @@ export function stampBindingRun(sessionId: string, runId: string): void {
     .prepare(
       `UPDATE session_engine_binding SET started_run_id = ?
         WHERE session_id = ? AND ended_at_ms IS NULL AND seq > 1
-          AND started_run_id IS NULL`,
+          AND harness IN ('pi', 'claude-sdk') AND started_run_id IS NULL`,
     )
     .run(runId, sessionId);
 }

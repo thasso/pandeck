@@ -14,6 +14,8 @@ import { test, vi } from "vitest";
 
 const { sessionStore } = await import("./sessionStore.ts");
 const { getDb } = await import("./index.ts");
+const { setStateChangeSink } = await import("./changeSet.ts");
+const { sessionListRevisions } = await import("./sessionListChanges.ts");
 const { activeEngine, activeNativeRef } =
   await import("../harnesses/activeEngine.ts");
 const { harnessRegistry } = await import("../harnesses/registry.ts");
@@ -244,6 +246,156 @@ test("an ordinary upsert cannot move the account; failover's CAS moves row and b
   );
   assert.equal(sessionStore.activeBinding(id)?.credentialProfileId, "acct-b");
   assertRowIsActiveBinding(id);
+});
+
+const PILOT = {
+  nativeId: "synthetic-private-native",
+  model: "exact-model",
+  effort: "exact-effort",
+  accountId: "synthetic-account",
+  slotId: "original-slot",
+  installation: "opaque-installation",
+};
+
+test("pilot first insert publishes only committed row and binding, with no overwrite on collision", () => {
+  const id = freshId("pilot");
+  const failed = freshId("pilot-failed");
+  const changes: string[] = [];
+  const unsubscribe = sessionStore.subscribeLiveness((ids) =>
+    changes.push(...ids),
+  );
+  const published: string[] = [];
+  const old = setStateChangeSink((topic, ids) => {
+    if (topic === "sessions") published.push(...ids);
+  });
+  try {
+    assert.throws(
+      () =>
+        sessionStore.createAntigravitySession(failed, { ...PILOT, slotId: "" }),
+      /CHECK constraint/,
+    );
+    assert.equal(sessionStore.getIncludingDeleted(failed), undefined);
+    assert.equal(sessionStore.activeBinding(failed), undefined);
+    assert.equal(sessionListRevisions([failed]).size, 0);
+    assert.deepEqual(changes, []);
+    assert.deepEqual(published, []);
+
+    sessionStore.createAntigravitySession(id, PILOT);
+    const row = sessionStore.get(id)!;
+    assert.equal(row.harness, "antigravity");
+    assert.equal(row.provider, "antigravity");
+    assert.equal(row.providerSessionId, PILOT.nativeId);
+    assert.equal(row.credentialProfileId, undefined);
+    assert.equal(row.updatedAt, row.createdAt);
+    assert.equal(row.messageCount, 0);
+    assert.deepEqual(sessionStore.readAntigravityBinding(id), {
+      ...PILOT,
+      createdAt: row.createdAt,
+    });
+    assert.deepEqual(sessionStore.activeBinding(id), {
+      sessionId: id,
+      seq: 1,
+      harness: "antigravity",
+      provider: "antigravity",
+      model: PILOT.model,
+      thinkingLevel: PILOT.effort,
+      nativeSessionId: PILOT.nativeId,
+      startedSeq: 0,
+      createdAt: row.createdAt,
+    });
+    assert.equal(activeNativeRef(row).nativeSessionId, undefined);
+    const revision = sessionListRevisions([id]).get(id)!;
+    assert.ok(revision > 0);
+    assert.throws(
+      () =>
+        sessionStore.createAntigravitySession(id, {
+          ...PILOT,
+          nativeId: "other",
+        }),
+      /UNIQUE constraint/,
+    );
+    assert.throws(
+      () =>
+        sessionStore.createAntigravitySession(failed, {
+          ...PILOT,
+          accountId: "other",
+        }),
+      /UNIQUE constraint/,
+    );
+    assert.equal(sessionStore.get(failed), undefined);
+    assert.equal(sessionListRevisions([failed]).size, 0);
+    assert.equal(sessionListRevisions([id]).get(id), revision);
+    assert.deepEqual(sessionStore.readAntigravityBinding(id), {
+      ...PILOT,
+      createdAt: row.createdAt,
+    });
+    assert.deepEqual(published, [id]);
+    assert.deepEqual(changes, [id]);
+  } finally {
+    setStateChangeSink(old);
+    unsubscribe();
+  }
+});
+
+test("ordinary writes cannot create or take over a pilot binding", () => {
+  const pilot = freshId("pilot-protected");
+  const pi = freshId("pi-protected");
+  const target = {
+    ...CLAUDE,
+    harness: "antigravity" as BindingFields["harness"],
+  };
+  sessionStore.createAntigravitySession(pilot, {
+    ...PILOT,
+    nativeId: "protected-native",
+  });
+  sessionStore.upsert({ id: pi, harness: "pi", agentType: "assistant" });
+  assert.equal(
+    sessionStore.upsert({ id: pilot, harness: "pi", agentType: "assistant" }),
+    false,
+  );
+  assert.equal(
+    sessionStore.upsert({
+      id: pi,
+      harness: target.harness,
+      agentType: "assistant",
+    }),
+    false,
+  );
+  assert.throws(
+    () =>
+      sessionStore.claimScope({
+        id: pilot,
+        harness: "pi",
+        agentType: "assistant",
+      }),
+    /Unavailable engine/,
+  );
+  assert.throws(
+    () =>
+      sessionStore.claimScope({
+        id: "unknown",
+        harness: target.harness,
+        agentType: "assistant",
+      }),
+    /Unavailable engine/,
+  );
+  assert.throws(() => switchTo(pilot, CLAUDE), /Unavailable source/);
+  assert.throws(() => switchTo(pi, target), /Unavailable target/);
+  assert.throws(
+    () => sessionStore.switchCredentialProfile(pilot, "old", "new"),
+    /Unavailable source/,
+  );
+  assert.equal(sessionStore.activeBinding(pilot)?.seq, 1);
+  assert.equal(sessionStore.activeBinding(pi)?.harness, "pi");
+  assert.equal(sessionStore.get(pilot)?.credentialProfileId, undefined);
+  // Even a contradictory private record never prevents ordinary saved metadata reads.
+  getDb()
+    .prepare(
+      "UPDATE session_engine_binding SET native_session_id = ? WHERE session_id = ?",
+    )
+    .run("contradictory", pilot);
+  assert.equal(sessionStore.readAntigravityBinding(pilot), undefined);
+  assert.equal(sessionStore.get(pilot)?.harness, "antigravity");
 });
 
 test("a failed binding write rolls the row back with it", () => {

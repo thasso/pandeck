@@ -182,6 +182,8 @@ const CLASSIFIED: Record<
       getIncludingDeleted: "read",
       activeBinding: "read",
       bindings: "read",
+      createAntigravitySession: "projected-write",
+      readAntigravityBinding: "read",
       list: "read",
       liveDefaultScopeGate: "read",
       claimScope: "projected-write",

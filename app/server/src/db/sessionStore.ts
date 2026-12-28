@@ -48,11 +48,14 @@ import {
   activeBinding,
   bindings,
   combineUsage,
+  insertAntigravityBinding,
+  readAntigravityBinding,
   stampBindingRun,
   startNextBinding,
   syncActiveBinding,
   syncActiveBindingAccount,
   type ActiveBindingFields,
+  type AntigravityFirstBinding,
   type UsageCounters,
 } from "./sessionEngineBinding.ts";
 import { addLink } from "./links.ts";
@@ -81,6 +84,10 @@ function subscribeLiveness(listener: SessionLivenessListener): () => void {
 function noteLiveness(ids: readonly string[]): void {
   if (!ids.length) return;
   touchSessionRows([...ids, ...lifecycleCounterparts(ids)]);
+  notifyLiveness(ids);
+}
+
+function notifyLiveness(ids: readonly string[]): void {
   for (const listener of livenessListeners) {
     try {
       listener(ids);
@@ -476,6 +483,31 @@ function rawRow(id: string): DbSessionRow | undefined {
 
 /* --------------------------------- writes -------------------------------- */
 
+/** Pilot-only insert, after the native id and exact settings are verified. */
+function createAntigravitySession(
+  id: string,
+  binding: AntigravityFirstBinding,
+): number {
+  if (id === binding.nativeId)
+    throw new Error("Antigravity session IDs must differ.");
+  const at = Date.now();
+  withChangeSet(() => {
+    getDb()
+      .prepare(
+        `INSERT INTO session_index (
+           id, scope, harness, agent_type, title, created_at_ms, updated_at_ms,
+           provider, provider_session_id, model, thinking_level
+         ) VALUES (?, 'user', 'antigravity', 'assistant', 'New chat', ?, ?, 'antigravity', ?, ?, ?)`,
+      )
+      .run(id, at, at, binding.nativeId, binding.model, binding.effort);
+    insertAntigravityBinding(id, binding, at);
+    touchSessionRows([id]);
+  });
+  // No counterpart can exist for the new id through any pilot creation path.
+  notifyLiveness([id]);
+  return at;
+}
+
 const insertColumns =
   "id, scope, purpose, harness, agent_type, title, created_at_ms, updated_at_ms, " +
   "message_count, provider, provider_session_id, model, thinking_level, credential_profile_id, requires_enterprise, mode, fork_origin_json, fork_auto_rename_pending, peer_turn_cap";
@@ -524,6 +556,8 @@ function upsert(input: SessionUpsert): boolean {
     if (prev?.deleted_at_ms) return false; // never resurrect a removed session
     if (!isHarness(input.harness) || (prev && !isHarness(prev.harness)))
       return false;
+    const active = prev && activeBinding(input.id);
+    if (active && !isHarness(active.harness)) return false;
     const now = Date.now();
     const pick = <T>(
       next: T | undefined,
@@ -544,8 +578,7 @@ function upsert(input: SessionUpsert): boolean {
     const foreign =
       prev !== undefined &&
       (prev.harness !== input.harness ||
-        (input.bindingSeq !== undefined &&
-          input.bindingSeq !== activeBinding(input.id)?.seq));
+        (input.bindingSeq !== undefined && input.bindingSeq !== active?.seq));
     // The active engine binding's projection, merged once and written to both
     // the row and the binding in one transaction (`sessionEngineBinding.ts`).
     const binding: ActiveBindingFields =
@@ -589,7 +622,7 @@ function upsert(input: SessionUpsert): boolean {
       : input.messageCount !== undefined &&
           prev !== undefined &&
           input.messageCount < prev.message_count &&
-          (activeBinding(input.id)?.seq ?? 1) > 1
+          (active?.seq ?? 1) > 1
         ? prev.message_count
         : input.messageCount;
     inDbTransaction(() => {
@@ -682,7 +715,16 @@ function switchCredentialProfile(
   next: string,
   options: { requireEnterprise?: true } = {},
 ): void {
+  if (typeof previous !== "string" || typeof next !== "string")
+    throw new Error("Invalid account switch.");
   inDbTransaction(() => {
+    const row = rawRow(id);
+    const active = row && activeBinding(id);
+    if (
+      (row && !isHarness(row.harness)) ||
+      (active && !isHarness(active.harness))
+    )
+      throw new Error("Unavailable source engine binding.");
     const result = getDb()
       .prepare(
         options.requireEnterprise
@@ -731,13 +773,14 @@ interface EngineBindingSwitch {
  */
 function switchEngineBinding(id: string, change: EngineBindingSwitch): void {
   const { fields } = change;
+  if (!isHarness(fields.harness))
+    throw new Error("Unavailable target engine binding.");
   inDbTransaction(() => {
-    const row = getDb()
-      .prepare(
-        "SELECT pending_runtime FROM session_index WHERE id = ? AND deleted_at_ms IS NULL",
-      )
-      .get(id) as { pending_runtime: string | null } | undefined;
-    if (!row) throw new Error("The session was not found or has been deleted.");
+    const row = rawRow(id);
+    if (!row || row.deleted_at_ms !== null)
+      throw new Error("The session was not found or has been deleted.");
+    if (!isHarness(row.harness))
+      throw new Error("Unavailable source engine binding.");
     startNextBinding(
       id,
       change.expectSeq,
@@ -1823,6 +1866,13 @@ function claimScope(input: {
 }): void {
   const scope = input.scope ?? DEFAULT_SESSION_SCOPE;
   const prev = rawRow(input.id);
+  const active = prev && activeBinding(input.id);
+  if (
+    !isHarness(input.harness) ||
+    (prev && !isHarness(prev.harness)) ||
+    (active && !isHarness(active.harness))
+  )
+    throw new Error("Unavailable engine for session scope claim.");
   if (input.scheduled) {
     claimScheduled(input, input.scheduled, prev !== undefined);
     return;
@@ -2620,6 +2670,8 @@ function usageDelta(
  * call sites) if SQLite is ever replaced.
  */
 export const sessionStore = {
+  createAntigravitySession,
+  readAntigravityBinding,
   subscribeLiveness,
   get,
   getIncludingDeleted,

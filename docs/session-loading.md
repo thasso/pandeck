@@ -82,7 +82,10 @@ and neither loading nor reattaching looks for a native file or profile. Its
 snapshot and history ranges omit hidden prompt bodies while retaining their
 entry positions. Both chats show the reason in place of the composer, including
 on mobile. Queues keep their existing work, but a view or wake cannot offer it
-to an engine.
+to an engine. The disabled pilot's separate explicit reopen takes a known app id
+and checks the original installation, slot and login. Listing, viewing or
+reattaching does not use this operation. The app log remains readable without
+those profiles and does not contain their private binding data.
 
 This also applies to `/assistant` when the bound Personal Assistant has a
 saved-only engine. Opening it uses that bound session's app log. An inaccessible

@@ -883,7 +883,9 @@ it.
     broker, not a second Worker or a server fork. Its private close command
     waits for native cleanup. The caller still removes the channel if quiet is
     unconfirmed, and the owner retires the view. Connection loss alone is not a
-    quiet receipt. No account or session state is persisted.
+    quiet receipt. The persistent pilot owner checks the saved first binding and
+    local profile on the server side. Binding provenance, cancellation and
+    admission checks do not travel in the Worker payload.
   - pi's items (`piSdk/piEngineHosted.ts`): `event`, each engine event after the
     engine's own policy; `disposition`, what the engine did with a `submit` or
     `continueFailedTurn`, before pi's first event of it; and `state`, after

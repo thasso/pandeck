@@ -227,7 +227,8 @@ export function createAntigravityAccounts(policy?: AdoptionPolicy) {
         let handedOff = false;
         try {
           // Pick only known fields, including nested values, before the probe.
-          const { model, effort, resume, signal, deadlines } = options;
+          const { model, effort, resume, signal, deadlines, checkAdmission } =
+            options;
           const handle = resume && {
             profileKey: resume.profileKey,
             sessionId: resume.sessionId,
@@ -240,8 +241,10 @@ export function createAntigravityAccounts(policy?: AdoptionPolicy) {
           )
             throw new Error("Invalid Antigravity resume binding.");
           const limits = acpDeadlines(deadlines);
+          checkAdmission?.();
           await verify(signal);
           checkAbort(signal);
+          checkAdmission?.();
           const session = await profile.open(
             {
               cwd: workspace,
@@ -250,9 +253,11 @@ export function createAntigravityAccounts(policy?: AdoptionPolicy) {
               deadlines: limits,
               ...(handle !== undefined ? { resume: handle } : {}),
               ...(signal !== undefined ? { signal } : {}),
+              ...(checkAdmission !== undefined ? { checkAdmission } : {}),
             },
             (command) => {
               policy?.guard();
+              checkAdmission?.();
               attempted = true;
               return launch(command);
             },
@@ -275,6 +280,7 @@ export function createAntigravityAccounts(policy?: AdoptionPolicy) {
           try {
             checkAbort(signal);
             policy?.guard();
+            checkAdmission?.();
           } catch (error) {
             await session.dispose();
             throw error;

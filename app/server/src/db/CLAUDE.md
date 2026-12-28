@@ -1,13 +1,14 @@
 # Persistence
 
 - Keep SQL in this folder. Consumers call `sessionStore` or a narrower facade.
-- Session CONTENT never enters SQLite; conversation bodies live in session logs
-  or harness stores. Durable locators are session/provider ids, not derived
-  local paths.
-- `sessionStore.upsert` omissions preserve fields; only the CASes
-  `switchCredentialProfile`/`switchEngineBinding` change bindings; all sync
-  `session_engine_binding`. `projectStore.put` replaces child tables/edges, so
-  pass complete records.
+- Session bodies stay in logs or harness stores. Store session/provider ids, not
+  local paths. `projectStore.put` replaces children/edges; pass complete
+  records.
+- `sessionStore.upsert` preserves omissions. Only binding CASes change the
+  active account or engine. Sync the projection and binding together. Only the
+  disabled Antigravity pilot inserts its first binding or reads its private
+  owner fields; reopen does not write them
+  (`docs/session-runtime-switching.md`).
 - `session_index.scope` is DEFAULT-CLOSED and INSERT-ONLY: reads without
   explicit `scopes` cover `user` only; live lists use persisted scope
   (`liveDefaultScopeGate`) and exclude unreadable rows; registration claims
@@ -24,9 +25,8 @@
   ended the work and nothing resumes.
 - Write edges only through `links.ts`, whose counters invalidate list memos; add
   relations to its fixed vocabulary, not per-call strings.
-- Add a NEW forward migration rather than editing a shipped one. Update row
-  mapping, run `migrations:lock`, and commit `migrations.lock.json`.
-- A migration VERSION NUMBER is its identity in every database that applied it.
-  If a rebase collides, renumber YOUR never-applied migration to the next free
-  version, never the one on `main`, and never hand-edit or drop a lock entry.
-  `docs/migrations.md` has the repair runbook.
+- Add a forward migration; never edit a shipped one. Update row mapping and
+  regenerate and commit `migrations.lock.json` with `migrations:lock`.
+- The version identifies an applied migration. On rebase, renumber only your
+  never-applied migration. Never hand-edit or drop lock entries. See
+  `docs/migrations.md` for repair.

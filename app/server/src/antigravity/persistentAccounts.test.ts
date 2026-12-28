@@ -1,15 +1,33 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { ServerMessage } from "@assistant/shared";
 import { afterEach, expect, test, vi } from "vitest";
-import { spawnBrokerPidForTests } from "../spawnBroker.ts";
 import {
+  holdAutomaticTurns,
+  resumeAutomaticTurns,
+} from "../automaticTurnHold.ts";
+import { closeDb, getDb } from "../db/index.ts";
+import { sessionListRevisions } from "../db/sessionListChanges.ts";
+import { sessionStore } from "../db/sessionStore.ts";
+import { assertSessionDrive } from "../harnesses/sessionDrive.ts";
+import { SessionLogStore } from "../session/log/store.ts";
+import { SessionRuntime } from "../session/runtime/runtime.ts";
+import { spawnBrokerPidForTests } from "../spawnBroker.ts";
+import { deferred } from "../test/deferred.ts";
+import { parseServerFrame } from "../test/serverFrames.ts";
+import { ENGINE_METHODS } from "../workerProtocol/engineMethods.ts";
+import {
+  answerNextInProcessWorkerCallForTests,
   ensureInProcessWorker,
   inProcessWorkerEnginesForTests,
+  inProcessWorkerEpochForTests,
   inProcessWorkerQuiescentForTests,
+  inProcessWorkerServedForTests,
 } from "../workers/inProcessWorker.ts";
 import { createAntigravityAccounts } from "./accounts.ts";
 import { createBrokerAntigravityHost } from "./brokerHost.ts";
@@ -25,6 +43,7 @@ const io = vi.hoisted(() => ({
   rename: undefined as ((to: string) => void) | undefined,
   sync: undefined as ((fd: number) => void) | undefined,
   afterStatusQuiet: undefined as (() => void) | undefined,
+  afterNativeQuiet: undefined as (() => boolean) | undefined,
 }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof import("node:fs")>();
@@ -54,8 +73,13 @@ vi.mock("./brokerHost.ts", async (load) => {
         adoptSlot(id: string) {
           const slot = host.adoptSlot(id);
           let completedStatus = false;
+          let launched = false;
           return {
             ...slot,
+            launch(command: Parameters<typeof slot.launch>[0]) {
+              launched = true;
+              return slot.launch(command);
+            },
             async exec(command: Parameters<typeof slot.exec>[0]) {
               completedStatus = false;
               const result = await slot.exec(command);
@@ -69,6 +93,10 @@ vi.mock("./brokerHost.ts", async (load) => {
               if (completedStatus && quiet) {
                 completedStatus = false;
                 io.afterStatusQuiet?.();
+              }
+              if (launched && quiet) {
+                launched = false;
+                return io.afterNativeQuiet?.() ?? quiet;
               }
               return quiet;
             },
@@ -87,7 +115,7 @@ const status = "login --status";
 const blocked = "requires offline reconciliation";
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
-  io.rename = io.sync = io.afterStatusQuiet = undefined;
+  io.rename = io.sync = io.afterStatusQuiet = io.afterNativeQuiet = undefined;
   const failures = [];
   for (const cleanup of cleanups.splice(0).reverse()) {
     try {
@@ -96,6 +124,7 @@ afterEach(async () => {
       failures.push(error);
     }
   }
+  closeDb();
   vi.unstubAllEnvs();
   if (failures.length)
     throw new AggregateError(failures, "Synthetic account cleanup failed.");
@@ -109,6 +138,7 @@ type TraceRow = {
   parent?: number;
   pid?: number;
   method?: string;
+  params?: Record<string, unknown>;
 };
 
 function groupPresent(pid: number) {
@@ -406,6 +436,850 @@ test("recovers the original slot lazily with a new Worker generation and no repl
     });
   }
   expect(f.read()).toBe(bytes);
+});
+
+const pilotSelection = { accountId: id, slotId: original, ...select };
+const nativeEffects = ["session/new", "session/resume", "session/prompt"];
+type PilotHandle = Awaited<
+  ReturnType<ReturnType<typeof acquire>["createConversation"]>
+>;
+
+async function runDiskTurn({ appId, adapter }: PilotHandle, text: string) {
+  const log = new SessionLogStore();
+  const runtime = new SessionRuntime(log);
+  try {
+    runtime.createSession(appId, adapter);
+    const receipt = runtime.prompt(appId, text);
+    await receipt;
+    expect(receipt.outcome).toMatchObject({ stopReason: "end" });
+    const seq = log.open(appId).rawEntries().at(-1)?.seq ?? 0;
+    expect(seq).toBeGreaterThan(0);
+    return seq;
+  } finally {
+    runtime.closeForTeardown(appId);
+    await runtime.releaseHarness(appId);
+    // Also covers a failure before createSession registered the adapter.
+    await adapter.dispose();
+  }
+}
+
+async function endPilotWorker(action: () => Promise<void>) {
+  const connection = ensureInProcessWorker();
+  const quiescent = inProcessWorkerQuiescentForTests();
+  try {
+    await action();
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
+  } finally {
+    connection.end("synthetic pilot phase ended");
+    await quiescent;
+  }
+}
+
+function logMessages(appId: string) {
+  return new SessionLogStore()
+    .open(appId)
+    .rawEntries()
+    .flatMap((entry) =>
+      entry.type === "message"
+        ? [{ role: entry.role, content: entry.content, seq: entry.seq }]
+        : [],
+    );
+}
+
+function expectNoGroups(trace: TraceRow[]) {
+  for (const { pid } of trace) if (pid) expect(groupPresent(pid)).toBe(false);
+}
+
+test("explicit pilot reopen recovers the original native conversation and disk log after discarding the first generation", async () => {
+  const { hub } = await import("../hub.ts");
+  const { Connection } = await import("../connection.ts");
+  const { sessionRuntime } = await import("../session/runtimeInstance.ts");
+  const f = fixture();
+  const a = f.provision();
+  const nativeId = "native-cold-reopen";
+  a.configure({ diskResume: true, nativeId, resumeEcho: "omitted" });
+  const code = "synthetic-8d23-context";
+  const firstText = `remember ${code}`;
+  const secondText = "recall the earlier code";
+  let appId = "";
+  let firstProfile = "";
+  let firstEpoch: number | undefined;
+  let firstSeq = 0;
+  let secondSeq = 0;
+
+  await endPilotWorker(async () => {
+    const owner = acquire(f.paths);
+    try {
+      await owner.enroll(id, original);
+      firstProfile = (await owner.resolve(id, original)).profileKey;
+      const created = await owner.createConversation(pilotSelection);
+      appId = created.appId;
+      try {
+        expect(appId).not.toBe(nativeId);
+        expect(created).not.toHaveProperty("resume");
+        expect(created.adapter.getBinding()).toEqual({
+          provider: "antigravity",
+          nativeId,
+        });
+        expect(sessionStore.get(appId)).toMatchObject({
+          scope: "user",
+          purpose: "chat",
+          agentType: "assistant",
+          mode: "build",
+          harness: "antigravity",
+          providerSessionId: nativeId,
+          messageCount: 0,
+        });
+        expect(sessionStore.get(appId)?.credentialProfileId).toBeUndefined();
+        expect(sessionListRevisions([appId]).get(appId)).toBeGreaterThan(0);
+        expect(
+          a.methods().filter((method) => nativeEffects.includes(method)),
+        ).toEqual(["session/new"]);
+        firstEpoch = inProcessWorkerEpochForTests();
+        expect(firstEpoch).toBeDefined();
+        firstSeq = await runDiskTurn(created, firstText);
+      } finally {
+        await created.adapter.dispose();
+      }
+    } finally {
+      owner.close();
+    }
+  });
+  expectNoGroups(a.trace());
+  expect(fs.existsSync(f.marker)).toBe(false);
+  expect(sessionStore.get(appId)?.messageCount).toBe(2);
+  expect(sessionStore.getUsageTotals(appId)).toMatchObject({
+    inputTokens: 7,
+    outputTokens: 2,
+    usageTurns: 1,
+    assistantTurns: 1,
+  });
+  const [binding] = sessionStore.bindings(appId);
+  expect(binding).toMatchObject({
+    seq: 1,
+    startedSeq: 0,
+    nativeSessionId: nativeId,
+    model: select.model,
+    thinkingLevel: select.effort,
+  });
+  const logPath = new SessionLogStore().pathFor(appId);
+  const beforeLog = fs.readFileSync(logPath, "utf8");
+  closeDb();
+
+  const beforeView = a.trace();
+  const served = inProcessWorkerServedForTests();
+  const view = hub.viewById(appId);
+  expect(view).toMatchObject({
+    live: false,
+    harness: "antigravity",
+    id: appId,
+  });
+  expect(view?.sessionFile).toBeUndefined();
+  const row = hub.listSessions().find(({ id: itemId }) => itemId === appId);
+  expect(row).toMatchObject({
+    id: appId,
+    harness: "antigravity",
+    messageCount: 2,
+  });
+  const sent: ServerMessage[] = [];
+  const connection = new Connection({
+    OPEN: 1,
+    readyState: 1,
+    send: (frame: string | Buffer) => sent.push(parseServerFrame(frame)),
+  } as unknown as ConstructorParameters<typeof Connection>[0]);
+  try {
+    await connection.handle({ type: "loadSession", id: appId });
+    const snapshot = sent.find(({ type }) => type === "snapshot");
+    expect(snapshot).toBeDefined();
+    expect(JSON.stringify(snapshot)).toContain(`Stored ${code}`);
+    const projection = JSON.stringify({ row, sent });
+    const persisted = sessionStore.readAntigravityBinding(appId)!;
+    for (const value of [
+      email,
+      a.home,
+      nativeId,
+      firstProfile,
+      id,
+      original,
+      persisted.installation,
+    ])
+      expect(projection).not.toContain(JSON.stringify(value));
+    expect(() => assertSessionDrive(appId)).toThrow(
+      "Antigravity is not available in Pandeck yet.",
+    );
+    await expect(hub.acquireById(appId)).rejects.toThrow(
+      "Antigravity is not available in Pandeck yet.",
+    );
+  } finally {
+    connection.dispose();
+    await sessionRuntime.disposeSession(appId);
+  }
+  expect(a.trace()).toEqual(beforeView);
+  expect(inProcessWorkerServedForTests()).toBe(served);
+  expect(fs.readFileSync(logPath, "utf8")).toBe(beforeLog);
+
+  await endPilotWorker(async () => {
+    const owner = acquire(f.paths);
+    try {
+      expect(a.trace()).toEqual(beforeView);
+      const reopened = await owner.resumeConversation(appId);
+      try {
+        expect(reopened.appId).toBe(appId);
+        expect(reopened.adapter.getBinding().nativeId).toBe(nativeId);
+        const generation = await owner.resolve(id, original);
+        expect(generation.profileKey).not.toBe(firstProfile);
+        expect(inProcessWorkerEpochForTests()).not.toBe(firstEpoch);
+        expect(fs.readFileSync(logPath, "utf8")).toBe(beforeLog);
+        expect(
+          a.methods().filter((method) => nativeEffects.includes(method)),
+        ).toEqual(["session/new", "session/prompt", "session/resume"]);
+        expect(sessionStore.bindings(appId)).toEqual([binding]);
+        secondSeq = await runDiskTurn(reopened, secondText);
+        const verified = a.trace();
+        await expect(
+          generation.open({
+            ...select,
+            resume: { profileKey: firstProfile, sessionId: nativeId },
+          }),
+        ).rejects.toThrow("Invalid Antigravity engine open.");
+        expect(a.trace()).toEqual(verified);
+      } finally {
+        await reopened.adapter.dispose();
+      }
+    } finally {
+      owner.close();
+    }
+  });
+  expect(secondSeq).toBeGreaterThan(firstSeq);
+  expectNoGroups(a.trace());
+  expect(fs.existsSync(f.marker)).toBe(false);
+  const trace = a.trace();
+  expect(
+    trace.flatMap(({ method }) =>
+      method && nativeEffects.includes(method) ? [method] : [],
+    ),
+  ).toEqual([
+    "session/new",
+    "session/prompt",
+    "session/resume",
+    "session/prompt",
+  ]);
+  expect(
+    trace.find(({ method }) => method === "session/resume")?.params?.sessionId,
+  ).toBe(nativeId);
+  expect(
+    trace
+      .filter(({ method }) => method === "session/prompt")
+      .map(({ params }) => params),
+  ).toEqual(
+    [firstText, secondText].map((text) => ({
+      sessionId: nativeId,
+      prompt: [{ type: "text", text }],
+    })),
+  );
+  for (const { index, pid } of trace.flatMap(({ argv, pid }, index) =>
+    argv?.[0] === "acp" ? [{ index, pid }] : [],
+  )) {
+    expect(trace[index - 1]?.argv?.join(" ")).toBe(status);
+    expect(pid).toBeGreaterThan(1);
+  }
+  expect(
+    new Set(
+      trace.filter(({ argv }) => argv?.[0] === "acp").map(({ pid }) => pid),
+    ).size,
+  ).toBe(2);
+  expect(
+    trace
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => params),
+  ).toEqual(
+    [1, 2].flatMap(() => [
+      { sessionId: nativeId, configId: "model", value: select.model },
+      { sessionId: nativeId, configId: "thought_level", value: select.effort },
+    ]),
+  );
+  closeDb();
+  try {
+    const messages = logMessages(appId);
+    expect(messages.map(({ seq }) => seq)).toEqual(
+      messages.map(({ seq }) => seq).sort((a, b) => a - b),
+    );
+    expect(new Set(messages.map(({ seq }) => seq)).size).toBe(4);
+    expect(messages.map(({ role, content }) => [role, content])).toEqual([
+      ["user", [{ type: "text", text: firstText }]],
+      ["assistant", [{ type: "text", text: `Stored ${code}` }]],
+      ["user", [{ type: "text", text: secondText }]],
+      ["assistant", [{ type: "text", text: `Recovered ${code}` }]],
+    ]);
+    expect(sessionStore.get(appId)?.messageCount).toBe(4);
+    expect(sessionStore.getUsageTotals(appId)).toMatchObject({
+      inputTokens: 14,
+      outputTokens: 4,
+      usageTurns: 2,
+      assistantTurns: 2,
+    });
+    expect(sessionStore.bindings(appId)).toEqual([binding]);
+  } finally {
+    closeDb();
+  }
+});
+
+async function savedPilot() {
+  const { f, a, owner } = await enrolled();
+  cleanups.push(() => owner.close());
+  const connection = f.worker();
+  const nativeId = `synthetic-native-${randomUUID()}`;
+  a.configure({ nativeId });
+  const created = await owner.createConversation(pilotSelection);
+  await created.adapter.dispose();
+  return { f, a, owner, connection, appId: created.appId, nativeId };
+}
+
+test("same names and login in another installation or replacement slot never reach status", async () => {
+  const { f, a, owner, appId } = await savedPilot();
+  const copy = fixture();
+  const copied = copy.provision();
+  const other = acquire(copy.paths);
+  try {
+    await other.enroll(id, original);
+    expect(other.configured()).toEqual(owner.configured());
+    const before = copied.trace();
+    await expect(other.resumeConversation(appId)).rejects.toThrow(
+      "saved binding is unavailable",
+    );
+    expect(copied.trace()).toEqual(before);
+  } finally {
+    other.close();
+  }
+  const replacement = f.provision("replacement");
+  owner.disconnect(id, original);
+  const originalTrace = a.trace();
+  await expect(owner.resumeConversation(appId)).rejects.toThrow(
+    "association is unavailable",
+  );
+  await owner.enroll(id, "replacement");
+  const before = replacement.trace();
+  await expect(owner.resumeConversation(appId)).rejects.toThrow(
+    "association is unavailable",
+  );
+  expect(replacement.trace()).toEqual(before);
+  expect(a.trace()).toEqual(originalTrace);
+  expect(sessionStore.readAntigravityBinding(appId)?.slotId).toBe(original);
+});
+
+test("the original slot must still exist, even if its association is enabled", async () => {
+  const { f, a, owner, appId } = await savedPilot();
+  const trace = a.trace();
+  owner.close();
+  fs.renameSync(
+    join(f.paths.profileRoot, original),
+    join(f.paths.profileRoot, "moved"),
+  );
+  const successor = acquire(f.paths);
+  try {
+    expect(successor.configured()).toEqual([
+      { accountId: id, slotId: original, enabled: true },
+    ]);
+    await expect(successor.resumeConversation(appId)).rejects.toThrow();
+    expect(
+      fs
+        .readFileSync(
+          join(f.paths.profileRoot, "moved", "home", "trace"),
+          "utf8",
+        )
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as TraceRow),
+    ).toEqual(trace);
+  } finally {
+    try {
+      successor.close();
+    } finally {
+      fs.renameSync(
+        join(f.paths.profileRoot, "moved"),
+        join(f.paths.profileRoot, original),
+      );
+    }
+  }
+});
+
+test.each(["signed out", "login drift"] as const)(
+  "cached original profile still probes and durably disables %s",
+  async (failure) => {
+    const { f, a, owner, appId, nativeId } = await savedPilot();
+    if (failure === "signed out") a.signOut();
+    else a.configure({ nativeId, email: "different-synthetic@example.test" });
+    const before = a.trace().length;
+    await expect(owner.resumeConversation(appId)).rejects.toThrow(
+      "could not open",
+    );
+    expect(
+      a
+        .trace()
+        .slice(before)
+        .map(({ argv }) => argv?.join(" ")),
+    ).toEqual([status]);
+    expect(owner.configured()).toEqual([
+      { accountId: id, slotId: original, enabled: false },
+    ]);
+    owner.close();
+    const successor = acquire(f.paths);
+    try {
+      const checked = a.trace();
+      await expect(successor.resumeConversation(appId)).rejects.toThrow(
+        "association is unavailable",
+      );
+      expect(a.trace()).toEqual(checked);
+    } finally {
+      successor.close();
+    }
+  },
+);
+
+test("pilot accepts only new selections or a known eligible app id; archive and pending stay untouched", async () => {
+  const { a, owner, appId, nativeId } = await savedPilot();
+  const initial = a.trace();
+  for (const invalid of [
+    Object.create(pilotSelection) as typeof pilotSelection,
+    { ...pilotSelection, nativeId },
+    { ...pilotSelection, slotId: "../relative" },
+    { ...pilotSelection, model: "" },
+    { ...pilotSelection, model: "model-\ud800" },
+    { ...pilotSelection, effort: "\0" },
+    { ...pilotSelection, effort: "effort-\udc00" },
+  ])
+    await expect(owner.createConversation(invalid)).rejects.toThrow(
+      "Invalid Antigravity engine open",
+    );
+  for (const invalid of [nativeId, "not-an-app-id"])
+    await expect(owner.resumeConversation(invalid)).rejects.toThrow(
+      "saved binding is unavailable",
+    );
+  const lookup = vi.spyOn(sessionStore, "readAntigravityBinding");
+  try {
+    for (const invalid of ["", "\0", "app-\ud800", "app-\udc00"])
+      await expect(owner.resumeConversation(invalid)).rejects.toThrow(
+        "saved binding is unavailable",
+      );
+    expect(lookup).not.toHaveBeenCalled();
+  } finally {
+    lookup.mockRestore();
+  }
+  const db = getDb();
+  for (const [damage, restore] of [
+    [
+      "UPDATE session_index SET scope = 'internal'",
+      "UPDATE session_index SET scope = 'user'",
+    ],
+    [
+      "UPDATE session_index SET agent_type = 'developer'",
+      "UPDATE session_index SET agent_type = 'assistant'",
+    ],
+    [
+      "UPDATE session_index SET mode = 'plan'",
+      "UPDATE session_index SET mode = 'build'",
+    ],
+    [
+      "UPDATE session_index SET requires_enterprise = 1",
+      "UPDATE session_index SET requires_enterprise = 0",
+    ],
+    [
+      "UPDATE session_index SET model = 'contradictory'",
+      "UPDATE session_index SET model = 'exact-model'",
+    ],
+    [
+      "UPDATE session_engine_binding SET seq = 2",
+      "UPDATE session_engine_binding SET seq = 1",
+    ],
+    [
+      "UPDATE session_engine_binding SET ended_at_ms = 9",
+      "UPDATE session_engine_binding SET ended_at_ms = NULL",
+    ],
+    [
+      "UPDATE session_engine_binding SET antigravity_slot_id = 'bad/path'",
+      "UPDATE session_engine_binding SET antigravity_slot_id = 'original'",
+    ],
+  ] as const) {
+    const where = damage.includes("session_index")
+      ? " WHERE id = ?"
+      : " WHERE session_id = ?";
+    db.prepare(damage + where).run(appId);
+    try {
+      await expect(owner.resumeConversation(appId)).rejects.toThrow(
+        "saved binding is unavailable",
+      );
+    } finally {
+      db.prepare(restore + where).run(appId);
+    }
+  }
+  holdAutomaticTurns(appId);
+  await expect(owner.resumeConversation(appId)).rejects.toThrow(
+    "saved binding is unavailable",
+  );
+  expect(a.trace()).toEqual(initial);
+  expect(resumeAutomaticTurns(appId)).toBe(true);
+  sessionStore.setArchived(appId, true);
+  const pending = {
+    model: { provider: "claude-sdk", id: "sonnet" },
+    thinkingLevel: "off",
+    account: { kind: "automatic" },
+    setBy: "user",
+  } as const;
+  sessionStore.setPendingRuntime(appId, pending);
+  const reopened = await owner.resumeConversation(appId);
+  try {
+    expect(reopened.adapter.getBinding().nativeId).toBe(nativeId);
+    expect(sessionStore.get(appId)?.pendingRuntime).toEqual(pending);
+    expect(sessionStore.get(appId)?.archivedAt).toBeDefined();
+  } finally {
+    await reopened.adapter.dispose();
+  }
+  sessionStore.markDeleted(appId);
+  const after = a.trace();
+  await expect(owner.resumeConversation(appId)).rejects.toThrow(
+    "saved binding is unavailable",
+  );
+  expect(a.trace()).toEqual(after);
+});
+
+test.each([
+  [{ missingResume: true }, []],
+  [{ rejectResume: true }, ["session/resume"]],
+  [{ resumeEcho: "conflicting" }, ["session/resume"]],
+  [{ missingModel: true }, ["session/resume"]],
+] as const)(
+  "native setup failure %j never falls back or changes the binding",
+  async (options, effects) => {
+    const { a, owner, appId, nativeId } = await savedPilot();
+    a.configure({ nativeId, ...options });
+    const before = a.methods().length;
+    const saved = sessionStore.readAntigravityBinding(appId);
+    await expect(owner.resumeConversation(appId)).rejects.toThrow(
+      "could not open",
+    );
+    expect(
+      a
+        .methods()
+        .slice(before)
+        .filter((method) => nativeEffects.includes(method)),
+    ).toEqual(effects);
+    expectNoGroups(a.trace());
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
+    expect(sessionStore.readAntigravityBinding(appId)).toEqual(saved);
+  },
+);
+
+test.each(["Stop", "abort"] as const)(
+  "%s during status prevents ACP launch",
+  async (operation) => {
+    const { f, a, owner, appId, nativeId } = await savedPilot();
+    a.configure({ nativeId, holdStatus: true });
+    const before = a.trace().length;
+    const controller = new AbortController();
+    const reopening = f.track(
+      owner.resumeConversation(appId, controller.signal),
+    );
+    await a.seen(({ argv }) => argv?.join(" ") === status, before);
+    if (operation === "Stop") holdAutomaticTurns(appId);
+    else controller.abort();
+    a.release("status");
+    await expect(reopening).rejects.toThrow("could not open");
+    expect(
+      a
+        .trace()
+        .slice(before)
+        .map(({ argv }) => argv?.join(" ")),
+    ).toEqual([status]);
+    expectNoGroups(a.trace());
+  },
+);
+
+test.each([
+  "enterprise upgrade",
+  "tombstone",
+  "binding changed",
+  "owner closing",
+  "Worker loss",
+] as const)(
+  "%s during initialize prevents native resume",
+  async (operation) => {
+    const { f, a, owner, appId, nativeId, connection } = await savedPilot();
+    a.configure({ nativeId, holdInitialize: true });
+    const before = a.trace().length;
+    const reopening = f.track(owner.resumeConversation(appId));
+    await a.seen(({ method }) => method === "initialize", before);
+    if (operation === "enterprise upgrade")
+      sessionStore.requireEnterprise(appId);
+    if (operation === "tombstone") sessionStore.markDeleted(appId);
+    if (operation === "binding changed") {
+      const db = getDb();
+      db.prepare(
+        "UPDATE session_index SET provider_session_id = 'stale-capture' WHERE id = ?",
+      ).run(appId);
+      db.prepare(
+        "UPDATE session_engine_binding SET native_session_id = 'stale-capture' WHERE session_id = ?",
+      ).run(appId);
+      expect(sessionStore.readAntigravityBinding(appId)?.nativeId).toBe(
+        "stale-capture",
+      );
+    }
+    if (operation === "owner closing")
+      expect(() => owner.close()).toThrow("owner is busy");
+    if (operation === "Worker loss")
+      connection.end("synthetic loss during pilot initialize");
+    a.release("initialize");
+    await expect(reopening).rejects.toThrow("could not open");
+    expect(
+      a
+        .trace()
+        .slice(before)
+        .flatMap(({ method }) => (method ? [method] : [])),
+    ).toEqual(["initialize"]);
+    expectNoGroups(a.trace());
+    expect(fs.existsSync(f.marker)).toBe(true);
+    owner.close();
+  },
+);
+
+test("a stale Worker open answer closes the native session before giving up account ownership", async () => {
+  const { f, a, owner, appId, nativeId } = await savedPilot();
+  const answered = deferred<void>();
+  const finishAnswer = deferred<void>();
+  const disarm = answerNextInProcessWorkerCallForTests(
+    ENGINE_METHODS.open,
+    async (payload, signal, real) => {
+      const answer = await real(payload, signal);
+      answered.resolve();
+      await finishAnswer.promise;
+      return answer;
+    },
+  );
+  a.configure({ nativeId, holdClose: true });
+  const before = a.trace().length;
+  const reopening = f.track(owner.resumeConversation(appId));
+  try {
+    await Promise.race([answered.promise, reopening]);
+    expect(
+      a
+        .trace()
+        .slice(before)
+        .map(({ method }) => method),
+    ).toContain("session/resume");
+    holdAutomaticTurns(appId);
+    finishAnswer.resolve();
+    await a.seen(({ method }) => method === "session/close", before);
+    expect(inProcessWorkerEnginesForTests()).toBe(1);
+    expect(() => owner.close()).toThrow("owner is busy");
+    expect(() => acquire(f.paths)).toThrow("ownership could not be acquired");
+    a.release("close");
+    await expect(reopening).rejects.toThrow("saved binding is unavailable");
+    expectNoGroups(a.trace());
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
+    owner.close();
+  } finally {
+    finishAnswer.resolve();
+    a.release("close");
+    disarm();
+  }
+});
+
+test.each(["before Worker dispatch", "at native dispatch"] as const)(
+  "Stop fences prompts %s on a returned pilot adapter",
+  async (boundary) => {
+    const { a, owner, appId } = await savedPilot();
+    const handle = await owner.resumeConversation(appId);
+    const before = a.trace().length;
+    const release = deferred<void>();
+    const entered = deferred<void>();
+    const disarm =
+      boundary === "at native dispatch"
+        ? answerNextInProcessWorkerCallForTests(
+            ENGINE_METHODS.command,
+            async (payload, signal, real) => {
+              entered.resolve();
+              await release.promise;
+              return real(payload, signal);
+            },
+          )
+        : undefined;
+    try {
+      if (!disarm) holdAutomaticTurns(appId);
+      const prompt = handle.adapter.prompt("must not reach the synthetic peer");
+      if (disarm) {
+        await Promise.race([entered.promise, prompt]);
+        holdAutomaticTurns(appId);
+        release.resolve();
+      }
+      await expect(prompt).resolves.toMatchObject({ stopReason: "error" });
+    } finally {
+      release.resolve();
+      disarm?.();
+      await handle.adapter.dispose();
+    }
+    expect(
+      a
+        .trace()
+        .slice(before)
+        .map(({ method }) => method),
+    ).toEqual(["session/close"]);
+    expectNoGroups(a.trace());
+  },
+);
+
+test("a legacy registry account id remains readable but cannot be used for a pilot binding", async () => {
+  const f = fixture();
+  const a = f.provision();
+  const accountId = "legacy-\ud800";
+  const owner = acquire(f.paths);
+  try {
+    await owner.enroll(accountId, original);
+  } finally {
+    owner.close();
+  }
+  const registry = f.read();
+  const before = a.trace();
+  const successor = acquire(f.paths);
+  try {
+    expect(successor.configured()).toEqual([
+      { accountId, slotId: original, enabled: true },
+    ]);
+    await expect(
+      successor.createConversation({ ...pilotSelection, accountId }),
+    ).rejects.toThrow("Invalid Antigravity engine open");
+    expect(a.trace()).toEqual(before);
+    expect(f.read()).toBe(registry);
+  } finally {
+    successor.close();
+  }
+});
+
+test.each([
+  ["high", "high-native-\ud800"],
+  ["low", "low-native-\udc00"],
+])(
+  "a lone %s surrogate in the native id leaves no saved pilot authority",
+  async (kind, nativeId) => {
+    const { f, a, owner } = await enrolled();
+    cleanups.push(() => owner.close());
+    f.worker();
+    a.configure({ nativeId });
+    const durable = () => ({
+      sessions: getDb()
+        .prepare(
+          "SELECT id, provider_session_id FROM session_index ORDER BY id",
+        )
+        .all(),
+      bindings: getDb()
+        .prepare(
+          "SELECT * FROM session_engine_binding ORDER BY session_id, seq",
+        )
+        .all(),
+      revisions: getDb()
+        .prepare("SELECT * FROM session_list_revisions ORDER BY session_id")
+        .all(),
+      nextRevision: getDb()
+        .prepare(
+          "SELECT next_id FROM sequences WHERE entity_type = 'session_list_revision'",
+        )
+        .get(),
+    });
+    const before = durable();
+    const published = vi.fn();
+    const unsubscribe = sessionStore.subscribeLiveness(published);
+    let failure: unknown;
+    try {
+      const opened = await owner.createConversation(pilotSelection);
+      await opened.adapter.dispose();
+    } catch (error) {
+      failure = error;
+    } finally {
+      unsubscribe();
+    }
+    closeDb();
+    expect(durable()).toEqual(before);
+    expect(failure).toEqual(
+      new Error("Antigravity session could not be saved."),
+    );
+    expect(published).not.toHaveBeenCalled();
+    expect(a.methods()).toEqual([
+      "initialize",
+      "session/new",
+      "session/set_config_option",
+      "session/set_config_option",
+      "session/close",
+    ]);
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
+    expectNoGroups(a.trace());
+
+    // Reuse the same account and slot. The literal replacement character, an
+    // astral character and the original spacing must survive creation and reopen.
+    const validId = ` ${kind}-native-🚀-�-e\u0301 `;
+    a.configure({ nativeId: validId });
+    const created = await owner.createConversation(pilotSelection);
+    await created.adapter.dispose();
+    closeDb();
+    expect(sessionStore.readAntigravityBinding(created.appId)?.nativeId).toBe(
+      validId,
+    );
+    const reopened = await owner.resumeConversation(created.appId);
+    try {
+      expect(reopened.adapter.getBinding().nativeId).toBe(validId);
+    } finally {
+      await reopened.adapter.dispose();
+    }
+    expect(
+      a
+        .trace()
+        .filter(({ method }) => method === "session/resume")
+        .map(({ params }) => params?.sessionId),
+    ).toEqual([validId]);
+    expect(inProcessWorkerEnginesForTests()).toBe(0);
+    expectNoGroups(a.trace());
+  },
+);
+
+test("native creation followed by a duplicate native id closes without overwriting the first pilot binding", async () => {
+  const { a, owner, appId, nativeId } = await savedPilot();
+  const saved = sessionStore.readAntigravityBinding(appId);
+  const before = a.methods().length;
+  await expect(owner.createConversation(pilotSelection)).rejects.toThrow(
+    "session could not be saved",
+  );
+  expect(a.methods().slice(before)).toEqual([
+    "initialize",
+    "session/new",
+    "session/set_config_option",
+    "session/set_config_option",
+    "session/close",
+  ]);
+  const rows = sessionStore
+    .list()
+    .filter((row) => row.providerSessionId === nativeId);
+  expect(rows.map((row) => row.id)).toEqual([appId]);
+  expect(sessionStore.readAntigravityBinding(appId)).toEqual(saved);
+  expectNoGroups(a.trace());
+});
+
+test("lost quiet after a pilot reopen preserves the offline reconciliation fence", async () => {
+  const { f, a, owner } = await enrolled();
+  f.worker();
+  a.configure({ nativeId: `synthetic-native-${randomUUID()}` });
+  const created = await owner.createConversation(pilotSelection);
+  await created.adapter.dispose();
+  const reopened = await owner.resumeConversation(created.appId);
+  io.afterNativeQuiet = () => false;
+  await expect(reopened.adapter.dispose()).rejects.toThrow(
+    "cleanup was not confirmed",
+  );
+  expectNoGroups(a.trace());
+  const before = a.trace();
+  expect(() => owner.close()).toThrow(blocked);
+  expect(() => acquire(f.paths)).toThrow("ownership could not be acquired");
+  await expect(owner.resumeConversation(created.appId)).rejects.toThrow(
+    blocked,
+  );
+  expect(a.trace()).toEqual(before);
+  expect(fs.existsSync(f.marker)).toBe(true);
 });
 
 test("one canonical owner across independent processes; a killed owner leaves custody blocked", async () => {
