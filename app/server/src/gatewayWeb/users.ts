@@ -19,4 +19,11 @@ export interface GatewayWebUsers {
   ):
     | { id: string; label: string; email?: string; googleSubject?: string }
     | undefined;
+  /**
+   * The user's email only when no other user holds it (any case), since only
+   * then does it name this user in another system (Open Pandeck finds the
+   * Coder user by it); else undefined. Read only on that route, which refuses
+   * without it, so a users port without the method never opens Pandeck.
+   */
+  uniqueEmail?(id: string): string | undefined;
 }

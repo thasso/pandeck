@@ -22,6 +22,7 @@ import {
   integrationClientFor,
   integrationClientsFor,
   startEdge,
+  uniqueEmail,
   webUser,
 } from "./gatewayEdge.ts";
 
@@ -145,6 +146,22 @@ test("webUser: the Google subject only for Google's issuer, and nothing else of 
     id: "u3",
     label: "Three",
   });
+});
+
+test("uniqueEmail: the email only when no other user holds it, any case", () => {
+  const users = [
+    { id: "u1", label: "One", email: "Same@example.test" },
+    { id: "u2", label: "Two", email: "same@EXAMPLE.test" },
+    { id: "u3", label: "Three", email: "other@example.test" },
+    { id: "u4", label: "Four" },
+    { id: "u5", label: "Five" },
+  ];
+  assert.equal(uniqueEmail(users, "u1"), undefined);
+  assert.equal(uniqueEmail(users, "u2"), undefined);
+  assert.equal(uniqueEmail(users, "u3"), "other@example.test");
+  // No email, or no such user, is none; two without one share nothing.
+  assert.equal(uniqueEmail(users, "u4"), undefined);
+  assert.equal(uniqueEmail(users, "nobody"), undefined);
 });
 
 /** A UI config with `google` (and the rest as given), and a state dir. */

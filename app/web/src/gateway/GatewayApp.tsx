@@ -54,6 +54,7 @@ import {
   discoverCompatModels,
   lookupEnrollment,
   mintMcpToken,
+  openPandeck,
   removeAccount,
   revokeClient,
   revokeMcpToken,
@@ -540,6 +541,14 @@ export function GatewayApp({
         onSignOut={signOut}
         signingOut={signingOut}
         accounts={{ accounts, login, remove, saveCompat, discoverCompat }}
+        pandeck={
+          page.kind === "signedIn"
+            ? {
+                open: (step) =>
+                  openPandeck({ userId: page.me.userId, ...step }),
+              }
+            : undefined
+        }
         atlassian={{
           status: atlassian,
           save: saveAtlassian,

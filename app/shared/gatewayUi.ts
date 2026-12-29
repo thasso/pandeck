@@ -10,6 +10,8 @@ export interface GatewayUiMe {
   userId: string;
   email: string;
   label: string;
+  /** The page config has a `pandeck` section: the page offers Open Pandeck. */
+  pandeck?: true;
 }
 
 /** Every refusal body of the page's API, a fixed code and nothing else. */
@@ -61,8 +63,53 @@ export interface GatewayUiError {
     | "compat_timeout"
     | "compat_invalid_models"
     | "compat_credential_echo"
-    | "compat_key_missing";
+    | "compat_key_missing"
+    | GatewayUiPandeckRefusal;
 }
+
+/**
+ * Why Open Pandeck did not answer a workspace: no Coder user has the signed-in
+ * email, two of the user's workspaces match, a workspace of the configured name
+ * is not one of them, a create or start was refused, the workspace may not be
+ * started here (dormant, an update it would force), deletion is queued, a stop
+ * or cancellation is in progress, a canceled build needs a stop first, a poll
+ * found it stopped or deleted, its build failed, the app is missing, Coder
+ * refused the gateway, or Coder did not answer.
+ */
+export type GatewayUiPandeckRefusal =
+  | "pandeck_no_account"
+  | "pandeck_ambiguous"
+  | "pandeck_name_taken"
+  | "pandeck_failed"
+  | "pandeck_not_startable"
+  | "pandeck_stopping"
+  | "pandeck_deleting"
+  | "pandeck_needs_stop"
+  | "pandeck_stopped"
+  | "pandeck_build_failed"
+  | "pandeck_app_missing"
+  | "pandeck_denied"
+  | "pandeck_unreachable";
+
+/** Only a click may write. Polls stay on the workspace returned by that click. */
+export type GatewayUiPandeckStep =
+  { poll: false } | { poll: true; workspaceId: string };
+
+/** The gateway only compares the displayed user to the session. */
+export type GatewayUiPandeckOpenRequest = GatewayUiPandeckStep & {
+  userId: string;
+};
+
+/**
+ * `POST /api/pandeck/open`, only where the page config has a `pandeck`
+ * section (404 otherwise): the signed-in user's Pandeck workspace in Coder,
+ * found, started or created. `url` only when `ready`: the app link Coder
+ * answers for that workspace.
+ */
+export type GatewayUiPandeck = {
+  workspaceId: string;
+  workspaceName: string;
+} & ({ state: "preparing" } | { state: "ready"; url: string });
 
 /** A login account's provider, and the kind of login a start begins. */
 export type GatewayUiProvider = "claude" | "openai-codex";
@@ -1142,7 +1189,57 @@ export function decodeGatewayUiMe(value: unknown): GatewayUiMe | undefined {
     typeof label !== "string"
   )
     return undefined;
-  return { userId, email, label };
+  return {
+    userId,
+    email,
+    label,
+    ...((value as Record<string, unknown>).pandeck === true
+      ? { pandeck: true as const }
+      : {}),
+  };
+}
+
+export function decodeGatewayUiPandeckOpenRequest(
+  value: unknown,
+): GatewayUiPandeckOpenRequest | undefined {
+  if (!isRecord(value)) return undefined;
+  const { userId, poll, workspaceId } = value;
+  if (typeof userId !== "string" || !userId || userId.length > 256)
+    return undefined;
+  const keys = Object.keys(value).length;
+  if (poll === false && keys === 2) return { userId, poll };
+  return poll === true &&
+    keys === 3 &&
+    typeof workspaceId === "string" &&
+    workspaceId.length > 0 &&
+    workspaceId.length <= 256
+    ? { userId, poll, workspaceId }
+    : undefined;
+}
+
+/**
+ * A well-formed `GatewayUiPandeck`, or undefined: a `ready` answer must carry
+ * an `https://` `url`; a `preparing` one never keeps one.
+ */
+export function decodeGatewayUiPandeck(
+  value: unknown,
+): GatewayUiPandeck | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { state, workspaceId, workspaceName, url } = value as Record<
+    string,
+    unknown
+  >;
+  if (
+    (state !== "preparing" && state !== "ready") ||
+    typeof workspaceId !== "string" ||
+    workspaceId === "" ||
+    typeof workspaceName !== "string" ||
+    workspaceName === ""
+  )
+    return undefined;
+  if (state === "preparing") return { state, workspaceId, workspaceName };
+  if (typeof url !== "string" || !url.startsWith("https://")) return undefined;
+  return { state, workspaceId, workspaceName, url };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

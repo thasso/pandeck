@@ -3,7 +3,11 @@ import type {
   GatewayUiMe,
   GatewayUiSigninCode,
 } from "@assistant/shared/gatewayUi";
-import { ErrorNote, PaneLoading } from "../components/common/load.tsx";
+import {
+  ErrorNote,
+  PaneLoading,
+  Skeleton,
+} from "../components/common/load.tsx";
 import { LinkButton } from "../components/common/LinkButton.tsx";
 import { Button } from "../components/ui/button.tsx";
 import {
@@ -23,6 +27,7 @@ import type { GatewayApiKeyProps } from "./GatewayApiKey.tsx";
 import type { GatewayForgejoProps } from "./GatewayForgejo.tsx";
 import type { GatewayCoderProps } from "./GatewayCoder.tsx";
 import { GatewayClients, type GatewayClientsProps } from "./GatewayClients.tsx";
+import type { GatewayPandeckProps } from "./GatewayPandeck.tsx";
 import {
   GatewayRequests,
   type GatewayRequestsProps,
@@ -45,6 +50,9 @@ import { LogOut } from "lucide-react";
  * and served from the page's own origin like the entry.
  */
 const SECTIONS_LOADING = "Loading integrations…";
+const GatewayPandeck = lazy(() =>
+  import("./GatewayPandeck.tsx").then((m) => ({ default: m.GatewayPandeck })),
+);
 const GatewayAtlassian = lazy(() =>
   import("./GatewayAtlassian.tsx").then((m) => ({
     default: m.GatewayAtlassian,
@@ -76,7 +84,7 @@ const GatewayApiKey = lazy(() =>
  * reloads, so the one action is Reload.
  */
 class SectionsBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; message?: string },
   { failed: boolean }
 > {
   override state = { failed: false };
@@ -89,7 +97,10 @@ class SectionsBoundary extends Component<
     if (!this.state.failed) return this.props.children;
     return (
       <ErrorNote
-        message="The integration sections could not be loaded. Reload the page to try again."
+        message={
+          this.props.message ??
+          "The integration sections could not be loaded. Reload the page to try again."
+        }
         retryLabel="Reload"
         onRetry={() => window.location.reload()}
       />
@@ -149,6 +160,8 @@ export interface GatewayPageProps {
   signingOut: boolean;
   /** The signed-in user's accounts and logins. */
   accounts?: GatewayAccountsProps | undefined;
+  /** Open Pandeck (AISYS-18), shown when `/api/me` says it is offered. */
+  pandeck?: GatewayPandeckProps | undefined;
   /** The signed-in user's Atlassian credential (Task-1405). */
   atlassian?: GatewayAtlassianProps | undefined;
   /** The signed-in user's Slack connection (Task-1453). */
@@ -186,6 +199,7 @@ export function GatewayPage({
   onSignOut,
   signingOut,
   accounts,
+  pandeck,
   atlassian,
   slack,
   github,
@@ -275,6 +289,31 @@ export function GatewayPage({
               </LinkButton>
             </CardFooter>
           </Card>
+        ) : null}
+        {state.kind === "signedIn" && state.me.pandeck && pandeck ? (
+          <section
+            aria-label="Pandeck"
+            className="flex flex-col gap-4 rounded-xl border border-border bg-card p-5 shadow-sm"
+          >
+            <h2 className="-mx-5 border-b border-border px-5 pb-3 text-base font-semibold">
+              Pandeck
+            </h2>
+            <p className="text-sm text-muted-foreground">
+              Your own Pandeck runs in your personal workspace. The gateway
+              opens it for you, and creates it the first time.
+            </p>
+            <SectionsBoundary message="Pandeck could not be loaded. Reload the page to try again.">
+              <Suspense
+                fallback={
+                  <div role="status" aria-label="Loading Pandeck">
+                    <Skeleton className="h-8 w-28" />
+                  </div>
+                }
+              >
+                <GatewayPandeck {...pandeck} />
+              </Suspense>
+            </SectionsBoundary>
+          </section>
         ) : null}
         {state.kind === "signedIn" && accounts ? (
           <GatewayAccounts {...accounts} />
