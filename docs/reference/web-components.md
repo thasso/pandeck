@@ -709,11 +709,12 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   labelled snap-scroll `listbox` that scrolls its `data-quick-selected` item
   into view) and `QuickPill`, `ProviderAccountRow` (account cards with the
   fixed-height `UsageCycleMeters` slot and its once-a-minute `useCoarseNow`
-  clock), `ModelQuickRow`, `ThinkingSlider`, and the `DiscreteSlider` both
-  sliders are built on (native `range` over a stopped track, so
-  drag/tap/keyboard come for free; `aria-valuetext` carries the spoken value
-  because the raw index means nothing). Callers own only what is offered and
-  what a pick does.
+  clock), `ModelQuickRow` (one pill per model; a selected Claude alias pill
+  opens its exact versions when pressed again), `ThinkingSlider`, and the
+  `DiscreteSlider` both sliders are built on (native `range` over a stopped
+  track, so drag/tap/keyboard come for free; `aria-valuetext` carries the spoken
+  value because the raw index means nothing). Callers own only what is offered
+  and what a pick does.
 - `MemorySettingsSection.tsx` owns the canonical **Memory** Settings section:
   independent use/load, learning-mode (Off/Adaptive/Every turn — experimental),
   maintenance, budget, processor model, and global calls/hour + cost/day ceiling

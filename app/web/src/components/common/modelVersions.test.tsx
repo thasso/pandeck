@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 /**
  * Claude's exact versions in the shared pickers: a search for a version
- * matches only that version, and the quick row keeps one pill per alias.
+ * matches only that version, and the quick row keeps one pill per alias,
+ * which offers its versions when pressed again.
  */
-import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { act, useState } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelOption } from "@assistant/shared";
 import { modelSearchFilter } from "./ModelThinkingSelect.tsx";
 import { ModelQuickRow } from "./RuntimePicker.tsx";
@@ -77,27 +79,105 @@ describe("model search", () => {
 });
 
 describe("the model quick row", () => {
-  const pills = (selected: ModelOption) =>
-    [
-      ...new DOMParser()
-        .parseFromString(
-          renderToStaticMarkup(
-            <ModelQuickRow
-              models={[opus, opus56, opus55]}
-              selected={selected}
-              onSelect={() => {}}
-            />,
-          ),
-          "text/html",
-        )
-        .querySelectorAll('[role="option"]'),
-    ].map((pill) => pill.getAttribute("title"));
+  const gpt = model({ id: "gpt-6", name: "GPT-6", provider: "openai-codex" });
+  let host: HTMLDivElement;
+  let root: Root;
+  const picked: string[] = [];
 
-  it("offers the alias, naming its version, and the versions behind one trigger", () => {
-    expect(pills(opus)).toEqual(["Use Opus (runs Opus-5.6)"]);
+  function Row({ initial }: { initial: ModelOption }) {
+    const [selected, setSelected] = useState(initial);
+    return (
+      <ModelQuickRow
+        models={[opus, opus56, opus55, gpt]}
+        selected={selected}
+        onSelect={(next) => {
+          picked.push(next.id);
+          setSelected(next);
+        }}
+      />
+    );
+  }
+  const show = (initial: ModelOption) =>
+    act(async () => root.render(<Row initial={initial} />));
+  const pills = () => [
+    ...host.querySelectorAll<HTMLElement>('[role="option"]'),
+  ];
+  const menuItems = () => [
+    ...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
+  ];
+  // A quick tap: the whole press lands before the frame a menu opens on.
+  const press = (element: HTMLElement | undefined) =>
+    act(async () => {
+      element?.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerType: "touch",
+        }),
+      );
+      element?.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+      );
+      element?.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      element?.click();
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+    });
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    Element.prototype.scrollIntoView ??= () => {};
+    picked.length = 0;
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
   });
 
-  it("shows a selected exact version as its own pill", () => {
-    expect(pills(opus55)).toEqual(["Use Opus (runs Opus-5.6)", "Use Opus-5.5"]);
+  it("marks only a model with versions, selected or not", async () => {
+    await show(gpt);
+    const carets = () =>
+      pills().map((pill) => pill.getAttribute("aria-haspopup"));
+    expect(pills().map((pill) => pill.textContent)).toEqual([
+      "Opus5.6",
+      "GPT-6",
+    ]);
+    expect(carets()).toEqual(["menu", null]);
+  });
+
+  it("selects on the first press and offers the versions on the next", async () => {
+    await show(gpt);
+    await press(pills()[0]);
+    expect(picked).toEqual(["opus"]);
+    expect(menuItems()).toEqual([]);
+
+    await press(pills()[0]);
+    expect(menuItems().map((item) => item.textContent)).toEqual([
+      "Latest5.6",
+      "5.6",
+      "5.5",
+    ]);
+    await press(menuItems()[2]);
+    expect(picked).toEqual(["opus", "claude-opus-5-5"]);
+  });
+
+  it("keeps a pinned version on its alias's pill", async () => {
+    await show(opus55);
+    expect(
+      pills().map((pill) => [
+        pill.textContent,
+        pill.getAttribute("aria-selected"),
+      ]),
+    ).toEqual([
+      ["Opus5.5", "true"],
+      ["GPT-6", "false"],
+    ]);
+    await press(pills()[0]);
+    await press(menuItems()[0]);
+    expect(picked).toEqual(["opus"]);
+    expect(pills()[0]?.textContent).toBe("Opus5.6");
   });
 });
