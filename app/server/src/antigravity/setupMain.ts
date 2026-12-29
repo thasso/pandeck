@@ -25,7 +25,7 @@ type Command =
       preference: NonNullable<ReturnType<typeof copyPreference>>;
     };
 
-const usage = `Usage: pnpm --filter @assistant/server run antigravity:setup <command>
+const usage = `Usage: pnpm --silent --filter @assistant/server run antigravity:setup <command>
 
   help
   init

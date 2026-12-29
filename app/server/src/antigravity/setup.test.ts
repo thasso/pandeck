@@ -242,6 +242,7 @@ test("real entry validates grammar and explicit paths before creating anything",
   const help = await f.setup(["help"], noPaths);
   expect(help).toMatchObject({ code: 0, signal: null, stderr: "" });
   for (const text of [
+    "Usage: pnpm --silent --filter @assistant/server run antigravity:setup <command>",
     "login --no-browser",
     "gemini-helium",
     "gemini-4-hydrogen",

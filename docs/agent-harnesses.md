@@ -707,14 +707,17 @@ This command is for the trusted operator in a Node source checkout with
 workspace dependencies installed. It does not activate the pilot or add an
 account to Settings, the chat picker or automatic work. Use an existing data
 directory and the installed official CLI. Set both paths explicitly; the command
-does not use `PATH` or choose a data directory for you. Replace the example
-paths and names with your own:
+does not use `PATH` or choose a data directory for you. Use `pnpm --silent` for
+every setup invocation: pnpm can otherwise echo rejected arguments and the
+checkout path in its own diagnostics. The setup command's errors are sanitized,
+but pnpm's output is separate. Replace the example paths and names with your
+own:
 
 ```sh
 export DATA_DIR='/home/alice/assistant-data'
 export ANTIGRAVITY_CLI='/home/alice/bin/agy'
-pnpm --filter @assistant/server run antigravity:setup init
-pnpm --filter @assistant/server run antigravity:setup prepare slot-one
+pnpm --silent --filter @assistant/server run antigravity:setup init
+pnpm --silent --filter @assistant/server run antigravity:setup prepare slot-one
 ```
 
 Run `init` once. It creates `DATA_DIR/antigravity` privately or initializes an
@@ -744,9 +747,9 @@ Wait for the login and its children to finish. Do not operate the slot at the
 same time from another terminal or owner. Back at the checkout, enroll and list:
 
 ```sh
-pnpm --filter @assistant/server run antigravity:setup enroll personal slot-one
-pnpm --filter @assistant/server run antigravity:setup list
-pnpm --filter @assistant/server run antigravity:setup select personal slot-one gemini-4-hydrogen low
+pnpm --silent --filter @assistant/server run antigravity:setup enroll personal slot-one
+pnpm --silent --filter @assistant/server run antigravity:setup list
+pnpm --silent --filter @assistant/server run antigravity:setup select personal slot-one gemini-4-hydrogen low
 ```
 
 Enrollment runs only the broker's bounded `login --status` in that slot. It
