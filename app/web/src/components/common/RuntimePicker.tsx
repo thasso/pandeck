@@ -6,10 +6,17 @@ import type {
 } from "@assistant/shared";
 import { ACCOUNT_KINDS, isSubscriptionAccountKind } from "@assistant/shared";
 import type { UsageIndicator } from "@assistant/shared/usage";
-import { Sparkles } from "lucide-react";
+import { ChevronDown, Sparkles } from "lucide-react";
 import { ProviderIcon } from "./ProviderIcon.tsx";
 import { UsageCycleMeters } from "./UsageCycleMeters.tsx";
-import { ModelSelect, THINKING_LABELS } from "./ModelThinkingSelect.tsx";
+import { THINKING_LABELS } from "./ModelThinkingSelect.tsx";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "../ui/dropdown-menu.tsx";
 import { Slider } from "../ui/slider.tsx";
 import { Toggle } from "../ui/toggle.tsx";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group.tsx";
@@ -160,9 +167,9 @@ export function ProviderAccountRow({
 
 /**
  * The model row: one pill per offered model, provider icon included. Exact
- * Claude versions (`versionOf`) get no pill of their own, unless selected: an
- * alias pill names the version it runs, and the trailing Versions picker
- * offers every model, the exact versions grouped apart.
+ * Claude versions (`versionOf`) get no pill of their own: the alias pill names
+ * the version it runs, stays selected on a pinned one, and offers the versions
+ * when pressed again (`VersionedModelPill`).
  */
 export function ModelQuickRow<M extends ModelOption>({
   models,
@@ -177,38 +184,14 @@ export function ModelQuickRow<M extends ModelOption>({
   label?: string;
   disabled?: boolean;
 }) {
-  const isSelectedModel = (model: M) =>
-    model.provider === selected?.provider && model.id === selected?.id;
-  // A selected exact version sits right after its alias.
-  const pills = models
-    .filter((model) => !model.versionOf)
-    .flatMap((model) =>
-      selected?.versionOf === model.id && selected.provider === model.provider
-        ? [model, ...models.filter(isSelectedModel)]
-        : [model],
-    );
-  const hasVersions = models.some((model) => model.versionOf);
+  // A pinned version selects its alias's pill.
+  const selectedKey = selected
+    ? `${selected.provider}:${selected.versionOf ?? selected.id}`
+    : undefined;
   return (
-    <QuickRow
-      label={label}
-      scrollKey={`${selected?.provider ?? ""}:${selected?.id ?? ""}:${models.length}`}
-      // Beside the scroller, so it stays reachable wherever the row scrolls.
-      after={
-        hasVersions ? (
-          <ModelSelect
-            models={[...models]}
-            value={selected}
-            onChange={onSelect}
-            disabled={disabled}
-            triggerLabel="Versions"
-            title="Pick an exact version or any other model"
-            className="h-8 shrink-0 text-sm"
-          />
-        ) : undefined
-      }
-    >
+    <QuickRow label={label} scrollKey={`${selectedKey ?? ""}:${models.length}`}>
       <ToggleGroup
-        value={selected ? [`${selected.provider}:${selected.id}`] : []}
+        value={selectedKey ? [selectedKey] : []}
         onValueChange={(values) => {
           const next = models.find(
             (m) => `${m.provider}:${m.id}` === values[0],
@@ -218,41 +201,156 @@ export function ModelQuickRow<M extends ModelOption>({
         variant="outline"
         disabled={disabled}
       >
-        {pills.map((model) => {
-          const isSelected = isSelectedModel(model);
-          return (
-            <ToggleGroupItem
-              key={`${model.provider}:${model.id}`}
-              value={`${model.provider}:${model.id}`}
-              role="option"
-              aria-selected={isSelected}
-              data-quick-selected={isSelected || undefined}
-              title={
-                model.follows
-                  ? `Use ${model.name} (runs ${model.follows.name})`
-                  : `Use ${model.name}`
-              }
-            >
-              <ProviderIcon
-                provider={model.provider}
-                size={13}
-                className={
-                  isSelected
-                    ? "shrink-0 text-primary"
-                    : "shrink-0 text-muted-foreground"
-                }
+        {models
+          .filter((model) => !model.versionOf)
+          .map((model) => {
+            const key = `${model.provider}:${model.id}`;
+            const isSelected = key === selectedKey;
+            const versions = models.filter(
+              (m) => m.versionOf === model.id && m.provider === model.provider,
+            );
+            return versions.length ? (
+              <VersionedModelPill
+                key={key}
+                alias={model}
+                versions={versions}
+                selected={isSelected ? selected : undefined}
+                onSelect={onSelect}
+                disabled={disabled}
               />
-              <span className="min-w-0 truncate">{model.name}</span>
-              {model.follows ? (
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {versionNumber(model.follows.name)}
-                </span>
-              ) : null}
-            </ToggleGroupItem>
-          );
-        })}
+            ) : (
+              <ToggleGroupItem
+                key={key}
+                value={key}
+                role="option"
+                aria-selected={isSelected}
+                data-quick-selected={isSelected || undefined}
+                title={`Use ${model.name}`}
+              >
+                <ModelPillLabel model={model} selected={isSelected} />
+              </ToggleGroupItem>
+            );
+          })}
       </ToggleGroup>
     </QuickRow>
+  );
+}
+
+/**
+ * An alias pill that also offers its exact versions: the first press selects
+ * the alias like any pill, a press while selected opens the version menu. The
+ * caret is there in both states, so selecting never changes the pill's width.
+ */
+function VersionedModelPill<M extends ModelOption>({
+  alias,
+  versions,
+  selected,
+  onSelect,
+  disabled,
+}: {
+  alias: M;
+  versions: readonly M[];
+  /** The alias or the version of it that is selected, if either is. */
+  selected: M | undefined;
+  onSelect: (model: M) => void;
+  disabled: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const isSelected = selected !== undefined;
+  const pinned = selected?.versionOf ? selected : undefined;
+  const runs = pinned?.name ?? alias.follows?.name;
+  // The menu asks to open a frame after the press, when a quick tap has already
+  // selected the pill, so what counts is the selection the press started on.
+  const pressedSelected = useRef(false);
+  const notePress = () => {
+    pressedSelected.current = isSelected;
+  };
+  return (
+    <DropdownMenu
+      open={open}
+      // Unselected, the press is the toggle's: it selects and opens nothing.
+      onOpenChange={(next) => setOpen(next && pressedSelected.current)}
+    >
+      <DropdownMenuTrigger
+        disabled={disabled}
+        onPointerDownCapture={notePress}
+        onKeyDownCapture={notePress}
+        onClickCapture={notePress}
+        render={
+          <ToggleGroupItem
+            value={`${alias.provider}:${alias.id}`}
+            role="option"
+            aria-selected={isSelected}
+            data-quick-selected={isSelected || undefined}
+            title={
+              isSelected
+                ? `Choose the ${alias.name} version`
+                : `Use ${alias.name}${runs ? ` (runs ${runs})` : ""}`
+            }
+          />
+        }
+      >
+        <ModelPillLabel model={alias} selected={isSelected} />
+        {runs ? (
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+            {versionNumber(runs)}
+          </span>
+        ) : null}
+        <ChevronDown
+          aria-hidden
+          className={`size-3.5 ${isSelected ? "text-foreground" : "text-muted-foreground"}`}
+        />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent className="min-w-44">
+        <DropdownMenuRadioGroup
+          value={selected?.id ?? ""}
+          onValueChange={(id: string) => {
+            const next = [alias, ...versions].find((m) => m.id === id);
+            if (next) onSelect(next);
+          }}
+        >
+          <DropdownMenuRadioItem value={alias.id} closeOnClick>
+            {alias.follows?.latest === false ? "Set in Settings" : "Latest"}
+            {alias.follows ? (
+              <span className="text-muted-foreground tabular-nums">
+                {versionNumber(alias.follows.name)}
+              </span>
+            ) : null}
+          </DropdownMenuRadioItem>
+          {versions.map((version) => (
+            <DropdownMenuRadioItem
+              key={version.id}
+              value={version.id}
+              closeOnClick
+              className="tabular-nums"
+            >
+              {versionNumber(version.name)}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function ModelPillLabel({
+  model,
+  selected,
+}: {
+  model: ModelOption;
+  selected: boolean;
+}) {
+  return (
+    <>
+      <ProviderIcon
+        provider={model.provider}
+        size={13}
+        className={
+          selected ? "shrink-0 text-primary" : "shrink-0 text-muted-foreground"
+        }
+      />
+      <span className="min-w-0 truncate">{model.name}</span>
+    </>
   );
 }
 
@@ -392,7 +490,6 @@ export function QuickRow({
   label,
   scrollKey,
   busy,
-  after,
   children,
 }: {
   label: string;
@@ -408,8 +505,6 @@ export function QuickRow({
    * selection present before its async list loads still gets scrolled to.
    */
   scrollKey?: string;
-  /** A control kept in view beside the scroller, whatever it scrolls to. */
-  after?: ReactNode;
   children: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -436,20 +531,17 @@ export function QuickRow({
       {/* The gutter lives INSIDE the scroller (padding + matching scroll-padding
           for snapping), so cards keep the page inset at rest but scroll all the
           way to the viewport edge instead of being clipped by a dead margin. */}
-      <div className={after ? "flex items-start pr-4" : undefined}>
-        <div
-          ref={scrollRef}
-          className={`flex snap-x snap-mandatory overflow-x-auto px-4 pb-1.5 scroll-px-4 ${after ? "min-w-0 flex-1" : ""}`}
-          role="listbox"
-          aria-label={label}
-          aria-busy={busy || undefined}
-        >
-          {/* Inner mx-auto wrapper centers a row that fits; an overflowing row
+      <div
+        ref={scrollRef}
+        className="flex snap-x snap-mandatory overflow-x-auto px-4 pb-1.5 scroll-px-4"
+        role="listbox"
+        aria-label={label}
+        aria-busy={busy || undefined}
+      >
+        {/* Inner mx-auto wrapper centers a row that fits; an overflowing row
             fills the container and scrolls normally (cross-browser, unlike
             `justify-content: safe center`). */}
-          <div className="mx-auto flex gap-2">{children}</div>
-        </div>
-        {after}
+        <div className="mx-auto flex gap-2">{children}</div>
       </div>
     </div>
   );

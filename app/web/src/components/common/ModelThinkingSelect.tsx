@@ -179,8 +179,6 @@ export interface ModelSelectProps<M extends ModelOption = ModelOption> {
   emptyLabel?: ReactNode;
   /** Shown but not changeable (a decision in flight). */
   disabled?: boolean | undefined;
-  /** A fixed trigger text instead of the selected model's name. */
-  triggerLabel?: ReactNode;
   /** The trigger's accessible name, where the field's label is elsewhere. */
   ariaLabel?: string | undefined;
 }
@@ -196,7 +194,6 @@ export function ModelSelect<M extends ModelOption>({
   title,
   emptyLabel = "No models available",
   disabled = false,
-  triggerLabel,
   ariaLabel,
 }: ModelSelectProps<M>) {
   const [open, setOpen] = useState(false);
@@ -233,20 +230,16 @@ export function ModelSelect<M extends ModelOption>({
         title={title ?? "Model"}
         aria-label={ariaLabel}
       >
-        {selected && triggerLabel === undefined ? (
+        {selected ? (
           <ProviderIcon provider={selected.provider} size={15} />
         ) : null}
         <span className="min-w-0 flex-1 truncate">
-          {triggerLabel ?? (
-            <>
-              {selected?.name ?? placeholder}
-              {account
-                ? ` · ${account.accountName}`
-                : selected && isAutomatic(selected)
-                  ? " · Automatic"
-                  : ""}
-            </>
-          )}
+          {selected?.name ?? placeholder}
+          {account
+            ? ` · ${account.accountName}`
+            : selected && isAutomatic(selected)
+              ? " · Automatic"
+              : ""}
         </span>
         <ChevronDown />
       </PopoverTrigger>
