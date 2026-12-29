@@ -99,10 +99,17 @@ const select = (id, currentValue, ...options) => ({
 });
 let model = "default-model";
 let effort = "default-effort";
+const preferred = config.acpPreference;
+const expectedModel = preferred?.model ?? "exact-model";
+const expectedEffort = preferred?.effort ?? "exact-effort";
+const otherModel = expectedModel === "gemini-helium" ? "gemini-4-hydrogen" : "gemini-helium";
+const otherEffort = expectedEffort === "low" ? "high" : "low";
 const settings = () => [
   select("mode", "default", "default"),
-  select("model", model, "default-model", ...(config.missingModel ? [] : ["exact-model"])),
-  select("thought_level", effort, "default-effort", "exact-effort"),
+  select("model", model, "default-model", ...(preferred ? [otherModel] : []),
+    ...(config.missingModel ? [] : [expectedModel])),
+  select("thought_level", effort, "default-effort", ...(preferred ? [otherEffort] : []),
+    ...(!preferred || model === expectedModel && !config.missingEffort ? [expectedEffort] : [])),
 ];
 let turn;
 const finish = (stopReason, usage) => {
@@ -176,18 +183,18 @@ readline.on("line", (raw) => {
     case "session/set_config_option":
       assert.equal(params.sessionId, sessionId);
       if (params.configId === "model") {
-        assert.equal(params.value, "exact-model");
+        assert.deepEqual(params, { sessionId, configId: "model", value: expectedModel });
         model = params.value;
       } else {
-        assert.equal(params.configId, "thought_level");
-        assert.equal(params.value, "exact-effort");
+        assert.deepEqual(params, { sessionId, configId: "thought_level", value: expectedEffort });
+        assert.equal(model, expectedModel);
         effort = params.value;
       }
       result(id, { configOptions: settings() });
       return;
     case "session/prompt": {
-      assert.equal(model, "exact-model");
-      assert.equal(effort, "exact-effort");
+      assert.equal(model, expectedModel);
+      assert.equal(effort, expectedEffort);
       const text = params.prompt[0]?.text;
       assert.deepEqual(params, { sessionId, prompt: [{ type: "text", text }] });
       assert.equal(typeof text, "string");

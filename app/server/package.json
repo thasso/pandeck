@@ -5,6 +5,7 @@
   "type": "module",
   "version": "0.70.0",
   "scripts": {
+    "antigravity:setup": "tsx src/antigravity/setupMain.ts",
     "check:apns": "tsx src/checkApnsCredential.ts",
     "check:prompts": "tsx src/checkPromptBudgets.ts",
     "dev": "tsx src/dev-supervisor.ts",

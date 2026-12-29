@@ -40,6 +40,7 @@
  * It never enters the ordinary handler or its fallback.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { runInThisContext } from "node:vm";
@@ -493,7 +494,7 @@ function updateRef(state: BrokerState): void {
   }
 }
 
-function startBroker(): BrokerState | undefined {
+function startBroker(suppressDiagnostics = false): BrokerState | undefined {
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
   let child: ChildProcess;
@@ -501,7 +502,7 @@ function startBroker(): BrokerState | undefined {
     // Ordinary children inherit its group. A piped child has a separate,
     // registered group so cancelling one does not kill its siblings.
     child = spawn(process.execPath, ["-e", BROKER_SCRIPT], {
-      stdio: ["pipe", "pipe", "inherit"],
+      stdio: ["pipe", "pipe", suppressDiagnostics ? "ignore" : "inherit"],
       env,
       detached: true,
     });
@@ -974,8 +975,14 @@ export function startSpawnBroker(): void {
   broker = startBroker();
 }
 
-/** Wait for the current broker, or start it within the ordinary backoff. */
-export async function pipedSpawnBrokerReady(): Promise<boolean> {
+/**
+ * Wait for the current broker, or start it within the ordinary backoff.
+ * A standalone caller that reports sanitized errors can suppress a new
+ * broker's own stderr. This does not affect command receipts or existing brokers.
+ */
+export async function pipedSpawnBrokerReady({
+  suppressDiagnostics = false,
+}: { suppressDiagnostics?: boolean } = {}): Promise<boolean> {
   if (
     !brokerEnabled() ||
     (process.platform !== "linux" && process.platform !== "darwin") ||
@@ -983,7 +990,7 @@ export async function pipedSpawnBrokerReady(): Promise<boolean> {
     (!broker && Date.now() - brokerFailedAt < RETRY_AFTER_FAILURE_MS)
   )
     return false;
-  broker ??= startBroker();
+  broker ??= startBroker(suppressDiagnostics);
   const state = broker;
   if (!state?.pipeUsable) return false;
   state.pipeReaders++;
@@ -1066,4 +1073,19 @@ export async function spawnBrokerPidForTests(): Promise<number | undefined> {
     encoding: "utf8",
   });
   return broker?.child.pid;
+}
+
+/** Test seam: passively observe the current broker's exit, not pipe loss. */
+export async function brokerExitSignalForTests(
+  pid: number,
+  signal: AbortSignal,
+) {
+  const child = broker?.child;
+  if (!child || child.pid !== pid)
+    throw new Error("Expected the active broker.");
+  const [, exitSignal] = (await once(child, "exit", { signal })) as [
+    number | null,
+    NodeJS.Signals | null,
+  ];
+  return exitSignal;
 }

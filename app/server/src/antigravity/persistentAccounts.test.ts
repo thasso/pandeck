@@ -1384,7 +1384,20 @@ test("rejects malformed, oversized and contradictory registry records before a p
       [{ ...row, enabled: "yes" }],
       [{ ...row, retiredSlots: ["../escape"] }],
       [{ ...row, unknown: "synthetic-private-diagnostic" }],
+      ...[
+        null,
+        [],
+        { model: "gemini-helium" },
+        { effort: "low" },
+        { model: "gemini-helium", effort: "low", extra: "x" },
+        { model: "helium", effort: "low" },
+        { model: "gemini-4-hydrogen", effort: "HIGH" },
+      ].map((preference) => [{ ...row, preference }]),
     ].map((accounts) => JSON.stringify({ ...data, accounts }) + "\n"),
+    bytes.replace(
+      '"retiredSlots":[]',
+      '"retiredSlots":[],"preference":{"model":"gemini-helium","model":"gemini-helium","effort":"low"}',
+    ),
   ];
   for (const text of corrupt) {
     fs.writeFileSync(f.file, text);
@@ -1394,6 +1407,138 @@ test("rejects malformed, oversized and contradictory registry records before a p
     expect(f.read()).toBe(text);
     expect(fs.existsSync(f.marker)).toBe(false);
   }
+  expect(a.observations()).toEqual([status]);
+});
+
+test("preferences are exact, association-local, immutable and do not probe or rewrite old rows on read", async () => {
+  const {
+    f,
+    a,
+    owner,
+    extra: b,
+  } = await enrolled((f) => f.provision("other", "other@example.test"));
+  await owner.enroll("other", "other");
+  owner.close();
+  const before = f.read();
+  const unselected = [
+    { accountId: id, slotId: original, enabled: true },
+    { accountId: "other", slotId: "other", enabled: true },
+  ];
+  const one = { accountId: id, slotId: original };
+  const two = { accountId: "other", slotId: "other" };
+  const local = acquire(f.paths);
+  expect(local.configured()).toEqual(unselected);
+  expect(f.read()).toBe(before);
+  const first = { model: "gemini-helium", effort: "low" };
+  const second = { model: "gemini-4-hydrogen", effort: "xhigh" };
+  const mutable = { ...first };
+  local.selectPreference(one, mutable);
+  mutable.effort = "medium";
+  const projection = local.configured();
+  expect(projection).toContainEqual({ ...unselected[0], preference: first });
+  const projected = projection.find(({ accountId }) => accountId === id)!;
+  expect(Object.isFrozen(projection)).toBe(true);
+  expect(Object.isFrozen(projected)).toBe(true);
+  expect(Object.isFrozen(projected.preference)).toBe(true);
+  local.selectPreference(two, second);
+  for (const effort of ["medium", "high"]) {
+    local.selectPreference(one, { ...first, effort });
+    expect(local.configured()).toContainEqual({
+      ...unselected[0],
+      preference: { ...first, effort },
+    });
+  }
+  expect(projected.preference).toEqual(first);
+  expect(local.configured()).toContainEqual({
+    ...unselected[1],
+    preference: second,
+  });
+  const saved = f.read();
+  for (const invalid of [
+    { ...first, effort: "low " },
+    { ...first, effort: "max" },
+    { ...first, model: "gemini-helium-low" },
+    { ...first, model: "Gemini-helium" },
+    { ...first, extra: true },
+    { ...first, effort: "" },
+    Object.assign(Object.create({ extra: true }), first),
+  ])
+    expect(() => local.selectPreference(one, invalid)).toThrow(
+      "Invalid Antigravity preference",
+    );
+  for (const missing of [
+    { ...one, slotId: "other" },
+    { ...one, accountId: "missing" },
+  ])
+    expect(() => local.selectPreference(missing, first)).toThrow(
+      "association is unavailable",
+    );
+  expect(f.read()).toBe(saved);
+  local.close();
+  expect(() => local.selectPreference(one, first)).toThrow("closing or closed");
+  const reopened = acquire(f.paths);
+  expect(reopened.configured()).toEqual(local.configured());
+  expect(f.read()).toBe(saved);
+  reopened.disconnect(id, original);
+  const disabled = f.read();
+  expect(() => reopened.selectPreference(one, first)).toThrow(
+    "association is unavailable",
+  );
+  expect(f.read()).toBe(disabled);
+  expect(reopened.configured()).toContainEqual({
+    ...one,
+    enabled: false,
+    preference: { ...first, effort: "high" },
+  });
+  reopened.close();
+  const rawBefore = JSON.parse(before);
+  const rawAfter = JSON.parse(saved);
+  expect(rawAfter.salt).toBe(rawBefore.salt);
+  expect(rawAfter.version).toBe(rawBefore.version);
+  expect(rawAfter.accounts).toHaveLength(2);
+  for (const { preference: _preference, ...row } of rawAfter.accounts)
+    expect(rawBefore.accounts).toContainEqual(row);
+  expect(a.observations()).toEqual([status]);
+  expect(b.observations()).toEqual([status]);
+});
+
+test("definite preference save failure leaves the prior choice; uncertain publication fences the owner", async () => {
+  const { f, a, owner } = await enrolled();
+  const current = { accountId: id, slotId: original };
+  const first = { model: "gemini-helium", effort: "low" };
+  const next = { model: "gemini-4-hydrogen", effort: "xhigh" };
+  owner.selectPreference(current, first);
+  const before = f.read();
+  failBeforeRename(f.file);
+  expect(() => owner.selectPreference(current, next)).toThrow(
+    "could not be saved",
+  );
+  io.rename = undefined;
+  expect(f.read()).toBe(before);
+  expect(owner.configured()[0]?.preference).toEqual(first);
+  owner.close();
+
+  const reopened = acquire(f.paths);
+  let published = false;
+  io.rename = (path) => {
+    published ||= path === f.file;
+  };
+  io.sync = (fd) => {
+    if (published && fs.fstatSync(fd).isDirectory())
+      throw new Error("synthetic-private-diagnostic");
+  };
+  expect(() => reopened.selectPreference(current, next)).toThrow(
+    "persistence is uncertain",
+  );
+  io.rename = io.sync = undefined;
+  expect(JSON.parse(f.read()).accounts[0].preference).toEqual(next);
+  expect(reopened.configured()[0]?.preference).toEqual(first);
+  expect(() => reopened.selectPreference(current, first)).toThrow(blocked);
+  await expect(reopened.createConfiguredConversation(current)).rejects.toThrow(
+    blocked,
+  );
+  expect(() => reopened.close()).toThrow(blocked);
+  expect(() => acquire(f.paths)).toThrow("ownership could not be acquired");
   expect(a.observations()).toEqual([status]);
 });
 
@@ -1929,6 +2074,16 @@ test("new admissions are exclusive while distinct verified accounts can work in 
     "owner is busy",
   );
   expect(() => fresh.disconnect(id, original)).toThrow("owner is busy");
+  for (const target of [
+    { accountId: id, slotId: original },
+    { accountId: "other", slotId: "other" },
+  ]) {
+    expect(() =>
+      fresh.selectPreference(target, { model: "gemini-helium", effort: "low" }),
+    ).toThrow("owner is busy");
+  }
+  expect(() => fresh.prepareSlot("fresh")).toThrow("owner is busy");
+  expect(fs.existsSync(join(f.paths.profileRoot, "fresh"))).toBe(false);
   expect(b.trace()).toEqual(before);
   expect(c.trace()).toEqual([]);
   await one.adapter.dispose();

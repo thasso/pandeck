@@ -12,9 +12,14 @@ import { openAccountRegistry } from "./accountRegistry.ts";
 import { createAntigravityAccounts } from "./accounts.ts";
 import { createBrokerAntigravityHost } from "./brokerHost.ts";
 import { createAntigravityHostedFactory } from "./hostedEngine.ts";
+import { copyPreference } from "./preference.ts";
 import { opaqueId } from "./protocol.ts";
 import { openAntigravityAdapter } from "./remoteAdapter.ts";
-import { antigravitySlotId, canonicalAntigravityPaths } from "./slotPaths.ts";
+import {
+  antigravitySlotId,
+  bindAntigravitySlotPaths,
+  canonicalAntigravityPaths,
+} from "./slotPaths.ts";
 import {
   ANTIGRAVITY,
   decodeOpenSpec,
@@ -34,12 +39,8 @@ type WorkerOptions = Pick<OpenSpec, "model" | "effort" | "resume">;
 type SavedBinding = NonNullable<
   ReturnType<typeof sessionStore.readAntigravityBinding>
 >;
-type Selection = Readonly<{
-  accountId: string;
-  slotId: string;
-  model: string;
-  effort: string;
-}>;
+type Target = Readonly<{ accountId: string; slotId: string }>;
+type Selection = Target & Readonly<{ model: string; effort: string }>;
 
 type PilotAttempt = {
   signal: AbortSignal | undefined;
@@ -179,6 +180,17 @@ function sqliteOpaqueId(value: unknown): value is string {
   return opaqueId(value) && value.isWellFormed();
 }
 
+function copyTarget(input: Target): Target {
+  const fields = shape(input, ["accountId", "slotId"]);
+  const prototype: unknown = fields && Object.getPrototypeOf(fields);
+  if (!fields || (prototype !== Object.prototype && prototype !== null))
+    throw new Error(invalidOpen);
+  const { accountId, slotId } = fields;
+  if (!sqliteOpaqueId(accountId) || !antigravitySlotId(slotId))
+    throw new Error(invalidOpen);
+  return { accountId, slotId };
+}
+
 function copySelection(input: Selection): Selection {
   const fields = shape(input, ["accountId", "slotId", "model", "effort"]);
   const prototype: unknown = fields && Object.getPrototypeOf(fields);
@@ -282,6 +294,17 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     return row;
   }
 
+  function requireUnusedSlot(slotId: string) {
+    if (
+      registry
+        .associations()
+        .some(
+          (row) => row.slotId === slotId || row.retiredSlots.includes(slotId),
+        )
+    )
+      throw new Error("Antigravity slot was already committed.");
+  }
+
   function disable(row: Association) {
     live.delete(row.accountId);
     registry.replace({ ...row, enabled: false }, true);
@@ -293,8 +316,12 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     observe: (email: string | null) => void,
     signal?: AbortSignal,
     checkAdmission?: () => void,
+    operatorEnrollment = false,
   ) {
-    const host = await createBrokerAntigravityHost(paths);
+    const host = await createBrokerAntigravityHost({
+      ...paths,
+      suppressDiagnostics: operatorEnrollment,
+    });
     guard();
     checkAdmission?.();
     const accounts = createAntigravityAccounts({
@@ -464,9 +491,87 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
     return { appId, adapter: opened.adapter };
   }
 
+  async function enroll(
+    accountId: string,
+    slotId: string,
+    signal?: AbortSignal,
+    freshOnly = false,
+  ) {
+    guard();
+    checkAbort(signal);
+    if (!opaqueId(accountId) || !antigravitySlotId(slotId))
+      throw new Error("Invalid Antigravity account or slot ID.");
+    const leave = enter(accountId, true);
+    try {
+      const previous = current(accountId);
+      if (freshOnly && previous) throw new Error(unavailable);
+      requireUnusedSlot(slotId);
+      if (freshOnly) {
+        // Refuse invalid directories even before requesting broker readiness.
+        bindAntigravitySlotPaths(paths.cli, paths.profileRoot)(slotId, false);
+      }
+      const native = await adoptSlot(
+        accountId,
+        slotId,
+        (email) => {
+          guard();
+          checkAbort(signal);
+          if (email === null) return;
+          const tag = registry.tag(email);
+          if (previous && previous.tag !== tag)
+            throw new Error("Antigravity login identity changed.");
+          if (
+            registry
+              .associations()
+              .some((row) => row.accountId !== accountId && row.tag === tag)
+          )
+            throw new Error("Antigravity login is already enrolled.");
+          registry.replace(
+            {
+              accountId,
+              tag,
+              slotId,
+              enabled: true,
+              retiredSlots: previous
+                ? [...previous.retiredSlots, previous.slotId]
+                : [],
+            },
+            false,
+          );
+          live.delete(accountId);
+        },
+        signal,
+        undefined,
+        freshOnly,
+      );
+      // If close started after commit, the new record is durable but this
+      // owner has no reason to retain a connected generation for it.
+      if (phase === "open")
+        live.set(
+          accountId,
+          connected(requireAssociation(accountId, slotId), native),
+        );
+    } finally {
+      leave();
+    }
+  }
+
   return Object.freeze({
     async createConversation(input: Selection, signal?: AbortSignal) {
       return openConversation(randomUUID(), copySelection(input), signal);
+    },
+    async createConfiguredConversation(input: Target, signal?: AbortSignal) {
+      guard();
+      checkAbort(signal);
+      const { accountId, slotId } = copyTarget(input);
+      const { preference } = requireAssociation(accountId, slotId);
+      if (!preference) throw new Error("Antigravity preference is unset.");
+      // A new conversation takes a snapshot. Resume only uses saved authority.
+      return openConversation(
+        randomUUID(),
+        { accountId, slotId, ...preference },
+        signal,
+      );
     },
     async resumeConversation(appId: string, signal?: AbortSignal) {
       guard();
@@ -479,71 +584,45 @@ export function openPersistentAntigravityAccounts({ cli, profileRoot }: Paths) {
       return Object.freeze(
         registry
           .associations()
-          .map(({ accountId, slotId, enabled }) =>
-            Object.freeze({ accountId, slotId, enabled }),
+          .map(({ accountId, slotId, enabled, preference }) =>
+            Object.freeze({
+              accountId,
+              slotId,
+              enabled,
+              ...(preference
+                ? { preference: Object.freeze({ ...preference }) }
+                : {}),
+            }),
           ),
       );
     },
-    async enroll(accountId: string, slotId: string, signal?: AbortSignal) {
-      guard();
-      checkAbort(signal);
-      if (!opaqueId(accountId) || !antigravitySlotId(slotId))
-        throw new Error("Invalid Antigravity account or slot ID.");
+    selectPreference(input: Target, choice: unknown) {
+      const { accountId, slotId } = copyTarget(input);
+      const preference = copyPreference(choice);
+      if (!preference) throw new Error("Invalid Antigravity preference.");
       const leave = enter(accountId, true);
       try {
-        const previous = current(accountId);
-        if (
-          registry
-            .associations()
-            .some(
-              (row) =>
-                row.slotId === slotId || row.retiredSlots.includes(slotId),
-            )
-        )
-          throw new Error("Antigravity slot was already committed.");
-        const native = await adoptSlot(
-          accountId,
-          slotId,
-          (email) => {
-            guard();
-            checkAbort(signal);
-            if (email === null) return;
-            const tag = registry.tag(email);
-            if (previous && previous.tag !== tag)
-              throw new Error("Antigravity login identity changed.");
-            if (
-              registry
-                .associations()
-                .some((row) => row.accountId !== accountId && row.tag === tag)
-            )
-              throw new Error("Antigravity login is already enrolled.");
-            registry.replace(
-              {
-                accountId,
-                tag,
-                slotId,
-                enabled: true,
-                retiredSlots: previous
-                  ? [...previous.retiredSlots, previous.slotId]
-                  : [],
-              },
-              false,
-            );
-            live.delete(accountId);
-          },
-          signal,
-        );
-        // If close started after commit, the new record is durable but this
-        // owner has no reason to retain a connected generation for it.
-        if (phase === "open")
-          live.set(
-            accountId,
-            connected(requireAssociation(accountId, slotId), native),
-          );
+        const row = requireAssociation(accountId, slotId);
+        registry.replace({ ...row, preference }, false);
       } finally {
         leave();
       }
     },
+    prepareSlot(slotId: string) {
+      if (!antigravitySlotId(slotId))
+        throw new Error("Invalid Antigravity slot ID.");
+      const leave = enter(slotId, true);
+      try {
+        requireUnusedSlot(slotId);
+        bindAntigravitySlotPaths(paths.cli, paths.profileRoot)(slotId, true);
+      } finally {
+        leave();
+      }
+    },
+    enroll: (accountId: string, slotId: string, signal?: AbortSignal) =>
+      enroll(accountId, slotId, signal),
+    enrollFresh: (accountId: string, slotId: string, signal?: AbortSignal) =>
+      enroll(accountId, slotId, signal, true),
     async resolve(
       accountId: string,
       expectedSlot: string,
