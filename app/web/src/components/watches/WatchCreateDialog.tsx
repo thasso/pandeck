@@ -4,7 +4,12 @@ import {
   useId,
   useMemo,
   useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
+  type KeyboardEvent,
+  type SyntheticEvent,
 } from "react";
 import {
   GITHUB_COMMENT_AUTHORS,
@@ -51,6 +56,8 @@ import {
   githubThreadReplyWatchFields,
   githubThreadResolutionWatchFields,
   githubWatchFields,
+  GMAIL_THREAD_RULES,
+  gmailThreadWatchFields,
   localDateTimeValue,
   MERGED_BUILD_EXPIRY_MS,
   slackWatchFields,
@@ -67,6 +74,7 @@ import {
   type GithubThreadReplyWatchDraft,
   type GithubThreadResolutionWatchDraft,
   type GithubWatchDraft,
+  type GmailThreadWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
   type WatchMergedBuildSeed,
@@ -119,7 +127,8 @@ type SourceKind =
   | "issueComments"
   | "requests"
   | "run"
-  | "workflow";
+  | "workflow"
+  | "gmail";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
@@ -129,6 +138,15 @@ type IssueField = "repo" | "number" | "start";
 type RequestField = "repo" | "recipient";
 type RunField = "url" | "repo" | "runId";
 type WorkflowField = "repo" | "workflowFile" | "event";
+type GmailField = "threadId" | "senderEmail";
+
+/** Why pasted or dropped text was kept out of a Gmail field, and what to do. */
+const GMAIL_TEXT_REFUSED: Record<GmailField, string> = {
+  threadId:
+    "That text has a line break or another control character, so it wasn't added. Type or paste the thread ID on one line.",
+  senderEmail:
+    "That text has a line break or another control character, so it wasn't added. Type or paste one address on one line, or press Backspace in the empty field to watch every sender.",
+};
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
@@ -149,6 +167,7 @@ const SOURCE_FIELDS = {
   requests: [],
   run: [],
   workflow: [],
+  gmail: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -368,6 +387,61 @@ export function WatchCreateDialog({
     setWorkflow((draft) => ({ ...draft, ...change }));
     setWorkflowError(undefined);
   };
+  // Controlled like the workflow form, so a switch away keeps the draft.
+  const [gmail, setGmail] = useState<GmailThreadWatchDraft>({
+    threadId: "",
+    senderEmail: "",
+  });
+  const [gmailError, setGmailError] = useState<{
+    field: GmailField;
+    error: string;
+  }>();
+  // Fields whose last paste or drop was kept out. Each blocks Add until that
+  // field is edited, a switch of source included, so the Watch sent is never
+  // one the user believes has the refused text in it.
+  const [gmailRefused, setGmailRefused] = useState<
+    Partial<Record<GmailField, true>>
+  >({});
+  const settleGmail = (field: GmailField) => {
+    setGmailRefused((refused) => ({ ...refused, [field]: undefined }));
+    setGmailError((error) => (error?.field === field ? undefined : error));
+  };
+  /**
+   * The browser drops line breaks from text put into a one-line field before
+   * the page can see them in its value: a paste can empty the sender, and the
+   * filter with it. So the raw text is read first, and text with a control
+   * character stays out whole. `input` fires for the same value again, which
+   * React's `onChange` doesn't, and settles the refusal; Backspace or Delete
+   * in an empty field changes nothing, so it is heard as the choice to leave
+   * it empty.
+   */
+  const gmailInput = (field: GmailField) => {
+    const receive = (event: SyntheticEvent, data: DataTransfer | null) => {
+      if (!/\p{Cc}/u.test(data?.getData("text") ?? "")) return;
+      event.preventDefault();
+      settleGmail(field);
+      setGmailRefused((refused) => ({ ...refused, [field]: true }));
+    };
+    return {
+      value: gmail[field],
+      onChange: (event: ChangeEvent<HTMLInputElement>) => {
+        const { value } = event.target;
+        setGmail((draft) => ({ ...draft, [field]: value }));
+      },
+      onInput: () => settleGmail(field),
+      onPaste: (event: ClipboardEvent<HTMLInputElement>) =>
+        receive(event, event.clipboardData),
+      onDrop: (event: DragEvent<HTMLInputElement>) =>
+        receive(event, event.dataTransfer),
+      onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
+        if (
+          (event.key === "Backspace" || event.key === "Delete") &&
+          event.currentTarget.value === ""
+        )
+          settleGmail(field);
+      },
+    };
+  };
   const editIssue = (change: Partial<GithubIssueWatchDraft>) => {
     setIssue((draft) => ({ ...draft, ...change }));
     setIssueError(undefined);
@@ -425,6 +499,18 @@ export function WatchCreateDialog({
       setRequestsError(undefined);
       setSentFor("requests");
       onCreate({ ...settings, ...fieldsRequests });
+      return;
+    }
+    if (source === "gmail") {
+      if (gmailRefused.threadId || gmailRefused.senderEmail) return;
+      const fieldsGmail = gmailThreadWatchFields(gmail);
+      if ("error" in fieldsGmail) {
+        setGmailError(fieldsGmail);
+        return;
+      }
+      setGmailError(undefined);
+      setSentFor("gmail");
+      onCreate({ ...settings, ...fieldsGmail });
       return;
     }
     if (source === "workflow") {
@@ -694,6 +780,29 @@ export function WatchCreateDialog({
         {workflowError.error}
       </FieldError>
     ) : null;
+  const gmailErrorOf = (name: GmailField) =>
+    gmailRefused[name]
+      ? GMAIL_TEXT_REFUSED[name]
+      : gmailError?.field === name
+        ? gmailError.error
+        : undefined;
+  const gmailInvalid = (name: GmailField, help?: string) =>
+    gmailErrorOf(name)
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": [`${id}-gm-${name}-error`, help]
+            .filter(Boolean)
+            .join(" "),
+        }
+      : help
+        ? { "aria-describedby": help }
+        : {};
+  const gmailFieldError = (name: GmailField) =>
+    gmailErrorOf(name) ? (
+      <FieldError id={`${id}-gm-${name}-error`}>
+        {gmailErrorOf(name)}
+      </FieldError>
+    ) : null;
   const issueInvalid = (name: IssueField, help?: string) =>
     issueError?.field === name
       ? {
@@ -779,7 +888,8 @@ export function WatchCreateDialog({
                         next === "issueComments" ||
                         next === "requests" ||
                         next === "run" ||
-                        next === "workflow"
+                        next === "workflow" ||
+                        next === "gmail"
                         ? next
                         : "jira",
                     );
@@ -796,6 +906,7 @@ export function WatchCreateDialog({
                     setRequestsError(undefined);
                     setRunError(undefined);
                     setWorkflowError(undefined);
+                    setGmailError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -837,6 +948,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="workflow">
                     GitHub Actions workflow runs finished
+                  </NativeSelectOption>
+                  <NativeSelectOption value="gmail">
+                    Gmail thread messages
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -1364,6 +1478,51 @@ export function WatchCreateDialog({
                   </FieldDescription>
                   {workflowFieldError("event")}
                 </Field>
+              </Fragment>
+            ) : source === "gmail" ? (
+              <Fragment key="gmail">
+                {/* No maxLength here: the browser would cut a paste to a
+                    valid prefix before validation sees all of it. */}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor={`${id}-gm-thread`}>
+                      Gmail thread ID
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-gm-thread`}
+                      {...gmailInput("threadId")}
+                      placeholder="18c2f0a1b2c3d4e5"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...gmailInvalid("threadId", `${id}-gm-thread-help`)}
+                    />
+                    <FieldDescription id={`${id}-gm-thread-help`}>
+                      The thread ID from the Gmail tools, not a link or search.
+                    </FieldDescription>
+                    {gmailFieldError("threadId")}
+                  </Field>
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor={`${id}-gm-sender`}>
+                      Sender (optional)
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-gm-sender`}
+                      {...gmailInput("senderEmail")}
+                      placeholder="name@example.com"
+                      type="text"
+                      inputMode="email"
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...gmailInvalid("senderEmail", `${id}-gm-help`)}
+                    />
+                    {gmailFieldError("senderEmail")}
+                  </Field>
+                </div>
+                <FieldDescription id={`${id}-gm-help`}>
+                  New messages in one thread on the connected Google account,
+                  from anyone or only from this address. {GMAIL_THREAD_RULES}
+                </FieldDescription>
               </Fragment>
             ) : source === "issueComments" ? (
               <Fragment key="issueComments">
@@ -1971,6 +2130,12 @@ export function WatchCreateDialog({
                   prompts once per check that finds matching runs, counting all
                   of them and naming up to three, until you pause or remove the
                   Watch.
+                </FieldDescription>
+              ) : source === "gmail" ? (
+                <FieldDescription>
+                  On the first match prompts once, for one new message, then
+                  ends. On new matches prompts once per check with how many new
+                  messages it found, until you pause or remove the Watch.
                 </FieldDescription>
               ) : source === "requests" ? (
                 <FieldDescription>

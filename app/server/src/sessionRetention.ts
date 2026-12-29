@@ -30,7 +30,11 @@ import {
   type WorkflowRunCard,
 } from "@assistant/shared";
 import { sessionStore } from "./db/sessionStore.ts";
-import { watchExpired, watchStore } from "./db/watchStore.ts";
+import {
+  gmailTargetAgrees,
+  watchExpired,
+  watchStore,
+} from "./db/watchStore.ts";
 import { listRuns } from "./db/workflowStore.ts";
 import { cancelHeldForArchivedSessions } from "./heldDirectPeers.ts";
 import { workflowRunCardFor, workflowRunSummaryOf } from "./workflowRuns.ts";
@@ -133,7 +137,12 @@ export async function sweepSettledSessionArchive(
       watchTargets: new Set(
         watchStore
           .all()
-          .filter((row) => row.state === "active" && !watchExpired(row, now))
+          .filter(
+            (row) =>
+              row.state === "active" &&
+              gmailTargetAgrees(row) &&
+              !watchExpired(row, now),
+          )
           .map((row) => row.sessionId),
       ),
     });

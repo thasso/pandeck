@@ -9,8 +9,14 @@ vi.mock("./config.ts", async (importActual) => ({
   GOOGLE_OAUTH_CLIENT_SECRET: "test-client-value",
 }));
 
-const { getGoogleSettings, testGoogleSettings, updateGoogleSettings } =
-  await import("./googleSettings.ts");
+const {
+  ensureGoogleAccessToken,
+  getGoogleSettings,
+  googleWatchLocalCredential,
+  googleWatchSettingsGeneration,
+  testGoogleSettings,
+  updateGoogleSettings,
+} = await import("./googleSettings.ts");
 const { installRemoteGatewayStatusPort, installRemoteIntegrationPort } =
   await import("./remoteIntegrations.ts");
 type GatewayStatusPort = Parameters<typeof installRemoteGatewayStatusPort>[0];
@@ -196,4 +202,75 @@ test("outside client mode the test still refreshes the stored token (the oracle'
   assert.deepEqual(off.googleRequests, [
     "POST https://oauth2.googleapis.com/token",
   ]);
+});
+
+// `seedStaleGoogleCredential`'s refresh grant, and the refresh's answer.
+const SEEDED_GRANT = "rt-stale";
+const FRESH_ACCESS = "fresh-access";
+
+test("Gmail Watch freshness: grant writes bump the generation, a same-grant refresh does not, client mode has no local grant", async () => {
+  seedStaleGoogleCredential();
+  const config = googleWatchLocalCredential();
+  const oauth = await import("./config.ts");
+  expect(config).toMatchObject({
+    refreshToken: SEEDED_GRANT,
+    clientId: oauth.GOOGLE_OAUTH_CLIENT_ID,
+    clientSecret: oauth.GOOGLE_OAUTH_CLIENT_SECRET,
+  });
+  if (!config) throw new Error("seeded grant missing");
+  const before = googleWatchSettingsGeneration();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({ access_token: FRESH_ACCESS, expires_in: 3600 }),
+    ),
+  );
+  try {
+    expect(await ensureGoogleAccessToken({ ...config })).toBe(FRESH_ACCESS);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(googleWatchSettingsGeneration()).toBe(before);
+  expect(googleWatchLocalCredential()?.accessToken).toBe(FRESH_ACCESS);
+  updateGoogleSettings({ enabled: true });
+  const afterWrite = googleWatchSettingsGeneration();
+  expect(afterWrite).not.toBe(before);
+  updateGoogleSettings({ clearTokens: true });
+  expect(googleWatchSettingsGeneration()).not.toBe(afterWrite);
+  expect(googleWatchLocalCredential()).toBeUndefined();
+  seedStaleGoogleCredential(false);
+  expect(googleWatchLocalCredential()).toBeUndefined();
+  seedStaleGoogleCredential();
+  const uninstall = installRemoteIntegrationPort({
+    status: async () => ({ connected: false }),
+    set: async () => ({ connected: false }),
+    clear: async () => {},
+  });
+  try {
+    expect(googleWatchLocalCredential()).toBeUndefined();
+  } finally {
+    uninstall();
+  }
+});
+
+test("the token endpoint's refusal carries its status for fixed mapping", async () => {
+  seedStaleGoogleCredential();
+  const { GoogleTokenError } = await import("./googleSettings.ts");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({ error: "invalid_grant" }, { status: 400 }),
+    ),
+  );
+  try {
+    const config = googleWatchLocalCredential();
+    if (!config) throw new Error("seeded grant missing");
+    const error = await ensureGoogleAccessToken(config).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(GoogleTokenError);
+    expect((error as InstanceType<typeof GoogleTokenError>).status).toBe(400);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

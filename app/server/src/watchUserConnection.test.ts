@@ -10,9 +10,18 @@ import {
   seedSession,
   useSettings,
 } from "./test/scheduleToolsFixture.ts";
+import {
+  gmailBinding,
+  gmailFake,
+  resetGmailFake,
+} from "./test/gmailWatchFake.ts";
 import { validateClientMessage } from "./validateClientMessage.ts";
+import { GMAIL_WATCH_TEXTS } from "./watches/watchGmailState.ts";
 
 const connect = vi.hoisted(() => vi.fn());
+vi.mock("./watches/watchGmail.ts", async () =>
+  (await import("./test/gmailWatchFake.ts")).gmailWatchMock(),
+);
 vi.mock("./watches/watchJira.ts", async (load) => ({
   ...(await load<typeof import("./watches/watchJira.ts")>()),
   connectWatchJira: connect,
@@ -656,3 +665,99 @@ it("answers an applied edit with the version it saved before settling, and a no-
   });
   expect(sent.some((msg) => msg.type === "watchSaved")).toBe(false);
 });
+
+it.each(["local", "gateway"] as const)(
+  "creates a Gmail Watch over the %s reader through the socket decoder and production dispatch, keeping raw input to the runtime and showing only fixed failures",
+  async (mode) => {
+    const binding = gmailBinding("user", mode);
+    resetGmailFake(binding);
+    gmailFake.threads.set("thread-1", [{ id: "m1" }, { id: "m2" }]);
+    const gmail = {
+      kind: "create",
+      source: "gmailThreadReply",
+      sessionId: own,
+      name: "Thread reply",
+      prompt: "Answer the reply.",
+      threadId: "  thread-1 ",
+      senderEmail: " QA@Example.com",
+      frequency: "continuous",
+    } as const;
+    const decode = (requestId: string, patch: Record<string, unknown> = {}) => {
+      const result = validateClientMessage({
+        type: "changeWatch",
+        requestId,
+        command: { ...gmail, ...patch },
+      });
+      if (!result.ok) throw new Error(result.reason);
+      return result.msg;
+    };
+    // A control character passes the decoder and is refused by the runtime
+    // before any read, never trimmed into a valid ID.
+    await connection.handle(decode("tab", { threadId: "thread-1\t" }));
+    expect(errorFor(sent, "tab")).toMatchObject({
+      message: expect.stringContaining("thread ID"),
+    });
+    expect(gmailFake.calls).toEqual([]);
+    gmailFake.fail = () => new Error("PRIVATE upstream text") as never;
+    await connection.handle(decode("fail"));
+    expect(errorFor(sent, "fail")).toMatchObject({
+      message:
+        "Couldn't read Gmail for this Watch. Check the connection and try again.",
+    });
+    gmailFake.fail = undefined;
+    gmailFake.threads.set(
+      "thread-1",
+      Array.from({ length: 1001 }, (_, i) => ({ id: `m${i}` })),
+    );
+    await connection.handle(decode("overflow"));
+    expect(errorFor(sent, "overflow")).toMatchObject({
+      message: GMAIL_WATCH_TEXTS.overflow,
+    });
+    gmailFake.threads.set("thread-1", [{ id: "m1" }, { id: "m2" }]);
+    gmailFake.calls = [];
+    await connection.handle(decode("create"));
+    expect(errorFor(sent, "create")).toBeUndefined();
+    expect(gmailFake.calls.map((call) => [call.op, call.thread])).toEqual([
+      ["identify", undefined],
+      ["check", { threadId: "thread-1" }],
+    ]);
+    const [row] = watchStore.forSession(own);
+    expect(row!.definition).toMatchObject({
+      source: {
+        kind: "gmailThreadReply",
+        threadId: "thread-1",
+        senderEmail: "qa@example.com",
+      },
+      authority: binding,
+    });
+    // Every holder gets the summary: the thread alone, never the sender,
+    // binding, prompt, message IDs or upstream text.
+    const event = otherSent.findLast((msg) => msg.type === "stateEvents");
+    expect(event).toMatchObject({
+      topic: "watches",
+      events: [
+        {
+          kind: "upsert",
+          item: {
+            source: { kind: "gmailThreadReply", threadId: "thread-1" },
+          },
+        },
+      ],
+    });
+    const wire = JSON.stringify([sent, otherSent]);
+    for (const secret of [
+      "qa@example.com",
+      binding.digest,
+      "PRIVATE",
+      '"authority"',
+      '"m1"',
+      "Answer the reply",
+    ])
+      expect(wire).not.toContain(secret);
+    // Off-view creation reads nothing.
+    gmailFake.calls = [];
+    await second.handle(decode("off-view"));
+    expect(errorFor(otherSent, "off-view")).toBeDefined();
+    expect(gmailFake.calls).toEqual([]);
+  },
+);

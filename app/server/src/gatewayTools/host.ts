@@ -122,6 +122,7 @@ import {
 
 import { createJiraApi } from "./jiraApi.ts";
 import { createSlackWatchApi } from "./slackWatchApi.ts";
+import { createGmailWatchApi } from "./gmailWatchApi.ts";
 import { createKeyedApi } from "./keyedApi.ts";
 import { createTempoApi } from "./tempoApi.ts";
 
@@ -240,6 +241,7 @@ type McpListedTool = Pick<
 
 export interface ToolHost {
   slackWatch: ReturnType<typeof createSlackWatchApi>;
+  gmailWatch: ReturnType<typeof createGmailWatchApi>;
   /**
    * `keyed.api` (Task-1609): Context7 and Brave Search, fixed routes. Like
    * `tempo.api` and `jira.api` no tool, so outside the tool exposure policy
@@ -1505,6 +1507,7 @@ export function createToolHost(
   return {
     jiraApi: createJiraApi(log),
     slackWatch: createSlackWatchApi(log),
+    gmailWatch: createGmailWatchApi(log),
     keyedApi: createKeyedApi(log),
     tempoApi: createTempoApi(log),
     list: (exposed) =>

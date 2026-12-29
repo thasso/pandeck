@@ -10,6 +10,7 @@ import {
   githubReviewCommentHref,
   jiraIssueHref,
   isGithubActionsWorkflowFile,
+  isGmailThreadId,
   githubWatchRepo,
   slackThreadHref,
   watchEnded,
@@ -53,6 +54,7 @@ import {
   githubThreadReplyLocator,
   githubThreadResolutionLocator,
   githubWatchLocator,
+  GMAIL_THREAD_RULES,
   WATCH_DELIVERY_LABEL,
   WATCH_FREQUENCY_LABEL,
   WATCH_STATE_LABEL,
@@ -226,6 +228,7 @@ export function WatchDetailPage({
   const requests = locator.kind === "githubReviewRequest";
   const run = locator.kind === "githubActionsRun";
   const workflow = locator.kind === "githubActionsWorkflow";
+  const gmail = locator.kind === "gmailThreadReply";
   // Only a saved repository and file a create could have written link.
   const workflowReadable =
     locator.kind === "githubActionsWorkflow" &&
@@ -234,7 +237,8 @@ export function WatchDetailPage({
   // A review request Watch names a repository, not one page to link; its
   // matches link each pull request.
   const sourceHref =
-    locator.kind === "githubReviewRequest"
+    locator.kind === "githubReviewRequest" ||
+    locator.kind === "gmailThreadReply"
       ? undefined
       : locator.kind === "githubIssueState" ||
           locator.kind === "githubIssueComment"
@@ -276,107 +280,115 @@ export function WatchDetailPage({
                           : undefined
                         : jiraIssueHref(locator.site, locator.issueKey);
   const sourceTitle =
-    locator.kind === "githubReviewRequest"
-      ? locator.repo || "Unreadable saved repository"
-      : locator.kind === "githubIssueState" ||
-          locator.kind === "githubIssueComment"
-        ? (githubIssueLocator(locator) ?? "Unreadable saved locator")
-        : locator.kind === "githubPullRequestComment"
-          ? (githubPullRequestCommentLocator(locator) ??
-            "Unreadable saved locator")
-          : locator.kind === "githubReviewThreadResolved"
-            ? (githubThreadResolutionLocator(locator) ??
+    locator.kind === "gmailThreadReply"
+      ? isGmailThreadId(locator.threadId)
+        ? locator.threadId
+        : "Unreadable saved thread"
+      : locator.kind === "githubReviewRequest"
+        ? locator.repo || "Unreadable saved repository"
+        : locator.kind === "githubIssueState" ||
+            locator.kind === "githubIssueComment"
+          ? (githubIssueLocator(locator) ?? "Unreadable saved locator")
+          : locator.kind === "githubPullRequestComment"
+            ? (githubPullRequestCommentLocator(locator) ??
               "Unreadable saved locator")
-            : locator.kind === "githubReviewThreadReply"
-              ? (githubThreadReplyLocator(locator) ??
+            : locator.kind === "githubReviewThreadResolved"
+              ? (githubThreadResolutionLocator(locator) ??
                 "Unreadable saved locator")
-              : locator.kind === "githubCi"
-                ? locator.sha !== undefined
-                  ? `${locator.repo}@${locator.sha}`
-                  : `${locator.repo}#${locator.number}`
-                : locator.kind === "githubPullRequestState" ||
-                    locator.kind === "githubPullRequestReview"
-                  ? githubWatchLocator(locator)
-                  : locator.kind === "slackThreadReply"
-                    ? `${locator.channelId} / ${locator.threadTs}`
-                    : locator.kind === "githubActionsRun"
-                      ? githubActionsRunLocator(locator)
-                        ? `${locator.repo} run ${locator.runId}`
-                        : "Unreadable saved locator"
-                      : locator.kind === "githubActionsWorkflow"
-                        ? workflowReadable
-                          ? `${locator.workflowFile} in ${locator.repo}`
+              : locator.kind === "githubReviewThreadReply"
+                ? (githubThreadReplyLocator(locator) ??
+                  "Unreadable saved locator")
+                : locator.kind === "githubCi"
+                  ? locator.sha !== undefined
+                    ? `${locator.repo}@${locator.sha}`
+                    : `${locator.repo}#${locator.number}`
+                  : locator.kind === "githubPullRequestState" ||
+                      locator.kind === "githubPullRequestReview"
+                    ? githubWatchLocator(locator)
+                    : locator.kind === "slackThreadReply"
+                      ? `${locator.channelId} / ${locator.threadTs}`
+                      : locator.kind === "githubActionsRun"
+                        ? githubActionsRunLocator(locator)
+                          ? `${locator.repo} run ${locator.runId}`
                           : "Unreadable saved locator"
-                        : locator.issueKey;
+                        : locator.kind === "githubActionsWorkflow"
+                          ? workflowReadable
+                            ? `${locator.workflowFile} in ${locator.repo}`
+                            : "Unreadable saved locator"
+                          : locator.issueKey;
   // A comment Watch's filter and username come from its loaded detail only,
   // never from the summary.
   const actor =
-    source?.kind === "githubReviewRequest"
-      ? (GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[source.recipient] ?? "…")
-      : source?.kind === "githubIssueState"
-        ? (githubIssueEventLabel(source.event) ?? "…")
-        : source?.kind === "githubPullRequestComment" ||
-            source?.kind === "githubIssueComment"
-          ? githubCommentAuthorsLabel(source)
-          : source?.kind === "githubReviewThreadResolved"
-            ? "Resolved, by anyone"
-            : source?.kind === "githubReviewThreadReply"
-              ? "Direct replies by other accounts"
-              : source?.kind === "githubCi"
-                ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
-                : source?.kind === "githubPullRequestState"
-                  ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
-                  : source?.kind === "githubPullRequestReview"
-                    ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
-                    : source?.kind === "slackThreadReply"
-                      ? (source.actorUserId ??
-                        "Anyone except the connected Slack account")
-                      : source?.kind === "githubActionsRun"
-                        ? "Finished, whatever the conclusion"
-                        : source?.kind === "githubActionsWorkflow"
-                          ? (githubActionsWorkflowEventLabel(source.event) ??
-                            "…")
-                          : source
-                            ? (source.authorAccountId ??
-                              "Anyone except the connected Jira account")
-                            : "…";
+    source?.kind === "gmailThreadReply"
+      ? (source.senderEmail ?? "Any sender")
+      : source?.kind === "githubReviewRequest"
+        ? (GITHUB_REVIEW_REQUEST_RECIPIENT_LABEL[source.recipient] ?? "…")
+        : source?.kind === "githubIssueState"
+          ? (githubIssueEventLabel(source.event) ?? "…")
+          : source?.kind === "githubPullRequestComment" ||
+              source?.kind === "githubIssueComment"
+            ? githubCommentAuthorsLabel(source)
+            : source?.kind === "githubReviewThreadResolved"
+              ? "Resolved, by anyone"
+              : source?.kind === "githubReviewThreadReply"
+                ? "Direct replies by other accounts"
+                : source?.kind === "githubCi"
+                  ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "…")
+                  : source?.kind === "githubPullRequestState"
+                    ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "…")
+                    : source?.kind === "githubPullRequestReview"
+                      ? (GITHUB_REVIEW_EVENT_LABEL[source.event] ?? "…")
+                      : source?.kind === "slackThreadReply"
+                        ? (source.actorUserId ??
+                          "Anyone except the connected Slack account")
+                        : source?.kind === "githubActionsRun"
+                          ? "Finished, whatever the conclusion"
+                          : source?.kind === "githubActionsWorkflow"
+                            ? (githubActionsWorkflowEventLabel(source.event) ??
+                              "…")
+                            : source
+                              ? (source.authorAccountId ??
+                                "Anyone except the connected Jira account")
+                              : "…";
   const starts =
-    source?.kind === "githubReviewRequest"
-      ? "Including requests already pending when the Watch was created"
-      : source?.kind === "githubIssueState"
-        ? source.start.kind === "includeCurrent"
-          ? "Including an issue already closed when the Watch was created"
-          : "With changes after it was created"
-        : source?.kind === "githubPullRequestComment" ||
-            source?.kind === "githubIssueComment"
-          ? "With comments first seen after it was created"
-          : source?.kind === "githubReviewThreadResolved"
-            ? "With a resolution first seen after it was created"
-            : source?.kind === "githubReviewThreadReply"
-              ? "With replies first seen after it was created"
-              : source?.kind === "githubCi"
-                ? source.start.kind === "includeCurrent"
-                  ? "Including the outcome when the Watch was created"
-                  : "With outcomes after it was created"
-                : source?.kind === "githubPullRequestState"
+    source?.kind === "gmailThreadReply"
+      ? "With messages first seen after it was created"
+      : source?.kind === "githubReviewRequest"
+        ? "Including requests already pending when the Watch was created"
+        : source?.kind === "githubIssueState"
+          ? source.start.kind === "includeCurrent"
+            ? "Including an issue already closed when the Watch was created"
+            : "With changes after it was created"
+          : source?.kind === "githubPullRequestComment" ||
+              source?.kind === "githubIssueComment"
+            ? "With comments first seen after it was created"
+            : source?.kind === "githubReviewThreadResolved"
+              ? "With a resolution first seen after it was created"
+              : source?.kind === "githubReviewThreadReply"
+                ? "With replies first seen after it was created"
+                : source?.kind === "githubCi"
                   ? source.start.kind === "includeCurrent"
-                    ? "Including its state when the Watch was created"
-                    : "With changes after it was created"
-                  : source?.kind === "githubPullRequestReview"
-                    ? "With reviews first seen after it was created"
-                    : source?.kind === "slackThreadReply"
-                      ? source.start.kind === "afterRoot"
-                        ? "After the thread root, including existing replies"
-                        : "With replies after it was created"
-                      : source?.kind === "githubActionsRun"
-                        ? "Including a run already finished when the Watch was created"
-                        : source?.kind === "githubActionsWorkflow"
-                          ? "With runs finished after it was created"
-                          : source
-                            ? source.start.kind === "afterComment"
-                              ? `After comment #${source.start.commentId}`
-                              : "With comments after it was created"
-                            : "…";
+                    ? "Including the outcome when the Watch was created"
+                    : "With outcomes after it was created"
+                  : source?.kind === "githubPullRequestState"
+                    ? source.start.kind === "includeCurrent"
+                      ? "Including its state when the Watch was created"
+                      : "With changes after it was created"
+                    : source?.kind === "githubPullRequestReview"
+                      ? "With reviews first seen after it was created"
+                      : source?.kind === "slackThreadReply"
+                        ? source.start.kind === "afterRoot"
+                          ? "After the thread root, including existing replies"
+                          : "With replies after it was created"
+                        : source?.kind === "githubActionsRun"
+                          ? "Including a run already finished when the Watch was created"
+                          : source?.kind === "githubActionsWorkflow"
+                            ? "With runs finished after it was created"
+                            : source
+                              ? source.start.kind === "afterComment"
+                                ? `After comment #${source.start.commentId}`
+                                : "With comments after it was created"
+                              : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -664,25 +676,27 @@ export function WatchDetailPage({
             <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
               <div className="flex min-w-0 flex-col">
                 <dt className="text-xs text-muted-foreground">
-                  {requests
-                    ? "Repository"
-                    : thread || resolution
-                      ? "Original comment"
-                      : ci
-                        ? locator.sha !== undefined
-                          ? "Commit"
-                          : "Pull request head (followed)"
-                        : issue || issueComments
-                          ? "Issue"
-                          : github || reviews || comments
-                            ? "Pull request"
-                            : slack
-                              ? "Slack thread"
-                              : run
-                                ? "Actions run"
-                                : workflow
-                                  ? "Workflow"
-                                  : "Jira issue"}
+                  {gmail
+                    ? "Gmail thread"
+                    : requests
+                      ? "Repository"
+                      : thread || resolution
+                        ? "Original comment"
+                        : ci
+                          ? locator.sha !== undefined
+                            ? "Commit"
+                            : "Pull request head (followed)"
+                          : issue || issueComments
+                            ? "Issue"
+                            : github || reviews || comments
+                              ? "Pull request"
+                              : slack
+                                ? "Slack thread"
+                                : run
+                                  ? "Actions run"
+                                  : workflow
+                                    ? "Workflow"
+                                    : "Jira issue"}
                 </dt>
                 <dd className={ci ? "break-all font-mono" : "break-words"}>
                   {sourceHref ? (
@@ -701,25 +715,27 @@ export function WatchDetailPage({
               </div>
               <div className="flex min-w-0 flex-col">
                 <dt className="text-xs text-muted-foreground">
-                  {requests
-                    ? "Requested from"
-                    : thread
-                      ? "Replies"
-                      : comments || issueComments
-                        ? "Comment authors"
-                        : resolution || issue
-                          ? "Event"
-                          : ci
-                            ? "Outcome"
-                            : github || reviews
-                              ? "Event"
-                              : slack
-                                ? "Slack user"
-                                : run
-                                  ? "Outcome"
-                                  : workflow
-                                    ? "Prompt on"
-                                    : "Author"}
+                  {gmail
+                    ? "Sender"
+                    : requests
+                      ? "Requested from"
+                      : thread
+                        ? "Replies"
+                        : comments || issueComments
+                          ? "Comment authors"
+                          : resolution || issue
+                            ? "Event"
+                            : ci
+                              ? "Outcome"
+                              : github || reviews
+                                ? "Event"
+                                : slack
+                                  ? "Slack user"
+                                  : run
+                                    ? "Outcome"
+                                    : workflow
+                                      ? "Prompt on"
+                                      : "Author"}
                 </dt>
                 <dd className="break-all">{actor}</dd>
               </div>
@@ -729,27 +745,29 @@ export function WatchDetailPage({
               </div>
             </dl>
             <p className="text-xs text-muted-foreground">
-              {requests
-                ? "The repository, recipient and starting point"
-                : issue
-                  ? "The issue, event and starting point"
-                  : comments
-                    ? "The pull request, comment authors and starting point"
-                    : issueComments
-                      ? "The issue, comment authors and starting point"
-                      : thread || resolution
-                        ? "The discussion and starting point"
-                        : ci
-                          ? "The target, outcome and starting point"
-                          : github || reviews
-                            ? "The pull request, event and starting point"
-                            : slack
-                              ? "The thread, user filter and starting point"
-                              : run
-                                ? "The run and starting point"
-                                : workflow
-                                  ? "The repository, workflow file and which runs count"
-                                  : "The issue, author and starting point"}{" "}
+              {gmail
+                ? "The thread, sender filter and starting point"
+                : requests
+                  ? "The repository, recipient and starting point"
+                  : issue
+                    ? "The issue, event and starting point"
+                    : comments
+                      ? "The pull request, comment authors and starting point"
+                      : issueComments
+                        ? "The issue, comment authors and starting point"
+                        : thread || resolution
+                          ? "The discussion and starting point"
+                          : ci
+                            ? "The target, outcome and starting point"
+                            : github || reviews
+                              ? "The pull request, event and starting point"
+                              : slack
+                                ? "The thread, user filter and starting point"
+                                : run
+                                  ? "The run and starting point"
+                                  : workflow
+                                    ? "The repository, workflow file and which runs count"
+                                    : "The issue, author and starting point"}{" "}
               can&apos;t be changed. To watch something else, add a new Watch
               from the session.
             </p>
@@ -819,6 +837,10 @@ export function WatchDetailPage({
                   ? `${GITHUB_ACTIONS_WORKFLOW_EVENT_HELP[source.event]} `
                   : ""}
                 {GITHUB_ACTIONS_WORKFLOW_RULES}
+              </p>
+            ) : gmail ? (
+              <p className="text-xs text-muted-foreground">
+                {GMAIL_THREAD_RULES}
               </p>
             ) : ci ? (
               <p className="text-xs text-muted-foreground">

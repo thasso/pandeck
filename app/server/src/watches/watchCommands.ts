@@ -54,6 +54,9 @@ import {
   type GithubReviewThreadResolvedWatchSource,
   type GithubReviewWatchCreate,
   type GithubReviewWatchSource,
+  gmailWatchThreadId,
+  type GmailThreadReplyWatchCreate,
+  type GmailThreadReplyWatchSource,
   type JiraWatchCreate,
   type MergedBuildWatchTarget,
   type SlackThreadWatchSource,
@@ -73,7 +76,10 @@ import {
   reviewRequestsDamaged,
   actionsRunDamaged,
   actionsWorkflowDamaged,
+  gmailDamaged,
+  gmailTargetAgrees,
   isGithubActionsRunWatch,
+  isGmailWatch,
   WATCH_INTERVAL_MS,
   watchStore,
   watchStoredUnreadably,
@@ -99,6 +105,8 @@ import {
   type GithubThreadResolutionWatchDefinition,
   type GithubWatchCursor,
   type GithubWatchDefinition,
+  type GmailThreadReplyWatchCursor,
+  type GmailThreadReplyWatchDefinition,
   type JiraWatchCursor,
   type JiraWatchDefinition,
   type SlackWatchDefinition,
@@ -151,6 +159,23 @@ import { githubReviewBaseline } from "./watchGithubReviews.ts";
 import { githubThreadReplyBaseline } from "./watchGithubThreadReplies.ts";
 import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
 import { connectSlackWatch, type SlackWatchConnection } from "./watchSlack.ts";
+import {
+  isGmailWatchBinding,
+  normalizeGmailWatchSender,
+  sameGmailWatchBinding,
+  type GmailWatchBinding,
+} from "../gmailWatchContract.ts";
+import { GmailWatchError, gmailWatchFailure } from "../gmailWatchRead.ts";
+import {
+  checkGmailWatchThread,
+  identifyGmailWatch,
+  type GmailWatchAuthority,
+} from "./watchGmail.ts";
+import {
+  GMAIL_WATCH_TEXTS,
+  gmailBaseline,
+  gmailBindingOf,
+} from "./watchGmailState.ts";
 import { SlackWatchCooldown } from "./watchSlackBackoff.ts";
 
 const MAX_EXPIRY = 366 * 24 * 60 * 60_000;
@@ -326,9 +351,21 @@ interface GithubActionsWorkflowCreatePlan {
   observed?: { cursor: GithubActionsWorkflowWatchCursor };
 }
 
+interface GmailCreatePlan {
+  /** With the account binding: the approval binds the account it reviewed. */
+  definition: GmailThreadReplyWatchDefinition;
+  /**
+   * The silent baseline an execution's own thread read proved, every
+   * visible ID: absent from a preview, which proves the account and the
+   * thread but owes and saves nothing.
+   */
+  observed?: { cursor: GmailThreadReplyWatchCursor };
+}
+
 type WatchCreatePlan =
   | JiraCreatePlan
   | SlackCreatePlan
+  | GmailCreatePlan
   | GithubCreatePlan
   | GithubCiCreatePlan
   | GithubReviewCreatePlan
@@ -355,6 +392,11 @@ export type WatchCreateBinding =
       anchor?: JiraWatchCursor;
     }
   | { source: SlackThreadWatchSource; authority: SlackWatchBinding }
+  | {
+      /** Never a message the preview saw: execution takes its own baseline. */
+      source: GmailThreadReplyWatchSource;
+      authority: GmailWatchBinding;
+    }
   | {
       source: GithubPullRequestWatchSource;
       authority: GithubWatchDefinition["authority"];
@@ -423,6 +465,10 @@ export type WatchCreateBinding =
       actionsWorkflowPin: GithubActionsWorkflowWatchDefinition["actionsWorkflowPin"];
     };
 
+function isGmailPlan(plan: WatchCreatePlan): plan is GmailCreatePlan {
+  return plan.definition.source.kind === "gmailThreadReply";
+}
+
 function isGithubActionsWorkflowPlan(
   plan: WatchCreatePlan,
 ): plan is GithubActionsWorkflowCreatePlan {
@@ -485,6 +531,10 @@ function isGithubReviewPlan(
  * or an outcome.
  */
 export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if (isGmailPlan(plan)) {
+    const { source, authority } = plan.definition;
+    return { source: { ...source }, authority: gmailBindingOf(authority) };
+  }
   if (isGithubActionsWorkflowPlan(plan)) {
     const { source, authority, actionsWorkflowPin } = plan.definition;
     return {
@@ -780,9 +830,14 @@ type GithubActionsWorkflowCreateBinding = Extract<
   WatchCreateBinding,
   { source: { kind: "githubActionsWorkflow" } }
 >;
+type GmailCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "gmailThreadReply" } }
+>;
 type JiraCreateBinding = Exclude<
   WatchCreateBinding,
   | SlackCreateBinding
+  | GmailCreateBinding
   | GithubCreateBinding
   | GithubCiCreateBinding
   | GithubReviewCreateBinding
@@ -800,6 +855,12 @@ function isSlackBinding(
   binding: WatchCreateBinding,
 ): binding is SlackCreateBinding {
   return binding.source.kind === "slackThreadReply";
+}
+
+function isGmailBinding(
+  binding: WatchCreateBinding,
+): binding is GmailCreateBinding {
+  return binding.source.kind === "gmailThreadReply";
 }
 
 function isGithubBinding(
@@ -3007,6 +3068,174 @@ async function resolveGithubActionsWorkflowCreate(
   }
 }
 
+const GMAIL_CREATE_KEYS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+  "source",
+  "threadId",
+  "senderEmail",
+];
+
+/**
+ * Exact keys, settings, one thread and at most one sender, refused rather
+ * than corrected: the thread as its Gmail API ID (outer spaces trimmed, no
+ * control character, never a link or search) and the sender as one
+ * canonical address (`normalizeGmailWatchSender`). A sender sent at all
+ * must be one: a blank or malformed filter is refused, never dropped.
+ * Never a cursor, account, start or event. Nothing is read, the account
+ * included, for a refused request.
+ */
+function gmailCreateSource(
+  command: GmailThreadReplyWatchCreate,
+): GmailThreadReplyWatchSource {
+  const fields = command as unknown as Record<string, unknown>;
+  if (Object.keys(fields).some((key) => !GMAIL_CREATE_KEYS.includes(key)))
+    throw new WatchCommandError(
+      "A Gmail Watch takes only its thread ID and an optional sender address.",
+    );
+  if (
+    fields.kind !== "create" ||
+    fields.source !== "gmailThreadReply" ||
+    typeof fields.sessionId !== "string" ||
+    typeof fields.name !== "string" ||
+    typeof fields.prompt !== "string" ||
+    (fields.frequency !== "once" && fields.frequency !== "continuous") ||
+    (fields.expiresAtMs !== undefined &&
+      !Number.isSafeInteger(fields.expiresAtMs))
+  )
+    throw new WatchCommandError("This Watch request isn't valid.");
+  const threadId = gmailWatchThreadId(fields.threadId);
+  if (!threadId)
+    throw new WatchCommandError(
+      "Enter the Gmail thread ID exactly: letters, digits, - or _, like 18c2f0a1b2c3d4e5.",
+    );
+  if (!Object.hasOwn(fields, "senderEmail"))
+    return { kind: "gmailThreadReply", threadId };
+  const senderEmail = normalizeGmailWatchSender(fields.senderEmail);
+  if (!senderEmail)
+    throw new WatchCommandError(
+      "Enter one sender email address, like name@example.com, or leave the sender out.",
+    );
+  return { kind: "gmailThreadReply", threadId, senderEmail };
+}
+
+/**
+ * Prove the connected Google account and read the exact thread's message
+ * metadata (`watchGmail.ts`). A preview stops there: it pins the account
+ * binding for the approval and owes and saves nothing. An `execution`, a
+ * manual create or an approved one, proves them again, and that read
+ * becomes the Watch's silent baseline (`gmailBaseline`): every visible
+ * message, excluded or not, is consumed. The baseline read never sends the
+ * sender filter: From is not needed to consume what is there. With a
+ * reviewed binding, only that account and source are accepted: the whole
+ * binding is checked before any read, and a changed account fails
+ * `identity_changed`, never rebinds. Authority, target and expiry are
+ * checked synchronously at every gate of each read (`demand`), after each
+ * await and after the last read; a preview runs its proposer's
+ * `previewAllowed` the same way. One deadline and one create slot cover
+ * every read.
+ */
+async function resolveGmailCreate(
+  command: GmailThreadReplyWatchCreate,
+  signal?: AbortSignal,
+  execution?: {
+    binding?: GmailCreateBinding;
+    assertAllowed: () => void;
+  },
+  previewAllowed?: () => void,
+): Promise<{ plan: GmailCreatePlan; live: GmailWatchAuthority }> {
+  const requestedAtMs = Date.now();
+  const source = gmailCreateSource(command);
+  const { expiresAtMs, frequency } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = execution?.binding;
+  if (
+    binding &&
+    (Object.keys(binding).sort().join() !== "authority,source" ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The Gmail Watch changed. Ask for the Watch again.",
+    );
+  if (binding && !isGmailWatchBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed Google connection is missing. Ask for the Watch again.",
+    );
+  let refusal: Error | undefined;
+  const assertAllowed = execution ? execution.assertAllowed : previewAllowed;
+  const allowed = () => {
+    if (!assertAllowed) return;
+    try {
+      assertAllowed();
+      assertCreateEdge(command, Date.now());
+    } catch (error) {
+      refusal ??=
+        error instanceof Error ? error : new WatchCommandError(String(error));
+      throw error;
+    }
+  };
+  // A refusal at a gate cancels the read; the refusal is what is thrown.
+  const demand = () => {
+    try {
+      allowed();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const finish = startCreate();
+  try {
+    allowed();
+    const readSignal = createSignal(signal);
+    const identity = await identifyGmailWatch({
+      signal: readSignal,
+      demand,
+      ...(binding ? { expected: gmailBindingOf(binding.authority) } : {}),
+    });
+    allowed();
+    const check = await checkGmailWatchThread({
+      signal: readSignal,
+      demand,
+      expected: gmailBindingOf(identity.binding),
+      thread: { threadId: source.threadId },
+    });
+    // After the last read: nothing is planned for an authority lost in it.
+    allowed();
+    if (
+      !identity.isCurrent() ||
+      !check.isCurrent() ||
+      !sameGmailWatchBinding(check.binding, identity.binding) ||
+      check.threadId !== source.threadId
+    )
+      throw new GmailWatchError("identity_changed");
+    const definition: GmailThreadReplyWatchDefinition = {
+      name,
+      source,
+      reaction: { kind: "promptSession" as const, prompt },
+      frequency,
+      ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+      authority: gmailBindingOf(check.binding),
+    };
+    if (!execution) return { plan: { definition }, live: check };
+    const cursor = gmailBaseline(check.messages);
+    if (cursor === "overflow")
+      throw new WatchCommandError(GMAIL_WATCH_TEXTS.overflow);
+    return { plan: { definition, observed: { cursor } }, live: check };
+  } catch (error) {
+    if (refusal !== undefined) throw refusal;
+    if (error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(gmailWatchFailure(error).message);
+  } finally {
+    finish();
+  }
+}
+
 /** Exact IDs only, refused rather than corrected: no link, name or rounding. */
 function slackCreateSource(command: SlackWatchCreate): SlackThreadWatchSource {
   const channelId = command.channelId.trim();
@@ -3238,6 +3467,10 @@ export async function previewWatchCreate(
         undefined,
         previewAllowed,
       )
+    ).plan;
+  if (command.source === "gmailThreadReply")
+    return (
+      await resolveGmailCreate(command, signal, undefined, previewAllowed)
     ).plan;
   return command.source === "slackThreadReply"
     ? (await resolveSlackCreate(command, signal)).plan
@@ -3623,6 +3856,32 @@ export async function saveWatchCreate(
       now + GITHUB_WATCH_INTERVAL_MS,
     );
   }
+  if (command.source === "gmailThreadReply") {
+    if (binding && !isGmailBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    // A manual create is an execution too: its connection guards each gate.
+    const { plan, live } = await resolveGmailCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : { assertAllowed },
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!live.isCurrent() || !plan.observed)
+      throw new WatchCommandError(
+        "The Google connection changed during setup.",
+      );
+    // The thread read now is the baseline: nothing in it is owed.
+    return watchStore.createGmail(
+      command.sessionId,
+      plan.definition,
+      plan.observed.cursor,
+      now,
+      now + WATCH_INTERVAL_MS,
+    );
+  }
   if (command.source === "slackThreadReply") {
     if (binding && !isSlackBinding(binding))
       throw new WatchCommandError("The reviewed Watch source doesn't match.");
@@ -3647,6 +3906,7 @@ export async function saveWatchCreate(
   if (
     binding &&
     (isSlackBinding(binding) ||
+      isGmailBinding(binding) ||
       isGithubBinding(binding) ||
       isGithubCiBinding(binding) ||
       isGithubReviewBinding(binding) ||
@@ -3684,14 +3944,16 @@ export async function saveWatchCreate(
  * resume would wake it. An issue Watch without that marker keeps its own
  * rules. Damaged review request, Actions run or workflow evidence
  * (`reviewRequestsDamaged`, `actionsRunDamaged`, `actionsWorkflowDamaged`),
- * on that kind or any other, is held the same way.
+ * on that kind or any other, is held the same way, and so is damaged Gmail
+ * evidence (`gmailDamaged`), with the same fixed text.
  */
 function assertUsableIssueComments(row: WatchRecord): void {
   if (
     issueCommentsDamaged(row) ||
     reviewRequestsDamaged(row) ||
     actionsRunDamaged(row) ||
-    actionsWorkflowDamaged(row)
+    actionsWorkflowDamaged(row) ||
+    gmailDamaged(row)
   )
     throw new WatchCommandError(new WatchGithubError("progress").message);
 }
@@ -3774,10 +4036,10 @@ function setPaused(row: WatchRecord, paused: boolean, now: number): void {
     throw new WatchCommandError("This Watch has ended.");
   const state = paused ? "paused" : "active";
   if (state !== row.state) {
-    // Do not drop a Slack or GitHub retry deadline after a restart or a
-    // manual pause. A GitHub Watch's progress is kept as stored, whatever a
-    // restore left in it: a damaged one stays damaged.
-    const github = isGithubSourceWatch(row);
+    // Do not drop a Slack, GitHub or Gmail retry deadline after a restart
+    // or a manual pause. A GitHub or Gmail Watch's progress is kept as
+    // stored, whatever a restore left in it: a damaged one stays damaged.
+    const github = isGithubSourceWatch(row) || isGmailWatch(row);
     let progress = row.progress;
     if (!github && !isSlackWatch(row)) {
       const { deliveryRetryAtMs: _retry, ...jiraProgress } = row.progress;
@@ -3804,10 +4066,15 @@ function setPaused(row: WatchRecord, paused: boolean, now: number): void {
   if (state === "active") wakeSessionDelivery(row.sessionId);
 }
 
-/** A live Watch whose session the user can still see. */
+/**
+ * A live Watch whose session the user can still see. A Gmail Watch whose
+ * saved session disagrees with its row is nobody's, so it is refused before
+ * either session is looked up (`gmailTargetAgrees`).
+ */
 function ownWatch(id: string): WatchRecord {
   const row = watchStore.get(id);
-  if (!row) throw new WatchCommandError("This Watch no longer exists.");
+  if (!row || !gmailTargetAgrees(row))
+    throw new WatchCommandError("This Watch no longer exists.");
   assertWatchTarget(row.sessionId);
   return row;
 }
@@ -3849,7 +4116,7 @@ export async function changeWatch(
 /** One Watch's detail for the user, or `null` once it's gone or unreachable. */
 export function watchDetailForUser(id: string): WatchDetail | null {
   const row = watchStore.get(id);
-  if (!row) return null;
+  if (!row || !gmailTargetAgrees(row)) return null;
   try {
     assertWatchTarget(row.sessionId);
   } catch {

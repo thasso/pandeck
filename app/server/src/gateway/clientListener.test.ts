@@ -1858,6 +1858,7 @@ const NO_SUCH_TOOL = {
 const NO_HOST: EdgeTools["host"] = {
   jiraApi: () => Promise.reject(new Error("unused")),
   slackWatch: () => Promise.reject(new Error("unused")),
+  gmailWatch: () => Promise.reject(new Error("unused")),
   keyedApi: () => Promise.reject(new Error("unused")),
   tempoApi: () => Promise.reject(new Error("unused")),
   list: () => [],
@@ -6807,6 +6808,132 @@ test("slack.watch uses the registry user's view and the Pandeck thread policy, a
   }
 });
 
+test("gmail.watch reads the registry user's Google view under the Pandeck Gmail read policy, and refuses pre-1.24 peers", async () => {
+  const vault = stubVault();
+  const token = ["FAKE", "GMAIL", "LISTENER", "ACCESS", "SENTINEL"].join("-");
+  const subject = "FAKE-GMAIL-LISTENER-SUB-SENTINEL";
+  const canary = "PRIVATE-CANARY-listener-5";
+  vault.stored.set(
+    "u1",
+    JSON.stringify({
+      kind: "google-oauth",
+      subject,
+      email: "display@example.test",
+      scope: "openid https://www.googleapis.com/auth/gmail.modify",
+      accessToken: token,
+      expiresAt: 4_102_444_800_000,
+    }),
+  );
+  const integrations: string[] = [];
+  const get = vault.port.integrationGet;
+  vault.port.integrationGet = (async (userId: string, integration: string) => {
+    integrations.push(integration);
+    return get(userId);
+  }) as typeof get;
+  const logs: string[] = [];
+  const edge = await listenerWith(
+    vault,
+    createEdgeTools({ log: (line) => logs.push(line) }),
+  );
+  const identity = await enroll(edge);
+  const old = await dialClient(edge, identity, undefined, undefined, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.23",
+  });
+  const method = CLIENT_METHODS.gmailWatch;
+  const identify = () => encodeClientMessage({ kind: "identity" });
+  assert.deepEqual((await old.request(method, identify())).json, {
+    ok: false,
+    code: "unsupported",
+  });
+  assert.deepEqual(vault.calls, []);
+  old.end("old peer checked");
+  const client = await dialClient(edge, identity);
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({
+      id: "18c0ffee",
+      snippet: canary,
+      messages: [
+        {
+          id: "m1",
+          payload: {
+            headers: [
+              { name: "From", value: `"${canary}" <boss@example.com>` },
+            ],
+          },
+        },
+        { id: "m2", labelIds: ["DRAFT"] },
+      ],
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const first = (await client.request(method, identify())).json as {
+      ok: true;
+      result: { kind: "identity"; binding: { mode: string; digest: string } };
+    };
+    assert.equal(first.ok, true);
+    assert.equal(first.result.binding.mode, "gateway");
+    assert.match(first.result.binding.digest, /^[0-9a-f]{64}$/);
+    const { binding } = first.result;
+    const request = {
+      kind: "thread",
+      binding,
+      threadId: "18c0ffee",
+      sender: "boss@example.com",
+    };
+    for (const extra of [
+      { path: "/gmail/v1/users/me/messages" },
+      { url: "https://gmail.googleapis.com/" },
+      { scope: "https://mail.google.com/" },
+      { query: { format: "full" } },
+    ])
+      await assert.rejects(
+        client.request(method, encodeClientMessage({ ...request, ...extra })),
+        { code: "invalid_params" },
+      );
+    const answer = (await client.request(method, encodeClientMessage(request)))
+      .json;
+    assert.deepEqual(answer, {
+      ok: true,
+      result: {
+        ...request,
+        messages: [
+          { id: "m1", qualifies: true },
+          { id: "m2", qualifies: false },
+        ],
+      },
+    });
+    assert.equal(fetch.mock.calls.length, 1);
+    assert.equal(
+      fetch.mock.calls[0]?.[0],
+      "https://gmail.googleapis.com/gmail/v1/users/me/threads/18c0ffee?format=metadata&metadataHeaders=From",
+    );
+    assert.equal(
+      new Headers(fetch.mock.calls[0]?.[1].headers).get("authorization"),
+      `Bearer ${token}`,
+    );
+    assert.deepEqual(vault.calls, ["get u1", "get u1", "get u1"]);
+    assert.deepEqual(integrations, ["google", "google", "google"]);
+    const policy = edge.clients!.toolExposure;
+    assert.ok(!policy.rows("u1").some((row) => row.name === method));
+    assert.deepEqual(policy.set("u1", "google_gmail_read", "pandeck", false), {
+      ok: true,
+    });
+    assert.deepEqual(
+      (await client.request(method, encodeClientMessage(request))).json,
+      { ok: false, code: "not_allowed" },
+    );
+    assert.equal(fetch.mock.calls.length, 1);
+    assert.equal(vault.calls.length, 3);
+    const visible = JSON.stringify([answer, logs]);
+    for (const secret of [canary, token, subject, "display@example.test"])
+      assert.ok(!visible.includes(secret), "private value leaked");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("slack.watch carries a fresh cursor with zero new replies through the gateway answer codec", async () => {
   const vault = stubVault();
   const binding = { teamId: "T123", userId: "U123", source: "gateway-oauth" };
@@ -7084,7 +7211,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.23");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.24");
   assert.equal(fake.seen.length, 0);
 });
 

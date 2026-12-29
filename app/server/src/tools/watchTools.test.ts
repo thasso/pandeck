@@ -15,10 +15,18 @@ import {
   runAutoApprovals,
   setApprovalBroadcastForTests,
 } from "../pendingApprovals.ts";
+import {
+  gmailBinding,
+  gmailFake,
+  resetGmailFake,
+} from "../test/gmailWatchFake.ts";
 import type { WatchJira } from "../watches/watchJira.ts";
 import { watchTools } from "./watchTools.ts";
 
 const connect = vi.hoisted(() => vi.fn());
+vi.mock("../watches/watchGmail.ts", async () =>
+  (await import("../test/gmailWatchFake.ts")).gmailWatchMock(),
+);
 vi.mock("../watches/watchJira.ts", async (load) => ({
   ...(await load<typeof import("../watches/watchJira.ts")>()),
   connectWatchJira: connect,
@@ -517,6 +525,69 @@ it("reads Slack Watches without authority and pauses, edits and removes them wit
   const removal = await propose({ operation: "delete", id, version: 1 });
   expect((await approve(removal)).card.status).toBe("executed");
   expect(watchStore.get(id)).toBeUndefined();
+  expect(connect).not.toHaveBeenCalled();
+});
+
+it("lists a Gmail Watch by its thread alone, reads its sender only in detail, and pauses, edits and removes it with no Gmail read", async () => {
+  resetGmailFake();
+  const now = Date.now();
+  const binding = gmailBinding("tool");
+  const source = {
+    kind: "gmailThreadReply",
+    threadId: "thread-7",
+    senderEmail: "qa@example.com",
+  } as const;
+  const id = watchStore.createGmail(
+    caller,
+    {
+      name: "Gmail thread",
+      frequency: "continuous",
+      source,
+      authority: binding,
+      reaction: { kind: "promptSession", prompt: "Assess it." },
+    },
+    { gmailSeen: ["m1", "m2"] },
+    now,
+    now + 60_000,
+  );
+  const listed = await read!.execute({}, ctx());
+  expect(listed.details).toMatchObject({
+    watches: [
+      { id, source: { kind: "gmailThreadReply", threadId: "thread-7" } },
+    ],
+  });
+  expect(JSON.stringify(listed)).not.toMatch(
+    new RegExp(`qa@example\\.com|${binding.digest}|authority|gmailSeen|"m1"`),
+  );
+  const detail = (await read!.execute({ id }, ctx())).details;
+  expect(detail).toMatchObject({ id, source });
+  expect(JSON.stringify(detail)).not.toMatch(
+    new RegExp(`${binding.digest}|authority|gmailSeen|"m1"`),
+  );
+  const pause = await propose({ operation: "pause", id, version: 0 });
+  expect(pause.body).toMatchObject({ settings: { source, state: "paused" } });
+  expect(JSON.stringify(pause)).not.toContain(binding.digest);
+  expect((await approve(pause)).card.status).toBe("executed");
+  expect(watchStore.get(id)?.state).toBe("paused");
+  const edit = await propose({
+    operation: "update",
+    id,
+    version: 0,
+    edit: { name: "Renamed thread" },
+  });
+  expect((await approve(edit)).card.status).toBe("executed");
+  expect(watchStore.get(id)?.definition).toMatchObject({
+    name: "Renamed thread",
+    source,
+    authority: binding,
+  });
+  expect(watchStore.get(id)?.progress.cursor).toEqual({
+    gmailSeen: ["m1", "m2"],
+  });
+  const removal = await propose({ operation: "delete", id, version: 1 });
+  expect((await approve(removal)).card.status).toBe("executed");
+  expect(watchStore.get(id)).toBeUndefined();
+  expect(gmailFake.calls).toEqual([]);
   expect(connect).not.toHaveBeenCalled();
 });
 

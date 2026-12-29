@@ -102,6 +102,7 @@ import {
   COMPAT_ACCOUNTS_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
+  GMAIL_WATCH_MINOR,
   LOGIN_CLEAR_MINOR,
   SCHEDULE_WAKE_MINOR,
   SETTINGS_MINOR,
@@ -130,6 +131,7 @@ import {
   decodeToolCall,
   decodeJiraApiRequest,
   decodeSlackWatchRequest,
+  decodeGmailWatchRequest,
   decodeKeyedApiRequest,
   decodeTempoApiRequest,
   decodeToolPrepare,
@@ -1613,6 +1615,37 @@ export async function startClientListener(
                   context.onSettled(fn, {
                     ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
                     reason: "a slack.watch answer did not drain",
+                  }),
+              }
+            : {}),
+        }),
+      );
+    },
+    // 1.24: the registry user's Google view under their Pandeck Gmail read
+    // exposure; an older peer gets no vault read or dispatch.
+    [CLIENT_METHODS.gmailWatch]: async (
+      payload,
+      client,
+      signal,
+      context,
+      _uploads,
+      peerVersion,
+    ) => {
+      if (!gatewayClientSpeaks(peerVersion, GMAIL_WATCH_MINOR))
+        return encodeClientMessage({ ok: false, code: "unsupported" });
+      const credential = vaultCredential(client.userId);
+      return encodeClientMessage(
+        await toolHost().gmailWatch(decodeGmailWatchRequest(payload), {
+          clientId: client.id,
+          exposed: exposedFor(client, "pandeck"),
+          credential: (readSignal) => credential("google", readSignal),
+          signal,
+          ...(context
+            ? {
+                onSettled: (fn: () => void) =>
+                  context.onSettled(fn, {
+                    ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+                    reason: "a gmail.watch answer did not drain",
                   }),
               }
             : {}),

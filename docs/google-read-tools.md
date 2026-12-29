@@ -163,3 +163,72 @@ last chain, on the same clock as the Meet budgets. The whole call's time is on
 the adjacent `tool … ok` line. `digest_bytes` and `card_bytes` are the UTF-8
 sizes of the published digest text and card payload, including the edge's
 `timeZone`.
+
+## Internal Gmail Watch reads
+
+`gmailWatchRead.ts` reads one Gmail thread's metadata for a Watch. It is not an
+agent tool, and it shares nothing with `google_gmail_read`'s previews,
+summaries, attachments or response validator. The only thread request is
+`GET https://gmail.googleapis.com/gmail/v1/users/me/threads/<id>?format=metadata`
+with one header selector: `metadataHeaders=From` for a sender-filtered check,
+otherwise `metadataHeaders=Date`, which only stops Gmail from returning every
+header. Date is discarded and never compared. No Subject, body or attachment is
+requested. Thread and message IDs match `^[A-Za-z0-9_-]{1,128}$`.
+
+The read requires HTTP 200 with no redirect from the fixed origin, and streams
+the body with a 2 MiB decoded limit (16 KiB for the profile), cancellation and
+deadline through the last byte. Unused and error bodies are cancelled. Errors
+map to fixed codes and messages without Google's text: 429, and a 403 whose
+reason is a rate or quota limit, become `rate_limited` with a `Retry-After` of
+1–3,600 seconds when Google sends a valid one; 401 is `rejected`; 400 and 404
+are `not_found`; a scope 403 is `scope`. Retained data is checked for a
+credential echo.
+
+The answer must have the exact thread ID, no `nextPageToken`, and 1–1,000
+messages with distinct valid IDs; a message's `threadId`, when present, must
+agree. Missing or empty `labelIds` means no labels. Gmail's label vocabulary is
+open, so any label ID counts, except an empty, padded, blank or overlong one or
+one with a control character. Such a label, a broken label, header or payload
+structure, a duplicate, a mismatch or more than 1,000 messages fails the whole
+read; a partial prefix is never used. The result is each message ID with a
+qualifying flag. A message labelled `DRAFT`, `SENT`, `SPAM` or `TRASH` never
+qualifies. `INBOX`, unread state and reply headers do not matter, so an archived
+reply qualifies. A thread read sees the messages visible now, not removed ones.
+
+A sender filter is one ASCII dot-atom address: one `@`, at most 64 local and 254
+total characters, at least two nonempty DNS labels. Outer ASCII spaces are
+trimmed in one pass from each end, a control character is refused before
+trimming, and comparison is ASCII case-insensitive with dots and plus tags kept.
+There is no alias expansion. With a filter, a message qualifies only when it has
+exactly one case-insensitive `From` header that is a bare address or one
+trailing angle address after an optional plain or quoted display name, and that
+address equals the filter. Lists, extra mailboxes, trailing text, nested angles
+and controls do not qualify. This is a match rule, not sender authentication.
+Raw headers are never stored or sent.
+
+Every operation proves the mailbox again. Locally, Pandeck requires Google
+enabled, a configured OAuth client and an actually granted Gmail readonly or
+modify scope, refreshes the access token if needed, reads
+`/gmail/v1/users/me/profile` with the same bearer as the thread, and pins a
+domain-separated SHA-256 digest of the OAuth client ID, refresh grant and
+profile address. The cached account email is never proof. While an operation
+runs, its bearer must stay the live access token with the same unexpired
+deadline at each dispatch and at acceptance; otherwise it answers `unavailable`
+and sends nothing more. An ordinary refresh of the same grant, or a later
+expiry, keeps completed results current. A refresh that changes Gmail access,
+and any other Google settings write, a disconnect and restore included, makes
+earlier results stale, even if Gmail access returns later. In client mode the
+[gateway](workers.md) answers `gmail.watch` from the registry user's vault view
+and pins a digest of the OIDC subject; no local credential is read. The digest
+is an equality check, never a credential, and stays private. A replaced grant or
+changed mailbox answers `identity_changed`.
+
+[Gmail thread reply Watches](watches.md#gmail-thread-replies) are the only
+caller, through `watches/watchGmail.ts`. Setup and the approval of a create
+prove the account and read the thread without `From`; checks read with the saved
+sender, if any; delivery and resume only prove the saved binding and never read
+the thread. Every operation passes the saved binding as `expected`, so another
+account fails instead of being adopted, and a transient `identity_changed` or
+`unavailable` keeps the Watch's progress for the next scheduled try. A
+`rate_limited` answer holds every Gmail Watch read for that binding until its
+cooldown ends.

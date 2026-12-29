@@ -13,7 +13,10 @@ import {
   PUBLIC_BASE_URL,
 } from "./config.ts";
 import { errorText } from "./errors.ts";
-import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
+import {
+  createIntegrationSettingsFile,
+  resolutionEpoch,
+} from "./gatewaySettingsResolution.ts";
 import { GOOGLE_DRIVE_SCOPE } from "./googleDriveUpload.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
@@ -26,6 +29,7 @@ const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_OAUTH_CALLBACK_PATH = "/api/google/oauth/callback";
 const GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify";
+const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
 const GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/calendar.readonly",
@@ -155,7 +159,46 @@ const privateFile = createIntegrationSettingsFile(
     enabled: normalizeStored(parsed as GoogleSettingsFile | undefined).enabled,
   }),
 );
-const writePrivate = privateFile.write;
+let googleGrantGeneration = 0;
+/**
+ * Every write except an access-token refresh under the same grant bumps the
+ * grant generation, so a Gmail Watch read cannot outlive a disconnect,
+ * reconnect or restore, while ordinary refreshes keep it current.
+ */
+function writePrivate(settings: StoredGoogleSettings): void {
+  privateFile.write(settings);
+  googleGrantGeneration++;
+}
+
+/** A pending Gmail Watch read cannot outlive a grant change and restore. */
+export function googleWatchSettingsGeneration(): string {
+  return `${googleGrantGeneration}:${resolutionEpoch()}`;
+}
+
+/** An actual Gmail read grant (readonly or modify), not a requested scope. */
+export function googleWatchGmailGranted(scopes: readonly string[]): boolean {
+  return (
+    scopes.includes(GMAIL_READONLY_SCOPE) || scopes.includes(GMAIL_MODIFY_SCOPE)
+  );
+}
+
+/**
+ * The local grant a Gmail Watch may use: never in client mode, and only
+ * enabled with a configured client and a refresh grant. A fresh copy.
+ */
+export function googleWatchLocalCredential(): GoogleToolConfig | undefined {
+  if (remoteIntegrationPort()) return undefined;
+  const settings = readPrivate();
+  const oauthClient = googleOAuthClient();
+  if (!settings.enabled || !oauthClient.configured || !settings.refreshToken)
+    return undefined;
+  return {
+    ...settings,
+    grantedScopes: [...settings.grantedScopes],
+    clientId: oauthClient.clientId,
+    clientSecret: oauthClient.clientSecret,
+  };
+}
 
 /** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): StoredGoogleSettings {
@@ -418,8 +461,13 @@ export async function ensureGoogleAccessToken(
   if (settings.refreshToken !== config.refreshToken) return token.access_token;
   settings.accessToken = token.access_token;
   settings.accessTokenExpiresAt = Date.now() + token.expires_in * 1000;
+  const hadGmail = googleWatchGmailGranted(settings.grantedScopes);
   if (token.scope) settings.grantedScopes = parseGoogleScopes(token.scope);
-  writePrivate(settings);
+  // Same grant: a refresh keeps Gmail Watch proof current, unless it changes
+  // Gmail access. A loss is recorded so a later restore cannot revive proof.
+  if (googleWatchGmailGranted(settings.grantedScopes) === hadGmail)
+    privateFile.write(settings);
+  else writePrivate(settings);
   config.accessToken = settings.accessToken;
   config.accessTokenExpiresAt = settings.accessTokenExpiresAt;
   config.grantedScopes = settings.grantedScopes;
@@ -459,7 +507,8 @@ async function refreshAccessToken(
     signal,
   );
   if (!token.access_token || !token.expires_in)
-    throw new Error(
+    throw new GoogleTokenError(
+      undefined,
       "Google token refresh response was missing access_token or expires_in.",
     );
   return {
@@ -483,6 +532,16 @@ interface GoogleTokenResponse {
   error_description?: string;
 }
 
+/** The token endpoint's refusal; `status` is absent for an unusable 2xx. */
+export class GoogleTokenError extends Error {
+  constructor(
+    readonly status: number | undefined,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function tokenRequest(
   params: Record<string, string>,
   signal?: AbortSignal,
@@ -499,7 +558,8 @@ async function tokenRequest(
   });
   const json = (await res.json().catch(() => ({}))) as GoogleTokenResponse;
   if (!res.ok)
-    throw new Error(
+    throw new GoogleTokenError(
+      res.status,
       `Google OAuth token endpoint returned HTTP ${res.status}: ${(json.error_description || json.error || JSON.stringify(json)).slice(0, 400)}`,
     );
   return json;

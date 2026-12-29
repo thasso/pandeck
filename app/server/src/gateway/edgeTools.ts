@@ -12,6 +12,10 @@
  */
 import type http from "node:http";
 import type {
+  GmailWatchAnswer,
+  GmailWatchRequest,
+} from "../gmailWatchContract.ts";
+import type {
   SlackWatchRequest,
   SlackWatchAnswer,
 } from "../slackWatchContract.ts";
@@ -306,6 +310,16 @@ export interface EdgeTools {
         credential(signal: AbortSignal): Promise<CredentialOutcome>;
       },
     ): Promise<SlackWatchAnswer>;
+    /** 1.24: server-only Gmail thread metadata, subject to the user's Gmail read exposure. */
+    gmailWatch(
+      request: GmailWatchRequest,
+      caller: Pick<
+        ToolCaller,
+        "clientId" | "signal" | "onSettled" | "exposed"
+      > & {
+        credential(signal: AbortSignal): Promise<CredentialOutcome>;
+      },
+    ): Promise<GmailWatchAnswer>;
     /** `keyed.api` (Task-1609): never throws; refusals are answers. */
     keyedApi(
       request: KeyedApiRequest,

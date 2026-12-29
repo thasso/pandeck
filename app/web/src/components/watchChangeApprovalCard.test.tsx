@@ -936,6 +936,70 @@ it("shows a workflow create with its workflow link, filter, start, rules and the
   expect(host.querySelector('a[href^="https://github.com/"]')).toBeNull();
 });
 
+it("shows a Gmail create with its exact thread, sender, start and rules, no link, and a resume that catches up", () => {
+  const gmail: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    frequency: "continuous",
+    pendingMatch: false,
+    source: {
+      kind: "gmailThreadReply",
+      threadId: "18c2f0a1b2c3d4e5",
+      senderEmail: "qa@example.com",
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: gmail },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Gmail thread18c2f0a1b2c3d4e5");
+  expect(text).toContain("Sender filterqa@example.com");
+  expect(text).toContain("Messages first seen after approval");
+  for (const rule of [
+    "its existing messages become the starting point",
+    "drafts, sent mail, spam and trash never count",
+    "doesn’t prove who sent the message",
+    "at most 1,000 messages over its life",
+    "grants no authority to read, send, label or archive mail",
+  ])
+    expect(text).toContain(rule);
+  // Gmail has no page link the app can build for the account.
+  expect(host.querySelector("a[href]")).toBeNull();
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: {
+      ...gmail,
+      source: { kind: "gmailThreadReply", threadId: "18c2f0a1b2c3d4e5" },
+      state: "paused",
+    },
+  });
+  expect(host.textContent).toContain("Sender filterAny sender");
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "a message that arrived during the pause still counts",
+  );
+  expect(host.textContent).not.toContain("Approving reads");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "create",
+    settings: {
+      ...gmail,
+      source: { kind: "gmailThreadReply", threadId: "bad id" },
+    },
+  });
+  expect(host.textContent).toContain("Unreadable saved thread");
+  expect(host.textContent).not.toContain("bad id");
+});
+
 it("shows an Actions run create with its run link, any outcome and the immediate wake when already finished, and a resume that checks the run again", () => {
   const run: WatchChangeApprovalBody["settings"] = {
     ...settings,

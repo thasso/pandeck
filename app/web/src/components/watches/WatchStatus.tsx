@@ -11,6 +11,7 @@ import {
   githubReviewCommentHref,
   githubReviewHref,
   githubReviewRequestMatchRef,
+  gmailThreadMatchRef,
   jiraCommentHref,
   slackThreadHref,
   type WatchEventRefs,
@@ -121,6 +122,20 @@ export function WatchMatchLinks({
         })}
         {more > 0 ? <span>and {more} more</span> : null}
       </>
+    );
+  }
+  if (refs.gmailThread !== undefined) {
+    // Only a match exactly as a check writes it shows, mixed with no other
+    // kind: the thread ID and how many new messages, never a message or its
+    // sender. Gmail has no page link the app can build for the account.
+    const ref = gmailThreadMatchRef(refs);
+    if (!ref) return null;
+    const { count } = refs as { count?: number };
+    return (
+      <span>
+        {includeIssue ? `Gmail thread ${ref.threadId}: ` : ""}
+        {count === 1 ? "1 new message" : `${count ?? 0} new messages`}
+      </span>
     );
   }
   if (refs.reviewRequests !== undefined) {

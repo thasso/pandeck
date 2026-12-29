@@ -352,6 +352,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
       slackWatch: () => Promise.reject(new Error("unused")),
+      gmailWatch: () => Promise.reject(new Error("unused")),
       keyedApi: () => Promise.reject(new Error("unused")),
       tempoApi: () => Promise.reject(new Error("unused")),
       list: () => [],
@@ -2239,6 +2240,78 @@ test("keyed.api: sent to a 1.11 edge with free text intact, refused past 1 MiB b
     open.splice(open.indexOf(link), 1);
     // Closing the link (shutdown) uninstalls its port.
     assert.equal(keyedGatewayPort(), undefined);
+  }
+});
+
+test("gmail.watch: sent to a 1.24 edge through the closed codec; a 1.23 edge is unsupported and gets nothing; closing uninstalls", async () => {
+  const { gmailWatchPort } = await import("./watches/gmailWatchPort.ts");
+  const binding = { mode: "gateway", digest: "c3".repeat(32) } as const;
+  const request = {
+    kind: "thread" as const,
+    binding,
+    threadId: "18c0ffee",
+    sender: "boss@example.com",
+  };
+  for (const version of ["gateway-client/1.24", "gateway-client/1.23"]) {
+    const seen: unknown[] = [];
+    const answers: object[] = [
+      {
+        ok: true,
+        result: { ...request, messages: [{ id: "m1", qualifies: true }] },
+      },
+      {
+        ok: true,
+        result: {
+          ...request,
+          messages: [{ id: "m1", qualifies: true, from: "x" }],
+        },
+      },
+      { ok: false, code: "rate_limited", retryAfterSeconds: 9 },
+    ];
+    const edge = await stubEdge(
+      {
+        [CLIENT_METHODS.gmailWatch]: (payload) => {
+          seen.push(payload.json);
+          return Promise.resolve(encodeClientMessage(answers.shift() ?? {}));
+        },
+      },
+      version,
+    );
+    const link = linkTo(edge.socketPath);
+    assert.equal(await link.ready, true);
+    const port = gmailWatchPort();
+    assert.ok(port);
+    const peer = port.peer();
+    const signal = new AbortController().signal;
+    if (version.endsWith("1.24")) {
+      assert.ok(peer && peer !== "unsupported");
+      assert.deepEqual(await port.call(peer, request, signal), {
+        ok: true,
+        result: { ...request, messages: [{ id: "m1", qualifies: true }] },
+      });
+      // An answer outside the closed codec never reaches the caller.
+      assert.deepEqual(await port.call(peer, request, signal), {
+        ok: false,
+        code: "unavailable",
+      });
+      assert.deepEqual(await port.call(peer, request, signal), {
+        ok: false,
+        code: "rate_limited",
+        retryAfterSeconds: 9,
+      });
+      // Another connection object is not this peer.
+      assert.deepEqual(await port.call({}, request, signal), {
+        ok: false,
+        code: "unavailable",
+      });
+      assert.deepEqual(seen, [request, request, request]);
+    } else {
+      assert.equal(peer, "unsupported");
+      assert.equal(seen.length, 0);
+    }
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+    assert.equal(gmailWatchPort(), undefined);
   }
 });
 

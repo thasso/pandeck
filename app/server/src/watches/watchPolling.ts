@@ -4,6 +4,8 @@ import { slackWatchQuotaStore } from "../db/slackWatchQuotaStore.ts";
 import {
   effectiveWatchState,
   isGithubSourceWatch,
+  gmailTargetAgrees,
+  isGmailWatch,
   isJiraWatch,
   isSlackWatch,
   usableProgress,
@@ -22,6 +24,7 @@ import {
   type GithubThreadReplyWatchRecord,
   type GithubThreadResolutionWatchRecord,
   type GithubWatchRecord,
+  type GmailThreadReplyWatchRecord,
   type JiraWatchCursor,
   type JiraWatchRecord,
   type SlackWatchRecord,
@@ -43,6 +46,7 @@ import {
   targetState,
 } from "./watchCheckCommit.ts";
 import { checkGithubWatches } from "./watchGithubPolling.ts";
+import { checkGmailWatches } from "./watchGmailPolling.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 import { offerWatchDeliveries } from "./watchSlackOpenings.ts";
 import { makeSlackWatchCheck } from "./watchSlackPolling.ts";
@@ -242,6 +246,9 @@ function maintain(now: number): WatchRecord[] {
   watchStore.purgeTombstones(now);
   slackWatchQuotaStore.purge(now);
   for (const row of watchStore.all()) {
+    // Its session can't be told, so no session is looked up for it: nothing
+    // is removed, expired or offered on the word of its row alone.
+    if (!gmailTargetAgrees(row)) continue;
     if (targetState(row.sessionId) === "missing") {
       watchStore.remove(row.id, row.sessionId);
     } else if (
@@ -251,8 +258,9 @@ function maintain(now: number): WatchRecord[] {
       // A damaged discussion resolution, pull request comment, issue, issue
       // comment, review request, Actions run or workflow Watch expires with
       // its progress as stored: no status is settled from it
-      // (`usableProgress`). An expired match is no longer owed, so a
-      // workflow Watch's frozen evidence of it goes in the same write.
+      // (`usableProgress`), and so does a damaged Gmail Watch. An expired
+      // match is no longer owed, so a workflow or Gmail Watch's frozen
+      // evidence of it goes in the same write.
       const usable = usableProgress(row);
       const progress =
         usable?.delivery?.state !== "pending"
@@ -292,6 +300,7 @@ export function makeWatchPoller(
   let jiraRunning = false;
   let slackRunning = false;
   let githubRunning = false;
+  let gmailRunning = false;
   const checkSlackWatches = makeSlackWatchCheck(connectSlack, now);
   let cooldownUntil = 0;
   const canDispatch = () => now() >= cooldownUntil;
@@ -431,6 +440,20 @@ export function makeWatchPoller(
       githubRunning = false;
     }
   };
+  const checkGmail = async (
+    rows: GmailThreadReplyWatchRecord[],
+    signal: AbortSignal,
+  ) => {
+    // Never overlapping: a tick still reading leaves the next one's due
+    // Gmail Watches for the tick after it.
+    if (gmailRunning || !rows.length) return;
+    gmailRunning = true;
+    try {
+      await checkGmailWatches(rows, signal, now);
+    } finally {
+      gmailRunning = false;
+    }
+  };
   return {
     async tick(signal) {
       if (signal.aborted) return;
@@ -441,6 +464,7 @@ export function makeWatchPoller(
         checkJira(due.filter(isJiraWatch), signal),
         checkSlack(due.filter(isSlackWatch), signal),
         checkGithub(due.filter(isGithubSourceWatch), signal),
+        checkGmail(due.filter(isGmailWatch), signal),
       ]);
       for (const result of results)
         if (result.status === "rejected") throw result.reason;

@@ -35,6 +35,9 @@ import {
   GATEWAY_CLIENT_VERSION,
   GITHUB_API_FAILURES,
   GIT_CREDENTIAL_FAILURES,
+  GMAIL_WATCH_MINOR,
+  decodeGmailWatchAnswer,
+  decodeGmailWatchRequest,
   LOGIN_CLEAR_MINOR,
   SCHEDULE_WAKE_MINOR,
   PREPARE_ANSWER_MAX_BYTES,
@@ -142,6 +145,128 @@ describe("tool card payloads (1.21)", () => {
     const malformed = { json: { ...base, cardPayload: {} } };
     expect(decodeToolAnswer(malformed, { cardPayload: false })).toEqual(base);
     expect(() => decodeToolAnswer(malformed, { cardPayload: true })).toThrow();
+  });
+});
+
+describe("gmail.watch (1.24)", () => {
+  const binding = { mode: "gateway", digest: "ab".repeat(32) };
+  const request = {
+    kind: "thread",
+    binding,
+    threadId: "18c0ffee_Thread-1",
+    sender: "first.last+tag@example.com",
+  };
+  test("minor, method and closed requests without streams or extra fields", () => {
+    expect(GMAIL_WATCH_MINOR).toBe(24);
+    expect(CLIENT_METHODS.gmailWatch).toBe("gmail.watch");
+    expect(gatewayClientSpeaks("gateway-client/1.23", GMAIL_WATCH_MINOR)).toBe(
+      false,
+    );
+    expect(gatewayClientSpeaks("gateway-client/1.24", GMAIL_WATCH_MINOR)).toBe(
+      true,
+    );
+    expect(decodeGmailWatchRequest({ json: { kind: "identity" } })).toEqual({
+      kind: "identity",
+    });
+    expect(decodeGmailWatchRequest({ json: request })).toEqual(request);
+    for (const json of [
+      { kind: "identity", binding },
+      { ...request, path: "/gmail/v1/users/me/messages" },
+      { ...request, url: "https://gmail.googleapis.com/" },
+      { ...request, scope: "gmail.modify" },
+      { ...request, query: { format: "full" } },
+      { ...request, sender: "Name <first.last@example.com>" },
+      { ...request, sender: "First.Last@example.com" },
+      { ...request, sender: "a@example.com, b@example.com" },
+      { ...request, threadId: "https://mail.google.com/mail/u/0/#inbox/x" },
+      { ...request, threadId: "x".repeat(129) },
+      { ...request, binding: { ...binding, subject: "s" } },
+      { ...request, binding: { mode: "other", digest: binding.digest } },
+      { kind: "messages", binding, threadId: request.threadId },
+    ])
+      invalidParams(() => decodeGmailWatchRequest({ json }));
+    invalidParams(() =>
+      decodeGmailWatchRequest({ json: request, text: { body: "x" } }),
+    );
+    invalidParams(() =>
+      decodeGmailWatchRequest({
+        json: request,
+        bytes: { body: new Uint8Array(1) },
+      }),
+    );
+  });
+  test("answers: exact shape, distinct bounded IDs and closed codes; the largest fits 256 KiB", () => {
+    const thread = {
+      kind: "thread",
+      binding,
+      threadId: request.threadId,
+      messages: [
+        { id: "m1", qualifies: true },
+        { id: "m2", qualifies: false },
+      ],
+    };
+    expect(
+      decodeGmailWatchAnswer({ json: { ok: true, result: thread } }),
+    ).toEqual({ ok: true, result: thread });
+    expect(
+      decodeGmailWatchAnswer({
+        json: { ok: false, code: "rate_limited", retryAfterSeconds: 30 },
+      }),
+    ).toEqual({ ok: false, code: "rate_limited", retryAfterSeconds: 30 });
+    const ids = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `m${i}`.padEnd(120, "x"),
+        qualifies: false,
+      }));
+    expect(
+      decodeGmailWatchAnswer({
+        json: { ok: true, result: { ...thread, messages: ids(1000) } },
+      }),
+    ).toMatchObject({ ok: true });
+    for (const json of [
+      { ok: true, result: { ...thread, messages: ids(1001) } },
+      { ok: true, result: { ...thread, messages: [] } },
+      {
+        ok: true,
+        result: {
+          ...thread,
+          messages: [
+            { id: "m1", qualifies: true },
+            { id: "m1", qualifies: false },
+          ],
+        },
+      },
+      {
+        ok: true,
+        result: {
+          ...thread,
+          messages: [{ id: "m1", qualifies: true, from: "x" }],
+        },
+      },
+      { ok: true, result: { ...thread, subject: "hello" } },
+      { ok: true, result: { kind: "identity", binding, email: "a@b.example" } },
+      { ok: false, code: "upstream text" },
+      { ok: false, code: "not_found", retryAfterSeconds: 5 },
+      { ok: false, code: "rate_limited", retryAfterSeconds: 3601 },
+      { ok: false, code: "unavailable", message: "Google said" },
+    ])
+      expect(() => decodeGmailWatchAnswer({ json })).toThrow(
+        "Invalid Gmail Watch answer",
+      );
+    expect(() =>
+      decodeGmailWatchAnswer({
+        json: { ok: true, result: thread },
+        text: { body: "x" },
+      }),
+    ).toThrow("Invalid Gmail Watch answer");
+    // The largest valid answer, 1,000 IDs of 128 characters, fits the cap.
+    const huge = Array.from({ length: 1000 }, (_, i) => ({
+      id: `${i}`.padStart(128, "y"),
+      qualifies: false,
+    }));
+    const big = { ok: true, result: { ...thread, messages: huge } };
+    expect(Buffer.byteLength(JSON.stringify(big))).toBeLessThan(256 * 1024);
+    expect(decodeGmailWatchAnswer({ json: big })).toMatchObject({ ok: true });
   });
 });
 
@@ -288,8 +413,8 @@ describe("Schedule wake (1.23)", () => {
 });
 
 describe("the version", () => {
-  test("is 1.23; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.23");
+  test("is 1.24; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.24");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -315,6 +440,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.21")).toBe(true);
     expect(compatible("gateway-client/1.22")).toBe(true);
     expect(compatible("gateway-client/1.23")).toBe(true);
+    expect(compatible("gateway-client/1.24")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
