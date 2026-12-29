@@ -380,6 +380,7 @@ import {
   approvalForId,
   approvalGrantsPayload,
   approvalsForSession,
+  rejectApprovals,
   resolveApproval,
   revokeApprovalGrant,
   grantApprovalForSession,
@@ -525,6 +526,7 @@ export function isRunStartingMessage(msg: ClientMessage): boolean {
     // Resolving an approval executes server-side and then resumes the idle
     // session with a hidden outcome prompt — a fresh run, like a question answer.
     case "resolveApproval":
+    case "rejectApprovals":
     // Answering a `choosing-task` pull-request card drafts and creates the PR,
     // then resumes the idle session the same way.
     case "resolvePullRequestCardTask":
@@ -1399,6 +1401,8 @@ export class Connection implements Viewer {
           msg.forSession === true,
           msg.grantInheritable === true,
         );
+      case "rejectApprovals":
+        return this.onRejectApprovals(msg.sessionId, msg.approvalIds);
       case "setSessionPeerTurnCap":
         try {
           setSessionPeerTurnCap(msg.sessionId, msg.cap);
@@ -3320,28 +3324,8 @@ export class Connection implements Viewer {
         edits,
         { forSession, grantInheritable },
       );
-      const live = this.viewing;
-      const driver =
-        live && live.sessionId === card.sessionId
-          ? this.asRuntimePromptDriver(live)
-          : undefined;
-      if (outcomePrompt) {
-        void deliverAgentHandoff({
-          sessionId: card.sessionId,
-          text: outcomePrompt,
-          origin: { kind: "system", source: "approval-decision" },
-          ...(driver ? { driver } : {}),
-        }).catch((err) =>
-          this.send({
-            type: "error",
-            // The card's own session, not the viewed one: it was captured
-            // before the resolve was awaited, so it still names the session
-            // this handoff was about.
-            target: { type: "session", id: card.sessionId },
-            message: `Failed to notify the agent of the approval decision: ${errorText(err)}`,
-          }),
-        );
-      }
+      if (outcomePrompt)
+        this.handOffApprovalDecision(card.sessionId, outcomePrompt);
     } catch (err) {
       // A reconnecting/stale client may re-submit a decision for a card the
       // server already resolved. Re-send its authoritative state so the card
@@ -3363,6 +3347,45 @@ export class Connection implements Viewer {
         message: `Failed to resolve approval: ${errorText(err)}`,
       });
     }
+  }
+
+  /** Reject the listed waiting cards, and tell the agent once for all of them. */
+  private async onRejectApprovals(
+    sessionId: string,
+    approvalIds: string[],
+  ): Promise<void> {
+    const { outcomePrompt, error } = await rejectApprovals(
+      sessionId,
+      approvalIds,
+    );
+    if (outcomePrompt) this.handOffApprovalDecision(sessionId, outcomePrompt);
+    if (error !== undefined)
+      this.send({
+        type: "error",
+        target: { type: "session", id: sessionId },
+        message: `Failed to reject every approval: ${errorText(error)}`,
+      });
+  }
+
+  /** Tell the cards' own session, which may not be the viewed one, what the user decided. */
+  private handOffApprovalDecision(sessionId: string, text: string): void {
+    const live = this.viewing;
+    const driver =
+      live && live.sessionId === sessionId
+        ? this.asRuntimePromptDriver(live)
+        : undefined;
+    void deliverAgentHandoff({
+      sessionId,
+      text,
+      origin: { kind: "system", source: "approval-decision" },
+      ...(driver ? { driver } : {}),
+    }).catch((err) =>
+      this.send({
+        type: "error",
+        target: { type: "session", id: sessionId },
+        message: `Failed to notify the agent of the approval decision: ${errorText(err)}`,
+      }),
+    );
   }
 
   /**

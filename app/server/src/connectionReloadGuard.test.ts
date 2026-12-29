@@ -46,6 +46,7 @@ test("every command that resumes/starts a run is covered", () => {
     "runSlashCommand",
     "acceptCommitDryRun",
     "resolveApproval",
+    "rejectApprovals",
     "respondToQuestion",
   ];
   for (const type of runStarting) {

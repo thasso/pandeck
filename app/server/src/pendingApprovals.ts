@@ -534,6 +534,57 @@ export async function resolveApproval(
   );
 }
 
+/**
+ * Reject those of `approvalIds` still waiting in `sessionId`, answered by one
+ * outcome prompt so the agent takes one turn over them, not one each. A card
+ * decided elsewhere, or being decided, keeps that decision. A card that could
+ * not be rejected is reported as `error` and never costs the others theirs.
+ */
+export async function rejectApprovals(
+  sessionId: string,
+  approvalIds: readonly string[],
+): Promise<{ outcomePrompt?: string; error?: unknown }> {
+  const waiting = (id: string): boolean => {
+    const card = approvalForId(id);
+    return card?.sessionId === sessionId && card.status === "pending";
+  };
+  const rejected: ApprovalCard[] = [];
+  let error: unknown;
+  for (const id of new Set(approvalIds)) {
+    if (!waiting(id) || decisionLocks.has(id)) continue;
+    try {
+      const { card } = await withDecisionLock(id, () =>
+        resolveApprovalExclusive(id, "rejected", undefined, {}),
+      );
+      rejected.push(card);
+    } catch (err) {
+      if (waiting(id)) error ??= err;
+    }
+  }
+  const [first, ...more] = rejected;
+  return {
+    ...(first
+      ? {
+          outcomePrompt: more.length
+            ? rejectionsPromptFor(rejected)
+            : outcomePromptFor(first),
+        }
+      : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+function rejectionsPromptFor(cards: readonly ApprovalCard[]): string {
+  return [
+    APPROVAL_OUTCOME_MARKER,
+    `The user REJECTED ${cards.length} of your proposed actions:`,
+    ...cards.map(
+      ({ title, summary }) => `- "${title}"${summary ? ` (${summary})` : ""}`,
+    ),
+    "Do not perform them. Continue without them unless the user explicitly asks again.",
+  ].join("\n");
+}
+
 async function resolveApprovalExclusive(
   approvalId: string,
   decision: ApprovalDecision,

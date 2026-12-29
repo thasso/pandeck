@@ -14,11 +14,13 @@
 import { afterEach, beforeEach, expect, test } from "vitest";
 import type { ApprovalCard, ApprovalBody } from "@assistant/shared";
 import {
+  approvalForId,
   approvalsForSession,
   createApproval,
   hasPendingApproval,
   reconcileLegacyAgentDefinitionCard,
   registerApprovalExecutor,
+  rejectApprovals,
   resolveApproval,
   setApprovalBroadcastForTests,
 } from "./pendingApprovals.ts";
@@ -115,6 +117,55 @@ test("a rejected card can never be executed by a later approval", async () => {
 
   expect(executions).toEqual([]);
   expect(approvalsForSession(SESSION).at(-1)?.status).toBe("rejected");
+});
+
+test("rejecting several cards answers the listed waiting ones in one prompt", async () => {
+  const [one, two, done, unseen] = [
+    pendingCommitCard(),
+    pendingCommitCard(),
+    pendingCommitCard(),
+    pendingCommitCard(),
+  ];
+  const other = createApproval({
+    sessionId: `${SESSION}-other`,
+    kind: "commit",
+    title: "Commit",
+    body: { kind: "commit", message: "wip", files: ["a.ts"] },
+  });
+  await resolveApproval(done.id, "approved");
+
+  const { outcomePrompt, error } = await rejectApprovals(SESSION, [
+    one.id,
+    two.id,
+    done.id,
+    other.id,
+    "appr_unknown",
+  ]);
+
+  expect(error).toBeUndefined();
+  expect(outcomePrompt).toMatch(/REJECTED 2 of your proposed actions/);
+  const status = (id: string) => approvalForId(id)?.status;
+  expect([one.id, two.id].map(status)).toEqual(["rejected", "rejected"]);
+  expect([done.id, unseen.id, other.id].map(status)).toEqual([
+    "executed",
+    "pending",
+    "pending",
+  ]);
+  expect(await rejectApprovals(SESSION, [one.id])).toEqual({});
+  // One card reads exactly as its own Reject button would.
+  expect((await rejectApprovals(SESSION, [unseen.id])).outcomePrompt).toContain(
+    'REJECTED your proposed action: "Commit"',
+  );
+});
+
+test("rejecting several cards leaves an approval in flight alone", async () => {
+  const card = pendingCommitCard();
+  prepareGate = gate();
+  const approving = resolveApproval(card.id, "approved");
+  expect(await rejectApprovals(SESSION, [card.id])).toEqual({});
+  prepareGate.open();
+  await approving;
+  expect(executions).toEqual([card.id]);
 });
 
 test("a prepare that throws leaves the card pending for a real second attempt", async () => {

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApprovalCard } from "@assistant/shared";
+import { DialogProvider } from "./common/dialogs.tsx";
 import { PendingApprovalsLedge } from "./PendingApprovalsLedge.tsx";
 
 (
@@ -32,16 +33,28 @@ function card(index: number): ApprovalCard {
   } as ApprovalCard;
 }
 
-function mount(cards: ApprovalCard[], onRevealApproval: () => void) {
+const buttonNamed = (name: string) =>
+  [...document.querySelectorAll("button")].filter(
+    (button) => button.textContent === name,
+  );
+
+function mount(
+  cards: ApprovalCard[],
+  onRevealApproval: () => void,
+  onRejectApprovals: (ids: string[]) => void = vi.fn(),
+) {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   act(() =>
     root!.render(
-      <PendingApprovalsLedge
-        cards={cards}
-        onRevealApproval={onRevealApproval}
-      />,
+      <DialogProvider>
+        <PendingApprovalsLedge
+          cards={cards}
+          onRevealApproval={onRevealApproval}
+          onRejectApprovals={onRejectApprovals}
+        />
+      </DialogProvider>,
     ),
   );
   return [...container.querySelectorAll("button")];
@@ -53,27 +66,62 @@ describe("PendingApprovalsLedge", () => {
     const buttons = mount([card(1), card(2)], reveal);
 
     expect(buttons.map((button) => button.textContent)).toEqual([
+      "2 approvals waiting",
+      "Reject all",
       "ApproveMerge #1 into mainShow card",
       "ApproveMerge #2 into mainShow card",
     ]);
-    act(() => buttons[1]!.click());
+    act(() => buttons[3]!.click());
     expect(reveal).toHaveBeenCalledWith("appr_2");
   });
 
-  it("folds a pile-up behind one line that names every card once opened", () => {
+  it("folds every card into one line, and starts a pile-up that way", () => {
+    const names = () =>
+      [...container!.querySelectorAll("button")].map((b) => b.textContent);
+    const header = () => container!.querySelector("button")!;
+
+    mount([card(1), card(2)], vi.fn());
+    expect(header().getAttribute("aria-expanded")).toBe("true");
+    act(() => header().click());
+    expect(names()).toEqual(["2 approvals waiting", "Reject all"]);
+    expect(header().getAttribute("aria-expanded")).toBe("false");
+    act(() => root!.unmount());
+    container!.remove();
+
     const reveal = vi.fn();
-    const buttons = mount(
-      [card(1), card(2), card(3), card(4), card(5)],
-      reveal,
-    );
-
-    expect(buttons).toHaveLength(4);
-    expect(buttons[3]!.textContent).toBe("Show 2 more waiting");
-    act(() => buttons[3]!.click());
-
-    const opened = [...container!.querySelectorAll("button")];
-    expect(opened).toHaveLength(5);
-    act(() => opened[4]!.click());
+    mount([1, 2, 3, 4, 5].map(card), reveal);
+    expect(names()).toEqual(["5 approvals waiting", "Reject all"]);
+    act(() => header().click());
+    expect(names()).toHaveLength(7);
+    act(() => [...container!.querySelectorAll("button")].at(-1)!.click());
     expect(reveal).toHaveBeenCalledWith("appr_5");
+    act(() => header().click());
+    expect(names()).toHaveLength(2);
+  });
+
+  it("rejects every waiting card, folded ones too, once confirmed", async () => {
+    const reject = vi.fn();
+    mount([card(1), card(2), card(3), card(4)], vi.fn(), reject);
+
+    await act(async () => buttonNamed("Reject all")[0]!.click());
+    expect(document.body.textContent).toContain(
+      "Reject all 4 waiting approvals?",
+    );
+    await act(async () => buttonNamed("Cancel")[0]!.click());
+    expect(reject).not.toHaveBeenCalled();
+
+    await act(async () => buttonNamed("Reject all")[0]!.click());
+    await act(async () => buttonNamed("Reject all").at(-1)!.click());
+    expect(reject).toHaveBeenCalledExactlyOnceWith([
+      "appr_1",
+      "appr_2",
+      "appr_3",
+      "appr_4",
+    ]);
+  });
+
+  it("leaves a single card to its own buttons", () => {
+    mount([card(1)], vi.fn());
+    expect(container!.querySelectorAll("button")).toHaveLength(1);
   });
 });
