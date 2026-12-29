@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   brokerExecFile,
+  brokerExitSignalForTests,
   brokerPipedChild,
   brokerScriptForTests,
   pipedSpawnBrokerReady,
@@ -532,9 +533,13 @@ test("broker SIGKILL fences the missing receipt, kills the recorded group and ne
   const pid = await f.identify(child, "lost");
   expect(broker).toBeGreaterThan(1);
   expect(broker).not.toBe(process.pid);
+  const exited = brokerExitSignalForTests(broker, f.signal);
+  void exited.catch(() => undefined);
   process.kill(broker, "SIGKILL");
   expect(await child.done).toMatchObject({ quiet: false, failed: true });
   await f.removed(pid, "lost");
+  // Pipe loss can fence a target before Node reports the broker's exit.
+  expect(await exited).toBe("SIGKILL");
   expect(await pipedSpawnBrokerReady()).toBe(true);
   expect(await spawnBrokerPidForTests()).not.toBe(broker);
   const next = f.start("next");

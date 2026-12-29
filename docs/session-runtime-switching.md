@@ -431,11 +431,12 @@ assistant chat and its first binding, stamping the list revision in the same
 transaction. A duplicate app id or provider/native id fails the insert. The
 pilot rejects lone UTF-16 surrogates before writing the binding or looking up an
 app id, since SQLite can substitute the replacement character. It preserves
-well-formed values exactly and does not change the account registry format. The
-insert never updates a previous owner. The three private binding columns name
-the logical account, original slot and opaque installation discriminator.
-Neither row uses an app credential profile. No path, email, registry salt,
-credential or live generation key is stored there.
+well-formed values exactly. This SQLite constraint does not change which IDs the
+private account registry can store. The insert never updates a previous owner.
+The three private binding columns name the logical account, original slot and
+opaque installation discriminator. Neither row uses an app credential profile.
+No path, email, registry salt, credential or live generation key is stored
+there.
 
 Only the pilot reads the private columns. Explicit reopen reads the eligible row
 and its matching active binding together, then verifies current ownership and

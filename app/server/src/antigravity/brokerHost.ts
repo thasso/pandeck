@@ -21,12 +21,14 @@ function sameArgs(a: readonly string[], b: readonly string[]) {
 export async function createBrokerAntigravityHost({
   cli: cliInput,
   profileRoot,
+  suppressDiagnostics = false,
 }: {
   cli: string;
   profileRoot: string;
+  suppressDiagnostics?: boolean;
 }) {
   const bindPaths = bindAntigravitySlotPaths(cliInput, profileRoot);
-  if (!(await pipedSpawnBrokerReady()))
+  if (!(await pipedSpawnBrokerReady({ suppressDiagnostics })))
     throw new Error("Antigravity process broker unavailable.");
 
   function adoptSlot(id: string): AccountSlot {

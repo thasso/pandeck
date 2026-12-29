@@ -25,17 +25,20 @@ function containedBy(root: ReturnType<typeof privateDirectory>, cli: string) {
   }
 }
 
+export function canonicalAntigravityExecutable(input: string) {
+  if (!isAbsolute(input)) throw new Error();
+  const cli = realpathSync.native(input);
+  if (!statSync(cli).isFile()) throw new Error();
+  accessSync(cli, constants.X_OK);
+  return cli;
+}
+
 export function canonicalAntigravityPaths(cliInput: string, rootInput: string) {
   try {
-    if (!isAbsolute(cliInput) || !isAbsolute(rootInput)) throw new Error();
+    if (!isAbsolute(rootInput)) throw new Error();
     const profileRoot = realpathSync.native(rootInput);
-    const cli = realpathSync.native(cliInput);
-    if (
-      containedBy(privateDirectory(profileRoot), cli) ||
-      !statSync(cli).isFile()
-    )
-      throw new Error();
-    accessSync(cli, constants.X_OK);
+    const cli = canonicalAntigravityExecutable(cliInput);
+    if (containedBy(privateDirectory(profileRoot), cli)) throw new Error();
     return { cli, profileRoot };
   } catch {
     throw new Error("Invalid Antigravity local CLI or profile root.");

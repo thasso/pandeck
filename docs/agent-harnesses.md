@@ -554,9 +554,9 @@ next turn until the user changes or resets it. It never runs the old target. See
 ## Antigravity ACP pilot client
 
 Antigravity's registration is unavailable. It does not use the internal ACP
-client or account library in `app/server/src/antigravity/`. The pilot has no
-production callers. Its `localHost.ts` is a standalone Node execution option for
-Linux and macOS, outside the server's request path. It is not a fallback.
+client or account library in `app/server/src/antigravity/`. The application
+never loads the pilot. Its `localHost.ts` is a standalone Node execution option
+for Linux and macOS, outside the server's request path. It is not a fallback.
 `brokerHost.ts` is the pilot's adoption-only host for the shared Worker. It uses
 the existing spawn broker on Linux and macOS. It does not create slots, run
 interactive login or start the CLI directly.
@@ -639,7 +639,7 @@ handle it issued for that generation. The persistent owner can authorize one
 private loan from the saved binding, without issuing a caller-supplied native
 handle. Neither path launches the CLI directly. Only synthetic tests call this
 composition. Ordinary boot does not load it, and there is no production Worker
-registration or account configuration.
+registration or ordinary account configuration.
 
 The remote adapter supports ordinary text turns and Stop. It does not forward
 native tool calls, permission requests or chunk IDs to the app as tools,
@@ -661,23 +661,25 @@ account generation in a fresh child.
 
 ### Persistent account ownership on the devbox
 
-`persistentAccounts.ts` is an internal, synthetic-tested owner for the broker
-host. It is not loaded by the application. Start with an existing empty 0700
-profile root for this installation under `DATA_DIR`. Explicitly initialize the
-registry, then provision fresh private slots offline with the owner closed.
-Reopening never creates a missing registry, discovers accounts or starts the
-CLI. Only explicit enrollment checks and records a preprovisioned login.
+`persistentAccounts.ts` owns the private registry and broker adoption. The
+standalone setup command uses this owner; the application does not. Reopening
+never creates a missing registry, discovers accounts or starts the CLI. Only
+explicit enrollment checks and records a preprovisioned login.
 
 The 0600 `.accounts.json` records logical account IDs, their current and retired
 slot IDs, a private salted equality tag of the exact observed email and whether
-the association is enabled. It never contains the email, credentials,
-conversation IDs or live generation keys. Keep the root and its metadata
-private. The tag only compares the CLI's reported email. It does not identify a
-stable OAuth subject or detect someone replacing a login in place. Never
-repurpose or copy a slot. To replace a login, provision a fresh slot and enroll
-it explicitly for the same identity. Even with the same email, old bindings to
-the previous slot remain invalid. Another account ID cannot claim a committed
-identity or slot, including a disabled one.
+the association is enabled. An association may also carry a model and effort
+preference. Prior v1 rows without it remain readable and unset; reads do not
+rewrite them. Older pilot builds reject rows containing a preference. The
+registry never contains the email, credentials, conversation IDs or live
+generation keys. Keep the root and its metadata private. The tag only compares
+the CLI's reported email. It does not identify a stable OAuth subject or detect
+someone replacing a login in place. Never repurpose or copy a slot. The internal
+owner's explicit replacement operation requires a fresh slot and the same
+identity; the terminal command cannot replace an account. Even with the same
+email, old bindings to the previous slot remain invalid and the new association
+starts with no preference. Another account ID cannot claim a committed identity
+or slot, including a disabled one.
 
 A clean close preserves the association, not the live view. A later owner can
 resolve an enabled account only by naming its exact original slot. First use
@@ -699,17 +701,89 @@ allowed, leave the root blocked. There is no programmatic unlock. The next use
 still checks the login. See
 [backup and restore guidance](deployment.md#host-and-data).
 
+### Set up an Antigravity account on the devbox
+
+This command is for the trusted operator in a Node source checkout with
+workspace dependencies installed. It does not activate the pilot or add an
+account to Settings, the chat picker or automatic work. Use an existing data
+directory and the installed official CLI. Set both paths explicitly; the command
+does not use `PATH` or choose a data directory for you. Replace the example
+paths and names with your own:
+
+```sh
+export DATA_DIR='/home/alice/assistant-data'
+export ANTIGRAVITY_CLI='/home/alice/bin/agy'
+pnpm --filter @assistant/server run antigravity:setup init
+pnpm --filter @assistant/server run antigravity:setup prepare slot-one
+```
+
+Run `init` once. It creates `DATA_DIR/antigravity` privately or initializes an
+existing empty 0700 directory owned by you. It refuses to reset an existing
+registry. `prepare` makes fresh private `slot-one/home` and `slot-one/work`
+directories under that root while holding the registry owner. It will not reuse
+an existing, committed or retired slot. If preparation was interrupted, inspect
+any remnants offline and pick a fresh name; nothing is removed for you. Account
+aliases and slot names take 1 to 64 lowercase letters, digits or hyphens and
+must start with a letter or digit. Choose aliases, not email addresses. Older
+opaque account IDs outside this grammar are not shown or managed by the terminal
+command.
+
+After `prepare` exits, **you** sign in in a private terminal outside Pandeck. Do
+not ask an agent to run this step or share its terminal output. Use the fresh
+slot's home, never your normal home or a used slot:
+
+```sh
+slot_home="$DATA_DIR/antigravity/slot-one/home"
+(
+  cd "$slot_home" &&
+    env -i HOME="$slot_home" "$ANTIGRAVITY_CLI" login --no-browser
+)
+```
+
+Wait for the login and its children to finish. Do not operate the slot at the
+same time from another terminal or owner. Back at the checkout, enroll and list:
+
+```sh
+pnpm --filter @assistant/server run antigravity:setup enroll personal slot-one
+pnpm --filter @assistant/server run antigravity:setup list
+pnpm --filter @assistant/server run antigravity:setup select personal slot-one gemini-4-hydrogen low
+```
+
+Enrollment runs only the broker's bounded `login --status` in that slot. It
+requires affirmative status and confirmed quiet before recording the
+association. It refuses existing aliases (including disabled accounts),
+committed slots and duplicate identities. An offline, unfamiliar or cancelled
+status is not success. After a clean refusal or interruption, `list` can tell
+you what actually committed; retry explicitly only once you know the status
+process stopped and the slot is safe. For lost cleanup or release, follow the
+offline ownership procedure above instead. Never clear a marker based on its age
+or a PID alone.
+
+`list` shows configured state, not current login or model entitlement. `select`
+saves a pair only for the exact enabled alias and its current slot, without
+running the CLI. The candidates are Helium (`gemini-helium`) and Hydrogen
+(`gemini-4-hydrogen`), with `low`, `medium`, `high` or `xhigh` effort. These are
+observed ACP choices, not a promise that an account can use any pair. Nothing is
+selected by default. There is no terminal command to open a conversation.
+
 ### Explicit native continuation in the disabled pilot
 
 `createConversation` verifies the named enabled account and slot, opens a new
 native conversation, verifies exact model, effort and default mode, then
-persists the returned native id with a new Pandeck id. `resumeConversation`
-takes only that Pandeck id. The live row and its first active binding must still
-agree, and a Stop hold must be absent. The owner compares the installation and
-exact enabled slot before it probes the login. Another initialized root or a
-replacement slot is not the original profile, even with the same email. Copying
-the whole private tree or a login replacement indistinguishable to the CLI is
-outside this check. Do not copy or repurpose that tree.
+persists the returned native id with a new Pandeck id. The internal
+`createConfiguredConversation` uses the same path with a snapshot of the exact
+current account and slot's saved preference. It refuses an unset preference. On
+that intentional open, the CLI must advertise the exact model and then the exact
+effort after the model changes. There is no discovery open or fallback. An
+unsupported pair can leave an orphaned native conversation, but no local binding
+or prompt. A later preference edit only affects new configured opens.
+`resumeConversation` takes only the Pandeck id and never uses those preferences.
+The live row and its first active binding must still agree, and a Stop hold must
+be absent. The owner compares the installation and exact enabled slot before it
+probes the login. Another initialized root or a replacement slot is not the
+original profile, even with the same email. Copying the whole private tree or a
+login replacement indistinguishable to the CLI is outside this check. Do not
+copy or repurpose that tree.
 
 The owner issues a fresh generation after a clean restart. It verifies login
 again before ACP launch even with a cached view, then sends `session/resume`

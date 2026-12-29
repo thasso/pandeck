@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { copyPreference } from "./preference.ts";
 import { opaqueId } from "./protocol.ts";
 import { antigravitySlotId } from "./slotPaths.ts";
 import { shape } from "./workerContract.ts";
@@ -24,6 +25,7 @@ type Association = Readonly<{
   slotId: string;
   enabled: boolean;
   retiredSlots: readonly string[];
+  preference?: NonNullable<ReturnType<typeof copyPreference>>;
 }>;
 type Registry = Readonly<{
   version: 1;
@@ -37,8 +39,21 @@ const hex256 = (value: unknown) =>
 const invalid = "Antigravity account registry is missing or invalid.";
 const failedWrite = "Antigravity account registry could not be saved.";
 const lostWrite = "Antigravity account registry persistence is uncertain.";
-const failedRelease =
-  "Antigravity account ownership release was not confirmed.";
+
+export class AccountOwnershipError extends Error {
+  readonly phase: "acquire" | "release" | "publication";
+
+  constructor(phase: AccountOwnershipError["phase"]) {
+    super(
+      {
+        acquire: "Antigravity account ownership could not be acquired.",
+        release: "Antigravity account ownership release was not confirmed.",
+        publication: lostWrite,
+      }[phase],
+    );
+    this.phase = phase;
+  }
+}
 
 function isRegistry(value: unknown): value is Registry {
   const data = shape(value, ["version", "salt", "accounts"]);
@@ -52,13 +67,11 @@ function isRegistry(value: unknown): value is Registry {
   const tags = new Set<string>();
   const slots = new Set<string>();
   for (const raw of data.accounts) {
-    const row = shape(raw, [
-      "accountId",
-      "tag",
-      "slotId",
-      "enabled",
-      "retiredSlots",
-    ]);
+    const row = shape(
+      raw,
+      ["accountId", "tag", "slotId", "enabled", "retiredSlots"],
+      ["preference"],
+    );
     if (
       !row ||
       !opaqueId(row.accountId) ||
@@ -67,6 +80,7 @@ function isRegistry(value: unknown): value is Registry {
       !antigravitySlotId(row.slotId) ||
       typeof row.enabled !== "boolean" ||
       !Array.isArray(row.retiredSlots) ||
+      (Object.hasOwn(row, "preference") && !copyPreference(row.preference)) ||
       accounts.has(row.accountId) ||
       tags.has(row.tag) ||
       slots.has(row.slotId)
@@ -191,7 +205,7 @@ export function openAccountRegistry(root: string, initialize: boolean) {
     } catch {
       // Do not try another unlink: a successor may own the name now.
       poisoned = true;
-      throw new Error(failedRelease);
+      throw new AccountOwnershipError("release");
     }
   }
 
@@ -214,7 +228,7 @@ export function openAccountRegistry(root: string, initialize: boolean) {
     syncDirectory(root);
   } catch {
     if (identity) release();
-    throw new Error("Antigravity account ownership could not be acquired.");
+    throw new AccountOwnershipError("acquire");
   }
 
   function bootstrap(): Registry {
@@ -243,7 +257,7 @@ export function openAccountRegistry(root: string, initialize: boolean) {
     if (result === "committed") return next;
     if (result === "unchanged") throw new Error(failedWrite);
     poisoned = true;
-    throw new Error(lostWrite);
+    throw new AccountOwnershipError("publication");
   }
 
   let state: Registry;
